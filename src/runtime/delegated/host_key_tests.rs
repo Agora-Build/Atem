@@ -150,21 +150,16 @@ fn a_routine_rotation_keeps_the_old_key_for_mail_in_flight_for_24_hours() {
     });
 }
 
-/// designs/offline-tasks.md §3.1 (§8 row 4): the key's machinery runs with
-/// `host.native_mail`, which `host.delegated` brings as `[delegated]` alone
-/// does, without `host.senders`: the list opened under it gets the commit
+/// designs/offline-tasks.md §3.1 (§8 row 4): the list opened gets the commit
 /// watch, which stamps a rotation's application with the start view's `D`
 /// before the list is written, and the key pass promotes the new key and
-/// erases the old one once its window ends on `D`. With neither
-/// (`-host.native_mail`) the pass does nothing.
+/// erases the old one once its window ends on `D`.
 #[test]
-fn the_key_follows_the_list_with_native_mail_alone() {
+fn the_key_follows_the_list() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let delegated = HostFeatures::parse("host.delegated").unwrap();
-        assert!(!delegated.senders && delegated.host_key());
-        let mut s = host_senders_host_with(&mut rig, root, &os, delegated);
+        let mut s = host_senders_host(&mut rig, root, &os);
         let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
             .paths
             .pairing;
@@ -191,15 +186,10 @@ fn the_key_follows_the_list_with_native_mail_alone() {
             file["previous"]["pub"],
             json!(atem_client::encoding::b64u(old.as_bytes()))
         );
-        // The window ends on `D`: with neither feature, the pass does
-        // nothing; with native mail, the old secret is erased.
+        // The window ends on `D`: the old secret is erased.
         rig.bridge.start_view().now_d_ms =
             Some(d0 + crate::session_protocol::r9::host_enc::RETAIN_MS);
-        rig.bridge.features = HostFeatures::parse("host.delegated,-host.native_mail").unwrap();
         rig.bridge.work.host_key_checked = None;
-        rig.bridge.host_key_pass();
-        assert!(hk_file(&rig).get("previous").is_some(), "nothing ran");
-        rig.bridge.features = delegated;
         rig.bridge.host_key_pass();
         assert!(hk_file(&rig).get("previous").is_none());
     });

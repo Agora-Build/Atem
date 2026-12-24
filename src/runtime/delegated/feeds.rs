@@ -41,11 +41,10 @@
 //!   new pairing or verification, the only pairing change that permits a
 //!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
 //!   moved aside.
-//!   The `control_*` tables are made by an opted-in host's first load (and
-//!   by a new identity's store replacing one that kept a control state); a
-//!   host that isn't opted in loads only a store that has them (its load
-//!   adds a later build's tables beside them), so a store without a control
-//!   state never gets one there: as on main.
+//!   The `control_*` tables are made by a hosting host's first load (and by a
+//!   new identity's store replacing one that kept a control state); with
+//!   hosting off only a store that has them is loaded (its load adds a later
+//!   build's tables beside them).
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
@@ -94,9 +93,9 @@ pub const ACK_RETRY_MS: u64 = 10_000;
 const MAX_PART_BYTES: usize = 1 << 20;
 /// A record kept as evidence keeps at most this much of its text.
 const MAX_KEPT_TEXT: usize = 16 * 1024;
-/// The feeds' tables, made by their first load (Task 32 review m8): a
-/// store whose feeds never load (the hook off, no delegated task: main)
-/// has none. Additive, as every host-work table.
+/// The feeds' tables, made by their first load (Task 32 review m8): a store
+/// whose feeds never load (hosting never on) has none. Additive, as every
+/// host-work table.
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS control_feeds (
         origin TEXT NOT NULL, feed_id TEXT NOT NULL, cursor INTEGER NOT NULL,
@@ -295,8 +294,7 @@ struct Mem {
     /// Station's feed up to its announced head.
     unread: bool,
     /// The results owed the host's own Station (Task 36, [`AckBook`]),
-    /// written with their records' transaction: with the control feeds on
-    /// only ([`FeedStore::with_acks`]).
+    /// written with their records' transaction ([`FeedStore::with_acks`]).
     acks: Option<AckBook>,
 }
 
@@ -418,38 +416,6 @@ pub struct FeedStore {
     lines: Vec<String>,
     publisher: Option<StandingsPublisher>,
     clock: Box<dyn Fn() -> HostNow + Send + Sync>,
-}
-
-/// A stored service part (`control_principals.part`) read as a load reads
-/// it ([`parse_strict`], then the part's own strict reader through
-/// [`ControlState::from_json`]), of the pinned device list `list` (its
-/// account and hex genesis hash; without one, the list the part names):
-/// what it holds in force, or `None` for a part a load would refuse (one of
-/// another list included). For the read at a runtime's start
-/// (`Store::kept_at_start`), which has no device list open.
-pub(in crate::runtime) fn stored_standing(
-    principal: &str,
-    text: &str,
-    list: Option<(&str, &str)>,
-) -> Option<atem_client::control::Standing> {
-    let part = parse_strict(text.as_bytes(), MAX_PART_BYTES, Numbers::IntegersOnly).ok()?;
-    let (account, genesis) = match list {
-        Some((account, genesis)) => (account.to_owned(), genesis.to_owned()),
-        None => (
-            part.get("account_id")?.as_str()?.to_owned(),
-            part.get("genesis_hash")?.as_str()?.to_owned(),
-        ),
-    };
-    // The state's durable form (`ControlState::to_json`, `"v": 2`) around
-    // this one part.
-    let state = ControlState::from_json(&json!({
-        "v": 2,
-        "account_id": account,
-        "genesis_hash": genesis,
-        "principals": {principal: part},
-    }))
-    .ok()?;
-    Some(state.standing(principal))
 }
 
 impl FeedStore {
@@ -593,7 +559,7 @@ impl FeedStore {
         Self::kept_in_db(&store.db)
     }
 
-    pub(in crate::runtime) fn kept_in_db(db: &Connection) -> Result<bool> {
+    fn kept_in_db(db: &Connection) -> Result<bool> {
         Ok(db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='control_principals')",
             [],
@@ -601,7 +567,7 @@ impl FeedStore {
         )?)
     }
 
-    /// The store's acknowledgments (Task 36), with the control feeds on: its
+    /// The store's acknowledgments (Task 36): its
     /// table made if missing, the results it holds read.
     pub fn with_acks(mut self, store: &Store) -> Result<FeedStore> {
         self.mem.acks = Some(AckBook::load(&store.db)?);
@@ -657,10 +623,9 @@ impl FeedStore {
     /// The acks due on `link` at `D` = `now_d` ([`AckBook::due`]), as
     /// committed: under the claim of the identity the store is bound to and
     /// its device list's root, naming the link's Station's feed as this
-    /// store reads it and its cursor; host senders' entry results only with
-    /// `entries` (`host.senders` on). None without acknowledgments, an
+    /// store reads it and its cursor. None without acknowledgments, an
     /// identity or a feed read.
-    pub fn acks_due(&self, link: &StationLink, now_d: Option<u64>, entries: bool) -> Vec<DueAck> {
+    pub fn acks_due(&self, link: &StationLink, now_d: Option<u64>) -> Vec<DueAck> {
         let (Some(book), Some(identity), Some(origin)) = (
             self.mem.acks.as_ref(),
             self.identity.as_ref(),
@@ -684,7 +649,6 @@ impl FeedStore {
                 .map(|(feed_id, cursor)| (feed_id.as_str(), *cursor)),
             &claim,
             now_d,
-            entries,
         )
     }
 
@@ -835,9 +799,8 @@ impl FeedStore {
     }
 
     /// [`FeedStore::apply`] for a record `carrier` brought over a channel
-    /// (no position): its alerts are rate-limited per carrier. Channels
-    /// carry records only with `host.senders` (host principals' records:
-    /// `HostBridge::apply_carried_records`).
+    /// (no position): its alerts are rate-limited per carrier. Channels carry
+    /// host principals' records only (`HostBridge::apply_carried_records`).
     pub fn apply_carried(
         &mut self,
         tx: &FeedTx,
@@ -1179,16 +1142,6 @@ impl FeedStore {
     /// Records pending now (at most [`KEPT`]).
     pub fn pending_len(&self) -> usize {
         self.mem.pending.len()
-    }
-
-    /// Whether a service's record is pending now (one about a host
-    /// principal waits for host senders' effects, which an opted-out host
-    /// never applies).
-    pub fn services_pending(&self) -> bool {
-        self.mem
-            .pending
-            .iter()
-            .any(|p| !p.record.principal().is_host())
     }
 
     /// Tests: readings from `clock`.

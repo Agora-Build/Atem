@@ -47,7 +47,7 @@ impl Scope {
         if project_key.starts_with("local:") {
             return Err(Refusal::malformed("a local: project key has no scope"));
         }
-        if project_key.to_lowercase() != project_key {
+        if project_key.bytes().any(|b| b.is_ascii_uppercase()) {
             return Err(Refusal::malformed(
                 "a project key is the lowercase canonical key, never a label",
             ));

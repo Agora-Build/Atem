@@ -390,41 +390,6 @@ fn a_revoke_in_the_holds_pass_closes_the_channel_revoked() {
     hold_and_revoke_in_one_batch(true, false);
 }
 
-/// Hook off = main (review m2's rule for session-v1): with `host.delegated`
-/// off, a held service's records still reach its tasks, but nothing of
-/// session-v1 is fenced or refused for the hold: its `hello` is admitted,
-/// its `control_gen` unmoved.
-#[test]
-fn with_the_hook_off_a_hold_fences_nothing() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = fed_bot(&mut rig, root, &os, start);
-        feed(
-            &mut rig,
-            &s.log,
-            &[&bot_record(&s.log, ControlAction::Hold, 2)],
-        );
-        assert!(rig.bridge.start_view().standings[BOT].held);
-        // The hook removed: a restart's fresh engine, the feeds loaded again
-        // for the delegated rows.
-        rig.bridge.features = HostFeatures::default();
-        let effects = rig
-            .bridge
-            .r9_call(|r9, parts| r9.set_held_services(HashSet::new(), parts));
-        assert!(effects.is_empty());
-        rig.bridge.work.feeds = Feeds::Unloaded;
-        r9_link_up(&mut rig);
-        let before = rig.bridge.host.control_gen(BOT);
-        passes(&mut rig, 2);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        assert!(rig.bridge.r9.held_services().is_empty());
-        service_hello(&mut rig, &s.log, "bot-1", "svc-bot").unwrap();
-        assert_eq!(rig.bridge.host.control_gen(BOT), before);
-    });
-}
-
 /// The bot's prompt on the rig's session, accepted with the lease (its
 /// `acquire`) and held back from dispatch (`hold_dispatch`): its request id.
 fn hf_queued_prompt(

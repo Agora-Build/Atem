@@ -13,13 +13,9 @@
 //!   requires it (agreed with Astation 2026-11-16, no compatibility): it
 //!   becomes the key file's `current` key for the ceremony's trust
 //!   generation.
-//! - **Behind `host.senders` or `host.native_mail`**
-//!   (`HostFeatures::host_key`: the `[host_senders]` opt-in, the
-//!   `[delegated]` opt-in, which brings `host.native_mail`, or the
-//!   debug-only hook; designs/offline-tasks.md §3.1): everything else (a
-//!   key made at a start, `host_enc_key_get`, `host_enc_key_new`, the
-//!   stamp, following the list, the receiver). With both off none of it
-//!   runs: both ops keep their refusal.
+//! - **In the runtime**: everything else (a key made at a start,
+//!   `host_enc_key_get`, `host_enc_key_new`, the stamp, following the list,
+//!   the receiver).
 //!
 //! ```text
 //! <profile>/pairing/host_enc_key        {"v":2,"host_trust_gen":N,
@@ -53,22 +49,19 @@
 //!     the ceremony's new `host_channel_key` (`enc_sig`), its id recorded
 //!     before the reveal carries it, and kept with the device list's pin as
 //!     the `current` key (in every build);
-//!   - with `host.senders` or `host.native_mail` on (the opt-ins, or the
-//!     debug hook), made at a runtime start (or a reopen of the list) on
-//!     a pinned host that holds none for its generation (pinned before the
-//!     ceremony carried a key, or its key file lost or moved aside since).
-//!     One of an earlier generation is replaced then; one that can't be
-//!     read is left as it is (the ops answer `busy`, and the start says
-//!     why).
+//!   - else made at a runtime start (or a reopen of the list) on a pinned host
+//!     that holds none for its generation (pinned before the ceremony carried
+//!     a key, or its key file lost or moved aside since). One of an earlier
+//!     generation is replaced then; one that can't be read is left as it is
+//!     (the ops answer `busy`, and the start says why).
 //!
 //!   Later keys of the generation come from `host_enc_key_new` (the
-//!   routine rotation, below), and with `host.senders` or
-//!   `host.native_mail` on from `ensure` too, after a
-//!   lost key file. A pin replaces both files with its
-//!   ceremony's; a pin taken back removes the key and keeps the record (the
-//!   reveal handed the key's id out); `atem unpair` deletes both. One left
-//!   without the list (by a build that doesn't know them, or an aborted
-//!   ceremony's record) grants nothing and is no device-list leftover.
+//!   routine rotation, below), and from `ensure` too, after a lost key file. A
+//!   pin replaces both files with its ceremony's; a pin taken back removes the
+//!   key and keeps the record (the reveal handed the key's id out); `atem
+//!   unpair` deletes both. One left without the list (by a build that doesn't
+//!   know them, or an aborted ceremony's record) grants nothing and is no
+//!   device-list leftover.
 //! - **The slots follow the committed list, entry by entry** (fix round 1,
 //!   ruling R61). `current` is the list's current key when the host holds
 //!   it, else the key the host offers (one no entry has set yet);
@@ -1103,11 +1096,12 @@ thread_local! {
 /// The caller holds `trust_gen.lock`, under the pairing the ceremony runs
 /// in. A ceremony over a device list that is still pinned (only when the
 /// verification state was lost while the list stayed: a re-verify on the
-/// live link) replaces the live generation's record too; with the hook on,
-/// a reconcile at the old generation can rebuild that record until the pin
-/// adds the revealed id again. That is within the accepted residual for a
-/// record of another generation, and no behaviour here changes for it. Nothing else is written: the key file only at the pin. `Err`: why
-/// (the ceremony aborts before the reveal).
+/// live link) replaces the live generation's record too; a reconcile at the
+/// old generation can rebuild that record until the pin adds the revealed id
+/// again. That is within the accepted residual for a record of another
+/// generation, and no behaviour here changes for it. Nothing else is written:
+/// the key file only at the pin. `Err`: why (the ceremony aborts before the
+/// reveal).
 pub fn make_for_ceremony_locked(
     pairing: &PairingPaths,
     vouch: &Vouch<'_>,
@@ -1179,14 +1173,12 @@ pub(crate) fn keep_at_pin(store: &mut Store, key: &CeremonyKey) -> Result<Vec<St
     Ok(lines)
 }
 
-/// At a runtime start, or a reopen of the pinned device list, with
-/// `host.senders` or `host.native_mail` on (`HostFeatures::host_key`): the
-/// host's key for its trust generation
-/// `generation`, made when it holds none (or one of an earlier generation),
-/// and the ids of the keys it holds in the record (a lost record rebuilt).
-/// Under `trust_gen.lock`, and only while the list is still pinned (an
-/// `atem unpair` racing it leaves no key behind). What happened, as
-/// runtime.log lines.
+/// At a runtime start, or a reopen of the pinned device list: the host's key
+/// for its trust generation `generation`, made when it holds none (or one of
+/// an earlier generation), and the ids of the keys it holds in the record (a
+/// lost record rebuilt). Under `trust_gen.lock`, and only while the list is
+/// still pinned (an `atem unpair` racing it leaves no key behind). What
+/// happened, as runtime.log lines.
 pub fn ensure(
     pairing: &PairingPaths,
     journal_dir: &std::path::Path,
@@ -1951,10 +1943,9 @@ pub(crate) fn recipient_with(
 /// name) shows the end on `D` only, as such. A reboot since the stamp, or
 /// the counter below it, says it goes at the next check. `None` without a
 /// key file (whichever build made it). `atem status` shows it only while the
-/// running runtime reports the key's machinery on (`host.senders` or
-/// `host.native_mail`: the opt-ins, or the debug hook): only then does a
-/// runtime reconcile the file with the list, so otherwise it could name a
-/// key the list has voided.
+/// running runtime reports its list pinned: only then does a runtime reconcile
+/// the file with the list, so otherwise it could name a key the list has
+/// voided.
 pub fn status_text(
     pairing: &PairingPaths,
     now: impl FnOnce() -> Option<(BootAt, u64)>,

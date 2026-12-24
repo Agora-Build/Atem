@@ -1,8 +1,6 @@
 //! The receiving host's native mailbox in its host-work store
 //! (designs/offline-tasks.md §3.2, §1.8, §1.9; host-work-v1 §11.5, "Native
-//! envelopes"), behind `host.native_mail` (with `host.delegated`, in the on
-//! mode): its tables are made only then ([`prepare`]), so a store of a host
-//! without it has none.
+//! envelopes").
 //!
 //! Its tables are host senders' mailbox's shape ([`super::mailbox_store`])
 //! under a `native_mailbox_` prefix, each row's sender a native's

@@ -1,5 +1,4 @@
-//! Owner alerts and the capacity limits on unknown outcomes (feature
-//! `host.alerts`; design I.4.6, host-work-v1 §11.3 and §11.6 "Unknown
+//! Owner alerts and the capacity limits on unknown outcomes (design I.4.6, host-work-v1 §11.3 and §11.6 "Unknown
 //! outcomes", "Capacity").
 //!
 //! An alert is the host's record that a delegated sender's task became
@@ -8,7 +7,7 @@
 //! - **Raised** when the task becomes `outcome_unknown`, in the
 //!   transaction that writes that state ([`Store::save_work`] calls
 //!   [`Store::track_alert`]), so it is durable before anything shows it
-//!   (`alert_list`, and its push hints). A task reaches
+//!   (`atem task list --unknown`). A task reaches
 //!   `outcome_unknown` once: no task gets a second alert. A v1 task
 //!   (`local`, a browser grant, a service no feed covers) never gets one.
 //! - **Kept past the deadline.** A delegated task of unknown outcome doesn't
@@ -20,27 +19,20 @@
 //!   `awaiting_result`; any other write that takes the task out of
 //!   `outcome_unknown` ends it too, in the same transaction. An ended alert
 //!   is kept (its row and sequence number), never listed again.
-//! - **Listed** for native members holding `control` (`alert_list`,
-//!   [`Store::alert_page`]) in the host's order, by `seq`.
+//! - **Listed** for the owner (`atem task list --unknown`) in the host's
+//!   order, by `seq`.
 //! - **Counted** ([`Store::unresolved`]) for the limits: at [`NOTE_AT`]
 //!   unresolved on the host a new alert's reason says so; at
 //!   [`PER_SENDER`] from one sender, or [`PER_HOST`] on the host, a remote
 //!   sender's request that would make a new task is refused `busy`, `too
 //!   many unresolved outcomes` ([`Store::over_capacity`]); `local` never is.
-//! - **Hinted** (session-v1 R9.9, `host.alerts` only): an alert raised in
-//!   this run of the store is handed to the push hints once its row is
-//!   committed, and one that ended stops its hints
-//!   ([`Store::alert_changes`], read by the bridge's pass only after a
-//!   raise or an end, [`HintWatch`]).
 use crate::runtime::delegated::details;
 use crate::runtime::host_work::{Store, WorkRecord};
 use crate::session_protocol::membership::host_now;
-use crate::session_protocol::r9::HostWorkError;
 use anyhow::{Result, bail};
-use atem_client::session::alerts::{Alert, AlertKind, MAX_REASON_BYTES, page, valid_reason};
+use atem_client::session::alerts::{Alert, AlertKind, MAX_REASON_BYTES, valid_reason};
 use atem_client::session::host_work::WorkState;
-use rusqlite::{Connection, OptionalExtension, params};
-use std::cell::Cell;
+use rusqlite::{Connection, params};
 use std::collections::BTreeMap;
 
 /// At this many unresolved outcomes on the host, a new alert's reason says
@@ -52,10 +44,6 @@ pub const PER_SENDER: u32 = 64;
 /// At this many unresolved outcomes on the host, every remote sender's
 /// requests that would make a new task are refused.
 pub const PER_HOST: u32 = 256;
-/// The `detail` of `alert_list`'s `stale_target` for an `after` the host
-/// has no alert for (host-work-v1 §11.3, "An unknown cursor").
-pub use details::UNKNOWN_ALERT;
-
 /// The alerts' tables, made when the store opens (additive: a database of
 /// an earlier build gets them, empty).
 pub(crate) const SCHEMA: &str = "
@@ -77,80 +65,6 @@ const UNRESOLVED_BY_SENDER: &str =
 /// The unresolved alerts, in the host's order.
 const UNRESOLVED_ALERTS: &str = "SELECT alert_id,seq,session_id,task_id,sender,reason,created_ms
     FROM alerts WHERE ended_ms IS NULL ORDER BY seq";
-
-/// The unresolved alerts raised after a `seq`, in the host's order (the
-/// partial index `alerts_unresolved`).
-const UNRESOLVED_AFTER: &str = "SELECT alert_id,seq,session_id,task_id,sender,reason,created_ms
-    FROM alerts WHERE ended_ms IS NULL AND seq > ?1 ORDER BY seq";
-/// Whether an alert is still unresolved (its primary key).
-const STILL_UNRESOLVED: &str =
-    "SELECT EXISTS(SELECT 1 FROM alerts WHERE alert_id=?1 AND ended_ms IS NULL)";
-
-/// What the alerts' push hints (session-v1 R9.9) still have to
-/// look at, in memory for one run of the store: an alert raised in it is
-/// handed to the hints once its row is committed (durable before
-/// visible), and one that ended stops its hints. Alerts raised before the
-/// store opened get no hint: a broker restart ends the resends, as it ends
-/// the approvals' (R9.9), and `alert_list` still lists them. Nothing is
-/// read while nothing was raised or ended, so an idle pass costs no query.
-#[derive(Debug, Default)]
-pub struct HintWatch {
-    /// An alert was raised or ended since the last look (perhaps in a
-    /// transaction that rolled back: the look reads committed rows only).
-    changed: Cell<bool>,
-    /// Alerts up to this `seq` were looked at: the counter when the store
-    /// opened, then at each look.
-    through: Cell<u64>,
-}
-
-impl HintWatch {
-    /// The watch of a store just opened: alerts raised from now on.
-    pub(crate) fn open(db: &Connection) -> Result<Self> {
-        let through: Option<u64> = db
-            .query_row("SELECT seq FROM alert_seq WHERE id=1", [], |r| r.get(0))
-            .optional()?;
-        Ok(Self {
-            changed: Cell::new(false),
-            through: Cell::new(through.unwrap_or(0)),
-        })
-    }
-}
-
-/// What changed for the alerts' push hints since the last look.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct AlertChanges {
-    /// Alerts raised since, still unresolved, in the host's order.
-    pub raised: Vec<Alert>,
-    /// Of the alerts whose hints are tracked, those no longer unresolved.
-    pub ended: Vec<String>,
-}
-
-/// Why [`Store::alert_page`] gives no page.
-#[derive(Debug)]
-pub enum PageRefused {
-    /// An `after` the host has no unresolved alert for (it ended, or never
-    /// was): `stale_target`, [`UNKNOWN_ALERT`].
-    StaleCursor,
-    /// A limit outside `1..=MAX_PAGE` (the host's own fault: the request
-    /// has no limit): `invalid_request`.
-    InvalidLimit,
-    /// The store couldn't be read: `busy`.
-    Store,
-}
-
-impl PageRefused {
-    /// The error `alert_list` answers it with (host-work-v1 §7, §11.3).
-    pub fn error(&self) -> HostWorkError {
-        match self {
-            PageRefused::StaleCursor => HostWorkError {
-                code: "stale_target",
-                detail: Some(UNKNOWN_ALERT.into()),
-            },
-            PageRefused::InvalidLimit => "invalid_request".into(),
-            PageRefused::Store => "busy".into(),
-        }
-    }
-}
 
 impl Store {
     /// The alert of the delegated task `task`, which just became
@@ -196,7 +110,6 @@ impl Store {
         if !checked.valid() {
             bail!("task {}: no valid alert for it", task.task.task_id);
         }
-        self.hints.changed.set(true);
         tx.execute(
             "INSERT INTO alerts(alert_id,seq,task_id,session_id,sender,reason,created_ms)
             VALUES(?1,?2,?3,?4,?5,?6,?7)",
@@ -221,58 +134,7 @@ impl Store {
             "UPDATE alerts SET ended_ms=?2 WHERE task_id=?1 AND ended_ms IS NULL",
             params![task_id, host_now().wall_ms],
         )? == 1;
-        if ended {
-            self.hints.changed.set(true);
-        }
         Ok(ended)
-    }
-
-    /// What the alerts' push hints have to know since the last look
-    /// ([`HintWatch`]): the alerts raised since, still unresolved, and which
-    /// of `tracked` (the alerts whose hints wait for the relay) ended.
-    /// Nothing is read unless an alert was raised or ended since. Committed
-    /// rows only: a raise in a transaction that rolled back shows nothing.
-    /// After a failed read the next look tries again.
-    pub fn alert_changes(&self, tracked: &[String]) -> Result<AlertChanges> {
-        if !self.hints.changed.get() {
-            return Ok(AlertChanges::default());
-        }
-        let host_id = self.bound()?.map(|h| h.atem_device_id).unwrap_or_default();
-        let counter: u64 = self
-            .db
-            .query_row("SELECT seq FROM alert_seq WHERE id=1", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or(0);
-        let mut q = self.db.prepare(UNRESOLVED_AFTER)?;
-        let raised = q
-            .query_map([self.hints.through.get()], |r| {
-                Ok(Alert {
-                    alert_id: r.get(0)?,
-                    seq: r.get(1)?,
-                    kind: AlertKind::OutcomeUnknown,
-                    host_id: host_id.clone(),
-                    session_id: r.get(2)?,
-                    task_id: r.get(3)?,
-                    sender: r.get(4)?,
-                    reason: r.get(5)?,
-                    created_at: r.get(6)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut ended = Vec::new();
-        for id in tracked {
-            let live: bool = self.db.query_row(STILL_UNRESOLVED, [id], |r| r.get(0))?;
-            if !live {
-                ended.push(id.clone());
-            }
-        }
-        let through = raised
-            .iter()
-            .map(|a| a.seq)
-            .fold(counter.max(self.hints.through.get()), u64::max);
-        self.hints.through.set(through);
-        self.hints.changed.set(false);
-        Ok(AlertChanges { raised, ended })
     }
 
     /// Keeps the alert of the task `record` in step with the record being
@@ -300,24 +162,6 @@ impl Store {
             self.raise_alert(db, record, alert_reason(&record.status.detail))?;
         }
         Ok(())
-    }
-
-    /// `alert_list`'s page (host-work-v1 §11.3): the unresolved alerts
-    /// after `after`, at most `limit` in the host's order (by `seq`, never
-    /// `created_at`), and whether more follow, as the shared core's
-    /// reference ([`atem_client::session::alerts::page`]) makes it. Read
-    /// only. Refused: an `after` the host has no unresolved alert for
-    /// ([`PageRefused::StaleCursor`]), and a `limit` outside
-    /// `1..=MAX_PAGE`.
-    pub fn alert_page(
-        &self,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<(Vec<Alert>, bool), PageRefused> {
-        let alerts = self.unresolved_alerts().map_err(|_| PageRefused::Store)?;
-        page(&alerts, after, limit)
-            .map_err(|_| PageRefused::InvalidLimit)?
-            .ok_or(PageRefused::StaleCursor)
     }
 
     /// The unresolved alerts, in the host's order.
@@ -409,7 +253,6 @@ pub fn reason_with_note(reason: &str, unresolved: u32) -> String {
 mod tests {
     use super::*;
     use crate::runtime::delegated::{Admission, DelegatedSender};
-    use atem_client::session::alerts::MAX_PAGE;
     use atem_client::session::host_work::{WorkStatus, WorkTask, digest};
     use atem_client::session::wire::Target;
 
@@ -576,29 +419,12 @@ mod tests {
         assert!(reasons.iter().all(|r| valid_reason(r)), "{reasons:?}");
     }
 
-    /// PR 7 review m2: `alert_page`'s limit is 1 to 64 (`MAX_PAGE`); 0 and
-    /// 65 are refused `invalid_request`, whatever the store holds.
-    #[test]
-    fn alert_page_takes_a_limit_of_1_to_64() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        unknown(&store, "member:dev-phone", details::AGENT_EXITED);
-        for limit in [1, MAX_PAGE] {
-            let (alerts, more) = store.alert_page(None, limit).unwrap();
-            assert_eq!((alerts.len(), more), (1, false), "{limit}");
-        }
-        for limit in [0, MAX_PAGE + 1] {
-            let refused = store.alert_page(None, limit).unwrap_err();
-            assert_eq!(refused.error().code, "invalid_request", "{limit}");
-        }
-    }
-
     /// Durable before visible (host-work-v1 §11.6; the plan's constraints):
     /// an alert is written in the transaction that makes its task
     /// `outcome_unknown`, and ended in the one that moves it on, so a
     /// failure of either leaves the task as it was. A task saved again in
     /// the same state keeps its one alert, and only a delegated task has
-    /// one. The queries the passes and `alert_list` make read the
+    /// one. The queries the passes and `atem task list` make read the
     /// unresolved alerts through their own indexes, never the ended ones,
     /// which are kept for good.
     #[test]

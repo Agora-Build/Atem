@@ -1,14 +1,13 @@
 //! (`impl HostBridge`) Admission of host senders' mail on the receiving host
 //! (the delegated host-work design II.4.2 step 7, II.4.4, II.6, II.7;
-//! host-work-v1 §11.5, "On the receiving host"), with `host.senders` on (the
-//! `[host_senders]` opt-in, or the debug-only hook). Each pass while hosting
-//! runs, gate open or not (an inbox row holds its own sender's task starts,
-//! so admission never waits for the gate): every inbox row the mailbox
-//! committed becomes a decision in its own `BEGIN IMMEDIATE` transaction of
-//! the host-work store, with the row's removal and the status owed to its
-//! sender enqueued in the put engine (`outbox::enqueue`, until stored).
-//! Nothing reaches an agent, and nothing is put, before that commits. Its
-//! store is [`admit`].
+//! host-work-v1 §11.5, "On the receiving host"). Each pass while hosting runs,
+//! gate open or not (an inbox row holds its own sender's task starts, so
+//! admission never waits for the gate): every inbox row the mailbox committed
+//! becomes a decision in its own `BEGIN IMMEDIATE` transaction of the
+//! host-work store, with the row's removal and the status owed to its sender
+//! enqueued in the put engine (`outbox::enqueue`, until stored). Nothing
+//! reaches an agent, and nothing is put, before that commits. Its store is
+//! [`admit`].
 //!
 //! - **A request**: deduplicated against this host's own permanent records
 //!   (a message record, a recorded whole refusal: never only the mailbox's
@@ -334,13 +333,13 @@ impl HostBridge {
         })
     }
 
-    /// Each pass while hosting runs, with `host.senders` on (and the
-    /// store this identity's, its tables made): the refusals to report,
+    /// Each pass while hosting runs (and the store
+    /// this identity's, its tables made): the refusals to report,
     /// then every inbox row decided (the module docs). The senders whose
     /// task starts the inbox holds follow it as it now stands. Debug
     /// builds: held while a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_mail(&mut self, cx: &mut Cx) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {
@@ -581,11 +580,11 @@ impl HostBridge {
     /// trigger), each sealed with its message's current state and enqueued,
     /// the mark cleared, in one transaction; at most
     /// [`STATUSES_PER_PASS`] a pass; then the whole refusals a resend asked
-    /// again. With `host.senders` on, while hosting runs or is paused (a
+    /// again. While hosting runs or is paused (a
     /// device-list entry's effects change tasks then too). Kept owed while
     /// this host can't sign.
     pub(super) fn mail_statuses(&mut self) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {

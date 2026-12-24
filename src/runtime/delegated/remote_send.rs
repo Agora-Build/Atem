@@ -1,7 +1,6 @@
 //! The sending host's delivery rows (the delegated host-work design
-//! II.4.4, "Outbox and resends"; collaboration §7), behind the debug-only
-//! hook's `host.senders`: one row per (envelope, target host), the first
-//! user of the put engine ([`super::outbox`]).
+//! II.4.4, "Outbox and resends"; collaboration §7): one row per (envelope,
+//! target host), the first user of the put engine ([`super::outbox`]).
 //!
 //! - **States:** `publishing` → `ready` → `sent` → `accepted` | `refused`
 //!   | `expired`; and `skipped`, a host a `project:` fan-out planned but
@@ -52,8 +51,7 @@ use atem_client::session::messages::{Destination, Message, Recipient};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-/// The rows' table and the triggers that move them (made by [`prepare`],
-/// only with `host.senders`).
+/// The rows' table and the triggers that move them (made by [`prepare`]).
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS remote_deliveries (
         object_id TEXT NOT NULL, host_id TEXT NOT NULL, host_trust_gen INTEGER NOT NULL,
@@ -306,34 +304,6 @@ pub fn skipped(db: &rusqlite::Connection, message_id: &str) -> Result<Vec<String
         ))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// The rows of `local` to `part`'s hosts not sealed yet, refused with
-/// `why`, in the accepting transaction `tx` (nothing is sealed).
-pub fn refuse_unsealed(
-    tx: &Transaction,
-    local: &Message,
-    part: &RemotePart,
-    why: &str,
-) -> Result<()> {
-    let id = &local.message_id;
-    for r in &part.recipients {
-        if !sealed_before(tx, id, &r.host.atem_device_id)? {
-            upsert(
-                tx,
-                id,
-                "request",
-                id,
-                r,
-                None,
-                None,
-                "refused",
-                why,
-                local.created_at,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether the row of `object_id` to `host_id` is past `publishing`.

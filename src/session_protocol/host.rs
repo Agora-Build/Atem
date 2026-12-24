@@ -106,35 +106,31 @@
 //! that exact process only, else `stale_target`), dispatched to the runtime
 //! like other work.
 //!
-//! Delegated host work (session-v1 R9.14; only with the runtime's
-//! `host.delegated`: the `[delegated]` or `[host_senders]` opt-in, or the
-//! debug-only hook): the host-local `host-work` principal has one
-//! internal attachment, connected and welcomed by the runtime (`welcome_r9`;
-//! a `hello` on it is `unauthorized`) with `view` and `control`. It is no
-//! remote principal and is never fenced: its `control_gen` stays 1 through
-//! device-list fences, freezes and faults. It submits only through
-//! `submit_host_work`, whose provenance (`task_id`, `sender`) is recorded
-//! with `accepted` and carried by the request's receipts; no other receipt
-//! has one. It renews and releases its own leases (`renew`, `release`).
-//! Its requests become `executing` only after host-work's start check
-//! (`StartCheck`, `set_start_check`; none installed: never), asked in that
-//! same step; refused, they are `rejected` (`withdrawn by the host`) before
-//! any effect. Host-work may withdraw its own request (`withdraw`): an
-//! `accepted` one is rejected so, one not in the journal goes on the
-//! refusal list with that detail (a late submit gets that receipt, the
-//! restart records it; with the list full, a submit of it is `busy` in this
-//! run), an `executing` one is reported started, and an id recorded under
-//! another submitter is left alone. A
-//! `request_id` recorded under another submitter, where either is the
-//! `host-work` principal, is `request_id_reused` even with every immutable
-//! value equal (R9.14 items 3, 4, 7). Host-work interrupts its executing
-//! attempt's turn with the host's own authority (`host_interrupt`, item 5):
-//! the turn check first, then the input epoch and the revocation of
-//! another controller's lease (`revoked`), then the write; receipt-less,
-//! like local input. While the intent stays pending only the revocation
-//! repeats (`host_interrupt_revoke_lease`). The chat's half of the turn
-//! check is the runtime's, passed in as the request whose turn the chat
-//! shows running.
+//! Delegated host work (session-v1 R9.14): the host-local `host-work`
+//! principal has one internal attachment, connected and welcomed by the
+//! runtime (`welcome_r9`; a `hello` on it is `unauthorized`) with `view` and
+//! `control`. It is no remote principal and is never fenced: its `control_gen`
+//! stays 1 through device-list fences, freezes and faults. It submits only
+//! through `submit_host_work`, whose provenance (`task_id`, `sender`) is
+//! recorded with `accepted` and carried by the request's receipts; no other
+//! receipt has one. It renews and releases its own leases (`renew`,
+//! `release`). Its requests become `executing` only after host-work's start
+//! check (`StartCheck`, `set_start_check`; none installed: never), asked in
+//! that same step; refused, they are `rejected` (`withdrawn by the host`)
+//! before any effect. Host-work may withdraw its own request (`withdraw`): an
+//! `accepted` one is rejected so, one not in the journal goes on the refusal
+//! list with that detail (a late submit gets that receipt, the restart records
+//! it; with the list full, a submit of it is `busy` in this run), an
+//! `executing` one is reported started, and an id recorded under another
+//! submitter is left alone. A `request_id` recorded under another submitter,
+//! where either is the `host-work` principal, is `request_id_reused` even with
+//! every immutable value equal (R9.14 items 3, 4, 7). Host-work interrupts its
+//! executing attempt's turn with the host's own authority (`host_interrupt`,
+//! item 5): the turn check first, then the input epoch and the revocation of
+//! another controller's lease (`revoked`), then the write; receipt-less, like
+//! local input. While the intent stays pending only the revocation repeats
+//! (`host_interrupt_revoke_lease`). The chat's half of the turn check is the
+//! runtime's, passed in as the request whose turn the chat shows running.
 
 use super::canonical::{self, MAX_SAFE_INTEGER};
 pub use super::journal::Provenance;
@@ -2565,7 +2561,8 @@ impl<J: Journal> SessionHost<J> {
     ///   `RECONCILE_MS` (`outcome could not be established`): the turn may
     ///   still run, but no turn state proves it current, and the interrupt
     ///   writes no blind Esc, so an intent can't be delivered; the owner
-    ///   learns of it through the `outcome_unknown` alert (host.alerts).
+    ///   learns of it from the host's unresolved alerts (`atem task list
+    ///   --unknown`).
     ///
     /// Until the adopted chat arrives the receipt stays `executing` and the
     /// interrupt's turn check refuses (`NotCurrentTurn`, no turn state):

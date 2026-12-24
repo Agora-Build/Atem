@@ -99,6 +99,7 @@ impl Env {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.run)
             // Never reach a real Astation from a test.
             .env("ASTATION_WS", "ws://127.0.0.1:1/ws")

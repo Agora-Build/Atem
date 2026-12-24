@@ -1,8 +1,6 @@
 //! The receiving host's mailbox in its host-work store (host-work-v1 §11.5,
 //! "The mailbox calls", rules 4, 5 and 7, and the receiver's verdicts; the
-//! delegated host-work design II.4.2, II.4.3), behind `host.senders` (the
-//! `[host_senders]` opt-in, or the debug-only hook): its tables are made
-//! only then ([`prepare`]), so a store of a host without it is main's.
+//! delegated host-work design II.4.2, II.4.3).
 //!
 //! - **The cursor** (`mailbox_cursor`, one row): the mailbox read, its
 //!   last position processed and the furthest one ever read in it
@@ -279,9 +277,8 @@ pub(crate) trait Judge {
     ) -> Result<Option<Decision>>;
 }
 
-/// The mailbox's tables, made by [`prepare`] (only with `host.senders`).
-/// Additive, as every host-work table. `mailbox_kept` is the refusals'
-/// kept bytes, kept by triggers.
+/// The mailbox's tables, made by [`prepare`]. Additive, as every host-work
+/// table. `mailbox_kept` is the refusals' kept bytes, kept by triggers.
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_cursor (
         one INTEGER PRIMARY KEY CHECK (one = 1), identity TEXT NOT NULL,

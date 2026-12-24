@@ -419,8 +419,7 @@ fn the_result_prompts_last_line_completes_a_remote_task_with_its_reply() {
 
 /// A stop that can't be sealed now (B no longer a current host at its
 /// generation) is refused with why, nothing kept; one past its message's
-/// expiry too. With host senders off, a remote task id is no task here
-/// (stage 1's answer).
+/// expiry too.
 #[test]
 fn a_stop_that_cant_go_is_refused_with_why() {
     local_test(async |root| {
@@ -455,14 +454,6 @@ fn a_stop_that_cant_go_is_refused_with_why() {
             "host host-b is no longer a current host at trust generation 1"
         );
         assert!(rs_rows(&rig, &m).is_empty());
-        rig.bridge.features.senders = false;
-        assert_eq!(
-            rig.bridge
-                .collab_cancel(None, &task)
-                .unwrap_err()
-                .to_string(),
-            "no local collaboration task"
-        );
     });
 }
 

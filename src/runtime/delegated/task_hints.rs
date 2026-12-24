@@ -196,10 +196,4 @@ impl Store {
         }
         Ok(facts)
     }
-
-    /// Forgets what is owed (`host.task_hints` off: nothing is hinted, and
-    /// nothing waits for it).
-    pub fn drop_task_hints(&self) {
-        self.task_hints.owed.borrow_mut().clear();
-    }
 }

@@ -392,7 +392,7 @@ fn a_held_services_hello_refusals_come_in_their_order() {
     let mut rig = Rig::new();
     rig.link_up();
     hold(&mut rig, &[BOT]);
-    rig.engine.start_services_unchecked(true);
+    rig.engine.start_services_unchecked();
     rig.connect("bot-1", bot());
     assert_eq!(
         rig.refused("bot-1"),

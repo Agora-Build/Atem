@@ -141,7 +141,6 @@ fn publication_refused(detail: &str) -> bool {
             | collab_context::VAULT_CREDENTIAL
             | crate::memory::project_directory::NOT_CONTEXT
     ) || collab::TASK_PROBLEMS.contains(&detail)
-        || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
 }
@@ -870,8 +869,8 @@ impl HostBridge {
     /// Inside a session only the task's sending session may; from outside
     /// any session, the owner. A remote sender completes its tasks with
     /// `work_complete`. A task on another host this host's message reached
-    /// (host senders, with `host.senders` on) gets a sealed `complete`
-    /// ([`HostBridge::remote_stop`]): `Some(its host)`.
+    /// (host senders) gets a sealed `complete` ([`HostBridge::remote_stop`]):
+    /// `Some(its host)`.
     pub fn collab_complete(
         &mut self,
         caller: Option<&SessionId>,
@@ -1618,7 +1617,7 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
-        // Other hosts (host senders, with `host.senders` on).
+        // Other hosts (host senders).
         let remote = self.remote_plan(atem_id, &request.to)?;
         // One budget of 32 across the local part and the other hosts'; a
         // send to other hosts only has no local part.

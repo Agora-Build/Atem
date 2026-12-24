@@ -251,9 +251,6 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
-    /// `host.senders` is on (the opt-in, or the debug-only hook): a host sender's tasks
-    /// may start only then; off, they wait (their stops aren't read).
-    pub senders: bool,
     /// Host-work's applied device-list `seq` (design II.3.1) with the
     /// genesis of the list it counts in, as host senders' pass last wrote
     /// or read it (`host_senders_pass`): a host sender's task starts only
@@ -291,7 +288,6 @@ impl StartView {
             fetch: None,
             scopes: ScopeHashes::default(),
             host_id: host_id.to_string(),
-            senders: false,
             host_applied: None,
             now_d_ms: None,
             now_boot: None,
@@ -453,17 +449,15 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
 /// 4. the grant (3): that entry's projects still list both hosts with
 ///    `message`, `notify` and `prompt` ([`host_sender_permits`]): else
 ///    `Narrowed`;
-/// 5. the deadline, then the waits: the journal halted, a control state
-///    that doesn't read, `host.senders` off (its stops aren't read then, so
-///    it waits as for a closed gate), a deferred entry, the host's own
-///    Station's gate (II.5: its feed and device-list parts, and the
-///    mailbox's with none of its own inbox rows waiting for admission;
-///    another sender's rows don't hold it), and last host-work's effects
-///    of the device list's entries not yet written up to its head
-///    ([`StartView::host_effects_at`]): `EffectsPending`, `device list
-///    update pending` (an attempt withdrawn for it at `executing` isn't
-///    counted), so no start crosses a stop an entry has and the head
-///    doesn't show (a narrowing restored by a later entry, per entry).
+/// 5. the deadline, then the waits: the journal halted, a control state that
+///    doesn't read, a deferred entry, the host's own Station's gate (II.5: its
+///    feed and device-list parts, and the mailbox's with none of its own inbox
+///    rows waiting for admission; another sender's rows don't hold it), and
+///    last host-work's effects of the device list's entries not yet written up
+///    to its head ([`StartView::host_effects_at`]): `EffectsPending`, `device
+///    list update pending` (an attempt withdrawn for it at `executing` isn't
+///    counted), so no start crosses a stop an entry has and the head doesn't
+///    show (a narrowing restored by a later entry, per entry).
 ///
 /// A record that names a host sender without its grant can't be checked:
 /// `Narrowed` (fail closed).
@@ -501,14 +495,6 @@ fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> 
     )?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
-    }
-    if !view.senders {
-        // `host.senders` off: its device-list effects and records aren't
-        // carried out, so it waits, never runs (fail closed).
-        if view.halted {
-            return Err(Event::Halted);
-        }
-        return Err(Event::GateClosed);
     }
     // Its stops are the device list's and interrupts: never held, never
     // covered (no control record holds a host principal, host-work-v1

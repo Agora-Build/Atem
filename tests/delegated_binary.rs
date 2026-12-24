@@ -1,6 +1,5 @@
 //! Delegated host work in the real runtime (the delegated host-work design,
-//! Part I; VII.A; host-work-v1 §11.6): the debug hook turns `host.delegated`
-//! on (`ATEM_TEST_HOST_FEATURES`), and where a test needs a Station's
+//! Part I; VII.A; host-work-v1 §11.6): where a test needs a Station's
 //! revocation gate open or a service a feed covers, the fake Station
 //! (tests/support/station.rs) serves the host's own Station's control feed,
 //! its `cover` records included, and its heads: the host syncs it as it
@@ -74,17 +73,6 @@ struct Rig {
     station: Option<Arc<Mutex<FakeStation>>>,
     /// The thread serving it while it is online ([`Rig::station_online`]).
     pump: Mutex<Option<Pump>>,
-    /// The debug hook turns `host.delegated` on (`ATEM_TEST_HOST_FEATURES`);
-    /// off: a restart without it.
-    hook: bool,
-    /// With the hook, `host.alerts` too.
-    alerts: bool,
-    /// With the hook, `host.senders` too.
-    senders: bool,
-    /// With the hook, `host.native_mail` (which `host.delegated` brings,
-    /// designs/offline-tasks.md §3.1); off: `-host.native_mail`, the
-    /// behaviour before it.
-    native_mail: bool,
     /// Context snapshots from `<sandbox>/context` (`ATEM_TEST_CONTEXT_DIR`).
     context: bool,
 }
@@ -148,10 +136,6 @@ impl Rig {
             dump: false,
             station: None,
             pump: Mutex::new(None),
-            hook: true,
-            alerts: false,
-            senders: false,
-            native_mail: true,
             context: false,
         }
     }
@@ -254,19 +238,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if self.hook {
-            let mut features = String::from("host.delegated");
-            if self.alerts {
-                features.push_str(",host.alerts");
-            }
-            if self.senders {
-                features.push_str(",host.senders");
-            }
-            if !self.native_mail {
-                features.push_str(",-host.native_mail");
-            }
-            command.env("ATEM_TEST_HOST_FEATURES", features);
-        }
         if self.context {
             let context = self.sandbox.dir.path().join("context");
             std::fs::create_dir_all(&context).unwrap();
@@ -297,6 +268,7 @@ impl Rig {
             command
                 .arg("runtime")
                 .env("HOME", &self.sandbox.home)
+                .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &self.sandbox.run)
                 .env("PATH", "/usr/bin:/bin")
                 .env("ASTATION_WS", &self.astation.url)
@@ -417,7 +389,7 @@ fn reply(rig: &Rig, n: u32, text: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn sender_disconnects_and_later_reads_both_replies() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -490,7 +462,7 @@ fn sender_disconnects_and_later_reads_both_replies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_natives_task_needs_no_route() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -558,7 +530,7 @@ fn a_natives_task_needs_no_route() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     let mut rig = Rig::prepared(20 * MIN, false);
@@ -626,14 +598,14 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     }
 }
 
-/// VII.A test 11 (design I.1.3): with `host.delegated` on, a browser
-/// grant's task and a service no feed covers keep v1's lifecycle: no
-/// admission record, they wait for their sender's channel, and each fails
-/// at its sender's expiry (`sender's authorization expired`), never run.
+/// VII.A test 11 (design I.1.3): a browser grant's task and a service no feed
+/// covers keep v1's lifecycle: no admission record, they wait for their
+/// sender's channel, and each fails at its sender's expiry (`sender's
+/// authorization expired`), never run.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn browser_and_uncovered_service_keep_v1() {
     const EXPIRED: &str = "sender's authorization expired";
@@ -764,34 +736,33 @@ fn local_tasks(rig: &Rig) -> Vec<Value> {
 
 /// VII.A test 14 (design I.6.2 step 7, I.5.8; collaboration §10): a local
 /// task never waits for a gate. The phone's task waits `revocations not
-/// yet checked` (the phone gone, no Station: its gate closed) without
+/// yet checked` (the phone gone, its Station silent: its gate closed) without
 /// holding its session, and a local agent's task to that session runs past
 /// it and keeps stage 1's lifecycle: no admission record, `awaiting_result`
 /// after its turn, completed by its sender. The phone's never runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn local_tasks_never_wait_for_a_gate() {
     let mut rig = Rig::prepared(4 * HOUR, true);
-    // The state dump: where the host's channels show.
-    rig.dump = true;
-    // No native mailbox (`-host.native_mail`): a paired host's only link is
-    // the relay (the owner's decision of 2026-12-20), where with one a
-    // native's task waits for the Station's mailbox; without, the phone's
-    // caught-up channel alone opens its gate, as before it.
-    rig.native_mail = false;
+    rig.with_station();
+    rig.with_clock();
     rig.start();
     let mut r = Router::new(&rig.astation);
-    // No Station: services wait for the host's first read of its feed
-    // (ruling T35d, B). The phone, its channel caught up (I.5.8), launches
-    // the session and keeps it busy.
+    rig.station_online(false);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let launch = phone.session(&mut r, &rig);
     let busy = task(IDS, &launch, "GATE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
     in_turn(&rig, &busy["task_id"], "GATE_BUSY");
+    // The Station goes: a minute without its `heads` closes its gate.
+    drop(rig.pump.lock().unwrap().take());
+    rig.clock().advance(61_000);
+    within("the gate closed", || {
+        dumped(&rig)["station"]["feed"]["open"] == false
+    });
     let gated = task(IDS, &launch, "GATE_PHONE", HOUR);
     enqueue(&mut phone, &mut r, &gated);
     assert!(delegated(&rig, &gated["task_id"]));
@@ -896,7 +867,7 @@ fn receipt_becomes(rig: &Rig, rid: &str, field: &str, value: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_freeze_at_the_start_fails_the_attempt() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1005,7 +976,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn clock_set_back_never_runs_an_expired_task() {
     const EXPIRED: &str = "expired before submission";
@@ -1156,7 +1127,7 @@ fn alerted(rig: &Rig, tid: &Value) -> bool {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn sigkill_at_each_crash_point() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1649,7 +1620,7 @@ fn removal_by_the_pending(log: &TestLog) -> Value {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1726,7 +1697,7 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     let mut rig = Rig::prepared(48 * HOUR, false);
@@ -1745,7 +1716,10 @@ fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     support::station::serve_until_verified(
         rig.station.as_ref().unwrap(),
         link,
-        &[support::station::HOST_NATIVE_MAIL],
+        &[
+            support::station::HOST_SENDERS,
+            support::station::HOST_NATIVE_MAIL,
+        ],
     );
     // The Mac launches the session (services wait for the host's first
     // complete read of its feed, ruling T35d, B), and its channel goes: a
@@ -1867,7 +1841,7 @@ fn owner(rig: &Rig, args: &[&str]) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn task_resolve_refused_inside_an_agent_session() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1930,14 +1904,14 @@ fn task_resolve_refused_inside_an_agent_session() {
 /// ruling T23a, through the CLI and the real runtime: two of the phone's
 /// tasks run on two sessions and their agents exit, so both outcomes are
 /// unknown. The owner lists them and resolves one `failed` (the default
-/// detail). The runtime restarts without the hook: the other is still
+/// detail). The runtime restarts: the other is still
 /// listed and the owner resolves it `done` with a vault entry, taken as a
 /// reply's context is (encryption on, read back). Each is stored resolved
 /// by `local`; nothing is left unresolved.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
 )]
 fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
     use sha2::{Digest, Sha256};
@@ -2002,10 +1976,9 @@ fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
         ),
         "{failed}"
     );
-    // A restart without the hook: the other is still the owner's to settle.
+    // A restart: the other is still the owner's to settle.
     drop((r, svc, phone));
     rig.kill();
-    rig.hook = false;
     rig.start();
     let listed = owner(&rig, &["task", "list", "--unknown"]);
     assert_eq!(listed.lines().count(), 1, "{listed}");
@@ -2055,7 +2028,7 @@ fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
 )]
 fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
     use sha2::{Digest, Sha256};
@@ -2183,7 +2156,7 @@ fn work_passes(rig: &Rig, n: u64) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2266,7 +2239,7 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2350,7 +2323,7 @@ fn interrupt(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_over_the_senders_channel() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2412,7 +2385,7 @@ fn work_interrupt_over_the_senders_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_with_rollback_over_the_senders_channel() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2514,7 +2487,7 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_is_served_while_hosting_is_paused() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2686,7 +2659,7 @@ fn log_shows(rig: &Rig, line: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_held_senders_launch_waits_and_a_revoked_ones_fails() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2853,7 +2826,7 @@ fn counted(rig: &Rig) -> Vec<(String, String, String)> {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn pause_holds_and_resume_releases() {
     let mut rig = Rig::prepared(4 * HOUR, true);
@@ -3048,7 +3021,7 @@ fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str, state: &str, detail:
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_at_dispatch_and_while_accepted_never_both() {
     #[derive(Clone, Copy, Debug)]
@@ -3174,13 +3147,10 @@ fn resolve(dev: &mut Dev, r: &mut Router, tid: &Value, resolution: Value) -> Val
     )
 }
 
-/// `dev`'s `alert_list` (`host.alerts`), first page: the alerts.
-fn alert_list(dev: &mut Dev, r: &mut Router) -> Vec<Value> {
-    let reply = dev.request(r, json!({"op":"alert_list","host":host()}));
-    reply["result"]["alerts"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no alerts: {reply}"))
-        .clone()
+/// The owner's `atem task list --unknown`: its lines.
+fn unknown_tasks(rig: &Rig) -> Vec<String> {
+    let listed = owner(rig, &["task", "list", "--unknown"]);
+    listed.lines().map(str::to_string).collect()
 }
 
 /// `n` unresolved outcomes of `sender` recorded in the host's store (their
@@ -3237,7 +3207,8 @@ fn an_unknown_outcome(
 
 /// VII.A test 13, Atem's side (design I.4.6; host-work-v1 §11.2, §11.3,
 /// §11.6 "Unknown outcomes" and "Capacity"): an unknown outcome raises an
-/// alert the owner lists (`alert_list`: the task, its sender and reason);
+/// alert the owner lists (`atem task list --unknown`: the task, its sender
+/// and reason);
 /// "Mark failed" (the owner's `work_resolve`, `failed`) and "Mark done"
 /// (the sender's, `done` with a snapshot) resolve one each, ending its
 /// alert. With 64 unresolved from the phone (one real, the rest recorded in
@@ -3249,13 +3220,12 @@ fn an_unknown_outcome(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn unresolved_limits_refuse_new_tasks() {
     const TOO_MANY: &str = "too many unresolved outcomes";
     let mut rig = Rig::prepared(4 * HOUR, true);
     rig.with_station();
-    rig.alerts = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     rig.station_online(false);
@@ -3266,21 +3236,15 @@ fn unresolved_limits_refuse_new_tasks() {
 
     // An unknown outcome: alerted; the owner marks it failed.
     let (first, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_FIRST");
-    let alerts = alert_list(&mut mac, &mut r);
+    let alerts = unknown_tasks(&rig);
     assert_eq!(alerts.len(), 1, "{alerts:?}");
-    assert_eq!(
-        (
-            &alerts[0]["task_id"],
-            &alerts[0]["sender"],
-            &alerts[0]["reason"]
-        ),
-        (
-            &first["task_id"],
-            &json!(phone_name),
-            &json!("agent exited")
-        ),
-        "{alerts:?}"
-    );
+    for text in [
+        first["task_id"].as_str().unwrap(),
+        phone_name.as_str(),
+        "agent exited",
+    ] {
+        assert!(alerts[0].contains(text), "{text}: {alerts:?}");
+    }
     let failed = resolve(
         &mut mac,
         &mut r,
@@ -3293,10 +3257,10 @@ fn unresolved_limits_refuse_new_tasks() {
         (&json!("failed"), &json!(format!("member:{MAC}"))),
         "{failed}"
     );
-    assert!(alert_list(&mut mac, &mut r).is_empty());
+    assert!(unknown_tasks(&rig).is_empty());
     // Another: its sender marks it done.
     let (second, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_SECOND");
-    assert_eq!(alert_list(&mut mac, &mut r).len(), 1);
+    assert_eq!(unknown_tasks(&rig).len(), 1);
     let text = "Checked by hand: it landed.";
     let snapshot = json!({"kind":"vault","id":"v-done:1","version":1,"text":text,
         "digest":atem_client::session::host_work::digest(text.as_bytes())});
@@ -3312,7 +3276,7 @@ fn unresolved_limits_refuse_new_tasks() {
         (&json!("completed"), &json!(phone_name)),
         "{done}"
     );
-    assert!(alert_list(&mut mac, &mut r).is_empty());
+    assert!(unknown_tasks(&rig).is_empty());
 
     // A third, left unresolved, and 63 more of the phone's: 64.
     let (third, _) = an_unknown_outcome(&rig, &mut r, &mut svc, &mut phone, "UNKNOWN_THIRD");
@@ -3511,7 +3475,7 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn launch_at_the_spawn_boundary_waits_for_hold_gap_and_deferral_and_fails_on_revoke() {
     use atem_client::membership::entry::Action;
@@ -3658,7 +3622,7 @@ fn carried_line(rig: &Rig) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_record_against_a_live_attempt() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3739,47 +3703,26 @@ fn a_record_against_a_live_attempt() {
     assert_eq!(escs(&rig), 0);
 }
 
-/// The host encryption key (delegated host work II.4.1), behind the
-/// hook's `host.native_mail` (which `host.delegated` brings,
-/// designs/offline-tasks.md §3.1) or `host.senders`: without either
-/// (`-host.native_mail`) none is made; with `host.delegated` alone, on
-/// this host, pinned before the key existed, the runtime makes it at its
-/// start; the Mac (a manager) gets it over its channel, with an `enc_sig`
-/// the shared core verifies with the host's `host_key`; the phone (no
-/// `manage`) is `forbidden`; a restart with `host.senders` too keeps the
-/// key.
+/// The host encryption key (delegated host work II.4.1): on this host,
+/// pinned before the key existed, the runtime makes it at its start; the Mac
+/// (a manager) gets it over its channel, with an `enc_sig` the shared core
+/// verifies with the host's `host_key`; the phone (no `manage`) is
+/// `forbidden`; a restart keeps the key.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
+    ignore = "opens channels faster than one a second: needs the debug ATEM_TEST_NO_INIT_LIMIT hook"
 )]
 fn host_senders_hand_a_manager_the_host_encryption_key() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let key_file = rig.sandbox.config().join("pairing").join("host_enc_key");
-    rig.native_mail = false;
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    let mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    for feature in ["host.senders", "host.native_mail"] {
-        assert!(
-            !mac.a.welcome().features.iter().any(|f| f == feature),
-            "host.delegated without native mail: {feature}"
-        );
-    }
-    assert!(!key_file.exists(), "none without either");
-    mac.close(&mut r);
-    rig.kill();
-
-    rig.native_mail = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
     let features = mac.a.welcome().features.clone();
-    assert!(
-        features.iter().any(|f| f == "host.native_mail")
-            && !features.iter().any(|f| f == "host.senders"),
-        "{features:?}"
-    );
+    for feature in ["host.senders", "host.native_mail"] {
+        assert!(features.iter().any(|f| f == feature), "{features:?}");
+    }
     let made = std::fs::read(&key_file).expect("made at start");
     let answer = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
     let answer = atem_client::session::r9::HostEncKey::from_data(&answer)
@@ -3806,19 +3749,13 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
     let refused = phone.request(&mut r, json!({"op": "host_enc_key_get"}));
     assert_eq!(refused["code"], "forbidden", "{refused}");
 
-    // A restart with `host.senders` too keeps it.
+    // A restart keeps it.
     mac.close(&mut r);
     phone.close(&mut r);
     rig.kill();
-    rig.senders = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
-    assert!(
-        mac.a.welcome().features.iter().any(|f| f == "host.senders"),
-        "{:?}",
-        mac.a.welcome().features
-    );
     let again = mac.request(&mut r, json!({"op": "host_enc_key_get"}));
     let again = atem_client::session::r9::HostEncKey::from_data(&again).unwrap();
     assert_eq!(again.enc_key, answer.enc_key);
@@ -3826,7 +3763,7 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
 }
 
 /// The routine rotation's request (`host_enc_key_new`, agreed with
-/// Astation on 2026-11-23) on the real runtime, behind the hook:
+/// Astation on 2026-11-23) on the real runtime:
 /// - while the host's key is one no entry has set, the Mac (a manager)
 ///   gets that key (ruling R61: no second key beside it);
 /// - once a manager's entry sets it, a request gets a new pending key, its
@@ -3838,11 +3775,10 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
+    ignore = "opens channels faster than one a second: needs the debug ATEM_TEST_NO_INIT_LIMIT hook"
 )]
 fn host_senders_keep_one_pending_key_across_a_restart() {
     let mut rig = Rig::prepared(4 * HOUR, false);
-    rig.senders = true;
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
@@ -3979,7 +3915,7 @@ fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::T
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
     use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
@@ -4056,56 +3992,4 @@ fn within_bytes(r: &mut Router, rig: &Rig, bytes: &Value) -> Value {
             return h;
         }
     }
-}
-
-/// `host.task_hints` runs wherever `host.delegated` does, as a release
-/// build runs it: opted in with `[delegated] enabled = true` and the debug
-/// hook off, the welcome lists it and the phone's task is hinted to the
-/// phone at its admission and at its settling.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook (the fake Station's gate)"
-)]
-fn the_delegated_opt_in_hints_a_natives_task_without_the_hook() {
-    use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
-    let mut rig = Rig::prepared(4 * HOUR, false);
-    let toml = rig.sandbox.config().join("runtime.toml");
-    let mut config = std::fs::read_to_string(&toml).unwrap();
-    config.push_str("\n[delegated]\nenabled = true\n");
-    private(&toml, &config);
-    rig.hook = false;
-    rig.with_station();
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
-    let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
-    let launch = svc.session(&mut r, &rig);
-    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    assert!(
-        phone
-            .a
-            .welcome()
-            .features
-            .iter()
-            .any(|f| f == TASK_HINTS_FEATURE)
-    );
-    let t = task(IDS, &launch, "OPTED_IN_HINTED", HOUR);
-    assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
-    let hint_id = hint_id_of(&rig, &t["task_id"]).expect("its hint_id");
-    let (_, admitted) = next_task_hint(&mut r, &rig);
-    assert_eq!(admitted.device_id(), PHONE);
-    assert_eq!(admitted.key().hint_id, hint_id);
-    assert!(!opened(&rig, &admitted).state.terminal());
-    r.send_raw(atem_client::push::push_ack(&[admitted.identity()]).to_string());
-    in_turn(&rig, &t["task_id"], "OPTED_IN_HINTED");
-    complete_turn(&rig, &t["task_id"]);
-    let settled = loop {
-        let (_, hint) = next_task_hint(&mut r, &rig);
-        if hint.created_at() > admitted.created_at() {
-            break hint;
-        }
-    };
-    assert_eq!(settled.key(), admitted.key());
-    assert_eq!(opened(&rig, &settled).state, WorkState::Completed);
 }
