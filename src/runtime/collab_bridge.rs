@@ -140,7 +140,6 @@ fn publication_refused(detail: &str) -> bool {
             | collab_context::VAULT_CREDENTIAL
             | crate::memory::project_directory::NOT_CONTEXT
     ) || collab::TASK_PROBLEMS.contains(&detail)
-        || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
 }

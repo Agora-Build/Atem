@@ -89,7 +89,7 @@ fn nm_object(rig: &LocalRig, host: &MbHost, plain: &atem_client::host_mail::Nati
 fn nm_store(rig: &LocalRig) -> crate::runtime::delegated::mailbox::Observed {
     let (store, identity) = rig
         .bridge
-        .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+        .mail_store()
         .expect("the native mailbox's store");
     crate::runtime::delegated::mailbox_store::read_in(
         store,
@@ -1035,7 +1035,7 @@ fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
         // Read afresh (a restart): only the done not answered.
         let (store, identity) = rig
             .bridge
-            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .mail_store()
             .expect("the native mailbox's store");
         let mut logged = Default::default();
         let read =
@@ -1053,7 +1053,7 @@ fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
         mb_receive(&mut rig, &nm_done_answer(&dones[1]));
         let (store, identity) = rig
             .bridge
-            .mail_store_of(crate::runtime::delegated::mailbox::MailboxKind::Native)
+            .mail_store()
             .unwrap();
         assert!(
             retired_dones::scan(store, &identity, host_now().wall_ms, None, &mut logged)

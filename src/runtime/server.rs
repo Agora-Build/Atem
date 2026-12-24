@@ -325,14 +325,8 @@ pub async fn serve(
         adoptions_tx,
     ));
     let journal = options.launcher.state().join("journal");
-    let (bridge, host_error) = match HostBridge::open_with_features(
-        &journal,
-        options.profile.as_ref(),
-        options.clock.clone(),
-        app.host_features,
-    ) {
+    let (bridge, host_error) = match HostBridge::open(&journal, options.profile.as_ref(), options.clock.clone()) {
         Ok(mut bridge) => {
-            bridge.set_start_mode(app.host_mode.clone());
             // `atem cred unlock`'s run, which the r9 carrier joins
             // (unlock custody, #234).
             bridge.set_unlocks(options.ops.unlocks.clone());
@@ -1987,11 +1981,6 @@ impl Server {
             feeds: self.bridge.as_ref().and_then(HostBridge::feeds_status),
             delegated: self.bridge.as_ref().and_then(HostBridge::delegated_status),
             workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
-            host_senders: self
-                .bridge
-                .as_ref()
-                .and_then(HostBridge::host_senders_status),
-            host_key: app.host_features.host_key(),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),

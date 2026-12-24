@@ -1,14 +1,7 @@
 //! Delegated host work (the delegated host-work design, Part I;
 //! host-work-v1 §11 and §11.6, session-v1 R9.14): the lifecycle a delegated
-//! sender's task has, behind `host.delegated` and `host.alerts`, and host
-//! senders' side of it behind `host.senders`. The runtime's start decides
-//! them once (`host_work::startup_features`, `HostMode`): `host.delegated`
-//! with the `[delegated]` opt-in (the owner's decision, 2026-12-13), and
-//! with `host.senders` the `[host_senders]` opt-in, in every build;
-//! `host.alerts` only with the debug-only hook (`test_hooks::host_features`),
-//! which can turn the others on too and which release builds compile out.
-//! Not opted in, a host keeps at most the control feeds' enforcement
-//! (controls only) and admits nothing delegated.
+//! sender's task has, and host senders' side of it. It runs on every host
+//! with a pinned device list.
 //!
 //! Here: who is delegated ([`classify`]: design I.1.3),
 //! the admission record a delegated sender's task gets ([`Admission`],
@@ -18,8 +11,7 @@
 //! ([`start::launch_check`], I.4.3 "Launches"), who may query, cancel or
 //! complete it ([`authority`], I.4.5), the interrupt intents
 //! that stop its attempt at its deadline ([`intents`], I.4.4, I.5.7), which
-//! `work_interrupt` shares (§11.2; the bridge serves it), what the bridge
-//! answers the delegated ops it doesn't serve ([`request`]), the owner's
+//! `work_interrupt` shares (§11.2; the bridge serves it), the owner's
 //! alerts and the capacity limits on unknown outcomes ([`alerts`], I.4.6),
 //! the resolution of an unknown outcome ([`resolve`], I.4.6), §11.6's
 //! detail texts ([`details`]), the host's Station link with its own
@@ -29,15 +21,14 @@
 //! tasks, in that transaction ([`effects`], I.5.5 to I.5.7), and the
 //! acknowledgments of their results to the host's Station, written there
 //! too ([`acks`], I.5.8, §11.4). Host senders (`host:<host_id>`, design
-//! Part II; host-work-v1 §11.5), behind `host.senders`, which the opt-in
-//! turns on with `host.delegated` (and the hook only with it): who they are
+//! Part II; host-work-v1 §11.5): who they are
 //! and what they may do
 //! ([`host_senders`]); on the receiving host the mailbox ([`mailbox`],
 //! [`mailbox_store`]) and the admission of what it opens ([`admit`]); on
 //! the sending host the plan, the delivery rows and the puts
 //! ([`send_plan`], [`remote_send`], [`outbox`], [`puts`]); and the results
 //! back on both ([`results_back`]). Natives' sealed objects (designs/
-//! offline-tasks.md, behind `host.native_mail`): the native mailbox, a
+//! offline-tasks.md): the native mailbox, a
 //! second client on the same Station link ([`mailbox`]) over its own tables
 //! ([`native_mail_store`], admission's early stops among them), and the
 //! admission of what it opens (the bridge's `admit_native.rs`: tasks with
@@ -69,20 +60,12 @@ pub mod station;
 pub mod sync;
 pub mod task_hints;
 
-use crate::runtime::test_hooks::HostFeatures;
-use crate::session_protocol::r9::HostWorkError;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberStatus, Membership, service_key_fingerprint};
 use atem_client::principal::{Authority, Need, Op, op_names};
-use atem_client::session::host_work::{DELEGATED_FEATURE, Request, ResultBody};
 use atem_client::session::wire::is_delegated_sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-/// The detail of a `host.delegated` op the host advertises but doesn't
-/// serve yet (`busy`, host-work-v1 §7: a request it can't take now). Not a
-/// §11.6 detail: it names no task's state.
-pub const DELEGATED_NOT_SERVED: &str = "host.delegated is not served yet";
 
 /// The Station feed that covers a service (design I.5.2): the Station's
 /// origin and the feed's id.
@@ -102,8 +85,7 @@ pub enum DelegatedSender {
     /// A service (`service:<id>`) the feed covers: its stops come from that
     /// feed's control records and the device list.
     Service { device_id: String, feed: FeedRef },
-    /// Another host of the account (`host:<host_id>`, design II.2.1), with
-    /// `host.senders` on: its stops come from the device list
+    /// Another host of the account (`host:<host_id>`, design II.2.1): its stops come from the device list
     /// (`host_sender_revoke`, `remove_host`, project narrowing) and a
     /// native manager's `interrupt_running` record (II.3). What it held when
     /// classified: its authorization generation (II.3.1: the `seq` of its
@@ -438,34 +420,27 @@ impl Admission {
     }
 }
 
-/// Who is delegated (design I.1.3, step 4's Decision 13), with
-/// `host.delegated` on: a native member in effect on the host's pinned
+/// Who is delegated (design I.1.3, step 4's Decision 13): a native member in effect on the host's pinned
 /// device list (`list`), and a service in effect there that a feed this
 /// host syncs covers (`controls`). Everyone else keeps v1: browser grants,
 /// services no feed covers, `local` and anything that isn't a principal of
 /// the list.
 ///
-/// A host sender (`host:<host_id>`, design II.2.1) is delegated only with
-/// `host.senders` on (which needs `host.delegated`), while it is a current
+/// A host sender (`host:<host_id>`, design II.2.1) is delegated only while it is a current
 /// host of the list (an `add_host`, no `remove_host` since) and authorized
 /// as a sender (II.3.1), with its generation and epoch now
-/// ([`DelegatedSender::Host`]); otherwise it is [`SenderClass::Refused`],
-/// whatever the hook says: it has no v1 path. Whether a route and a project
+/// ([`DelegatedSender::Host`]); otherwise it is [`SenderClass::Refused`]:
+/// it has no v1 path. Whether a route and a project
 /// let it send is [`host_senders::host_sender_permits`].
 ///
 /// The caller passes the host's device list only while it is open and
 /// serving (pinned, not held, frozen or faulted): otherwise a native member
 /// is v1, never delegated (`HostBridge::sender_class`).
-pub fn classify(
-    principal: &str,
-    list: &Membership,
-    controls: &dyn ControlView,
-    features: HostFeatures,
-) -> SenderClass {
+pub fn classify(principal: &str, list: &Membership, controls: &dyn ControlView) -> SenderClass {
     if principal.starts_with("host:") {
-        return host_senders::classify_host(principal, list, features);
+        return host_senders::classify_host(principal, list);
     }
-    if !features.delegated || !is_delegated_sender(principal) {
+    if !is_delegated_sender(principal) {
         return SenderClass::V1;
     }
     let kind = |device_id: &str| {
@@ -499,25 +474,6 @@ pub fn active_service<'p>(principal: &'p str, list: &Membership) -> Option<&'p s
         .filter(|m| m.status == MemberStatus::Active)
         .filter(|m| matches!(m.member.kind, MemberKind::Service { .. }))
         .map(|_| device_id)
-}
-
-/// What the bridge answers a `host.delegated` or `host.alerts` op that
-/// reached it (`work_interrupt`, `work_resolve`, `alert_list`) while it
-/// doesn't serve it, after the checks every host-work request has. With its
-/// feature off: `busy` and nothing else, as before the hook existed (the
-/// channel refuses the op while the feature isn't listed, so none gets here
-/// then; one that did is never half-served). `host.delegated`'s ops with it
-/// on: `busy`, saying the feature isn't served yet ([`DELEGATED_NOT_SERVED`]);
-/// none comes here now: the bridge serves `work_resolve` and
-/// `work_interrupt` with `host.delegated` on ([`resolve`], [`intents`]), and
-/// `alert_list` with `host.alerts` on ([`alerts`]).
-pub fn request(features: HostFeatures, req: &Request) -> Result<ResultBody, HostWorkError> {
-    let detail =
-        (req.feature() == DELEGATED_FEATURE && features.delegated).then_some(DELEGATED_NOT_SERVED);
-    Err(HostWorkError {
-        code: "busy",
-        detail: detail.map(Into::into),
-    })
 }
 
 #[cfg(test)]

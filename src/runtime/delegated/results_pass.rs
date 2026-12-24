@@ -99,10 +99,10 @@ fn not_delivered(list: &Membership, me: &str, d: &Delivering) -> Option<&'static
 
 impl HostBridge {
     /// The results pass, each scheduling pass while hosting runs (with
-    /// `host.senders` on and the store's tables made): the drain when due,
+    /// the store's tables made): the drain when due,
     /// then the deliveries.
     pub(super) fn results_pass(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
+        if self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let due = std::mem::take(&mut self.work.results_due)
@@ -121,7 +121,7 @@ impl HostBridge {
     /// Every result the mailbox kept judged and applied (the module docs).
     pub(super) fn results_drain(&mut self) {
         // Debug builds: held while a test says (`<pty faults>/hold_results`).
-        if !self.senders_on() || crate::runtime::test_hooks::results_held() {
+        if crate::runtime::test_hooks::results_held() {
             return;
         }
         // Nothing can be judged now (the store isn't this identity's, the
@@ -284,7 +284,7 @@ impl HostBridge {
     /// started looked at again (the module docs). Wall time, as stage 1's
     /// return grants.
     pub(super) fn remote_deliveries(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
+        if self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let Some(store) = self.work.store.as_ref() else {

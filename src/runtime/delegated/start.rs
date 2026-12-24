@@ -251,9 +251,6 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
-    /// `host.senders` is on (the opt-in, or the debug-only hook): a host sender's tasks
-    /// may start only then; off, they wait (their stops aren't read).
-    pub senders: bool,
     /// Host-work's applied device-list `seq` (design II.3.1) with the
     /// genesis of the list it counts in, as host senders' pass last wrote
     /// or read it (`host_senders_pass`): a host sender's task starts only
@@ -299,7 +296,6 @@ impl StartView {
             fetch: None,
             scopes: ScopeHashes::default(),
             host_id: host_id.to_string(),
-            senders: false,
             host_applied: None,
             now_d_ms: None,
             now_boot: None,
@@ -544,14 +540,6 @@ fn host_may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> 
     )?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
-    }
-    if !view.senders {
-        // `host.senders` off: its device-list effects and records aren't
-        // carried out, so it waits, never runs (fail closed).
-        if view.halted {
-            return Err(Event::Halted);
-        }
-        return Err(Event::GateClosed);
     }
     // Its stops are the device list's and interrupts: never held, never
     // covered (no control record holds a host principal, host-work-v1
@@ -897,12 +885,6 @@ fn host_launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> R
     )?;
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
-    }
-    if !view.senders {
-        if view.halted {
-            return Err(Event::Halted);
-        }
-        return Err(Event::GateClosed);
     }
     waits(view, list, &SenderStanding::default(), adm, false, true)?;
     // A spawn is a start (ruling R51): as a task, it waits for host-work's

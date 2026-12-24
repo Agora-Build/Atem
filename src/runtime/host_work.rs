@@ -8,7 +8,7 @@ use atem_client::session::host_work::{
     WorkStatus, WorkTask,
 };
 use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs::OpenOptions;
@@ -19,7 +19,6 @@ use super::adopt::SpawnRequest;
 use super::agent_auth::{AuthMode, ModeEnv};
 use super::delegated::details::DEADLINE_PASSED_OUTCOME_UNKNOWN;
 use super::protocol::LaunchEnv;
-use super::test_hooks::HostFeatures;
 
 pub const CONFIG_FILE: &str = "runtime.toml";
 /// The records of each table (`TRACKED`) open at once (`open_records`): a
@@ -76,9 +75,9 @@ pub struct Config {
     #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
-    pub delegated: Delegated,
+    pub delegated: Unused,
     #[serde(default)]
-    pub host_senders: HostSenders,
+    pub host_senders: Unused,
     #[serde(default)]
     pub instance: Instance,
     #[serde(default)]
@@ -159,20 +158,11 @@ pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     })
 }
 
-/// `[delegated]`: the opt-in for delegated host work alone (design Part
-/// I), without host senders (the owner's decision, 2026-12-13); default
-/// off, read only at a runtime's start ([`startup`]).
+/// `[delegated]` and `[host_senders]`: a file may hold them; they do
+/// nothing.
 #[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Delegated {
-    /// As written: `[host_senders] enabled = true` implies it, so an
-    /// explicit `false` beside that is refused, an absent key isn't.
-    pub enabled: Option<bool>,
-}
-
-#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HostSenders {
+pub struct Unused {
     pub enabled: bool,
 }
 
@@ -764,13 +754,6 @@ impl Config {
         if duration_ms(&self.collab.result_timeout).is_none() {
             bail!("[collab]: result_timeout must be 1s-24h, using s, m or h");
         }
-        if self.delegated.enabled == Some(false) && self.host_senders.enabled {
-            bail!(
-                "[delegated] enabled = false contradicts [host_senders] enabled = true: host \
-                 senders need delegated host work; set [delegated] enabled = true or remove it, \
-                 or set [host_senders] enabled = false"
-            );
-        }
         let mut profiles = BTreeSet::new();
         for p in &self.profiles {
             let problem = if !is_opaque_id(&p.id) {
@@ -839,19 +822,6 @@ impl Config {
             }
         }
         Ok(())
-    }
-
-    /// The setting that opts in to delegated host work, as the start's line
-    /// names it: `[delegated] enabled = true`, or `[host_senders] enabled =
-    /// true`, which needs it (named where both are set, the wider one).
-    fn opted_in_by(&self) -> Option<&'static str> {
-        if self.host_senders.enabled {
-            Some("runtime.toml [host_senders] enabled = true")
-        } else if self.delegated.enabled == Some(true) {
-            Some("runtime.toml [delegated] enabled = true")
-        } else {
-            None
-        }
     }
 
     pub fn profile(&self, id: &str) -> Option<&Profile> {
@@ -1214,8 +1184,7 @@ pub struct WorkRecord {
     pub message: Option<MessageFrame>,
     /// A delegated sender's task (design I.1.3, I.4.1): what it was
     /// admitted under, frozen before the enqueue was answered. None for a
-    /// v1 task (`local`, a browser grant, a service no feed covers, every
-    /// sender while `host.delegated` is off), whose record is as before.
+    /// v1 task (`local`, a browser grant, a service no feed covers), whose record is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<crate::runtime::delegated::Admission>,
     /// A delegated task of unknown outcome whose deadline passed
@@ -1637,9 +1606,6 @@ pub(super) fn kept_table_scans(db: &Connection, sql: &str) -> (Vec<String>, Vec<
 pub struct Store {
     pub(super) db: Connection,
     pub(super) state: PathBuf,
-    /// What the alerts' push hints still have to look at, in memory for
-    /// this store's run (`delegated::alerts::HintWatch`).
-    pub(super) hints: crate::runtime::delegated::alerts::HintWatch,
     /// The tasks owing their sender a `task_status` hint, in memory for
     /// this store's run (`delegated::task_hints::TaskHintWatch`).
     pub(super) task_hints: crate::runtime::delegated::task_hints::TaskHintWatch,
@@ -1941,104 +1907,6 @@ pub(crate) fn replace_step(step: &'static str) -> Result<()> {
     Ok(())
 }
 
-/// Whether an acknowledgment is still owed `principal`'s Station for its
-/// records in `db`, as the acknowledgments' book reads its rows
-/// ([`super::delegated::acks::AckBook::owed`], read only): a result kept
-/// only to go once per connection with no delivered mark (one is marked
-/// once a connection it went on ended with no refusal, or lasted ten
-/// minutes with none), one that goes once (until spent), a service's own
-/// revoke (until the book drops it, its window over), or a row that
-/// doesn't read (the removal: agreed with Astation, #120 7450924202; the
-/// acknowledgments: Atem's own condition, stricter than that answer).
-fn acks_owed(db: &Connection, principal: &str) -> Result<bool> {
-    super::delegated::acks::AckBook::owed(db, principal)
-}
-
-/// The pinned device list a start reads the stored control state against
-/// ([`Store::kept_at_start`]): its account and hex genesis hash, and the
-/// list as this host committed and durably applied it
-/// (`membership::passive_applied_list`), read only at the first revoked
-/// part that asks (review M9: a start with none verifies no list again).
-pub(super) struct Pinned {
-    pub account: String,
-    pub genesis: String,
-    /// Where the applied list is read from (`pairing`, the session
-    /// journal's directory); none: no list (tests).
-    source: Option<(crate::paths::PairingPaths, PathBuf)>,
-    applied: std::cell::OnceCell<Option<atem_client::membership::Membership>>,
-}
-
-impl Pinned {
-    /// The pinned list of `pairing` (`journal_dir`: the session journal's,
-    /// where `membership_applied` is); `None` when its pin doesn't read.
-    pub fn read(pairing: &crate::paths::PairingPaths, journal_dir: &Path) -> Option<Pinned> {
-        let (account, _, genesis) = crate::session_protocol::membership::peek_pin_genesis(pairing)?;
-        Some(Pinned {
-            account,
-            genesis,
-            source: Some((pairing.clone(), journal_dir.to_path_buf())),
-            applied: std::cell::OnceCell::new(),
-        })
-    }
-
-    /// Tests: the pin `account`/`genesis` with no applied list (nothing
-    /// removed).
-    #[cfg(test)]
-    pub fn without_list(account: &str, genesis: &str) -> Pinned {
-        Pinned {
-            account: account.into(),
-            genesis: genesis.into(),
-            source: None,
-            applied: std::cell::OnceCell::new(),
-        }
-    }
-
-    /// The applied list, read once: only when it is the pin's own account
-    /// and genesis.
-    fn applied(&self) -> Option<&atem_client::membership::Membership> {
-        self.applied
-            .get_or_init(|| {
-                let (pairing, journal_dir) = self.source.as_ref()?;
-                crate::session_protocol::membership::passive_applied_list(pairing, journal_dir)
-                    .filter(|m| {
-                        m.account_id() == self.account && m.genesis_hash().to_hex() == self.genesis
-                    })
-            })
-            .as_ref()
-    }
-
-    /// Whether `principal` (`service:<id>`) is a service the list removed:
-    /// a signed, effective `remove` the shared verifier keeps as a removed
-    /// member (ids are never reused). An expired grant, or a service
-    /// missing from the members in effect, is no removal.
-    pub fn removed(&self, principal: &str) -> bool {
-        use atem_client::membership::{MemberKind, MemberStatus};
-        let Some(device_id) = principal.strip_prefix("service:") else {
-            return false;
-        };
-        self.applied()
-            .and_then(|list| list.member(device_id))
-            .is_some_and(|m| {
-                m.status == MemberStatus::Removed
-                    && matches!(m.member.kind, MemberKind::Service { .. })
-            })
-    }
-}
-
-/// [`Store::open_delegated`] in `db`: a delegated task (one with an
-/// admission record) in a state that isn't settled; a record that doesn't
-/// read is none (it is settled unread at the first pass).
-fn open_delegated(db: &Connection) -> Result<usize> {
-    let n: i64 = db.query_row(
-        "SELECT count(*) FROM work WHERE state IN
-            ('queued','blocked','submitting','submitted','awaiting_result','outcome_unknown')
-        AND CASE WHEN json_valid(record) THEN json_extract(record,'$.delegated') END IS NOT NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(usize::try_from(n).unwrap_or(0))
-}
-
 /// The store's file in the runtime's state directory.
 const STORE_FILE: &str = "host-work.sqlite";
 
@@ -2047,133 +1915,6 @@ const STORE_FILE: &str = "host-work.sqlite";
 const NEXT_STORE_FILE: &str = "host-work.sqlite.next";
 
 impl Store {
-    /// The store in `state` as it is, for the read at a runtime's start
-    /// (`startup_features`): `None` without one (no directory or file;
-    /// nothing is made). Never through a symlink (the directory's own name,
-    /// as `worker::private_dir` checks it, and the file's), a private file
-    /// of this user only, and opened read-write without `CREATE`, so that a
-    /// hot rollback journal (a run killed mid-write) is rolled back as the
-    /// runtime's own open would, before anything is read: never read as a
-    /// store that can't be read.
-    fn open_existing(state: &Path) -> Result<Option<Connection>> {
-        let uid = unsafe { libc::getuid() };
-        let meta = match std::fs::symlink_metadata(state) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
-            bail!(
-                "{} is not this user's directory (a symlink is refused)",
-                state.display()
-            );
-        }
-        // Paths on macOS can traverse the system's `/var` alias: the
-        // directory is resolved before the file's own symlink check.
-        let path = state.canonicalize()?.join(STORE_FILE);
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-        };
-        if !meta.is_file() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-            bail!("host work database is not private");
-        }
-        let db = Connection::open_with_flags(
-            &path,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_NOFOLLOW
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        // A runtime check while the runtime writes waits for it.
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
-        Ok(Some(db))
-    }
-
-    /// What the store in `state` keeps of an earlier opt-in, read at a
-    /// runtime's start and by `atem runtime check` (`startup`): `None`
-    /// without a store. Its service parts are read as a load reads them,
-    /// against the pinned device list (`pin`; none pinned or none that
-    /// reads: the list each part names, and no removal taken from it). An
-    /// error is a store that exists and can't be read (the caller fails
-    /// closed for services only).
-    pub(super) fn kept_at_start(state: &Path, pin: Option<&Pinned>) -> Result<Option<Kept>> {
-        let Some(db) = Self::open_existing(state)? else {
-            return Ok(None);
-        };
-        let table = |name: &str| -> Result<bool> {
-            Ok(db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-                [name],
-                |r| r.get(0),
-            )?)
-        };
-        let rows = |name: &str, filter: &str| -> Result<bool> {
-            Ok(table(name)?
-                && db.query_row(
-                    &format!("SELECT EXISTS(SELECT 1 FROM {name}{filter})"),
-                    [],
-                    |r| r.get(0),
-                )?)
-        };
-        let mut kept = Kept::default();
-        if super::delegated::feeds::FeedStore::kept_in_db(&db)? {
-            kept.controls = true;
-            // Never read in full, or a reset read from 0 under way.
-            kept.unread = rows("control_unread", "")? || rows("control_resets", "")?;
-            // A service's record waiting to apply (a host principal's waits
-            // for host senders' effects, which an opted-out host never
-            // applies: it keeps nothing).
-            kept.pending = rows("control_pending", " WHERE substr(principal,1,8)='service:'")?;
-            let mut st = db.prepare(
-                "SELECT principal, part FROM control_principals WHERE substr(principal,1,8)='service:'",
-            )?;
-            let parts =
-                st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            let list = pin.map(|p| (p.account.as_str(), p.genesis.as_str()));
-            for part in parts {
-                let (principal, part) = part?;
-                // A part a load would refuse may hold anything (fail closed).
-                match super::delegated::feeds::stored_standing(&principal, &part, list) {
-                    Some(standing) if standing.revoked.is_some() => {
-                        // A revoke keeps the mode until the list removed the
-                        // service and nothing is owed for its records (the
-                        // removal: agreed with Astation, #120 7450924202; the
-                        // acknowledgments: Atem's own condition, stricter
-                        // than that answer); its part, results and receipts
-                        // are kept as they are. One held, then revoked,
-                        // counts here: the removal ends its hold too.
-                        let removed = pin.is_some_and(|p| p.removed(&principal));
-                        match (removed, removed && acks_owed(&db, &principal)?) {
-                            (true, false) => kept.removed += 1,
-                            (true, true) => kept.owing += 1,
-                            (false, _) => kept.revoked += 1,
-                        }
-                    }
-                    Some(standing) if standing.held => kept.held += 1,
-                    Some(_) => {}
-                    None => kept.damaged = true,
-                }
-            }
-        }
-        if table("work")? {
-            kept.tasks = open_delegated(&db)?;
-        }
-        Ok(Some(kept))
-    }
-
-    /// Whether an acknowledgment is still owed for `principal`'s records
-    /// ([`acks_owed`]).
-    pub fn acks_owed(&self, principal: &str) -> Result<bool> {
-        acks_owed(&self.db, principal)
-    }
-
-    /// The delegated tasks not settled (waiting, running, awaiting their
-    /// result, or of unknown outcome, which only the owner resolves).
-    pub fn open_delegated(&self) -> Result<usize> {
-        open_delegated(&self.db)
-    }
-
     pub fn open(state: &Path) -> Result<Self> {
         Self::open_file(state, STORE_FILE)
     }
@@ -2262,11 +2003,9 @@ impl Store {
         track_waits(&db)?;
         crate::runtime::delegated::task_hints::track_hint_ids(&db)?;
         std::fs::File::open(state)?.sync_all()?;
-        let hints = crate::runtime::delegated::alerts::HintWatch::open(&db)?;
         Ok(Self {
             db,
             state: state.to_path_buf(),
-            hints,
             task_hints: Default::default(),
         })
     }
@@ -2386,11 +2125,10 @@ impl Store {
         Ok(text.map(|t| serde_json::from_str(&t)).transpose()?)
     }
 
-    /// Moves the database aside as `host-work.sqlite.retired-<at_ms>`,
-    /// kept and never read again, for a host whose identity changed (a
-    /// verification, a new pairing): every request names the current host,
-    /// so none of its records can be honored again. A hard link, so an
-    /// existing file is never replaced.
+    /// Tests: moves the database aside as `host-work.sqlite.retired-<at_ms>`
+    /// with no store in its place ([`Store::replace`] does both). A hard
+    /// link, so an existing file is never replaced.
+    #[cfg(test)]
     pub fn retire(self, at_ms: u64) -> Result<PathBuf> {
         let Self { db, state, .. } = self;
         db.close().map_err(|(_, e)| e)?;
@@ -2410,12 +2148,15 @@ impl Store {
         Ok(aside)
     }
 
-    /// [`Store::retire`] and the next store in one step, for a host whose
-    /// identity changed while it keeps a control state (ruling T35f, m1):
+    /// Moves the database aside as `host-work.sqlite.retired-<at_ms>` and
+    /// puts the next store in its place in one step, for a host whose
+    /// identity changed (a verification, a new pairing): every request names
+    /// the current host, so none of its records can be honored again. The
+    /// host always has a control state (ruling T35f, m1):
     /// the new store is built whole at a temporary path (`make` binds it and
     /// makes its tables), closed, and only then renamed over
     /// `host-work.sqlite`, the directory synced; the old one is kept aside
-    /// (a hard link, as `retire`'s), its hot journal with it. A failure at
+    /// (a hard link, so an existing file is never replaced), its hot journal with it. A failure at
     /// any step, or a crash there, leaves `host-work.sqlite` the old store
     /// or the whole new one, never none and never one `make` didn't finish;
     /// what an earlier attempt left at the temporary path is removed first.
@@ -3577,320 +3318,6 @@ pub(in crate::runtime) fn hot_journal_store(state: &Path) {
 
 pub const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
-/// Read once at runtime startup, for both the broker and its links; its
-/// `runtime.log` line names the result and why ([`startup_line`]).
-pub(super) fn startup_features(dir: &Path) -> (HostFeatures, HostMode) {
-    let (features, mode, line) = startup_logged(dir);
-    eprintln!("atem runtime: {line}");
-    (features, mode)
-}
-
-/// [`startup`], and its `runtime.log` line ([`startup_line`]).
-fn startup_logged(dir: &Path) -> (HostFeatures, HostMode, String) {
-    let (features, mode, unloaded) = startup_read(dir);
-    let line = startup_line(&mode, unloaded.as_deref());
-    (features, mode, line)
-}
-
-/// The start's `runtime.log` line: the mode and why
-/// ([`HostMode::log_line`]), and, when `runtime.toml` didn't load
-/// (`unloaded`, why), that its `[delegated]` and `[host_senders]` opt-ins
-/// weren't read: they count as off for this whole run, even once the file
-/// is fixed (the opt-ins are read only at a start).
-fn startup_line(mode: &HostMode, unloaded: Option<&str>) -> String {
-    let mut line = mode.log_line();
-    if let Some(error) = unloaded {
-        line.push_str(&format!(
-            "; runtime.toml doesn't load ({error}), so its [delegated] and [host_senders] opt-ins weren't read and count as off for this whole run, even once the file is fixed; fix it, run `atem runtime check`, then `atem runtime restart`"
-        ));
-    }
-    line
-}
-
-/// What a host-work store keeps of an earlier opt-in (or of debug-hook
-/// runs), as read at a runtime's start ([`Store::kept_at_start`]), or as a
-/// running host has it (`HostBridge::host_senders_status`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Kept {
-    /// The store has control tables (a control state).
-    pub controls: bool,
-    /// Services its committed standings show revoked and the pinned device
-    /// list, as this host durably applied it, hasn't removed: they keep
-    /// the mode.
-    pub revoked: usize,
-    /// Services revoked and removed, an acknowledgment still owed for their
-    /// records: they keep the mode until it is delivered.
-    pub owing: usize,
-    /// Services revoked and since removed from the pinned device list as
-    /// this host durably applied it, nothing owed for their records: they
-    /// no longer keep the mode (the removal: agreed with Astation, #120
-    /// 7450924202; the acknowledgments: Atem's own condition, stricter
-    /// than that answer). Their revoke stays as it is, enforced by any run
-    /// that reads it.
-    pub removed: usize,
-    /// Services held and not revoked.
-    pub held: usize,
-    /// Its control state was never read in full, or a reset's read from 0
-    /// is under way: what it holds in force isn't known yet.
-    pub unread: bool,
-    /// A service's record is waiting to apply (pending).
-    pub pending: bool,
-    /// A stored service part the load's strict reader refuses: it may hold
-    /// anything.
-    pub damaged: bool,
-    /// Delegated tasks not settled ([`Store::open_delegated`]).
-    pub tasks: usize,
-}
-
-impl Kept {
-    /// Something an opted-out host keeps enforcing or finishing: a service
-    /// revoked or held, a control state not settled (unread, a service's
-    /// record pending, a part that doesn't read), a delegated task open.
-    pub fn any(&self) -> bool {
-        self.revoked > 0
-            || self.owing > 0
-            || self.held > 0
-            || self.unread
-            || self.pending
-            || self.damaged
-            || self.tasks > 0
-    }
-}
-
-/// What a runtime runs of delegated host work (host-work-v1 §11), decided
-/// once at its start ([`startup`]) and not again until the next start.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HostMode {
-    /// Opted in (`[delegated] enabled = true` or `[host_senders] enabled =
-    /// true` ([`Config::opted_in_by`]), or the debug hook's
-    /// `host.delegated`, named by `by`): `host.delegated` in the welcome,
-    /// new tasks of native members and covered services delegated, the
-    /// control feeds read and enforced, `host.native_mail` and
-    /// `host.task_hints` with it (designs/offline-tasks.md §3.1, §4.4);
-    /// `host.senders` only with `[host_senders]` (or the hook's).
-    On { by: &'static str },
-    /// Not opted in (neither setting), with something kept from an
-    /// earlier opt-in ([`Kept::any`]), or a store that can't be read at
-    /// the start (`Err`, why): only the control feeds' enforcement for
-    /// services (the Station's feed read, services refused while
-    /// unchecked, revoked or held); delegated tasks already admitted
-    /// finish or expire under their rules; no `host.delegated`, new tasks
-    /// v1, and no store without a control state made into one with.
-    ControlsOnly(std::result::Result<Kept, String>),
-    /// Not opted in and nothing kept: host work v1, no Station control
-    /// call (as without delegated host work).
-    Off,
-}
-
-impl HostMode {
-    /// The features the mode runs (`host_senders`: `[host_senders] enabled
-    /// = true`), the debug hook's `host.alerts` with `host.delegated`.
-    /// `host.native_mail` runs whenever `host.delegated` does
-    /// (designs/offline-tasks.md §3.1), unless the debug hook, with
-    /// `host.delegated`, turns it off (`-host.native_mail`; a release
-    /// build's hook is always off). Unlock custody (#234) runs in every
-    /// mode, whatever these are (`HostBridge::custody_runs`: a pinned list).
-    fn features(&self, host_senders: bool, hook: HostFeatures) -> HostFeatures {
-        match self {
-            HostMode::On { .. } => HostFeatures {
-                delegated: true,
-                alerts: hook.alerts,
-                senders: host_senders || hook.senders,
-                native_mail: !hook.delegated || hook.native_mail,
-                controls: true,
-            },
-            HostMode::ControlsOnly(_) => HostFeatures {
-                controls: true,
-                ..HostFeatures::default()
-            },
-            HostMode::Off => HostFeatures::default(),
-        }
-    }
-
-    /// What is kept, for `runtime.log`, `atem status` and `atem runtime
-    /// check`: `control-feed enforcement for N revoked/held services, M
-    /// delegated tasks finishing`, with what isn't settled, and the revoked
-    /// services removed from the device list that no longer count.
-    fn kept(kept: &Kept) -> String {
-        let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let services = kept.revoked + kept.owing + kept.held;
-        let owing = format!("{} removed, acknowledgments still owed", kept.owing);
-        let removed = format!(
-            "{} more revoked, removed from the device list, no longer keep{} it",
-            kept.removed,
-            if kept.removed == 1 { "s" } else { "" }
-        );
-        let notes: Vec<&str> = [
-            (
-                kept.unread,
-                "its stored control state still to be read in full",
-            ),
-            (kept.pending, "records waiting to apply"),
-            (kept.damaged, "a stored part that doesn't read"),
-            (kept.owing > 0, owing.as_str()),
-            (kept.removed > 0, removed.as_str()),
-        ]
-        .into_iter()
-        .filter_map(|(on, note)| on.then_some(note))
-        .collect();
-        format!(
-            "control-feed enforcement for {services} revoked/held service{}{}, {} delegated task{} finishing",
-            plural(services),
-            if notes.is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", notes.join("; "))
-            },
-            kept.tasks,
-            plural(kept.tasks)
-        )
-    }
-
-    /// What ends what `kept` keeps, each as it applies.
-    fn ends(kept: &Kept) -> Vec<&'static str> {
-        [
-            (
-                kept.revoked > 0,
-                "each revoked service removed from the device list by a manager (the removal: agreed with Astation, #120 7450924202)",
-            ),
-            (
-                kept.revoked + kept.owing > 0,
-                "the acknowledgments for its records delivered: each result kept to go once per connection sent on a connection that ended, or lasted 10 minutes, with no refusal, every other result dropped by the book (a result that goes once, when spent, and a service's own revoke, when its window is over) (the acknowledgments: Atem's own condition, stricter than that answer)",
-            ),
-            (kept.held > 0, "each hold released"),
-            (
-                kept.unread || kept.pending,
-                "the stored control state read in full and its records applied",
-            ),
-            (
-                kept.damaged,
-                "the damaged control state restored from a backup",
-            ),
-            (
-                kept.tasks > 0,
-                "the delegated tasks finished, expired or resolved (`atem task list --unknown`, `atem task resolve`)",
-            ),
-        ]
-        .into_iter()
-        .filter_map(|(on, end)| on.then_some(end))
-        .collect()
-    }
-
-    /// The `runtime.log` line at the start: the mode and why.
-    pub fn log_line(&self) -> String {
-        format!("delegated host work: {}", self.text())
-    }
-
-    /// The mode and why, as the start's line and `atem runtime check`'s
-    /// `Delegated tasks after runtime restart:` say it.
-    fn text(&self) -> String {
-        match self {
-            HostMode::On { by } => format!("on (opted in: {by})"),
-            HostMode::ControlsOnly(Ok(kept)) => format!(
-                "controls only (not opted in; kept from an earlier opt-in: {})",
-                Self::kept(kept)
-            ),
-            HostMode::ControlsOnly(Err(error)) => format!(
-                "controls only (not opted in; the host-work store can't be read at the start ({error}): for this run the Station link (its messages and device-list fetch), the relay link's route proof and the delegated clock run; services are refused (busy) while the runtime's own open can't read the store, and follow what it finds once it can; nothing delegated is admitted or advertised)"
-            ),
-            HostMode::Off => "off (not opted in; nothing kept from an earlier opt-in)".into(),
-        }
-    }
-
-    /// `Host senders:` for `atem status` and `atem runtime check` (with
-    /// `senders`: `host.senders` on): what is kept and what ends it (moving
-    /// the store aside is no way out: it discards evidence; Astation, #120
-    /// 7450924202). A store that can't be read (`store`: its path) says
-    /// why when `Err` holds a reason, and how to recover it. Delegated
-    /// host work on without host senders (`[delegated]` alone) is
-    /// `disabled`: `Delegated tasks after runtime restart:` says it.
-    pub fn senders_line(&self, senders: bool, store: &Path) -> String {
-        match self {
-            HostMode::On { .. } if senders => "enabled".into(),
-            HostMode::On { .. } => "disabled".into(),
-            HostMode::ControlsOnly(Ok(kept)) => {
-                let ends = Self::ends(kept);
-                format!(
-                    "disabled; kept: {}{}; host work v1 from the first start that keeps nothing",
-                    Self::kept(kept),
-                    if ends.is_empty() {
-                        String::new()
-                    } else {
-                        format!(", until {}", ends.join("; "))
-                    }
-                )
-            }
-            HostMode::ControlsOnly(Err(error)) => format!(
-                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read{}; restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
-                store.display(),
-                if error.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ({error})")
-                }
-            ),
-            HostMode::Off => "disabled".into(),
-        }
-    }
-}
-
-/// What this runtime runs of delegated host work (`startup_features`), from
-/// `runtime.toml`'s opt-ins, the debug hook and the host-work store in
-/// `<dir>/runtime`, read once (a hot journal rolled back first):
-///
-/// - opted in (`[delegated]` or `[host_senders]`, [`Config::opted_in_by`],
-///   or the hook): [`HostMode::On`];
-/// - not opted in, and the store keeps something ([`Kept::any`]: a service
-///   revoked or held in the committed standings, a control state not
-///   settled, a delegated task open): [`HostMode::ControlsOnly`];
-/// - a store that exists and can't be read: [`HostMode::ControlsOnly`] with
-///   why. Services are refused (`busy`) while the runtime's own open can't
-///   read the store (a revoked service is never revived by damage), and
-///   follow what that open finds once it can; for the run, the Station link
-///   (its messages and device-list fetch), the relay link's route proof and
-///   the delegated clock run; nothing delegated is admitted or advertised,
-///   and no control table is made;
-/// - otherwise [`HostMode::Off`]: host work v1, no Station control call.
-///
-/// Decided at the start only: what a run keeps meanwhile (a release, the
-/// last delegated task settled) counts at the next start.
-pub(in crate::runtime) fn startup(dir: &Path) -> (HostFeatures, HostMode) {
-    let (features, mode, _) = startup_read(dir);
-    (features, mode)
-}
-
-/// [`startup`], and why `runtime.toml` didn't load, if it didn't (its
-/// opt-ins then read as off).
-fn startup_read(dir: &Path) -> (HostFeatures, HostMode, Option<String>) {
-    let (by, host_senders, unloaded) = match Config::load(dir) {
-        Ok(config) => (config.opted_in_by(), config.host_senders.enabled, None),
-        Err(error) => (None, false, Some(format!("{error:#}"))),
-    };
-    let hook = super::test_hooks::host_features();
-    let mode = if let Some(by) = by {
-        HostMode::On { by }
-    } else if hook.delegated {
-        HostMode::On {
-            by: "the debug hook ATEM_TEST_HOST_FEATURES",
-        }
-    } else {
-        // Parts are read against the pinned device list, as a load reads
-        // them (one of another list is damage); a revoke's removal only
-        // from the list as committed and durably applied.
-        let state = super::state_dir(dir);
-        let pin = Pinned::read(
-            &crate::paths::ProfilePaths::in_dir(dir).pairing,
-            &state.join("journal"),
-        );
-        match Store::kept_at_start(&state, pin.as_ref()) {
-            Ok(Some(kept)) if kept.any() => HostMode::ControlsOnly(Ok(kept)),
-            Ok(_) => HostMode::Off,
-            Err(error) => HostMode::ControlsOnly(Err(format!("{error:#}"))),
-        }
-    };
-    (mode.features(host_senders, hook), mode, unloaded)
-}
-
 /// Create the disabled configuration once, without replacing existing approvals.
 pub fn ensure_config(dir: &Path) -> Result<bool> {
     use std::io::Write;
@@ -3918,29 +3345,6 @@ pub fn ensure_config(dir: &Path) -> Result<bool> {
     }
     Config::load(dir)?;
     Ok(created)
-}
-
-/// `atem runtime check`'s `Delegated tasks after runtime restart:` and
-/// `Host senders after runtime restart:` texts, from one read of what a
-/// start would decide ([`startup`]), so the two never disagree: the mode
-/// ([`HostMode::text`]) and host senders ([`HostMode::senders_line`]),
-/// each `paused` where it would run with agent hosting disabled in
-/// `config` (as the running host's `host_senders_status` would answer).
-fn after_restart(dir: &Path, config: &Config) -> (String, String) {
-    let (features, mode) = startup(dir);
-    let delegated = match &mode {
-        HostMode::On { by } if !config.enabled => format!(
-            "paused (opted in: {by}, but agent hosting is disabled: set `enabled = true` for the host to run delegated tasks)"
-        ),
-        mode => mode.text(),
-    };
-    let senders = match (&mode, features.senders, config.enabled) {
-        (HostMode::On { .. }, true, false) => {
-            "paused (opted in, but agent hosting is disabled: set `enabled = true` for the host to offer host senders)".into()
-        }
-        _ => mode.senders_line(features.senders, &super::state_dir(dir).join(STORE_FILE)),
-    };
-    (delegated, senders)
 }
 
 /// What `atem runtime check` checks, as this build reads it: the file (an
@@ -4124,9 +3528,6 @@ const DIRECT_ROUTE_LINE: &str = "Tasks from native members holding control: any 
 pub fn check(dir: &Path) -> Result<()> {
     let paired = paired_member(dir);
     let config = validate(dir)?;
-    let (delegated, senders) = after_restart(dir, &config);
-    println!("Delegated tasks after runtime restart: {delegated}");
-    println!("Host senders after runtime restart: {senders}");
     println!("Instance labels: {}", config.instance.labels.join(", "));
     println!(
         "Collaboration: {}; per_hour = {}; per_workflow = {}; result_timeout = {}",

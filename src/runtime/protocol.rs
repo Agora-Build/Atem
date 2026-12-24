@@ -494,8 +494,8 @@ pub struct RuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
     /// The delegated tasks' line (host-work-v1 §11.6 "On the host"): only
-    /// while something is delegated (`host.delegated` on, a delegated task
-    /// open, or an outcome unresolved).
+    /// on a host with a pinned device list, or while a delegated task is
+    /// open or an outcome unresolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedStatus>,
     /// The created workspaces' line (designs/agent-workspaces.md §3,
@@ -503,20 +503,6 @@ pub struct RuntimeStatus {
     /// and a created workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<WorkspacesStatus>,
-    /// The host senders' line (host-work-v1 §11, `HostBridge::
-    /// host_senders_status`): only on a host that runs the control feeds
-    /// without having opted in (`HostMode::ControlsOnly`), what it keeps
-    /// and what ends it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_senders: Option<String>,
-    /// The runtime runs the host encryption key's machinery
-    /// (`HostFeatures::host_key`: `host.senders` or `host.native_mail`,
-    /// decided at its start: the `[delegated]` or `[host_senders]` opt-in,
-    /// or the debug hook; designs/offline-tasks.md §3.1), so it keeps the
-    /// key file reconciled with its device list: `atem status` shows `Host
-    /// key:` from that file only then.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_key: bool,
     /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
     /// the custody plan's row 9, `HostBridge::custody_status`): only while
     /// custody runs (a pinned list; every build since the cutover):

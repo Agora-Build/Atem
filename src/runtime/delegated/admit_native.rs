@@ -299,7 +299,7 @@ impl HostBridge {
     /// [`HostBridge::admit_native`], or while `paused` only the rows
     /// [`served_while_paused`].
     fn admit_native_rows(&mut self, cx: &mut Cx, paused: bool) {
-        if !self.mailbox_runs(MailboxKind::Native) || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(at) = self.native_at() else {
@@ -413,7 +413,7 @@ impl HostBridge {
     /// The native inbox's first rows, from this identity's store once its
     /// tables are made; none before.
     fn native_inbox(&self) -> anyhow::Result<Option<Vec<NativeRow>>> {
-        let Some((store, identity)) = self.mail_store_of(MailboxKind::Native) else {
+        let Some((store, identity)) = self.mail_store() else {
             return Ok(None);
         };
         if self.work.native_mail.prepared.as_ref() != Some(&identity.host) {
@@ -1091,7 +1091,7 @@ impl HostBridge {
             return Ok(true);
         };
         let device = device_id.clone();
-        if !self.mailbox_runs(MailboxKind::Native) || !inbox::stops_made(tx)? {
+        if !inbox::stops_made(tx)? {
             return Ok(true);
         }
         let Some(list) = self.send_list() else {
@@ -1114,7 +1114,7 @@ impl HostBridge {
 
     /// A channel `work_enqueue`'s new task `record` of `a` stored, its
     /// checks passed ([`HostBridge::store_new_task`]'s), with, for a
-    /// native's delegated task while the native mailbox runs, the early
+    /// native's delegated task, the early
     /// stops that native's mailbox kept for it taken first in the same
     /// transaction ([`HostBridge::take_native_stops`]; Atem's reading,
     /// agreed with Astation, #120 7689760742, item 7). `busy` when such
@@ -1128,7 +1128,7 @@ impl HostBridge {
             record.delegated.as_ref().map(|adm| &adm.sender),
             Some(DelegatedSender::Native { .. })
         );
-        if !native || !self.mailbox_runs(MailboxKind::Native) {
+        if !native {
             return self.store_new_task(record, a);
         }
         let store = self.work.store.as_ref().ok_or("busy")?;

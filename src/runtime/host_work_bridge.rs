@@ -411,9 +411,6 @@ pub(super) struct State {
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
-    /// The store was asked whether it holds a delegated task
-    /// (`ensure_clock`).
-    clock_checked: bool,
     /// When the next reading of `D` is due outside the scheduling pass
     /// (`take_reading`).
     read_due: Instant,
@@ -555,7 +552,7 @@ pub(super) struct State {
 /// apply only where it does, for this host's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum KeptControls {
-    /// No store, or one without control tables: services as on main.
+    /// No store, or one without control tables.
     None,
     /// A store with control tables, bound to this identity.
     Of(HostTarget),
@@ -624,7 +621,6 @@ impl State {
             // control feeds on, or while the store holds a delegated task.
             clock: None,
             clock_due: Instant::now(),
-            clock_checked: false,
             read_due: Instant::now(),
             feeds: crate::runtime::delegated::feeds::Feeds::Unloaded,
             reverified: None,
@@ -937,9 +933,7 @@ impl HostBridge {
                     );
                 }
                 // What the start check reads, as it loaded (Decision 16).
-                if self.features.controls {
-                    self.start_view().config = config.clone();
-                }
+                self.start_view().config = config.clone();
                 config
             }
             Err(error) => {
@@ -960,19 +954,17 @@ impl HostBridge {
             self.work.spots.clear();
         }
         self.work.config = config;
-        // With the control feeds on, a store that exists opens whatever
-        // hosting's state, so a control state it keeps loads with hosting
-        // off too (ruling T35d, A); with unlock custody's plumbing running
-        // (#234), the store opens (made if need be) whatever hosting's
-        // state, for the delegated clock `D` it keeps (`ensure_clock`);
-        // otherwise only with hosting on, as on main.
+        // A store that exists opens whatever hosting's state, so a control
+        // state it keeps loads with hosting off too (ruling T35d, A); on a
+        // host with a pinned list the store opens (made if need be) whatever
+        // hosting's state, for the delegated clock `D` it keeps
+        // (`ensure_clock`).
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted =
-            self.work.config.enabled || (self.features.controls && exists) || self.custody_runs();
+        let wanted = self.work.config.enabled || exists || self.custody_runs();
         // Wanted for custody alone: a store that couldn't be opened is
         // tried again only after a minute (row 7's review, M3).
-        let custody_only = !self.work.config.enabled && (!self.features.controls || !exists);
+        let custody_only = !self.work.config.enabled && !exists;
         let held_back = custody_only
             && self
                 .work
@@ -987,13 +979,11 @@ impl HostBridge {
                             "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
                         );
                     }
-                    // An opted-in host's store keeps a control state from
+                    // With hosting on, a store keeps a control state from
                     // its open, never read if fresh (ruling T35d, B): this
-                    // pass's `hello`s come before its first load. Only an
-                    // opted-in host (`host.delegated`) makes control tables
-                    // here: without it a store keeps only what it has.
-                    let prepared = !(self.features.delegated && self.work.config.enabled)
-                        || FeedStore::prepare(&store).is_ok();
+                    // pass's `hello`s come before its first load.
+                    let prepared =
+                        !self.work.config.enabled || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
@@ -1002,12 +992,10 @@ impl HostBridge {
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
                     self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
-                    if self.features.controls {
-                        self.read_kept();
-                    }
+                    self.read_kept();
                 }
                 Err(error) => {
-                    if self.features.controls && exists {
+                    if exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
                     if self.work.config.enabled {
@@ -1034,11 +1022,6 @@ impl HostBridge {
             }
         }
         self.r9
-            .set_delegated_features(self.features.delegated, self.features.alerts);
-        self.r9.set_senders_feature(self.features.senders);
-        self.r9.set_native_mail_feature(self.features.native_mail);
-        self.r9.set_station_feature(self.features.controls);
-        self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
     }
 
@@ -1060,8 +1043,8 @@ impl HostBridge {
     }
 
     /// Who `principal` is to this host's tasks (Decision 13): delegated
-    /// only on an open list ([`HostBridge::open_list`]) with
-    /// `host.delegated` on; a service only while the control feeds cover
+    /// only on an open list ([`HostBridge::open_list`]);
+    /// a service only while the control feeds cover
     /// it (their committed state). While the feeds aren't loaded or don't
     /// read, a service in effect on the list is `Unchecked` (its requests
     /// `busy`, never v1: ruling T32b); natives, browser grants and `local`
@@ -1078,18 +1061,17 @@ impl HostBridge {
         // Tests: a control view covering a service, in place of the feeds.
         #[cfg(test)]
         if let Some(controls) = &self.work.controls {
-            return classify(principal, list, controls.as_ref(), self.features);
+            return classify(principal, list, controls.as_ref());
         }
-        if self.features.controls
-            && self.controls_unchecked()
+        if self.controls_unchecked()
             && crate::runtime::delegated::active_service(principal, list).is_some()
         {
             return SenderClass::Unchecked;
         }
         if let Feeds::Loaded(feeds) = &self.work.feeds {
-            return classify(principal, list, feeds.as_ref(), self.features);
+            return classify(principal, list, feeds.as_ref());
         }
-        classify(principal, list, &NoFeeds, self.features)
+        classify(principal, list, &NoFeeds)
     }
 
     /// The host's control state can't be checked for services (ruling
@@ -1175,8 +1157,7 @@ impl HostBridge {
         false
     }
 
-    /// The host's control feeds (design I.5.5; Task 21 review m8), where
-    /// the store may hold delegated tasks ([`HostBridge::may_hold_delegated`]):
+    /// The host's control feeds (design I.5.5; Task 21 review m8):
     /// loaded from the bound store for the pinned device list before the
     /// start's recovery and any dispatch, their standings published into
     /// the start view then and at each commit (Decision 16); their own
@@ -1185,9 +1166,6 @@ impl HostBridge {
     /// delegated task starts (fail closed) until a start reads it. A new
     /// host identity moves the store aside, and the next store loads empty.
     fn ensure_feeds(&mut self) {
-        if !self.may_hold_delegated() {
-            return;
-        }
         let own = self
             .station
             .as_ref()
@@ -1201,30 +1179,11 @@ impl HostBridge {
             Feeds::Damaged => return,
             Feeds::Unloaded => {}
         }
-        // A load makes the control tables if missing; only an opted-in host
-        // (`host.delegated`), or a new identity's store replacing one that
-        // kept a control state (`work_store_ready`), makes them. Without
-        // the opt-in a store loads only once it has them: one without a
-        // control state never gets one here.
-        if !self.features.delegated {
-            self.read_kept();
-            if !matches!(self.work.kept, Some(KeptControls::Of(_))) {
-                return;
-            }
-        }
         let (Some(store), Some(m)) = (self.work.store.as_ref(), self.membership.as_ref()) else {
             return;
         };
-        // With the control feeds on, the results owed the Station too (Task
-        // 36): its table only then (off = main).
-        let acks = self.features.controls;
-        let loaded = FeedStore::load(store, m.membership()).and_then(|feeds| {
-            if acks {
-                feeds.with_acks(store)
-            } else {
-                Ok(feeds)
-            }
-        });
+        // The results owed the Station too (Task 36).
+        let loaded = FeedStore::load(store, m.membership()).and_then(|feeds| feeds.with_acks(store));
         let stood_in = self.controls_stood_in();
         match loaded {
             Ok(mut feeds) => {
@@ -1553,22 +1512,6 @@ impl HostBridge {
                         && self.collab_origin_live(&grant.origin, sessions)
                 })
             })
-            && self.remote_delivery_allowed(record)
-    }
-
-    /// Another host's reply is delivered only with host senders on, where
-    /// its sender's standing and return grant are checked each pass
-    /// (`remote_deliveries`); with the hook turned off it waits (review
-    /// L4). Any other task: allowed.
-    fn remote_delivery_allowed(&self, record: &WorkRecord) -> bool {
-        if self.senders_on() || record.principal != "local" {
-            return true;
-        }
-        let Some(store) = self.work.store.as_ref() else {
-            return true;
-        };
-        crate::runtime::delegated::results_back::delivery_of(&store.db, &record.task.task_id)
-            .is_ok_and(|delivers| delivers.is_none())
     }
 
     fn work_route_allowed(&self, record: &WorkRecord, a: &Sender) -> bool {
@@ -1954,43 +1897,26 @@ impl HostBridge {
     }
 
     /// The delegated clock, built once the store is open (host-work-v1
-    /// §11.6): with the control feeds on (`host.delegated`, or an
-    /// opted-out host's controls-only mode: their acknowledgments and the
-    /// Station's time run on it), whenever unlock custody's plumbing runs
-    /// (#234: a copy's `created_at` and the 24 h keep-alive are readings of
-    /// `D`; e2e-encryption.md "A rotation", "Build change", the custody
-    /// plan's row 7(b)), or while the store holds a delegated task whatever
-    /// the opt-in says now (step 4's Decision 10, ruling T18a: such a task
-    /// still expires at its deadline on it). The store is asked once (an
-    /// open-record index read); a store that can't answer gets one. Once
-    /// built, it stays for the run.
+    /// §11.6): the delegated tasks' deadlines, the control feeds'
+    /// acknowledgments and the Station's time run on it, and unlock
+    /// custody's copies (#234: `created_at` and the 24 h keep-alive are
+    /// readings of `D`). Once built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
         }
-        let custody = self.custody_runs();
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let wanted = if self.features.controls || custody {
-            true
-        } else if self.work.clock_checked {
-            false
-        } else {
-            self.work.clock_checked = true;
-            store.has_delegated().unwrap_or(true)
-        };
-        if wanted {
-            self.work.clock = Some(HostClock::load(store));
-            self.work.clock_due = Instant::now();
-        }
+        self.work.clock = Some(HostClock::load(store));
+        self.work.clock_due = Instant::now();
     }
 
     /// The delegated clock's `D` now: none without a clock, with a damaged
     /// record, or with no reading at all (delegated work waits then). Taken
     /// once a scheduling pass, and every 100 ms whatever the pass does,
     /// hosting on or off (Task 19 review M3), into the start view with the
-    /// journal's halt while the control feeds are on.
+    /// journal's halt.
     fn take_reading(&mut self) -> Option<u64> {
         self.work.read_due = Instant::now() + READ_EVERY;
         let reading = self
@@ -2000,27 +1926,22 @@ impl HostBridge {
             .filter(|c| !c.damaged())
             .and_then(|c| c.reading_with_boot());
         let now_d = reading.map(|(n, _)| n.d_ms);
-        if self.features.controls {
-            let halted = self.host.journal_halted();
-            let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
-            let mut view = self.start_view();
-            view.now_d_ms = now_d;
-            view.now_boot = reading.and_then(|(_, boot)| boot);
-            view.clock = clock;
-            view.halted = halted;
-        }
+        let halted = self.host.journal_halted();
+        let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
+        let mut view = self.start_view();
+        view.now_d_ms = now_d;
+        view.now_boot = reading.and_then(|(_, boot)| boot);
+        view.clock = clock;
+        view.halted = halted;
+        drop(view);
         now_d
     }
 
-    /// The parts of the start view that follow the scheduling pass, while
-    /// the control feeds are on (with them off nothing reads the view, so
-    /// nothing is copied: Task 19 review M1): the device list and
+    /// The parts of the start view that follow the scheduling pass: the
+    /// device list and
     /// `runtime.toml` (which also tell it at commit), the host's id and the
     /// project-scope hashes.
     fn refresh_start_view(&mut self) {
-        if !self.features.controls {
-            return;
-        }
         self.sync_list_view();
         let host_id = self.host.context().atem_device_id.clone();
         let mut kids = self.r9.scope_project_kids();
@@ -2038,15 +1959,8 @@ impl HostBridge {
                 .collect(),
         };
         let config = self.work.config.clone();
-        let senders = self.features.senders;
-        let native_mail =
-            self.mailbox_runs(crate::runtime::delegated::mailbox::MailboxKind::Native);
         let mut view = self.start_view();
         view.host_id = host_id;
-        view.senders = senders;
-        // Natives' native mailbox part closed by default while it runs
-        // (designs/offline-tasks.md §3.7), never "as before".
-        view.gates.native_runs(native_mail);
         view.scopes = scopes;
         // As `work_config` gave it when it loaded (a pass runs only with a
         // file that loaded and hosting on).
@@ -2103,8 +2017,7 @@ impl HostBridge {
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
-        // The host encryption key (`host.senders` or `host.native_mail`)
-        // brought to the committed list (a rotation's promotion, a
+        // The host encryption key brought to the committed list (a rotation's promotion, a
         // retirement at its deadline), hosting on or off, before anything
         // of the pass opens mail.
         self.host_key_pass();
@@ -2160,19 +2073,17 @@ impl HostBridge {
             // by this pass: another identity's store is replaced by hosting,
             // or by an owner's command that opens the store (ruling T35f,
             // m4), after which this identity's own loads here.
-            if self.features.controls {
-                self.read_kept();
-                if self.kept_here() {
-                    self.ensure_feeds();
-                    // Host senders' device-list effects first, so a record
-                    // waiting for them sees them.
-                    self.host_senders_pass();
-                    self.feeds_reverify();
-                }
-                // Host senders' later interrupts carried on channels: stops,
-                // served while paused (answered `busy` when they can't be).
-                self.control_records_pass();
+            self.read_kept();
+            if self.kept_here() {
+                self.ensure_feeds();
+                // Host senders' device-list effects first, so a record
+                // waiting for them sees them.
+                self.host_senders_pass();
+                self.feeds_reverify();
             }
+            // Host senders' later interrupts carried on channels: stops,
+            // served while paused (answered `busy` when they can't be).
+            self.control_records_pass();
             // A stop always wins: what control records' effects asked once
             // they committed is carried out while paused too.
             self.effects_pass(cx);
@@ -2192,7 +2103,7 @@ impl HostBridge {
                 }
                 // Host senders' statuses owed (the device list's effects
                 // change their tasks while paused too).
-                if self.features.delegated && self.kept_here() {
+                if self.kept_here() {
                     self.mail_statuses();
                 }
             }
@@ -2225,7 +2136,7 @@ impl HostBridge {
             // Delegated tasks are recovered after the session journal (design
             // I.6.2 step 2: `SessionHost::recover`, run in this pass before
             // this one), which withdrew host-work's `accepted` attempts.
-            if self.may_hold_delegated() && !self.recovered {
+            if !self.recovered {
                 return;
             }
             // A launch whose created workspace never got ready (its record
@@ -2274,25 +2185,22 @@ impl HostBridge {
                 self.work_fail();
                 return;
             }
-            // Delegated tasks, in design I.6.2's order (only where there may
-            // be any: with the hook off and none stored, as on main).
-            if self.may_hold_delegated() {
-                match self.work.store.as_ref().unwrap().delegated_projects() {
-                    Ok(projects) => self.keep_task_projects(projects),
-                    Err(_) => {
-                        self.work_fail();
-                        return;
-                    }
+            // Delegated tasks, in design I.6.2's order.
+            match self.work.store.as_ref().unwrap().delegated_projects() {
+                Ok(projects) => self.keep_task_projects(projects),
+                Err(_) => {
+                    self.work_fail();
+                    return;
                 }
-                match self.recover_delegated(cx) {
-                    #[cfg(test)]
-                    Ok(steps) => self.work.recovery = steps,
-                    #[cfg(not(test))]
-                    Ok(_) => {}
-                    Err(_) => {
-                        self.work_fail();
-                        return;
-                    }
+            }
+            match self.recover_delegated(cx) {
+                #[cfg(test)]
+                Ok(steps) => self.work.recovery = steps,
+                #[cfg(not(test))]
+                Ok(_) => {}
+                Err(_) => {
+                    self.work_fail();
+                    return;
                 }
             }
             self.work.recovered = true;
@@ -2453,39 +2361,20 @@ impl HostBridge {
         if !self.controls_stood_in() {
             self.start_view().standings.clear();
         }
-        let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
-        // An opted-in host's new store keeps a control state; so does an
-        // opted-out one's whose old store kept one (revoke is final, ruling
-        // T35e: the old identity's revokes are read again from its
-        // Station's feed). A host that kept none makes none.
-        let keeps = self.features.delegated
-            || (self.features.controls && matches!(self.work.kept, Some(KeptControls::Of(_))));
         let store = self.work.store.take().expect("checked above");
-        let next = if keeps {
-            // A new identity's store keeps a control state from its start,
-            // unread until its first complete read (ruling T35d, B), and
-            // replaces the old one in one step (ruling T35f, m1): a failure
-            // or a crash never leaves the host with no control state while
-            // the old identity's revokes matter.
-            store.replace(host_now().wall_ms, |next| {
-                crate::runtime::host_work::replace_step("bind")?;
-                next.bind(identity)?;
-                crate::runtime::host_work::replace_step("prepare")?;
-                FeedStore::prepare(next)
-            })
-        } else {
-            // No control state to keep: as main.
-            store.retire(host_now().wall_ms).and_then(|aside| {
-                let store = Store::open(&state)?;
-                store.bind(identity)?;
-                Ok((store, aside))
-            })
-        };
-        self.work.kept = Some(if keeps {
-            KeptControls::Of(identity.clone())
-        } else {
-            KeptControls::None
+        // The new identity's store keeps a control state from its start,
+        // unread until its first complete read (ruling T35d, B: the old
+        // identity's revokes are read again from its Station's feed, revoke
+        // is final), and replaces the old one in one step (ruling T35f, m1):
+        // a failure or a crash never leaves the host with no control state
+        // while the old identity's revokes matter.
+        let next = store.replace(host_now().wall_ms, |next| {
+            crate::runtime::host_work::replace_step("bind")?;
+            next.bind(identity)?;
+            crate::runtime::host_work::replace_step("prepare")?;
+            FeedStore::prepare(next)
         });
+        self.work.kept = Some(KeptControls::Of(identity.clone()));
         match next {
             Ok((store, aside)) => {
                 eprintln!(
@@ -2598,30 +2487,8 @@ impl HostBridge {
     }
 
     /// [`HostBridge::work_request`] from `a`, the current authority of the
-    /// request's `attachment`, once the request names this host. A task's
-    /// `resolved` reaches the wire only behind `host.delegated`
-    /// (host-work-v1 §11.2, "Compatibility"; ruling T17b): a reader released
-    /// before it refuses a status that carries it and drops the channel, so
-    /// with the feature off (the hook gone after a task was resolved) a
-    /// `work` result leaves it out. The store keeps it.
+    /// request's `attachment`, once the request names this host.
     fn work_request_as(
-        &mut self,
-        attachment: &str,
-        req: &hw::Request,
-        a: Sender,
-        cx: &mut Cx,
-    ) -> Result<ResultBody, HostWorkError> {
-        let mut body = self.work_request_body(attachment, req, a, cx)?;
-        if !self.features.delegated
-            && let ResultBody::Work { work } = &mut body
-        {
-            work.resolved = None;
-        }
-        Ok(body)
-    }
-
-    /// [`HostBridge::work_request_as`]'s answer, as the store has it.
-    fn work_request_body(
         &mut self,
         attachment: &str,
         req: &hw::Request,
@@ -3019,7 +2886,8 @@ impl HostBridge {
             }
             // `host.alerts`' op (design I.4.6, §11.3): the unresolved
             // alerts, for native members holding `control`.
-            Request::AlertList { after, .. } => self.alert_list(&a, req, after.as_deref()),
+            // The welcome never lists `host.alerts`: the channel refused it.
+            Request::AlertList { .. } => Err("busy".into()),
             // `host.delegated`'s ops: the channel takes them only while the
             // host advertises the feature (opted in, or the debug-only hook;
             // step 4's Decision 10); one that got here otherwise is refused as
@@ -3029,10 +2897,10 @@ impl HostBridge {
                 task_id,
                 resolution,
                 ..
-            } => self.work_resolve(&a, req, task_id, resolution),
+            } => self.work_resolve(&a, task_id, resolution),
             Request::WorkInterrupt {
                 task_id, rollback, ..
-            } => self.work_interrupt(&a, req, task_id, rollback.as_ref(), wall, cx),
+            } => self.work_interrupt(&a, req.host(), task_id, rollback.as_ref(), wall, cx),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, project, .. } => {
@@ -3208,10 +3076,8 @@ impl HostBridge {
         {
             // Its delegated tasks (a delegated sender's agent recipients):
             // their caller rule decides (design I.4.5, Decision 15), and the
-            // owner reads it but never publishes it again. None to look for
-            // on a host that can hold none (`may_hold_delegated`).
-            let delegated: Vec<WorkRecord> = if self.may_hold_delegated() {
-                old.receipt
+            // owner reads it but never publishes it again.
+            let delegated: Vec<WorkRecord> = old.receipt
                     .recipients
                     .iter()
                     .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
@@ -3224,10 +3090,7 @@ impl HostBridge {
                     .into_iter()
                     .flatten()
                     .filter(|t| t.delegated.is_some())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+                    .collect();
             // Their launch projects, kept hashed (ruling T20c), so a
             // comparison that is pending now (`busy`) can be made: a task
             // that closed before this run isn't registered by the start's
@@ -3680,19 +3543,6 @@ impl HostBridge {
             // than hold the session's queue until it expires.
             if let Some(lost) = self.work_lost(&r.accepted(), now) {
                 self.work_fail_lost(&mut r, lost)?;
-                continue;
-            }
-            // Another host's reply left queued with host senders off (a
-            // debug runtime started again without the hook): it waits,
-            // holding no session, until the hook is back or its deadline
-            // (review N5), as a delegated task does with the hook off.
-            if !self.remote_delivery_allowed(&r) {
-                let detail = delegated_send_pass::SENDERS_OFF;
-                if r.status.state != WorkState::Blocked || r.status.detail != detail {
-                    r.status.state = WorkState::Blocked;
-                    r.status.detail = detail.into();
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
                 continue;
             }
             if self.collab_wait_for_launch(&mut r)? {

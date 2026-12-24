@@ -102,16 +102,12 @@ pub(crate) fn sync_clocks() -> Clocks {
 impl HostBridge {
     /// Host-work's applied device-list `seq` for `list` (design II.3.1): host
     /// senders' device-list effects are durable up to it
-    /// (`host_senders_pass`), with `host.senders` on; 0 otherwise, as in step
-    /// 4 (nothing writes them: a host principal's interrupt waits). A row
+    /// (`host_senders_pass`). A row
     /// that can't be read counts as 0: the interrupt waits (fail closed),
     /// and the next pass of host senders' effects faults on it. Kept in
     /// memory once that pass wrote or read it, for this identity and list;
     /// the store is read only while it is unknown.
     pub(crate) fn host_applied_seq(&self, list: &ListState) -> u64 {
-        if !(self.features.delegated && self.features.senders) {
-            return 0;
-        }
         let genesis = list.membership.genesis_hash();
         if let Some((identity, kept, seq)) = &self.work.applied_seq
             && *kept == genesis
@@ -345,9 +341,6 @@ impl HostBridge {
     /// doesn't serve; a transaction that fails is tried again at the next
     /// pass.
     pub(crate) fn feeds_reverify(&mut self) {
-        if !self.may_hold_delegated() {
-            return;
-        }
         let Some(list) = self.start_view().list.clone() else {
             return;
         };
@@ -424,8 +417,7 @@ impl HostBridge {
     /// effects on the tasks (`effects::act`: an intent for each of the
     /// host's tasks admitted before that revoke whose turn may run). Their
     /// results, in order, once committed; what the effects ask after the
-    /// commit goes with the feed's. `busy` with nothing applied: the hook
-    /// off, the list not serving, the control state not loaded for it, or a
+    /// commit goes with the feed's. `busy` with nothing applied: the list not serving, the control state not loaded for it, or a
     /// transaction that failed.
     pub(crate) fn apply_carried_records(
         &mut self,
@@ -437,9 +429,6 @@ impl HostBridge {
             code: "busy",
             detail: Some(RECORDS_NOT_APPLIED.into()),
         };
-        if !(self.features.delegated && self.features.senders) {
-            return Err(busy());
-        }
         let list = self.start_view().list.clone().ok_or_else(busy)?;
         if !FeedStore::serves(&list) || loaded(&self.work, Some(&list), &self.work_host()).is_none()
         {
@@ -527,11 +516,7 @@ impl HostBridge {
             return Vec::new();
         };
         let now_d = self.start_view().now_d_ms;
-        // Host senders' revoke entries' results only with `host.senders`:
-        // with it off, rows an earlier run wrote wait as they are (ruling
-        // R57, L1).
-        let entries = self.features.delegated && self.features.senders;
-        feeds.acks_due(link, now_d, entries)
+        feeds.acks_due(link, now_d)
     }
 
     /// An ack's wire text, by the shared core's builder; one it refuses
@@ -772,13 +757,11 @@ impl HostBridge {
         for followup in followups {
             match followup {
                 Followup::Fence { principal } => {
-                    if self.features.controls {
-                        let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
-                        self.r9_exec(effects, cx);
-                    }
+                    let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
+                    self.r9_exec(effects, cx);
                 }
                 Followup::HoldFence { principal } => {
-                    if self.features.controls && !revoked.contains(&principal) {
+                    if !revoked.contains(&principal) {
                         let effects = self.r9_call(|r9, parts| r9.fence_held(&principal, parts));
                         self.r9_exec(effects, cx);
                     }
@@ -821,10 +804,7 @@ impl HostBridge {
 
     /// The services' r9 admission as the host's control state stands, so
     /// it never disagrees with host work's answer to the same service
-    /// (`service_refused`; ruling T35c). Only with the control feeds on
-    /// (opted in, or controls only); with them off nothing is refused for
-    /// the control state, delegated rows or not (review m2: off = main for
-    /// session-v1).
+    /// (`service_refused`; ruling T35c).
     /// - **Unchecked** (`controls_unchecked`: damaged, not loaded, never
     ///   read, another identity's, or a receipt-database fault): every
     ///   service's `hello` is refused `busy`, `revocations not yet
@@ -841,20 +821,11 @@ impl HostBridge {
     /// `revoked`, then `busy`, `revocations not yet checked`, then `busy`,
     /// `paused`.
     pub(in crate::runtime::host_bridge) fn sync_services(&mut self, cx: &mut Cx) {
-        if self.features.controls {
-            self.read_kept();
-        }
-        let unchecked = self.features.controls && self.controls_unchecked();
+        self.read_kept();
+        let unchecked = self.controls_unchecked();
         if unchecked != self.r9.services_unchecked() {
             let effects = self.r9_call(|r9, parts| r9.set_services_unchecked(unchecked, parts));
             self.r9_exec(effects, cx);
-        }
-        if !self.features.controls {
-            if !self.r9.revoked_services().is_empty() {
-                self.r9.set_revoked_services(HashSet::new());
-            }
-            self.clear_held(cx);
-            return;
         }
         if !unchecked {
             self.sync_revoked(cx);
@@ -1061,11 +1032,6 @@ impl HostBridge {
         for line in station.feed.take_lines() {
             eprintln!("{line}");
         }
-        // A link that runs for unlock custody alone (#234) has no gate to
-        // publish: nothing reads the start view without the control feeds.
-        if !self.features.controls {
-            return;
-        }
         if let Some((own, open)) = station.feed.take_gates() {
             self.start_view().gates.set_feeds(own, open);
         }
@@ -1087,13 +1053,12 @@ impl HostBridge {
 
     /// `atem status`'s `Control feeds:` line (host-work-v1 §11.4, Decisions
     /// 12 and 20): a control state that doesn't read, with the way out;
-    /// else, with the control feeds on (`host.delegated`, or an opted-out
-    /// host's controls-only mode), the host's own Station's gate in the
+    /// else the host's own Station's gate in the
     /// start check's order (`device list update pending` before
     /// `revocations not yet checked`), with the evidence and pending
     /// counts and the sync's alerts (how many in this run, the latest; their
-    /// runtime.log lines are hourly). None otherwise (the feeds off: as
-    /// main).
+    /// runtime.log lines are hourly). None with no Station link (no list
+    /// pinned).
     pub fn feeds_status(&self) -> Option<String> {
         let store = self
             .dir
@@ -1101,22 +1066,10 @@ impl HostBridge {
             .unwrap_or(&self.dir)
             .join("host-work.sqlite");
         if matches!(self.work.feeds, Feeds::Damaged) {
-            // Services are refused for it only with the control feeds on
-            // (ruling T35f, m2: with them off nothing is, as on main).
-            let services = if self.features.controls {
-                "; services are refused (busy) until it reads"
-            } else {
-                ""
-            };
             return Some(format!(
-                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`{services}",
+                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
                 store.display()
             ));
-        }
-        // A Station link that runs for unlock custody alone (#234) has no
-        // feed: no line.
-        if !self.features.controls {
-            return None;
         }
         let station = self.station.as_ref()?;
         let view = self.start_view();
@@ -1187,7 +1140,7 @@ impl HostBridge {
         };
         // Why services are refused, if they are (ruling T35d), with the way
         // out.
-        let services = if !(self.features.controls && self.controls_unchecked()) {
+        let services = if !self.controls_unchecked() {
             String::new()
         } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
             // First: a store that can't be opened faults the receipt
@@ -1209,8 +1162,8 @@ impl HostBridge {
             "; services are refused (busy) until the control state loads".to_string()
         };
         // The mailboxes' parts (design II.5; designs/offline-tasks.md
-        // §3.2): host senders' with `host.senders`, the native mailbox's
-        // with `host.native_mail` once one is announced.
+        // §3.2): host senders', and the native mailbox's once one is
+        // announced.
         let mail = self
             .mail_status()
             .map(|m| format!("; {m}"))

@@ -99,18 +99,13 @@ pub struct StatusReport {
     /// after a repair or a lowering.
     pub clock: Option<Line>,
     /// The runtime's control feeds (`Control feeds:`, host-work-v1 §11.4;
-    /// step 4's Decisions 12 and 20), with the control feeds on (opted in,
-    /// or controls only) or a
-    /// control state that doesn't read: the host's own Station's gate and
+    /// step 4's Decisions 12 and 20), on a host with a pinned device list or
+    /// a control state that doesn't read: the host's own Station's gate and
     /// why it is closed, a refusal included.
     pub feeds: Option<Line>,
     /// The runtime's delegated tasks (`Delegated:`, host-work-v1 §11.6 "On
     /// the host"): only while something is delegated.
     pub delegated: Option<Line>,
-    /// The runtime's host senders (`Host senders:`, host-work-v1 §11): only
-    /// on a host that keeps the control feeds without having opted in,
-    /// what it keeps and what ends it.
-    pub host_senders: Option<Line>,
     /// The runtime's created workspaces (`Workspaces:`,
     /// designs/agent-workspaces.md §3, "Lifecycle"): how many, how many
     /// aren't safe to remove and how many expire at the next daily expiry;
@@ -518,13 +513,6 @@ fn gather_report(
         } => status.delegated.as_ref().map(delegated_line),
         _ => None,
     };
-    let host_senders = match runtime {
-        Look::Running {
-            status: Some(status),
-            ..
-        } => status.host_senders.clone().map(Line::new),
-        _ => None,
-    };
     let workspaces = match runtime {
         Look::Running {
             status: Some(status),
@@ -550,13 +538,12 @@ fn gather_report(
             .flatten()
     });
     let memory_key = memory_key_line(src, paired.as_ref(), agent, agent_keys, runtime);
-    // What the running runtime runs, never this process's own environment.
-    let host_key = matches!(
+    let running = matches!(
         runtime,
         Look::Running {
             status: Some(status),
             ..
-        } if status.host_key
+        } if status.list_pinned
     );
     StatusReport {
         host: Line::new(crate::identity::host_line(&src.config)),
@@ -571,9 +558,8 @@ fn gather_report(
         clock,
         feeds,
         delegated,
-        host_senders,
         workspaces,
-        host_key: host_key_line(src, host_key),
+        host_key: host_key_line(src, running),
         custody,
         memory_key,
         hosting: hosting_line(src),
@@ -638,13 +624,10 @@ fn hosting_line(src: &Sources) -> Option<Line> {
         .map(|error| Line::new(crate::runtime::host_work::refused_text(&error)))
 }
 
-/// `Host key:` (host-work-v1 §11.5): only while the running runtime reports
-/// the host encryption key's machinery on (`running`: `host.senders` or
-/// `host.native_mail`, designs/offline-tasks.md §3.1: the `[delegated]` or
-/// `[host_senders]` opt-in, or the debug hook, as its start decided them;
-/// only such a runtime keeps the key file reconciled with the device list,
-/// so without one a line could name a key the list voided), from the key
-/// file, whichever build made it. No runtime running: no line.
+/// `Host key:` (host-work-v1 §11.5): only while a runtime runs with a
+/// pinned device list (`running`: it keeps the key file reconciled with the
+/// list, so without one a line could name a key the list voided), from the
+/// key file, whichever build made it. No runtime running: no line.
 fn host_key_line(src: &Sources, running: bool) -> Option<Line> {
     if !running {
         return None;
@@ -1120,9 +1103,6 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.memory_key {
         out.push_str(&format!("{:<16}{}\n", "Memory key:", line.value));
     }
-    if let Some(line) = &report.host_senders {
-        out.push_str(&format!("{:<16}{}\n", "Host senders:", line.value));
-    }
     if let Some(line) = &report.clock {
         out.push_str(&format!("{:<16}{}\n", "Clock:", line.value));
     }
@@ -1366,7 +1346,6 @@ pub(crate) mod tests {
             clock: None,
             feeds: None,
             delegated: None,
-            host_senders: None,
             workspaces: None,
             host_key: None,
             custody: None,
@@ -1525,7 +1504,6 @@ pub(crate) mod tests {
             clock: None,
             feeds: None,
             delegated: None,
-            host_senders: None,
             workspaces: None,
             host_key: None,
             custody: None,
@@ -1673,35 +1651,6 @@ pub(crate) mod tests {
         assert!(shown.find("Custody:") < shown.find("Clock:"), "{shown}");
         assert!(shown.contains("Custody:        pending"), "{shown}");
         assert_eq!(report(dir.path()).custody, None);
-    }
-
-    /// The host senders' line (host-work-v1 §11; #227 review I2), when the
-    /// runtime reports one (opted out with something kept): after the
-    /// device list's, before the clock's. Never without a runtime.
-    #[test]
-    fn the_host_senders_line_shows_what_the_runtime_reports() {
-        let dir = tempfile::tempdir().unwrap();
-        let src = Sources::in_dir(dir.path());
-        let quiet = gather_full(&src, None, &running(RuntimeStatus::default()));
-        assert_eq!(quiet.host_senders, None);
-        assert!(!render(&quiet).contains("Host senders:"));
-        let text = "disabled; kept: control-feed enforcement for 1 revoked/held service, 0 delegated tasks finishing";
-        let kept = gather_full(
-            &src,
-            None,
-            &running(RuntimeStatus {
-                host_senders: Some(text.into()),
-                clock: Some("c".into()),
-                ..Default::default()
-            }),
-        );
-        assert_eq!(kept.host_senders, Some(Line::new(text)));
-        assert!(
-            render(&kept).contains(&format!("\nHost senders:   {text}\nClock:          c\n")),
-            "{}",
-            render(&kept)
-        );
-        assert_eq!(report(dir.path()).host_senders, None);
     }
 
     /// The control feeds' line (host-work-v1 §11.4, step 4's Decisions 12
@@ -1870,14 +1819,11 @@ pub(crate) mod tests {
     }
 
     /// `Host key:` (the host encryption key and its routine rotation,
-    /// host-work-v1 §11.5): only while the running runtime reports the key's
-    /// machinery on (`host.senders` or `host.native_mail`, opted in with
-    /// `[delegated]` or `[host_senders]`, or the debug hook, in any build;
-    /// designs/offline-tasks.md §3.1); then read from the key file, the
+    /// host-work-v1 §11.5): only while a runtime runs with a pinned device
+    /// list; then read from the key file, the
     /// current key's id, a pending one and the previous one with its
-    /// deadline; no line without a key file, without a runtime, or from a
-    /// runtime that runs neither (whatever this process's own hook says),
-    /// and only the line is added.
+    /// deadline; no line without a key file, without a runtime, or from one
+    /// with no list pinned, and only the line is added.
     #[test]
     fn the_host_key_line_reads_the_key_file() {
         use atem_client::encoding::b64u;
@@ -1901,18 +1847,16 @@ pub(crate) mod tests {
             .to_string(),
         );
         let text = format!("enc_kid {kid} (current)");
-        // No runtime, or one that runs neither: no line.
+        // No runtime, or one with no list pinned: no line.
         assert_eq!(host_key_line(&src, false), None);
         assert_eq!(report(dir.path()).host_key, None);
         let off = gather_full(&src, None, &running(RuntimeStatus::default()));
         assert_eq!(off.host_key, None);
-        // A runtime that runs it (an opted-in release host too: with
-        // `[delegated]` alone too).
         let got = gather_full(
             &src,
             None,
             &running(RuntimeStatus {
-                host_key: true,
+                list_pinned: true,
                 ..Default::default()
             }),
         );

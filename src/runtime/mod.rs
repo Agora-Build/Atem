@@ -194,13 +194,7 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
         eprintln!("atem runtime: {line}");
     }
     let mut app = crate::app::App::new();
-    let (features, mode) = host_work::startup_features(&config_dir);
-    app.host_features = features;
-    app.host_mode = Some(mode);
-    // With the control feeds on (opted in; or not, with something kept
-    // from an earlier opt-in or a store that can't be read), or with a
-    // pinned list (unlock custody, #234), the host is paired and connects
-    // only through the relay (the owner's decision of 2026-12-20), this
+    // With a pinned list the host is paired and connects only through the relay (the owner's decision of 2026-12-20), this
     // first connect too; a local link is for `atem pair` alone, which
     // holds it as its operation's from the install. Device-list files that
     // don't open count too while a pairing record exists (fail closed). The
@@ -219,8 +213,7 @@ pub async fn run_runtime(config_dir: PathBuf) -> Result<()> {
     // A selection an older build saved (the removed host policy's
     // fields): dropped now, under the pairing lock, before any connect.
     crate::station_route::drop_older_selection(&pairing);
-    let device_list = crate::app::device_list_files_pair(&pairing);
-    app.paired_host = crate::app::paired_host_for(app.host_features, device_list);
+    app.paired_host = crate::app::device_list_files_pair(&pairing);
     app.spawn_astation_connect();
     let options = server::Options {
         idle: idle_timeout(),

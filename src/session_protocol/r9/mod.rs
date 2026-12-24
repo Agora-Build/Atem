@@ -7,11 +7,9 @@
 //! (its `attachment_gen`), a principal's attachments together (its §H
 //! `control_gen`). An op of a feature the welcome doesn't list (such as
 //! `control_records`, `host_enc_key_get` and `host_enc_key_new`, of
-//! `host.senders`, which only an opted-in host or the debug-only hook lists) is
-//! `unsupported_version`; with it listed, `control_records` is handed to the
-//! runtime ([`ControlRecordsCall`]) and the two key ops served. The two key
-//! ops are served with `host.native_mail` listed too (designs/offline-tasks.md
-//! §3.1: it brings the host encryption key). With `host.unlock` listed (unlock
+//! `host.senders`, listed with hosting on) is `unsupported_version`; with it
+//! listed, `control_records` is handed to the runtime
+//! ([`ControlRecordsCall`]) and the two key ops served. With `host.unlock` listed (unlock
 //! custody's carrier, session-v1 R9.15: the runtime's custody on a host with
 //! a pinned list), `unlock_get` and `unlock_answer` of a custodian at the
 //! committed head are handed to the runtime ([`UnlockCall`]), which holds
@@ -495,22 +493,6 @@ pub struct R9Host {
     /// `work_cancel` are still taken: stops (ruling T27a; `work_cancel` by
     /// the ruling of 2026-12-18), when the runtime can serve them.
     host_work_stops: bool,
-    /// `host.delegated`, `host.alerts`, `host.senders` and
-    /// `host.native_mail` (the last three only with `delegated`), as the
-    /// runtime turned them on at its start (its opt-in or the debug-only
-    /// hook); listed only with hosting on. `host.task_hints` has no switch:
-    /// it is listed with `host.delegated`
-    /// ([`R9Host::task_hints_advertised`]).
-    delegated: bool,
-    alerts: bool,
-    senders: bool,
-    native_mail: bool,
-    /// The Station's messages to this host go to the Station link
-    /// ([`R9Host::relay_message`]): with `delegated`, and with the
-    /// runtime's control feeds on without it (`HostFeatures::controls`: an
-    /// opted-out host whose store keeps a control state), whatever the
-    /// welcome lists.
-    station: bool,
     /// Unlock custody's carrier (`host.unlock`, session-v1 R9.15): custody
     /// runs on this host (its gate, a pinned list), as the runtime says
     /// each pass ([`R9Host::set_unlock_feature`]).
@@ -791,9 +773,9 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// decision 4), any one of which listed serves it; the first is the one a
 /// refusal names: `control_records` is `host.senders`'s;
 /// `host_enc_key_get` and `host_enc_key_new` are `host.senders`'s and
-/// `host.native_mail`'s (the host encryption key's machinery runs with
-/// either, designs/offline-tasks.md §3.1); `work_interrupt` and
-/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s;
+/// `host.native_mail`'s; `work_interrupt` and
+/// `work_resolve` are `host.delegated`'s; `alert_list` is `host.alerts`'s,
+/// which no host lists;
 /// and, not delegated work's but refused the same way, `unlock_get` and
 /// `unlock_answer` are `host.unlock`'s (unlock custody, session-v1 R9.15),
 /// `key_get` and `key_put` `host.keys`' (K rotation v2, R9.16).
@@ -873,7 +855,7 @@ impl Default for R9Host {
 impl R9Host {
     pub fn enable_host_work(&mut self, enabled: bool) {
         self.host_work_enabled = enabled;
-        if !self.task_hints_advertised() {
+        if !self.host_work_enabled {
             self.push.drop_pending_tasks();
         }
     }
@@ -914,36 +896,6 @@ impl R9Host {
             .is_some_and(|c| matches!(&c.phase, Phase::Open(a) if a.offered_senders))
     }
 
-    /// The runtime's delegated features. `alerts` requires `delegated`.
-    pub fn set_delegated_features(&mut self, delegated: bool, alerts: bool) {
-        self.delegated = delegated;
-        self.alerts = alerts && delegated;
-        if !self.task_hints_advertised() {
-            self.push.drop_pending_tasks();
-        }
-    }
-
-    /// The runtime's host-sender opt-in. It requires `delegated`
-    /// ([`R9Host::set_delegated_features`]).
-    pub fn set_senders_feature(&mut self, senders: bool) {
-        self.senders = senders;
-    }
-
-    /// The runtime's `host.native_mail` (designs/offline-tasks.md §3.1:
-    /// with `delegated` in the on mode). It requires `delegated`
-    /// ([`R9Host::set_delegated_features`]).
-    pub fn set_native_mail_feature(&mut self, native_mail: bool) {
-        self.native_mail = native_mail;
-    }
-
-    /// The runtime's control feeds (`HostFeatures::controls`): the
-    /// Station's messages to this host are taken for its Station link.
-    /// `delegated` needs it; an opted-out host that keeps a control state
-    /// has it without `delegated`.
-    pub fn set_station_feature(&mut self, station: bool) {
-        self.station = station;
-    }
-
     /// Whether the welcome lists `host.unlock` and the unlock ops are
     /// served (session-v1 R9.15): unlock custody runs here (its gate on a
     /// host with a pinned list, `HostBridge::custody_runs`), set by the
@@ -966,38 +918,6 @@ impl R9Host {
             self.key_hinted.clear();
         }
         self.keys = keys;
-    }
-
-    /// Whether this host currently offers `host.senders` in its welcome.
-    fn senders_advertised(&self) -> bool {
-        self.host_work_enabled && self.delegated && self.senders
-    }
-
-    /// Whether this host currently offers `host.native_mail` in its welcome
-    /// (designs/offline-tasks.md §3.1, §7.1): beside `host.delegated`, with
-    /// hosting on.
-    fn native_mail_advertised(&self) -> bool {
-        self.host_work_enabled && self.delegated && self.native_mail
-    }
-
-    /// Whether this host's welcome lists `host.alerts`: hosting on, and the
-    /// hook's `host.delegated` and `host.alerts`. The one rule for both the
-    /// welcome and the making (signing and first send) of `outcome_unknown`
-    /// hints (host-work-v1 §11.3: "only behind `host.alerts`"), so the two
-    /// can't disagree; hints already made are resent whatever it says then
-    /// (session-v1 R9.9).
-    fn alerts_advertised(&self) -> bool {
-        self.host_work_enabled && self.delegated && self.alerts
-    }
-
-    /// Whether this host's welcome lists `host.task_hints`: hosting on and
-    /// `host.delegated` (in every build: task hints exist only for delegated
-    /// native tasks). The one rule for the welcome and the making (signing
-    /// and first send) of `task_status` hints (designs/offline-tasks.md
-    /// §4.4), so the two can't disagree; hints already made are resent
-    /// whatever it says then.
-    fn task_hints_advertised(&self) -> bool {
-        self.host_work_enabled && self.delegated
     }
 
     /// The features a welcome lists: the one source of what this host takes
@@ -1031,32 +951,18 @@ impl R9Host {
                 // §1.2): a feature of no op, so a client offers no
                 // "Complete" for tasks.
                 atem_client::session::host_work::TURN_RESULTS_FEATURE.to_owned(),
+                atem_client::session::host_work::DELEGATED_FEATURE.to_owned(),
+                // A host that reads natives' sealed objects from its native
+                // mailbox: a phone may seal to it while it is offline
+                // (designs/offline-tasks.md §3.1, §7.1).
+                atem_client::session::host_work::NATIVE_MAIL_FEATURE.to_owned(),
+                // `work_interrupt`'s `rollback` (owner decision 2026-12-15).
+                atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE.to_owned(),
+                // A native task's `task_status` push hints to its sender
+                // (designs/offline-tasks.md §4.4).
+                atem_client::session::host_work::TASK_HINTS_FEATURE.to_owned(),
+                atem_client::session::host_work::SENDERS_FEATURE.to_owned(),
             ]);
-            if self.delegated {
-                features.push(atem_client::session::host_work::DELEGATED_FEATURE.to_owned());
-                // Beside it, a host that reads natives' sealed objects from
-                // its native mailbox: a phone may seal to it while it is
-                // offline (designs/offline-tasks.md §3.1, §7.1).
-                if self.native_mail_advertised() {
-                    features.push(atem_client::session::host_work::NATIVE_MAIL_FEATURE.to_owned());
-                }
-                // `work_interrupt`'s `rollback`, wherever `work_interrupt`
-                // is served (owner decision 2026-12-15, for Astation's
-                // agreement).
-                features
-                    .push(atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE.to_owned());
-            }
-            if self.alerts_advertised() {
-                features.push(atem_client::session::host_work::ALERTS_FEATURE.to_owned());
-            }
-            // A native task's `task_status` push hints to its sender
-            // (designs/offline-tasks.md §4.4), wherever `host.delegated` is.
-            if self.task_hints_advertised() {
-                features.push(atem_client::session::host_work::TASK_HINTS_FEATURE.to_owned());
-            }
-            if self.senders_advertised() {
-                features.push(atem_client::session::host_work::SENDERS_FEATURE.to_owned());
-            }
         }
         // Unlock custody's carrier (session-v1 R9.15), hosting on or off:
         // a custodian unlocks this host's keys, not its agents.
@@ -1194,11 +1100,6 @@ impl R9Host {
         let mut host = R9Host {
             host_work_enabled: false,
             host_work_stops: false,
-            delegated: false,
-            alerts: false,
-            senders: false,
-            native_mail: false,
-            station: false,
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
@@ -2361,11 +2262,10 @@ impl R9Host {
         self.services_unchecked
     }
 
-    /// At construction, before any channel: whether the control state
-    /// starts unchecked (with the control feeds on it does, until the runtime
-    /// loads it: fail closed from the start).
-    pub fn start_services_unchecked(&mut self, unchecked: bool) {
-        self.services_unchecked = unchecked;
+    /// At construction, before any channel: the control state starts
+    /// unchecked, until the runtime loads it (fail closed from the start).
+    pub fn start_services_unchecked(&mut self) {
+        self.services_unchecked = true;
     }
 
     /// The host's control state can (`false`) or can't (`true`) be checked
@@ -2615,10 +2515,9 @@ impl R9Host {
             // (`host.delegated` for the first two).
             let stop_while_paused = !self.host_work_enabled
                 && self.host_work_stops
-                && self.delegated
                 && match op {
                     Some("work_interrupt" | "work_cancel") => self.offered_delegated(att),
-                    Some("control_records") => self.senders && self.offered_senders(att),
+                    Some("control_records") => self.offered_senders(att),
                     _ => false,
                 };
             let unadvertised = op
@@ -2658,8 +2557,7 @@ impl R9Host {
                 )
             ) {
                 // A host-work op of a feature this host doesn't advertise
-                // (`host.delegated`'s and `host.alerts`', listed only as the
-                // runtime's opt-in or its debug-only hook turns them on) is refused as every
+                // (`alert_list`'s; any with hosting off) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
                 // v1 §7), naming the feature; it is never decoded or queued.
                 // Advertised, it is queued for the runtime like the others.
@@ -2738,12 +2636,10 @@ impl R9Host {
                     }
                     match read_request(plain) {
                         Ok(re) => {
-                            let state = if self.senders_advertised() {
+                            let state = if self.host_work_enabled {
                                 State::Enabled
-                            } else if self.senders {
-                                State::Paused
                             } else {
-                                State::Disabled
+                                State::Paused
                             };
                             let status = Status {
                                 id: new_id(),
@@ -3399,38 +3295,6 @@ impl R9Host {
             .resolved(approval_id, &reason, signer_of(&parts.list), wall);
     }
 
-    /// An alert was raised (host-work-v1 §11.3; the bridge hands it over
-    /// once its row is committed, so it is durable before any hint shows
-    /// it): its `outcome_unknown` hints, one per native member holding
-    /// `control` at the head, the task, session, sender and the alert's own
-    /// reason sealed to each (R9.9). Only while the welcome lists
-    /// `host.alerts` ([`R9Host::alerts_advertised`]: hosting on, the
-    /// hook's features on; host-work-v1 §11.3 "Compatibility"), and never
-    /// while push is suppressed (`push_suppressed`). An alert raised while
-    /// either holds is never hinted later.
-    pub fn alert_opened<J: Journal>(
-        &mut self,
-        alert: &atem_client::session::alerts::Alert,
-        parts: &mut Parts<'_, J>,
-    ) {
-        if !self.alerts_advertised() {
-            return;
-        }
-        self.push.suppress(push_suppressed(parts));
-        let wall = parts.now.host.wall_ms;
-        let Some(key) = alert_push_key(&parts.list, &alert.alert_id) else {
-            return;
-        };
-        let plain = atem_client::push::AlertPlain {
-            task_id: alert.task_id.clone(),
-            session_id: alert.session_id.clone(),
-            sender: alert.sender.clone(),
-            reason: alert.reason.clone(),
-        };
-        self.push
-            .alert_opened(key, alert.created_at, &plain, signer_of(&parts.list), wall);
-    }
-
     /// A delegated native task was admitted or settled (designs/offline-
     /// tasks.md §4.4; the bridge hands it over once its record is committed,
     /// so it is durable before any hint shows it): one `task_status` hint to
@@ -3451,7 +3315,7 @@ impl R9Host {
         fact: &push::TaskStatusFact,
         parts: &mut Parts<'_, J>,
     ) {
-        if !self.task_hints_advertised() {
+        if !self.host_work_enabled {
             return;
         }
         if let Some(why) = push_suppressed(parts) {
@@ -3487,7 +3351,7 @@ impl R9Host {
     /// room (an acknowledged task's slot, or one whose window ended). Only
     /// while the welcome lists `host.task_hints`.
     fn sign_waiting_tasks<J: Journal>(&mut self, parts: &mut Parts<'_, J>) {
-        if !self.task_hints_advertised() {
+        if !self.host_work_enabled {
             self.push.drop_pending_tasks();
             return;
         }
@@ -3531,18 +3395,6 @@ impl R9Host {
             signer_of(&parts.list),
             wall,
         );
-    }
-
-    /// An alert ended (its task resolved, or a reply moved it): its hints
-    /// are not sent again (an alert has no resolved hint, R9.9).
-    pub fn alert_ended(&mut self, alert_id: &str) {
-        self.push.alert_ended(alert_id);
-    }
-
-    /// The alerts whose hints still wait for the relay (what the bridge
-    /// asks the store about: one that ended stops its hints).
-    pub fn hinted_alerts(&self) -> Vec<String> {
-        self.push.alert_ids()
     }
 
     /// An unlock asked (R9.9's `unlock_requested`, unlock custody): its
@@ -3672,19 +3524,16 @@ impl R9Host {
         // refuses it as a Station fault (host-work-v1 §11.4; Task 30 review
         // 5); one the peek can't read (a duplicate `op` key, a page cut
         // short) by its top-level names, scanned (`peek`, Task 33 review
-        // m2). The Station's custody put answers among them (#234); with a
-        // mailbox of the host's own (`host.senders`, or `host.native_mail`:
-        // designs/offline-tasks.md §2.4), its mailbox messages to this host
-        // too (host-work-v1 §11.5).
+        // m2). The Station's custody put answers among them (#234), and
+        // its mailbox messages to this host (host-work-v1 §11.5).
         #[derive(serde::Deserialize)]
         struct Peek {
             op: Option<String>,
         }
-        let mailboxes = self.senders || self.native_mail;
         let is_station = |op: &str| {
             is_station_message(op)
                 || is_custody_message_to_host(op)
-                || (mailboxes && is_mailbox_message_to_host(op))
+                || is_mailbox_message_to_host(op)
         };
         let station = match serde_json::from_str::<Peek>(text) {
             Ok(Peek { op }) => op.as_deref().is_some_and(is_station),
@@ -4399,22 +4248,6 @@ fn approval_key(
         &request.session_id,
         &request.process_gen,
         &request.approval_id,
-    ))
-}
-
-/// An alert's push identity on this host (R9.9, "`outcome_unknown` hint"):
-/// the pinned list's account and genesis, this host and its trust
-/// generation, the alert's id.
-fn alert_push_key(list: &DeviceList<'_>, alert_id: &str) -> Option<atem_client::push::AlertKey> {
-    let DeviceList::Open { m, .. } = list else {
-        return None;
-    };
-    let pin = m.pin_of();
-    Some(atem_client::push::AlertKey::new(
-        m.membership(),
-        &pin.host_id,
-        pin.host_trust_gen,
-        alert_id,
     ))
 }
 

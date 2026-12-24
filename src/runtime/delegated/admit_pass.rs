@@ -382,13 +382,13 @@ impl HostBridge {
         })
     }
 
-    /// Each pass while hosting runs, with `host.senders` on (and the
-    /// store this identity's, its tables made): the refusals to report,
+    /// Each pass while hosting runs (and the store
+    /// this identity's, its tables made): the refusals to report,
     /// then every inbox row decided (the module docs). The senders whose
     /// task starts the inbox holds follow it as it now stands. Debug
     /// builds: held while a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_mail(&mut self, cx: &mut Cx) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {
@@ -738,11 +738,11 @@ impl HostBridge {
     /// trigger), each sealed with its message's current state and enqueued,
     /// the mark cleared, in one transaction; at most
     /// [`STATUSES_PER_PASS`] a pass; then the whole refusals a resend asked
-    /// again. With `host.senders` on, while hosting runs or is paused (a
+    /// again. While hosting runs or is paused (a
     /// device-list entry's effects change tasks then too). Kept owed while
     /// this host can't sign.
     pub(super) fn mail_statuses(&mut self) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {

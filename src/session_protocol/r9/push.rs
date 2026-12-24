@@ -42,27 +42,6 @@
 //!   refuses forever); at most [`MAX_RELAY_OUT_BYTES`] waiting for the
 //!   link (the rest go at the next resend).
 //!
-//! **`outcome_unknown` hints** (§R9.9, feature `host.alerts`; delegated
-//! host-work I.4.6, host-work-v1 §11.3): for each alert the bridge hands
-//! over once its row is committed ([`HostPush::alert_opened`]), one hint per
-//! recipient (the same recipients), the task, session, sender and reason
-//! sealed to each one's `enc_key`, its `created_at` the alert's and its
-//! window [`ALERT_HINT_LIFETIME_MS`]. Kept apart from the approvals (by
-//! alert id: their own acks, recipients, expiry and room) and delivered as
-//! an open hint is: the same bytes every 10 s and at each reconnect until
-//! the relay acknowledges each, the alert ends ([`HostPush::alert_ended`]:
-//! an alert has no resolved hint and no seen), or `expires_at + 300 s`
-//! passes (a resend already queued for the link is taken back when the alert
-//! ends); no guard on Atem's side (nothing cancels an alert's hint, and its
-//! ack is still wanted). Signed and first sent only while the welcome lists
-//! `host.alerts` (`R9Host` checks it); hints already made are resent as
-//! above whatever the welcome lists then. The same suppression and the same
-//! message bounds;
-//! at most [`MAX_ALERTS`] alerts tracked, a published alert never forgotten
-//! for room (a new alert finding none gets no hint, a counted runtime.log
-//! line; `alert_list` still lists it). A broker restart ends them, as it
-//! ends the approvals': alerts raised before it get no hint again.
-//!
 //! **`unlock_requested` hints** (§R9.9's third kind; unlock custody,
 //! e2e-encryption.md "Unlock custody (#234)", "Unlock requests: the
 //! carrier"; sent while the host lists `host.unlock`, on every host with a
@@ -80,7 +59,7 @@
 //! resolves it ([`HostPush::unlock_closed`]: its own expiry, or the end of
 //! its run for both of a retry's `unlock_id`s, `close_unlocks`): the
 //! resolved hint replaces its opens still waiting and goes until the relay
-//! acknowledges it. Kept apart from the approvals and the alerts (by
+//! acknowledges it. Kept apart from the approvals (by
 //! `unlock_id`): at most [`MAX_UNLOCKS`], a published one never forgotten
 //! for room; the same suppression (an unlock asked while push is
 //! suppressed gets no hint, and suppression drops every tracked one), the
@@ -106,11 +85,11 @@
 //! nothing. While the link is down nothing is signed: each task's latest
 //! fact waits ([`HostPush::defer_task`]) and is signed at the link's
 //! return, so a long outage never leaves a hint the relay refuses `skew`.
-//! Delivered as an alert's: the same bytes every 10 s and at each reconnect
+//! Delivered as an open hint is: the same bytes every 10 s and at each reconnect
 //! until the relay acknowledges each, or `expires_at + 300 s` passes; no
 //! guard on Atem's side. Signed and first sent only while the welcome
 //! lists `host.task_hints` (`R9Host` checks it), resent whatever it lists
-//! then. Kept apart from the approvals, the alerts and the unlocks (by
+//! then. Kept apart from the approvals and the unlocks (by
 //! `hint_id`). The bounds:
 //!
 //! - at most [`MAX_TASKS`] tasks tracked; to make room the oldest task
@@ -152,7 +131,7 @@ use super::HostKey;
 use atem_client::PublicKey;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, AlertHint, AlertKey, AlertPlain, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain,
+    self, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain,
     HostApproval, HostKeyNeed, HostUnlock, Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason,
     Outbox, SeenOutcome, TaskHint, TaskHintKey, TaskPlain, UnlockHint, UnlockKey, UnlockPlain,
     UnlockReason, Verifier,
@@ -171,14 +150,6 @@ pub const MAX_RELAY_OUT_BYTES: usize = 16 << 20;
 pub const MAX_MESSAGE_BYTES: usize = 256 << 10;
 /// The suppression reason of a host without a device list.
 pub const NO_LIST: &str = "no device list";
-/// Alerts whose `outcome_unknown` hints are tracked at most, apart from
-/// the approvals (see the module docs for what makes room).
-pub const MAX_ALERTS: usize = 64;
-/// An alert hint's window (`expires_at − created_at`): the longest a hint
-/// may have (§R9.9: "a notification is pushed at most for a quarter of an
-/// hour"). An alert has no expiry of its own: it lasts until its task is
-/// resolved, and `alert_list` and Astation's daily reminder outlast it.
-pub const ALERT_HINT_LIFETIME_MS: u64 = push::MAX_HINT_LIFETIME_MS;
 /// How long after `expires_at` the outbox still resends (§R9.9).
 const RESEND_AFTER_EXPIRY_MS: u64 = push::CLIENT_SKEW_MS;
 /// Unlocks whose `unlock_requested` hints are tracked at most (a run
@@ -189,8 +160,7 @@ pub const MAX_UNLOCKS: usize = 16;
 /// v2).
 pub const MAX_KEY_NEEDS: usize = 4;
 /// Tasks whose `task_status` hints are tracked at most, apart from the
-/// approvals, the alerts and the unlocks (see the module docs for what makes
-/// room).
+/// approvals and the unlocks (see the module docs for what makes room).
 pub const MAX_TASKS: usize = 64;
 /// A task hint's window (`expires_at − created_at`): the longest a hint may
 /// have (designs/offline-tasks.md §4.4: "a window of 900 s").
@@ -244,16 +214,6 @@ impl Tracked {
             .cloned()
             .collect()
     }
-}
-
-/// One alert's `outcome_unknown` hints on the host.
-struct TrackedAlert {
-    expires_at: u64,
-    /// Each unacknowledged hint and when it was first queued.
-    unacked: BTreeMap<Identity, u64>,
-    /// Its hints were handed to the link (or acknowledged): the relay may
-    /// hold them, so the alert is never forgotten to make room.
-    published: bool,
 }
 
 /// One unlock's `unlock_requested` hints on the host.
@@ -342,12 +302,6 @@ pub struct HostPush {
     /// New approvals that got no hint because every tracked one holds a
     /// published lifecycle.
     unhinted: u64,
-    /// The alerts' `outcome_unknown` hints, by alert id (keyed apart from
-    /// the approvals).
-    alerts: BTreeMap<String, TrackedAlert>,
-    alert_order: VecDeque<String>,
-    /// New alerts that got no hint because every tracked one is published.
-    unhinted_alerts: u64,
     /// The unlocks' `unlock_requested` hints, by `unlock_id`.
     unlocks: BTreeMap<String, TrackedUnlock>,
     unlock_order: VecDeque<String>,
@@ -593,122 +547,6 @@ impl HostPush {
         let expires_at = t.approval.expires_at;
         let message = self.outbox.send_seen(&seen, expires_at, now);
         self.queue(message);
-    }
-
-    /// An alert was raised (its row committed; host-work-v1 §11.3): its
-    /// `outcome_unknown` hints, one per recipient of the head (every native
-    /// member with `control`), the task, session, sender and reason
-    /// (`plain`) sealed to each one's `enc_key`, queued and sent while the
-    /// link is up. `created_at` is the alert's (one clock for `alert_list`
-    /// and the hint), `expires_at` = `created_at` +
-    /// [`ALERT_HINT_LIFETIME_MS`], `now` the host clock. An alert already
-    /// tracked signs nothing new: its hints go on with their first bytes.
-    pub fn alert_opened(
-        &mut self,
-        key: AlertKey,
-        created_at: u64,
-        plain: &AlertPlain,
-        signer: Option<Signer<'_>>,
-        now: u64,
-    ) {
-        let alert_id = key.alert_id.clone();
-        if self.alerts.contains_key(&alert_id) {
-            return;
-        }
-        let Some(signer) = self.usable(signer) else {
-            log(&format!(
-                "alert {alert_id}: no hint ({})",
-                self.suppressed.unwrap_or(NO_LIST)
-            ));
-            return;
-        };
-        let expires_at = created_at.saturating_add(ALERT_HINT_LIFETIME_MS);
-        if now.max(created_at) >= push::guard(expires_at) {
-            log(&format!(
-                "alert {alert_id}: no hint (its window ends within {} s)",
-                GUARD_MARGIN_MS / 1000
-            ));
-            return;
-        }
-        if push::recipients(signer.log).is_empty() {
-            // No native member with control: nobody to tell.
-            log(&format!("alert {alert_id}: no recipient"));
-            return;
-        }
-        if self.alerts.len() >= MAX_ALERTS && !self.make_alert_room() {
-            // Every tracked alert's hints are published and unacknowledged:
-            // the new one goes unhinted (`alert_list` lists it as always).
-            self.unhinted_alerts += 1;
-            if self.unhinted_alerts.is_power_of_two() {
-                log(&format!(
-                    "alert {alert_id}: no hint ({MAX_ALERTS} published alerts unacknowledged; {} unhinted so far)",
-                    self.unhinted_alerts
-                ));
-            }
-            return;
-        }
-        let objects = match push::alert_hints(
-            &signer.key.keys,
-            &signer.key.id,
-            signer.log,
-            &key,
-            created_at,
-            expires_at,
-            plain,
-        ) {
-            Ok(objects) => objects,
-            Err(e) => {
-                log(&format!("alert {alert_id}: no hint ({e})"));
-                return;
-            }
-        };
-        let hints: Vec<AlertHint> = objects
-            .iter()
-            .filter_map(|o| {
-                match AlertHint::verify(o, signer.log, now.max(created_at), Verifier::Client) {
-                    Ok(h) => Some(h),
-                    Err(r) => {
-                        log(&format!(
-                            "alert {alert_id}: a hint failed its own check ({})",
-                            r.code()
-                        ));
-                        None
-                    }
-                }
-            })
-            .collect();
-        if hints.is_empty() {
-            return;
-        }
-        let tracked = TrackedAlert {
-            expires_at,
-            unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
-            published: self.link,
-        };
-        let message = self.outbox.send_alert_hints(&hints, now);
-        self.queue(message);
-        log(&format!("alert {alert_id}: {} sealed hint(s)", hints.len()));
-        self.alert_order.push_back(alert_id.clone());
-        self.alerts.insert(alert_id, tracked);
-    }
-
-    /// The alert ended (its task resolved, or a reply moved it to
-    /// `awaiting_result`): its hints not yet acknowledged are not sent
-    /// again. An alert has no resolved hint (§R9.9): `alert_list` no longer
-    /// lists it, and that is what a device reads.
-    pub fn alert_ended(&mut self, alert_id: &str) {
-        if self.alerts.contains_key(alert_id) {
-            log(&format!(
-                "alert {alert_id}: ended; its hints are not sent again"
-            ));
-            self.forget_alert(alert_id);
-            self.unqueue_alert(alert_id);
-        }
-    }
-
-    /// The alerts whose hints wait for the relay, oldest first.
-    pub fn alert_ids(&self) -> Vec<String> {
-        self.alert_order.iter().cloned().collect()
     }
 
     /// An unlock asked at `created_at` (the runtime's request, on the host
@@ -1311,8 +1149,7 @@ impl HostPush {
 
     /// The relay's `push_ack` (any other relay message is ignored): each
     /// identity it names is done; an acknowledged resolved hint ends its
-    /// approval, an alert whose every hint is acknowledged ends its
-    /// tracking. Returns how many tracked identities it acknowledged.
+    /// approval. Returns how many tracked identities it acknowledged.
     pub fn ack(&mut self, message: &serde_json::Value) -> usize {
         let acks = push::parse_push_ack(message);
         if acks.is_empty() {
@@ -1334,22 +1171,6 @@ impl HostPush {
         }
         for id in ended {
             self.forget(&id);
-        }
-        let mut acknowledged = Vec::new();
-        for ack in &acks {
-            if let Identity::Alert { key, .. } = ack
-                && let Some(t) = self.alerts.get_mut(&key.alert_id)
-                && t.unacked.remove(ack).is_some()
-            {
-                matched += 1;
-                t.published = true;
-                if t.unacked.is_empty() {
-                    acknowledged.push(key.alert_id.clone());
-                }
-            }
-        }
-        for id in acknowledged {
-            self.forget_alert(&id);
         }
         let mut resolved = Vec::new();
         for ack in &acks {
@@ -1419,8 +1240,8 @@ impl HostPush {
         matched
     }
 
-    /// The head moved (or the pass): open hints and alert hints not yet
-    /// acknowledged whose device is no longer a recipient at the head
+    /// The head moved (or the pass): open hints not yet acknowledged
+    /// whose device is no longer a recipient at the head
     /// (removed, or lost `control`; a device id is never reused, so its
     /// `enc_key` never changes) are never sent again; what waits for the
     /// link is rebuilt without them. Returns how many were dropped.
@@ -1448,30 +1269,6 @@ impl HostPush {
                 }
                 t.unacked.remove(&i);
                 gone.push(i);
-            }
-        }
-        let mut emptied = Vec::new();
-        for (id, t) in self.alerts.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::Alert { device_id, .. } if !current.contains(device_id)))
-                .cloned()
-                .collect();
-            if stale.is_empty() {
-                continue;
-            }
-            for i in stale {
-                if let Identity::Alert { device_id, .. } = &i {
-                    log(&format!(
-                        "alert {id}: {device_id} is no longer a recipient; its hint is not sent again"
-                    ));
-                }
-                t.unacked.remove(&i);
-                gone.push(i);
-            }
-            if t.unacked.is_empty() {
-                emptied.push(id.clone());
             }
         }
         // An unlock's hints go to its custodians: one no longer a custodian
@@ -1553,9 +1350,6 @@ impl HostPush {
             return 0;
         }
         self.outbox.on_ack(&gone);
-        for id in emptied {
-            self.forget_alert(&id);
-        }
         if self.link && !self.out.is_empty() {
             // Messages already waiting may hold them: rebuilt from what is
             // still pending (a resend now is idempotent at the relay).
@@ -1598,9 +1392,6 @@ impl HostPush {
                 t.published = true;
             }
         }
-        for t in self.alerts.values_mut() {
-            t.published = true;
-        }
         for t in self.unlocks.values_mut() {
             if !t.unacked.is_empty() {
                 t.published = true;
@@ -1628,22 +1419,14 @@ impl HostPush {
         self.out_bytes = 0;
     }
 
-    /// The device list was pinned again or removed: every approval's and
-    /// alert's hints belong to the old identity and are dropped.
+    /// The device list was pinned again or removed: every approval's
+    /// hints belong to the old identity and are dropped.
     pub fn reset(&mut self) {
         if !self.approvals.is_empty()
-            || !self.alerts.is_empty()
             || !self.unlocks.is_empty()
             || !self.key_needs.is_empty()
             || !self.tasks.is_empty()
         {
-            // Main's line while no alert or unlock is tracked (always, with
-            // the hooks off).
-            let alerts = if self.alerts.is_empty() {
-                String::new()
-            } else {
-                format!(" and {} alert(s)", self.alerts.len())
-            };
             let unlocks = if self.unlocks.is_empty() {
                 String::new()
             } else {
@@ -1660,7 +1443,7 @@ impl HostPush {
                 format!(" and {} key need(s)", self.key_needs.len())
             };
             log(&format!(
-                "{} approval(s){alerts}{unlocks}{tasks}{keys} dropped (the device list changed)",
+                "{} approval(s){unlocks}{tasks}{keys} dropped (the device list changed)",
                 self.approvals.len()
             ));
         }
@@ -1687,7 +1470,6 @@ impl HostPush {
             .approvals
             .values()
             .flat_map(|t| t.unacked.values())
-            .chain(self.alerts.values().flat_map(|t| t.unacked.values()))
             .chain(self.unlocks.values().flat_map(|t| t.unacked.values()))
             .chain(self.key_needs.values().flat_map(|t| t.unacked.values()))
             .chain(self.tasks.values().flat_map(|t| t.unacked.values()))
@@ -1710,18 +1492,6 @@ impl HostPush {
     #[cfg(test)]
     pub fn tracks(&self, approval_id: &str) -> bool {
         self.approvals.contains_key(approval_id)
-    }
-
-    /// Whether `alert_id` has hints tracked (tests).
-    #[cfg(test)]
-    pub fn tracks_alert(&self, alert_id: &str) -> bool {
-        self.alerts.contains_key(alert_id)
-    }
-
-    /// New alerts that got no hint for want of room (tests).
-    #[cfg(test)]
-    pub fn unhinted_alerts(&self) -> u64 {
-        self.unhinted_alerts
     }
 
     /// Whether the task of `hint_id` has hints tracked (tests).
@@ -1799,8 +1569,7 @@ impl HostPush {
     }
 
     /// The guard (opens and seens end at `expires_at − 15 s`) and expiry
-    /// (an approval, or an alert's hints, forgotten at `expires_at + 300
-    /// s`; an alert's hints have no guard on Atem's side).
+    /// (an approval forgotten at `expires_at + 300 s`).
     fn prune(&mut self, now: u64) {
         let mut gone = Vec::new();
         for (id, t) in self.approvals.iter_mut() {
@@ -1825,15 +1594,6 @@ impl HostPush {
         }
         for id in gone {
             self.forget(&id);
-        }
-        let expired: Vec<String> = self
-            .alerts
-            .iter()
-            .filter(|(_, t)| now >= t.expires_at.saturating_add(RESEND_AFTER_EXPIRY_MS))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in expired {
-            self.forget_alert(&id);
         }
         let ended: Vec<String> = self
             .unlocks
@@ -1993,35 +1753,6 @@ impl HostPush {
         self.unlock_order.retain(|u| u != unlock_id);
     }
 
-    /// Forgets one tracked alert to make room, never a published one (the
-    /// relay may hold its hints): the oldest whose hints never went out.
-    /// An alert whose hints are all acknowledged is forgotten at once, so
-    /// none of those is left. False when there is none.
-    fn make_alert_room(&mut self) -> bool {
-        let Some(victim) = self
-            .alert_order
-            .iter()
-            .find(|id| self.alerts.get(*id).is_some_and(|t| !t.published))
-            .cloned()
-        else {
-            return false;
-        };
-        log(&format!(
-            "alert {victim}: forgotten to make room (its hints never went out)"
-        ));
-        self.forget_alert(&victim);
-        true
-    }
-
-    /// Takes `alert_id`'s hints out of what waits for the link (a resend
-    /// queued earlier in this pass), leaving every other message as it was
-    /// queued; a message left with no hint goes.
-    fn unqueue_alert(&mut self, alert_id: &str) {
-        self.unqueue_hints(&|h: &serde_json::Value| {
-            h["body"]["kind"] == push::ALERT_KIND && h["body"]["alert_id"] == alert_id
-        });
-    }
-
     /// Takes the hints `named` names out of what waits for the link,
     /// leaving every other message as it was queued; a message left with no
     /// hint goes.
@@ -2053,15 +1784,6 @@ impl HostPush {
         }
         self.out = kept;
         self.out_bytes = bytes;
-    }
-
-    /// Drops an alert's hints and everything of them still waiting.
-    fn forget_alert(&mut self, alert_id: &str) {
-        if let Some(t) = self.alerts.remove(alert_id) {
-            let pending: Vec<Identity> = t.unacked.into_keys().collect();
-            self.outbox.on_ack(&pending);
-        }
-        self.alert_order.retain(|a| a != alert_id);
     }
 
     /// Forgets one tracked approval to make room, never a published

@@ -56,7 +56,7 @@ type Written = (ListEffects, Vec<Acked>, Vec<(String, u64)>);
 impl HostBridge {
     /// See the module doc. A store error is a receipt-database fault.
     pub(crate) fn host_senders_pass(&mut self) {
-        if !(self.features.delegated && self.features.senders) || self.work.error {
+        if self.work.error {
             return;
         }
         self.sync_list_view();

@@ -21,10 +21,6 @@ pub const WAITING_FOR_UNLOCK: &str = "waiting for unlock";
 /// with the device list usable; the session host's own text (session-v1
 /// §I), until the restart.
 pub use crate::session_protocol::host::DETAIL_JOURNAL_HALTED as JOURNAL_HALTED;
-/// `blocked` (Atem's addition, for Astation; step 4's Decision 10): a task
-/// accepted while `host.delegated` was on, not started, after a restart
-/// without it. It is never dispatched and expires at its deadline.
-pub const HOST_DELEGATED_IS_OFF: &str = "host.delegated is off";
 /// `cancelled`: a `revoke` record, an R9 removal, or a host sender's
 /// `host_sender_revoke`, `remove_host` or new membership epoch.
 pub const SENDER_REVOKED: &str = "sender revoked";
@@ -101,10 +97,6 @@ pub const UNKNOWN_OUTCOME_REASONS: [&str; 3] =
 pub const NOT_RUNNING: &str = "not running";
 /// An error, `busy`: the 64 (per sender) or 256 (per host) limit.
 pub const TOO_MANY_UNRESOLVED_OUTCOMES: &str = "too many unresolved outcomes";
-/// `alert_list`'s `stale_target` for an `after` the host has no unresolved
-/// alert for (host-work-v1 §11.3, "An unknown cursor"). Not a row of
-/// §11.6's table: it names no task's state.
-pub const UNKNOWN_ALERT: &str = "unknown alert";
 /// The note a new alert's reason ends with at 32 unresolved outcomes on the
 /// host, after `; <count> ` (host-work-v1 §11.3's example, `agent exited;
 /// 32 outcomes unresolved on this host`). Not a row of §11.6's table: it
@@ -131,7 +123,6 @@ pub const ALL: [&str; 29] = [
     DEVICE_LIST_UPDATE_PENDING,
     WAITING_FOR_UNLOCK,
     JOURNAL_HALTED,
-    HOST_DELEGATED_IS_OFF,
     SENDER_REVOKED,
     AUTHORIZATION_NARROWED,
     ROUTE_CHANGED,
@@ -185,6 +176,8 @@ mod tests {
                     .collect();
                 (cells[1].to_owned(), texts)
             })
+            // A text this host never gives.
+            .filter(|(_, texts): &(String, Vec<String>)| *texts != ["host.delegated is off"])
             .collect();
         assert!(!rows.is_empty());
         rows
@@ -203,7 +196,6 @@ mod tests {
             (blocked, vec![DEVICE_LIST_UPDATE_PENDING]),
             (blocked, vec![WAITING_FOR_UNLOCK]),
             (blocked, vec![JOURNAL_HALTED]),
-            (blocked, vec![HOST_DELEGATED_IS_OFF]),
             ("`cancelled`", vec![SENDER_REVOKED]),
             (failed, vec![AUTHORIZATION_NARROWED]),
             (failed, vec![ROUTE_CHANGED]),
@@ -311,29 +303,22 @@ mod tests {
         assert_eq!(NOT_ADMITTED_INVALID_TASK, not_admitted(INVALID_TASK));
     }
 
-    /// The alerts' own texts are §11.3's, byte for byte: the unknown
-    /// cursor's detail and the 32-on-host note (its example), and neither
-    /// is a row of §11.6's table.
+    /// The alerts' own text is §11.3's, byte for byte: the 32-on-host note
+    /// (its example); it is no row of §11.6's table.
     #[test]
-    fn alert_texts_match_section_11_3() {
+    fn the_alerts_note_matches_section_11_3() {
         let (_, section) = CONTRACT
             .split_once("\n### 11.3 `alert_list` (`host.alerts`)\n")
             .expect("§11.3");
         let section = section.split("\n### ").next().unwrap();
         let text = section.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            text.contains(&format!("is `stale_target`, detail `{UNKNOWN_ALERT}`")),
-            "{UNKNOWN_ALERT}"
-        );
-        assert!(
             text.contains(&format!(
                 "`agent exited; 32 {OUTCOMES_UNRESOLVED_ON_THIS_HOST}`"
             )),
             "{OUTCOMES_UNRESOLVED_ON_THIS_HOST}"
         );
-        for text in [UNKNOWN_ALERT, OUTCOMES_UNRESOLVED_ON_THIS_HOST] {
-            assert!(!ALL.contains(&text), "{text}");
-        }
+        assert!(!ALL.contains(&OUTCOMES_UNRESOLVED_ON_THIS_HOST));
     }
 
     /// Ruling T25a (review I2): the owner's command's default `failed`

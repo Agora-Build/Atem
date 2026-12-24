@@ -27,7 +27,7 @@
 //!   sender's task starts only, never another sender's (final readings
 //!   item 6's proviso, #120 comment 7028723996). Natives and services never
 //!   wait for the mailbox.
-//! - **A native member, with `host.native_mail`** (designs/offline-tasks.md
+//! - **A native member** also waits for the native mailbox (designs/offline-tasks.md
 //!   §3.7; agreed with Astation, #120 7689760742, item 8): its gate above,
 //!   and then the native mailbox's part ([`Gates::set_native_mail`]): the
 //!   host's native mailbox read to its announced head, nothing waiting for
@@ -81,9 +81,6 @@ pub enum GateWait {
 /// (`HostBridge::native_mail_gate`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NativeMail {
-    /// `host.native_mail` doesn't run: no such part (the gate as before).
-    #[default]
-    Off,
     /// No native mailbox to wait for: no Station on the link, or the live
     /// link's `heads`, read after this host's `host_features` announcement
     /// on its socket, carry none. Nothing waits on the part: a native's
@@ -96,7 +93,9 @@ pub enum NativeMail {
     /// fault or reset waiting, an object left on the Station for want of
     /// room), or whether one is announced isn't known on the live link (no
     /// `heads` yet, an identity change, a suspension, this host's
-    /// announcement not yet told): every native waits.
+    /// announcement not yet told): every native waits. The default: closed
+    /// until the bridge reads it.
+    #[default]
     Closed,
 }
 
@@ -167,18 +166,6 @@ impl Gates {
         self.native_undecided = undecided;
     }
 
-    /// Whether `host.native_mail` runs: while it does, the part is never
-    /// `Off` (closed until the bridge reads it, designs/offline-tasks.md
-    /// §3.7); while it doesn't, it is `Off`.
-    pub fn native_runs(&mut self, runs: bool) {
-        if !runs {
-            self.native = NativeMail::Off;
-            self.native_undecided.clear();
-        } else if self.native == NativeMail::Off {
-            self.native = NativeMail::Closed;
-        }
-    }
-
     /// The native mailbox's part as the view holds it now (tests).
     #[cfg(test)]
     pub fn native_mail(&self) -> NativeMail {
@@ -194,9 +181,7 @@ impl Gates {
     pub fn close_stations(&mut self) {
         self.open.clear();
         self.mailbox = false;
-        if self.native != NativeMail::Off {
-            self.native = NativeMail::Closed;
-        }
+        self.native = NativeMail::Closed;
         #[cfg(test)]
         self.stood_in.clear();
     }
@@ -253,6 +238,7 @@ impl Gates {
         self.open_feed(origin);
         self.stood_in.insert(origin.to_string());
         self.mailbox = true;
+        self.native = NativeMail::Open;
     }
 
     /// Tests: `origin`'s feed part is open, and it is the host's own

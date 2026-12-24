@@ -38,7 +38,6 @@ use super::effects::{self, Followup};
 use super::start::Event;
 use super::{DelegatedSender, SenderClass};
 use crate::runtime::host_work::{Route, Store, WorkRecord};
-use crate::runtime::test_hooks::HostFeatures;
 use anyhow::{Result, bail};
 use atem_client::control::EntryRef;
 use atem_client::encoding::Hash32;
@@ -97,8 +96,8 @@ impl Consent<'_> {
 }
 
 /// [`super::classify`] of a `host:` principal (see there).
-pub fn classify_host(principal: &str, list: &Membership, features: HostFeatures) -> SenderClass {
-    if !features.delegated || !features.senders || !is_delegated_sender(principal) {
+pub fn classify_host(principal: &str, list: &Membership) -> SenderClass {
+    if !is_delegated_sender(principal) {
         return SenderClass::Refused;
     }
     let Some(host_id) = parse_host_principal(principal) else {

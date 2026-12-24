@@ -121,10 +121,6 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // With the hook off nobody is delegated: every launch is v1's.
-        if !self.features.delegated {
-            return Ok(None);
-        }
         // A launch has no route: the profile stands for it, and its
         // `projects` entries are matched against its workspace's project
         // (kept hashed by `resolve_workspace`).
