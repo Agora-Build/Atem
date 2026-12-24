@@ -741,10 +741,9 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 /// B's device list turns the shared project's `messaging` off (A's own
 /// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
 /// task on B fails (`sender's authorization narrowed`), the one in its turn
-/// is interrupted (it then awaits its result), and A's later envelope is
-/// refused on B
-/// (`no_messaging_project`), never admitted, so A's row for it waits
-/// unanswered.
+/// is interrupted and fails with its turn (`turn interrupted`), and A's
+/// later envelope is refused on B (`no_messaging_project`), never admitted,
+/// so A's row for it waits unanswered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -765,7 +764,7 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
         support::delegated::escs(&pair.b) == 1
     });
     std::fs::write(pair.b.fake_dir().join("interrupt"), "").unwrap();
-    support::delegated::wait_stored(&pair.b, &t1, "awaiting_result", "turn interrupted");
+    support::delegated::wait_stored(&pair.b, &t1, "failed", "turn interrupted");
     let third = pair.send(3, &format!("atem:{B}"), "HS_REFUSED");
     pair.b.within("A's envelope refused", || {
         pair.b
