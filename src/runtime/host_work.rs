@@ -258,24 +258,12 @@ pub enum AutoReport {
     FinalMessage,
 }
 
-pub fn label_problem(label: &str, owner: bool) -> Option<String> {
-    let prefixes: &[&str] = if owner {
-        &["project:", "tag:"]
-    } else {
-        &["self:"]
-    };
-    let Some(name) = prefixes
+pub fn label_problem(label: &str) -> Option<String> {
+    let Some(name) = ["project:", "tag:"]
         .iter()
         .find_map(|prefix| label.strip_prefix(prefix))
     else {
-        return Some(
-            if owner {
-                "owner labels are project: or tag:"
-            } else {
-                "agent labels are self:"
-            }
-            .into(),
-        );
+        return Some("owner labels are project: or tag:".into());
     };
     if name.is_empty()
         || name.len() > 32
@@ -295,7 +283,7 @@ fn labels_problem(labels: &[String]) -> Option<String> {
     }
     labels
         .iter()
-        .find_map(|label| label_problem(label, true).map(|p| format!("label {label:?}: {p}")))
+        .find_map(|label| label_problem(label).map(|p| format!("label {label:?}: {p}")))
 }
 
 /// What is wrong with a route's `paths`, if anything: at most 64, each a
@@ -387,17 +375,6 @@ impl Route {
                         .strip_prefix(prefix.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             })
-    }
-
-    /// The directory a launch on message uses when the send names none:
-    /// the route's one `paths` entry, under the first root where it is an
-    /// existing directory (designs/agent-workspaces.md §6); none with no
-    /// entry or several.
-    pub fn launch_path(&self) -> Option<&str> {
-        match self.paths.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        }
     }
 }
 
@@ -941,15 +918,6 @@ impl Profile {
             model: self.model.clone().filter(|m| models.contains(m)),
             models,
         }
-    }
-
-    /// The mode and model a launch that names neither runs with: the first
-    /// mode and `model`.
-    pub fn launch_defaults(&self) -> (AuthMode, Option<String>) {
-        (
-            self.auth_mode(None).unwrap_or(AuthMode::None),
-            self.model.clone(),
-        )
     }
 
     /// The launch environment this profile approves: the runtime's basic
@@ -2208,7 +2176,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS resolutions (
                 message_id TEXT NOT NULL, recipient_id TEXT NOT NULL, task_id TEXT PRIMARY KEY,
                 route_id TEXT NOT NULL, session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
-                launch_request_id TEXT, record TEXT NOT NULL);
+                record TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS resolution_message ON resolutions(message_id);
             CREATE INDEX IF NOT EXISTS resolution_session ON resolutions(session_id);
             CREATE TABLE IF NOT EXISTS publications (
@@ -6262,8 +6230,6 @@ mod tests {
                     control_gen: 1,
                     route: None,
                 },
-                launch: false,
-                workspace: None,
                 context: vec![ContextSpec::Memory {
                     memory: Box::new(memory()),
                 }],
@@ -6486,8 +6452,6 @@ mod tests {
                 control_gen: 1,
                 route: None,
             },
-            launch: false,
-            workspace: None,
             context: vec![crate::runtime::collab_context::ContextSpec::Memory {
                 memory: Box::new(memory()),
             }],
@@ -7529,14 +7493,11 @@ profile_id = "backend-codex"
         let mut config: Config = toml::from_str(PROFILE).unwrap();
         let route = &mut config.routes[0];
         assert!(route.covers_path("anything/at/all") && route.covers_path(""));
-        assert_eq!(route.launch_path(), None);
         route.paths = vec!["proj-a".into()];
         assert!(route.covers_path("proj-a") && route.covers_path("proj-a/sub"));
         assert!(!route.covers_path("proj-ab") && !route.covers_path("x/proj-a"));
-        assert_eq!(route.launch_path(), Some("proj-a"));
         route.paths.push("team/b".into());
         assert!(route.covers_path("team/b/c") && !route.covers_path("team"));
-        assert_eq!(route.launch_path(), None);
     }
 
     /// An enabled host's roots are checked on disk at load: each must be an
@@ -7738,12 +7699,6 @@ profile_id = "backend-codex"
         assert!(
             collaboration_error("\n[instance]\nlabels = [\"tag:Auth\"]")
                 .starts_with("[instance]: label")
-        );
-        assert!(label_problem("self:reviewer", false).is_none());
-        assert!(
-            label_problem("tag:reviewer", false)
-                .unwrap()
-                .contains("agent labels are self:")
         );
     }
 
@@ -8969,64 +8924,6 @@ enabled = true
             Store::kept_at_start(&crate::runtime::state_dir(&alias), None).unwrap(),
             Some(Kept::default())
         );
-    }
-
-    /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
-    /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
-    /// `env.sh setup` installs them: their routes consent to the signed
-    /// project and reach their profile's sessions in `$ROOT/work/<name>`,
-    /// the file loads with its root checked on disk, and each profile's
-    /// environment passes the check `atem runtime check` runs (its env
-    /// file).
-    #[test]
-    fn dev_host_profiles_load_with_host_senders() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let profiles = [
-            (
-                "p2-genie",
-                include_str!("../../scripts/dev-host/profiles/p2-genie/runtime.toml"),
-                include_str!("../../scripts/dev-host/profiles/p2-genie/p2-genie.env"),
-            ),
-            (
-                "p2-truck",
-                include_str!("../../scripts/dev-host/profiles/p2-truck/runtime.toml"),
-                include_str!("../../scripts/dev-host/profiles/p2-truck/p2-truck.env"),
-            ),
-        ];
-        for (name, runtime_toml, env) in profiles {
-            let installed = |text: &str| text.replace("@ROOT@", root.to_str().unwrap());
-            std::fs::create_dir_all(root.join("work").join(name)).unwrap();
-            let env_file = root.join(format!("{name}.env"));
-            std::fs::write(&env_file, installed(env)).unwrap();
-            std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut config: Config = toml::from_str(&installed(runtime_toml)).unwrap();
-            config.inherit(Some("member:owner".into()));
-            config.validate().unwrap();
-            assert!(config.enabled);
-            let roots = config.roots().unwrap();
-            assert_eq!(roots.configured(), [root.join("work").to_str().unwrap()]);
-            let profile = config.profile(name).unwrap();
-            assert_eq!(profile.provider, "claude");
-            assert_eq!(profile.principals, ["member:owner"]);
-            let launch_env = profile.env().unwrap();
-            let fake_dir = root.join("fake").join(name);
-            assert!(launch_env.0.contains(&(
-                "FAKE_DIR".to_string(),
-                fake_dir.to_str().unwrap().to_string()
-            )));
-            let route = config.route(name).unwrap();
-            assert_eq!(route.profile_id, name);
-            // The workspace `env.sh agent launch` runs it in, and no other.
-            assert!(route.covers_path(name) && !route.covers_path("elsewhere"));
-            if name == "p2-genie" {
-                assert_eq!(route.principals, ["project:atem-p2-dev"]);
-                assert!(!config.collab.send && !route.results);
-            } else {
-                assert_eq!(route.principals, ["local", "project:atem-p2-dev"]);
-                assert!(config.collab.send && route.results);
-            }
-        }
     }
 
     /// `atem runtime check` (design II.2.3): a route's principals (who may

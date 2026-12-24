@@ -70,15 +70,14 @@ impl HostBridge {
             .map(|l| l.membership)
     }
 
-    /// The other hosts `to` reaches (`atem_id`: this host's), with the
-    /// send's `launch`: the local part's budget and the part for them; none
+    /// The other hosts `to` reaches (`atem_id`: this host's): the local
+    /// part's budget and the part for them; none
     /// with the hook off or when no selector plans another host. The store
     /// must be this identity's, its outbox tables made.
     pub(super) fn remote_plan(
         &mut self,
         atem_id: &str,
         to: &[String],
-        launch: bool,
     ) -> Result<Option<(Option<u32>, RemotePart)>> {
         if !self.senders_on() {
             return Ok(None);
@@ -103,7 +102,7 @@ impl HostBridge {
             atem_id,
             host_trust_gen: host.host_trust_gen,
         };
-        let plan = send_plan::plan(&list, me, to, launch).map_err(|e| anyhow!("{e}"))?;
+        let plan = send_plan::plan(&list, me, to).map_err(|e| anyhow!("{e}"))?;
         if plan.remote.is_empty() && plan.skipped.is_empty() {
             return Ok(None);
         }

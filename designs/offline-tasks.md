@@ -134,8 +134,7 @@ envelope: signed with the device key, sealed to the host's encryption key,
 carried by the Station, admitted when the host reconnects under the same
 checks as `work_enqueue`. This is that design.
 
-Related designs: delegated-host-work.md Part II (host senders);
-protocol/atem-host-work-v1.md §11.5 (envelopes, the mailbox calls,
+Related designs: protocol/atem-host-work-v1.md §11.5 (envelopes, the mailbox calls,
 admission); task-results.md (a task completes at its turn's end; natives use
 the implied route `direct`); task-delete.md (Delete composed from `work_cancel`, `work_interrupt` and `work_enqueue`).
 
@@ -306,7 +305,7 @@ with attachments waits on the phone for a channel.
   `native_mail_seal_task` and `native_mail_seal_stop`). The Station sees it
   (it keys idempotency on `(device_id, id)`, §2.2); a task id is never
   outside a seal, as design II.4.3 promises ("never the text, the context,
-  task ids or results", delegated-host-work.md:2332-2337). A resend of the
+  task ids or results"). A resend of the
   same object is the same bytes, so the same id. Agreed with Astation, #120
   7689760742 (item 2): `(sender, id)` with `object_hash` is already its
   Station's key (Astation `migrations/0054_host_mailboxes.sql:24`,
@@ -446,7 +445,7 @@ Every object of §1.7 fits it.
 
 The Station stores it only when all hold, else `forbidden`:
 1. **The caller is admitted** to the Station for the object's R9 account
-   (the phone's `astation.remote` session, delegated-host-work.md:2900-2914;
+   (the phone's `astation.remote` session;
    the Station binding of III.5 where it applies). This is service
    availability, never R9 authority.
 2. **`body.sender.device_id` is a current `native` member holding `control`**
@@ -484,8 +483,7 @@ Agreed with Astation, #120 7689760742 (item 4).
 
 ### 2.3 Quotas
 
-Configurable, applied to the encoded bytes before parsing (design II.4.3,
-delegated-host-work.md:2310-2317). The starting figures live in the
+Configurable, applied to the encoded bytes before parsing (design II.4.3). The starting figures live in the
 reference mailbox, as natives' own set beside host senders'
 `Quotas::default()` (`crates/atem-client/src/host_mail/reference.rs:127-147`),
 and the Station follows the reference mailbox (#120 7689760742, item 4):
@@ -679,7 +677,7 @@ admission time:
    `notify`, host-work-v1:89-97).
    Atem's reading, agreed with Astation, #120 7689760742 (item 5): as for
    host senders, a regained authority doesn't revive work signed before it
-   was lost (host-work-v1:5885-5891; delegated-host-work.md:1803-1805).
+   was lost (host-work-v1:5885-5891).
    **Before any record** (security review M1, 2026-12-15): a native without
    `control` never gets one, a closed one included; the standing came
    third in the first version, after the deadline's closed record.
@@ -796,7 +794,7 @@ deadline on `D` (a running turn interrupted, the task expired), completion
 at the turn's end with its answer as the reply (task-results.md §1), owner
 alerts for an unknown outcome, the reply kept 30 days. A native removed or
 demoted after admission stops its unstarted tasks through the start check, as
-for a channel-sent task (delegated-host-work.md:463, I.4.3).
+for a channel-sent task (I.4.3).
 
 ### 3.7 The gate
 
@@ -808,8 +806,7 @@ its device list), or pass while the native holds a caught-up channel
   mailbox read to its announced head, no refusal, fault or reset waiting,
   nothing left on the Station for want of room (`MailboxClient::open`'s rule).
   A stop waiting there may be for any of a native's tasks, the channel-sent
-  ones included, so all of them wait (design II.5's reason,
-  delegated-host-work.md:2445-2447).
+  ones included, so all of them wait (design II.5's reason).
 - **An inbox row** waiting for admission holds only its own sender's starts
   (II.5's proviso, host-work-v1:5831-5841), read from the committed rows;
   as built, so does a native's own waiting object (signed beyond the host's
@@ -1068,7 +1065,7 @@ rebuilt for the new `host` has the new digest as well.
   residual).
 - **"Revoked":** natives have no revoke record (native managers sign revokes
   of services and host senders only, `crates/atem-client-ffi/src/types.rs:60-67`;
-  a native's stops are the device list's, delegated-host-work.md:463). Their stops
+  a native's stops are the device list's). Their stops
   are the device list's: removal (refused at any head; unstarted tasks
   stopped by the start check), demotion (refused at admission when `control`
   lapsed after signing, §3.3), recovery.
@@ -1105,7 +1102,7 @@ Of each object: `account_id`, `genesis_hash`, the sender `device_id`, the
 recipient `host_id`, `host_trust_gen` and `enc_kid`, the object id,
 `created_at`, `expires_at` (for a task, its deadline), `signed_at_head`,
 `sealed_hash`, and the size (a task is larger than a stop: the kind shows
-roughly, as for host senders, delegated-host-work.md:2332-2337). Of the
+roughly, as for host senders). Of the
 traffic: the phone's Station session (its Agora.Build login, address, time),
 when the host read each object (its sync and done). Never: the kind, the task
 id, the session, the route, the prompt, the context, the workflow, results.
@@ -1145,8 +1142,7 @@ As Astation lists it (#120 7689760742):
   §4.2-4.3, and the trust notice.
 - **The signing gate for `host_enc_key`** (Astation's; agreed, #120
   7689760742, item 10): a phone can seal only to a key the device list
-  holds, and the ceremony appends it only with the gate open
-  (delegated-host-work.md:2138-2139). Release builds have no DEBUG gate on
+  holds, and the ceremony appends it only with the gate open. Release builds have no DEBUG gate on
   this path; the test overrides are DEBUG-only (Astation
   `Sources/Menubar/AstationRecoveryCoordinator.swift:112-125`). The Mac
   signs `host_enc_key` when `/capabilities` reports
@@ -1232,7 +1228,7 @@ As Astation lists it (#120 7689760742):
 | 7 | The gate: the native mailbox part, natives' undecided rows, the caught-up channel rule; the wait's detail, `waiting for the Station's mailbox` (a new start-check event beside `GateClosed`), and its vector cases; `atem status`'s `Control feeds:` | `delegated/gate.rs`, `delegated/start.rs`, `delegated/details.rs`, `delegated/feed_pass.rs`, `delegated/mail_pass.rs`, `designs/protocol/fixtures/host-work/requests-v1.json` | S |
 | 8 | Binary tests against the fake Station: a task put while the host is down, admitted at start, completed with its answer; a cancel before admission; the target session ended; a removed and a demoted native; a replayed object; the channel first, then the mailbox copy (one task); a Station mailbox fault holding a native's channel task, `waiting for the Station's mailbox`; a re-verify with an object committed but not admitted (retired with the store, never run); SIGKILL after the page commit and after admission's; the feature off | `tests/native_mail_binary.rs` (new), `tests/support/station.rs`, `tests/support/r9.rs`, `tests/support/delegated.rs` | L |
 | 9 | Stage 2: the `task_status` hint and `host.task_hints` | `crates/atem-client/src/push.rs`, `src/session_protocol/r9/push.rs`, `delegated/hints.rs`, R9.9 vectors | M |
-| 10 | Documents | host-work-v1 §1, §11.5 (the native mailbox, natives' quotas, the HTTPS put's answers), §11.6 (the details table gains `waiting for the Station's mailbox`); session-v1 R9.6, R9.9, R9.14; delegated-host-work.md Part II note; atem-client-bindings.md; AGENTS.md | M |
+| 10 | Documents | host-work-v1 §1, §11.5 (the native mailbox, natives' quotas, the HTTPS put's answers), §11.6 (the details table gains `waiting for the Station's mailbox`); session-v1 R9.6, R9.9, R9.14; atem-client-bindings.md; AGENTS.md | M |
 
 Tasks 1 to 3 land first, as their own PR, so the SDK pin and the Station can
 precede a host that announces `host.native_mail`. Task 9 is independent of

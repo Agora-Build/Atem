@@ -181,7 +181,7 @@ impl RuntimeClient {
     }
 
     /// The runtime already running, for commands an agent runs inside it
-    /// (`atem message …`, `atem agent tag …`): never starts one and never
+    /// (`atem message …`): never starts one and never
     /// replaces a runtime of another build, which would restart it in the
     /// middle of the agent's own task. Another build of the same protocol is
     /// used as it is.

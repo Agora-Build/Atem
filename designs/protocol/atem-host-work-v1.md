@@ -26,14 +26,14 @@ Shared request vectors: `fixtures/host-work/requests-v1.json`, run by the
 client core's tests and listed in every SDK's checksum manifest.
 
 Local collaboration (stage 1, released in v0.8.5) reuses these receipts inside one
-runtime; see [../agent-collaboration.md](../agent-collaboration.md). Its shared
+runtime. Its shared
 types include `select`, optional message correlation fields, and locally
 stored `result` context snapshots. The host advertises `host.reply` (§4,
 `reply_query`) but not `host.select`;
 remote host admission refuses selector destinations, the `local` sender,
 local UUIDv5 task references and `result` context snapshots. Remote admission
 still requires the contract below. Cross-instance selector/result support waits for
-the stage-2 agreement ([../delegated-host-work.md](../delegated-host-work.md), II.1).
+the stage-2 agreement.
 **Amended by owner decision, 2026-11-15:** stage 2 isn't used between Atem
 hosts, so it comes with host senders (§11.5, agreed with Astation
 2026-11-16; design II.6).
@@ -1025,14 +1025,12 @@ message says why (the registry's `activity` is `working`). Chat-v1 hides a
 whole tag in one string, in any letter case. A paraphrased tag, an echo
 split across parts or cut short, a finished turn's tag still on the screen,
 and a tag an agent copies into another session's output aren't hidden.
-Details: agent collaboration, section 17.
 
 - **Atem's lines** each start with `[atem T] ` and hold only verified fields:
   ids, the sender principal (the channel's), the route id, context kinds, ids,
   versions and digests, attachment ids and the paths of verified screenshots.
   A message's task adds `, message <message_id>` to the first line and its
-  mark's lines (§6); a local task's and a delivered result's lines are in
-  [../agent-collaboration.md](../agent-collaboration.md), section 10.
+  mark's lines (§6).
 - **Counted blocks.** Sender text (the prompt, a context's text, a mark) is
   only inside `begin`/`end` lines. `n` is the length in bytes of the text as
   rendered (escaped); when it doesn't end with a newline, one is added before
@@ -1351,8 +1349,7 @@ included.
 ### Reply
 
 The agent working on a task submits one reply with `atem message reply`, for a
-task of any sender (see
-[../agent-collaboration.md](../agent-collaboration.md), section 10). The
+task of any sender. The
 sender reads it with `reply_query` (feature `host.reply`). A message's task's
 reply is read-only data: it never completes the task (`work_complete` does,
 whether or not the sender read the reply, and with the sender's own result
@@ -1423,8 +1420,7 @@ No existing wire shape changes: the additions are the `reply_query` request,
 its `reply` result (with `dropped`) and the `host.reply` feature. A sender
 built for earlier hosts can still observe changed behaviour with the same
 shapes. `detail` is display text that clients don't parse; the texts below are
-exact. The lifecycle of local tasks is in
-[../agent-collaboration.md](../agent-collaboration.md), section 10.
+exact.
 
 **Task states and details**
 
@@ -1558,8 +1554,7 @@ as `failed` ("record unreadable"), requests that need its record (its
 | `mark` | optional (§6); omitted when absent |
 
 The envelope's optional `kind`, `reply_to` and `from_session` belong to local
-collaboration ([../agent-collaboration.md](../agent-collaboration.md), section
-7): a remote envelope carrying `from_session` or `reply_to`, or a `kind` other
+collaboration: a remote envelope carrying `from_session` or `reply_to`, or a `kind` other
 than `request`, is invalid (`Message::valid`). The SDK refuses to send one, and
 the host refuses it at decode with `invalid_request`, as hosts did before these
 fields existed (the shared vectors have the cases).
@@ -1833,8 +1828,7 @@ dropped.
 
 ## 11. Delegated work
 
-The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
-agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
+The delegated host-work design (agreed revision 6b) gives tasks a lifecycle Atem owns, stops that reach
 hosts while the sender is offline, and host-to-host senders. Its wire adds
 three features, defined in `atem_client::session::host_work`
 (`DELEGATED_FEATURE`, `ALERTS_FEATURE`, `SENDERS_FEATURE`), two more
