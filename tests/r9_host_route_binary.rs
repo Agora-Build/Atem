@@ -364,7 +364,23 @@ fn denied_after_auth_required_keeps_the_route(plan: fn(u64, Value) -> Reply) {
     assert!(log.contains("host_route ok at head"), "{log}");
     assert!(log.contains("relay route held (no Astation)"), "{log}");
     assert!(log.contains("expired or was refused"), "{log}");
-    assert!(rig.status().contains("r9 routed (no Astation)"));
+    // The runtime started a second ago and is still making its stores:
+    // `atem status` gives it 500 ms to answer and says `unknown` otherwise,
+    // so the status is read again for a while, and shown if it never says
+    // the link is routed.
+    let mut status = rig.status();
+    for _ in 0..20 {
+        if status.contains("r9 routed (no Astation)") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        status = rig.status();
+    }
+    assert!(
+        status.contains("r9 routed (no Astation)"),
+        "{status}\n{}",
+        rig.runtime_log()
+    );
     let mut router = Router::on(&rig.relay, 1);
     let phone = Identity::native("dev-phone", auth("dev-phone"));
     let mut attached = router
@@ -926,12 +942,14 @@ fn a_503_at_the_upgrade_is_retried_soon_once() {
         .lines()
         .filter_map(|line| {
             // A line starts with its UTC time.
-            line.split_once(' ')?.1.strip_prefix(
-                "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
-            )?
-            .strip_suffix(" ms")?
-            .parse()
-            .ok()
+            line.split_once(' ')?
+                .1
+                .strip_prefix(
+                    "atem runtime: relay: HTTP 503 at the WebSocket upgrade; next try in ",
+                )?
+                .strip_suffix(" ms")?
+                .parse()
+                .ok()
         })
         .collect();
     assert!(
