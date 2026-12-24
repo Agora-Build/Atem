@@ -48,10 +48,10 @@ pub enum ReposCode {
     /// 1. The bytes' SHA-256 isn't the entry's `repos_hash`.
     DigestMismatch,
     /// 2 and 4. Not strict JSON of at most 65,536 bytes, no integer `v`; or,
-    /// in version 1, not exactly the four fields within their rules.
+    ///    in version 1, not exactly the four fields within their rules.
     Malformed,
     /// 3. `v` is an integer other than `1`, whatever else the document
-    /// holds: a later version, for a newer Atem to read.
+    ///    holds: a later version, for a newer Atem to read.
     UnsupportedVersion,
     /// 5. `project_id` isn't the entry's `id`.
     WrongProject,
