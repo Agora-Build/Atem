@@ -2810,6 +2810,52 @@ impl Drop for Pump {
     }
 }
 
+/// The host's own Station, online for the whole test ([`Online::start`]):
+/// what a rig needs whose tests are about something else. A delegated
+/// sender's task or launch waits until its Station's control feed and the
+/// host's native mailbox were read, and a service is `busy` until the feed
+/// was read once.
+pub struct Online {
+    pub station: std::sync::Arc<std::sync::Mutex<FakeStation>>,
+    _pump: Pump,
+}
+
+impl Online {
+    /// The Station at `astation`'s relay (started with
+    /// [`FakeAstation::start_with_relay`]), with `log`'s device list, an
+    /// empty control feed and empty mailboxes, serving the host `host_id`
+    /// of the profile in `config` in `host_trust_gen` once it proved its
+    /// route, over every restart. Called before the runtime starts (its
+    /// ids are stored first, if it has none), so that no call is
+    /// missed.
+    pub fn start(
+        astation: &FakeAstation,
+        config: &Path,
+        log: &TestLog,
+        host_id: &str,
+        host_trust_gen: u64,
+    ) -> Online {
+        let path = config.join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        if !text.contains("atem_id") {
+            let id = uuid::Uuid::new_v4();
+            std::fs::write(
+                &path,
+                format!("atem_id = \"test-host-0a1b2c3d\"\ninstance_id = \"{id}\"\n{text}"),
+            )
+            .unwrap();
+        }
+        let mut station =
+            FakeStation::new(astation, &astation.relay_base(), log, host_id, host_trust_gen);
+        station.require_relay_proof(super::astation::ASTATION, &atem_id(config));
+        let station = std::sync::Arc::new(std::sync::Mutex::new(station));
+        Online {
+            _pump: Pump::start(station.clone()),
+            station,
+        }
+    }
+}
+
 impl FakeStation {
     /// The host this fake serves: its link's association.
     pub fn host(&self) -> (String, u64) {

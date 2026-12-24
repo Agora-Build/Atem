@@ -5406,7 +5406,7 @@ fn relay_messages_are_peeked_by_their_op() {
 mod host_routes {
     use super::*;
     use atem_client::session::host_work::{
-        ALERTS_FEATURE, DELEGATED_FEATURE, ROUTES_FEATURE, Request, SENDERS_FEATURE,
+        ROUTES_FEATURE, Request,
     };
 
     const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000f1";

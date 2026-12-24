@@ -74,8 +74,6 @@ pub enum Via {
 #[derive(Clone, Debug)]
 pub struct Setup {
     pub via: Via,
-    /// `ATEM_TEST_HOST_FEATURES`, if set.
-    pub hook: Option<&'static str>,
     /// The list is pinned at the start (else the test pins it).
     pub pinned: bool,
     /// Agent hosting on (a profile and a route for the Mac, the fake Claude).
@@ -102,7 +100,6 @@ impl Setup {
     pub fn custody(via: Via) -> Setup {
         Setup {
             via,
-            hook: None,
             pinned: true,
             hosting: false,
             agent: true,
@@ -119,7 +116,6 @@ impl Setup {
     pub fn pairing(generation: u64) -> Setup {
         Setup {
             via: Via::Astation,
-            hook: None,
             pinned: false,
             hosting: false,
             agent: false,
@@ -145,7 +141,6 @@ pub struct Rig {
     pub link: u64,
     pub via: Via,
     relay_url: String,
-    hook: Option<&'static str>,
 }
 
 impl Rig {
@@ -230,7 +225,6 @@ impl Rig {
             link: 0,
             via: setup.via,
             relay_url,
-            hook: setup.hook,
         };
         if setup.agent {
             rig.start_agent();
@@ -260,9 +254,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if let Some(hook) = self.hook {
-            command.env("ATEM_TEST_HOST_FEATURES", hook);
-        }
         let local = match self.via {
             Via::Astation => self.astation.url.clone(),
             Via::Routed => "ws://127.0.0.1:1/ws".into(),

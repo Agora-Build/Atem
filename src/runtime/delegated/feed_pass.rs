@@ -1058,7 +1058,8 @@ impl HostBridge {
     /// `revocations not yet checked`), with the evidence and pending
     /// counts and the sync's alerts (how many in this run, the latest; their
     /// runtime.log lines are hourly). None with no Station link (no list
-    /// pinned).
+    /// pinned), or while the host keeps no control state (hosting off since
+    /// its store was made).
     pub fn feeds_status(&self) -> Option<String> {
         let store = self
             .dir
@@ -1071,7 +1072,7 @@ impl HostBridge {
                 store.display()
             ));
         }
-        let station = self.station.as_ref()?;
+        let station = self.station.as_ref().filter(|_| self.keeps_controls())?;
         let view = self.start_view();
         let list = view.list.as_ref();
         let deferred = list.is_some_and(|l| l.deferred.is_some());
