@@ -81,6 +81,14 @@
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
+//! - [`items`]: items of v0.20.0 (designs/messages-and-tasks.md; no host
+//!   serves them yet): a message's or a task's status and its reason, the
+//!   status shape a request is answered with, the activity list's entries
+//!   and pages, an address and a channel request's target, and the checks
+//!   the connection applies to `work_resume`, `work_done` and
+//!   `activity_list` (`ClientConnection::send_work_resume`,
+//!   `send_work_done` and `send_activity_list` send them); the
+//!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -117,6 +125,7 @@ pub mod host_actions;
 pub mod host_mail;
 pub mod host_work;
 pub mod identity;
+pub mod items;
 pub mod kit;
 pub mod log;
 pub mod mailbox;

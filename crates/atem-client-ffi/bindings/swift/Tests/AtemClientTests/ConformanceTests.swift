@@ -2,7 +2,8 @@
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json), the session descriptor vectors
+// (fixtures/host-work/requests-v1.json), the item vectors
+// (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the unlock custody vectors
@@ -3274,6 +3275,115 @@ final class ConformanceTests: XCTestCase {
                 try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
             }
         }
+        // The astation_message hints (designs/messages-and-tasks.md §4.3): an
+        // agent's message to the people in Astation, one hint to each member
+        // device holding manage; its own verifier and object, as an unlock's
+        // and a key need's.
+        let messageHints = a(push["astation_message"]).map(o)
+        let messageDetails = a(push["astation_message_details"]).map(o)
+        let messageAcks = a(push["astation_message_acks"]).map(o)
+        func verifiedMessage(_ h: [String: Any]) throws -> AstationMessageHint {
+            try verifyAstationMessageHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .client)
+        }
+        check("astation_message hints verify and open for their recipient only") {
+            try eq(messageHints.count, 3)
+            for (i, h) in messageHints.enumerated() {
+                let d = messageDetails[i]
+                let device = s(d["device_id"])
+                let body = o(h["body"])
+                let hint = try verifiedMessage(h)
+                try eq(try verifyAstationMessageHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .relay).json(), hint.json())
+                try eq(hex(try signedObjectInfo(json: js(h)).signingInput), s(d["signing_input_hex"]))
+                try hint.checkSealed()
+                try eq(hint.createdAt(), u(body["created_at"]))
+                try eq(hint.expiresAt(), u(body["expires_at"]))
+                try eq(hint.hint(), TaskHintRef(accountId: s(body["account_id"]), genesisHash: s(body["genesis_hash"]), hostId: s(body["host_id"]), hostTrustGen: u(body["host_trust_gen"]), hintId: s(body["hint_id"])))
+                try eq(hint.deviceId(), device)
+                try eq(hint.encKid(), s(d["enc_kid"]))
+                try eq(hint.sealedHash(), s(d["sealed_hash"]))
+                try eq(canon(try JSONSerialization.jsonObject(with: utf8(hint.ackJson()))), canon(messageAcks[i]))
+                let facts = o(d["facts"])
+                try eq(try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device), AstationMessageInfo(messageId: s(facts["message_id"]), fromSession: facts["from_session"] as? String, text: s(facts["text"])))
+                let other = device == "dev-phone" ? "dev-mac" : "dev-phone"
+                try throwsCode("malformed") { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: other) }
+            }
+        }
+        check("astation_message hints: refusals, sequences, refused facts, the other kinds and acks") {
+            func verdict(_ offer: HintOffer) -> String {
+                switch offer {
+                case .accepted: return "accepted"
+                case .idempotent: return "idempotent"
+                case .ignoredAfterResolved: return "ignored_after_resolved"
+                }
+            }
+            let invalid = a(push["astation_message_invalid"]).map(o)
+            try eq(invalid.count, 29)
+            for c in invalid {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let at = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: at, verifier: v)) }
+                    var got = ""
+                    do {
+                        got = verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(c["hint"]!), log: logL(), nowMs: at, verifier: v)))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            // Nothing dominates a message's hint: the same bytes again are
+            // idempotent.
+            for seq in a(push["astation_message_sequences"]).map(o) {
+                let book = PushHintBook()
+                var verdicts: [String] = []
+                for i in a(seq["hints"]) {
+                    verdicts.append(verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: nowP, verifier: .relay))))
+                }
+                try eq(verdicts, a(seq["verdicts"]).map(s), s(seq["name"]))
+            }
+            // Well signed and well sealed, but sealed facts the recipient
+            // refuses: verified and kept, refused at open.
+            let refusedFacts = a(push["astation_message_invalid_facts"]).map(o)
+            try eq(refusedFacts.count, 11)
+            for c in refusedFacts {
+                for verifier in [PushVerifier.client, PushVerifier.relay] {
+                    _ = try verifyAstationMessageHint(hintJson: js(c["hint"]!), log: logL(), nowMs: nowP, verifier: verifier)
+                }
+                let hint = try verifiedMessage(o(c["hint"]))
+                try hint.checkSealed()
+                let device = s(c["device_id"])
+                try throwsCode(s(c["code"])) { _ = try hint.open(provider: providerFor(device), encKeyId: "enc", deviceId: device) }
+            }
+            // Each kind's verifier refuses the other kinds' hints (approvals,
+            // alerts and task hints share verifyPushHint).
+            let crossKind = a(push["astation_message_cross_kind"]).map(o)
+            try eq(crossKind.count, 11)
+            for c in crossKind {
+                let source = push[s(c["from"])]!
+                let hint: Any = c["index"] != nil ? a(source)[Int(u(c["index"]))] : source
+                for v in [PushVerifier.client, PushVerifier.relay] {
+                    try throwsCode(s(c["code"])) {
+                        switch s(c["verifier"]) {
+                        case "astation_message": _ = try verifyAstationMessageHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        case "unlock": _ = try verifyUnlockHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        case "key": _ = try verifyKeyHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        default: _ = try verifyPushHint(hintJson: js(hint), log: logL(), nowMs: nowP, verifier: v)
+                        }
+                    }
+                }
+            }
+            // The ack entries, and those of the kind that don't read.
+            let acks = try messageHints.map { try verifiedMessage($0).ackJson() }
+            try eq(try parsePushAck(messageJson: pushAckMessage(acks: acks)), acks)
+            try eq(try acks.map { canon(try JSONSerialization.jsonObject(with: utf8($0))) }, messageAcks.map { canon($0) })
+            let badAcks = a(push["astation_message_invalid_acks"]).map(o)
+            try eq(badAcks.count, 9)
+            for c in badAcks {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+        }
         let resolved = o(push["resolved"])
         let seenVec = o(push["seen"])
         check("resolved and seen") {
@@ -3943,6 +4053,268 @@ final class ConformanceTests: XCTestCase {
             try eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback")
             try eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back")
             try eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused")
+        }
+
+        // Items of v0.20.0 (designs/messages-and-tasks.md) over
+        // designs/protocol/fixtures/host-work/items-v1.json: a message or a
+        // task, its eight statuses and their reasons, an item's status and
+        // an activity entry as an app reads them, addresses, a channel
+        // request's target, and the requests work_resume, work_done and
+        // activity_list with their results and activity_changed. No host
+        // serves them yet. A refused value is `malformed` with the core's
+        // reason (the vectors' `why`) as its detail.
+        let items = try loadWork("items-v1")
+        func refusedFor(_ why: String, _ what: String, _ f: () throws -> Void) throws {
+            do {
+                try f()
+            } catch let e as AtemError {
+                let (code, detail) = codeOf(e)
+                if code == "malformed" && detail == why { return }
+                throw Failure(description: "\(what): expected malformed/\(why), got \(code)/\(detail ?? "")")
+            }
+            throw Failure(description: "\(what): expected malformed/\(why), nothing thrown")
+        }
+        // A case's name as the vectors write it (`needsADecision` is
+        // `needs_a_decision`).
+        func snake(_ name: String) -> String {
+            var out = ""
+            for c in name {
+                if c.isUppercase { out += "_" + c.lowercased() } else { out.append(c) }
+            }
+            return out
+        }
+        // What was read, written again as the vectors write it.
+        func reasonObject(_ r: ItemReason) -> [String: Any] {
+            var out: [String: Any] = ["name": snake(String(describing: r.kind))]
+            if let host = r.host { out["host"] = host }
+            if let k = r.k, let n = r.n {
+                out["k"] = NSNumber(value: k)
+                out["n"] = NSNumber(value: n)
+            }
+            if !r.sessions.isEmpty { out["sessions"] = r.sessions }
+            if let turnOver = r.turnOver { out["turn_over"] = turnOver }
+            return out
+        }
+        func itemObject(_ i: ItemInfo) throws -> [String: Any] {
+            var out: [String: Any] = [
+                "id": i.id, "kind": String(describing: i.kind), "status": itemStatusInfo(status: i.status).name,
+                "n": NSNumber(value: i.n), "at": NSNumber(value: i.at),
+            ]
+            if let reason = i.reason { out["reason"] = reason.text }
+            if let content = i.content {
+                out["text"] = content.text
+                out["context"] = try content.context.map { try JSONSerialization.jsonObject(with: utf8($0)) }
+                if let from = content.fromSession { out["from_session"] = from }
+            }
+            return out
+        }
+        func entryObject(_ e: ActivityEntry) -> [String: Any] {
+            var out: [String: Any] = [
+                "seq": NSNumber(value: e.seq), "id": e.id, "kind": String(describing: e.kind),
+                "status": itemStatusInfo(status: e.status).name, "n": NSNumber(value: e.n),
+                "created_at": NSNumber(value: e.createdAt), "changed_at": NSNumber(value: e.changedAt),
+            ]
+            if let project = e.projectId { out["project_id"] = project }
+            var from: [String: Any] = ["sender": e.from.sender]
+            if let session = e.from.session { from["session"] = session }
+            out["from"] = from
+            switch e.to {
+            case .astation:
+                out["to"] = ["astation": true]
+            case let .host(hostId, sessions):
+                var to: [String: Any] = ["host_id": hostId]
+                if !sessions.isEmpty { to["sessions"] = sessions }
+                out["to"] = to
+            }
+            if let reason = e.reason { out["reason"] = reason.text }
+            return out
+        }
+        // The builder call for a `target` object's members; nil for one the
+        // builders' arguments can't express (a member of another type or one
+        // they don't have, both forms or neither).
+        func targetBuilder(_ target: Any?) -> (() throws -> String)? {
+            guard let t = target as? [String: Any] else { return nil }
+            let known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session"]
+            if t.keys.contains(where: { !known.contains($0) }) { return nil }
+            func text(_ k: String) -> String? { t[k] as? String }
+            guard let account = text("account_id"), let device = text("atem_device_id"),
+                  let generation = (t["host_trust_gen"] as? NSNumber)?.uint64Value else { return nil }
+            let aimed = ["session_id", "process_gen", "project_id", "repo", "session"].filter { t[$0] != nil }
+            if t["session_id"] != nil || t["process_gen"] != nil {
+                guard aimed.count == 2, let sessionId = text("session_id"), let processGen = text("process_gen") else { return nil }
+                return { try itemTargetSession(accountId: account, atemDeviceId: device, hostTrustGen: generation, sessionId: sessionId, processGen: processGen) }
+            }
+            guard let project = text("project_id"), !aimed.contains(where: { text($0) == nil }) else { return nil }
+            return { try itemTargetProject(accountId: account, atemDeviceId: device, hostTrustGen: generation, projectId: project, repo: text("repo"), session: text("session")) }
+        }
+        check("items: every status and reason reads as the vectors say (§5, §6)") {
+            let statuses = a(items["statuses"]).map(o)
+            try eq(statuses.count, 8)
+            func status(_ name: Any?) throws -> ItemStatus {
+                guard let status = itemStatusRead(name: s(name)) else { throw Failure(description: "\(s(name)): no status") }
+                return status
+            }
+            for c in statuses {
+                let info = itemStatusInfo(status: try status(c["status"]))
+                let read: [String: Any] = ["status": info.name, "final": info.isFinal, "receipt": info.inReceipt, "message": info.message, "task": info.task]
+                try eq(canon(read), canon(c), s(c["status"]))
+            }
+            for name in ["", "Sent", "done", "failed"] { try eq(itemStatusRead(name: name), nil as ItemStatus?, name) }
+            let reasons = a(items["reasons"]).map(o)
+            try eq(reasons.count, 28)
+            for c in reasons {
+                guard let reason = itemReasonRead(status: try status(c["status"]), text: s(c["text"])) else { throw Failure(description: "\(s(c["text"])): refused") }
+                try eq(Array(reason.text.utf8), Array(s(c["text"]).utf8))
+                try eq(canon(reasonObject(reason)), canon(c["reason"]!), s(c["text"]))
+            }
+            // A text the table doesn't hold beside that status keeps its
+            // text.
+            let unknown = a(items["reasons_unknown"]).map(o)
+            try eq(unknown.count, 29)
+            for c in unknown {
+                guard let reason = itemReasonRead(status: try status(c["status"]), text: s(c["text"])) else { throw Failure(description: "\(s(c["text"])): refused") }
+                try eq(Array(reason.text.utf8), Array(s(c["text"]).utf8))
+                try eq(canon(reasonObject(reason)), canon(["name": "unknown"]), s(c["text"]))
+            }
+            let refused = a(items["reasons_refused"]).map(o)
+            try eq(refused.count, 10)
+            for c in refused {
+                for st in statuses {
+                    try eq(itemReasonRead(status: try status(st["status"]), text: s(c["text"])), nil as ItemReason?, "\(s(c["name"])) beside \(s(st["status"]))")
+                }
+            }
+        }
+        check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
+            let read = a(items["items"]).map(o)
+            try eq(read.count, 17)
+            for c in read {
+                let item = o(c["result"])["item"]!
+                try eq(canon(try itemObject(try itemRead(itemJson: js(item)))), canon(item), s(c["name"]))
+            }
+            let refused = a(items["items_refused"]).map(o)
+            try eq(refused.count, 33)
+            for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemRead(itemJson: js(o(c["result"])["item"]!)) } }
+            try throwsCode("not_strict_json") { _ = try itemRead(itemJson: "{\"n\":1,\"n\":2}") }
+            // Of two statuses of one item on one host, the higher counter is
+            // kept.
+            try eq(itemReplaces(n: 2, heldN: 1), true)
+            try eq(itemReplaces(n: 1, heldN: 1), false)
+            try eq(itemReplaces(n: 1, heldN: 2), false)
+            let entries = a(items["entries"]).map(o)
+            try eq(entries.count, 10)
+            for c in entries { try eq(canon(entryObject(try activityEntryRead(entryJson: js(c["entry"]!)))), canon(c["entry"]!), s(c["name"])) }
+            let entriesRefused = a(items["entries_refused"]).map(o)
+            try eq(entriesRefused.count, 31)
+            for c in entriesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityEntryRead(entryJson: js(c["entry"]!)) } }
+            let addresses = a(items["addresses"]).map(o)
+            try eq(addresses.count, 15)
+            for c in addresses {
+                let text = s(c["text"])
+                let address = try itemAddressParse(text: text)
+                if c["astation"] as? Bool == true {
+                    try eq(address, .astation, text)
+                    continue
+                }
+                let host = c["host"] as? String
+                let repo = c["repo"] as? String
+                let session = c["session"] as? String
+                try eq(address, .project(project: s(c["project"]), host: host, repo: repo, session: session), text)
+                try eq(try itemAddressFormat(project: s(c["project"]), host: host, repo: repo, session: session), text, "\(text): formatted")
+            }
+            try eq(try itemAddressParse(text: "Astation"), .astation, "the word in any case")
+            let addressesRefused = a(items["addresses_refused"]).map(o)
+            try eq(addressesRefused.count, 20)
+            for c in addressesRefused { try refusedFor(s(c["why"]), s(c["text"])) { _ = try itemAddressParse(text: s(c["text"])) } }
+            try refusedFor("host", "a repo part with no host part") { _ = try itemAddressFormat(project: "atem", host: nil, repo: "atem", session: nil) }
+            try refusedFor("project", "the word is no project") { _ = try itemAddressFormat(project: "astation", host: nil, repo: nil, session: nil) }
+            let targets = a(items["targets"]).map(o)
+            try eq(targets.count, 6)
+            for c in targets {
+                guard let build = targetBuilder(c["target"]) else { throw Failure(description: "\(s(c["name"])): no builder") }
+                try eq(try build(), try canonicalJson(json: js(c["target"]!)), s(c["name"]))
+            }
+            // The refused targets the builders' arguments can express, each
+            // with its reason; the others can't be asked of a builder at all.
+            let targetsRefused = a(items["targets_refused"]).map(o)
+            try eq(targetsRefused.count, 16)
+            var built: [String] = []
+            for c in targetsRefused {
+                guard let build = targetBuilder(c["target"]) else { continue }
+                try refusedFor(s(c["why"]), s(c["name"])) { _ = try build() }
+                built.append(s(c["name"]))
+            }
+            try eq(built.count, 7, "the refused targets a builder is asked for: \(built)")
+        }
+        check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            let asked = a(items["requests"]).map(o)
+            try eq(asked.count, 5)
+            for c in asked {
+                let message = js(c["message"]!)
+                try eq(itemRequestValid(messageJson: message), true, s(c["name"]))
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
+            }
+            let askedRefused = a(items["requests_refused"]).map(o)
+            try eq(askedRefused.count, 16)
+            for c in askedRefused {
+                let message = js(c["message"]!)
+                try eq(itemRequestValid(messageJson: message), false, s(c["name"]))
+                try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
+            }
+            let gates = a(items["gates"]).map(o)
+            try eq(gates.count, 7)
+            for g in gates {
+                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) }) else { throw Failure(description: "\(s(g["request"])): no request") }
+                try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
+            }
+            try eq(itemRequestValid(messageJson: "not json"), false)
+            try eq(itemRequestValid(messageJson: js(dataOf(asked[0]))), false, "a request's data alone")
+            // A result as the Family event carries it: the whole session
+            // message.
+            let results = a(items["results"]).map(o)
+            try eq(results.count, 6)
+            for c in results {
+                let result = o(c["result"])
+                let read = try itemResultRead(messageJson: session(result))
+                try eq(read.id, s(result["id"]), s(c["name"]))
+                try eq(read.re, s(result["re"]), s(c["name"]))
+                var body: [String: Any] = [:]
+                switch read.result {
+                case let .item(item):
+                    let object = try itemObject(item)
+                    body = ["kind": "item", "item": object]
+                case let .activity(page):
+                    body = ["kind": "activity", "entries": page.entries.map { entryObject($0) }, "next": NSNumber(value: page.next), "more": page.more]
+                }
+                try eq(canon(body), canon(result["result"]!), s(c["name"]))
+                try refusedFor("not a session message", s(c["name"])) { _ = try itemResultRead(messageJson: js(result)) }
+            }
+            let resultsRefused = a(items["results_refused"]).map(o)
+            try eq(resultsRefused.count, 17)
+            for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
+            let answers = a(items["answers"]).map(o)
+            try eq(answers.count, 21)
+            for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
+            let changes = a(items["activity_changed"]).map(o)
+            try eq(changes.count, 3)
+            for c in changes {
+                let changed = try activityChangedRead(messageJson: js(c["message"]!))
+                try eq(changed.id, s(dataOf(c)["id"]), s(c["name"]))
+                try eq(canon(entryObject(changed.entry)), canon(dataOf(c)["entry"]!), s(c["name"]))
+            }
+            let changesRefused = a(items["activity_changed_refused"]).map(o)
+            try eq(changesRefused.count, 8)
+            for c in changesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityChangedRead(messageJson: js(c["message"]!)) } }
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            let task = s(dataOf(asked[0])["task_id"])
+            let decision = s(dataOf(asked[0])["request_id"])
+            try throwsCode("request") { _ = try conn.sendWorkResume(taskId: task, requestId: decision, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkDone(taskId: task, requestId: decision, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendActivityList(projectId: nil, after: 0, nowMs: 1000) }
         }
 
         // Session descriptors (session-v1 §4) over
@@ -5014,7 +5386,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 207)
+        XCTAssertEqual(passed, 212)
     }
 }
 
