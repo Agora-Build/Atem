@@ -6,8 +6,9 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the unlock custody vectors
-// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) run through the Swift binding, the
+// (fixtures/custody/custody-v1.json), the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) and the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -224,6 +225,8 @@ func codeOf(_ e: AtemError) -> (String, String?) {
     case let .Credential(code, detail): return (code, detail)
     case let .Custody(code, detail, _): return (code, detail)
     case let .Keys(code, detail): return (code, detail)
+    case let .Field(code, detail): return (code, detail)
+    case let .Repos(code, detail): return (code, detail)
     case let .State(detail): return ("state", detail)
     }
 }
@@ -5011,10 +5014,131 @@ final class ConformanceTests: XCTestCase {
             try eq(try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[1]), log: logL(), nowMs: nowK, verifier: .client)), .ignoredAfterResolved)
         }
 
+        // ----------------------- the field seal and a project's repos document
+        let pr = try load("projects/project-repos-v1")
+        let prKeys = o(o(pr["inputs"])["k"])
+        func prK(_ kid: String) -> Data { unhex(s(o(prKeys[kid])["secret"])) }
+        func prStrings(_ v: Any?) -> [String] { a(v).map { s($0) } }
+        func fieldCode(_ f: () throws -> Void) throws -> String {
+            do {
+                try f()
+            } catch let e as AtemError {
+                if case let .Field(code, _) = e { return code }
+                throw Failure(description: "not a field refusal: \(e)")
+            }
+            throw Failure(description: "expected a field refusal")
+        }
+        func reposRefusal(_ f: () throws -> Void) throws -> [String] {
+            do {
+                try f()
+            } catch let e as AtemError {
+                if case let .Repos(code, detail) = e { return [code, detail] }
+                throw Failure(description: "not a repos refusal: \(e)")
+            }
+            throw Failure(description: "expected a repos refusal")
+        }
+        check("project repos: the field seals, both ways") {
+            for c in a(pr["field_seals"]).map(o) {
+                let (kid, key, record, field) = (s(c["kid"]), unhex(s(c["key"])), s(c["record"]), s(c["field"]))
+                let plain = unhex(s(c["plain"]))
+                try eq(try fieldSealWithNonce(kid: kid, accountKey: key, record: record, field: field, plain: plain, nonce: unhex(s(c["nonce"]))), s(c["text"]), s(c["name"]))
+                let fresh = try fieldSeal(kid: kid, accountKey: key, record: record, field: field, plain: plain)
+                for text in [s(c["text"]), fresh] {
+                    try eq(try fieldOpen(kid: kid, accountKey: key, record: record, field: field, text: text), plain, s(c["name"]))
+                    if !text.isEmpty { try eq(try fieldKid(text: text), kid) }
+                }
+            }
+        }
+        check("project repos: a field that doesn't open") {
+            for c in a(pr["field_open_refused"]).map(o) {
+                let kid = s(c["kid"])
+                let got = try fieldCode { _ = try fieldOpen(kid: kid, accountKey: prK(kid), record: s(c["record"]), field: s(c["field"]), text: s(c["text"])) }
+                try eq(got, s(c["code"]), s(c["name"]))
+            }
+            try eq(try fieldCode { _ = try fieldSeal(kid: "0123abcd", accountKey: Data(count: 31), record: "r", field: "f", plain: utf8("x")) }, "bad_key")
+            try eq(try fieldCode { _ = try fieldSeal(kid: "0123ABCD", accountKey: Data(count: 32), record: "r", field: "f", plain: utf8("x")) }, "bad_kid")
+        }
+        check("project repos: documents built, read, hashed, sealed and opened") {
+            for c in a(pr["documents"]).map(o) {
+                let (id, bytes, name) = (s(c["project_id"]), utf8(s(c["document"])), s(c["name"]))
+                let made = try projectReposBuildWithSalt(projectId: id, salt: unhex(s(c["salt"])), repos: prStrings(c["repos"]))
+                try eq(made.document, bytes, name)
+                try eq(made.projectId, id)
+                try eq(made.repos, prStrings(c["sorted"]))
+                try eq(made.reposHash, s(c["repos_hash"]))
+                try eq(projectReposHash(document: bytes), s(c["repos_hash"]))
+                let built = try projectReposBuild(projectId: id, repos: prStrings(c["repos"]))
+                try eq(built.repos, prStrings(c["sorted"]))
+                try eq(built.reposHash != s(c["repos_hash"]), true, "a fresh salt")
+                for (kid, value) in o(c["sealed"]) {
+                    let sealed = o(value)
+                    try eq(try projectReposSealWithNonce(kid: kid, accountKey: prK(kid), document: bytes, nonce: unhex(s(sealed["nonce"]))), s(sealed["text"]), name)
+                    let fresh = try projectReposSeal(kid: kid, accountKey: prK(kid), document: bytes)
+                    for text in [s(sealed["text"]), fresh] {
+                        try eq(try projectReposOpen(kid: kid, accountKey: prK(kid), projectId: id, text: text), bytes, name)
+                    }
+                }
+            }
+            for c in a(pr["remotes"]).map(o) {
+                let key = projectKeyOfRemote(url: s(c["remote"]))
+                try eq(key ?? "", c["key"] as? String ?? "", s(c["remote"]))
+                if let key {
+                    let id = s(o(a(pr["documents"])[0])["project_id"])
+                    try eq(try projectReposBuild(projectId: id, repos: [key]).repos, [key])
+                }
+            }
+            for c in a(pr["reads"]).map(o) {
+                let got = try projectReposRead(document: utf8(s(c["document"])))
+                try eq(got.document, utf8(s(c["document"])), s(c["name"]))
+                try eq(got.projectId, s(c["project_id"]))
+                try eq(got.repos, prStrings(c["repos"]))
+                try eq(got.reposHash, s(c["repos_hash"]))
+            }
+        }
+        check("project repos: documents the builder and the reader refuse") {
+            for c in a(pr["build_refused"]).map(o) {
+                let got = try reposRefusal { _ = try projectReposBuildWithSalt(projectId: s(c["project_id"]), salt: unhex(s(c["salt"])), repos: prStrings(c["repos"])) }
+                try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
+            }
+            for c in a(pr["read_refused"]).map(o) {
+                let got = try reposRefusal { _ = try projectReposRead(document: utf8(s(c["document"]))) }
+                try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
+            }
+            for c in a(pr["read_refused_bytes"]).map(o) {
+                let got = try reposRefusal { _ = try projectReposRead(document: unhex(s(c["document_hex"]))) }
+                try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
+            }
+            let padded = o(pr["padded"])
+            for c in a(padded["cases"]).map(o) {
+                var bytes = utf8(s(padded["document"]))
+                bytes.append(Data(repeating: 0x20, count: Int(u(c["bytes"])) - bytes.count))
+                try eq(projectReposHash(document: bytes), s(c["repos_hash"]))
+                if let code = c["code"] as? String {
+                    try eq(try reposRefusal { _ = try projectReposRead(document: bytes) }, [code, s(c["reason"])])
+                } else {
+                    try eq(try projectReposRead(document: bytes).reposHash, s(c["repos_hash"]))
+                }
+            }
+        }
+        check("project repos: an opened document accepted for its entry, in order") {
+            for c in a(pr["acceptance"]).map(o) {
+                let entry = o(c["entry"])
+                func accept() throws -> ProjectReposData {
+                    try projectReposAccept(document: utf8(s(c["document"])), reposHash: s(entry["repos_hash"]), projectId: s(entry["id"]))
+                }
+                if let code = c["code"] as? String {
+                    try eq(try reposRefusal { _ = try accept() }, [code, s(c["reason"])], s(c["name"]))
+                } else {
+                    try eq(try accept().reposHash, s(entry["repos_hash"]), s(c["name"]))
+                }
+            }
+            try throwsCode("malformed") { _ = try projectReposAccept(document: utf8("{}"), reposHash: "AB", projectId: "") }
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 207)
+        XCTAssertEqual(passed, 212)
     }
 }
 

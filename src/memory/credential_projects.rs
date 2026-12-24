@@ -36,7 +36,7 @@ pub struct ProjectLabel {
 }
 
 pub fn canonical_project(raw: &str) -> Option<String> {
-    let key = raw.trim().to_lowercase();
+    let key = raw.trim().to_ascii_lowercase();
     if key.is_empty() || key.len() > 1024 || key.ends_with(".git")
         || key.chars().any(|c| c.is_whitespace() || c.is_control() || "@?#\\:".contains(c)) {
         return None;

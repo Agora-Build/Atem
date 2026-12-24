@@ -109,8 +109,10 @@ A project's repos are a document that only the account's devices can read.
 | `repos` | 1 to 256 repo keys, each once, sorted by bytes |
 
 - A **repo key** is what the shared core makes of a Git remote: `<host>/<path>`
-  in lowercase, without credentials, port or `.git`
+  in ASCII lowercase, without credentials or port, and with no outer `/` and
+  no `.git` ending, stripped until neither applies
   (`git@github.com:Agora-Build/Atem.git` gives `github.com/agora-build/atem`).
+  It holds no control or format character and no white space.
   A checkout with no usable `origin` has none.
 - The document is strict JSON (R9.1) with exactly these fields, at most
   65,536 bytes. Its bytes are what its writer wrote; nobody encodes it again.
@@ -133,8 +135,11 @@ A project's repos are a document that only the account's devices can read.
   Station calls do. Only a manager's app may `PUT`, and it does so before it
   appends the `project_set` that names the digest.
 - A host accepts a document it opened only when, in this order: the SHA-256
-  of the plaintext equals the entry's `repos_hash`; it is strict JSON within
-  the bounds; `v` is `1`; `project_id` equals the entry's `id`. Otherwise, or
+  of the plaintext equals the entry's `repos_hash`; it is strict JSON of at
+  most 65,536 bytes; `v` is `1` (another integer is a later version, whatever
+  the other fields; a missing `v`, or one that isn't an integer, is
+  malformed); it has exactly the fields, within their rules; `project_id`
+  equals the entry's `id`. Otherwise, or
   when it can't fetch or open the copy, the project has no repos on that
   host, `atem status` says so, and the host tries again. A host may keep a
   document it accepted: the digest fixes the plaintext.

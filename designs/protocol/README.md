@@ -158,6 +158,12 @@ atem-client's `tests/account_key.rs` runs its chain, statements, grants,
 judgements, books and migration reports, and `tests/key_carrier.rs` its
 `host.keys` messages (session-v1 R9.16); the `key_needed` hints (R9.9)
 are `r9-vectors-push-hint.json`'s `key_*`, run by `tests/key_carrier.rs`.
+`projects/project-repos-v1.json` holds the account-key field seal and a
+project's repos document vectors ([projects.md](../projects.md) §3), written
+by `scripts/gen-repos-vectors.py`: atem-client's and atem-client-ffi's
+`tests/project_repos.rs` run its field seals, the fields that don't open, the
+remotes' keys, the documents built, read and refused, and the acceptance in
+its order.
 Atem and Astation share the fixtures, so a
 change needs both sides. When code and a fixture disagree, the fixture
 wins, unless it contradicts the contract text: then stop and report.
@@ -173,7 +179,7 @@ wins, unless it contradicts the contract text: then stop and report.
 | Session descriptors (`crates/atem-client/tests/session_descriptors.rs`, `crates/atem-client-ffi/tests/session_descriptors.rs`) | `session/descriptors-v1.json`: each descriptor refused for a broken v1 field, or its optional `model`, `models`, `sign_in` and `last_message` (`session.last_message`) as a client reads them; also checked by `scripts/check-r9-vectors.py` | `cargo test -p atem-client -p atem-client-ffi session_descriptors` |
 | Session submits (`crates/atem-client/tests/session_submit.rs`, `src/session_protocol/host_tests.rs`) | `session/submit-v1.json`: a `prompt` submit with and without `deliver` (`chat.force_send`): decoded or refused, `deliver` as read, the payload digest (never with `deliver`), a host's verdict (`accepted`, `invalid_request` for another value or kind, `stale_lease`); also checked by `scripts/check-r9-vectors.py` | `cargo test -p atem-client session_submit`, `cargo test --bin atem submit_vectors` |
 | A host's identity (`crates/atem-client/tests/identity.rs`, `crates/atem-client-ffi/tests/identity.rs`) | `session/identity-v1.json`: the `atem_id` rule (1–128 bytes of `[A-Za-z0-9-]`, ASCII only) and the `display_name` rule (NFC, trimmed, 1–64 scalar values, no Cc, Cf (but ZWJ and ZWNJ between two visible characters and the tag characters of a flag tag sequence), Zl, Zp or Co, not blank-like only: the name, or the refusal's code and character, and whether the input travels as it is); designs/atem-identity.md, owner decision 2026-12-16; also checked by `scripts/check-r9-vectors.py` | `cargo test -p atem-client -p atem-client-ffi --test identity` |
-| Bindings | Swift, Kotlin and WASM conformance over the r9 vectors, the host-work prompt-framing vectors (`prompt-framing-v1.json`, `framing-size-v1.json`, `framing-host-result-v1.json`), the session descriptors (`session/descriptors-v1.json`), the identity vectors (`session/identity-v1.json`) and the acknowledgment fixtures | `./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]` |
+| Bindings | Swift, Kotlin and WASM conformance over the r9 vectors, the host-work prompt-framing vectors (`prompt-framing-v1.json`, `framing-size-v1.json`, `framing-host-result-v1.json`), the session descriptors (`session/descriptors-v1.json`), the identity vectors (`session/identity-v1.json`), the field-seal and repos-document vectors (`projects/project-repos-v1.json`) and the acknowledgment fixtures | `./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]` |
 
 Notes:
 
