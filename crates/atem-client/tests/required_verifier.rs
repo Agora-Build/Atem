@@ -11,9 +11,8 @@
 //! too, which the file doesn't carry). The other tests read the file: that
 //! it is what the generator makes now, and that every case classifies as it
 //! says, covering every action and every scope op the verifier knows. The
-//! Swift, Kotlin and WASM suites and the FFI's own test run the same file;
-//! `scripts/check-r9-vectors.py` doesn't check it (it holds no
-//! cryptographic value).
+//! Swift, Kotlin and WASM suites and the FFI's own test run the same file,
+//! and `scripts/check-r9-vectors.py` derives every answer on its own.
 mod support;
 
 use std::collections::BTreeSet;
