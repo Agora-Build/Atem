@@ -2106,8 +2106,8 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     });
     assert_eq!(
         rig.refused(),
-        vec![("plaintext_malformed".to_owned(), true)],
-        "its one refusal row, reported"
+        vec![("plaintext_malformed".to_owned(), false)],
+        "its one refusal row, its report sent (none owed)"
     );
     assert!(rig.inbox().is_empty(), "no inbox row");
     assert_eq!(rig.count("mail_stops"), 0, "no early stop");
