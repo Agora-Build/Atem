@@ -95,7 +95,7 @@ The list is one row in the `global` scope, named `atem.names`. It is signed, sea
 | `ref` | The reference |
 | `service` | Only on a named value, and optional. A connection's service is in its `ref` |
 | `description` | 0 to 256 bytes of UTF-8, with no control or format character. Every host reads it, so it holds no secret |
-| `scopes` | 1 to 64 scope ids, each once: where the credential's rows are. `id` is absent for `global`. A named value has exactly one. A `sessions` row isn't listed |
+| `scopes` | 1 to 64 scopes, each once: where the credential's rows are. Each is written `{"scope": <kind>, "id": <id>}`, with the kind and the id of `projects.md`, section 5. `id` is absent for `global`. A named value has exactly one. A `sessions` row isn't listed |
 | `defaults` | 0 to 256. `service`, the `ref` of an entry, and an optional `project_id`. At most one for each service and project, and one for each service with no project |
 
 - The list holds no value and no key. The whole of it fits the sealed value's 65,536 bytes.
@@ -196,6 +196,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - The sealed plaintext is the request above, as `jcs`. Station can't read the name or the reason.
 - An open hint's window is 900,000 ms. The request itself stays open on the host until it is answered or ends.
 - The resolved hint's `reason` is `approved`, `denied` or `ended`.
+- It isn't the `astation_message` hint of `messages-and-tasks.md`, section 4.3. Both are sealed push hints, but this one goes to custodians only and has a `state` and a resolved hint.
 
 **Over a custodian's r9 channel** the requests are read and answered, under the feature `host.creds`, which a host with a pinned device list puts in every welcome. Who may call, and the order of refusals, are `unlock_get`'s. The requests in this document are session-v1 messages, written by their `op` and fields.
 
@@ -212,7 +213,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 | This repo, this project, this host, every host | `repo`, `project`, `host`, `global` | A row in that scope, with the list entry, and the scope's grants where a host lacks them |
 
 - The manager commits the write to Station first, then sends `cred_answer`. On an approval the host reads again.
-- The host tells the asking session in one line of its own, delivered as a message is (`messages-and-tasks.md`): `REF: approved for this session` (or `this repo`, `this project`, `this host`, `every host`), or `REF: denied`.
+- The host gives the asking session one line of Atem's own, as it gives a task's answer (`messages-and-tasks.md`, section 8): as data, when the agent can take it. The line is `REF: approved for this session` (or `this repo`, `this project`, `this host`, `every host`), or `REF: denied`.
 - A session has one open request for each reference. After `denied`, the host sends no further request for that reference from that session.
 - **A `sessions` row ends** when its session ends or the host restarts: the host drops what it opened. A manager removes the id from the row, or the row, when it sees the session is gone or when the owner ends the access.
 
@@ -277,7 +278,7 @@ It is strict JSON with exactly these members, the optional ones absent when they
 - After a grant the host accepted, the custodian tells Station, which records the network of the host's link then.
 - **What the owner accepted:** a copy of the host's disk, started on the same network while the real host is off, isn't stopped when it can give the proof. A copy on another machine can't sign with a hardware key, and can forge a fingerprint. A stolen host started on its own network is unlocked too, until it is locked or removed.
 
-**The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code.
+**The machine proof.** A host registers one when it is paired. It reveals `machine` in `verifyReveal`, and the manager copies it unchanged into `host` of the `add_host` it signs. The host pins a list only when its `add_host` carries exactly what it revealed. `machine` is outside the commitment and the safety code. Its form in the entry is `projects.md`'s (section 1): the device-list verifier checks the form only, and a custodian checks the proof.
 
 | `kind` | Registered | In `ask.machine` |
 |---|---|---|
@@ -314,8 +315,8 @@ It is strict JSON with exactly these members, the optional ones absent when they
 
 | What the host sees | What it does |
 |---|---|
-| Its own `remove_host`, in the device list it verified | It locks, and deletes its device keys, every scope key and value it holds, its copy of the list and its defaults |
-| Station refuses it, and its verified list doesn't say why | It locks and keeps its data. It reads the device list as `projects.md` says, and then acts on what it verifies |
+| Its own `remove_host`, in the device list it verified | It locks, and deletes its device keys, every scope key and value it holds, its copy of the list and its defaults. Its memory, skills and vault text go too (`memory-and-vault-scopes.md`, "When things change") |
+| Station refuses it, and its verified list doesn't say why | It locks and keeps its data. It reads the device list as `projects.md`, section 10, says, and then acts on what it verifies |
 | An entry it committed takes it out of one project | It drops that project's scope key, the key of each repo scope it doesn't reach through another project, and what it opened under them |
 
 A removed host gets no grant: Station deletes its custody copies and every custodian refuses it ("Unlock custody"). The managers rotate the keys it held ("Scopes and keys").
