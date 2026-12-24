@@ -81,15 +81,18 @@
 //!   manager's builder that checks every field before it asks, and the
 //!   Station's verifier against its log.
 //!
-//! Account Credentials (e2e-encryption.md "Credentials formats (build
-//! step 5)", Atem #236):
+//! Account Credentials (designs/credentials.md; e2e-encryption.md
+//! "Credentials formats (build step 5)", Atem #236):
 //!
 //! - [`credentials`]: the one definition of the credential statements
 //!   (row, manifest, scope directory, grant), the index subkeys and the
-//!   `scope_hmac`/`name_hmac`, the `c1.` value seal, a host's floor, the
+//!   `scope_hmac`/`name_hmac` of the four scopes (global, host, project,
+//!   repo), a row's reference and its sealed value (a named value, a
+//!   connection, the list of names), the `c1.` seal, a host's floor, the
 //!   checks across statements of a read, the grant's seal, the base-URL and
 //!   key rules, and the signer rule (any current P-256 manager by the
-//!   device list); a manager's builder and signer.
+//!   device list); a manager's builder and signer, the builder of a whole
+//!   commit (which says the confirmation it asks) and who holds which key.
 //!
 //! Unlock custody (e2e-encryption.md "Unlock custody (#234)", agreed with
 //! Astation, #120 7727695614):

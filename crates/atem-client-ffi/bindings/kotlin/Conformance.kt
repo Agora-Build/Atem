@@ -3769,14 +3769,18 @@ fun main(args: Array<String>) {
     }
 
     // --------------------------------------------------- account Credentials
-    // designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
-    // "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
-    // inputs.device_list signed: the derivations, the c1. seals, the four
-    // statements built and verified against that log, the grants' seals,
-    // every refusal (class and reason), the cap, the whole reads, the floor,
-    // the base-URL and key rules, and a manager's CredStatementRequest and
-    // synchronous signer. JDK ECDSA is randomized, so its signatures verify
-    // (the RFC 6979 ones are the vectors' own).
+    // designs/protocol/fixtures/credentials/credentials-v1.json (designs/
+    // credentials.md; e2e-encryption "Test vectors (build step 5)"), with
+    // credentials/device-list-v1.json, its inputs.device_list signed: the
+    // four scopes and the references, a sealed value of each kind and the
+    // list of names, the c1. seals, the four statements built and verified
+    // against that log, the grants' seals, every refusal (class and reason),
+    // the cap, the whole reads, the floor, the base-URL and key rules, a
+    // manager's CredStatementRequest and synchronous signer, a whole commit
+    // through CredCommit (byte for byte, and which confirmation it asks), a
+    // commit's keys granted to hosts, and who holds which key. JDK ECDSA is
+    // randomized, so its signatures verify (the RFC 6979 ones are the
+    // vectors' own).
     val cred = Json.parse(File(File(dir, "credentials"), "credentials-v1.json").readText())
     val credList = Json.parse(File(File(dir, "credentials"), "device-list-v1.json").readText())
     fun credLog() = MembershipLog.verify(
@@ -3804,47 +3808,233 @@ fun main(args: Array<String>) {
     }
     fun credSigned(v: Any?) = CredSigned(unhex(v["statement"].s()), unhex(v["signature"].s()))
     fun credFloor(f: Any?) = CredFloor(f["counter"].l().toULong(), f["hash"] as String?)
-    check("credentials: derivations, remotes and names") {
-        eq(credScopeHmac(credIndex, null), credScope("global"))
-        eq(credScopeHmac(credIndex, cred["inputs"]["project_key"].s()), credScope("project"))
-        for (c in cred["remotes"]["same_scope"].arr()) {
-            eq(credScopeHmac(credIndex, projectKeyOfRemote(c["remote"].s())), c["scope_hmac"].s(), c["remote"].s())
+    // The vectors' shapes as the records an app passes: a scope
+    // `{scope, id?}`, a content `{kind, …}`, a names list, a key `{kid, key}`.
+    val credGlobal = CredScope(CredScopeKind.GLOBAL, null)
+    fun credScopeKind(k: String) = when (k) {
+        "global" -> CredScopeKind.GLOBAL
+        "host" -> CredScopeKind.HOST
+        "project" -> CredScopeKind.PROJECT
+        "repo" -> CredScopeKind.REPO
+        else -> null
+    }
+    fun credScopeOf(j: Any?) = CredScope(credScopeKind(j["scope"].s())!!, j["id"] as String?)
+    fun credScopesOf(a: Any?) = a.arr().map { credScopeOf(it) }
+    fun credScopeNamed(kind: String) = CredScope(credScopeKind(kind)!!, when (kind) {
+        "host" -> cred["inputs"]["host_id"].s()
+        "project" -> cred["inputs"]["project_id"].s()
+        "repo" -> cred["inputs"]["repo_key"].s()
+        else -> null
+    })
+    fun credStrings(a: Any?) = (a as List<Any?>?)?.map { it.s() } ?: emptyList()
+    fun credListOf(j: Any?) = CredNamesList(
+        j["entries"].arr().map { CredListEntry(it["ref"].s(), it["service"] as String?, it["description"].s(), credScopesOf(it["scopes"])) },
+        j["defaults"].arr().map { CredListDefault(it["service"].s(), it["ref"].s(), it["project_id"] as String?) })
+    fun credFieldsOf(o: Any?) = o.obj().entries.sortedBy { it.key }.map { CredField(it.key, it.value.s()) }
+    fun credContentOf(j: Any?): CredContent = when (j["kind"].s()) {
+        "value" -> CredContent.Value(j["value"].s(), credStrings(j["sessions"]))
+        "connection" -> CredContent.Connection(credFieldsOf(j["public"]), credFieldsOf(j["secret"]), credStrings(j["sessions"]))
+        "names" -> CredContent.Names(credListOf(j))
+        else -> throw AssertionError("no such kind: ${j["kind"]}")
+    }
+    fun credKeyOf(j: Any?) = CredKey(j["kid"].s(), unhex(j["key"].s()))
+    val credStartFloor = CredFloor(0uL, null)
+    // The binding a sealed row of the vectors is under.
+    fun credRowBinding(r: Any?): CredTextBinding {
+        val scopeHmac = credScopeHmac(credIndex, credScopeOf(r["scope"]))
+        val nameHmac = credNameHmac(credIndex, scopeHmac, r["ref"].s())
+        eq(nameHmac, r["name_hmac"].s(), r["ref"].s())
+        return CredTextBinding(credAccount, scopeHmac, r["kid"].s(), nameHmac, r["version"].l().toULong())
+    }
+    // The device list's keys as the app's provider.
+    fun credManagers() = JdkKeys().also { keys ->
+        for (m in cred["inputs"]["device_list"].arr()) {
+            if (m["alg"] == "p256") keys.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+            else keys.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
         }
-        eq(credCode { credScopeHmac(credIndex, cred["remotes"]["label_is_never_hashed"]["label"].s()) }.first, "malformed")
-        for (k in cred["remotes"]["no_scope"].arr()) eq(credCode { credScopeHmac(credIndex, k.s()) }.first, "malformed")
+    }
+    check("credentials: derivations, remotes and names") {
+        for (kind in listOf("global", "host", "project", "repo")) eq(credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind)
+        fun repo(id: String) = CredScope(CredScopeKind.REPO, id)
+        for (c in cred["remotes"]["same_scope"].arr()) {
+            eq(projectKeyOfRemote(c["remote"].s()), c["repo_key"].s(), c["remote"].s())
+            eq(credScopeHmac(credIndex, repo(c["repo_key"].s())), c["scope_hmac"].s(), c["remote"].s())
+        }
+        eq(credCode { credScopeHmac(credIndex, repo(cred["remotes"]["label_is_never_hashed"]["label"].s())) }.first, "malformed")
+        for (k in cred["remotes"]["no_scope"].arr()) {
+            eq(credCode { credScopeHmac(credIndex, repo(k.s())) }.first, "malformed", k.s())
+            // A `local:` key is no repo: the lookup has no repo scope.
+            eq(credReadOrder(k.s(), null, null), listOf(credGlobal), k.s())
+        }
         for (n in cred["names"]["valid"].arr()) eq(credNameValid(n.s()), true, n.s())
         for (n in cred["names"]["invalid"].arr()) eq(credNameValid(n.s()), false, n.s())
         val same = cred["names"]["same_hmac"]
-        for (sp in same["spellings"].arr()) eq(credNameHmac(credIndex, credScope("project"), sp.s()), same["name_hmac"].s())
+        eq(same["scope"], "repo")
+        for (sp in same["spellings"].arr()) eq(credNameHmac(credIndex, credScope("repo"), sp.s()), same["name_hmac"].s())
         val per = cred["names"]["per_scope"]
-        eq(credNameHmac(credIndex, credScope("global"), per["name"].s()), per["global"].s())
-        eq(credNameHmac(credIndex, credScope("project"), per["name"].s()), per["project"].s())
+        for (scope in listOf("global", "repo")) eq(credNameHmac(credIndex, credScope(scope), per["name"].s()), per[scope].s(), scope)
+        for ((service, valid) in listOf("Agora" to true, "Fish Audio" to true, "" to false, " Agora" to false, "Agora:" to false)) {
+            eq(credServiceValid(service), valid, service)
+        }
+    }
+    check("credentials: the four scopes, the lookup's order and the references") {
+        // A scope takes its own id. The two kinds this typed binding can't
+        // write are no scope at all.
+        val invalid = cred["scopes"]["invalid"].arr()
+        eq(invalid.size, 20)
+        var typed = 0
+        for (c in invalid) {
+            val kind = credScopeKind(c["scope"].s()) ?: continue
+            typed++
+            eq(credCode { credScopeHmac(credIndex, CredScope(kind, c["id"] as String?)) }.first, "malformed", Json.write(c))
+        }
+        eq(typed, 18)
+        val order = cred["scopes"]["order"].arr()
+        eq(order.size, 6)
+        for (c in order) {
+            eq(credReadOrder(c["repo"] as String?, c["project"] as String?, c["host"] as String?), credScopesOf(c["order"]), Json.write(c))
+        }
+        eq(credCode { credReadOrder(null, "not-a-uuid", null) }.first, "malformed")
+        val repo = credScope("repo")
+        val r = cred["references"]
+        eq(r["valid"].arr().size, 14)
+        for (c in r["valid"].arr()) {
+            val kind = when (c["kind"].s()) {
+                "value" -> CredRefKind.VALUE
+                "connection" -> CredRefKind.CONNECTION
+                else -> CredRefKind.NAMES
+            }
+            eq(credReference(c["ref"].s()), CredReference(kind, c["service"] as String?, c["lower"].s()), c["ref"].s())
+            eq(credNameHmac(credIndex, repo, c["ref"].s()), c["name_hmac"].s(), c["ref"].s())
+        }
+        eq(r["invalid"].arr().size, 17)
+        for (c in r["invalid"].arr()) {
+            val refusal = Pair("malformed", c["reason"].s())
+            eq(credCode { credReference(c["ref"].s()) }, refusal, Json.write(c))
+            eq(credCode { credNameHmac(credIndex, repo, c["ref"].s()) }, refusal, Json.write(c))
+        }
+        for (sp in r["same_hmac"]["spellings"].arr()) eq(credNameHmac(credIndex, repo, sp.s()), r["same_hmac"]["name_hmac"].s(), sp.s())
+        val apart = r["not_the_same"]
+        apart["refs"].arr().forEachIndexed { i, ref -> eq(credNameHmac(credIndex, repo, ref.s()), apart["name_hmacs"][i].s(), ref.s()) }
+    }
+    check("credentials: a sealed value of each kind, written and read strictly") {
+        val sv = cred["sealed_values"]
+        eq(sv["valid"].arr().size, 12)
+        for (c in sv["valid"].arr()) {
+            val content = credContentOf(c["content"])
+            eq(credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content), c["json"].s(), c["ref"].s())
+            eq(credContentParse(c["json"].s()), content, c["json"].s())
+        }
+        eq(sv["reads_as"].arr().size, 4)
+        for (c in sv["reads_as"].arr()) eq(credContentParse(c["json"].s()), credContentOf(c["content"]), c["json"].s())
+        eq(sv["invalid"].arr().size, 54)
+        for (c in sv["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        eq(sv["refused_for"].arr().size, 14)
+        for (c in sv["refused_for"].arr()) {
+            val content = credContentParse(c["json"].s())
+            eq(credCode { credContentJson(c["ref"].s(), credScopeOf(c["scope"]), content) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        }
+        // The bound is on the JSON as written.
+        fun value(bytes: Int) = CredContent.Value("x".repeat(bytes), emptyList())
+        val fit = sv["bound"]["value_bytes_that_fit"].l().toInt()
+        eq(credContentJson("NAME", credGlobal, value(fit)).length.toLong(), sv["bound"]["bytes"].l())
+        eq(credCode { credContentJson("NAME", credGlobal, value(fit + 1)) }, Pair("malformed", "a sealed value is at most 65,536 bytes"))
+    }
+    check("credentials: the list of names") {
+        val nl = cred["names_list"]
+        fun listJson(content: CredContent) = credContentJson("atem.names", credGlobal, content)
+        eq(nl["valid"].arr().size, 2)
+        for (c in nl["valid"].arr()) {
+            val content = credContentOf(c["content"])
+            eq(listJson(content), c["json"].s())
+            eq(credContentParse(c["json"].s()), content)
+        }
+        eq(nl["invalid"].arr().size, 44)
+        for (c in nl["invalid"].arr()) eq(credCode { credContentParse(c["json"].s()) }, Pair("malformed", c["reason"].s()), c["json"].s())
+        // The counts' bounds.
+        eq(nl["bounds"].arr().size, 4)
+        for (c in nl["bounds"].arr()) {
+            fun entry(reference: String) = CredListEntry(reference, null, "", listOf(credGlobal))
+            val count = c["count"].l().toInt()
+            val list = if (c["what"] == "entries") {
+                CredNamesList((0 until count).map { entry("N%04d".format(it)) }, emptyList())
+            } else {
+                CredNamesList(listOf(entry("Agora:dev")),
+                    (0 until count).map { CredListDefault("Agora", "Agora:dev", "%08x-0000-4000-8000-000000000000".format(it)) })
+            }
+            val what = "${c["what"]} $count"
+            if (c["reason"] == null) {
+                val text = utf8(listJson(CredContent.Names(list)))
+                eq(text.size.toLong(), c["bytes"].l(), what)
+                eq(credStatementHash(text), c["sha256"].s(), what)
+            } else {
+                eq(credCode { credNamesHasName(list, "N0000") }, Pair("malformed", c["reason"].s()), what)
+            }
+        }
+        // What a service alone means, and which word is a named value.
+        val lookup = nl["lookup"]
+        val list = (credContentParse(lookup["json"].s()) as CredContent.Names).list
+        eq(lookup["service_alone"].arr().size, 9)
+        for (c in lookup["service_alone"].arr()) {
+            eq(credNamesServiceAlone(list, c["service"].s(), c["project_id"] as String?),
+                CredServiceAlone(c["project_default"] as String?, c["default"] as String?, credStrings(c["credentials"]), c["only"] as String?),
+                Json.write(c))
+        }
+        eq(lookup["has_name"].arr().size, 9)
+        for (c in lookup["has_name"].arr()) eq(credNamesHasName(list, c["word"].s()), c["named_value"], c["word"].s())
+        // An entry is found by its reference in a scope it lists, and in no other.
+        for (e in list.entries) for (scope in e.scopes) eq(credNamesEntry(list, e.reference, scope), e, e.reference)
+        eq(credNamesEntry(list, list.entries[0].reference, CredScope(CredScopeKind.HOST, "host-elsewhere")), null)
     }
     check("credentials: rows, c1. texts and their statements") {
         val log = credLog()
         for (r in cred["rows"].arr()) {
-            val scope = r["scope"].s()
-            val sk = cred["inputs"]["scope_keys"][scope]
-            val binding = CredTextBinding(credAccount, credScope(scope), sk["kid"].s(), r["name_hmac"].s(), r["version"].l().toULong())
+            val scopeName = r["scope"].s()
+            val sk = cred["inputs"]["scope_keys"][scopeName]
+            val binding = CredTextBinding(credAccount, credScope(scopeName), sk["kid"].s(), r["name_hmac"].s(), r["version"].l().toULong())
             val key = unhex(sk["key"].s())
+            val scope = credScopeNamed(scopeName)
+            val name = r["name"].s()
+            // The row's value is the sealed JSON of a named value.
+            val content = CredContent.Value(r["value"].s(), emptyList())
+            eq(credContentJson(name, scope, content), r["sealed"].s())
             eq(hex(credAssociatedData(CredTextKind.VALUE, binding)), r["value_aad"].s())
             eq(hex(credAssociatedData(CredTextKind.DISPLAY_NAME, binding)), r["name_aad"].s())
-            eq(credSealWithNonce(CredTextKind.VALUE, key, binding, r["value"].s(), unhex(r["value_nonce"].s())), r["value_c1"].s())
-            eq(credSealWithNonce(CredTextKind.DISPLAY_NAME, key, binding, r["name"].s(), unhex(r["name_nonce"].s())), r["name_c1"].s())
+            eq(credSealValueWithNonce(key, binding, name, scope, content, unhex(r["value_nonce"].s())), r["value_c1"].s())
+            eq(credSealNameWithNonce(key, binding, name, unhex(r["name_nonce"].s())), r["name_c1"].s())
             eq(credCtHash(r["value_c1"].s()), r["ct_hash"].s())
             eq(credCtHash(r["name_c1"].s()), r["name_ct_hash"].s())
-            eq(credOpen(CredTextKind.VALUE, key, binding, r["value_c1"].s()), r["value"].s())
-            eq(credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["name_c1"].s()), r["name"].s())
-            eq(credCode { credOpen(CredTextKind.DISPLAY_NAME, key, binding, r["value_c1"].s()) }.first, "mismatch")
-            val fresh = credSeal(CredTextKind.VALUE, key, binding, r["value"].s())
-            eq(credOpen(CredTextKind.VALUE, key, binding, fresh), r["value"].s())
-            val row = CredStatement.Row(CredRow(credAccount, credSigner, credScope(scope), sk["kid"].s(), r["name_hmac"].s(),
+            eq(credOpenValue(key, binding, name, scope, r["value_c1"].s()), content)
+            eq(credOpenName(key, binding, r["name_c1"].s()), name)
+            eq(credCode { credOpenName(key, binding, r["value_c1"].s()) }.first, "mismatch")
+            eq(credOpenValue(key, binding, name, scope, credSealValue(key, binding, name, scope, content)), content)
+            eq(credOpenName(key, binding, credSealName(key, binding, name)), name)
+            val row = CredStatement.Row(CredRow(credAccount, credSigner, credScope(scopeName), sk["kid"].s(), r["name_hmac"].s(),
                 r["version"].l().toULong(), r["ct_hash"].s(), r["name_ct_hash"].s()))
             val bytes = credStatementEncode(row)
             eq(hex(bytes), r["statement"].s())
             eq(credStatementParse(CredStatementKind.ROW, bytes), row)
             eq(verifyCredStatement(log, CredStatementKind.ROW, bytes, unhex(r["signature"].s()), null, r["value_c1"].s()), row)
         }
+        // A connection, one for a session, and the list of names.
+        val sealedRows = cred["sealed_values"]["rows"].arr()
+        eq(sealedRows.size, 3)
+        for (r in sealedRows) {
+            val key = unhex(r["key"].s())
+            val scope = credScopeOf(r["scope"])
+            val binding = credRowBinding(r)
+            val content = credContentOf(r["content"])
+            val reference = r["ref"].s()
+            eq(credSealValueWithNonce(key, binding, reference, scope, content, unhex(r["value_nonce"].s())), r["value_c1"].s(), reference)
+            eq(credSealNameWithNonce(key, binding, reference, unhex(r["name_nonce"].s())), r["name_c1"].s(), reference)
+            eq(credOpenValue(key, binding, reference, scope, r["value_c1"].s()), content, reference)
+            eq(credOpenName(key, binding, r["name_c1"].s()), reference)
+        }
+        // A row whose value isn't a sealed value's JSON: an integrity failure.
+        val bare = cred["sealed_values"]["not_sealed_json"]
+        eq(credCode { credOpenValue(unhex(bare["key"].s()), credRowBinding(bare), bare["ref"].s(), credScopeOf(bare["scope"]), bare["value_c1"].s()) },
+            Pair(bare["class"].s(), bare["reason"].s()))
+        eq(credRefusalExit(bare["class"].s())?.toInt(), 6)
     }
     check("credentials: manifests, the directory and grants") {
         val log = credLog()
@@ -3994,11 +4184,7 @@ fun main(args: Array<String>) {
     }
     check("credentials: a manager's request and synchronous signer (a fresh confirmation)") {
         val log = credLog()
-        val managers = JdkKeys()
-        for (m in cred["inputs"]["device_list"].arr()) {
-            if (m["alg"] == "p256") managers.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
-            else managers.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
-        }
+        val managers = credManagers()
         for ((kind, v) in listOf(CredStatementKind.ROW to cred["rows"][2], CredStatementKind.MANIFEST to cred["manifests"][1],
                 CredStatementKind.DIRECTORY to cred["directory"], CredStatementKind.GRANT to cred["grants"][0])) {
             val statement = unhex(v["statement"].s())
@@ -4027,6 +4213,227 @@ fun main(args: Array<String>) {
         }
         eq(credTakeoverCounter(7uL), 7uL + (1uL shl 32))
         eq(credCode { credCheckCounter(7uL, 7uL) }.first, "counter_refused")
+    }
+    // A commit case's input (the directory and each scope's state as the
+    // Station gave them, the app's floor at its start) and its changes.
+    fun credCommitInput(c: Any?) = CredCommitInput(
+        c["signer"].s(), credKeyOf(cred["commits"]["index"]), credStartFloor,
+        c["directory"]?.let { credSigned(it) },
+        c["scopes"].arr().map { s ->
+            CredScopeState(credScopeOf(s["scope"]), credKeyOf(s), credSigned(s["manifest"]),
+                s["rows"].arr().map { CredStoredRow(credSigned(it), it["value_c1"].s(), it["name_c1"].s()) })
+        })
+    fun credChangeOf(j: Any?): CredChange {
+        val scope = j["scope"]?.let { credScopeOf(it) }
+        return when (j["change"].s()) {
+            "put" -> CredChange.Put(scope!!, j["ref"].s(), credContentOf(j["content"]))
+            "delete" -> CredChange.Delete(scope!!, j["ref"].s())
+            "add_scope" -> CredChange.AddScope(scope!!, credKeyOf(j))
+            "delete_scope" -> CredChange.DeleteScope(scope!!)
+            "new_key" -> CredChange.NewKey(scope!!, credKeyOf(j))
+            "names" -> CredChange.Names(credListOf(j["content"]))
+            "remove_sessions" -> CredChange.RemoveSessions(scope!!, j["ref"].s(), credStrings(j["sessions"]))
+            else -> throw AssertionError("no such change: ${j["change"]}")
+        }
+    }
+    fun credChangesOf(c: Any?) = c["changes"].arr().map { credChangeOf(it) }
+    fun credKeyToGrantOf(j: Any?) = CredKeyToGrant(
+        if (j["type"] == "index") CredGrantType.INDEX else CredGrantType.SCOPE,
+        j["scope"]?.let { credScopeOf(it) }, j["scope_hmac"] as String?, j["kid"].s(), j["dir_counter"].l().toULong())
+    check("credentials: a commit, byte for byte, says which confirmation it asks") {
+        val log = credLog()
+        val managers = credManagers()
+        val cases = cred["commits"]["cases"].arr()
+        eq(cases.size, 19)
+        val routine = ArrayList<String>()
+        for (c in cases) {
+            val name = c["name"].s()
+            val e = c["expect"]
+            val isRoutine = e["confirmation"] == "routine"
+            val nonces = c["nonces"].arr().map { unhex(it.s()) }
+            val commit = CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces)
+            eq(commit.confirmation(), if (isRoutine) CredConfirmation.ROUTINE else CredConfirmation.FRESH, name)
+            if (commit.confirmation() == CredConfirmation.ROUTINE) routine.add(name)
+            val rows = commit.rows()
+            val expectRows = e["rows"].arr()
+            eq(rows.size, expectRows.size, name)
+            rows.forEachIndexed { i, row ->
+                val x = expectRows[i]
+                eq(row.scope, credScopeOf(x["scope"]), name)
+                eq(listOf(row.scopeHmac, row.nameHmac, row.valueC1, row.nameC1, hex(row.statement)),
+                    listOf(x["scope_hmac"], x["name_hmac"], x["value_c1"], x["name_c1"], x["statement"]), name)
+                eq((credStatementParse(CredStatementKind.ROW, row.statement) as CredStatement.Row).row.version, x["version"].l().toULong(), name)
+            }
+            eq(commit.deletedRows(), e["deleted_rows"].arr().map { CredDeletedRow(it["scope_hmac"].s(), it["name_hmac"].s()) }, name)
+            eq(commit.manifests().map { hex(it) }, e["manifests"].arr().map { it["statement"].s() }, name)
+            eq(commit.deletedScopes(), credStrings(e["deleted_scopes"]), name)
+            eq(hex(commit.directory()), e["directory"]["statement"].s(), name)
+            eq(commit.grants(), e["grants"].arr().map { credKeyToGrantOf(it) }, name)
+            // What the signer's key is asked: one request per statement, in
+            // the commit's order, its purpose the commit's confirmation.
+            val signed = expectRows + e["manifests"].arr() + listOf(e["directory"])
+            eq(commit.statements().map { hex(it) }, signed.map { it["statement"].s() }, name)
+            val purpose = if (isRoutine) SigningPurpose.CREDENTIALS_ROUTINE else SigningPurpose.CREDENTIALS
+            val requests = commit.signRequests()
+            eq(requests.size, signed.size, name)
+            requests.forEachIndexed { i, sr ->
+                eq(sr.purpose, purpose, name)
+                eq(sr.freshConfirmation, !isRoutine, name)
+                eq(sr.keyId, "mgr-1")
+                eq(sr.bodyJson, null, "no body")
+                eq(hex(sr.input), signed[i]["statement"].s(), name)
+            }
+            // The vectors' signatures (RFC 6979) through finish; a signature
+            // of another statement, or another number of them, is refused.
+            val signatures = signed.map { unhex(it["signature"].s()) }
+            eq(commit.finish(signatures).map { hex(it.statement) to hex(it.signature) },
+                signed.map { it["statement"].s() to it["signature"].s() }, name)
+            eq(credCode { commit.finish(signatures.drop(1)) }, Pair("malformed", "a commit takes one signature for each of its statements"), name)
+            eq(credCode { commit.finish(signatures.drop(1) + listOf(signatures[0])) }.first, "bad_signature", name)
+            // Through the provider: it is asked the commit's purpose for
+            // every statement, and its signatures verify.
+            val asked = managers.requests.size
+            eq(signCredCommit(managers, commit).map { hex(it.statement) }, signed.map { it["statement"].s() }, name)
+            eq(managers.requests.drop(asked).map { it.purpose }, signed.map { purpose }, name)
+            // Two nonces for every row it seals.
+            eq(credCode { CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces + listOf(ByteArray(24))) },
+                Pair("malformed", "a commit takes two nonces for every row it seals"), name)
+            // With nonces of its own: the same confirmation, other seals, and
+            // a reader takes it (the directory above the one before, each
+            // manifest its pin, each row its manifest's entry).
+            val fresh = CredCommit(log, credCommitInput(c), credChangesOf(c), "mgr-1")
+            eq(fresh.confirmation(), commit.confirmation(), name)
+            val freshRows = fresh.rows()
+            freshRows.forEachIndexed { i, row -> eq(row.valueC1 != expectRows[i]["value_c1"], true, name) }
+            val all = signCredCommit(managers, fresh)
+            val floor = c["directory"]?.let { credCheckDirectory(log, credStartFloor, credSigned(it)).floor } ?: credStartFloor
+            val directory = all.last()
+            val checked = credCheckDirectory(log, floor, directory)
+            eq(checked.floor.counter, floor.counter + 1uL, name)
+            for (manifest in all.subList(freshRows.size, all.size - 1)) {
+                val scopeHmac = (credStatementParse(CredStatementKind.MANIFEST, manifest.statement) as CredStatement.Manifest).manifest.scopeHmac
+                eq(credCheckManifest(log, checked.floor, directory, scopeHmac, manifest) is CredManifestPin.Pinned, true, name)
+                freshRows.forEachIndexed { i, row ->
+                    if (row.scopeHmac == scopeHmac) {
+                        credCheckRow(log, checked.floor, directory, scopeHmac, manifest, row.nameHmac, all[i], row.valueC1, row.nameC1)
+                    }
+                }
+            }
+        }
+        eq(routine, listOf("a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
+            "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+            "only_the_secret_changed"))
+    }
+    check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
+        val log = credLog()
+        val refused = cred["commits"]["refused"].arr()
+        eq(refused.size, 38)
+        // A manifest that isn't the directory's pin, or isn't its scope's,
+        // is refused by the binding's own check of the state, in the
+        // reader's words.
+        val bindingsWords = mapOf(
+            "a_stale_manifest" to "the manifest counter isn't the directory's pin",
+            "a_manifest_of_another_scope" to "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
+        for (c in refused) {
+            val name = c["name"].s()
+            val (code, detail) = credCode { CredCommit(log, credCommitInput(c), credChangesOf(c), c["signer"].s()) }
+            eq(code, c["class"].s(), name)
+            eq(detail, bindingsWords[name] ?: c["reason"].s(), name)
+        }
+        // What the binding checks itself before the core builds: the
+        // directory against the app's floor, each manifest as the
+        // directory's pin, and a first commit only on a floor that saw no
+        // directory.
+        val c = cred["commits"]["cases"].arr().first { it["name"] == "a_new_key_from_the_service" }
+        fun build(of: Any?, edit: (CredCommitInput) -> CredCommitInput) = CredCommit(log, edit(credCommitInput(of)), credChangesOf(of), "mgr-1")
+        fun forged(s: CredSigned) = CredSigned(s.statement, s.signature.copyOf().also { it[7] = (it[7].toInt() xor 1).toByte() })
+        build(c) { it }
+        eq(credCode { build(c) { it.copy(directory = forged(it.directory!!)) } }.first, "bad_signature", "a forged directory")
+        eq(credCode { build(c) { it.copy(floor = CredFloor(1uL shl 40, null)) } }.first, "mismatch", "below the floor")
+        eq(credCode { build(c) { i -> i.copy(scopes = listOf(i.scopes[0].copy(manifest = forged(i.scopes[0].manifest))) + i.scopes.drop(1)) } }.first,
+            "bad_signature", "a forged manifest")
+        eq(credCode { build(c) { it.copy(directory = null) } }, Pair("mismatch", "a scope's manifest isn't the directory's pin"))
+        val first = cred["commits"]["cases"][0]
+        eq(first["directory"], null, "the account's first commit")
+        eq(credCode { build(first) { it.copy(floor = CredFloor(3uL, null)) } }.first, "counter_refused")
+        eq(credCode { build(first) { it.copy(index = CredKey(it.index.kid, it.index.key.copyOfRange(1, it.index.key.size))) } }.first,
+            "malformed", "a short index key")
+    }
+    check("credentials: a commit's keys, granted to current hosts") {
+        val log = credLog()
+        val managers = credManagers()
+        val grants = cred["commits"]["grants"].arr()
+        eq(grants.size, 4)
+        for (g in grants) {
+            eq(g["device_id"].s(), credDevice.deviceId)
+            val toGrant = credKeyToGrantOf(g["grant"])
+            // The vector's ephemeral: its seal and its statement byte for
+            // byte; signed as any one statement, with a fresh confirmation.
+            val made = credGrantRequestWithIkm(log, "mgr-1", toGrant, credKeyOf(g), credDevice, unhex(g["ikm_e"].s()))
+            eq(listOf(hex(made.sealed.encappedKey), hex(made.sealed.ciphertext), hex(made.statement)),
+                listOf(g["encapped_key"], g["ciphertext"], g["statement"]))
+            val request = CredStatementRequest(log, CredStatementKind.GRANT, made.statement, "mgr-1", "mgr-1")
+            val sr = request.signRequest()
+            eq(sr.purpose to sr.freshConfirmation, SigningPurpose.CREDENTIALS to true)
+            eq(hex(request.finish(unhex(g["signature"].s()))), g["signature"].s())
+            // A fresh ephemeral: another seal, which its statement names; the
+            // host takes it.
+            val fresh = credGrantRequest(log, "mgr-1", toGrant, credKeyOf(g), credDevice)
+            eq(hex(fresh.sealed.encappedKey) != g["encapped_key"], true)
+            val parsed = (credStatementParse(CredStatementKind.GRANT, fresh.statement) as CredStatement.Grant).grant
+            eq(listOf(parsed.sealedHash, parsed.kid, parsed.scopeHmac, parsed.dirCounter, parsed.grantType, parsed.deviceId, hex(parsed.devicePub)),
+                listOf(fresh.sealed.sealedHash, toGrant.kid, toGrant.scopeHmac, toGrant.dirCounter, toGrant.grantType, credDevice.deviceId,
+                    cred["derived"]["device_pub"].s()))
+            val signature = signCredStatement(managers, log, CredStatementKind.GRANT, fresh.statement, "mgr-1", "mgr-1")
+            verifyCredStatement(log, CredStatementKind.GRANT, fresh.statement, signature, credDevice, null)
+        }
+        val refused = cred["commits"]["grants_refused"].arr()
+        eq(refused.size, 4)
+        for (g in refused) {
+            val to = CredDevice(g["device_id"].s(), unhex(g["device_pub"].s()))
+            eq(credCode { credGrantRequest(log, "mgr-1", credKeyToGrantOf(g["grant"]), credKeyOf(g), to) },
+                Pair(g["class"].s(), g["reason"].s()), g["about"].s())
+        }
+        // A signer a reader refuses signs no grant.
+        val g0 = grants[0]
+        eq(credCode { credGrantRequest(log, "viewer-1", credKeyToGrantOf(g0["grant"]), credKeyOf(g0), credDevice) }.first, "signer_not_manager")
+        // The keys a committed directory pins; never from one the app didn't verify.
+        val held = cred["commits"]["held"]
+        eq(held["keys"].arr().size, 5)
+        for (k in held["keys"].arr()) {
+            fun get() = k["scope"]?.let {
+                credKeyToGrantScope(log, credStartFloor, credSigned(held["directory"]), credKeyOf(cred["commits"]["index"]), credScopeOf(it))
+            } ?: credKeyToGrantIndex(log, credStartFloor, credSigned(held["directory"]))
+            if (k["expect"] != null) eq(get(), credKeyToGrantOf(k["expect"]), Json.write(k))
+            else eq(credCode { get() }, Pair(k["class"].s(), k["reason"].s()), Json.write(k))
+        }
+        val forged = credSigned(held["directory"]).also { it.signature[9] = (it.signature[9].toInt() xor 1).toByte() }
+        eq(credCode { credKeyToGrantIndex(log, credStartFloor, forged) }.first, "bad_signature")
+    }
+    check("credentials: who holds which key, and what a list's change calls for") {
+        val h = cred["holders"]
+        fun view(j: Any?) = CredListView(credStrings(j["hosts"]),
+            j["projects"].arr().map { CredLiveProject(it["project_id"].s(), credStrings(it["hosts"]), credStrings(it["repos"])) })
+        val good = view(h["called_for"][0]["view"])
+        eq(h["invalid"].arr().size, 10)
+        for (c in h["invalid"].arr()) {
+            val refusal = Pair("malformed", c["reason"].s())
+            eq(credCode { credKeysCalledFor(view(c), emptyList()) }, refusal, Json.write(c))
+            // As either side of a change, too.
+            eq(credCode { credChangeCallsFor(good, view(c), emptyList()) }, refusal, Json.write(c))
+            eq(credCode { credChangeCallsFor(view(c), good, emptyList()) }, refusal, Json.write(c))
+        }
+        eq(h["called_for"].arr().size, 4)
+        for (c in h["called_for"].arr()) {
+            eq(credKeysCalledFor(view(c["view"]), credScopesOf(c["scopes"])),
+                c["expect"].arr().map { CredHostKeys(it["host_id"].s(), credScopesOf(it["scopes"])) }, c["about"].s())
+        }
+        eq(h["changes"].arr().size, 6)
+        for (c in h["changes"].arr()) {
+            val e = c["expect"]
+            eq(credChangeCallsFor(view(c["before"]), view(c["after"]), credScopesOf(c["scopes"])),
+                CredKeyChanges(e["index_key"] as Boolean, credScopesOf(e["new_keys"]), credScopesOf(e["deleted"])), c["name"].s())
+        }
     }
 
     // Unlock custody (#234) over designs/protocol/fixtures/custody/
