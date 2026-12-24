@@ -566,7 +566,6 @@ fn waits_for_adoption(incoming: &Incoming) -> bool {
             ClientMsg::List
                 | ClientMsg::Attach { .. }
                 | ClientMsg::Stop { .. }
-                | ClientMsg::Tag { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
                 | ClientMsg::MessageComplete { .. }
@@ -1011,7 +1010,6 @@ impl Server {
         }
         self.sessions.remove(sid);
         self.order.retain(|id| id != sid);
-        super::collab::remove_tags(self.options.launcher.state(), sid.as_str());
     }
 
     /// A launch's worker started (or didn't).
@@ -1105,7 +1103,6 @@ impl Server {
         let Some(mut session) = BrokerSession::from_adoption(adoption) else {
             return;
         };
-        super::collab::restore_tags(self.options.launcher.state(), &mut session);
         if self.sessions.contains_key(&session.id) {
             return;
         }
@@ -1615,40 +1612,6 @@ impl Server {
             ClientMsg::List => {
                 let sessions = self.order.iter().map(|sid| self.summary(sid)).collect();
                 self.send(id, &RuntimeMsg::Sessions { sessions });
-            }
-            ClientMsg::Tag { action, name } => {
-                let Some(sid) = self.calling_session(id, "tag") else {
-                    return;
-                };
-                let session = self.sessions.get_mut(&sid).unwrap();
-                let before = session.self_tags().clone();
-                let result = match (action, name) {
-                    (super::protocol::TagOp::Add, Some(label)) => session.add_tag(label),
-                    (super::protocol::TagOp::Remove, Some(label)) => session.remove_tag(&label),
-                    (super::protocol::TagOp::List, None) => Ok(()),
-                    _ => Err(anyhow::anyhow!("tag add/remove needs a self: label")),
-                };
-                if let Err(error) = result {
-                    return self.error(id, error.to_string(), "tag");
-                }
-                if let Err(error) = super::collab::save_tags(self.options.launcher.state(), session)
-                {
-                    for tag in session.self_tags().clone() {
-                        let _ = session.remove_tag(&tag);
-                    }
-                    for tag in before {
-                        let _ = session.add_tag(tag);
-                    }
-                    return self.error(id, error.to_string(), "tag");
-                }
-                let tags = session.self_tags().iter().cloned().collect();
-                self.send(
-                    id,
-                    &RuntimeMsg::Tags {
-                        session_id: sid.to_string(),
-                        tags,
-                    },
-                );
             }
             ClientMsg::MessageSend { request } => {
                 let Some(sid) = self.calling_session(id, "message_send") else {

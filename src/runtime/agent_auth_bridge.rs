@@ -12,9 +12,8 @@
 //! it came on: it outlives that channel, its actions and reports come over
 //! any channel of its principal, and its hand-off after the sign-in waits
 //! for one (Stage 2's created workspaces do the same, `create_sender`).
-//! A launch nobody holds a channel for (a local or delegated one) that finds
-//! its CLI signed out fails at once. Each terminal ([`sign_in::SignIn`]) is
-//! driven on a thread of its own: its calls can block.
+//! Each terminal ([`sign_in::SignIn`]) is driven on a thread of its own:
+//! its calls can block.
 use super::*;
 use crate::runtime::agent_auth;
 use crate::runtime::host_work::LaunchAuth;
@@ -35,11 +34,6 @@ const POLL_EVERY: Duration = Duration::from_millis(200);
 /// A waiting launch's detail when its sender's control generation moved on
 /// (§H): it fails at once, `sign_in_canceled`.
 pub(super) const SIGN_IN_CONTROL_CHANGED: &str = "its sender's control changed";
-
-/// The detail of a launch with no channel-holding launcher (a local or
-/// delegated one) that found its CLI signed out: `sign_in_failed`, no
-/// login started that nobody could see.
-pub(super) const SIGNED_OUT_UNATTENDED: &str = "the agent's CLI is signed out: sign in on the host (`claude auth login` / `codex login`) and launch again";
 
 const NO_SIGN_IN: &str = "the launch is not signing in";
 const NO_CHOICE: &str = "the sign-in is not waiting for a choice";
@@ -750,7 +744,6 @@ impl HostBridge {
     /// hands, queued again to be prepared again; nothing when it was fenced
     /// meanwhile (its pending entry gone).
     pub fn launch_again(&mut self, launch: RemoteLaunch) {
-        self.start_view().forget_launch(&launch.request_id);
         if self.work.pending.contains_key(&launch.request_id) {
             self.work.launches.push_back(launch);
         }
@@ -1123,11 +1116,8 @@ impl HostBridge {
         false
     }
 
-    /// `wait`'s launch found its CLI signed out (§4). A launch with no
-    /// channel behind it (a local launch, a local route's launch on message,
-    /// a host sender's launch on message) fails at once (I4'). Any other,
-    /// one that came over a channel (a delegated sender's included), waits
-    /// on its provider's sign-in: the one under way for its login identity,
+    /// `wait`'s launch found its CLI signed out (§4). It waits on its
+    /// provider's sign-in: the one under way for its login identity,
     /// or, with another identity's under way, its own once that ends; else
     /// its own starts now (Codex's login at once; Claude's once a `start`
     /// chooses its kind).
@@ -1137,15 +1127,6 @@ impl HostBridge {
         let Some(p) = self.work.pending.get_mut(&id) else {
             return;
         };
-        if p.local_route.is_some() || p.principal == "local" || p.attachment.is_empty() {
-            self.update_report(&id, |r| r.refused(Refusal::SignInFailed));
-            eprintln!(
-                "atem runtime: launch {id} failed: its agent's CLI is signed out and no \
-                 channel of its sender can sign it in"
-            );
-            self.launch_refused(&id, SIGNED_OUT_UNATTENDED.into());
-            return;
-        }
         p.signing_in = true;
         self.update_report(&id, |r| r.checked(AuthCheck::SigningIn));
         if self.work.error {

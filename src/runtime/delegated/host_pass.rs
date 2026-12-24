@@ -16,10 +16,7 @@
 //! host sender's task doesn't start (`StartView::host_effects_at`), since a
 //! project entry is judged on the list as of that entry, and the head alone
 //! may cover a task an entry before it stopped (the owner's decision,
-//! 2026-11-22). A spawn is a start (ruling R51): this run's queued launches
-//! on message are judged per entry too, one an entry stopped leaving the
-//! queue (the launcher's spawn check refuses one it holds,
-//! `StartView::stop_launch`).
+//! 2026-11-22).
 //!
 //! Each `host_sender_revoke` of another host applied gets its result owed
 //! the host's own Station in the same transaction (host-work-v1 §11.4,
@@ -43,7 +40,7 @@ use super::*;
 use crate::runtime::delegated::acks::{AckBook, Acked};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::feeds::Feeds;
-use crate::runtime::delegated::host_senders::{self, ListEffects, QueuedLaunch};
+use crate::runtime::delegated::host_senders::{self, ListEffects};
 use crate::runtime::delegated::start::Event;
 use atem_client::host_principal::host_principal;
 use rusqlite::Transaction;
@@ -79,10 +76,6 @@ impl HostBridge {
             return;
         }
         let genesis = list.membership.genesis_hash();
-        // This run's launches on message not spawned (ruling R51), read
-        // after the head moved: no spawn check has let one go since, as
-        // it waits for these effects.
-        let launches = self.queued_host_launches();
         // The revokes' results owed the host's own Station go in the
         // effects' transaction (host-work-v1 §11.4): through the
         // acknowledgments' book when the feeds are loaded for this identity
@@ -112,7 +105,6 @@ impl HostBridge {
                     &list.membership,
                     &identity.atem_device_id,
                     after,
-                    &launches,
                 )?;
                 host_senders::set_applied_seq(tx, &genesis, head.seq)?;
                 let owed = effects
@@ -172,29 +164,11 @@ impl HostBridge {
                     .collect();
                 self.work.followups.extend(effects.followups);
                 self.work.host_applied = Some(key);
-                // The launches an entry stopped leave the queue; one the
-                // launcher holds is refused by its spawn check, marked
-                // before the applied `seq` lets that check go on.
-                let mut held = Vec::new();
-                for (request_id, detail) in effects.launches {
-                    self.work.pending.remove(&request_id);
-                    let queued = self.work.launches.len();
-                    self.work.launches.retain(|l| l.request_id != request_id);
-                    if self.work.launches.len() == queued {
-                        held.push((request_id.clone(), detail));
-                    }
-                    eprintln!(
-                        "atem runtime: launch {request_id} failed before its spawn: {detail} (device list)"
-                    );
-                }
                 let mut view = self.start_view();
-                for (request_id, detail) in held {
-                    view.stop_launch(&request_id, detail);
-                }
                 for (attempt_id, event) in stopped {
                     view.list_stop(&attempt_id, event);
                 }
-                // Host senders' tasks and launches start once it reaches
+                // Host senders' tasks start once it reaches
                 // the head the start view shows (`StartView::host_effects_at`).
                 view.host_applied = Some((genesis, applied));
                 drop(view);
@@ -209,26 +183,5 @@ impl HostBridge {
                 self.work_fail();
             }
         }
-    }
-
-    /// Host senders' launches on message this run reserved that no spawn
-    /// check let go (ruling R51), by request id.
-    fn queued_host_launches(&self) -> Vec<QueuedLaunch> {
-        let view = self.start_view();
-        let mut out: Vec<QueuedLaunch> = self
-            .work
-            .pending
-            .iter()
-            .filter_map(|(request_id, p)| {
-                let d = p.delegated.as_ref()?;
-                d.launch.admission.host_admitted()?;
-                (!view.launch_gone(request_id)).then(|| QueuedLaunch {
-                    request_id: request_id.clone(),
-                    admission: d.launch.admission.clone(),
-                })
-            })
-            .collect();
-        out.sort_by(|a, b| a.request_id.cmp(&b.request_id));
-        out
     }
 }
