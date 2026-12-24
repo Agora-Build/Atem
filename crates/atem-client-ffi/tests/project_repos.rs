@@ -7,6 +7,7 @@
 use atem_client_ffi::AtemError;
 use atem_client_ffi::field_seal::*;
 use atem_client_ffi::project_repos::*;
+use atem_client_ffi::service::project_key_of_remote;
 use serde_json::Value;
 
 fn file() -> Value {
@@ -162,6 +163,9 @@ fn documents_are_built_read_sealed_and_opened() {
             let other = "00000000-0000-4000-8000-000000000000".to_owned();
             let got = project_repos_open(kid.clone(), key, other, s(&sealed["text"]));
             assert_eq!(field_code(got.unwrap_err()), "auth_failed");
+            let long = "x".repeat(131_073);
+            let got = project_repos_open(kid.clone(), k(&file, kid), id.clone(), long);
+            assert_eq!(field_code(got.unwrap_err()), "too_long");
         }
     }
 }
@@ -185,6 +189,36 @@ fn documents_are_refused_and_accepted_as_the_vectors_say() {
         let kid = "b982533d";
         let got = project_repos_seal(kid.into(), k(&file, kid), document);
         assert_repos(got.unwrap_err(), c);
+    }
+    for c in list(&file["read_refused_bytes"]) {
+        assert_repos(
+            project_repos_read(unhex(&c["document_hex"])).unwrap_err(),
+            c,
+        );
+    }
+    let padded = &file["padded"];
+    for c in list(&padded["cases"]) {
+        let mut bytes = s(&padded["document"]).into_bytes();
+        bytes.resize(c["bytes"].as_u64().unwrap() as usize, b' ');
+        assert_eq!(project_repos_hash(bytes.clone()), s(&c["repos_hash"]));
+        match project_repos_read(bytes.clone()) {
+            Ok(got) => {
+                assert!(c["code"].is_null(), "{} bytes: read", c["bytes"]);
+                assert_eq!(got.document, bytes);
+            }
+            Err(e) => assert_repos(e, c),
+        }
+    }
+    for c in list(&file["remotes"]) {
+        let key = project_key_of_remote(s(&c["remote"]));
+        assert_eq!(key.as_deref(), c["key"].as_str(), "{}", c["remote"]);
+        if let Some(key) = key {
+            let id = s(&file["documents"][0]["project_id"]);
+            assert_eq!(
+                project_repos_build(id, vec![key.clone()]).unwrap().repos,
+                [key]
+            );
+        }
     }
     for c in list(&file["reads"]) {
         let document = s(&c["document"]).into_bytes();

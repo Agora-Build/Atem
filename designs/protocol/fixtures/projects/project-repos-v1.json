@@ -14,6 +14,48 @@
     },
     "field": "atem-project-repos-v1"
   },
+  "remotes": [
+    {
+      "remote": "git@github.com:Agora-Build/Atem.git",
+      "key": "github.com/agora-build/atem"
+    },
+    {
+      "remote": "ssh://nas/srv/app/.git",
+      "key": "nas/srv/app"
+    },
+    {
+      "remote": "git@nas:srv/app/.git",
+      "key": "nas/srv/app"
+    },
+    {
+      "remote": "https://example.com/project/.git",
+      "key": "example.com/project"
+    },
+    {
+      "remote": "https://host/a.git.git",
+      "key": "host/a"
+    },
+    {
+      "remote": "https://host/A.GIT/",
+      "key": "host/a"
+    },
+    {
+      "remote": "https://git.example.com/École",
+      "key": "git.example.com/École"
+    },
+    {
+      "remote": "https://host/.git",
+      "key": null
+    },
+    {
+      "remote": "https://host/a b",
+      "key": null
+    },
+    {
+      "remote": "https://local:x/y",
+      "key": null
+    }
+  ],
   "field_seals": [
     {
       "name": "the_hosts_own_vector",
@@ -204,25 +246,73 @@
         "git.example.com/é",
         "git.example.com/a-b",
         "git.example.com/a/b",
-        "git.example.com/a b"
+        "git.example.com/a+b"
       ],
       "sorted": [
-        "git.example.com/a b",
+        "git.example.com/a+b",
         "git.example.com/a-b",
         "git.example.com/a/b",
         "git.example.com/z",
         "git.example.com/é"
       ],
-      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/a b\",\"git.example.com/a-b\",\"git.example.com/a/b\",\"git.example.com/z\",\"git.example.com/é\"],\"salt\":\"acoOeqzQLcqNcoezFeejPRG6QO0_rn_XDUnWnEGTzYQ\",\"v\":1}",
-      "repos_hash": "94e92026f3d12b79341eed72f7dbeccc5716941d03248fc0555d99df315e0329",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/a+b\",\"git.example.com/a-b\",\"git.example.com/a/b\",\"git.example.com/z\",\"git.example.com/é\"],\"salt\":\"acoOeqzQLcqNcoezFeejPRG6QO0_rn_XDUnWnEGTzYQ\",\"v\":1}",
+      "repos_hash": "babf981764f999250f1e789e9229b6cfa694310be9ca0c70d3aa2a80f1312965",
       "sealed": {
         "b982533d": {
           "nonce": "97122bafe4eb3a2fe3c77cff440c6876a84eb942bfbf4eb7",
-          "text": "e1.b982533d.lxIrr+TrOi/jx3z/RAxodqhOuUK/v06332FWva1QlcXrwdZH55UM7pcnbcVTyK7SEhdVh4gADJgvVSZCANgIoGMnYkwj+ZVlJNeeMhBXx8RVRkP1x9VZT9idHBhf7jVHsLLz9gzKXUvs6XFzaU8/qpPkRsx2rk/YJNnTZFUK0+41bCh34uz1hBKuUhgCVT5tUR+sU17770c29qYq0A7uQqe4txaJpg71RPmT+vSoSvP2zEdl5I3oY9Cz5dXQVotb/jgcSMsqqU9kSaVdTN3+DG4smm//SdxDdfq0LMeuh/B+PaUd9T0KPBkU7o5aS3s08HutYryweoaocjQ/w+E1IGC53XcFtOC65HEOoBc="
+          "text": "e1.b982533d.lxIrr+TrOi/jx3z/RAxodqhOuUK/v06332FWva1QlcXrwdZH55UM7pcnbcVTyK7SEhdVh4gADJgvVSZCANgIoGMnYkwj+ZVlJNeeMhBXx8RVRkP1x9VZT9idHBhf7jVHsLLz9gzKXUvn6XFzaU8/qpPkRsx2rk/YJNnTZFUK0+41bCh34uz1hBKuUhgCVT5tUR+sU17770c29qYq0A7uQqe4txaJpg71RPmT+vSoSvP2zEdl5I3oY9Cz5dXQVotb/jgcSMsqqU9kSaVdTN3+DG4smm//SdxDdfq0LMeuh/B+PaUd9T0KPBkU7o5aS3s08HutYryweoaocjQ/w3zFVgZEo3JpHEa/rgLlo4w="
         },
         "7a3c9e10": {
           "nonce": "c8267fb8c78478dcdd463408c3da9739b32990551d2accb7",
-          "text": "e1.7a3c9e10.yCZ/uMeEeNzdRjQIw9qXObMpkFUdKsy34e1nO99ZlPSNxmM6zvmJzAb3bPo6Cw6XD6nynPptU68NhSmn7ILGwAqVaQO5eC5jK9F83eM++Gt4XrCcRKFqVqTyYvIssY5RypGzfPSO6ps8atyCnsjlxbhFw7YYzkMuYqvAeU/VPJiO1h42DVD87u6kdz8Kb00Zduk0nGa2QfG7zWnglA4MF3UiIs3Cw4Uz5XSMUZpyOygu/VbfsqSiWX6rGnBQH7AHhqyBY/xbWAYNECAhYYDL4UG4TJZSLEOhxD53EhrqzDOYeumfyaG5VBlqNuTRkWuuHZlfnJ2GJfSfTmGJC8mt/PgMIAcXrCgA4ZwU4TI="
+          "text": "e1.7a3c9e10.yCZ/uMeEeNzdRjQIw9qXObMpkFUdKsy34e1nO99ZlPSNxmM6zvmJzAb3bPo6Cw6XD6nynPptU68NhSmn7ILGwAqVaQO5eC5jK9F83eM++Gt4XrCcRKFqVqTyYvIssY5RypGzfPSO6ps3atyCnsjlxbhFw7YYzkMuYqvAeU/VPJiO1h42DVD87u6kdz8Kb00Zduk0nGa2QfG7zWnglA4MF3UiIs3Cw4Uz5XSMUZpyOygu/VbfsqSiWX6rGnBQH7AHhqyBY/xbWAYNECAhYYDL4UG4TJZSLEOhxD53EhrqzDOYeumfyaG5VBlqNuTRkWuuHZlfnJ2GJfSfTmGJC6cfWRE+QEVhr59YnnF2QOg="
+        }
+      }
+    },
+    {
+      "name": "sorted_by_bytes_not_utf16",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "af8548ce38daefd70add5d7dbb8fc520c7410539bb124d62a8145aa724f9743d",
+      "repos": [
+        "git.example.com/😀",
+        "git.example.com/～"
+      ],
+      "sorted": [
+        "git.example.com/～",
+        "git.example.com/😀"
+      ],
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/～\",\"git.example.com/😀\"],\"salt\":\"r4VIzjja79cK3V19u4_FIMdBBTm7Ek1iqBRapyT5dD0\",\"v\":1}",
+      "repos_hash": "a154b599e2f1eac57aeb45d8c507f2c0beb758a5c7c89539fd2155d1112b4fb3",
+      "sealed": {
+        "b982533d": {
+          "nonce": "033422b38515bbcdce979ac7fa83ab12821dffa34383c060",
+          "text": "e1.b982533d.AzQis4UVu83Ol5rH+oOrEoId/6NDg8Bgo+NJvl0sJWHdkPwc3qdmETVxMQdikmj37vRLMUGvpVicyOuvKNQzg4HzXwYA+8TvendxfaG+UeHDIgfz9J0JWbCWW+s8/0ppy37HBBg3mGzcLjBQVUo6nSQAR4gKBEqNLfXo/eOhmYy/ZPKOsQGJKvdhlQUYbIWaWOHSteqVeH+KQqd2y9YqEko0qJ2wZck5gU+EC6Qu7XfmDFV5iFva/bcohuAk822e47OhrqBjuZ7fjgrtRA+Z"
+        },
+        "7a3c9e10": {
+          "nonce": "b86602b6fde91d05755422ba278f2e0e47dec0fe71765d53",
+          "text": "e1.7a3c9e10.uGYCtv3pHQV1VCK6J48uDkfewP5xdl1TLpMjGe5z9TAaoJUfNGFETsAa2oQq07yBBeZ7TKRHiIOXdPSMKCi1mlQ1LARTUa8XZZRY/w9+R7nlm9CiF2bmyFuG6yPzDs+Lw3dqr/do+QCC683Gn9iwoLw6imEVEO9N75qDBqa9U979VQ7Ge5zjha+iKcQaUblzBizga0RA+ofjfqrGFyHpk5T/ixXPWdXII6hOPSuPy3E8iTiVZ8uzyLh6uxzw+UZGj88znVDG7kPXnz+9EQpO"
+        }
+      }
+    },
+    {
+      "name": "not_ascii_uppercase",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "b78805d7bf704d9094a5aeedb8ecc7aecd0c04721132cfea50443445eb56b8b5",
+      "repos": [
+        "git.example.com/École"
+      ],
+      "sorted": [
+        "git.example.com/École"
+      ],
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/École\"],\"salt\":\"t4gF179wTZCUpa7tuOzHrs0MBHIRMs_qUEQ0RetWuLU\",\"v\":1}",
+      "repos_hash": "2713d4bf8db0ddda2ff1f0e3b86e99735d898f7de9db512e1f34c33b9c4b5266",
+      "sealed": {
+        "b982533d": {
+          "nonce": "70d9234bd361bb3ba5afe871002bff9cddca1f72dbb3fc17",
+          "text": "e1.b982533d.cNkjS9Nhuzulr+hxACv/nN3KH3Lbs/wX+zbn0HV4G3lRlJyb3ukZP2AQ1Df7/W+Uaml2nWDy17dvWUOps5Q9BAq7VDlSweRUEX5TyNGYotTsNawv3QAgsOStNbjPUoKJpUHG09wNqQETIZCXPhpsJXoV/7lU/FHwp1bL5js7kIlcFJaQHtvKMJtkcNC5bgesOFlKIoJUXAoWRiSyLkaVeK7e5UuTVWif94JS7V/kwMSzvrAvzvuXsBebfA=="
+        },
+        "7a3c9e10": {
+          "nonce": "d59acf6ee437f1b4e8fdd4027916df376c4bb6a1d7e7c612",
+          "text": "e1.7a3c9e10.1ZrPbuQ38bTo/dQCeRbfN2xLtqHX58YSZ9GqpwdyV+BZqkBolzadaONuNzp1iHkq8QJfcNbFBRiKvAWLKSLkRr8U6XFhpISQF2NsjWI2w5BKFBxCeChFcTHGqWL/otwZqj9sBQTcEdJLegO3c/rUVVnlDbLt5IBvQhvQNy6KiDMmK4Qg7qSBv+nDEHD2nZ9Vo7tUsIH/xxnNEUw4xgbDiJDktCxB1uLIxdLixDHsAlECMXLtaGH7PJB3pg=="
         }
       }
     },
@@ -1158,6 +1248,56 @@
       "reason": "a repo key isn't canonical"
     },
     {
+      "name": "a_git_suffix_and_a_slash",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/atem/.git/"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_folder_key_with_a_path",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "local:x/y"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "white_space",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/a tem"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_control_character",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/a\u0000tem"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "a_format_character",
+      "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
+      "repos": [
+        "github.com/agora-build/a​tem"
+      ],
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
       "name": "no_path",
       "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
       "salt": "56950376de6bd5fcd7d3e0f8bc025475a544ed997728ec998d867f951f0c45c5",
@@ -1501,6 +1641,60 @@
       "reason": "a repos document is exactly {v, project_id, salt, repos}"
     },
     {
+      "name": "a_lone_surrogate",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\\ud800\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "a repos document isn't strict JSON"
+    },
+    {
+      "name": "version_as_an_exponent",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1e0}",
+      "code": "malformed",
+      "reason": "a repos document isn't strict JSON"
+    },
+    {
+      "name": "version_2_to_the_53",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":9007199254740992}",
+      "code": "malformed",
+      "reason": "a repos document isn't strict JSON"
+    },
+    {
+      "name": "no_version",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\"}",
+      "code": "malformed",
+      "reason": "v is missing or isn't an integer"
+    },
+    {
+      "name": "version_null",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":null}",
+      "code": "malformed",
+      "reason": "v is missing or isn't an integer"
+    },
+    {
+      "name": "version_true",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":true}",
+      "code": "malformed",
+      "reason": "v is missing or isn't an integer"
+    },
+    {
+      "name": "project_id_null",
+      "document": "{\"project_id\":null,\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "project_id isn't a lowercase UUID v4"
+    },
+    {
+      "name": "salt_null",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":null,\"v\":1}",
+      "code": "malformed",
+      "reason": "salt isn't 32 bytes (base64url without padding)"
+    },
+    {
+      "name": "repos_null",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":null,\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "repos isn't an array of strings"
+    },
+    {
       "name": "a_renamed_field",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"pepper\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
@@ -1567,6 +1761,18 @@
       "reason": "a repo key isn't canonical"
     },
     {
+      "name": "a_folder_key",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"local:x/y\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "a repo key isn't canonical"
+    },
+    {
+      "name": "sorted_by_utf16",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"git.example.com/😀\",\"git.example.com/～\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "code": "malformed",
+      "reason": "repos aren't sorted by bytes, each once"
+    },
+    {
       "name": "unsorted",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/atem\",\"github.com/agora-build/astation\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
       "code": "malformed",
@@ -1585,16 +1791,42 @@
       "reason": "v isn't 1"
     },
     {
-      "name": "version_as_text",
-      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":\"1\"}",
+      "name": "version_0",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":0}",
       "code": "unsupported_version",
       "reason": "v isn't 1"
     },
     {
+      "name": "version_minus_1",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":-1}",
+      "code": "unsupported_version",
+      "reason": "v isn't 1"
+    },
+    {
+      "name": "version_as_text",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":\"1\"}",
+      "code": "malformed",
+      "reason": "v is missing or isn't an integer"
+    },
+    {
       "name": "version_2_and_no_salt",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"v\":2}",
+      "code": "unsupported_version",
+      "reason": "v isn't 1"
+    }
+  ],
+  "read_refused_bytes": [
+    {
+      "name": "a_byte_order_mark",
+      "document_hex": "efbbbf7b2270726f6a6563745f6964223a2233663063396135322d376431652d346238612d396334362d326535643866373161306233222c227265706f73223a5b226769746875622e636f6d2f61676f72612d6275696c642f6173746174696f6e222c226769746875622e636f6d2f61676f72612d6275696c642f6174656d225d2c2273616c74223a225a4f445a445969364f63375962354a6932635a793733665f34554841454c4e616e764d4c6d335035314d45222c2276223a317d",
       "code": "malformed",
-      "reason": "a repos document is exactly {v, project_id, salt, repos}"
+      "reason": "a repos document isn't strict JSON"
+    },
+    {
+      "name": "not_utf8",
+      "document_hex": "7b2270726f6a6563745f6964223a2233663063396135322d376431652d346238612d396334362d326535643866373161306233222c227265706f73223a5b226769746875622e636f6d2f61676f72612d6275696c642f6173746174696f6e222c226769746875622e636f6d2f61676f72612d6275696c642fff225d2c2273616c74223a225a4f445a445969364f63375962354a6932635a793733665f34554841454c4e616e764d4c6d335035314d45222c2276223a317d",
+      "code": "malformed",
+      "reason": "a repos document isn't strict JSON"
     }
   ],
   "padded": {
@@ -1667,11 +1899,31 @@
       "reason": "a repos document isn't strict JSON"
     },
     {
+      "name": "not_json_and_version_2",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":2}x",
+      "entry": {
+        "id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repos_hash": "a45bc5b29f96f02779d8f2529308c88e33e483de5e84316cdd8451dccfa384ba"
+      },
+      "code": "malformed",
+      "reason": "a repos document isn't strict JSON"
+    },
+    {
       "name": "not_the_fields_and_version_2",
       "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"pepper\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":2}",
       "entry": {
         "id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
         "repos_hash": "cbda474609b5ce4fa18d88e7fb0dac52b78e8048c99a25f35612e711ffb1f8f3"
+      },
+      "code": "unsupported_version",
+      "reason": "v isn't 1"
+    },
+    {
+      "name": "not_the_fields_of_another_project",
+      "document": "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"pepper\":\"ZODZDYi6Oc7Yb5Ji2cZy73f_4UHAELNanvMLm3P51ME\",\"v\":1}",
+      "entry": {
+        "id": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15",
+        "repos_hash": "6aa2accf590a628700be4809e2e90105638a5b84301c7521200855fe77c3e4e4"
       },
       "code": "malformed",
       "reason": "a repos document is exactly {v, project_id, salt, repos}"

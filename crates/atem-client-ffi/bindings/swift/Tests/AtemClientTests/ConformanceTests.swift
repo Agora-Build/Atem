@@ -5079,6 +5079,14 @@ final class ConformanceTests: XCTestCase {
                     }
                 }
             }
+            for c in a(pr["remotes"]).map(o) {
+                let key = projectKeyOfRemote(url: s(c["remote"]))
+                try eq(key ?? "", c["key"] as? String ?? "", s(c["remote"]))
+                if let key {
+                    let id = s(o(a(pr["documents"])[0])["project_id"])
+                    try eq(try projectReposBuild(projectId: id, repos: [key]).repos, [key])
+                }
+            }
             for c in a(pr["reads"]).map(o) {
                 let got = try projectReposRead(document: utf8(s(c["document"])))
                 try eq(got.document, utf8(s(c["document"])), s(c["name"]))
@@ -5094,6 +5102,10 @@ final class ConformanceTests: XCTestCase {
             }
             for c in a(pr["read_refused"]).map(o) {
                 let got = try reposRefusal { _ = try projectReposRead(document: utf8(s(c["document"]))) }
+                try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
+            }
+            for c in a(pr["read_refused_bytes"]).map(o) {
+                let got = try reposRefusal { _ = try projectReposRead(document: unhex(s(c["document_hex"]))) }
                 try eq(got, [s(c["code"]), s(c["reason"])], s(c["name"]))
             }
             let padded = o(pr["padded"])

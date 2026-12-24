@@ -587,8 +587,10 @@ fn open_field<'a>(
         Err(FieldRefusal::UnavailableKid) => bail!(FIELD_UNAVAILABLE_KID),
         Err(FieldRefusal::TooShort) => bail!(FIELD_TOO_SHORT),
         Err(FieldRefusal::AuthFailed) => bail!(FIELD_AUTH_FAILED),
-        // A seal's refusals; an open gives neither.
-        Err(why @ (FieldRefusal::BadKid | FieldRefusal::SealFailed)) => Err(why.into()),
+        // A seal's refusals and a repos document's; a field's open gives none.
+        Err(why @ (FieldRefusal::BadKid | FieldRefusal::SealFailed | FieldRefusal::TooLong)) => {
+            Err(why.into())
+        }
     }
 }
 

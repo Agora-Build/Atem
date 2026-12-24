@@ -4342,6 +4342,11 @@ fun main(args: Array<String>) {
                 }
             }
         }
+        for (c in pr["remotes"].arr()) {
+            val key = projectKeyOfRemote(c["remote"].s())
+            eq(key, c["key"], c["remote"].s())
+            if (key != null) eq(projectReposBuild(pr["documents"][0]["project_id"].s(), listOf(key)).repos, listOf(key))
+        }
         for (c in pr["reads"].arr()) {
             val got = projectReposRead(utf8(c["document"].s()))
             eq(hex(got.document), hex(utf8(c["document"].s())), c["name"].s())
@@ -4355,6 +4360,9 @@ fun main(args: Array<String>) {
         }
         for (c in pr["read_refused"].arr()) {
             eq(reposRefusal { projectReposRead(utf8(c["document"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
+        }
+        for (c in pr["read_refused_bytes"].arr()) {
+            eq(reposRefusal { projectReposRead(unhex(c["document_hex"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         for (c in pr["padded"]["cases"].arr()) {
             val bytes = utf8(pr["padded"]["document"].s().padEnd(c["bytes"].l().toInt(), ' '))

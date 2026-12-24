@@ -852,7 +852,7 @@ for its shape, or its own refusal (`Membership` `bad_scope`,
 | `service_add_action(device_id, auth_key, scope, expires_at, signed_at)` | the `add` of a service (`auth_key` P-256 or Ed25519, the bot's own key; `expires_at` ≤ 90 days after `signed_at`): `{"action":"add","member":{…}}`, for `check_change` then `draft_entry` (purpose `Enroll`) |
 | `service_set_roles_action(device_id, scope, expires_at, signed_at)` | a service `set_roles` (purpose `Roles`). Any `set_roles` fences the service's live channels at once (`unauthorized` "roles changed"); it reconnects under the new grant |
 | `ServiceScopeInfo{hosts, projects?, sessions?, ops}` | lists in any order: sorted by bytes, duplicates dropped, `view` added to `ops`; `projects`/`sessions` absent don't restrict (`hosts` 1–16, `projects` and `sessions` ≤ 64, ops from §R9.6) |
-| `project_key_of_remote(url)`, `local_project_key(folder_name)` | a session's launch project key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, lowercase, credentials/port/`.git` dropped), else `local:<folder>` (case kept) |
+| `project_key_of_remote(url)`, `local_project_key(folder_name)` | a session's launch project key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character), else `local:<folder>` (case kept) |
 | `project_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `project_hash_input(project_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`) |
 | `project_hash(account_key, project_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_project_hash(text)` | the verifier's syntax check of a scope's project entry |
@@ -1619,11 +1619,17 @@ agent uses the same field seal: there is one definition.
   Station keeps: the bytes as they are, after a strict read, sealed as the
   project the document names (record its id, field `atem-project-repos-v1`).
   When the account key changes, seal the same bytes under the new key: the
-  digest stays, no entry is signed. `project_repos_open(kid, account_key,
-  project_id, text)` → the bytes.
+  digest stays, no entry is signed; at that change an app seals the exact
+  bytes it opened, and when this SDK's reader refuses the document (a later
+  version) it seals those bytes with `field_seal` under record = the
+  project's id and field `atem-project-repos-v1`. `project_repos_open(kid, account_key,
+  project_id, text)` → the bytes (`Field{too_long}` for a text over 131,072
+  bytes).
 - `project_repos_accept(document, repos_hash, project_id)` checks an opened
-  document against its signed entry, in order: the digest, strict JSON within
-  the bounds, `v`, the project. Use nothing of a document before it.
+  document against its signed entry, in order: the digest; strict JSON of at
+  most 65,536 bytes with an integer `v`; `v` is 1; exactly the fields within
+  their rules; the project. Use nothing of a document before it. On
+  `unsupported_version` a later version wrote it: say "update".
 
 The account key crosses as bytes, as in `key_grant_request`: the `Vec` it (or
 a field's plain text) arrives in is wiped before the call returns; the app
@@ -1991,8 +1997,8 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
-| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes) (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
-| `Repos{code, detail}` | a project's repos document refused (the same section), in the acceptance's order: `digest_mismatch`, `malformed` (the builder's only code), `unsupported_version`, `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`; a new variant: a source change for an exhaustive switch) |
+| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); `project_repos_open`'s `too_long` (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
+| `Repos{code, detail}` | a project's repos document refused (the same section): `digest_mismatch`, `malformed` (the builder's only code; in a reader, not strict JSON or no integer `v`, and in version 1 a field outside its rule), `unsupported_version` (any other integer `v`), `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -2206,7 +2212,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
   core and the FFI; five conformance checks per language, of the 210 and 212
   above): `projects/project-repos-v1.json`'s field seals both ways, the
-  fields that don't open, the documents built, read, hashed, sealed and
+  fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;

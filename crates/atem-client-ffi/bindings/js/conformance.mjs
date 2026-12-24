@@ -3746,6 +3746,11 @@ check("project repos: documents built, read, hashed, sealed and opened", () => {
       }
     }
   }
+  for (const c of pr.remotes) {
+    const key = m.projectKeyOfRemote(c.remote);
+    eq(key ?? null, c.key, c.remote);
+    if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
+  }
   for (const c of pr.reads) {
     const got = m.projectReposRead(utf8(c.document));
     eq(hex(got.document), hex(utf8(c.document)), c.name);
@@ -3758,6 +3763,9 @@ check("project repos: documents the builder and the reader refuse", () => {
   }
   for (const c of pr.read_refused) {
     eq(refusal("repos", () => m.projectReposRead(utf8(c.document))), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.read_refused_bytes) {
+    eq(refusal("repos", () => m.projectReposRead(unhex(c.document_hex))), [c.code, c.reason], c.name);
   }
   for (const c of pr.padded.cases) {
     const bytes = utf8(pr.padded.document.padEnd(c.bytes, " "));

@@ -44,6 +44,9 @@ pub enum FieldRefusal {
     /// The text doesn't open: another key, record or field, or a changed
     /// text.
     AuthFailed,
+    /// A repos document's text longer than the Station keeps
+    /// ([`crate::project_repos::open`]; [`open_field`] has no bound).
+    TooLong,
     /// The cipher refused the plain text (longer than it can seal).
     SealFailed,
 }
@@ -58,6 +61,7 @@ impl FieldRefusal {
             FieldRefusal::Invalid(_) => "invalid",
             FieldRefusal::TooShort => "too_short",
             FieldRefusal::AuthFailed => "auth_failed",
+            FieldRefusal::TooLong => "too_long",
             FieldRefusal::SealFailed => "seal_failed",
         }
     }
@@ -74,6 +78,7 @@ impl std::fmt::Display for FieldRefusal {
             }
             FieldRefusal::TooShort => "a sealed field's payload is at least 40 bytes",
             FieldRefusal::AuthFailed => "the sealed field doesn't open",
+            FieldRefusal::TooLong => "the sealed text is over 131,072 bytes",
             FieldRefusal::SealFailed => "the field doesn't seal",
         })
     }

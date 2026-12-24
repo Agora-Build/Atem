@@ -12,9 +12,11 @@
 //! - `project_repos_accept` is the check of an opened document against its
 //!   entry, before anything of it is used.
 //!
-//! A refused document is `AtemError::Repos{code, detail}`: in the
-//! acceptance's order `digest_mismatch`, `malformed`, `unsupported_version`,
-//! `wrong_project`; a refused seal or open is `AtemError::Field{code,
+//! A refused document is `AtemError::Repos{code, detail}`:
+//! `digest_mismatch`, `malformed` (not strict JSON, no integer `v`; in
+//! version 1, not exactly the fields within their rules),
+//! `unsupported_version` (any other integer `v`, whatever else it holds: a
+//! later version, so say "update"), `wrong_project`; a refused seal or open is `AtemError::Field{code,
 //! detail}` ([`crate::field_seal`]).
 use atem_client::encoding::Hash32;
 use atem_client::project_repos as core;
@@ -90,7 +92,9 @@ pub fn project_repos_hash(document: Vec<u8>) -> String {
 
 /// Seals a document's exact bytes under the 32-byte account key `kid` names,
 /// as the project the document itself names: the `e1.` text the Station
-/// keeps. The bytes are read strictly first.
+/// keeps. The bytes are read strictly first; a later version's document,
+/// which this reader refuses, is sealed again with `field_seal` (record the
+/// project's id, field `atem-project-repos-v1`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_repos_seal(kid: String, account_key: Vec<u8>, document: Vec<u8>) -> Result<String> {
     let key = self::account_key(account_key)?;
@@ -120,7 +124,8 @@ pub fn project_repos_seal_with_nonce(
 }
 
 /// Opens the sealed copy of `project_id`'s document with the account key
-/// `kid` names: its bytes, for `project_repos_accept`.
+/// `kid` names: its bytes, for `project_repos_accept`. A text over 131,072
+/// bytes is `Field{too_long}`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_repos_open(
     kid: String,
@@ -135,8 +140,8 @@ pub fn project_repos_open(
 
 /// An opened document checked against its signed project entry
 /// (`repos_hash`, 64 lowercase hex, else `Invalid`; `project_id` the entry's
-/// `id`), in the contract's order: the digest, strict JSON within the
-/// bounds, `v`, the project.
+/// `id`), in the contract's order: the digest, strict JSON of at most 65,536
+/// bytes with an integer `v`, `v` being 1, the fields, the project.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_repos_accept(
     document: Vec<u8>,

@@ -329,18 +329,17 @@ def remote_label(url):
         rest = u[u.index("://") + 3 :]
         authority, _, path = rest.partition("/")
         host = authority.rsplit("@", 1)[-1]
-        if ":" in host:
-            h, port = host.rsplit(":", 1)
-            if re.fullmatch(r"[0-9]+", port):
-                host = h
+        host = re.sub(r"(:[0-9]+)+$", "", host)
     elif ":" in u:
         left, path = u.split(":", 1)
         host = left.rsplit("@", 1)[-1]
     else:
         return None
-    path = path.strip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
+    before = None
+    while path != before:
+        before = path
+        path = path.strip("/")
+        path = path[:-4] if path.lower().endswith(".git") else path
     if not host or not path:
         return None
     return f"{host}/{path}"
@@ -348,7 +347,7 @@ def remote_label(url):
 
 def project_key_of_remote(url):
     label = remote_label(url)
-    return label.lower() if label is not None else None
+    return ascii_lower(label) if label is not None else None
 
 
 def i_name(index_key):

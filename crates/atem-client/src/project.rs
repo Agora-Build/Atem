@@ -3,7 +3,7 @@
 //!
 //! A session's launch project key is its working directory's repository,
 //! named by the normalized `origin` remote (`github.com/agora-build/atem`,
-//! lowercase, credentials, port and `.git` dropped), else
+//! ASCII lowercase, credentials, port, outer `/` and `.git` dropped), else
 //! `local:<folder name>` (the repository root's folder, or the working
 //! directory's when it isn't in a repository; case kept). Atem records it
 //! at launch and compares `h1.<kid>.<hex HMAC-SHA256(K, project key)>`
@@ -18,51 +18,100 @@
 //! [`BackupKey`] (the K-backup flows' key handle).
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::backup::{BackupKey, kid_ok};
 use crate::error::{Error, Result};
+use crate::session::framing::is_white_space;
+
+/// Whether `key` is a repo key: exactly what [`project_key_of_remote`] makes
+/// of some remote. The one rule a project's repos document is built and
+/// read by ([`crate::project_repos`]):
+///
+/// - the normalizer leaves it unchanged (`<host>/<path>`, `A`-`Z` lowercase,
+///   no credentials, port, outer `/` or `.git` ending);
+/// - it holds no control or format character (Cc, Cf) and no White_Space
+///   (Unicode 18.0.0, the data the framing and [`crate::identity`] use);
+/// - it doesn't start with `local:` (a folder's key, [`local_project_key`]).
+pub fn is_repo_key(key: &str) -> bool {
+    project_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
+}
+
+/// Whether a normalized remote holds only what a repo key may.
+fn repo_text_ok(label: &str) -> bool {
+    let folder_key = label
+        .get(..6)
+        .is_some_and(|start| start.eq_ignore_ascii_case("local:"));
+    !folder_key
+        && !label.chars().any(|c| {
+            is_white_space(c)
+                || matches!(
+                    c.general_category(),
+                    GeneralCategory::Control | GeneralCategory::Format
+                )
+        })
+}
+
+/// `path` without outer `/`s and `.git` endings (in any ASCII case, since
+/// the key is lowercased), stripped until neither applies.
+fn strip_path(mut path: &str) -> &str {
+    loop {
+        path = path.trim_matches('/');
+        match path
+            .len()
+            .checked_sub(4)
+            .and_then(|at| path.split_at_checked(at))
+        {
+            Some((rest, end)) if end.eq_ignore_ascii_case(".git") => path = rest,
+            _ => return path,
+        }
+    }
+}
+
+/// `host` without its port.
+fn strip_port(mut host: &str) -> &str {
+    while let Some((rest, port)) = host.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        host = rest;
+    }
+    host
+}
 
 /// The remote as `<host>/<path>` with its own capitalization
-/// (`github.com/Agora-Build/Atem`); credentials, port and `.git` dropped.
-/// `None` for a remote that names no host and path (`file:///…`, a bare
-/// name).
+/// (`github.com/Agora-Build/Atem`); credentials, port, outer `/`s and `.git`
+/// endings dropped, until none is left. `None` for a remote that names no
+/// host and path (`file:///…`, a bare name, a local path with a `:` after a
+/// `/`), and for one no repo key can be made of ([`is_repo_key`]: white
+/// space or an invisible character in it, a host `local:…`).
 pub fn remote_label(url: &str) -> Option<String> {
-    let u = url.trim();
-    if u.is_empty() {
-        return None;
-    }
-    let (host, path) = if let Some(idx) = u.find("://") {
-        let rest = &u[idx + 3..];
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], &rest[i + 1..]),
-            None => (rest, ""),
-        };
+    let u = url.trim_matches(is_white_space);
+    let (host, path) = if let Some((_, rest)) = u.split_once("://") {
+        let (authority, path) = rest.split_once('/')?;
         let host = authority.rsplit('@').next().unwrap_or(authority);
-        let host = match host.rsplit_once(':') {
-            Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
-            _ => host,
-        };
-        (host.to_string(), path.to_string())
-    } else if let Some((left, path)) = u.split_once(':') {
-        let host = left.rsplit('@').next().unwrap_or(left);
-        (host.to_string(), path.to_string())
+        (strip_port(host), path)
     } else {
-        return None;
+        // `[user@]host:path`; as Git reads it, a `/` before the first `:`
+        // makes it a local path.
+        let (left, path) = u.split_once(':').filter(|(left, _)| !left.contains('/'))?;
+        (left.rsplit('@').next().unwrap_or(left), path)
     };
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = strip_path(path);
     if host.is_empty() || path.is_empty() {
         return None;
     }
-    Some(format!("{host}/{path}"))
+    Some(format!("{host}/{path}")).filter(|label| repo_text_ok(label))
 }
 
 /// The project key of a repository whose `origin` is `url`:
 /// `git@github.com:Agora-Build/Atem.git` and
 /// `https://github.com/Agora-Build/Atem` both become
-/// `github.com/agora-build/atem`.
+/// `github.com/agora-build/atem` ([`remote_label`], `A`-`Z` lowercased and
+/// every other character kept). Its output is always a repo key
+/// ([`is_repo_key`]).
 pub fn project_key_of_remote(url: &str) -> Option<String> {
-    remote_label(url).map(|s| s.to_lowercase())
+    remote_label(url).map(|s| s.to_ascii_lowercase())
 }
 
 /// The project key of a folder with no usable `origin` remote:
@@ -188,5 +237,98 @@ mod tests {
         assert_eq!(local_project_key("Scratch"), "local:Scratch");
         assert!(!is_project_hash("h1.0123abcd.ZZ"));
         assert_eq!(kid_of_project_hash("local:x"), None);
+    }
+
+    /// The normalizer's output is always a repo key, whatever the remote:
+    /// `None`, or a key it leaves unchanged.
+    #[test]
+    fn every_key_the_normalizer_makes_is_a_repo_key() {
+        for (remote, want) in [
+            ("ssh://nas/srv/app/.git", Some("nas/srv/app")),
+            ("git@nas:srv/app/.git", Some("nas/srv/app")),
+            (
+                "https://example.com/project/.git",
+                Some("example.com/project"),
+            ),
+            ("https://host/a.git.git", Some("host/a")),
+            ("https://host/a.git/.git//.git/", Some("host/a")),
+            ("https://host/A.GIT", Some("host/a")),
+            ("https://host//a//b//", Some("host/a//b")),
+            ("https://host/.git", None),
+            ("git@host:/.git/", None),
+            ("https://u:p@host:443/a@b:1", Some("host/a@b:1")),
+            ("https://host:22:33/a", Some("host/a")),
+            ("https://host:/a", Some("host:/a")),
+            ("https://host:abc/a", Some("host:abc/a")),
+            ("https://:22/a", None),
+            ("ssh://git@[::1]:22/a", Some("[::1]/a")),
+            ("git@host:~/a.git", Some("host/~/a")),
+            ("https://host/x://y", Some("host/x://y")),
+            ("C:\\src\\Atem", Some("c/\\src\\atem")),
+            ("/srv/a:b", None),
+            ("./a:b/c", None),
+            ("host/:a", None),
+            (
+                "https://GitHub.com/\u{c9}cole/\u{dc}ber",
+                Some("github.com/\u{c9}cole/\u{dc}ber"),
+            ),
+            // KELVIN SIGN and a dotted I: Unicode lowercases them, ASCII not.
+            ("https://host/\u{212a}\u{130}", Some("host/\u{212a}\u{130}")),
+            ("\u{3000}https://host/a\u{a0}\n", Some("host/a")),
+            ("https://host/a.git ", Some("host/a")),
+            ("https://host/a b", None),
+            ("https://host/a\u{a0}b", None),
+            ("https://host/a\0b", None),
+            ("https://host/a\nb", None),
+            ("https://host/a\u{200b}", None),
+            ("https://host/a\u{202e}b", None),
+            ("\u{feff}host:a", None),
+            ("https://local:x/y", None),
+            ("https://LOCAL:x/y", None),
+            ("local:x/y", Some("local/x/y")),
+            ("https://local:80/y", Some("local/y")),
+            ("https://host", None),
+            ("https://@/a", None),
+            (":a", None),
+            ("", None),
+        ] {
+            let key = project_key_of_remote(remote);
+            assert_eq!(key.as_deref(), want, "{remote:?}");
+            if let Some(key) = key {
+                assert!(is_repo_key(&key), "{remote:?} gives {key:?}");
+                assert_eq!(remote_label(remote).unwrap().to_ascii_lowercase(), key);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repo_key_is_what_the_normalizer_makes() {
+        for good in [
+            "github.com/agora-build/atem",
+            "git.example.com/a/b/c",
+            "host/\u{c9}",
+        ] {
+            assert!(is_repo_key(good), "{good}");
+        }
+        for bad in [
+            "",
+            "github.com",
+            "github.com/",
+            "/atem",
+            "github.com/Agora-Build/atem",
+            "github.com/agora-build/atem.git",
+            "github.com/agora-build/atem/",
+            "github.com:22/agora-build/atem",
+            "git@github.com/agora-build/atem",
+            "https://github.com/agora-build/atem",
+            " github.com/agora-build/atem",
+            "github.com/agora-build/atem\n",
+            "github.com/agora-build/a tem",
+            "github.com/agora-build/a\u{200d}tem",
+            "local:atem",
+            "local:x/y",
+        ] {
+            assert!(!is_repo_key(bad), "{bad:?}");
+        }
     }
 }

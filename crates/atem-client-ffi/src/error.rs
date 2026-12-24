@@ -142,7 +142,7 @@ pub enum AtemError {
     /// A field sealed under the account key doesn't seal or open
     /// (`field_seal`): `code` the core's (`malformed`, `unavailable_kid`,
     /// `invalid`, `too_short`, `auth_failed`; a seal's `bad_kid`,
-    /// `seal_failed`), or `bad_key` for a key that isn't 32 bytes. A new
+    /// `seal_failed`; `project_repos_open`'s `too_long`), or `bad_key` for a key that isn't 32 bytes. A new
     /// variant: an exhaustive switch needs a source change.
     Field { code: String, detail: String },
     /// A project's repos document refused (`project_repos`): `code` the

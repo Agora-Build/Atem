@@ -9,7 +9,7 @@
 //! Every refusal is `AtemError::Field{code, detail}`: `malformed`,
 //! `unavailable_kid`, `invalid`, `too_short`, `auth_failed` in an open's
 //! order, a seal's `bad_kid` and `seal_failed`, and `bad_key` (a key that
-//! isn't 32 bytes).
+//! isn't 32 bytes); `project_repos_open` adds `too_long`.
 use atem_client::field_seal as core;
 use atem_client::field_seal::FieldRefusal;
 use zeroize::Zeroizing;

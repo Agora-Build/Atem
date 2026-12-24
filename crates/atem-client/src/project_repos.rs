@@ -22,22 +22,24 @@
 //! `Debug` names no repo. The salt keeps a holder of the signed list from
 //! testing a guess of the repos against `repos_hash`.
 use rand_core::{OsRng, RngCore};
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::canonical::{Numbers, jcs, parse_strict};
 use crate::encoding::{Hash32, b64u, b64u_decode_array};
 use crate::field_seal::{FieldRefusal, open_field, seal_field};
-use crate::project::project_key_of_remote;
+use crate::project::is_repo_key;
 use crate::session::wire::is_uuid_v4;
 
 /// The field a document is sealed as (its record is the project's id).
 pub const REPOS_FIELD: &str = "atem-project-repos-v1";
 /// A document's largest size.
 pub const MAX_DOCUMENT_BYTES: usize = 65_536;
+/// The longest sealed text the Station keeps.
+pub const MAX_SEALED_BYTES: usize = 131_072;
 /// Most repos of one project.
 pub const MAX_REPOS: usize = 256;
-const VERSION: u64 = 1;
+const VERSION: i64 = 1;
 
 /// Which step of [`accept`] refused (a builder and the reader refuse
 /// `Malformed`, the reader also `UnsupportedVersion`).
@@ -45,11 +47,13 @@ const VERSION: u64 = 1;
 pub enum ReposCode {
     /// 1. The bytes' SHA-256 isn't the entry's `repos_hash`.
     DigestMismatch,
-    /// 2. Not strict JSON of exactly the four fields within the bounds.
+    /// 2 and 4. Not strict JSON of at most 65,536 bytes, no integer `v`; or,
+    /// in version 1, not exactly the four fields within their rules.
     Malformed,
-    /// 3. `v` isn't `1`.
+    /// 3. `v` is an integer other than `1`, whatever else the document
+    /// holds: a later version, for a newer Atem to read.
     UnsupportedVersion,
-    /// 4. `project_id` isn't the entry's `id`.
+    /// 5. `project_id` isn't the entry's `id`.
     WrongProject,
 }
 
@@ -106,6 +110,7 @@ const COUNT: ReposRefusal = ReposRefusal::malformed("a project has 1 to 256 repo
 const REPO_KEY: ReposRefusal = ReposRefusal::malformed("a repo key isn't canonical");
 const REPEATED: ReposRefusal = ReposRefusal::malformed("a repo key is repeated");
 const ORDER: ReposRefusal = ReposRefusal::malformed("repos aren't sorted by bytes, each once");
+const NO_V: ReposRefusal = ReposRefusal::malformed("v is missing or isn't an integer");
 const V: ReposRefusal = ReposRefusal::new(ReposCode::UnsupportedVersion, "v isn't 1");
 const DIGEST: ReposRefusal = ReposRefusal::new(
     ReposCode::DigestMismatch,
@@ -115,13 +120,6 @@ const PROJECT: ReposRefusal = ReposRefusal::new(
     ReposCode::WrongProject,
     "the document names another project than the entry",
 );
-
-/// Whether `key` is a canonical repo key: a `<host>/<path>` that
-/// [`project_key_of_remote`] leaves as it is (lowercase, no credentials,
-/// port or `.git`; never `local:<folder>`).
-pub fn repo_key_ok(key: &str) -> bool {
-    key.trim() == key && project_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
-}
 
 /// `repos_hash`: SHA-256 of a document's exact bytes (lowercase hex with
 /// [`Hash32::to_hex`]).
@@ -176,7 +174,7 @@ impl ReposDocument {
             return Err(COUNT);
         }
         let mut repos: Vec<String> = repos.iter().map(|r| r.as_ref().to_owned()).collect();
-        if !repos.iter().all(|key| repo_key_ok(key)) {
+        if !repos.iter().all(|key| is_repo_key(key)) {
             return Err(REPO_KEY);
         }
         repos.sort_unstable();
@@ -200,19 +198,25 @@ impl ReposDocument {
     }
 
     /// Reads a document strictly and keeps its bytes: at most 65,536 bytes
-    /// of strict JSON, exactly the four fields, each within its rule
-    /// (`malformed`), then `v` (`unsupported_version` for any value but
-    /// `1`).
+    /// of strict JSON with an integer `v` (`malformed`), `v` being `1`
+    /// (`unsupported_version`, whatever the other members), then exactly the
+    /// four fields, each within its rule (`malformed`).
     pub fn read(bytes: &[u8]) -> Result<Self, ReposRefusal> {
         if bytes.len() > MAX_DOCUMENT_BYTES {
             return Err(TOO_LARGE);
         }
         let value = parse_strict(bytes, MAX_DOCUMENT_BYTES, Numbers::IntegersOnly)
             .map_err(|_| NOT_STRICT)?;
-        let fields = value.as_object().filter(|o| o.len() == 4).ok_or(FIELDS)?;
+        let fields = value.as_object().ok_or(FIELDS)?;
+        let v = fields.get("v").and_then(Value::as_i64).ok_or(NO_V)?;
+        if v != VERSION {
+            return Err(V);
+        }
         let field = |name: &str| fields.get(name).ok_or(FIELDS);
-        let (v, project_id) = (field("v")?, field("project_id")?);
-        let (salt, repos) = (field("salt")?, field("repos")?);
+        let (project_id, salt, repos) = (field("project_id")?, field("salt")?, field("repos")?);
+        if fields.len() != 4 {
+            return Err(FIELDS);
+        }
         let project_id = project_id
             .as_str()
             .filter(|id| is_uuid_v4(id))
@@ -233,14 +237,11 @@ impl ReposDocument {
         if !(1..=MAX_REPOS).contains(&repos.len()) {
             return Err(COUNT);
         }
-        if !repos.iter().all(|key| repo_key_ok(key)) {
+        if !repos.iter().all(|key| is_repo_key(key)) {
             return Err(REPO_KEY);
         }
         if repos.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err(ORDER);
-        }
-        if v.as_u64() != Some(VERSION) {
-            return Err(V);
         }
         Ok(ReposDocument {
             project_id: project_id.to_owned(),
@@ -281,21 +282,26 @@ impl ReposDocument {
 }
 
 /// Opens the sealed copy of `project_id`'s document with the key `key_of`
-/// gives for its kid ([`open_field`]). What it gives is only what someone
+/// gives for its kid ([`open_field`]). A text over [`MAX_SEALED_BYTES`] is
+/// refused (`too_long`) before anything of it is read. What it gives is only what someone
 /// holding `K` sealed for that project: pass it to [`accept`].
 pub fn open<'a>(
     key_of: impl FnOnce(&str) -> Option<&'a [u8; 32]>,
     project_id: &str,
     text: &str,
 ) -> Result<Zeroizing<Vec<u8>>, FieldRefusal> {
+    if text.len() > MAX_SEALED_BYTES {
+        return Err(FieldRefusal::TooLong);
+    }
     open_field(key_of, project_id, REPOS_FIELD, text)
 }
 
 /// A host's acceptance of an opened document for a signed project entry
 /// (`entry_hash` its `repos_hash`, `entry_id` its `id`), in the contract's
 /// order, the first failing step deciding: the bytes' SHA-256
-/// (`digest_mismatch`), strict JSON within the bounds (`malformed`), `v`
-/// (`unsupported_version`), the project (`wrong_project`).
+/// (`digest_mismatch`), strict JSON of at most 65,536 bytes with an integer
+/// `v` (`malformed`), `v` being 1 (`unsupported_version`), exactly the
+/// fields within their rules (`malformed`), the project (`wrong_project`).
 pub fn accept(
     bytes: &[u8],
     entry_hash: &Hash32,
@@ -339,16 +345,26 @@ mod tests {
             code(b"{", good.repos_hash(), ID),
             Err(ReposCode::DigestMismatch)
         );
-        // 2 before 3: no salt, and v 2.
-        let shape = v2.replace("\"salt\"", "\"pepper\"");
+        let own = |text: &str, id: &str| {
+            accept(text.as_bytes(), &repos_hash(text.as_bytes()), id)
+                .map_err(|r| (r.code, r.reason))
+        };
+        // 2 before 3: trailing bytes, and v 2.
         assert_eq!(
-            code(shape.as_bytes(), repos_hash(shape.as_bytes()), ID),
-            Err(ReposCode::Malformed)
+            own(&format!("{v2}x"), ID),
+            Err((ReposCode::Malformed, NOT_STRICT.reason))
         );
-        // 3 before 4: v 2, and another project.
+        // 3 before 4: v 2, and no salt.
+        let v2_fields = v2.replace("\"salt\"", "\"pepper\"");
         assert_eq!(
-            code(v2.as_bytes(), repos_hash(v2.as_bytes()), OTHER),
-            Err(ReposCode::UnsupportedVersion)
+            own(&v2_fields, ID),
+            Err((ReposCode::UnsupportedVersion, V.reason))
+        );
+        // 4 before 5: no salt, and another project.
+        let fields = v2_fields.replace("\"v\":2", "\"v\":1");
+        assert_eq!(
+            own(&fields, OTHER),
+            Err((ReposCode::Malformed, FIELDS.reason))
         );
         assert_eq!(
             code(good.bytes(), good.repos_hash(), OTHER),
@@ -383,6 +399,10 @@ mod tests {
                 Err(FieldRefusal::AuthFailed)
             );
         }
+        // The Station's cap, before the text is even split.
+        let long = |bytes: usize| open(|_| None, ID, &"x".repeat(bytes)).unwrap_err();
+        assert_eq!(long(MAX_SEALED_BYTES), FieldRefusal::Malformed);
+        assert_eq!(long(MAX_SEALED_BYTES + 1), FieldRefusal::TooLong);
     }
 
     #[test]
@@ -405,35 +425,5 @@ mod tests {
         assert_eq!(size(&short), Err(COUNT));
         assert_eq!(size(&[]), Err(COUNT));
         assert_eq!(ReposDocument::read(b"\xff"), Err(NOT_STRICT));
-    }
-
-    #[test]
-    fn a_repo_key_is_what_the_normalizer_leaves_alone() {
-        for good in [ATEM, "git.example.com/a/b/c", "host/a b"] {
-            assert!(repo_key_ok(good), "{good}");
-        }
-        for remote in [
-            "git@github.com:Agora-Build/Atem.git",
-            "https://u:p@github.com:443/Agora-Build/Atem.git/",
-        ] {
-            assert!(repo_key_ok(&project_key_of_remote(remote).unwrap()));
-        }
-        for bad in [
-            "",
-            "github.com",
-            "github.com/",
-            "/atem",
-            "github.com/Agora-Build/atem",
-            "github.com/agora-build/atem.git",
-            "github.com/agora-build/atem/",
-            "github.com:22/agora-build/atem",
-            "git@github.com/agora-build/atem",
-            "https://github.com/agora-build/atem",
-            " github.com/agora-build/atem",
-            "github.com/agora-build/atem\n",
-            "local:atem",
-        ] {
-            assert!(!repo_key_ok(bad), "{bad:?}");
-        }
     }
 }
