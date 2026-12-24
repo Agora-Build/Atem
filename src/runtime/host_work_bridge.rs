@@ -5021,43 +5021,11 @@ principals = ["local"]
     /// ("sender's authority changed"); a completed one is as it was.
     #[test]
     fn a_device_list_fault_fails_local_tasks() {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
-        use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (done, queued) = completed_and_blocked(&mut rig).await;
             let completed = rig.work(&done).status;
-            // The list as a write fault leaves it: its fault record, so it
-            // opens held.
-            let pairing = crate::paths::ProfilePaths::in_dir(root).pairing;
-            let journal = root.join("runtime/journal");
-            let mut log = TestLog::genesis("acct", &secret("rig astation"));
-            log.add_host("host", 1, &secret("rig host"));
-            let pin = HostPin {
-                host_id: "host".into(),
-                host_trust_gen: 1,
-            };
-            MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
-            std::fs::write(
-                root.join("pairing/membership.fault"),
-                br#"{"v":1,"runtime_epoch":1,"file":"membership.json","at":1}"#,
-            )
-            .unwrap();
-            let mut fences = HostFences::new(&mut rig.bridge.host);
-            let (m, _) = MembershipHost::open(&pairing, &journal, 1, &host_now(), &mut fences)
-                .unwrap()
-                .unwrap();
-            let mut effects = fences.effects;
-            assert!(m.held().is_some() || m.faulted().is_some());
-            rig.bridge.membership = Some(m);
-            effects.extend(rig.bridge.host.membership_fault(None));
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
+            device_list_fault(&mut rig);
             rig.until(|r| r.work(&queued).status.state == WorkState::Failed)
                 .await;
             assert_eq!(
@@ -5068,6 +5036,285 @@ principals = ["local"]
             // the list is held: its return grant is looked at no more).
             idle(&mut rig, 300).await;
             assert_eq!(rig.work(&done).status, completed);
+        });
+    }
+
+    /// A device-list write fault (§R9.3) as the rig's bridge meets it: the
+    /// rig's list pinned and left as a write fault leaves it (its fault
+    /// record, so it opens held), then the session host's part (every
+    /// remote principal and `local` fenced in memory, the journal halted).
+    fn device_list_fault(rig: &mut LocalRig) {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
+        let pairing = crate::paths::ProfilePaths::in_dir(&rig.root).pairing;
+        let journal = rig.root.join("runtime/journal");
+        let mut log = TestLog::genesis("acct", &secret("rig astation"));
+        log.add_host("host", 1, &secret("rig host"));
+        let pin = HostPin {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        };
+        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
+        std::fs::write(
+            rig.root.join("pairing/membership.fault"),
+            br#"{"v":1,"runtime_epoch":1,"file":"membership.json","at":1}"#,
+        )
+        .unwrap();
+        let mut fences = HostFences::new(&mut rig.bridge.host);
+        let (m, _) = MembershipHost::open(&pairing, &journal, 1, &host_now(), &mut fences)
+            .unwrap()
+            .unwrap();
+        let mut effects = fences.effects;
+        assert!(m.held().is_some() || m.faulted().is_some());
+        rig.bridge.membership = Some(m);
+        effects.extend(rig.bridge.host.membership_fault(None));
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+    }
+
+    /// The restart that ends a device-list fault's halt, with the list
+    /// reconciled (its fault record and the mirror gone, as
+    /// `MembershipHost::reconcile` leaves them): the broker goes with no
+    /// clean close and the next one opens over the same journal, store and
+    /// `runtime.toml`, the rig's sessions adopted as their workers run, the
+    /// pinned list opened as the runtime opens its pin. The order is the
+    /// rig's: a real host restarts held and a managing device reconciles it
+    /// then; here the records go before the next broker opens, so it never
+    /// runs held.
+    fn restart_reconciled(rig: &mut LocalRig) {
+        let root = rig.root.clone();
+        let config = rig.bridge.work.config.clone();
+        // The journal is the old broker's until it goes.
+        let scratch = HostBridge::open(
+            &root.join("scratch/runtime/journal"),
+            None,
+            Clock::default(),
+        )
+        .unwrap();
+        drop(std::mem::replace(&mut rig.bridge, scratch));
+        std::fs::remove_file(root.join("pairing/membership.fault")).unwrap();
+        let mirror = root.join("runtime/journal/membership_fault");
+        if mirror.exists() {
+            std::fs::remove_file(mirror).unwrap();
+        }
+        let mut bridge =
+            HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+        bridge.work.config = config;
+        bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
+        rig.bridge = bridge;
+        let mut cx = Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        };
+        assert!(rig.bridge.adopt_identity(
+            &Identity {
+                account_id: "acct".into(),
+                atem_device_id: "host".into(),
+                host_trust_gen: 1
+            },
+            &mut cx
+        ));
+        rig.bridge.pairing = Some(crate::paths::ProfilePaths::in_dir(&root).pairing);
+        rig.bridge.reopen_list_if_changed(&mut cx);
+        rig.bridge.pairing = None;
+        let list = rig.bridge.membership.as_ref().expect("the pinned list");
+        assert!(list.held().is_none() && list.faulted().is_none() && !list.is_frozen());
+    }
+
+    /// A device-list write fault while a completed task's answer waits to
+    /// be delivered: the task completed at its turn's end, the delivery of
+    /// its answer queued behind the sender's own running turn. The fault
+    /// fails the delivery as it fails any queued `local` task ("sender's
+    /// authority changed"), so the answer is never pasted into the sender:
+    /// not while the list is held, and not after the restart that ends the
+    /// halt (the list reconciled), with the sender ready and taking local
+    /// prompts again. The return grant, `consumed` when the delivery was
+    /// queued, stays `consumed` through both: the fault fenced `local` in
+    /// memory only (the journal halted first), so the restart brings back
+    /// the control generation the grant was made under, and a consumed
+    /// grant permits no second delivery. The completed task is as it was,
+    /// its answer kept as its reply.
+    #[test]
+    fn a_device_list_fault_fails_a_completed_tasks_queued_delivery() {
+        use crate::runtime::collab::results;
+        const ANSWER: &str = "THE_ANSWER_OF_THE_TASK";
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            // The route takes results: a reply is delivered to its sender.
+            rig.bridge.work.config.routes[0].results = true;
+            // The agent the task goes to.
+            let other = start_session(&mut rig, root, &root.join("project")).await;
+            rig.bridge.session_added(&other);
+            rig.until(|r| {
+                r.sessions[&other].chat_v1
+                    && r.sessions[&other].chat.status().state == ChatState::Ready
+            })
+            .await;
+            // The sender (the rig's session) in a turn of its own, typed at
+            // its terminal, in which it sends.
+            rig.bridge
+                .local_input(
+                    &rig.sid,
+                    b"\x1b[200~THE_SENDERS_OWN_TURN\x1b[201~\r".to_vec(),
+                    &rig.app.astation_client,
+                    &mut rig.sessions,
+                )
+                .unwrap();
+            rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Working)
+                .await;
+            rig.bridge
+                .collab_send(
+                    "atem-host",
+                    &rig.sid,
+                    send_request(&["atem:atem-host/r"]),
+                    &rig.sessions,
+                )
+                .unwrap();
+            let task = {
+                let store = rig.bridge.work.store.as_ref().unwrap();
+                let tasks = store.open_tasks().unwrap();
+                assert_eq!(tasks.len(), 1, "the one other agent on the route");
+                assert_eq!(tasks[0].task.target.session_id, other.to_string());
+                tasks[0].task.task_id.clone()
+            };
+            let granted_under = rig.bridge.host.control_gen("local");
+            assert_eq!(grant_state(&rig, &task), "open");
+            // The task's turn ends with its answer: completed, the answer
+            // its reply.
+            rig.until(|r| stored_record(r, &task).turn_id.is_some())
+                .await;
+            std::fs::write(
+                root.join("fake-added/complete"),
+                format!(r#"[{{"type":"text","text":"{ANSWER}"}}]"#),
+            )
+            .unwrap();
+            rig.until(|r| stored(r, &task).state == WorkState::Completed)
+                .await;
+            let completed = stored(&rig, &task);
+            assert_eq!(
+                completed.detail,
+                crate::runtime::turn_results::ANSWER_IS_THE_REPLY
+            );
+            // Its delivery is queued behind the sender's own turn, the
+            // grant's one delivery used.
+            let delivery = results::delivery_id(&task);
+            let delivery_is = |r: &LocalRig, state: WorkState| {
+                let store = r.bridge.work.store.as_ref().unwrap();
+                store
+                    .work(&delivery)
+                    .unwrap()
+                    .is_some_and(|d| d.status.state == state)
+            };
+            let reply_row = |r: &LocalRig| {
+                results::load(&r.bridge.work.store.as_ref().unwrap().db, &task)
+                    .unwrap()
+                    .unwrap()
+            };
+            // What the sender's agent was given: never the answer, nor
+            // Atem's line that names the task whose result follows.
+            let pasted = |r: &LocalRig| {
+                let input = std::fs::read_to_string(r.fake.join("input")).unwrap_or_default();
+                input.contains(ANSWER) || input.contains(&task)
+            };
+            // The grants looked at now, every one of them (as when what
+            // they depend on changed): whether they had their look.
+            let grants_looked_at = |rig: &mut LocalRig| {
+                rig.bridge
+                    .collab_pass(
+                        &mut Cx {
+                            client: &rig.app.astation_client,
+                            sessions: &mut rig.sessions,
+                        },
+                        true,
+                    )
+                    .unwrap()
+            };
+            // When the grant is looked at next (none: only when its task is
+            // written, as once it ended).
+            let grant_due = |r: &LocalRig| -> Option<u64> {
+                let store = r.bridge.work.store.as_ref().unwrap();
+                store
+                    .db
+                    .query_row(
+                        "SELECT due_ms FROM grant_dues WHERE task_id=?1",
+                        [&task],
+                        |row| row.get(0),
+                    )
+                    .ok()
+            };
+            rig.until(|r| delivery_is(r, WorkState::Blocked)).await;
+            assert_eq!(
+                stored(&rig, &delivery).detail,
+                "agent is busy, unavailable or readiness is unknown"
+            );
+            assert_eq!(grant_state(&rig, &task), "consumed");
+            let kept = reply_row(&rig);
+            assert_eq!(kept.reply.text, ANSWER);
+            assert_eq!(kept.work_id.as_deref(), Some(delivery.as_str()));
+            let deadline = results::grant(rig.bridge.work.store.as_ref().unwrap(), &task)
+                .unwrap()
+                .unwrap()
+                .expires_at;
+
+            // The fault: the queued delivery fails as any queued `local`
+            // task does; the grant is as it was (no grant is looked at
+            // while the list is held), and so are the task and its reply.
+            device_list_fault(&mut rig);
+            rig.until(|r| delivery_is(r, WorkState::Failed)).await;
+            assert_eq!(stored(&rig, &delivery).detail, "sender's authority changed");
+            idle(&mut rig, 300).await;
+            assert_ne!(
+                rig.bridge.host.control_gen("local"),
+                granted_under,
+                "fenced in memory"
+            );
+            assert!(!grants_looked_at(&mut rig), "local work is paused");
+            assert_eq!(grant_state(&rig, &task), "consumed");
+            assert_eq!(stored(&rig, &task), completed);
+            assert!(!pasted(&rig));
+
+            // The restart, the list reconciled: local work resumes under
+            // the control generation the grant was made under.
+            restart_reconciled(&mut rig);
+            rig.until(|r| !r.bridge.local_attachment().is_empty()).await;
+            assert_eq!(rig.bridge.host.control_gen("local"), granted_under);
+            // The sender's own turn ends: it is ready, and takes a local
+            // task's prompt again.
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
+            rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Ready)
+                .await;
+            let mut next = rig.message();
+            next.text = "AFTER_THE_RESTART".into();
+            rig.publish(&next);
+            rig.until(|r| {
+                std::fs::read_to_string(r.fake.join("input"))
+                    .unwrap_or_default()
+                    .contains("AFTER_THE_RESTART")
+            })
+            .await;
+            idle(&mut rig, 500).await;
+            // The grant, looked at again, is live again (its sender runs,
+            // under the generation it was made at): it stays consumed, its
+            // one delivery used, next looked at by its deadline.
+            assert!(grants_looked_at(&mut rig));
+            assert_eq!(grant_state(&rig, &task), "consumed");
+            assert_eq!(grant_due(&rig), Some(deadline));
+            idle(&mut rig, 300).await;
+            // The answer was never among the sender's prompts: its
+            // delivery stays failed and no other is queued.
+            assert!(!pasted(&rig));
+            assert!(delivery_is(&rig, WorkState::Failed));
+            assert_eq!(stored(&rig, &delivery).detail, "sender's authority changed");
+            assert_eq!(grant_state(&rig, &task), "consumed");
+            let kept = reply_row(&rig);
+            assert_eq!(kept.reply.text, ANSWER);
+            assert_eq!(kept.work_id.as_deref(), Some(delivery.as_str()));
+            assert_eq!(stored(&rig, &task), completed);
         });
     }
 

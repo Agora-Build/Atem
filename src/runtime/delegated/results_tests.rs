@@ -780,6 +780,104 @@ fn a_result_on_a_route_without_results_is_kept() {
     });
 }
 
+/// The reply of a task that ended on the host that ran it otherwise than
+/// completed is kept as data, never delivered, on a route that takes
+/// results: B's status of the task in its turn, B's result for it and B's
+/// newer status of the task `cancelled`, `expired` (its turn interrupted at
+/// its deadline) or `failed` (`turn interrupted`), read in one drain, leave
+/// the reply recorded and kept (`TASK_ENDED`) with no delivery task. (No
+/// path of B's gives a cancelled task a reply; the rule holds it all the
+/// same.) A `completed` task's reply, read the same way, is its answer:
+/// queued for delivery.
+#[test]
+fn the_reply_of_a_task_that_ended_cancelled_expired_or_failed_is_kept() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        rig.bridge.work.config.routes[0].results = true;
+        let now = host_now().wall_ms;
+        let kept = format!(
+            "kept: {}",
+            crate::runtime::delegated::results_back::TASK_ENDED
+        );
+        for (state, name, detail, delivery) in [
+            (
+                WorkState::Cancelled,
+                "cancelled",
+                "cancelled",
+                kept.as_str(),
+            ),
+            (
+                WorkState::Expired,
+                "expired",
+                "interrupted at deadline",
+                kept.as_str(),
+            ),
+            (
+                WorkState::Failed,
+                "failed",
+                "turn interrupted",
+                kept.as_str(),
+            ),
+            (
+                WorkState::Completed,
+                "completed",
+                crate::runtime::turn_results::REPLY_IS_THE_RESULT,
+                "queued",
+            ),
+        ] {
+            let (m, r) = rb_send(&mut rig);
+            let task = rb_task_id(&m, &r);
+            let text = format!("RB_{name}");
+            let mut ended = rb_progress(&m, &r, RB_SESSION, state, detail);
+            assert_eq!(ended.task_id, task);
+            if state == WorkState::Completed {
+                // A completed task's status names its one reply.
+                let digest = hw::digest(text.as_bytes());
+                let named = hw::ContextSnapshot::naming_reply(&task, Some(&digest));
+                ended.result = Some(atem_client::session::messages::ContextReference {
+                    kind: named.kind,
+                    id: named.id,
+                    version: named.version,
+                    digest: named.digest,
+                });
+            }
+            let ended = rb_status(&m, &r, Delivery::Resolved { tasks: vec![ended] });
+            let objects = [
+                rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
+                rb_from_b(&rig, &host, now, &rb_reply(&task, &text)),
+                rb_from_b(&rig, &host, now + 1_000, &ended),
+            ];
+            rb_receive(&mut rig, &mut host, &objects);
+            let row = rb_remote(&rig, &m).remove(0);
+            assert_eq!(
+                (
+                    row.2.as_str(),
+                    row.3.as_str(),
+                    row.4.as_deref(),
+                    row.5.as_deref()
+                ),
+                (name, detail, Some(text.as_str()), Some(delivery)),
+                "{state:?}"
+            );
+            let queued = rig
+                .bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .work(&rb_delivery(&m, &task))
+                .unwrap()
+                .is_some();
+            assert_eq!(queued, state == WorkState::Completed, "{state:?}");
+            // A later pass changes nothing: kept for good.
+            rig.bridge.remote_deliveries(&rig.sessions);
+            assert_eq!(rb_remote(&rig, &m)[0].5.as_deref(), Some(delivery));
+        }
+    });
+}
+
 /// A result from a host this list removed meanwhile is kept as data with
 /// the return grant's detail, never delivered (its status still
 /// recorded); one from a host no project with messaging holds with this

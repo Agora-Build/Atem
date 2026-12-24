@@ -60,7 +60,7 @@ Station must know which host is calling, so these calls identify a host as the c
 
 Station records that id as a vault's `created_by` and an entry's `writer_id`.
 
-An app that is a manager makes the same calls with its own sign-in and its device id. Other devices, services and browser grants have no access to these rows.
+An app that is a manager makes the same calls with its own sign-in, its device id and a signature of the request by that device's `auth_key` (the headers `Astation-Device-Time` and `Astation-Device-Signature`, under Astation's own label `astation-rows-request-v1`; the apps build it, and Atem's core only reserves the label). A host's calls carry no such signature. Other devices, services and browser grants have no access to these rows.
 
 ## What Station sends
 
