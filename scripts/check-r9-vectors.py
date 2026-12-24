@@ -20,6 +20,8 @@ refusal's next step (a waiting host's `busy` naming the recovery), and
 derives from the bytes, and `r9-vectors-host-route`'s relay replies and
 `service_suspended` notices, read with
 readers written here from R9.7b and the delegated host-work design III.5,
+and its `removed` section, a removed host's proof (designs/projects.md
+section 10), every verdict derived by a model written here,
 the device list and the receiver (II.4.2's checks 1
 to 6 and II.4.4's, written here from host-work-v1 §11.5), and
 `r9-vectors-native-envelope`, a native member's sealed object for a host's
@@ -7161,7 +7163,147 @@ def check_host_route(file, data, report, context):
     for vector in data["valid"]:
         with report.case(file, f"valid {vector['label']}") as case:
             check_valid(case, vector)
+    check_removed_routes(file, data, report, context)
     check_route_replies(file, data, report)
+
+
+def route_proof_body_ok(proof):
+    """Whether `proof` is exactly a route proof's `{body, sig}` (R9.7b): the
+    body's nine fields, its type and v, ids of 1 to 256 bytes, a 64-hex
+    genesis hash, a 32-byte nonce and a head `{seq >= 1, hash}`."""
+    def is_id(value):
+        return isinstance(value, str) and 1 <= len(value.encode("utf-8")) <= 256
+
+    def is_hash(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if not isinstance(proof, dict) or set(proof) != {"body", "sig"} or not isinstance(proof["sig"], str):
+        return False
+    body = proof["body"]
+    if not isinstance(body, dict) or set(body) != ROUTE_BODY_FIELDS:
+        return False
+    if body["type"] != ROUTE_BODY_TYPE or type(body["v"]) is not int or body["v"] != 1:
+        return False
+    if not all(is_id(body[field]) for field in ("account_id", "host_id", "atem_id", "room")):
+        return False
+    if not is_hash(body["genesis_hash"]):
+        return False
+    try:
+        if len(b64u_decode(body["nonce"])) != 32:
+            return False
+        b64u_decode(proof["sig"])
+    except ValueError:
+        return False
+    head = body["head"]
+    return (
+        isinstance(head, dict) and set(head) == {"seq", "hash"}
+        and type(head["seq"]) is int and head["seq"] >= 1 and is_hash(head["hash"])
+    )
+
+
+def removed_route_verdict(bodies, proof, nonce, room, atem_id):
+    """A removed host's proof (designs/projects.md section 10), judged from
+    the contract against the verifier's list `bodies` (never frozen here)
+    and its own challenge: ("ok", host_id, host_trust_gen, removed_at_seq)
+    or ("refused", code). The route proof's checks in R9.7b's order with
+    its codes, except the host: it must be one the list removed and hasn't
+    added again, and the signature must be by the key of its newest
+    add_host before that removal."""
+    if not route_proof_body_ok(proof):
+        return ("refused", "malformed")
+    body = proof["body"]
+    genesis = sha256(enc(["atem-membership-hash-v1", jcs(bodies[0])])).hex()
+    if body["account_id"] != bodies[0]["account_id"] or body["genesis_hash"] != genesis:
+        return ("refused", "wrong_account")
+    # The host's standing at the verifier's head: its newest add_host, and
+    # the remove_host after it, if any.
+    added, removed_at = None, None
+    for entry in bodies:
+        if entry["action"] == "add_host" and entry["host"]["host_id"] == body["host_id"]:
+            added, removed_at = entry["host"], None
+        elif entry["action"] == "remove_host" and entry["host_id"] == body["host_id"] and added is not None:
+            removed_at = entry["seq"]
+    if added is None or removed_at is None:
+        return ("refused", "unknown_host")
+    key = added["host_key"]
+    if not verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(proof["sig"]), enc([ROUTE_LABEL, jcs(body)])):
+        return ("refused", "bad_signature")
+    head = body["head"]
+    if head["seq"] > len(bodies):
+        return ("refused", "stale_log")
+    if sha256(enc(["atem-membership-hash-v1", jcs(bodies[head["seq"] - 1])])).hex() != head["hash"]:
+        return ("refused", "fork")
+    if body["nonce"] != nonce:
+        return ("refused", "nonce_mismatch")
+    if body["room"] != room:
+        return ("refused", "room_mismatch")
+    if body["atem_id"] != atem_id:
+        return ("refused", "atem_id_mismatch")
+    return ("ok", body["host_id"], added["host_trust_gen"], removed_at)
+
+
+def check_removed_routes(file, data, report, context):
+    """The `removed` section: the two entries it chains on (their place,
+    hash and dev-mac's signature), and every case's verdict derived by
+    `removed_route_verdict` from the list its `chain` names, the file's
+    challenge and the relay's atem_id."""
+    mlog = context["membership_log"]
+    extra = {e["label"]: e for e in data["entries"]}
+    log_l = [v["entry"]["body"] for v in mlog["log"]]
+    challenge = data["challenge"]
+    removed = data["removed"]
+
+    def bodies(chain):
+        return log_l + [extra[label]["entry"]["body"] for label in chain]
+
+    chains = {tuple(v["chain"]) for v in removed["valid"] + removed["invalid"]}
+    with report.case(file, "removed: the chains") as case:
+        dev_mac = Replay(log_l).members["dev-mac"]
+        for chain in sorted(chains):
+            base = list(log_l)
+            for label in chain:
+                e = extra[label]
+                body = e["entry"]["body"]
+                case.equal(body["prev_hash"], sha256(enc(["atem-membership-hash-v1", jcs(base[-1])])).hex(), f"{label} chains on {list(chain)}")
+                case.equal(body["seq"], len(base) + 1, f"{label} seq")
+                case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), e["entry_hash"], f"{label} entry_hash")
+                case.equal(body["signer"], "dev-mac", f"{label} signer")
+                case.check(
+                    verify(dev_mac["alg"], b64u_decode(dev_mac["pub"]), b64u_decode(e["entry"]["sig"]), enc(["atem-membership-entry-v1", jcs(body)])),
+                    f"{label} signed by dev-mac",
+                )
+                base.append(body)
+
+    def verdict(vector):
+        return removed_route_verdict(
+            bodies(vector["chain"]), vector["message"]["proof"],
+            challenge["message"]["nonce"], challenge["room"], challenge["atem_id"],
+        )
+
+    for vector in removed["valid"]:
+        with report.case(file, f"removed valid {vector['label']}") as case:
+            expect = vector["expect"]
+            case.equal(sorted(expect), ["host_id", "host_trust_gen", "removed_at_seq"], "expect's fields")
+            case.equal(verdict(vector), ("ok", expect["host_id"], expect["host_trust_gen"], expect["removed_at_seq"]), "the verdict")
+            removing = bodies(vector["chain"])[expect["removed_at_seq"] - 1]
+            case.equal((removing["action"], removing.get("host_id")), ("remove_host", expect["host_id"]), "the removing entry")
+    for vector in removed["invalid"]:
+        with report.case(file, f"removed invalid {vector['label']}") as case:
+            case.equal(verdict(vector), ("refused", vector["code"]), "the verdict")
+    with report.case(file, "removed: coverage") as case:
+        codes = {v["code"] for v in removed["invalid"]}
+        case.equal(codes, set(ROUTE_REFUSAL_CODES) - {"frozen"}, "every code but frozen (a verifier's own state)")
+        unknown = [v for v in removed["invalid"] if v["code"] == "unknown_host"]
+
+        def standing(vector):
+            host_id = vector["message"]["proof"]["body"]["host_id"]
+            adds = [b for b in bodies(vector["chain"]) if b["action"] == "add_host" and b["host"]["host_id"] == host_id]
+            return "never" if not adds else "current"
+
+        case.equal({standing(v) for v in unknown}, {"never", "current"}, "unknown_host: a current host and one never added")
+        case.check(any(len(v["chain"]) == 0 for v in unknown), "a current host on log L alone")
+        gens = {v["expect"]["host_trust_gen"] for v in removed["valid"]}
+        case.check(len(gens) >= 2, "removed at two trust generations")
 
 
 # The relay's verdicts on a proof (R9.7b) and the Station's notice on an open

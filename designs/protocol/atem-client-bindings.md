@@ -2322,7 +2322,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (223 checks in JS, 225 in Kotlin and in Swift: the same 223
+- **Conformance** (224 checks in JS, 226 in Kotlin and in Swift: the same 224
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2346,7 +2346,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 223 and 225 above): `custody/custody-v1.json`'s
+  language, of the 224 and 226 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2361,7 +2361,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 223 and 225 above):
+  conformance checks per language, of the 224 and 226 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2374,13 +2374,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 223 and 225
+  core and the FFI; five conformance checks per language, of the 224 and 226
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 223 and 225 above):
+  fourteen conformance checks per language, of the 224 and 226 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
@@ -2485,7 +2485,10 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grammar (`every_snapshot_case_through_the_binding`); and
   `r9-vectors-host-route`'s `host_features` through `relay_host_features`
   and `relay_decode_host_features`
-  (`host_features_vectors_through_the_bindings`).
+  (`host_features_vectors_through_the_bindings`), and its `removed`
+  section through `verify_removed_host_route`
+  (`removed_host_route_vectors_through_the_bindings`; one conformance
+  check per language, of the 224 and 226 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
@@ -2855,6 +2858,7 @@ and opens no gate.
 | `relay_heads(feeds, membership)` | each covering feed's `RelayFeedHead{origin, feed_id, head, station_time}` (at most 64, a feed once) and the device list's `LogHead`. Send it on every (re)connection, every 30 seconds and at once when a record is stored. `membership` is the stored log's `LogHead` exactly: the host compares `seq` and hash (**Atem's reading, for Astation**, step 4, 2026-11-13; host-work-v1 §11.4, "The gate") |
 | `relay_membership_fetch_result(head, entries)` | the device list's head and the entries after the host's `after` (signed objects' JSON), at most 64: an R9.3 carriage |
 | `relay_control_sync_refused(code)`, `relay_membership_fetch_refused(code)`, `relay_control_ack_refused(code)` | a refusal of that call on this link (`code`: `RelayRefusalCode::Forbidden`, the only one); never send an empty page or an ack instead. `relay_decode_to_host` reads them as `ControlSyncRefused{code}`, `MembershipFetchRefused{code}`, `ControlAckRefused{code}` |
+| `verify_removed_host_route(log, proof_json, nonce, room, atem_id)` (WASM `verifyRemovedHostRoute`) | a route proof (`{"body","sig"}`, the `proof` of a `host_route` message as received) checked as a **removed** host's, against your own list, your challenge (`nonce`, its 32 bytes: Swift `Data`, Kotlin `ByteArray`, JS `Uint8Array`; `room`) and the connection's `atem_id`: `RemovedHostRoute{host_id, host_trust_gen, removed_at_seq}` (JS `{hostId, hostTrustGen, removedAtSeq}`), the host, the trust generation of its newest `add_host` before the removal, whose key signed, and the `seq` of the `remove_host` that removed it. For the Station that refused the route `unknown_host` and still answers that host's `membership_fetch` for 60 seconds, up to and including that entry (`designs/projects.md` §10); it gives no route. Every check of the route proof (session-v1 R9.7b) in its order with its codes, as `Invalid{code}`: `malformed`, `frozen`, `wrong_account`, `unknown_host` (no removed host at your head: a current host, one added again, or one never added), `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch`; a `nonce` that isn't 32 bytes is `Invalid{malformed}` before the proof is read. Vectors: `r9-vectors-host-route`'s `removed` |
 | `relay_control_sync(request_id, origin, feed_id, after)`, `relay_control_ack(ack)`, `relay_membership_fetch(after)`, `relay_decode_to_host(message)` | the host's side, for tests and other hosts (`request_id`: the caller's, a fresh lowercase UUID v4 for every call; `relay_decode_to_host` reads a page as `ControlSyncResult{request_id, origin, feed_id, after, head, station_time, records}`) |
 | `relay_decode_to_host_with(message, accept)` | `relay_decode_to_host` with the fields `RelayAccept{mailbox}` turns on: `RelayToHostWithMailbox{message, mailbox}`, `message` as `relay_decode_to_host` reads it and, beside a `heads` read with `mailbox: true` on a connection whose host announced `host.senders` (`host_features`), the host's own `RelayMailboxHead{mailbox_id, head}` when the Station announces one (`None` otherwise; host-work-v1 §11.5 rule 6, the core's `Heads::decode_with`). With `mailbox: false` it is `relay_decode_to_host` exactly (a `heads` carrying `mailbox` is `Invalid{unknown_field}`). The mailbox calls are `relay_mailbox_decode_to_host`'s (below) |
 | `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders`, the one defined name): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |

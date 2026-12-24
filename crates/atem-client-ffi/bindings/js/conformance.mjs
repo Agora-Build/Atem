@@ -1583,6 +1583,27 @@ check("Station calls: fixture acks read and write back; pages, heads and fetches
   throwsCode(() => m.relayDecodeToStation(str({ type: "relay", op: "push_hint", hints: [] })), "wrong_message");
   throwsCode(() => m.relayDecodeToStation("{"), "not_strict");
 });
+// designs/protocol/fixtures/r9-vectors-host-route.json's `removed` section
+// (designs/projects.md §10): a route proof checked as a removed host's.
+check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)", () => {
+  const route = load("r9-vectors-host-route");
+  const own = Object.fromEntries(route.entries.map((e) => [e.label, str(e.entry)]));
+  const logOf = (chain) => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain.map((label) => own[label])], NOW);
+  const nonce = unhex(route.challenge.nonce_hex);
+  const { room, atem_id: atemId } = route.challenge;
+  const run = (c) => m.verifyRemovedHostRoute(logOf(c.chain), str(c.message.proof), nonce, room, atemId);
+  const { valid, invalid } = route.removed;
+  eq(valid.length, 4, "valid cases");
+  for (const c of valid) {
+    eq(run(c), { hostId: c.expect.host_id, hostTrustGen: c.expect.host_trust_gen, removedAtSeq: c.expect.removed_at_seq }, c.label);
+  }
+  eq(invalid.length, 16, "invalid cases");
+  for (const c of invalid) {
+    const e = throwsCode(() => run(c), c.code);
+    eq([e.kind, e.code], ["invalid", c.code], c.label);
+  }
+  throwsCode(() => m.verifyRemovedHostRoute(logOf(valid[0].chain), str(valid[0].message.proof), nonce.slice(0, 31), room, atemId), "malformed");
+});
 check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance", () => {
   const refusals = [
     [m.relayControlSyncRefused, "control_sync_refused"],

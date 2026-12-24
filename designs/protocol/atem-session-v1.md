@@ -4603,8 +4603,10 @@ or 257-byte text, a C0, ESC, C1, U+202E, U+200B, U+2028 or U+2029 in it,
 a text on a verifier code, an unknown field, a duplicate key;
 `service_suspended`: the open link's notice, valid at the 1 KiB bound and
 refused with the shared core's code past it and for each bad text, field
-and key). The relay replies and the notices are checked by
-`scripts/check-r9-vectors.py` with readers of its own.
+and key; `removed`: the same proofs checked as a removed host's,
+`designs/projects.md` §10). The relay replies, the notices and the
+removed-host cases are checked by `scripts/check-r9-vectors.py` with
+readers of its own.
 
 ### R9.8 r9 hello, welcome and new session ops
 

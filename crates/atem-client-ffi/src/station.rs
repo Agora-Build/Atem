@@ -41,6 +41,12 @@
 //!   Astation #114, items 2 and 6): consistency only, never that a
 //!   history, a clock or an author's stops are complete.
 //!
+//! - **A removed host's route proof.** `verify_removed_host_route` checks
+//!   a route proof as a host's the list removed (`designs/projects.md`
+//!   §10): the host, the trust generation of the key that signed and the
+//!   `seq` of the entry that removed it, for the 60 seconds a Station
+//!   still answers that host's `membership_fetch`.
+//!
 //! Errors: input a reader, a builder or the ledger refuses is
 //! `Invalid{code}` (the relay's `too_large`, `not_strict`, `wrong_message`,
 //! `unknown_field`, `malformed`; a record's parse codes; the ledger's
@@ -650,6 +656,67 @@ pub fn relay_control_sync_refused(code: RelayRefusalCode) -> Result<String> {
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn relay_membership_fetch_refused(code: RelayRefusalCode) -> Result<String> {
     refused(RefusedCall::MembershipFetch, code)
+}
+
+record! {
+    /// Who signed a route proof `verify_removed_host_route` verified: a
+    /// host the list removed. Never a route.
+    pub struct RemovedHostRoute {
+        pub host_id: String,
+        /// The trust generation of the host's newest `add_host` before its
+        /// removal, whose `host_channel_key` signed the proof.
+        pub host_trust_gen: u64,
+        /// The `seq` of the `remove_host` entry that removed it: the last
+        /// entry a Station carries to it (`designs/projects.md` §10).
+        pub removed_at_seq: u64,
+    }
+}
+
+/// A route proof (`{"body","sig"}`, the `proof` of a `host_route` relay
+/// message, as received) checked as a **removed** host's
+/// (`designs/projects.md` §10), against the Station's own list and its own
+/// challenge (`nonce`, 32 bytes; `room`) and the connection's `atem_id`.
+/// For the Station that refused the route `unknown_host` and still answers
+/// that host's `membership_fetch` for 60 seconds, up to the entry that
+/// removed it: this says whether the proof is by such a host, and gives no
+/// route.
+///
+/// Every check of the route proof (session-v1 R9.7b) in its order, with
+/// its codes, as `Invalid{code}`: `malformed`; `frozen` (the list);
+/// `wrong_account`; `unknown_host` (`host_id` is no removed host at the
+/// list's head: a current host, or one never added); `bad_signature` (not
+/// by the key of its newest `add_host` before the removal); `stale_log`,
+/// `fork` (the proof's `head` against the list); `nonce_mismatch`,
+/// `room_mismatch`, `atem_id_mismatch`. A `nonce` that isn't 32 bytes is
+/// `Invalid{malformed}` before anything is read.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_removed_host_route(
+    log: Arc<MembershipLog>,
+    proof_json: String,
+    nonce: Vec<u8>,
+    room: String,
+    atem_id: String,
+) -> Result<RemovedHostRoute> {
+    let nonce: [u8; atem_client::host_route::NONCE_BYTES] = nonce
+        .as_slice()
+        .try_into()
+        .map_err(|_| AtemError::malformed("the challenge's nonce is 32 bytes"))?;
+    let route = atem_client::host_route::verify_removed_host_route(
+        &log.lock(),
+        proof_json.as_bytes(),
+        &nonce,
+        &room,
+        &atem_id,
+    )
+    .map_err(|refusal| AtemError::Invalid {
+        code: refusal.code().into(),
+        detail: refusal.to_string(),
+    })?;
+    Ok(RemovedHostRoute {
+        host_id: route.host_id,
+        host_trust_gen: route.host_trust_gen,
+        removed_at_seq: route.removed_at_seq,
+    })
 }
 
 /// `control_ack_refused{code}` (Station → host): the reply to an ack

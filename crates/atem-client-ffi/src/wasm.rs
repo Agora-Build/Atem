@@ -3288,6 +3288,27 @@ pub fn relay_membership_fetch_refused(code: String) -> JsResult<String> {
     ))
 }
 
+/// A route proof checked as a removed host's (`verify_removed_host_route`;
+/// `designs/projects.md` §10): `{hostId, hostTrustGen, removedAtSeq}`, or
+/// an `invalid` error with the route proof's code. `nonce` is the
+/// challenge's 32 bytes.
+#[wasm_bindgen(js_name = verifyRemovedHostRoute)]
+pub fn verify_removed_host_route(
+    log: &MembershipLog,
+    proof_json: String,
+    nonce: Vec<u8>,
+    room: String,
+    atem_id: String,
+) -> JsResult<JsValue> {
+    ok(crate::station::verify_removed_host_route(
+        log.0.clone(),
+        proof_json,
+        nonce,
+        room,
+        atem_id,
+    ))
+}
+
 /// `control_ack_refused{code}` (`relay_control_ack_refused`).
 #[wasm_bindgen(js_name = relayControlAckRefused)]
 pub fn relay_control_ack_refused(code: String) -> JsResult<String> {

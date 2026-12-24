@@ -2249,6 +2249,44 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("wrong_message") { _ = try relayDecodeToStation(message: "{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
             try throwsCode("not_strict") { _ = try relayDecodeToStation(message: "{") }
         }
+        // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+        // section (designs/projects.md §10): a route proof checked as a
+        // removed host's.
+        check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+            let route = try load("r9-vectors-host-route")
+            var own: [String: String] = [:]
+            for e in a(route["entries"]).map(o) { own[s(e["label"])] = js(e["entry"]!) }
+            func logOf(_ chain: Any?) throws -> MembershipLog {
+                try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + a(chain).map { own[s($0)]! }, now: now)
+            }
+            let challenge = o(route["challenge"])
+            let nonce = unhex(s(challenge["nonce_hex"]))
+            let room = s(challenge["room"])
+            let atemId = s(challenge["atem_id"])
+            func run(_ c: [String: Any]) throws -> RemovedHostRoute {
+                try verifyRemovedHostRoute(log: logOf(c["chain"]), proofJson: js(o(c["message"])["proof"]!), nonce: nonce, room: room, atemId: atemId)
+            }
+            let removed = o(route["removed"])
+            let valid = a(removed["valid"]).map(o)
+            try eq(valid.count, 4, "valid cases")
+            for c in valid {
+                let e = o(c["expect"])
+                try eq(try run(c), RemovedHostRoute(hostId: s(e["host_id"]), hostTrustGen: u(e["host_trust_gen"]), removedAtSeq: u(e["removed_at_seq"])), s(c["label"]))
+            }
+            let invalid = a(removed["invalid"]).map(o)
+            try eq(invalid.count, 16, "invalid cases")
+            for c in invalid {
+                do {
+                    _ = try run(c)
+                    throw Failure(description: "\(s(c["label"])): nothing thrown")
+                } catch let AtemError.Invalid(code, _) {
+                    try eq(code, s(c["code"]), s(c["label"]))
+                }
+            }
+            try throwsCode("malformed") {
+                _ = try verifyRemovedHostRoute(log: logOf(valid[0]["chain"]), proofJson: js(o(valid[0]["message"])["proof"]!), nonce: Data(nonce.prefix(31)), room: room, atemId: atemId)
+            }
+        }
         check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
             let refusals: [((RelayRefusalCode) throws -> String, String, RelayToHost)] = [
                 ({ try relayControlSyncRefused(code: $0) }, "control_sync_refused", .controlSyncRefused(code: .forbidden)),
@@ -6148,7 +6186,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 225)
+        XCTAssertEqual(passed, 226)
     }
 }
 

@@ -1885,6 +1885,38 @@ fun main(args: Array<String>) {
         throwsCode("wrong_message") { relayDecodeToStation("{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
         throwsCode("not_strict") { relayDecodeToStation("{") }
     }
+    // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+    // section (designs/projects.md §10): a route proof checked as a removed
+    // host's.
+    check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+        val route = load("r9-vectors-host-route")
+        val own = route["entries"].arr().associate { it["label"].s() to Json.write(it["entry"]) }
+        fun logOf(chain: Any?) = MembershipLog.verify(account, genesis, l + chain.arr().map { own.getValue(it.s()) }, now)
+        val challenge = route["challenge"]
+        val nonce = unhex(challenge["nonce_hex"].s())
+        val room = challenge["room"].s()
+        val atemId = challenge["atem_id"].s()
+        fun run(c: Any?) = verifyRemovedHostRoute(logOf(c["chain"]), Json.write(c["message"]["proof"]), nonce, room, atemId)
+        val valid = route["removed"]["valid"].arr()
+        eq(valid.size, 4, "valid cases")
+        for (c in valid) {
+            val e = c["expect"]
+            eq(run(c), RemovedHostRoute(e["host_id"].s(), e["host_trust_gen"].l().toULong(), e["removed_at_seq"].l().toULong()), c["label"].s())
+        }
+        val invalid = route["removed"]["invalid"].arr()
+        eq(invalid.size, 16, "invalid cases")
+        for (c in invalid) {
+            try {
+                run(c)
+                throw AssertionError("${c["label"].s()}: nothing thrown")
+            } catch (e: AtemException.Invalid) {
+                eq(e.code, c["code"].s(), c["label"].s())
+            }
+        }
+        throwsCode("malformed") {
+            verifyRemovedHostRoute(logOf(valid[0]["chain"]), Json.write(valid[0]["message"]["proof"]), nonce.copyOf(31), room, atemId)
+        }
+    }
     check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
         val refusals: List<Triple<(RelayRefusalCode) -> String, String, RelayToHost>> = listOf(
             Triple({ c -> relayControlSyncRefused(c) }, "control_sync_refused", RelayToHost.ControlSyncRefused(RelayRefusalCode.FORBIDDEN)),
