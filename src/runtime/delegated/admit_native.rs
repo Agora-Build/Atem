@@ -1,9 +1,13 @@
 //! (`impl HostBridge`) Admission of natives' objects on the receiving host
 //! (designs/offline-tasks.md §3.3 to §3.5 and §3.8; host-work-v1 §11.5,
 //! "Admission of natives' objects"), on every paired host. What the native
-//! mailbox committed (`native_mail_store`: an opened `task`, `cancel`,
-//! `interrupt` or `complete`, or a refused task's `closed` row) becomes a
-//! decision here.
+//! mailbox committed (`native_mail_store`: an opened `task`, `cancel` or
+//! `interrupt`, or a refused task's `closed` row) becomes a decision here.
+//! Nobody completes a task from the sender's side
+//! (designs/messages-and-tasks.md §8): a `complete` never reaches the inbox
+//! (the native mailbox refuses it as a plaintext that doesn't read), and a
+//! row of one an earlier build wrote is refused as a row that no longer
+//! reads.
 //!
 //! - **When.** While hosting runs, gate open or not (an inbox row holds its
 //!   own sender's starts, so admission never waits for the gate): on the
@@ -58,9 +62,8 @@
 //!   standing (else a refusal row), an `outcome_unknown` task reconciled
 //!   first as the channel's ops do: a `cancel` by `work_cancel`'s delegated
 //!   rule (an attempt that hasn't started gets the durable cancel mark,
-//!   `WorkRecord::cancel_id`, and its withdrawal after the commit) and a
-//!   `complete` by `work_complete`'s, both through the rule host senders'
-//!   admission uses (`mailbox_cancel`, `mailbox_complete`); an
+//!   `WorkRecord::cancel_id`, and its withdrawal after the commit), through
+//!   the rule host senders' admission uses (`mailbox_cancel`); an
 //!   `interrupt` by `work_interrupt`'s own checks and effects
 //!   (`HostBridge::interrupt_plan`, `store_stop`, `interrupt_now`),
 //!   its `rollback` included: the rollback task and its durable stop are
@@ -98,10 +101,9 @@
 //!   and the storing of a rollback task of that id on either transport
 //!   (`store_stop`, [`HostBridge::take_native_stops`]; final review I1):
 //!   a `cancel` still in effect (its sender's standing at the head it
-//!   signed at, unexpired) cancels the task; an `interrupt` or a `complete`
-//!   finds a task just admitted neither running nor awaiting its result,
-//!   so it changes nothing.
-use super::delegated_admit_pass::{Completion, MAX_ADMIT_FAILURES, SETTLE_AFTER_MS};
+//!   signed at, unexpired) cancels the task; an `interrupt` finds a task
+//!   just admitted not running, so it changes nothing.
+use super::delegated_admit_pass::{MAX_ADMIT_FAILURES, SETTLE_AFTER_MS};
 use super::delegated_interrupts::{Interrupt, InterruptPlan};
 use super::*;
 use crate::runtime::delegated::authority::Refused;
@@ -170,9 +172,6 @@ enum Decision {
     /// by `work_cancel`'s delegated rule in the row's transaction
     /// (`mailbox_cancel`, host senders' too).
     Cancel(WorkRecord),
-    /// A complete of the sender's own task, by `work_complete`'s rule
-    /// (`mailbox_complete`, host senders' too).
-    Complete(WorkRecord, hw::ContextSnapshot),
     /// An interrupt, as `work_interrupt` carries one out, by its sender.
     Interrupt(InterruptPlan, Sender),
 }
@@ -223,9 +222,8 @@ fn closed_digest(closed: &ClosedRow) -> anyhow::Result<String> {
 /// The early stops native `device` kept for `record`'s task, taken in `tx`
 /// (§3.5): a `cancel` still in effect (`native_standing` at the head it was
 /// signed at, on `list`, and unexpired on `now_d` unless a clock anchor is
-/// pending) cancels the task before it is stored; an `interrupt` or a
-/// `complete` finds it neither running nor awaiting its result, so it
-/// changes nothing. Each is taken either way.
+/// pending) cancels the task before it is stored; an `interrupt` finds it
+/// not running, so it changes nothing. Each is taken either way.
 fn take_early_stops(
     tx: &Transaction,
     record: &mut WorkRecord,
@@ -721,7 +719,7 @@ impl HostBridge {
         }
     }
 
-    /// A `cancel`, `interrupt` or `complete` (§3.5): its sender's standing
+    /// A `cancel` or `interrupt` (§3.5): its sender's standing
     /// first; then its own task's rule, an early stop when the task isn't
     /// here yet, nothing for another's.
     fn stop_decision(
@@ -750,8 +748,9 @@ impl HostBridge {
             let kind = match plain {
                 NativePlain::Cancel { .. } => kind::CANCEL,
                 NativePlain::Interrupt { .. } => kind::INTERRUPT,
-                NativePlain::Complete { .. } => kind::COMPLETE,
-                NativePlain::Task { .. } => unreachable!("a task is no stop"),
+                NativePlain::Task { .. } | NativePlain::Complete { .. } => {
+                    unreachable!("no stop: a task, or a complete, which no row holds")
+                }
             };
             return Ok(Decision::Early { task_id, kind });
         };
@@ -765,7 +764,7 @@ impl HostBridge {
             return Ok(Decision::Nothing);
         };
         Ok(match plain {
-            NativePlain::Cancel { .. } | NativePlain::Complete { .. } => {
+            NativePlain::Cancel { .. } => {
                 // Its sender with current authority (design I.4.5): a rule
                 // that can't be decided now, or a list that doesn't serve,
                 // is a fault, tried again; no other verdict reaches the task
@@ -777,12 +776,7 @@ impl HostBridge {
                     }
                     Ok(Caller::Owner) | Err(_) => return Ok(Decision::Nothing),
                 }
-                match plain {
-                    NativePlain::Complete { result, .. } => {
-                        Decision::Complete(task, result.clone())
-                    }
-                    _ => Decision::Cancel(task),
-                }
+                Decision::Cancel(task)
             }
             // `work_interrupt`'s own checks, its rollback's included.
             NativePlain::Interrupt { rollback, .. } => {
@@ -875,7 +869,9 @@ impl HostBridge {
                     }
                 }
             }
-            NativePlain::Task { .. } => unreachable!("a task is no stop"),
+            NativePlain::Task { .. } | NativePlain::Complete { .. } => {
+                unreachable!("no stop: a task, or a complete, which no row holds")
+            }
         })
     }
 
@@ -928,15 +924,6 @@ impl HostBridge {
                 // Not reached (an attempt that started, a task past
                 // `queued` and `blocked`): nothing.
                 self.mailbox_cancel(store, &mut task, &row.object_id, &mut after.followups)?;
-            }
-            Decision::Complete(mut task, result) => {
-                if self.mailbox_complete(store, &mut task, &result)? == Completion::Reused {
-                    inbox::refuse_row(tx, row, REQUEST_ID_REUSED, at.now_d)?;
-                    after.line = Some(format!(
-                        "atem runtime: native {}'s mailbox object {} refused: task {} completed with another result (request_id_reused)",
-                        row.device_id, row.object_id, task.task.task_id
-                    ));
-                }
             }
             Decision::Interrupt(plan, a) => {
                 self.store_stop(tx, &plan)?;
@@ -1020,9 +1007,9 @@ impl HostBridge {
     /// (designs/offline-tasks.md §3.5; §6.2: early stops make a stop placed
     /// before its task still apply): a `cancel` still in effect (its
     /// sender's standing at the head it was signed at, unexpired) cancels
-    /// it (`cancelled before submission`); an `interrupt` or a `complete`
-    /// finds a task just stored neither running nor awaiting its result, so
-    /// it changes nothing. For every new task a native's own may be: a
+    /// it (`cancelled before submission`); an `interrupt` finds a task
+    /// just stored not running, so it changes nothing. For every new task
+    /// a native's own may be: a
     /// channel `work_enqueue` ([`HostBridge::store_enqueued_task`]) and a
     /// rollback task an `interrupt` with `rollback` queues, on either
     /// transport (`store_stop`; final review I1). A task's admission from

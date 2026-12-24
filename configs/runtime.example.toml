@@ -113,7 +113,6 @@ folders = ["~/Dev"]
 # labels = ["tag:backend"]
 # paths = ["backend"]     # only sessions in workspaces under <folder>/backend
 # results = false         # opt in to receive correlated results as agent input
-# auto_report = "status"  # "final_message" opts in to assistant-text reports
 # launch = "off"          # "on_message": `atem message send --launch` may start
 #                         # one (Claude Code profiles only)
 #

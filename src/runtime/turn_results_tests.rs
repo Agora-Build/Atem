@@ -1,8 +1,9 @@
-// Results at the turn's end (designs/task-results.md §1, the bridge's tests
-// of §1.12), in the bridge: a `work_enqueue` task completes at its turn's
-// end with the turn's final answer as its reply, read from its session's
-// chat history; an interrupted turn fails it; the capture waits while that
-// history settles; an explicit reply wins; the publishing window. v1 tasks
+// Results at the turn's end (designs/messages-and-tasks.md §8,
+// designs/task-results.md §1, the bridge's tests of §1.12), in the bridge:
+// a task completes at its turn's end with the turn's final answer as its
+// reply, read from its session's chat history; an interrupted turn fails
+// it; the capture waits while that history settles; an explicit reply
+// wins; the publishing window. v1 tasks
 // on the rig's session (a channel sender attached as its channel attaches
 // it), delegated ones with the phone, the fake agent ending each turn.
 // Included beside the delegated dispatch's, lifecycle's and recovery's tests,
@@ -103,7 +104,6 @@ async fn tr_v1_task_on(
         .unwrap()
         .save_work(&record)
         .unwrap();
-    assert!(record.is_task());
     let att = att.to_string();
     let (binding, _) = rig
         .bridge
@@ -513,32 +513,46 @@ fn a_reply_refused_in_a_silent_turn_leaves_no_reply() {
     });
 }
 
-/// §1.1: a message's agent recipient keeps today's lifecycle: its turn's
-/// end leaves it `awaiting_result`, no answer stored.
+/// designs/messages-and-tasks.md §8: a message's agent recipient follows
+/// the one rule: its turn's end completes it with the turn's last text as
+/// its one reply, nobody completing it from the sender's side; a silent
+/// turn completes it with no answer.
 #[test]
-fn a_message_task_keeps_awaiting_its_result() {
+fn a_message_tasks_turn_done_completes_it_with_its_final_answer() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let (publish, task) = phone_message(&rig, "TR_MESSAGE_TASK", None);
         as_phone(&mut rig, &phone, &publish).unwrap();
-        assert!(!stored_record(&rig, &task).is_task());
+        assert!(stored_record(&rig, &task).message.is_some(), "a message's");
         rig.until(|r| input(r).contains("TR_MESSAGE_TASK")).await;
         tr_finish(&rig, tr_text("a message's answer"));
-        let record = tr_state(&mut rig, &task, WorkState::AwaitingResult).await;
+        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::ANSWER_IS_THE_REPLY);
+        let row = tr_reply(&rig, &task).unwrap();
         assert_eq!(
-            record.status.detail,
-            "agent submission receipt reconciled; task completion requires an explicit result"
+            (row.state, row.reply.text.as_str(), row.reply.turn),
+            (ReplyState::Submitted, "a message's answer", true)
         );
-        assert!(tr_reply(&rig, &task).is_none());
+        assert_eq!(record.status.result, tr_naming(&task, Some(&row.digest)));
+        tr_reads(&rig, &record.status);
+        // A silent turn: completed, no answer.
+        let (publish, silent) = phone_message(&rig, "TR_MESSAGE_SILENT", None);
+        as_phone(&mut rig, &phone, &publish).unwrap();
+        rig.until(|r| input(r).contains("TR_MESSAGE_SILENT")).await;
+        tr_finish(&rig, tr_tool_only());
+        let record = tr_state(&mut rig, &silent, WorkState::Completed).await;
+        assert_eq!(record.status.detail, turn_end::WITHOUT_AN_ANSWER);
+        assert_eq!(record.status.result, tr_naming(&silent, None));
+        assert!(tr_reply(&rig, &silent).is_none());
     });
 }
 
 /// §1.4, §1.6, §1.8 for a delegated sender: the phone's task completes at
 /// its turn's end with its answer, `work_query` and `reply_query` read it
-/// (the naming snapshot's digest the reply's), `work_complete` of it is
-/// `request_id_reused`, and its reply is kept 30 days from its settling.
+/// (the naming snapshot's digest the reply's), and its reply is kept 30
+/// days from its settling.
 #[test]
 fn a_delegated_tasks_answer_is_read_with_reply_query_and_kept_30_days() {
     local_test(async |root| {
@@ -584,25 +598,6 @@ fn a_delegated_tasks_answer_is_read_with_reply_query_and_kept_30_days() {
         );
         assert_eq!(work.result, tr_naming(&task, Some(&read.digest)));
         tr_reads(&rig, &work);
-        // `work_complete` can't carry the naming result: every one is
-        // `request_id_reused`.
-        let complete = hw::Request::Complete {
-            v: 1,
-            id: id(),
-            host: host.clone(),
-            task_id: task.clone(),
-            result: hw::ContextSnapshot {
-                kind: hw::ContextKind::Memory,
-                id: "m".into(),
-                version: 1,
-                digest: hw::digest(b"done"),
-                text: "done".into(),
-            },
-        };
-        assert_eq!(
-            ask(&mut rig, complete).unwrap_err().code,
-            "request_id_reused"
-        );
         let kept: Option<u64> = rig
             .bridge
             .work
@@ -874,10 +869,12 @@ fn a_cut_answer_replacing_a_refused_reply_reads_the_cut_text() {
 }
 
 /// §1.5 for a v1 task: its sender reads it completed (`work_query`) and
-/// its answer (`reply_query`); `work_complete` can't carry the naming
-/// result, so every one of it is `request_id_reused`, never the status.
+/// its answer (`reply_query`). Nobody completes a task from the sender's
+/// side (designs/messages-and-tasks.md §8): a `work_complete` that reached
+/// the bridge (the channel refuses it first, as an unknown op) is
+/// `invalid_request`, nothing recorded.
 #[test]
-fn a_v1_tasks_work_complete_after_its_turn_is_request_id_reused() {
+fn a_v1_tasks_sender_reads_it_completed_and_work_complete_is_invalid() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let (task, phone) = tr_v1_phone_task(&mut rig, root, "TR_V1_PHONE").await;
@@ -921,7 +918,7 @@ fn a_v1_tasks_work_complete_after_its_turn_is_request_id_reused() {
         };
         assert_eq!(
             as_phone(&mut rig, &phone, &complete).unwrap_err().code,
-            "request_id_reused"
+            "invalid_request"
         );
         assert_eq!(stored_record(&rig, &task).status, record.status);
     });

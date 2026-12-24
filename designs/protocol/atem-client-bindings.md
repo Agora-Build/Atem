@@ -1952,8 +1952,8 @@ names no session: a `host_result` header with a `session` is refused. The
 shared core refuses the rest of what another host's reply never is: a
 `sender` that isn't a `host:<host_id>` principal the device list's grammar
 allows, `snapshots` `read_back` (its context is the replying host's own),
-a `closing` that isn't `complete` of its own task (an `answer`, none, or
-another task's), a `mark` or `screenshots`. Each is `Invalid` `malformed`. Vectors: `fixtures/host-work/framing-host-result-v1.json`. No
+a `closing` (a delivered result has no closing line: only a task's
+prompt has one, `answer`), a `mark` or `screenshots`. Each is `Invalid` `malformed`. Vectors: `fixtures/host-work/framing-host-result-v1.json`. No
 export changes: rendering stays vectors-only, and the four calls above
 ship as before.
 

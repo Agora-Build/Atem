@@ -896,13 +896,17 @@ fn an_cancel_follows_work_cancels_delegated_rule() {
     });
 }
 
-/// §3.5, `complete`: `work_complete`'s rule. The phone's task awaiting its
-/// result (its reply's context still publishing, task-results.md §1.5)
-/// completes with the snapshot; the same complete again changes nothing;
-/// another result is `request_id_reused` (a refusal row), the task as it
-/// was. A task not awaiting its result: nothing.
+/// Nobody completes a task from the sender's side
+/// (designs/messages-and-tasks.md §8): the phone's `complete`, sealed with
+/// the shared core and read through the native mailbox, is refused as a
+/// plaintext that doesn't read (`plaintext_malformed`: a refusal row under
+/// the object's evidence, claimed, reported to no one): no inbox row, no
+/// early stop, its task as it was, whether the task is here or not. A
+/// `complete` row an earlier build left in the inbox is refused at
+/// admission as a row that no longer reads (`malformed`), the task as it
+/// was.
 #[test]
-fn an_complete_follows_work_completes_rule() {
+fn an_a_complete_is_refused_as_a_plaintext_that_doesnt_read() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -912,54 +916,59 @@ fn an_complete_follows_work_completes_rule() {
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_COMPLETE", start + 3 * HOUR);
         run_awaiting(&mut rig, &task, "AN_COMPLETE", "the answer").await;
-        let done = NativePlain::Complete {
-            task_id: task.clone(),
-            result: ad_snapshot(),
-        };
-        an_inbox(&rig, &done, start + HOUR);
-        an_admit(&mut rig);
-        let r = stored_record(&rig, &task);
-        assert_eq!(
-            (r.status.state, r.status.detail.as_str()),
-            (
-                WorkState::Completed,
-                crate::runtime::host_work::RESULT_PUBLISHED
+        let before = stored_record(&rig, &task);
+        assert_eq!(before.status.state, WorkState::AwaitingResult);
+        let absent = uuid::Uuid::new_v4().to_string();
+        let objects: Vec<Value> = [&task, &absent]
+            .into_iter()
+            .map(|id| {
+                let done = NativePlain::Complete {
+                    task_id: id.clone(),
+                    result: ad_snapshot(),
+                };
+                an_sealed(&rig, &host, &done, start - 1_000, start + HOUR)
+            })
+            .collect();
+        nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
+        for object in &objects {
+            let (syncs, _) = mb_out(&mut rig);
+            mb_receive(
+                &mut rig,
+                &mb_page(&syncs[0], 2, std::slice::from_ref(object)),
+            );
+        }
+        assert_eq!(nm_store(&rig).inbox, 0, "no inbox row");
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        for object in &objects {
+            let evidence = atem_client::host_mail::object_hash(
+                &atem_client::host_mail::parse_native_object(object.to_string().as_bytes())
+                    .unwrap(),
             )
-        );
-        assert_eq!(r.status.result, Some(ad_snapshot()));
-        let again = an_inbox(&rig, &done, start + HOUR);
+            .to_hex();
+            assert_eq!(
+                crate::runtime::delegated::native_mail_store::refusal_of(db, &evidence)
+                    .unwrap()
+                    .as_deref(),
+                Some("plaintext_malformed")
+            );
+        }
         an_admit(&mut rig);
-        assert_eq!(an_refusal(&rig, &again), None);
-        let mut other = ad_snapshot();
-        other.text = "another".into();
-        other.digest = hw::digest(b"another");
-        let other = an_inbox(
+        assert!(an_stops(&rig).is_empty(), "no early stop");
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
+        // A row an earlier build wrote.
+        let old = an_inbox(
             &rig,
             &NativePlain::Complete {
                 task_id: task.clone(),
-                result: other,
-            },
-            start + HOUR,
-        );
-        an_admit(&mut rig);
-        assert_eq!(
-            an_refusal(&rig, &other).as_deref(),
-            Some("request_id_reused")
-        );
-        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&r));
-        // Not awaiting its result.
-        let queued = phone_task(&mut rig, &phone, "AN_COMPLETE_Q", start + 3 * HOUR);
-        let before = stored_record(&rig, &queued).status;
-        an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: queued.clone(),
                 result: ad_snapshot(),
             },
             start + HOUR,
         );
         an_admit(&mut rig);
-        assert_eq!(stored_record(&rig, &queued).status, before);
+        assert_eq!(an_inbox_rows(&rig), 0);
+        assert_eq!(an_refusal(&rig, &old).as_deref(), Some("malformed"));
+        assert!(an_stops(&rig).is_empty());
+        assert_eq!(an_json(&stored_record(&rig, &task)), an_json(&before));
     });
 }
 
@@ -1215,8 +1224,8 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
 /// §3.5's early stops: a stop whose task isn't here yet is kept, bound to
 /// its sender. The task's admission from the mailbox takes it in its own
 /// transaction: a `cancel` cancels it; an `interrupt` (with or without
-/// rollback) or a `complete` finds it neither running nor awaiting its
-/// result, so the task is queued as it came. A channel `work_enqueue` of
+/// rollback) finds it not running, so the task is queued as it came. A
+/// channel `work_enqueue` of
 /// the task by the same native takes it too (item 7's reading): the reply
 /// says `cancelled`. Another native's stop of that task id changes nothing
 /// of the phone's task and stays its own.
@@ -1255,21 +1264,13 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
             (WorkState::Cancelled, CANCELLED_BEFORE_SUBMISSION)
         );
         assert!(an_stops(&rig).is_empty());
-        // An interrupt and a complete: taken, nothing changed.
+        // An interrupt: taken, nothing changed.
         let (plain, _) = an_task(&rig, "AN_EARLY_OTHERS", start + HOUR);
         let task = plain.task_id().to_owned();
         let rb = rollback_id();
         an_inbox(&rig, &an_interrupt(&task, Some(&rb)), start + HOUR);
-        an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: task.clone(),
-                result: ad_snapshot(),
-            },
-            start + HOUR,
-        );
         an_admit(&mut rig);
-        assert_eq!(an_stops(&rig).len(), 2);
+        assert_eq!(an_stops(&rig).len(), 1);
         an_inbox(&rig, &plain, start + HOUR);
         an_admit(&mut rig);
         assert_eq!(stored_record(&rig, &task).status.state, WorkState::Queued);
@@ -1768,12 +1769,9 @@ fn an_dedup_comes_before_the_standing() {
 
 /// §3.8 (review M7): the stops are one across transports too. A channel
 /// `work_interrupt` with `rollback`, then its mailbox copy: one rollback
-/// task, one Esc; the mailbox's first, then the channel's: the same. A
-/// channel `work_complete`, then its mailbox copy: nothing more (no
-/// refusal row, the record as it was); the mailbox's first, then the
-/// channel's: the task's status.
+/// task, one Esc; the mailbox's first, then the channel's: the same.
 #[test]
-fn an_interrupt_and_complete_are_one_across_transports() {
+fn an_interrupt_is_one_across_transports() {
     use atem_client::session::framing;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -1820,42 +1818,6 @@ fn an_interrupt_and_complete_are_one_across_transports() {
         complete(&mut rig, &rb2).await;
         settle(&mut rig).await;
         assert_eq!(escs(&rig), 2);
-        // The channel's complete first.
-        let three = phone_task(&mut rig, &phone, "AN_X_THREE", start + 3 * HOUR);
-        run_awaiting(&mut rig, &three, "AN_X_THREE", "answer three").await;
-        let done = status(ask(&mut rig, &phone, Q::Complete(&three, "AN_X_RESULT")));
-        assert_eq!(done.state, WorkState::Completed);
-        let snapshot = done.result.clone().unwrap();
-        let before = stored_record(&rig, &three);
-        let copy = an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: three.clone(),
-                result: snapshot.clone(),
-            },
-            start + HOUR,
-        );
-        an_admit(&mut rig);
-        assert_eq!(an_refusal(&rig, &copy), None);
-        assert_eq!(an_json(&stored_record(&rig, &three)), an_json(&before));
-        // The mailbox's first.
-        let four = phone_task(&mut rig, &phone, "AN_X_FOUR", start + 3 * HOUR);
-        run_awaiting(&mut rig, &four, "AN_X_FOUR", "answer four").await;
-        an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: four.clone(),
-                result: snapshot,
-            },
-            start + HOUR,
-        );
-        an_admit(&mut rig);
-        let completed = stored_record(&rig, &four).status;
-        assert_eq!(completed.state, WorkState::Completed);
-        assert_eq!(
-            status(ask(&mut rig, &phone, Q::Complete(&four, "AN_X_RESULT"))),
-            completed
-        );
     });
 }
 
@@ -2103,8 +2065,9 @@ fn an_reconciling_interrupt(expire: bool) {
 /// Review M5: a mailbox stop finds an `outcome_unknown` task as the
 /// channel's ops would, reconciled from its receipt first: a task recorded
 /// `outcome_unknown` whose turn's receipt shows it ended, its reply's
-/// context still publishing (so it awaits its result), completes with the
-/// mailbox's `complete`.
+/// context still publishing (so it awaits its result), is written
+/// `awaiting_result` by the mailbox's `cancel`, which doesn't reach it (it
+/// started).
 #[test]
 fn an_a_stop_reconciles_an_outcome_unknown_task_first() {
     local_test(async |root| {
@@ -2126,19 +2089,12 @@ fn an_a_stop_reconciles_an_outcome_unknown_task_first() {
             .unwrap()
             .save_work(&r)
             .unwrap();
-        an_inbox(
-            &rig,
-            &NativePlain::Complete {
-                task_id: task.clone(),
-                result: ad_snapshot(),
-            },
-            start + HOUR,
-        );
+        an_inbox(&rig, &an_cancel(&task), start + HOUR);
         an_admit(&mut rig);
-        let done = stored_record(&rig, &task).status;
+        assert_eq!(an_inbox_rows(&rig), 0);
         assert_eq!(
-            (done.state, done.result),
-            (WorkState::Completed, Some(ad_snapshot()))
+            stored_record(&rig, &task).status.state,
+            WorkState::AwaitingResult
         );
     });
 }

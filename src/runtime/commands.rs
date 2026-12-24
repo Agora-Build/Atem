@@ -91,7 +91,6 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 vault,
             },
         },
-        MessageCommands::Complete { task_id } => ClientMsg::MessageComplete { task_id },
         MessageCommands::Status { id } => ClientMsg::MessageStatus { message_id: id },
         MessageCommands::Cancel { task_id } => ClientMsg::MessageCancel { task_id },
         MessageCommands::Directory { selector } => ClientMsg::MessageDirectory { selector },
@@ -101,7 +100,6 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     let response = reply(&mut client, op, |m| match m {
         RuntimeMsg::MessageSent { .. }
         | RuntimeMsg::MessageReplied { .. }
-        | RuntimeMsg::MessageCompleted { .. }
         | RuntimeMsg::MessageStatus { .. }
         | RuntimeMsg::MessageCancelled { .. }
         | RuntimeMsg::MessageDirectory { .. } => Some(m),
@@ -134,13 +132,9 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
                 "{task_id}: reply refused: {detail}; send a corrected reply (result {result_id})"
             ),
         },
-        RuntimeMsg::MessageCompleted { task_id, remote } => match remote {
-            None => println!("{task_id}: completed"),
-            Some(stop) => println!("{task_id}: {}", stop_said("complete", &stop)),
-        },
         RuntimeMsg::MessageCancelled { task_id, remote } => match remote {
             None => println!("{task_id}: cancelled"),
-            Some(stop) => println!("{task_id}: {}", stop_said("cancel", &stop)),
+            Some(stop) => println!("{task_id}: {}", cancel_said(&stop)),
         },
         RuntimeMsg::MessageDirectory { rows } => {
             for row in rows {
@@ -334,29 +328,19 @@ fn status_lines(messages: Vec<super::collab::MessageView>) -> Result<Vec<String>
     Ok(lines)
 }
 
-/// What `atem message cancel` or `complete` (`kind`) of a task on another
-/// host says became of it: never "sent" when nothing was.
-fn stop_said(kind: &str, stop: &super::protocol::RemoteStop) -> String {
+/// What `atem message cancel` of a task on another host says became of
+/// it: never "sent" when nothing was.
+fn cancel_said(stop: &super::protocol::RemoteStop) -> String {
     use super::protocol::StopOutcome;
     let host = &stop.host;
     match stop.outcome {
         StopOutcome::Sent => {
-            format!("{kind} sent to host {host}; `atem message status` shows its effect")
-        }
-        StopOutcome::Queued => {
-            format!("{kind} queued: it goes to host {host} once the task awaits its result there")
+            format!("cancel sent to host {host}; `atem message status` shows its effect")
         }
         StopOutcome::Pending => {
-            format!("an earlier {kind} for it is still on its way to host {host}; nothing new sent")
+            format!("an earlier cancel for it is still on its way to host {host}; nothing new sent")
         }
-        StopOutcome::Done => {
-            let done = if kind == "cancel" {
-                "cancelled"
-            } else {
-                "completed"
-            };
-            format!("already {done} on host {host}; nothing sent")
-        }
+        StopOutcome::Done => format!("already cancelled on host {host}; nothing sent"),
     }
 }
 
@@ -600,8 +584,8 @@ mod tests {
                     tasks: vec![
                         task(
                             "t-1",
-                            "awaiting_result",
-                            "reply submitted",
+                            "completed",
+                            "turn done; its final answer is the reply",
                             Some(RemoteReplyView {
                                 result_id: "res-1".into(),
                                 text: "done there".into(),
@@ -613,8 +597,8 @@ mod tests {
                         ),
                         task(
                             "t-2",
-                            "awaiting_result",
-                            "reply submitted",
+                            "completed",
+                            "turn done; its final answer is the reply",
                             Some(RemoteReplyView {
                                 result_id: "res-2".into(),
                                 text: String::new(),
@@ -624,23 +608,15 @@ mod tests {
                                 delivery: "result not delivered: sender revoked".into(),
                             }),
                         ),
-                        // The stops this host sent for a task there.
+                        // The cancel this host sent for a task there.
                         RemoteTaskView {
-                            stops: vec![
-                                RemoteStopView {
-                                    kind: "cancel".into(),
-                                    state: "refused".into(),
-                                    code: Some("busy".into()),
-                                    detail: "refused by the host (busy)".into(),
-                                },
-                                RemoteStopView {
-                                    kind: "complete".into(),
-                                    state: "sent".into(),
-                                    code: None,
-                                    detail: "stored in the host's mailbox".into(),
-                                },
-                            ],
-                            ..task("t-3", "awaiting_result", "turn ended", None)
+                            stops: vec![RemoteStopView {
+                                kind: "cancel".into(),
+                                state: "refused".into(),
+                                code: Some("busy".into()),
+                                detail: "refused by the host (busy)".into(),
+                            }],
+                            ..task("t-3", "submitted", "in its turn", None)
                         },
                     ],
                 },
@@ -670,15 +646,14 @@ mod tests {
                 "  host host-b  ready  waiting for the Station to announce this host's mailbox",
                 "    status pending",
                 "  host host-c  accepted  accepted by the host",
-                "    t-1  awaiting_result  reply submitted",
+                "    t-1  completed  turn done; its final answer is the reply",
                 "      reply res-1: done there",
                 "      delivered",
-                "    t-2  awaiting_result  reply submitted",
+                "    t-2  completed  turn done; its final answer is the reply",
                 "      reply res-2: (text no longer kept)",
                 "      result not delivered: sender revoked",
-                "    t-3  awaiting_result  turn ended",
+                "    t-3  submitted  in its turn",
                 "      cancel  refused (busy)  refused by the host (busy)",
-                "      complete  sent  stored in the host's mailbox",
                 "  host host-d  accepted  accepted by the host",
                 "    recipient r-1  no_match",
                 "  host host-e  refused (forbidden)  refused by the host (forbidden)",
@@ -686,38 +661,27 @@ mod tests {
         );
     }
 
-    /// Review L4: `atem message cancel` and `complete` of a task on another
-    /// host say what became of the stop, never "sent" when nothing was.
+    /// Review L4: `atem message cancel` of a task on another host says
+    /// what became of the cancel, never "sent" when nothing was.
     #[test]
-    fn a_stop_of_a_task_on_another_host_says_what_became_of_it() {
+    fn a_cancel_of_a_task_on_another_host_says_what_became_of_it() {
         use super::super::protocol::{RemoteStop, StopOutcome};
-        let said = |kind, outcome| {
-            stop_said(
-                kind,
-                &RemoteStop {
-                    host: "host-b".into(),
-                    outcome,
-                },
-            )
+        let said = |outcome| {
+            cancel_said(&RemoteStop {
+                host: "host-b".into(),
+                outcome,
+            })
         };
         assert_eq!(
-            said("complete", StopOutcome::Sent),
-            "complete sent to host host-b; `atem message status` shows its effect"
+            said(StopOutcome::Sent),
+            "cancel sent to host host-b; `atem message status` shows its effect"
         );
         assert_eq!(
-            said("complete", StopOutcome::Queued),
-            "complete queued: it goes to host host-b once the task awaits its result there"
-        );
-        assert_eq!(
-            said("cancel", StopOutcome::Pending),
+            said(StopOutcome::Pending),
             "an earlier cancel for it is still on its way to host host-b; nothing new sent"
         );
         assert_eq!(
-            said("complete", StopOutcome::Done),
-            "already completed on host host-b; nothing sent"
-        );
-        assert_eq!(
-            said("cancel", StopOutcome::Done),
+            said(StopOutcome::Done),
             "already cancelled on host host-b; nothing sent"
         );
     }

@@ -164,10 +164,7 @@ before an older build runs on it.
 - **Best effort.** The agent undoes its own work, so the result is what the
   agent reports, not a guarantee. Atem makes no claim about the workspace.
 - **The interrupted task's status doesn't change.** An owner's rollback of
-  another sender's task leaves that task as it is: a task still awaiting its
-  result (a message's task, which keeps explicit completion under
-  task-results.md) may still be completed by its sender, completing work
-  the agent undid.
+  another sender's task leaves that task as it is.
 - **A done task whose session has ended.** The rollback task faces what a
   `work_enqueue` to that session faces: the request is refused (`forbidden`)
   when the host no longer has the session at that process generation, else

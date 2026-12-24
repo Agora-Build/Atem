@@ -159,8 +159,8 @@ mod vectors {
     /// `framing-host-result-v1.json`). What it refuses is `Invalid`
     /// `malformed`: a host result naming a session, and anything the core
     /// refuses; for a host result, a sender that isn't a host principal, a
-    /// context read back, a last line that doesn't complete its own task, a
-    /// mark or a screenshot (`HostResultProblem`).
+    /// context read back, a closing line, a mark or a screenshot
+    /// (`HostResultProblem`).
     #[cfg_attr(feature = "uniffi", uniffi::export)]
     pub fn framing_render_for_vectors(input_json: String, tag_bits: u64) -> Result<String> {
         let input = strict(&input_json)?;
@@ -223,10 +223,7 @@ mod vectors {
                 "answer" => Ok(Closing::Answer {
                     task_id: string(c, "task_id")?,
                 }),
-                "complete" => Ok(Closing::Complete {
-                    task_id: string(c, "task_id")?,
-                }),
-                _ => Err(bad("closing kind is answer or complete")),
+                _ => Err(bad("closing kind is answer")),
             })
             .transpose()?;
         let snapshots = match string(&input, "snapshots")? {

@@ -79,16 +79,16 @@
 //! - **The gate's mailbox part** (design II.5; [`MailboxClient::open`]):
 //!   the link up, a mailbox announced on this generation and read up to its
 //!   head (the furthest position read: a rewind's re-read closes nothing on
-//!   its own), no refusal, fault or reset waiting, and no request, cancel
-//!   or complete left on the Station, or waiting in the store, for want of
+//!   its own), no refusal, fault or reset waiting, and no envelope
+//!   left on the Station, or waiting in the store, for want of
 //!   room ([`Observed::waiting_for_room`]): until then nobody can say whose
 //!   objects wait, so every host sender waits. Objects waiting for a newer
 //!   sender generation don't hold it (ruling R39: design II.5 exempts only
 //!   those), nor do results, kept or left on the Station (ruling R35: they
 //!   start no work, and a flood of them must not hold task admission). Only
 //!   host senders wait for it.
-//! - **The inbox's senders** ([`MailboxClient::undecided`]): a request,
-//!   cancel or complete committed with the cursor and not yet admitted
+//! - **The inbox's senders** ([`MailboxClient::undecided`]): a request
+//!   or cancel committed with the cursor and not yet admitted
 //!   holds its own sender's task starts only, never another sender's
 //!   (final readings item 6's proviso, #120 comment 7028723996), read from
 //!   the store's rows each time it is observed, so a restart, or a store
@@ -125,7 +125,7 @@ use std::collections::VecDeque;
 pub struct Observed {
     pub identity: HostIdentity,
     pub cursor: Option<(String, u64)>,
-    /// The inbox rows waiting for admission (a request, cancel or complete
+    /// The inbox rows waiting for admission (a request or cancel
     /// committed with the cursor, not yet decided; held ones included).
     pub inbox: u64,
     /// The dones owed to the cursor's mailbox (positions, the first 64),
@@ -135,7 +135,7 @@ pub struct Observed {
     /// An object was left on the Station for want of room (ruling R31):
     /// not committed yet.
     pub skipped: bool,
-    /// One of them is a request, cancel or complete, not read again since:
+    /// One of them is an envelope, not read again since:
     /// the gate's mailbox part stays closed (ruling R35: a result left there
     /// holds no gate).
     pub skipped_inbox: bool,
@@ -1030,7 +1030,7 @@ impl MailboxClient {
                 announced.head
             ));
         }
-        // Only a request, cancel or complete left on the Station holds it
+        // Only an envelope left on the Station holds it
         // (ruling R35): a result starts no work.
         if observed.skipped_inbox {
             return Some(

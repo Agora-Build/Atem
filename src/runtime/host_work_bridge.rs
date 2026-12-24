@@ -49,10 +49,12 @@ use crate::runtime::delegated::details::AUTHORITY_CHANGED;
 /// (evicted or lost): its outcome can't be known any more.
 const RECEIPT_GONE: &str = "receipt no longer available";
 
-// A turn that ended interrupted (its prompt receipt completed with the
-// outcome `interrupted`): a message's task awaits its result like any
-// other; a task fails with it (designs/task-results.md §1.4).
-use crate::runtime::turn_results::{self as turn_end, TURN_INTERRUPTED};
+// A task's exact details as its turn ends; a turn that ended interrupted
+// (its prompt receipt completed with the outcome `interrupted`) fails its
+// task (designs/task-results.md §1.4).
+use crate::runtime::turn_results as turn_end;
+#[cfg(test)]
+use crate::runtime::turn_results::TURN_INTERRUPTED;
 
 /// A task completed at its turn's end (designs/task-results.md §1.4,
 /// [`HostBridge::reconcile_at`]): its record goes with its answer, the
@@ -2655,8 +2657,7 @@ impl HostBridge {
             }
             Request::WorkQuery { task_id, .. }
             | Request::ReplyQuery { task_id, .. }
-            | Request::Cancel { task_id, .. }
-            | Request::Complete { task_id, .. } => {
+            | Request::Cancel { task_id, .. } => {
                 // A UUID v5 names a host sender's selector task, the
                 // owner's alone (its status and, a read, its reply), or is
                 // a missing task (§11.2, §11.5).
@@ -2685,9 +2686,7 @@ impl HostBridge {
                         let caller = self
                             .delegated_caller(&a, &r, adm)
                             .map_err(|refused| refused.code())?;
-                        if caller == Caller::Owner
-                            && matches!(req, Request::Cancel { .. } | Request::Complete { .. })
-                        {
+                        if caller == Caller::Owner && matches!(req, Request::Cancel { .. }) {
                             return Err("forbidden".into());
                         }
                     }
@@ -2755,20 +2754,6 @@ impl HostBridge {
                         r.status.state = WorkState::Cancelled;
                         r.status.detail = "cancelled before submission".into();
                     }
-                    Request::Complete { result, .. } => {
-                        if r.status.state == WorkState::Completed {
-                            if r.status.result.as_ref() != Some(result) {
-                                return Err("request_id_reused".into());
-                            }
-                        } else {
-                            if r.status.state != WorkState::AwaitingResult {
-                                return Err("busy".into());
-                            }
-                            r.status.state = WorkState::Completed;
-                            r.status.result = Some(result.clone());
-                            r.status.detail = crate::runtime::host_work::RESULT_PUBLISHED.into();
-                        }
-                    }
                     _ => return Ok(ResultBody::Work { work: r.status }),
                 }
                 store
@@ -2776,6 +2761,12 @@ impl HostBridge {
                     .map_err(crate::runtime::store_busy::store_busy("save work"))?;
                 Ok(ResultBody::Work { work: r.status })
             }
+            // Nobody completes a task from the sender's side
+            // (designs/messages-and-tasks.md §8). The channel answers
+            // `work_complete` as a request the core can't read
+            // (`invalid_request`) and queues nothing; one that got here
+            // anyway gets the same, nothing recorded.
+            Request::Complete { .. } => Err("invalid_request".into()),
             // `host.alerts`' op (design I.4.6, §11.3): the unresolved
             // alerts, for native members holding `control`.
             // The welcome never lists `host.alerts`: the channel refused it.
@@ -3339,13 +3330,14 @@ impl HostBridge {
                 // gone: the task fails, whatever its turn's answer or its
                 // explicit reply (a task completes at its turn's end, or by
                 // its reply after an unknown outcome). A turn that runs is
-                // left to its end, never interrupted.
+                // left to its end, never interrupted. A result delivery is
+                // no task: its turn's end settles it.
                 let turn_ended = receipt
                     .as_ref()
                     .is_some_and(|rc| rc.state == wire::ReceiptState::Completed);
                 let ended = self.reconcile_receipt(&mut r, receipt, Some(&*cx.sessions))?;
-                let task_ended =
-                    r.is_task() && (turn_ended || r.status.state == WorkState::Completed);
+                let task_ended = (turn_ended || r.status.state == WorkState::Completed)
+                    && self.delivered_result(&r)?.is_none();
                 if (task_ended
                     || matches!(
                         r.status.state,
@@ -3749,32 +3741,19 @@ impl HostBridge {
             ReceiptState::Rejected => WorkState::Failed,
             ReceiptState::OutcomeUnknown => WorkState::OutcomeUnknown,
         };
-        // A task completes at its turn's end (designs/task-results.md
-        // §1.4); a message's task and the runtime's own wait for an
-        // explicit result.
-        if r.is_task() && receipt.state == ReceiptState::Completed {
+        if receipt.state == ReceiptState::Completed {
+            // A result delivery (a local reply's, or another host's: design
+            // II.4.4) is no task with an answer: its turn's end settles
+            // it, nothing captured, nothing sent back.
+            if let Some(result) = self.delivered_result(r)? {
+                r.status.state = WorkState::Completed;
+                r.status.result = Some(result);
+                r.status.detail = "explicit result delivered to the originating agent".into();
+                return Ok(None);
+            }
+            // Every task completes at its turn's end
+            // (designs/messages-and-tasks.md §8).
             return self.task_turn_end(r, &receipt, sessions);
-        }
-        if receipt.state == ReceiptState::Completed
-            && let Ok(Some((_, result))) = self.collab_result_delivery(r)
-        {
-            r.status.state = WorkState::Completed;
-            r.status.result = Some(result.snapshot());
-            r.status.detail = "explicit result delivered to the originating agent".into();
-            return Ok(None);
-        }
-        // Another host's reply delivered (design II.4.4): the same.
-        if receipt.state == ReceiptState::Completed
-            && let Some(store) = self.work.store.as_ref()
-            && let Ok(Some((task_id, host_id, reply))) =
-                crate::runtime::delegated::results_back::delivery_of(&store.db, &r.task.task_id)
-        {
-            r.status.state = WorkState::Completed;
-            r.status.result = Some(crate::runtime::delegated::results_back::snapshot(
-                &task_id, &host_id, &reply,
-            ));
-            r.status.detail = "explicit result delivered to the originating agent".into();
-            return Ok(None);
         }
         // A rejected receipt says why (`control revoked`, `host trust
         // changed`, `session closed`, …).
@@ -3806,20 +3785,11 @@ impl HostBridge {
             self.collab_early_end(r)?;
             return Ok(None);
         }
-        let interrupted = turn_interrupted(&receipt);
         r.status.detail = if r.status.state == WorkState::Submitted && r.turn_id.is_some() {
             collab_bridge::IN_TURN
-        } else if interrupted && self.interrupted_at_deadline(r, &receipt)? {
-            // Design I.4.4: the deadline's intent interrupted it.
-            details::INTERRUPTED_AT_DEADLINE
-        } else if interrupted {
-            TURN_INTERRUPTED
-        } else if r.is_task() {
-            // A task needs no explicit result (its turn's end completes it):
-            // its turn not yet known, or its outcome no longer known.
-            "agent submission receipt reconciled"
         } else {
-            "agent submission receipt reconciled; task completion requires an explicit result"
+            // Its turn not yet known, or its outcome no longer known.
+            "agent submission receipt reconciled"
         }
         .into();
         if let Some(reply) = self.collab_reply_of(&r.task.task_id) {
@@ -3829,8 +3799,29 @@ impl HostBridge {
         Ok(None)
     }
 
+    /// The reply a result delivery carries, as its result, when `r` is one
+    /// (a local reply's, `collab::Frame::Result`, or another host's,
+    /// `Frame::HostResult`): only `local`'s tasks are.
+    fn delivered_result(&self, r: &WorkRecord) -> anyhow::Result<Option<hw::ContextSnapshot>> {
+        use crate::runtime::delegated::results_back;
+        if r.principal != "local" {
+            return Ok(None);
+        }
+        let Some(store) = self.work.store.as_ref() else {
+            return Ok(None);
+        };
+        if let Some(row) =
+            crate::runtime::collab::results::delivered_by(&store.db, &r.task.task_id)?
+        {
+            return Ok(Some(row.snapshot()));
+        }
+        Ok(results_back::delivery_of(&store.db, &r.task.task_id)?
+            .map(|(task_id, host_id, reply)| results_back::snapshot(&task_id, &host_id, &reply)))
+    }
+
     /// A task's turn ended, its prompt's receipt `completed`
-    /// (designs/task-results.md §1.4): interrupted, it fails `turn
+    /// (designs/messages-and-tasks.md §8, designs/task-results.md §1.4),
+    /// whoever sent it: interrupted, it fails `turn
     /// interrupted`, or expires `interrupted at deadline` when the
     /// deadline's interrupt ended it; done, its explicit reply is its
     /// result once submitted (`awaiting_result` while its context
@@ -3997,13 +3988,6 @@ impl HostBridge {
                 .as_ref()
                 .is_none_or(|result| result.turn_id == turn)
         }))
-    }
-
-    /// The task's prompt turn ended interrupted (its receipt's journaled
-    /// outcome).
-    pub(super) fn work_interrupted(&self, r: &WorkRecord) -> bool {
-        self.task_receipt(r)
-            .is_some_and(|receipt| turn_interrupted(&receipt))
     }
 
     /// Why a task accepted under `a` can no longer go on at wall time
@@ -4838,7 +4822,7 @@ principals = ["local"]
             .await;
             rig.publish(&message); // immutable retry, never a second submission
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
                 .await;
             let work = rig.work(&message);
             assert_eq!(
@@ -5051,8 +5035,8 @@ principals = ["local"]
 
     /// Spec section 10, "Storage": a grant or result is written when its
     /// state changes, never on a pass where nothing did. "Ending early": a
-    /// sender that is gone cancels nothing: its task keeps awaiting its
-    /// result, its detail written once.
+    /// sender that is gone cancels nothing: its completed task is as it
+    /// was, its reply kept.
     #[test]
     fn grants_are_written_on_change_only_and_a_gone_sender_keeps_its_task() {
         local_test(async |root| {
@@ -5065,7 +5049,7 @@ principals = ["local"]
             rig.until(|r| r.work(&message).turn_id.is_some()).await;
             assert_eq!(reply(&mut rig, &task, "done", &[]).map(|_| ()), Ok(()));
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
                 .await;
             idle(&mut rig, 300).await;
             let (grants, results) = (writes(&rig, "return_grants"), writes(&rig, "results"));
@@ -5074,33 +5058,36 @@ principals = ["local"]
             idle(&mut rig, 800).await;
             assert_eq!(writes(&rig, "return_grants"), grants);
             assert_eq!(writes(&rig, "results"), results);
-            assert_eq!(rig.work(&message).status.state, WorkState::AwaitingResult);
+            let done = rig.work(&message).status;
+            assert_eq!(
+                (done.state, done.detail.as_str()),
+                (
+                    WorkState::Completed,
+                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
+                )
+            );
 
-            // The sending process ends: the grant ends once, and the task
-            // keeps awaiting its result, its detail written once.
+            // The sending process ends: the grant ends once, and the
+            // completed task is as it was, nothing of it written.
             let tasks = writes(&rig, "work");
             rig.sessions[&rig.sid].stop().unwrap();
-            rig.until(|r| r.work(&message).status.detail == collab_bridge::SENDER_GONE)
-                .await;
-            assert_eq!(rig.work(&message).status.state, WorkState::AwaitingResult);
+            let grant_state = |r: &LocalRig| -> String {
+                let store = r.bridge.work.store.as_ref().unwrap();
+                store
+                    .db
+                    .query_row(
+                        "SELECT state FROM return_grants WHERE task_id=?1",
+                        [&task],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            rig.until(|r| grant_state(r) == "ended").await;
             idle(&mut rig, 500).await;
             assert_eq!(writes(&rig, "return_grants"), grants + 1);
             assert_eq!(writes(&rig, "results"), results);
-            assert_eq!(writes(&rig, "work"), tasks + 1);
-            let state: String = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT state FROM return_grants WHERE task_id=?1",
-                    [&task],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(state, "ended");
+            assert_eq!(writes(&rig, "work"), tasks);
+            assert_eq!(rig.work(&message).status, done);
         });
     }
 
@@ -5275,15 +5262,16 @@ principals = ["local"]
         });
     }
 
-    /// Two local tasks of the rig's session: one awaiting its result under
-    /// a return grant, one blocked behind a remote controller's lease.
-    async fn awaiting_and_blocked(rig: &mut LocalRig) -> (Message, Message) {
+    /// Two local tasks of the rig's session: one completed at its turn's
+    /// end under a return grant, one blocked behind a remote controller's
+    /// lease.
+    async fn completed_and_blocked(rig: &mut LocalRig) -> (Message, Message) {
         let done = rig.message();
         rig.publish(&done);
         grant(rig, &done);
         rig.until(|r| r.work(&done).turn_id.is_some()).await;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&done).status.state == WorkState::AwaitingResult)
+        rig.until(|r| r.work(&done).status.state == WorkState::Completed)
             .await;
         let att = controller(rig);
         let queued = rig.message();
@@ -5309,16 +5297,16 @@ principals = ["local"]
 
     /// A device-list write fault (§R9.3) holds the list, fences every
     /// remote principal and `local` in memory, and halts the session
-    /// journal: `local`'s tasks that are not in a turn fail ("sender's
-    /// authority changed"), never "sender gone", the one awaiting its result
-    /// with its return grant ended.
+    /// journal: `local`'s unsettled tasks that are not in a turn fail
+    /// ("sender's authority changed"); a completed one is as it was.
     #[test]
     fn a_device_list_fault_fails_local_tasks() {
         use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let (done, queued) = awaiting_and_blocked(&mut rig).await;
+            let (done, queued) = completed_and_blocked(&mut rig).await;
+            let completed = rig.work(&done).status;
             // The list as a write fault leaves it: its fault record, so it
             // opens held.
             let pairing = crate::paths::ProfilePaths::in_dir(root).pairing;
@@ -5350,28 +5338,16 @@ principals = ["local"]
                     sessions: &mut rig.sessions,
                 },
             );
-            for message in [&done, &queued] {
-                rig.until(|r| r.work(message).status.state == WorkState::Failed)
-                    .await;
-                assert_eq!(
-                    rig.work(message).status.detail,
-                    "sender's authority changed"
-                );
-            }
-            let grant: String = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT state FROM return_grants WHERE task_id=?1",
-                    [&done.recipients[0].recipient_id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(grant, "ended");
+            rig.until(|r| r.work(&queued).status.state == WorkState::Failed)
+                .await;
+            assert_eq!(
+                rig.work(&queued).status.detail,
+                "sender's authority changed"
+            );
+            // The completed one is as it was (local work is paused while
+            // the list is held: its return grant is looked at no more).
+            idle(&mut rig, 300).await;
+            assert_eq!(rig.work(&done).status, completed);
         });
     }
 
@@ -5384,7 +5360,7 @@ principals = ["local"]
     fn a_halted_session_journal_pauses_local_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let (done, queued) = awaiting_and_blocked(&mut rig).await;
+            let (done, queued) = completed_and_blocked(&mut rig).await;
             let accepted = rig.work(&queued).control_gen;
             rig.bridge.host.journal_mut().fail_append_of(1, false);
             let effects = rig.bridge.host.fence_principal("service:other", 0);
@@ -5402,7 +5378,7 @@ principals = ["local"]
                 accepted,
                 "fenced in memory"
             );
-            assert_eq!(rig.work(&done).status.state, WorkState::AwaitingResult);
+            assert_eq!(rig.work(&done).status.state, WorkState::Completed);
             assert!(!rig.work(&queued).status.state.terminal());
             // The durable control state, read as the restart reads it.
             let text = std::fs::read_to_string(root.join("runtime/journal/principals")).unwrap();
@@ -5500,8 +5476,8 @@ principals = ["local"]
 
     /// A send accepted while its context was still publishing goes on when
     /// its session ends meanwhile: its tasks are made and run, with their
-    /// return grants ended from the start, and the task then awaits its
-    /// result (the reply kept, never delivered).
+    /// return grants ended from the start, and the task completes at its
+    /// turn's end (its answer kept, never delivered).
     #[test]
     fn a_context_send_whose_session_ended_still_makes_its_tasks() {
         use crate::runtime::collab::Publication;
@@ -5577,10 +5553,22 @@ principals = ["local"]
             })
             .await;
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| stored(r, &id).state == WorkState::AwaitingResult)
+            rig.until(|r| stored(r, &id).state == WorkState::Completed)
                 .await;
-            rig.until(|r| stored(r, &id).detail == collab_bridge::SENDER_GONE)
-                .await;
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let answer = crate::runtime::collab::results::load(&store.db, &id)
+                .unwrap()
+                .expect("its turn's answer");
+            assert_eq!(
+                answer.state,
+                crate::runtime::collab::results::ReplyState::Submitted
+            );
+            idle(&mut rig, 300).await;
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let answer = crate::runtime::collab::results::load(&store.db, &id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(answer.work_id, None, "kept, never delivered");
         });
     }
 
@@ -6928,7 +6916,7 @@ principals = ["local"]
                     task_id: task.task_id.clone(),
                     receipt_id: uuid::Uuid::new_v4().to_string(),
                     state: WorkState::AwaitingResult,
-                    detail: "agent submission receipt reconciled; task completion requires an explicit result".into(),
+                    detail: "reply received; publishing its context".into(),
                     result: None,
                     resolved: None,
                 },
@@ -7233,11 +7221,8 @@ principals = ["local"]
             let task = message.recipients[0].recipient_id.clone();
             let first = reply(&mut rig, &task, "the answer", &[]).unwrap();
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
                 .await;
-            rig.bridge
-                .collab_complete(None, &task, &rig.sessions)
-                .unwrap();
             let retries = |rig: &mut LocalRig| {
                 let untasked = |rig: &mut LocalRig, text: &str| {
                     rig.bridge

@@ -261,7 +261,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
-| `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete`. Under task-results.md §1.5 it matters only in the publishing window; kept for parity |
+| `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | None: nobody completes a task from the sender's side (task-results.md §1.5). The shared core reads and builds it; a host refuses it as a plaintext that doesn't read (`plaintext_malformed`: a refusal row, no inbox row, no early stop; §3.5) |
 
 - `host` and `task.target` name the body's account and recipient
   (`host_id`, `host_trust_gen`); else `plaintext_mismatch`.
@@ -337,8 +337,7 @@ holds the framed prompt, its text and its context snapshots together, to
 plaintext, JSON-escaped, stays well under 100 KiB. **Only a `complete` can
 pass the bound:** its result snapshot holds up to 128 KiB of text, which
 JSON escaping can more than double. The builder refuses such a `complete`
-before anything is signed (`TooLarge`), and it waits for a channel, where
-`work_complete` keeps its own 256 KiB request bound (host-work-v1 §1).
+before anything is signed (`TooLarge`).
 Corrected 2026-12-15: the first version reasoned from a prompt of 17 KiB
 and 8 snapshots of 128 KiB, which `WorkTask::valid` never admits together,
 and said a task over the bound waits for a channel; none can be.
@@ -709,7 +708,7 @@ reused id leaves no record: nothing the sender could read. The phone's copy then
 (§4.3); once the Station said the host picked it up (§2.6), the phone
 shows it as refused.
 
-### 3.5 Stops: `cancel`, `interrupt`, `complete`
+### 3.5 Stops: `cancel`, `interrupt`
 
 Each names the sender's own task, by its current authority (design I.4.5),
 whichever transport enqueued it.
@@ -733,7 +732,10 @@ whichever transport enqueued it.
   `not running`. With `rollback` it does what #265's channel
   `work_interrupt` with `rollback` does: the rollback task queued to the
   same session, run next.
-- **`complete`:** `work_complete`'s (host-work-v1:1100-1102).
+- **A `complete` is no stop:** nobody completes a task from the sender's
+  side (task-results.md §1.5). The page that reads one refuses it as a
+  plaintext that doesn't read (`plaintext_malformed`): its claim and a
+  refusal row, no inbox row, no early stop, nothing reported.
 
 No answer goes anywhere: the task's own state says what the stop did (its
 `cancelled` detail, or a state the stop came too late for).
@@ -820,7 +822,7 @@ rules give the phone its own order:
   the tasks' positions follow compose order.
 - **A `quota` refusal holds only the later tasks; stops still go.** The
   refused object is put again first when it is retried, and the tasks
-  composed after it wait behind it. A stop (`cancel`, `interrupt`, `complete`)
+  composed after it wait behind it. A stop (`cancel`, `interrupt`)
   goes in its turn past them, a small one through the stop reserve (§2.3),
   so a stop is never held behind its own task.
 - **A task the Station never stored is dropped with its stop.** When the
@@ -831,7 +833,7 @@ rules give the phone its own order:
   it as an early stop if the task comes after it (§3.5).
 - **On a channel, the phone re-sends first** what it still wants of its
   unconfirmed objects for that host, in compose order, as ordinary
-  `work_enqueue`, `work_cancel`, `work_interrupt` and `work_complete` with the
+  `work_enqueue`, `work_cancel` and `work_interrupt` with the
   same ids and content. The host dedups the mailbox copies later (§1.6), and
   the gate (§3.7) keeps a task from starting before a stop still in the
   mailbox is read. A host at a newer generation answers a request naming
@@ -1289,8 +1291,8 @@ host", "Natives' gate" and "Admission of natives' objects", and its
    a turn not shown yet, and waits while the journal is halted or the
    turn is reconciled (§3.5); one with `rollback` does what #265's
    `work_interrupt` with `rollback` does; early stops apply only under
-   their own standing and before their expiry, an early `interrupt` or
-   `complete` changes nothing, a channel enqueue that can't judge kept
+   their own standing and before their expiry, an early `interrupt`
+   changes nothing, a channel enqueue that can't judge kept
    stops is `busy`; closed records are stored past the open records'
    bound, a refused task's ignores the deadline, and a running session the
    route doesn't reach is `target session ended`.

@@ -503,10 +503,9 @@ fn a_delegated_task_whose_receipt_is_gone_alerts_outcome_could_not_be_establishe
 /// outcome's detail (its reason stays, as its alert names it; the reply is
 /// `reply_query`'s), while a v1 task of unknown outcome still shows how its
 /// reply stands, as before. A submitted reply before the deadline still
-/// moves either to `awaiting_result` when it is a message's task, and
-/// completes it when it is a `work_enqueue` task (designs/task-results.md
-/// §1.4). An alert raised on a detail that is no §11.6 reason names
-/// `outcome could not be established`.
+/// completes either, a message's task as a `work_enqueue` task
+/// (designs/messages-and-tasks.md §8). An alert raised on a detail that is
+/// no §11.6 reason names `outcome could not be established`.
 #[test]
 fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
     use crate::runtime::collab::results::{Binding, Reply, ReplyState, ResultRow};
@@ -562,7 +561,10 @@ fn a_reply_never_becomes_a_delegated_unknown_outcomes_detail() {
             collab_bridge::apply_reply(&mut message, &row);
             assert_eq!(
                 (message.status.state, message.status.detail.as_str()),
-                (WorkState::AwaitingResult, "reply submitted")
+                (
+                    WorkState::Completed,
+                    crate::runtime::turn_results::REPLY_IS_THE_RESULT
+                )
             );
             collab_bridge::apply_reply(&mut record, &row);
             assert_eq!(

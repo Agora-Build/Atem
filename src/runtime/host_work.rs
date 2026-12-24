@@ -35,8 +35,8 @@ const UNFINISHED: &str =
 pub const EXPIRED_AWAITING: &str = "expired awaiting a result";
 /// The detail of a task whose outcome was still unknown at its deadline.
 pub const EXPIRED_UNKNOWN: &str = "expired with its outcome unknown";
-/// The detail of a task completed with an explicit result: its sender's
-/// `work_complete`, or a `done` resolution (`work_resolve`, design I.4.6).
+/// The detail of a task completed with an explicit result: a `done`
+/// resolution (`work_resolve`, design I.4.6).
 pub const RESULT_PUBLISHED: &str = "explicit correlated result published";
 /// A task whose sender's authorization (a service or browser grant) expired
 /// since it was accepted: a renewal or a new grant never revives it.
@@ -1527,19 +1527,6 @@ pub struct Accepted {
 }
 
 impl WorkRecord {
-    /// A `work_enqueue` task (designs/task-results.md §1.1): a channel
-    /// sender's (`member:`, `service:`, `browser:`), v1 or delegated, with
-    /// no message frame. It completes at its turn's end, with the turn's
-    /// final answer as its result. A message's agent recipient and a host
-    /// sender's task carry a frame (a `host:` principal is never a task's,
-    /// whatever its record holds), and the runtime's own tasks (local
-    /// collaboration, result deliveries) are `local`'s: they keep explicit
-    /// replies and completion. Records written before this build read the
-    /// same.
-    pub fn is_task(&self) -> bool {
-        self.message.is_none() && self.principal != "local" && !self.principal.starts_with("host:")
-    }
-
     /// The route principal the task was admitted under (condition 4 of the
     /// start check): its sender, or for a host sender the route entry that
     /// consented (`project:<name>` or `host:<host_id>`, design II.2.3).
@@ -1564,10 +1551,13 @@ impl WorkRecord {
     }
 
     /// Drops what the task carried (`Store::drop_payloads`): its prompt,
-    /// its context's text, its mark, and the copy of a reply its result is
-    /// (a local task's). Every id, digest, state and detail stays, the attachment
-    /// descriptors too, and a remote sender's explicit result
-    /// (`work_complete`), which `work_query` answers whole.
+    /// its context's text, its mark, and the copy of a reply a result
+    /// delivery's result is. Every id, digest, state and detail stays, the
+    /// attachment descriptors too, a resolution's explicit result
+    /// (`work_resolve`), which `work_query` answers whole, and the snapshot
+    /// naming the task's own reply (`ContextSnapshot::naming_reply`: ids and
+    /// a digest, nobody's text), without which a reader refuses the
+    /// completed status (`WorkStatus::valid`).
     fn drop_payload(&mut self) {
         self.task.prompt.clear();
         drop_context(&mut self.task.context);
@@ -1576,11 +1566,12 @@ impl WorkRecord {
         if let Some(message) = self.message.as_mut() {
             message.mark = None;
         }
+        let task_id = &self.task.task_id;
         if let Some(result) = self
             .status
             .result
             .as_mut()
-            .filter(|r| r.kind == ContextKind::Result)
+            .filter(|r| r.kind == ContextKind::Result && !r.names_reply_of(task_id))
         {
             result.text.clear();
         }
@@ -2213,7 +2204,7 @@ impl Store {
                 message_id TEXT PRIMARY KEY, record TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS origins (message_id TEXT PRIMARY KEY, record TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'open', awaiting_since_ms INTEGER);
+                state TEXT NOT NULL DEFAULT 'open');
             CREATE INDEX IF NOT EXISTS grant_state ON return_grants(state);
             CREATE TABLE IF NOT EXISTS grant_dues (task_id TEXT PRIMARY KEY, due_ms INTEGER NOT NULL)
                 WITHOUT ROWID;
@@ -3732,43 +3723,57 @@ mod tests {
         assert_eq!(store.task_turns(sid, pg).unwrap(), [unread]);
     }
 
-    /// designs/task-results.md §1.1: a `work_enqueue` task is a channel
-    /// sender's task with no message frame; a message's task (a host
-    /// sender's among them) and the runtime's own local tasks are not.
-    /// Records written before this build (no `user_message_id`) read the
-    /// same, and a record that never learnt it writes none.
+    /// A record written before `user_message_id` (none) reads, a record
+    /// that never learnt it writes none, and one that did keeps it.
     #[test]
-    fn a_work_enqueue_task_is_told_apart_by_its_record() {
-        let mut record = task();
-        for principal in ["member:phone", "service:svc-bot", "browser:grant-1"] {
-            record.principal = principal.into();
-            assert!(record.is_task(), "{principal}");
-        }
-        record.principal = "local".into();
-        assert!(!record.is_task());
-        let mut message = task();
-        message.message = Some(MessageFrame {
-            message_id: uuid::Uuid::new_v4().to_string(),
-            mark: None,
-        });
-        assert!(!message.is_task());
-        message.principal = "host:other-host".into();
-        assert!(!message.is_task());
-        // A host sender's principal is never a task's, even without a frame.
-        record.principal = "host:other-host".into();
-        assert!(!record.is_task());
-
+    fn a_record_keeps_its_user_message_id_only_once_known() {
         let before = serde_json::to_value(task()).unwrap();
         assert!(before.get("user_message_id").is_none(), "{before}");
         let read: WorkRecord = serde_json::from_value(before).unwrap();
         assert_eq!(read.user_message_id, None);
-        assert!(read.is_task());
         let mut known = task();
         known.turn_id = Some("turn-1".into());
         known.user_message_id = Some("u-1".into());
         let back: WorkRecord =
             serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
         assert_eq!(back.user_message_id.as_deref(), Some("u-1"));
+    }
+
+    /// A task completed at its turn's end still reads once its payloads
+    /// went (`WorkStatus::valid`): the snapshot naming its own reply stays
+    /// whole, with a reply or without one. A result delivery's result, a
+    /// copy of the reply it carried, loses its text and keeps its digest.
+    #[test]
+    fn a_dropped_task_keeps_the_snapshot_naming_its_reply() {
+        for reply in [Some(digest(b"the answer")), None] {
+            let mut record = task();
+            record.status.state = WorkState::Completed;
+            record.status.result = Some(ContextSnapshot::naming_reply(
+                &record.task.task_id,
+                reply.as_deref(),
+            ));
+            let before = record.status.clone();
+            record.drop_payload();
+            assert_eq!(record.task.prompt, "");
+            assert_eq!(record.status, before);
+            assert!(record.status.valid());
+        }
+        let mut delivery = task();
+        delivery.status.state = WorkState::Completed;
+        let text = "another task's reply";
+        delivery.status.result = Some(ContextSnapshot {
+            kind: ContextKind::Result,
+            id: "result:another".into(),
+            version: 1,
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+        });
+        delivery.drop_payload();
+        let result = delivery.status.result.unwrap();
+        assert_eq!(
+            (result.text.as_str(), result.digest),
+            ("", digest(text.as_bytes()))
+        );
     }
 
     /// designs/task-results.md §1.8: `complete_task` writes the task
@@ -4806,7 +4811,7 @@ mod tests {
     }
 
     /// The task `id` written `state`, as the lifecycle writes it (its
-    /// sender's `work_complete`, a resolution, its expiry).
+    /// turn's end, a resolution, its expiry).
     fn settle_as(store: &Store, id: &str, state: WorkState) {
         let mut r = store.work(id).unwrap().unwrap();
         r.status.state = state;

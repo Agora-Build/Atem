@@ -18,9 +18,13 @@
 //!   expanded once with stage 1's `resolve` over the agents of routes that
 //!   consent to it; the limits; the message record, its tasks (each with
 //!   its admission record, `Admission::for_host`) and its early stops.
-//! - **A `cancel` or `complete`** (II.7): applied to the sender's own task
-//!   admitted at its current generation and epoch, else not reached; one
-//!   whose task isn't here yet is kept as an early stop (ruling R38).
+//! - **A `cancel`** (II.7): applied to the sender's own task admitted at
+//!   its current generation and epoch, else not reached; one whose task
+//!   isn't here yet is kept as an early stop (ruling R38). Nobody completes
+//!   a task from the sender's side (designs/messages-and-tasks.md §8): a
+//!   `complete` never reaches the inbox (the mailbox refuses it as a
+//!   plaintext that doesn't read), and a row of one an earlier build wrote
+//!   is refused as a row that no longer reads.
 //! - **Status objects** (II.4.4): the message's current status, sealed to
 //!   the sender's current `host_enc_key` with this host's
 //!   `host_channel_key`, signed at the committed head; a refused
@@ -33,7 +37,7 @@ use crate::runtime::delegated::admit::{self, InboxRow};
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::host_senders::{
-    HostOp, HostSender, host_sender_permits, host_standing, host_task_covered,
+    HostOp, HostSender, host_sender_permits, host_standing,
 };
 use crate::runtime::delegated::outbox::{self, Policy};
 use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event};
@@ -213,20 +217,6 @@ impl Signing {
         }
         Ok(())
     }
-}
-
-/// What a mailbox `complete` did ([`HostBridge::mailbox_complete`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Completion {
-    /// Completed now with its result.
-    Completed,
-    /// Completed already with this result: nothing more.
-    Again,
-    /// Completed already with another result (`work_complete`'s
-    /// `request_id_reused`).
-    Reused,
-    /// Not awaiting its result: not reached.
-    Unreached,
 }
 
 /// A report or an inbox row admission failed to decide (review M2).
@@ -533,20 +523,12 @@ impl HostBridge {
                 true
             }
             Some(EnvelopePlain::Cancel { task_id }) => {
-                self.admit_stop(&tx, store, signing, row, task_id, None, &mut followups)?
+                self.admit_stop(&tx, store, signing, row, task_id, &mut followups)?
             }
-            Some(EnvelopePlain::Complete { task_id, result }) => self.admit_stop(
-                &tx,
-                store,
-                signing,
-                row,
-                task_id,
-                Some(result),
-                &mut followups,
-            )?,
             // Its bytes no longer read (a stricter reader than the one that
-            // wrote it): refused and reported (review L2).
-            None => {
+            // wrote it), a `complete` among them: refused and reported
+            // (review L2).
+            Some(EnvelopePlain::Complete { .. }) | None => {
                 admit::refuse_unreadable(&tx, row, signing.now_d)?;
                 true
             }
@@ -859,23 +841,16 @@ impl HostBridge {
             return Err(error);
         }
         // Early stops of its tasks (ruling R38): a cancel cancels it now;
-        // a complete finds it queued, not reached, `busy`; one kept before
-        // a revoke and a readmit, or a removal and a re-add, no longer
-        // applies, `forbidden` (review L5). What isn't reached is answered
-        // by its own id (ruling R48, review N3).
+        // one kept before a revoke and a readmit, or a removal and a
+        // re-add, no longer applies, `forbidden` (review L5), answered by
+        // its own id (ruling R48, review N3).
         for task in &mut tasks {
             for stop in admit::take_stops(tx, sender, &task.task.task_id, standing)? {
-                let unreached = match (stop.current, stop.kind.as_str()) {
-                    (false, _) => Some("forbidden"),
-                    (true, "cancel") => {
-                        task.status.state = WorkState::Cancelled;
-                        task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
-                        None
-                    }
-                    (true, _) => Some("busy"),
-                };
-                if let Some(code) = unreached {
-                    signing.refusal(tx, sender, &stop.object_id, code)?;
+                if stop.current {
+                    task.status.state = WorkState::Cancelled;
+                    task.status.detail = CANCELLED_BEFORE_SUBMISSION.into();
+                } else {
+                    signing.refusal(tx, sender, &stop.object_id, "forbidden")?;
                 }
             }
         }
@@ -1165,19 +1140,17 @@ impl HostBridge {
                 })
     }
 
-    /// A host sender's `cancel` or `complete` (`result`) of `task_id`
-    /// (design II.7), decided in `tx`; false when it waits in the inbox
-    /// (its sender's early stops full, ruling R38).
+    /// A host sender's `cancel` of `task_id` (design II.7), decided in
+    /// `tx`; false when it waits in the inbox (its sender's early stops
+    /// full, ruling R38).
     ///
     /// - Its own task, admitted at its current generation and epoch, from
-    ///   a sender that may send now: a cancel finds it `queued` or
-    ///   `blocked` (no live attempt) and cancels it (`cancelled before
-    ///   submission`); a complete finds it `awaiting_result` with the
-    ///   project still covering a task and completes it with the result
-    ///   snapshot. Otherwise it isn't reached, and is refused by its own
-    ///   object id (ruling R48): `busy` for the task's state, `forbidden`
-    ///   when the sender has no authority over it now. Either way the
-    ///   message's current status goes to the sender.
+    ///   a sender that may send now: it finds it `queued` or `blocked` (no
+    ///   live attempt) and cancels it (`cancelled before submission`).
+    ///   Otherwise it isn't reached, and is refused by its own object id
+    ///   (ruling R48): `busy` for the task's state, `forbidden` when the
+    ///   sender has no authority over it now. Either way the message's
+    ///   current status goes to the sender.
     /// - No such task yet: an early stop until its expiry (dropped once
     ///   expired, or when its sender may not send now).
     /// - Another sender's task: nothing, and no status.
@@ -1189,7 +1162,6 @@ impl HostBridge {
         signing: &Signing,
         row: &InboxRow,
         task_id: &str,
-        result: Option<&hw::ContextSnapshot>,
         followups: &mut Vec<Followup>,
     ) -> anyhow::Result<bool> {
         let sender = row.sender_host.as_str();
@@ -1203,17 +1175,11 @@ impl HostBridge {
             if row.expires_at <= signing.now_d && !signing.anchored {
                 return Ok(true);
             }
-            let kind = if result.is_some() {
-                "complete"
-            } else {
-                "cancel"
-            };
-            return admit::keep_stop(tx, row, task_id, kind, standing);
+            return admit::keep_stop(tx, row, task_id, standing);
         };
         if task.principal != host_principal(sender) {
             return Ok(true);
         }
-        let me = self.work_host().atem_device_id;
         let current = task
             .delegated
             .as_ref()
@@ -1232,27 +1198,8 @@ impl HostBridge {
             // Ruling R46, review N1: `work_cancel`'s delegated rule, the
             // cancel durable on the task first when its attempt hasn't
             // started (`mailbox_cancel`, shared with natives' admission).
-            Some(_) if result.is_none() => {
-                (!self.mailbox_cancel(store, &mut task, &row.object_id, followups)?)
-                    .then_some("busy")
-            }
-            Some((host_id, admitted)) => {
-                let result = result.expect("a complete");
-                let covered = host_task_covered(list, &me, host_id, admitted, HostOp::Task).is_ok();
-                // An `outcome_unknown` task reconciled first, as the
-                // channel's `work_complete` does.
-                self.mailbox_reconcile(store, &mut task)?;
-                if task.status.state == WorkState::AwaitingResult && !covered {
-                    Some("forbidden")
-                } else {
-                    match self.mailbox_complete(store, &mut task, result)? {
-                        Completion::Completed => None,
-                        Completion::Again | Completion::Reused | Completion::Unreached => {
-                            Some("busy")
-                        }
-                    }
-                }
-            }
+            Some(_) => (!self.mailbox_cancel(store, &mut task, &row.object_id, followups)?)
+                .then_some("busy"),
         };
         let record = match &task.message {
             Some(frame) => store.message(&frame.message_id)?,
@@ -1289,9 +1236,9 @@ impl HostBridge {
     }
 
     /// An `outcome_unknown` task reconciled from its receipt first, as the
-    /// channel's `work_cancel` and `work_complete` reconcile one, written
-    /// when that changed it: a mailbox stop then finds the state a
-    /// channel's would (row 6 review, M5).
+    /// channel's `work_cancel` reconciles one, written when that changed
+    /// it: a mailbox stop then finds the state a channel's would (row 6
+    /// review, M5).
     pub(super) fn mailbox_reconcile(
         &self,
         store: &Store,
@@ -1347,34 +1294,6 @@ impl HostBridge {
                 true
             }
             None => false,
-        })
-    }
-
-    /// A mailbox `complete` of `task` with `result`, its sender's own and
-    /// with current authority, in the admission's transaction:
-    /// `work_complete`'s rule, shared by host senders' and natives'
-    /// admission, the task reconciled first. A task awaiting its result
-    /// completes with it (`explicit correlated result published`).
-    pub(super) fn mailbox_complete(
-        &self,
-        store: &Store,
-        task: &mut WorkRecord,
-        result: &hw::ContextSnapshot,
-    ) -> anyhow::Result<Completion> {
-        self.mailbox_reconcile(store, task)?;
-        Ok(match task.status.state {
-            WorkState::AwaitingResult => {
-                task.status.state = WorkState::Completed;
-                task.status.result = Some(result.clone());
-                task.status.detail = crate::runtime::host_work::RESULT_PUBLISHED.into();
-                store.save_work(task)?;
-                Completion::Completed
-            }
-            WorkState::Completed if task.status.result.as_ref() == Some(result) => {
-                Completion::Again
-            }
-            WorkState::Completed => Completion::Reused,
-            _ => Completion::Unreached,
         })
     }
 

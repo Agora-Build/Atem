@@ -371,8 +371,9 @@ pub enum FramingError {
 /// Why a [`Header::HostResult`] prompt isn't one Atem renders. Another
 /// host's reply is delivered with its first line naming that host, its
 /// text and the snapshots its reply carries (the replying host's own:
-/// [`Snapshots::FromSender`]), and the line that completes its own task;
-/// nothing else (delegated host-work design II.4.4, III.2).
+/// [`Snapshots::FromSender`]); nothing else, and no closing line: its task
+/// completed when its turn ended (delegated host-work design II.4.4, III.2;
+/// designs/messages-and-tasks.md section 8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostResultProblem {
     /// The sender isn't a `host:<host_id>` principal whose id the device
@@ -381,8 +382,7 @@ pub enum HostResultProblem {
     /// The context claims Atem read it back ([`Snapshots::ReadBack`]): it
     /// is the replying host's own.
     ReadBack,
-    /// The last line isn't `Complete the task with: atem message complete`
-    /// of its own task.
+    /// A closing line: another host's reply carries none.
     Closing,
     /// A mark: another host's reply carries none.
     Mark,
@@ -395,7 +395,7 @@ impl fmt::Display for HostResultProblem {
         f.write_str(match self {
             Self::Sender => "its sender isn't a host:<host_id> principal",
             Self::ReadBack => "its context is the replying host's own, never read back",
-            Self::Closing => "its last line doesn't complete its own task",
+            Self::Closing => "it carries a closing line",
             Self::Mark => "it carries a mark",
             Self::Screenshot => "it carries a screenshot",
         })
@@ -721,9 +721,9 @@ pub enum Header<'a> {
     /// `host:<host_id>` with an id the device list's grammar allows
     /// ([`parse_host_principal`]). Its result names no session, so none is
     /// named here (verified fields only). Its prompt is the reply and the
-    /// snapshots the reply carries ([`Snapshots::FromSender`]), and its
-    /// last line completes its own task; anything else is refused
-    /// ([`HostResultProblem`]), never rendered. Vectors:
+    /// snapshots the reply carries ([`Snapshots::FromSender`]), with no
+    /// closing line; anything else is refused ([`HostResultProblem`]),
+    /// never rendered. Vectors:
     /// `fixtures/host-work/framing-host-result-v1.json`.
     HostResult { task_id: &'a str, sender: &'a str },
 }
@@ -789,13 +789,12 @@ impl Header<'_> {
     }
 }
 
-/// The last line: how the agent answers.
+/// The last line: how the agent answers. A result (a reply delivered as
+/// data, [`Header::Result`] or [`Header::HostResult`]) has none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Closing<'a> {
     /// `Answer with: atem message reply --task <task_id> <text>`
     Answer { task_id: &'a str },
-    /// `Complete the task with: atem message complete <task_id>`
-    Complete { task_id: &'a str },
 }
 
 impl Closing<'_> {
@@ -803,9 +802,6 @@ impl Closing<'_> {
         match self {
             Self::Answer { task_id } => {
                 format!("Answer with: atem message reply --task {task_id} <text>")
-            }
-            Self::Complete { task_id } => {
-                format!("Complete the task with: atem message complete {task_id}")
             }
         }
     }
@@ -989,17 +985,17 @@ impl TaskPrompt<'_> {
 
     /// Why a host result isn't another host's reply as Atem delivers it
     /// (II.4.4): a sender that isn't a host principal, a context that
-    /// claims to be read back, a last line that doesn't complete its own
-    /// task, a mark or a screenshot. `None` for the other headers.
+    /// claims to be read back, a closing line, a mark or a screenshot.
+    /// `None` for the other headers.
     fn host_result_problem(&self) -> Option<HostResultProblem> {
-        let Header::HostResult { task_id, sender } = self.header else {
+        let Header::HostResult { sender, .. } = self.header else {
             return None;
         };
         if parse_host_principal(sender).is_none() {
             Some(HostResultProblem::Sender)
         } else if self.snapshots != Snapshots::FromSender {
             Some(HostResultProblem::ReadBack)
-        } else if self.closing != Some(Closing::Complete { task_id }) {
+        } else if self.closing.is_some() {
             Some(HostResultProblem::Closing)
         } else if self.mark.is_some() {
             Some(HostResultProblem::Mark)
@@ -1071,10 +1067,9 @@ pub fn mark_len(mark: &MarkTask, text: &str) -> usize {
 /// The longest first and last lines any task's prompt gets, with their
 /// prefixes and newlines: a task line from the longest sender, route and
 /// message id (or a result line from the longest sender, with a session or,
-/// another host's, without one: never the longer), and the longer of the
-/// two closing lines. The size checks add them to the exact size of the
-/// blocks, so a task that passes at enqueue fits whoever it turns out to be
-/// from.
+/// another host's, without one: never the longer), and the closing line.
+/// The size checks add them to the exact size of the blocks, so a task that
+/// passes at enqueue fits whoever it turns out to be from.
 pub fn worst_case_lines() -> usize {
     let (id, sender, route) = (
         "x".repeat(36),
@@ -1113,14 +1108,7 @@ pub fn worst_case_lines() -> usize {
     .map(|h| h.line().len())
     .max()
     .unwrap_or_default();
-    let last = [
-        Closing::Answer { task_id: &id },
-        Closing::Complete { task_id: &id },
-    ]
-    .iter()
-    .map(|c| c.line().len())
-    .max()
-    .unwrap_or_default();
+    let last = Closing::Answer { task_id: &id }.line().len();
     2 * (TAG_LEN + 9) + first + last
 }
 

@@ -417,9 +417,8 @@ pub fn in_turn(rig: &impl HostRig, tid: &Value, text: &str) {
     wait_stored(rig, tid, "submitted", "in the agent's turn");
 }
 
-/// The rig's agent ends its turn: task `tid` completes with its answer (a
-/// `work_enqueue` task, designs/task-results.md §1.4), or awaits its
-/// result (a message's task).
+/// The rig's agent ends its turn: task `tid` completes with its answer
+/// (designs/messages-and-tasks.md §8).
 #[track_caller]
 pub fn complete_turn(rig: &impl HostRig, tid: &Value) {
     complete_turn_with(
@@ -439,7 +438,7 @@ pub fn complete_turn_with(rig: &impl HostRig, tid: &Value, content: &Value) {
     let deadline = Instant::now() + WAIT;
     loop {
         let status = stored(rig, tid);
-        if status["state"] == "awaiting_result" || status["state"] == "completed" {
+        if status["state"] == "completed" {
             return;
         }
         assert!(Instant::now() < deadline, "the turn never ended: {status}");

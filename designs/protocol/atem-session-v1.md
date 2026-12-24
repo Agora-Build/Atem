@@ -5688,7 +5688,7 @@ was offline is a delegated task like a channel-sent one
 (`Admission::for_native`, with its mailbox provenance): items 1 to 7 run it
 the same way, under the same `host-work` principal, and its stops by mail
 take their channel ops' paths (`work_cancel`, `work_interrupt` with or
-without `rollback`, `work_complete`). Item 3's start check gains natives'
+without `rollback`). Item 3's start check gains natives'
 gate's part, the native mailbox read to its head (host-work-v1 §11.5,
 "Natives' gate"; §11.6's `waiting for the Station's mailbox`).
 `host.native_mail` comes with `host.delegated` in the on mode (above). The

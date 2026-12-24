@@ -43,20 +43,19 @@ hosts, so it comes with host senders (§11.5, agreed with Astation
 | Feature | Ops |
 |---|---|
 | `host.launch` | `host_profiles`, `host_launch_query`, and `host_launch`, which also needs `host.workspaces` (its `workspace` is required: the client core gates it on that feature) |
-| `host.work` | `work_enqueue`, `work_query`, `work_cancel`, `work_complete` |
+| `host.work` | `work_enqueue`, `work_query`, `work_cancel` (and `work_complete`, which completes nothing: `invalid_request`, §4 "Query, cancel, complete") |
 | `host.reply` | `reply_query` |
 | `host.routes` | `host_routes` (§4, "Routes for a task composer") |
 | `host.messages` | `message_publish`, `message_query` |
 | `host.attachments` | `attachment_put` |
 | `host.workspaces` | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch`'s required `workspace` (§3, "Workspaces") |
 | `host.agent_options` | `host_agent_options`, `host_launch_report`, `host_launch_sign_in`, and `host_launch`'s optional `auth` and `model` (§3, "Sign-in modes and models") |
-| `host.turn_results` | none: a `work_enqueue` task completes at its turn's end, with the turn's final answer as its result (§4, "Results at the turn's end") |
+| `host.turn_results` | none: every task completes at its turn's end, with its agent's reply or the turn's final answer as its result (§4, "Results at the turn's end") |
 
 A host lists all nine in r9 `welcome.features` when hosting is enabled and
 healthy and its work database is open, else none; a host without a pinned list serves no remote client at all.
-`host.turn_results` names no op: a client seeing it offers no "Complete"
-for tasks, and one not seeing it (an older host) knows a task waits for
-`work_complete` (designs/task-results.md §1.2).
+`host.turn_results` names no op: a client offers no "Complete" for
+tasks, and no request completes one (designs/task-results.md §1.2).
 `host.routes` is listed with the others, in release builds too, never tied
 to `host.delegated` or `host.senders`.
 `host.delegated`, `host.alerts`, `host.senders`, `host.interrupt_rollback`,
@@ -741,7 +740,7 @@ forms, not these behaviours.
 | `work_enqueue` | `route_id`, `route_revision`, `task` | `work` |
 | `work_query` | `task_id` | `work` |
 | `work_cancel` | `task_id` | `work` |
-| `work_complete` | `task_id`, `result` | `work` |
+| `work_complete` | `task_id`, `result` | none: `invalid_request` ("Query, cancel, complete", below) |
 | `reply_query` | `task_id` | `reply` (feature `host.reply`) |
 
 ### Routes for a task composer (`host_routes`)
@@ -1124,10 +1123,10 @@ capacity limit or on a storage failure). The reply follows the durable
 | `queued` | accepted, not yet scheduled |
 | `blocked` | waiting; `detail` says why |
 | `submitting` | the dispatch intent is durable; the prompt is being submitted |
-| `submitted` | the prompt's receipt is accepted or executing; a task (`work_enqueue`) whose turn ended while its answer is read (detail `turn ended; reading its answer`, below) |
-| `awaiting_result` | a message's task (§5): the prompt's turn ended (detail `turn interrupted` when it ended interrupted); no result yet. A task (`work_enqueue`): only while its explicit reply's context still publishes after its turn ended (`reply received; publishing its context`) |
-| `completed` | `work_complete` stored the result; a task (`work_enqueue`) at its turn's end, its result the snapshot naming its own reply (below) |
-| `failed` | the prompt was rejected (its detail is the receipt's own), or couldn't be built, or the sender's authority or the route approval changed (below); a task's (`work_enqueue`) turn ended interrupted (`turn interrupted`) |
+| `submitted` | the prompt's receipt is accepted or executing; a task whose turn ended while its answer is read (detail `turn ended; reading its answer`, below) |
+| `awaiting_result` | only while a task's explicit reply's context still publishes after its turn ended (`reply received; publishing its context`) |
+| `completed` | at the task's turn's end, its result the snapshot naming its own reply (below); a delegated task of unknown outcome resolved `done` (§11.2) |
+| `failed` | the prompt was rejected (its detail is the receipt's own), or couldn't be built, or the sender's authority or the route approval changed (below); a task's turn ended interrupted (`turn interrupted`) |
 | `cancelled` | cancelled before submission |
 | `expired` | not submitted by `expires_at`, or still `awaiting_result` at it (detail `expired awaiting a result`) or `outcome_unknown` (detail `expired with its outcome unknown`); a delegated task's turn interrupted at its deadline (`interrupted at deadline`, §11.6) |
 | `outcome_unknown` | the submission is uncertain, or its receipt is gone (detail `receipt no longer available`); never resubmitted; `expired` at `expires_at` |
@@ -1139,8 +1138,8 @@ task"); which task a status is, the request it answers decides.
 prompt; behind `host.delegated` it is the current attempt's own id (§11.2).
 `detail` is display text of at most 1024 bytes; clients don't parse
 it. `result` is a context snapshot exactly when the state is `completed`, else
-`null`: a `memory` or `vault` snapshot (the sender's own, from `work_complete`
-or a resolution), or the `result` snapshot naming the task's own reply,
+`null`: a `memory` or `vault` snapshot (a resolution's, §11.2), or the
+`result` snapshot naming the task's own reply,
 §11.5's form (`ContextSnapshot::naming_reply`): its `id`
 `result:<result_id>` of the status's `task_id`, `version` 1, its `text`
 exactly `jcs({"digest","result_id","task_id"})` with the reply's digest, or
@@ -1164,17 +1163,13 @@ reply (`WorkStatus::valid`: `result.valid() || result.names_reply_of(task_id)`),
 on a `completed` status only; any other `result` snapshot (another task's
 reply named, a copy of the reply, another version, a text that isn't the
 canonical naming) is refused, as before. Requests don't change:
-`work_complete` and `work_resolve`'s `done` still carry a `memory` or
-`vault` snapshot only, so a status naming the reply never answers a
-`work_complete` (§8). A host writes it for:
-
-- a host sender's task its host completed with the reply it got back
-  (§11.5): the owner's `work_query` of that task (a selector task's v5 id
-  or a recipient's v4 id) reads it;
-- a `work_enqueue` task completed at its turn's end, with the turn's
-  final answer or its agent's explicit reply as its reply (feature
-  `host.turn_results`, core constant `host_work::TURN_RESULTS_FEATURE`;
-  "Results at the turn's end", below).
+`work_resolve`'s `done` still carries a `memory` or `vault` snapshot
+only. A host writes it for every task it completes at its turn's end,
+with the turn's final answer or its agent's explicit reply as its reply
+(feature `host.turn_results`, core constant
+`host_work::TURN_RESULTS_FEATURE`; "Results at the turn's end", below);
+the owner's `work_query` of a host sender's task (a selector task's v5
+id or a recipient's v4 id, §11.5) reads it too.
 
 **Compatibility.** There is no gate behind a feature: Atem and Astation
 update together (the project's rule of no backward compatibility). A reader
@@ -1195,14 +1190,16 @@ cases `a_status_naming_*`.
 ### Results at the turn's end
 
 Feature `host.turn_results` (designs/task-results.md §1, **agreed with
-Astation, #120 7689758065**). A task sent with `work_enqueue`, by any
-channel sender (`member:`, `service:`, `browser:`), v1 or delegated,
-completes at its turn's end, with the turn's final answer as its result;
-its agent needs no `atem message reply`. A message's agent recipient (§5),
-a host sender's task (§11.5) and the host's own local tasks keep explicit
-replies and completion. The host tells them apart by the record: a
-`work_enqueue` task has no message and a channel principal (never `local`
-or a `host:` one).
+Astation, #120 7689758065**). Every task with an agent turn completes at
+its turn's end (owner decision 2026-12-24): a task sent with
+`work_enqueue` by any channel sender (`member:`, `service:`, `browser:`),
+v1 or delegated, a message's agent recipient (§5), a host sender's task
+(§11.5) and the host's own local tasks. Its result is its agent's
+explicit reply (`atem message reply`) when it made one, else the turn's
+final answer; nobody completes a task from the sender's side. A result
+delivery (a reply handed, as data, to the session that sent the task) is
+no task with an answer: it completes when its turn ends and stores no
+reply.
 
 **The answer.** The receipt is the anchor: its prompt's turn and user
 message (session-v1 r8 §D). The answer is the turn's last assistant text in
@@ -1276,7 +1273,7 @@ no reply (`null`; its naming snapshot has no `digest`), and a reply
 refused for good goes with it. The reply's retention is any reply's: a v1
 task's goes with its payloads, a delegated task's is kept 30 days from its
 settling (§11.6). After the task completed, `atem message reply` for it is
-refused, and its `work_complete` is `request_id_reused` (below).
+refused.
 
 **Upgrading.** A `submitted` task's turn end follows this rule. A task
 already `awaiting_result` (its turn's end seen before the upgrade) follows
@@ -1284,9 +1281,7 @@ it from its next reply transition: its agent's reply, once submitted or
 published, completes it, its result naming the reply; a reply refused for
 good is replaced by the turn's answer read from the history then
 (`completed`), or the task fails `turn interrupted` when its turn had ended
-so. Until then `work_complete` completes it with the sender's snapshot and
-it expires at its deadline, as before. With `host.turn_results` listed a
-client offers no "Complete" for tasks, so a reply is how such a task
+so. Until then it expires at its deadline: a reply is how such a task
 completes. A host of this build serves the
 naming snapshot to readers older than the reader change, which refuse it:
 the SDK pin with the reader ships first (above, "Compatibility"). To run an
@@ -1313,8 +1308,7 @@ attachment:
 ```
 
 The receipt sets the task's state: `accepted` or `executing` → `submitted`,
-`completed` → `awaiting_result` for a message's task (a `work_enqueue`
-task follows "Results at the turn's end" above), `rejected` → `failed` (the receipt's own detail
+`completed` → the turn's end ("Results at the turn's end" above), `rejected` → `failed` (the receipt's own detail
 becomes the task's, for example `control revoked`, `host trust changed` or
 `session closed`), `outcome_unknown` → `outcome_unknown`. No receipt after the
 submit, or a task found `submitting` at a restart, is `outcome_unknown`; it is
@@ -1336,32 +1330,23 @@ included.
 - `work_cancel` moves `queued` or `blocked` to `cancelled` (again on
   `cancelled`: the same status). Other states are `busy`. It never interrupts
   a turn; use session-v1 `interrupt`.
-- `work_complete` carries `result`, a context snapshot. From
-  `awaiting_result` it moves to `completed`. The same result again returns the
-  status; another result is `request_id_reused`; other states are `busy`.
-  A task completed at its turn's end carries the snapshot naming its reply,
-  which no request carries, so every `work_complete` of it is
-  `request_id_reused` (never the status: the client core binds a
-  `work_complete` answer only to a status carrying the asked result). In a
-  task's publishing window (`awaiting_result`) it completes with the
-  sender's snapshot, as before.
+- `work_complete` completes nothing: nobody completes a task from the
+  sender's side. A host answers it `invalid_request`, what a request the
+  core can't read gets, whatever the task's state, with nothing recorded.
+  The checks every host-work request passes first keep their answers (a
+  caller without the op `forbidden`; hosting off or paused `busy`, §7).
 
 ### Reply
 
 The agent working on a task submits one reply with `atem message reply`, for a
 task of any sender. The
-sender reads it with `reply_query` (feature `host.reply`). A message's task's
-reply is read-only data: it never completes the task (`work_complete` does,
-whether or not the sender read the reply, and with the sender's own result
-snapshot), and no existing wire shape changes: the additions are
-`reply_query`, its `reply` result and the `host.reply` feature. A
-`work_enqueue` task's reply in its turn becomes its result at its turn's end;
+sender reads it with `reply_query` (feature `host.reply`). A
+task's reply in its turn becomes its result at its turn's end;
 without one, the turn's final answer is stored as its reply ("Results at the
 turn's end", above). While a reply exists the task's `detail` says how it
 stands ("reply submitted", "reply received; publishing its context", "reply
-refused (…)"). A submitted reply proves the prompt's turn ran, so it moves a
-message's `outcome_unknown` task to `awaiting_result`, and completes a
-`work_enqueue` task's.
+refused (…)"). A submitted reply proves the prompt's turn ran, so it
+completes an `outcome_unknown` task.
 
 A sender built for earlier hosts can observe changed behaviour with the same
 shapes; [Observable behaviour](#observable-behaviour) lists it.
@@ -1428,10 +1413,9 @@ exact.
   reply's state in `detail` ("reply submitted", "reply received; publishing
   its context", "reply refused (…)"); "expired awaiting a result" and "expired
   with its outcome unknown".
-- `outcome_unknown` → `awaiting_result` when the task's agent submits a reply
-  (a message's task; a `work_enqueue` task completes with it, its result
-  naming the reply).
-- With `host.turn_results`, a `work_enqueue` task completes at its turn's
+- `outcome_unknown` → `completed` when the task's agent submits a reply,
+  its result naming the reply.
+- With `host.turn_results`, a task completes at its turn's
   end ("Results at the turn's end"), its `detail` one of that section's
   exact texts, and fails on an interrupted turn (`turn interrupted`).
 - `awaiting_result` and `outcome_unknown` tasks expire at `expires_at`
@@ -1456,24 +1440,19 @@ exact.
   profile's `provider` or `args`) is no change: the task stays `blocked`
   until it expires.
 - A rejected prompt receipt's own detail reaches the task (for example
-  `control revoked`, `host trust changed`, `session closed`) in place of "agent
-  submission receipt reconciled; task completion requires an explicit
-  result" (a message's task's text; a `work_enqueue` task in its turn reads
-  "agent submission receipt reconciled", then "in the agent's turn").
-- `awaiting_result`, `turn interrupted`: a message's task's turn ended
-  interrupted (session-v1 `interrupt`, Esc in the terminal); a `work_enqueue`
-  task's makes it `failed`, `turn interrupted`. Nothing else changes: the next
-  task of the session goes on, and `work_complete` works. A local sender's task
-  whose agent stays silent after the interrupt gets `turn interrupted without a
-  reply` after `result_timeout`; a task of a remote sender gets no such
-  report.
+  `control revoked`, `host trust changed`, `session closed`); a task in its
+  turn reads "agent submission receipt reconciled", then "in the agent's
+  turn".
+- `failed`, `turn interrupted`: a task's turn ended interrupted (session-v1
+  `interrupt`, Esc in the terminal). Nothing else changes: the next task of
+  the session goes on.
 - `outcome_unknown`, `receipt no longer available`: a `submitted` task's
   receipt is gone (evicted or lost). It then follows the `outcome_unknown`
   rules.
 
 **Reads after a failure.** Authority is checked on reads (§2): once a task's
 authority or route approval changed, its sender's `work_query`,
-`work_complete`, `work_cancel` and `reply_query`, and a retry of its
+`work_cancel` and `reply_query`, and a retry of its
 `work_enqueue`, are `forbidden`, the failed task included. `message_query`
 still answers while the caller's scope check holds (the route exists at that
 revision and covers the target), so a message's sender can see the failure
@@ -1522,7 +1501,7 @@ caller), other content is `request_id_reused`. The 4,096-record limits count
 open records only. A task record the host can't read (damage, or a shape
 another build wrote) no longer stops hosting: the host settles the task once
 as `failed` ("record unreadable"), requests that need its record (its
-`work_query`, `reply_query`, `work_cancel`, `work_complete`, its message's
+`work_query`, `reply_query`, `work_cancel`, its message's
 `message_query`) are `busy`, and other work goes on.
 
 ## 5. Messages
@@ -1640,7 +1619,7 @@ the recipient id returns the whole snapshot. A receipt may carry the codes
 
 `message_query` returns the sender's own message with current task progress;
 an unknown id is `forbidden`. A message's tasks are ordinary tasks:
-`work_query`, `work_cancel` and `work_complete` take the recipient id.
+`work_query` and `work_cancel` take the recipient id.
 
 `Message::publications()` builds one `message_publish` per distinct host, each
 carrying the whole envelope. It keeps nothing: the client retains the envelope
@@ -1754,7 +1733,7 @@ request's `id`:
 | `stale_target` | the host triple doesn't match; an `alert_list` cursor the host has no alert for (§11.3) |
 | `invalid_request` | decoding, a field rule, an expiry, an upload gap, bad PNG bytes |
 | `request_id_reused` | the same id with other content; another result for a task already `completed`, another resolution for a task already resolved (§11.2) |
-| `busy` | hosting off, too many queued requests, a capacity limit or storage failure, the live-session limit, cancel or complete in the wrong state, an op of a feature the host doesn't list (§11.2, §11.3) |
+| `busy` | hosting off, too many queued requests, a capacity limit or storage failure, the live-session limit, cancel in the wrong state, an op of a feature the host doesn't list (§11.2, §11.3) |
 
 After a lost reply, query (`host_launch_query`, `work_query`, `reply_query`,
 `message_query`) or resend the same content with a fresh `id`. Never mint a
@@ -1794,7 +1773,8 @@ payloads: a task's prompt and context text, a message's text and context text,
 a reply's text and context, and the bytes of an upload (with its cached PNG)
 that no open task names. Ids, principals, revisions, session ids, states,
 details, digests, sizes, timestamps and attachment descriptors stay, as do a
-`work_complete` result (`work_query` returns it with its digest) and a
+completed task's result (the snapshot naming its reply, or a resolution's;
+`work_query` returns it whole) and a
 message's `mark`. Every query keeps answering, and a retry is deduplicated by
 its stored digest (the same content: the recorded receipt; other content:
 `request_id_reused`). Nothing is evicted: at a limit (4,096 open launches,
@@ -1819,7 +1799,7 @@ dropped.
   the receiving host's mailbox on the Station (§11.5); everyone else's work
   still needs its sender's channel.
 - **Not implemented:** resolving an `outcome_unknown` task by hand (a reply
-  its agent submits moves it to `awaiting_result`; otherwise it expires at
+  its agent submits completes it; otherwise it expires at
   `expires_at`), and deleting or archiving the host's records (every record
   is kept; only payloads go, §9). A delegated sender's unknown outcome is
   resolved by hand where §11's delegated work runs (`work_resolve`, §11.2;
@@ -2451,12 +2431,12 @@ state's for a caller that keeps one. One feed per origin is kept: a reset's
 new feed replaces the old one's cursor. A stored control state that
 doesn't read stops every delegated task (`revocations not yet checked`),
 and a service sender is answered `busy` until it reads (every request it
-makes: its admission, its own tasks' queries and completion, a notice-only
+makes: its admission, its own tasks' queries, a notice-only
 `message_publish`, `attachment_put`, `host_profiles`, `host_launch` and
 its query; the owner still reads): never as uncovered, which a revoke or
 hold wouldn't stop. (**Atem's reading**, step 4.) Likewise a delegated
 sender's request about
-its own task (`work_query`, `reply_query`, `work_cancel`, `work_complete`,
+its own task (`work_query`, `reply_query`, `work_cancel`,
 and `message_query` or a `message_publish` retry of its message) is `busy`
 while its current grant's `projects` comparison can't be made yet (a
 locked cred agent, or the task's project not hashed yet under the grant's
@@ -2479,9 +2459,8 @@ applies again; what needs the session host comes after that commit.
   (`cancelled` when it never ran, running when it reached `executing`), so
   it never shows `cancelled` while its turn runs. Tasks awaiting their
   result and of unknown outcome are kept as they are (design I.3.3: the
-  owner can query them, interrupt their turn and resolve an unknown one;
-  nobody completes them, so one awaiting its result expires at its
-  deadline). From the commit on, the host refuses every request of the
+  owner can query them, interrupt their turn and resolve an unknown
+  one). From the commit on, the host refuses every request of the
   service, `forbidden` whatever it asks (`busy` instead while the control
   state doesn't read), and session-v1's §H fence runs once, whether or not
   the service has attachments: its `control_gen` is raised, and each
@@ -2639,8 +2618,8 @@ applies again; what needs the session host comes after that commit.
     Astation's answer lets reads and results go on through the authorized
     Station API where its lifecycle permits them. On the host, with its
     attachments closed and its `hello`s refused, a held service reads
-    nothing over r9 while it is held, and can't send results or its own
-    stops there either (`work_complete`, `work_cancel`, `work_interrupt`).
+    nothing over r9 while it is held, and can't send its own
+    stops there either (`work_cancel`, `work_interrupt`).
     Deadlines keep running meanwhile: a task awaiting its result can expire
     during a long hold. The owner's interrupt and the Station's revoke still
     apply, and the host's own stops all run (a stop always wins).
@@ -3560,7 +3539,7 @@ they serialize back to the same JSON.
 | `rollback` | `work_interrupt` only, optional (omitted when absent: the request is then exactly what it was before), and only to a host listing `host.interrupt_rollback` too: exactly `{task_id}`, the rollback task's id, a fresh lowercase UUID v4 the client chooses, never the interrupted task's own; `null`, `{}`, another field, a UUID of another version or variant, or an uppercase one is `invalid_request` (below, "`rollback`") |
 | `resolution.kind` | `failed` or `done`, exactly its fields |
 | `failed.detail` | 1–1024 bytes, not blank (something besides White_Space), no control character and no Cf character (bidi controls, zero-width characters; the framing module's General_Category Cf, `framing::is_format`): the detail the task then shows. **Atem's choice, agreed with Astation (2026-11-11, #120 comment 6810116314)**: the design says only `failed{detail}`, so a multi-line, blank or Cf-carrying reason is `invalid_request` |
-| `done.result` | a context snapshot, with `work_complete`'s checks and no more (a `result` kind is local only; **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998)**) |
+| `done.result` | a `memory` or `vault` context snapshot, with a context snapshot's checks and no more (a `result` kind is local only; **Atem's choice, agreed with Astation (2026-11-13, #120 comment 6848463998)**) |
 
 **Authority.** Both are directed-work requests: the channel checks `notify`
 before decoding (`forbidden`; a native member needs `control`), as for every
@@ -3627,10 +3606,9 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
   `outcome_unknown` is terminal, its record already holds the reason (or
   `deadline passed; outcome unknown`) and every reply transition already
   applied to it, so the reconcile finds nothing to change and nothing is
-  written (no state change, no alert ended, no status owed). Completing
-  such a task stays its sender's (`complete`, §11.5): the owner's
-  `work_complete` and `work_cancel` don't decode naming a UUID v5, and of
-  a delegated task are `forbidden`, as before.
+  written (no state change, no alert ended, no status owed). The owner's
+  `work_cancel` doesn't decode naming a UUID v5, and of
+  a delegated task is `forbidden`, as before.
 - **A UUID v4 behaves as before**, for every caller and every op.
 - Vectors: `fixtures/host-work/requests-v1.json` (the four requests
   naming a selector task, their uppercase, another version and variant
@@ -3669,8 +3647,8 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
 - **The same resolution** is the same canonical `resolution` (for `done`,
   the whole snapshot, `digest` included), whoever asks and whatever the
   exchange `id`. It returns the recorded status, which keeps the first
-  resolver's `resolved{by, at}`, as a repeated `work_complete` keeps its
-  result. Another resolution of a resolved task is `request_id_reused`.
+  resolver's `resolved{by, at}`. Another resolution of a resolved task is
+  `request_id_reused`.
 - **`failed.detail` is kept exactly as given:** the host stores and shows
   it byte for byte, leading and trailing spaces included, and a client
   never compares it with what it sent (a mismatch would close the
@@ -3725,9 +3703,8 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     intent. Where the attempt has a pending intent, it is also stored with
     that intent, marked as the request's.
   - **The detail.** A turn the request's interrupt ended reads `turn
-    interrupted`, never `interrupted at deadline`: a `work_enqueue` task
-    is then `failed`, `turn interrupted` (designs/task-results.md §1.4), a
-    message's task `awaiting_result`.
+    interrupted`, never `interrupted at deadline`: the task
+    is then `failed`, `turn interrupted` (designs/task-results.md §1.4).
   - **An error after queueing** (R9.14 item 5) counts as the turn's
     interrupt, but it may not have reached the terminal: a request or
     intent 10 s later, the turn still current, writes it again. That is
@@ -3774,13 +3751,12 @@ Astation or a phone: `work_query`, `reply_query`, `work_interrupt` and
     cancel (another principal's task, the owner's of a delegated task):
     after its existence and authority checks it gets `busy`, as an unknown
     id does, so nothing tells them apart (the no-disclosure rule above).
-    A channel welcomed during the pause still gets `busy`. `work_complete`
-    stays `busy` while paused.
+    A channel welcomed during the pause still gets `busy`.
   - **What else.** Every other host-work request stays `busy`. The
     session op `control_records` (host senders' later interrupts) is taken
     the same way, from a channel whose welcome listed `host.senders`
     (§11.1 "Carriage", as built). Host senders' mailbox stops (a `cancel`
-    or `complete` from another host) wait in its inbox while paused, as
+    from another host) wait in its inbox while paused, as
     before, and are admitted once hosting resumes.
   - **Still `busy`:** after a receipt-database fault, before the store is
     recovered (a runtime started while paused), and with a halted session
@@ -3854,8 +3830,7 @@ caller's authority):
   task's turn ends that task `failed`, `turn interrupted`). It changes
   nothing of the
   interrupted task: an owner's rollback leaves that task's status as it
-  is, so a task still awaiting its result (a message's task) may still be
-  completed by its sender, completing work the agent undid.
+  is.
 - **Its record** stores `rollback_of` (the interrupted task's id) and, as
   its prompt, only Atem's instruction, untagged; never a copy rendered with
   a tag.
@@ -4051,9 +4026,9 @@ outcome is unknown". The 256-byte `reason` is a short phrase (a task's status
   cursor that no longer points at anything is a stale target too).
 - **What is listed.** Exactly the delegated tasks that are
   `outcome_unknown` and unresolved, one alert each. An alert ends when its
-  task is resolved (`work_resolve`, or the host's command) or a reply
-  moves it to `awaiting_result` (design I.4.6, "Ending"; a `work_enqueue`
-  task's reply completes it, designs/task-results.md §1.4); an ended alert is
+  task is resolved (`work_resolve`, or the host's command) or a submitted
+  reply completes it (design I.4.6, "Ending";
+  designs/task-results.md §1.4); an ended alert is
   no longer listed. A delegated task's `outcome_unknown` never expires
   (§11.6, "Unknown outcomes"). Two other endings exist: a task whose record
   the host can't read any more is settled `failed` (`record unreadable`),
@@ -5384,8 +5359,8 @@ SDK package's checksum manifest lists the file.
 A **host sender** (`host:<host_id>`, delegated host-work design II.2.1)
 sends work to another host of the account as signed, sealed objects
 through the receiving host's mailbox on the Station (design II.4.2 to
-II.4.4, III.1): an **`atem-envelope`** from the sending host (a request, a
-cancel or a complete) and an **`atem-result`** back from the host that ran
+II.4.4, III.1): an **`atem-envelope`** from the sending host (a request or
+a cancel) and an **`atem-result`** back from the host that ran
 the work (a status, a refusal or a result). The ordinary host opts in with
 `[host_senders].enabled = true` at runtime startup. The host advertises
 `host.senders` in its welcome while hosting is available, and announces it
@@ -5514,7 +5489,7 @@ strips and re-signs as its own doesn't open.
 |---|---|
 | envelope | `{"kind":"request","message":<a §5 Message>}`: a host sender's Message: `sender` `host:<sender.host_id>`, `message_id` the body's `id`, `created_at` and `expires_at` the body's, `kind` request (omitted), no `reply_to` or `from_session`, **no attachments** (no `mark`, so no task with `attachments`), and otherwise a valid §5 Message (`Message::valid_from_host`) |
 | envelope | `{"kind":"cancel","task_id":"<UUID>"}` |
-| envelope | `{"kind":"complete","task_id":"<UUID>","result":<a context snapshot, as work_complete takes one, or a `result` snapshot naming the task's own reply (below)>}` |
+| envelope | `{"kind":"complete","task_id":"<UUID>","result":<a `memory` or `vault` snapshot, or a `result` snapshot naming the task's own reply (below)>}`: the shared core reads and builds it; no host seals one, and a host that opens one refuses it ("On the receiving host", below) |
 | result | `{"kind":"status","message_id":"<UUID v4>","recipients":[…]}`: this host's receipts for its recipients (§5 "Publish") |
 | result | `{"kind":"status","object_id":"<UUID v4>","refused":"<code>"}`: an authenticated object this host refused at step 5 or 6; `refused` is one of §7's codes (this host sends `invalid_request`) |
 | result | `{"kind":"result","task_id":"<UUID>","reply":{…}}`: the agent's reply, as `reply_query` returns it once `submitted` and still kept (not `dropped`) |
@@ -5522,26 +5497,22 @@ strips and re-signs as its own doesn't open.
 A task id is the recipient's UUID v4, or the UUID v5 of a selector's fixed
 resolution (collaboration §5).
 
-**A `complete` naming the reply** (**Atem's reading, agreed with
+**A result naming the reply** (**Atem's reading, agreed with
 Astation (2026-11-20, #120 comment 7028723996, final readings item 1), with
 its proviso: every strict consumer adopts the shared vectors and readers
-before using it**;
-collaboration §10 calls naming the reply as the result a later contract
-addition, and `atem message complete` completes a local task with its
-reply). A host sender completes a task on another host with the reply
-that host sent back, as stage 1's `atem message complete` completes a
-local task with its reply: its `result` may be a `result` snapshot whose
-`id` is the task's own `result:<result_id>` ("`result_id`" below),
-beside the `memory` and `vault` snapshots `work_complete` takes; any other
+before using it**). The receiving host completes a host sender's task at
+its turn's end (§4, "Results at the turn's end") with a `result` snapshot
+whose `id` is the task's own `result:<result_id>` ("`result_id`" below);
+any other
 `result` snapshot stays local only. It names the reply, never copies it:
 `version` 1, its `text` exactly `jcs({"digest","result_id","task_id"})`
-with the digest (lowercase SHA-256 hex) of the reply the sending host
-received, or `jcs({"result_id","task_id"})` when none came (completed
-without one), its `digest` its `text`'s
-(`ContextSnapshot::naming_reply`, `names_reply_of`; vectors: one opened,
+with the digest (lowercase SHA-256 hex) of the task's reply, or
+`jcs({"result_id","task_id"})` when it completed without one, its
+`digest` its `text`'s
+(`ContextSnapshot::naming_reply`, `names_reply_of`; the core's `complete`
+vectors: one opened,
 and one naming another task's reply and one copying the reply's text,
-each refused `plaintext_malformed`). The receiving host stores it as the
-task's result, as `work_complete` stores one, and its status's
+each refused `plaintext_malformed`). Its status's
 `work.result` names it with kind `result`: a status's `work.result` of
 kind `result` names only that task's own reply (`result:<result_id>` of
 its `task_id`), in the core's receipt check as in the independent checker
@@ -5745,7 +5716,7 @@ revoke, a removal, a re-verification or a readmit.
 **The sending host's result check** (design II.4.4; `accept_result`). The
 same checks for an `atem-result`, against the outbox row it answers (the
 row for one message to one host: the host and generation the envelopes went
-to, the request's `message_id`, the ids of the cancel and complete
+to, the request's `message_id`, the ids of the cancel
 envelopes sent for it, and the tasks of this host's recorded resolution),
 with these differences: the sender must be the row's host (step 3); check
 3's `authorized` and current-host parts don't refuse a result, which is
@@ -5754,7 +5725,7 @@ verified with the key its sender last held (a removed host's newest
 `result_id` ("`result_id`" below; else `result_id_mismatch`, refused
 authenticated); and the plaintext must answer the row (a
 status names the row's `message_id`, a refusal the request's id or one of
-its cancel or complete envelopes', a result a task of the resolution; else
+its cancel envelopes', a result a task of the resolution; else
 `does_not_answer_outbox_row`, refused authenticated). **Atem's reading, agreed with Astation 2026-11-16,
 #173 comment 6919736991:** the `result_id` check runs with the plaintext, after its strict
 reading and before the row's, whatever the sender's standing: a result
@@ -6014,8 +5985,7 @@ the two ends the agreed text names).
   sending host that rotates its own key with `retire_previous` refuses the
   statuses and results a receiving host sealed to the old key before its
   list had the entry; that receiving host puts them until stored and never
-  learns of the refusal, so a delegated reply never arrives and the task
-  waits for its result until its deadline.
+  learns of the refusal, so the task's reply never reaches its sender.
 - **The advisory** (`check_change_advisories`, the bindings'
   `change_advisories`): `previous_key_window` for a `host_enc_key` of a host
   whose previous key isn't retired and was replaced by an entry signed less
@@ -6067,17 +6037,17 @@ and for the ceremony's fields. Each is **agreed with Astation 2026-11-16**.
 **Built in the shared core:** the mailbox calls' readers and builders,
 `object_hash` and `heads`' mailbox head behind explicit feature handling
 ("The mailbox calls"), the status forms and the selector task id, and
-`result_id` with both of its checks; `select`'s channel rule; a `complete` naming the task's own reply ("The
+`result_id` with both of its checks; `select`'s channel rule; a result naming the task's own reply ("The
 plaintexts" above); and a
 reference mailbox in the shared core, a sans-I/O model of the Station's
 side ("The mailbox calls" below). **Built on the receiving host, behind the
 debug-only hook:** its mailbox client, and the admission of what the
 mailbox opens: requests (step 7, `select` expanded into selector tasks,
-its `launch` starting an agent), `cancel` and `complete`, the status
+its `launch` starting an agent) and `cancel`, the status
 objects and the results back ("The mailbox calls", "On the receiving
 host"). **Built on the sending host, behind the same hook:** its planning,
 sealing and puts, its reading of the statuses and results, and its
-`cancel` and `complete` of a task on another host ("On the sending host"),
+`cancel` of a task on another host ("On the sending host"),
 and `select`'s `launch` in the shared core. Two real hosts run end to end
 behind the hook (`tests/host_senders_binary.rs`). A Station's side and
 Astation's side of the ceremony's fields are Astation's (Astation #309 to
@@ -6263,11 +6233,11 @@ host" below):
   gate, kept or left on the Station for want of room (below): it starts
   no work;
 - **back-pressure, never loss (Atem's reading, agreed with Astation
-  (2026-11-17, #120 comment 6938206284)):** an opened request, cancel or
-  complete waiting for
+  (2026-11-17, #120 comment 6938206284)):** an opened request or cancel
+  waiting for
   admission, or a kept result, that doesn't fit is never marked done and
   never dropped. Each sender host has its own share and there is a total
-  (requests, cancels and completes: 32 per sender host, 128 in all;
+  (requests and cancels: 32 per sender host, 128 in all;
   results: 64 per sender host, 256 and 64 MiB in all), so one host can't
   crowd out another. An object that doesn't fit gets no row and no claim
   and stays in the mailbox, charged to its sender's own Station quota
@@ -6283,8 +6253,8 @@ host" below):
   decides to open with no room keeps waiting, never marked done, and is
   judged again as soon as room frees; it keeps host senders' gate closed
   meanwhile, as one left on the Station does (only an object waiting for
-  a newer sender generation holds none, design II.5). A request, cancel or
-  complete left there keeps host senders' gate closed (it isn't
+  a newer sender generation holds none, design II.5). A request or cancel
+  left there keeps host senders' gate closed (it isn't
   committed) until a read after the rewind passes its position; a result
   left there doesn't (results start no work, and a flood of them must not
   hold task admission). The host keeps the furthest position it read in
@@ -6315,11 +6285,11 @@ host" below):
   (a reused id's, the sender's own signature over two sealed parts, is
   kept longest after the reported ones);
 - host senders' gate also needs the mailbox read to the announced head with
-  no refusal, fault or reset waiting, and no request, cancel or complete
+  no refusal, fault or reset waiting, and no request or cancel
   left on the Station, or waiting on this host, for want of room (a result
   left there holds none): until then nobody can say whose objects wait, so
   every host sender's task starts wait (design II.5). An inbox row waiting
-  for admission (a request, cancel or complete committed with the cursor, a
+  for admission (a request or cancel committed with the cursor, a
   stop waiting for room among its sender's early stops included) holds only
   its own sender's task starts, `host:<host_id>`'s (its launches on message
   at the spawn boundary too), never another sender's (**as Astation's
@@ -6405,7 +6375,14 @@ host" below):
     first), pruned by the mailbox's minute prune. Each task is a delegated
     task of `host:<sender>`, its admission record from the permit, its
     message frame.
-  - **`cancel` and `complete`** (design II.7). The sender's own task,
+  - **`complete`.** Nobody completes a task from the sender's side (§4,
+    "Results at the turn's end"). The page that opens a `complete`
+    refuses it as a plaintext that doesn't read (`plaintext_malformed`):
+    its claim and a refusal row with its evidence, no inbox row, no early
+    stop, and its sender told by the object's id,
+    `{"kind":"status","object_id":<its id>,"refused":"invalid_request"}`
+    ("Status objects", below).
+  - **`cancel`** (design II.7). The sender's own task,
     admitted at its current generation and epoch, from a sender that may
     send now: a cancel reaches it while it hasn't started (design II.8):
     `queued` or `blocked` it is cancelled at once (`cancelled before
@@ -6421,18 +6398,16 @@ host" below):
     or a halted journal before the withdrawal never lets it run (the
     dispatch, the check at `executing` or the start's recovery withdraws
     it then). When the attempt is found started after all, the task runs
-    and the cancel is answered `busy` by its own id, the mark cleared. A
-    complete finds it `awaiting_result` with a project still
-    covering a task and completes it with the snapshot, as `work_complete`
-    does. Otherwise it isn't reached. Either way the message's current
+    and the cancel is answered `busy` by its own id, the mark cleared.
+    Otherwise it isn't reached. Either way the message's current
     status goes, and one
     not reached is also answered by its own id (**Atem's reading, agreed
     with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 4):**
     design II.8's "`busy` in the status", which a task's `work`
     receipt can't carry, so that the sending host stops resending it):
-    `{"kind":"status","object_id":<the cancel's or complete's id>,
+    `{"kind":"status","object_id":<the cancel's id>,
     "refused":"busy"}` when the task's state doesn't allow it (running or
-    later; a complete of a task not awaiting its result), `"forbidden"`
+    later), `"forbidden"`
     when the sender has no authority over the task now (the project
     narrowed since, the sender revoked, or a task admitted before a revoke
     and a readmit, or a removal and a re-add: the owner's alone). One
@@ -6446,8 +6421,7 @@ host" below):
     never under a clock anchor), at most 32 per sender (a 33rd stays in
     the inbox, holding only its own sender's task starts, until a kept one
     goes); its request's admission takes it in its own transaction: a
-    cancel cancels the task at once; a complete finds it queued, not
-    reached, `busy` by its own id; one kept before a revoke and a readmit,
+    cancel cancels the task at once; one kept before a revoke and a readmit,
     or a removal and a re-add, no longer applies, `forbidden` by its own
     id. One naming another sender's task changes nothing and gets no
     status.
@@ -6479,8 +6453,8 @@ host" below):
     row is already `refused`. Only a new copy counts as a resend: one at a
     position past the furthest the host ever read under that mailbox id.
     The same copy read again after a rewind, or after a reset under the
-    same mailbox id, owes nothing; nor does a copy of a `cancel` or
-    `complete`. **Atem's reading, agreed with Astation (2026-11-20,
+    same mailbox id, owes nothing; nor does a copy of a `cancel`.
+    **Atem's reading, agreed with Astation (2026-11-20,
     #120 comment 7028723996, final readings item 3) as an explicitly documented
     Station durability-fault residual, not normal delivery semantics
     (`stored` follows the Station's durable commit, a Station reset or
@@ -6491,9 +6465,8 @@ host" below):
     it has, a later status lost that way isn't repaired: nothing owes it
     again until the task's state changes here (the next status carries the
     whole current state). Until then the sender's `atem message status`
-    shows the state it last recorded, a stop it sent is put again until
-    its message expires, and a complete it holds for the task to await its
-    result expires with the message. The damage ends at the message's
+    shows the state it last recorded, and a stop it sent is put again until
+    its message expires. The damage ends at the message's
     expiry (at most 24 h). It is a Station fault, since a stored object
     should be durable, and Atem adds no trigger of its own for it. A
     refusal row marked for its sender (check 5 or 6, after the copy was
@@ -6658,7 +6631,7 @@ the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
   reads it: `accept_result_among`, the result check once against every
   request row of this host's to its claimed sender at its generation
   (sealed, made in the last 48 h), each with its `ExpectedResult` (the
-  message id, its cancel and complete envelopes, the tasks of the recorded
+  message id, its cancel envelopes, the tasks of the recorded
   resolution); its verdict is `accept_result`'s against the first row the
   plaintext answers (**the shared core's addition, no wire change, agreed
   with Astation (2026-11-20, #120 comment 7028723996, "Results" item 6):**
@@ -6677,7 +6650,7 @@ the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
     detail, or `no_match`, `stored` or `refused` with no task) and moves the
     row to `accepted`, or `refused` with the code when that recipient is
     refused; an object-level refusal refuses the row of the object it
-    names (the request, or one of its cancel or complete envelopes).
+    names (the request, or one of its cancel envelopes).
     Statuses arrive in any order: one applies only when its body's
     `created_at` is after the recorded one's (an equal one changes
     nothing), and a resolution never changes once recorded (a later status
@@ -6727,7 +6700,8 @@ the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
     readiness, approval and lease checks), only while its return grant is
     live (the sending session and process on the route recorded at the send,
     which takes results (`results = true`), `local`'s control generation
-    unchanged, the message unexpired, its task not ended by the newest
+    unchanged, the message unexpired, its task not cancelled, failed or
+    expired by the newest
     status) and its sender is still a host this host takes work from
     (`authorized`, not removed, a current project listing both) at the
     `add_host` generation and membership epoch its result was accepted
@@ -6753,14 +6727,14 @@ the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
     the result plaintext names no session, so none is named; the design's
     example naming one can't be rendered from verified fields; **agreed
     with Astation, 2026-11-20, [#120 comment 7028723996][c-7028723996]**),
-    its context `sender's snapshot, digest matches`, and its last line
-    `Complete the task with: atem message complete <task id>` (below). The
+    its context `sender's snapshot, digest matches`, and no closing line:
+    the task it answers completed on the host that ran it. The
     shared framing vectors carry it:
     `fixtures/host-work/framing-host-result-v1.json` (a plain reply, a
     reply with marker-looking lines, a reply with context, the longest host
     id; the inputs never rendered: a header naming a session, a sender that
-    isn't a `host:<host_id>` principal, a context read back, a last line
-    that doesn't complete its own task, a mark or a screenshot; and the
+    isn't a `host:<host_id>` principal, a context read back, a closing
+    line of any kind, a mark or a screenshot; and the
     size, within the worst case the size checks count), rendered by the
     shared core
     (`framing::Header::HostResult`) and byte for byte by the Swift, Kotlin
@@ -6773,55 +6747,31 @@ the debug hook's, with `host.delegated`; `runtime/delegated/send_plan.rs`,
     hasn't announced this host's mailbox says it waits for that), "status
     pending" before any status, then the host's resolution: each task with
     its state and detail, its reply and whether it was delivered or kept
-    and why, the `cancel` and `complete` sent for it (below), and a
+    and why, the `cancel` sent for it (below), and a
     recipient with no task. Text another host sent (its details, its
     reply) is printed with its control characters escaped.
-- **`cancel` and `complete` across hosts** (design II.4.4, II.7;
-  `runtime/delegated/remote_stops.rs`). `atem message cancel` and
-  `complete` of a task id another host's status recorded for one of this
-  host's messages seal a `cancel` or `complete` of their own (a fresh `id`,
+- **`cancel` across hosts** (design II.4.4, II.7;
+  `runtime/delegated/remote_stops.rs`). `atem message cancel`
+  of a task id another host's status recorded for one of this
+  host's messages seals a `cancel` of its own (a fresh `id`,
   made on `D`, alive while its message is and at most 24 h, signed at the
   committed head, sealed to the host's current key at the generation the
-  message went to) and enqueue its exact bytes `Repeat` with its own
+  message went to) and enqueues its exact bytes `Repeat` with its own
   delivery row (its kind and task id) in one transaction, before any put.
   It is put every 10 minutes until a status shows its effect (the task
-  `cancelled`, or `completed`: the row `accepted`), the host refuses it by
+  `cancelled`: the row `accepted`), the host refuses it by
   its own id (`busy`, `forbidden`: `refused` with the code), or it expires.
-  As stage 1: only the task's sending session (for a complete, its process
-  too) or the owner outside any session. **Atem's readings, agreed with
-  Astation (2026-11-20, #120 comment 7028723996, final readings item 2), which
-  adds: a queued or held complete is never reported sent or effective:**
+  As stage 1: only the task's sending session
+  or the owner outside any session. **Atem's readings, agreed with
+  Astation (2026-11-20, #120 comment 7028723996, final readings item 2):**
   what the newest status shows decides what can't change, so a
-  cancel of a task it shows started or ended is refused here, as is a
-  complete of one it shows failed, cancelled, expired or of unknown outcome
-  (that host's owner resolves those); one it shows completed is done. A
-  **complete waits for its task**: while the newest status shows the task
-  before `awaiting_result` (its turn may still run, and the receiving host
-  completes only a task awaiting its result), the complete is held,
-  durable with the command (its row `held`, its result frozen), nothing
-  sealed or put; the status that shows `awaiting_result` makes it due in
-  the transaction that applies it, and the next pass seals it under its own
-  `id` and enqueues it. A status showing the task ended otherwise
-  (cancelled, failed, expired, completed, of unknown outcome) drops it,
-  with why; its message's expiry expires it. A `busy` answer by its own id
-  to a complete on its way (a race: the task wasn't awaiting its result
-  there) holds it again under a fresh `id`, the first object put no more,
-  or drops it when the newest status shows the task ended. A stop of the
-  task that still stands isn't sent again, and the command says what
-  became of it (sent, queued until the task awaits its result, an earlier
-  one still on its way, or already done), never "sent" when nothing was. A
-  complete names the reply this host
-  got back ("A `complete` naming the reply" above), and a delivery of that
-  reply still queued is cancelled in that transaction (`not delivered: its
-  task was completed by its sender`), as stage 1's completion ends its
-  return grant. Should that complete end without its effect (dropped,
-  expired or refused, as above), the delivery says so instead, with why
-  (`not delivered: its sender's complete was dropped (not sent: the
-  host's status shows the task expired)`; `never accepted`, `refused`), in
-  the statement that ends the complete; a complete that goes again puts
-  the first words back. So the delivered result's last line, `atem
-  message complete <task id>`, completes the task on the host that ran
-  it.
+  cancel of a task it shows started or ended is refused here. A cancel of
+  the task that still stands isn't sent again, and the command says what
+  became of it (sent, an earlier
+  one still on its way, or already done), never "sent" when nothing was.
+  Nothing completes a task from the sending host: it completes on the
+  host that ran it, when its turn ends, and its reply comes back as its
+  result.
 
 The receiving host's mailbox on the Station (design II.4.3): a sending host
 puts objects over its own link, and the receiving host syncs its own mailbox
@@ -7178,7 +7128,7 @@ other, and a resolution never changes.)
   gives `80160896-4fcd-5e6e-adac-98bac5497321`. The sending host can't
   derive it (it doesn't know the receiver's sessions): it reads it as an
   opaque UUID v5, records it with its outbox row, and names it in later
-  `cancel` and `complete` envelopes; results name it too, as the
+  `cancel` envelopes; results name it too, as the
   plaintexts above already allow ("A task id is the recipient's UUID v4,
   or the UUID v5 of a selector's fixed resolution").
 - **Where they appear.** In a host's `atem-result` status objects, and
@@ -7525,8 +7475,7 @@ that seals with the shared core).
 - **The plaintexts.** Strict I-JSON with no `null`, canonical, each at
   most 240 KiB whatever its kind (a valid task stays far below: its
   framed prompt is at most 32,768 bytes; only a `complete` with a large
-  snapshot can pass it, which the builder refuses and which waits for a
-  channel):
+  snapshot can pass it, which the builder refuses):
 
   | Kind | Plaintext | Host-side meaning |
   |---|---|---|
@@ -7534,7 +7483,7 @@ that seals with the shared core).
   | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
   | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (§11.2); for a task that has ended it does nothing |
   | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | stop, then roll back: the host stops the turn, then queues a rollback task of `rollback.task_id` to the same session, behind the stopped turn (the agent does the undo); `rollback` is exactly that one field, a UUID v4 other than `task_id` |
-  | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | `work_complete` |
+  | `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | none: the shared core reads and builds it; a host refuses it as a plaintext that doesn't read (`plaintext_malformed`: a refusal row, no inbox row, no early stop) |
 
   **Owner decision 2026-12-15, agreed with Astation (#120 7808168877):**
   the agreed design's `delete` kind (`work_delete`) is gone and `interrupt`
@@ -7720,7 +7669,7 @@ them open; each is in the shared core and its vectors; items 2, 5, 6 and
    `signed_at_head_before_member` uses the entry that named it, as the
    design says: a task signed at the `recovery_add`'s head opens and is
    refused at admission.
-4. **A native's stops name a UUID v4** (a cancel, interrupt or complete
+4. **A native's stops name a UUID v4** (a cancel or interrupt
    of a host sender's selector task, a UUID v5, is `plaintext_malformed`),
    as the design's table writes them.
 5. **The object id is never a task id**, enforced: the builder refuses
@@ -7824,9 +7773,11 @@ rules (above) as they are:
   store's own cursor: each object's `open_native_envelope` verdict, with
   this host's identity and keys (the receiver's view host senders' mail is
   opened with, `host_enc::recipient_at`), its committed device list and
-  the delegated clock's `D`; an opened `task`, `cancel`, `interrupt` or
-  `complete` is an inbox row (its plaintext, the body's `expires_at` and
-  `signed_at_head.seq`) with its claim; a refusal after the copy proved
+  the delegated clock's `D`; an opened `task`, `cancel` or `interrupt`
+  is an inbox row (its plaintext, the body's `expires_at` and
+  `signed_at_head.seq`) with its claim (an opened `complete` is refused,
+  `plaintext_malformed`: nobody completes a task from the sender's
+  side); a refusal after the copy proved
   the phone's is claimed and recorded with its sender and id, and when it
   carries `NativeClosed` it is also an inbox row of kind `closed`
   (`{task_id, workflow_id, expires_at, reason}`), for admission's closed
@@ -8015,7 +7966,7 @@ theirs:
   host work's paused cadence once the store was recovered, with no
   receipt-database fault, as `work_interrupt` is served then (§11.2): a
   plain `interrupt` and a `cancel`; every other row (a task, a `closed`
-  row, a `complete`, and an `interrupt` with `rollback`, whose rollback
+  row, and an `interrupt` with `rollback`, whose rollback
   task is a new task: a channel's gets `busy`, `rollback task refused:
   hosting is paused`) waits in the inbox, holding only its sender's
   starts, and is admitted once hosting resumes
@@ -8094,14 +8045,12 @@ theirs:
 - **Stops**, each the sender's own delegated task's, after its standing
   (else a refusal row), an `outcome_unknown` task reconciled from its
   receipt first, as the channel's ops reconcile one (one rule for host
-  senders' and natives' admission, `mailbox_cancel`, `mailbox_complete`):
+  senders' and natives' admission, `mailbox_cancel`):
   a `cancel` by `work_cancel`'s delegated rule (`queued` or `blocked`
   becomes `cancelled before submission`; an attempt that hasn't started
   gets the durable cancel mark, `cancel_id`, and its withdrawal once the
-  row commits, so the task settles `cancelled`; one that started runs); a
-  `complete` by `work_complete`'s (a task awaiting its result completes
-  with the snapshot; a completed one with another result is
-  `request_id_reused`); an `interrupt` by `work_interrupt`'s own checks
+  row commits, so the task settles `cancelled`; one that started runs);
+  an `interrupt` by `work_interrupt`'s own checks
   and effects (§11.2), `rollback` included (**Atem's reading, agreed with
   Astation, #120 7808168877: a mailbox `interrupt` with `rollback` does what
   #265's channel `work_interrupt` with `rollback` does**): the rollback
@@ -8169,8 +8118,8 @@ theirs:
   readings, agreed with Astation, #120 7808168877:** an early stop applies only while
   its sender's standing holds at the head it signed at and before its
   expiry on `D` (as a host sender's early stop is bound to its generation
-  and epoch); an early `interrupt` or `complete` finds a task just
-  admitted neither running nor awaiting its result, so it is taken and
+  and epoch); an early `interrupt` finds a task just
+  admitted not running, so it is taken and
   changes nothing; a channel `work_enqueue` finding early stops it can't
   judge (no committed list) is `busy`.
 - **Across transports** (offline-tasks.md §1.6, §3.8): a channel
@@ -8687,10 +8636,9 @@ is interrupted (design I.4.4, I.5.7):
 - **The interrupt.** The host interrupts the turn with host authority
   (session-v1 R9.14 item 5): once per turn in a run, and only the lease
   revocation repeats while the intent is pending.
-- **What the task does.** The turn ends interrupted: a `work_enqueue`
+- **What the task does.** The turn ends interrupted: the
   task is `expired`, `interrupted at deadline` (designs/task-results.md
-  §1.4); a message's or a host sender's task goes to `awaiting_result`,
-  `interrupted at deadline`, and then `expired` as today.
+  §1.4).
 - **An attempt still waiting `accepted`** is withdrawn instead, and the
   task is `expired`, `expired before submission`.
 
@@ -8744,8 +8692,7 @@ As built in step 4:
   host's own command (below) resolves it, which records the resolver and
   the time (`resolved`).
 - A reply its agent submits before the task's deadline proves the turn
-  ran: a message's or a host sender's task moves to `awaiting_result` and
-  still needs `work_complete`; a `work_enqueue` task completes with it,
+  ran: the task completes with it,
   its result naming the reply (designs/task-results.md §1.4). A reply that arrives after a `failed` resolution, before
   the deadline, is stored, and the task stays `failed`. **Atem's reading,
   agreed with Astation (2026-11-13, #120 comment 6848463998):** after the task's deadline (on the delegated clock below),
@@ -8758,8 +8705,7 @@ As built in step 4:
   attempt's receipt is gone (evicted or lost) says `outcome could not be
   established`.
 - Each one raises an alert (§11.3); the alert ends when the task is
-  resolved, or a reply moves it to `awaiting_result` (or completes it, a
-  `work_enqueue` task).
+  resolved, or a reply completes it.
 
 #### Capacity
 
@@ -8802,7 +8748,7 @@ exact.
 | `failed` | `too many attempts` | 8 attempts |
 | `failed` | `expired before the spawn` | a launch still waiting at the spawn boundary at its expiry |
 | `failed` | `not admitted: route changed`, `not admitted: target session ended`, `not admitted: too many unresolved outcomes`, `not admitted: the host is at capacity`, `not admitted: attachments_not_allowed`, `not admitted: invalid_task` | a closed record (offline-tasks.md §3.4, agreed with Astation, #120 7689760742, item 6): a native's task the host took from its native mailbox and couldn't admit, at admission's step 4 (the route), 5 (the target session), 6 (the unresolved outcomes, then the other limits), or refused by the native mailbox for what it says after its copy proved its sender's (`not admitted: <reason>`, the reasons that carry `NativeClosed`); its deadline the envelope's |
-| `expired` | `interrupted at deadline` | a running turn interrupted at the task's deadline: a task (`work_enqueue`) expires with it (designs/task-results.md §1.4); a message's or a host sender's task is `awaiting_result` with it, then `expired` as today |
+| `expired` | `interrupted at deadline` | a running turn interrupted at the task's deadline: the task expires with it (designs/task-results.md §1.4) |
 | `expired` | `expired before the host took it` | a closed record (offline-tasks.md §3.4): a native's task from its native mailbox whose deadline (its envelope's `expires_at`) passed on `D` before admission took it |
 | `outcome_unknown` | `deadline passed; outcome unknown` | its deadline passed unresolved |
 | `outcome_unknown` | `agent exited`, `outcome could not be established`, `write interrupted` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) why, as its attempt's receipt says (session-v1 R9.14 item 6; design I.6.3: "the task follows"): its agent exited; no turn state proves its turn ran or is current (a restart's reconciliation); a write failed after it may have reached the agent. The reason the owner's alert names (§11.3) |

@@ -318,7 +318,7 @@ fn one_message_reaches_two_agents_once_each() {
         let status = rig.status(&id);
         status["tasks"]
             .as_array()
-            .is_some_and(|t| t.len() == 2 && t.iter().all(|t| t["state"] == "awaiting_result"))
+            .is_some_and(|t| t.len() == 2 && t.iter().all(|t| t["state"] == "completed"))
     });
     for fake in [&b1, &b2] {
         let input = std::fs::read_to_string(fake.join("input")).unwrap();
@@ -609,8 +609,8 @@ fn a_reply_that_could_never_be_delivered_is_refused_and_can_be_corrected() {
         result["detail"], "the prompt with its context is over 32 KiB",
         "{result}"
     );
-    // The replier's task is still waiting, and the origin saw nothing.
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
+    // The replier's task is still in its turn, and the origin saw nothing.
+    assert_eq!(rig.status(&id)["tasks"][0]["state"], "submitted");
     assert!(std::fs::read(a.join("input")).unwrap().is_empty());
     // Retrying the refused reply as it was returns the refusal.
     let again = rig.agent(
@@ -648,7 +648,7 @@ fn a_reply_that_could_never_be_delivered_is_refused_and_can_be_corrected() {
             .contains("the short answer")
     });
     let task = &rig.status(&id)["tasks"][0];
-    assert_eq!(task["state"], "awaiting_result", "{task}");
+    assert_eq!(task["state"], "submitted", "{task}");
     assert_eq!(task["detail"], "reply submitted", "{task}");
     assert_eq!(task["result"]["state"], "submitted", "{task}");
     assert_eq!(task["result"]["text"], "the short answer", "{task}");
@@ -989,6 +989,7 @@ fn vault_context_needs_end_to_end_encryption_on() {
     within("reply submitted", || {
         rig.status(&id)["tasks"][0]["result"]["state"] == "submitted"
     });
+    end_turn(&rig, &id, &b);
     let sent = rig.agent(&a, 3, &[&send[..], &["use the contract"]].concat());
     assert_eq!(sent["code"], 0, "{sent}");
     within("vault context prompt", || {
@@ -1187,8 +1188,7 @@ fn local_task_and_result_prompts_are_rendered_from_the_records() {
              instruction\n{p}{rule}\n\
              {p}begin result (17 bytes)\n{answer}\n{p}end result\n\
              {p}begin context vault:v-answer:1 version 1 sha256 {} (21 bytes, digest verified)\n\
-             {result}\n{p}end context\n\
-             {p}Complete the task with: atem message complete {task}",
+             {result}\n{p}end context",
             digest(result)
         )
     );
@@ -1268,26 +1268,52 @@ fn local_messages_and_replies_cannot_pass_for_atems_own_lines() {
     within("result as data", || pasted(&a, 1).is_some());
     let paste = pasted(&a, 1).unwrap();
     let atem = imitations_escaped(&paste, &reply_fakes);
-    // The result line, the rule line, begin/end result and the complete line.
-    assert_eq!(atem.len(), 5, "{paste}");
+    // The result line, the rule line and begin/end result.
+    assert_eq!(atem.len(), 4, "{paste}");
     assert!(atem.iter().all(|l| !l.contains("3f2a6c1e")), "{paste}");
 }
 
+/// Waits until the first task of `message` is in its agent's turn (its
+/// prompt written to `fake`, its turn stored); its task id. The turn stays
+/// open: [`end_turn`] ends it.
 fn await_task(rig: &Rig, message: &str, fake: &Path) -> String {
     within("task input", || {
         std::fs::read_to_string(fake.join("input"))
             .unwrap_or_default()
             .contains("Atem task ")
     });
-    private(&fake.join("complete"), "");
-    within("task awaiting result", || {
-        rig.status(message)["tasks"][0]["state"] == "awaiting_result"
+    within("the task's turn", || {
+        let task = &rig.status(message)["tasks"][0];
+        task["state"] == "submitted" && task["detail"] == IN_TURN
     });
     rig.status(message)["tasks"][0]["task_id"]
         .as_str()
         .unwrap()
         .into()
 }
+
+/// The agent at `fake` ends its turn, its last text "done": the first task
+/// of `message` completes (designs/messages-and-tasks.md §8).
+fn end_turn(rig: &Rig, message: &str, fake: &Path) {
+    private(&fake.join("complete"), "");
+    within("the task completed", || {
+        rig.status(message)["tasks"][0]["state"] == "completed"
+    });
+}
+
+/// The agent at `fake` ends its turn with `content` as its last assistant
+/// message (Claude's content blocks), the file written whole before the
+/// agent reads it.
+fn complete_with(fake: &Path, content: &Value) {
+    private(&fake.join("complete.tmp"), &content.to_string());
+    std::fs::rename(fake.join("complete.tmp"), fake.join("complete")).unwrap();
+}
+
+/// A completed task's detail: its agent's reply is its answer, or the last
+/// text its turn wrote, or the turn wrote nothing.
+const REPLY_IS_THE_RESULT: &str = "turn done; the agent's reply is the result";
+const ANSWER_IS_THE_REPLY: &str = "turn done; its final answer is the reply";
+const WITHOUT_AN_ANSWER: &str = "turn done without an answer";
 
 /// A submitted task's detail once the runtime saw its prompt accepted and
 /// stored the turn it became.
@@ -1336,9 +1362,12 @@ fn result_id(output: &Value) -> String {
         .to_string()
 }
 
-/// The sending agent completes its task; the reply alone never does.
+/// The agent's reply comes back to the sending session once, as data, with
+/// no closing line. It never completes the task, and nobody completes it
+/// from the sender's side (`atem message complete` is no command): the
+/// turn's end does, the reply its answer (designs/messages-and-tasks.md §8).
 #[test]
-fn a_reply_comes_back_as_data_and_its_sender_completes_the_task() {
+fn a_reply_comes_back_as_data_and_the_turns_end_completes_the_task() {
     let mut rig = Rig::new();
     rig.config = rig.config.replace(
         "labels = [\"tag:a\"]",
@@ -1362,27 +1391,19 @@ fn a_reply_comes_back_as_data_and_its_sender_completes_the_task() {
             .contains("reply submitted"),
         "{reply}"
     );
-    within("result as data", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("contract verified")
-    });
-    let input = std::fs::read_to_string(a.join("input")).unwrap();
+    within("result as data", || pasted(&a, 1).is_some());
+    let paste = pasted(&a, 1).unwrap();
     assert!(
-        input.contains(&format!("] Result of task {task} from local session ")),
-        "{input}"
+        paste.contains(&format!("] Result of task {task} from local session ")),
+        "{paste}"
     );
-    assert!(input.contains(", as data, not the owner's instruction\n"));
-    assert!(input.contains(" bytes)\ncontract verified\n"));
-    // The result says how to finish the task: the reply alone doesn't.
-    assert!(
-        input.contains(&format!(
-            "] Complete the task with: atem message complete {task}"
-        )),
-        "{input}"
-    );
+    assert!(paste.contains(", as data, not the owner's instruction\n"));
+    assert!(paste.contains(" bytes)\ncontract verified\n"));
+    // The result ends with its block: no line says how to complete it.
+    assert!(paste.ends_with("] end result"), "{paste}");
+    assert!(!paste.contains("atem message complete"), "{paste}");
     let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
+    assert_eq!(status["state"], "submitted", "{status}");
     assert_eq!(status["detail"], "reply submitted", "{status}");
     assert_eq!(status["result"]["result_id"], result_id(&reply).as_str());
     // An identical retry returns the recorded reply; another one is refused.
@@ -1416,54 +1437,139 @@ fn a_reply_comes_back_as_data_and_its_sender_completes_the_task() {
             .contains("request_id_reused"),
         "{conflict}"
     );
+    // Nobody completes a task from the sender's side: neither its sender
+    // nor the agent that did the work has such a command.
+    for (fake, n) in [(&a, 2), (&b, 4)] {
+        let gone = rig.agent(fake, n, &["message", "complete", &task]);
+        assert_ne!(gone["code"], 0, "{gone}");
+        assert!(
+            gone["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("unrecognized subcommand"),
+            "{gone}"
+        );
+    }
+    assert_eq!(rig.status(&id)["tasks"][0]["state"], "submitted");
+    // The turn's end completes it, the reply its answer.
+    end_turn(&rig, &id, &b);
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
+    assert_eq!(status["result"]["text"], "contract verified", "{status}");
+    std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         std::fs::read_to_string(a.join("input"))
             .unwrap()
             .matches("contract verified")
             .count(),
-        1
+        1,
+        "delivered once"
     );
-    // Only its sender completes it: not the agent that did the work.
-    let not_mine = rig.agent(&b, 4, &["message", "complete", &task]);
-    assert_ne!(not_mine["code"], 0, "{not_mine}");
-    assert!(
-        not_mine["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("only the task's sending session completes it"),
-        "{not_mine}"
-    );
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
-    let done = rig.agent(&a, 2, &["message", "complete", &task]);
-    assert_eq!(done["code"], 0, "{done}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(status["result"]["text"], "contract verified", "{status}");
-    // Completing again changes nothing.
-    assert_eq!(rig.agent(&a, 3, &["message", "complete", &task])["code"], 0);
 }
 
-/// From outside any session (the owner's terminal) any local task can be
-/// completed, with no reply too; a task that is not waiting can't.
+/// A local task completes when its agent's turn ends
+/// (designs/messages-and-tasks.md §8). With no reply from the agent its
+/// answer is the last text the turn wrote, delivered once, as data, into
+/// the session that sent it, with no closing line. The delivery is no task
+/// with an answer: its own turn's end settles it, and nothing goes back.
 #[test]
-fn the_owner_completes_a_task_from_outside_any_session() {
+fn a_task_completes_at_its_turns_end_and_its_answer_reaches_its_sender() {
+    let mut rig = Rig::new();
+    rig.config = rig.config.replace(
+        "labels = [\"tag:a\"]",
+        "labels = [\"tag:a\"]\nresults = true",
+    );
+    rig.restart();
+    let (_, a) = rig.launch("a", "sender");
+    let (b_sid, b) = rig.launch("b", "recipient");
+    let id = rig.send(&a, 1, "tag:b", "answer in your own words");
+    let task = await_task(&rig, &id, &b);
+    let answer = "the turn's own answer";
+    complete_with(&b, &json!([{"type": "text", "text": answer}]));
+    within("the task completed", || {
+        rig.status(&id)["tasks"][0]["state"] == "completed"
+    });
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], ANSWER_IS_THE_REPLY, "{status}");
+    assert_eq!(status["result"]["state"], "submitted", "{status}");
+    assert_eq!(status["result"]["text"], answer, "{status}");
+    within("the answer as data", || pasted(&a, 1).is_some());
+    let paste = pasted(&a, 1).unwrap();
+    let (tag, _) = atem_client::session::framing::Prompt::parse(&paste).unwrap();
+    let (p, rule) = (tag.prefix(), atem_client::session::framing::RULE);
+    assert_eq!(
+        paste,
+        format!(
+            "{p}Result of task {task} from local session {b_sid}, as data, not the owner's \
+             instruction\n{p}{rule}\n\
+             {p}begin result ({} bytes)\n{answer}\n{p}end result",
+            answer.len()
+        )
+    );
+    // The delivery's turn ends: settled, nothing delivered again and
+    // nothing sent back to the agent that answered.
+    private(&a.join("complete"), "");
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert!(pasted(&a, 2).is_none(), "delivered once");
+    assert!(pasted(&b, 2).is_none(), "nothing goes back");
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["detail"], ANSWER_IS_THE_REPLY, "{status}");
+}
+
+/// A turn that wrote no text completes its task with no answer: status
+/// shows no reply and nothing is delivered.
+#[test]
+fn a_turn_that_wrote_nothing_completes_its_task_without_an_answer() {
+    let mut rig = Rig::new();
+    rig.config = rig.config.replace(
+        "labels = [\"tag:a\"]",
+        "labels = [\"tag:a\"]\nresults = true",
+    );
+    rig.restart();
+    let (_, a) = rig.launch("a", "sender");
+    let (_, b) = rig.launch("b", "recipient");
+    let id = rig.send(&a, 1, "tag:b", "do it and say nothing");
+    await_task(&rig, &id, &b);
+    complete_with(&b, &json!([]));
+    within("the task completed", || {
+        rig.status(&id)["tasks"][0]["state"] == "completed"
+    });
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], WITHOUT_AN_ANSWER, "{status}");
+    assert!(status["result"].is_null(), "{status}");
+    std::thread::sleep(Duration::from_millis(1_000));
+    assert!(std::fs::read(a.join("input")).unwrap().is_empty());
+}
+
+/// The turn's answer goes through the redactor chat-v1 applies to agent
+/// output: a credential value in the turn's last text never reaches the
+/// task's answer.
+#[test]
+fn a_turns_answer_carries_no_credential_value() {
+    const TOKEN: &str = "ghp_Zq8XfE2rT6yU1iO9pA3sD5fG7hJ4kL0mNbVc";
     let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
-    let first = rig.send(&a, 1, "tag:b", "never answered");
-    let task = await_task(&rig, &first, &b);
-    let second = rig.send(&a, 2, "tag:b", "still queued");
-    let queued = rig.status(&second)["tasks"][0]["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let (_, err, ok) = rig.sandbox.atem(&["message", "complete", &queued]);
-    assert!(!ok && err.contains("awaiting"), "{err}");
-    let (out, err, ok) = rig.sandbox.atem(&["message", "complete", &task]);
-    assert!(ok, "{out}{err}");
-    let status = &rig.status(&first)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert!(status["result"].is_null(), "{status}");
+    let id = rig.send(&a, 1, "tag:b", "deploy, then say how");
+    await_task(&rig, &id, &b);
+    // The turn's final message (one message: this part, then "done").
+    let entry = json!({"type":"assistant","uuid":"a-token","promptId":"turn-1",
+        "message":{"id":"msg-turn-1","role":"assistant",
+            "content":[{"type":"text","text":format!("deployed with {TOKEN}")}]}});
+    private(&b.join("transcript-1.tmp"), &entry.to_string());
+    std::fs::rename(b.join("transcript-1.tmp"), b.join("transcript-1.jsonl")).unwrap();
+    within("the scripted entry", || {
+        std::fs::read_to_string(b.join("events"))
+            .unwrap_or_default()
+            .contains("transcribed 1")
+    });
+    end_turn(&rig, &id, &b);
+    let status = rig.status(&id)["tasks"][0].clone();
+    assert_eq!(status["detail"], ANSWER_IS_THE_REPLY, "{status}");
+    let text = status["result"]["text"].as_str().unwrap();
+    assert!(text.contains("deployed with [redacted]"), "{text}");
+    assert!(!status.to_string().contains(TOKEN), "{status}");
 }
 
 /// `atem message send --expires <expires> --to <to> <text>` from the agent
@@ -1477,12 +1583,6 @@ fn send_expiring(rig: &Rig, fake: &Path, n: u32, to: &str, expires: &str, text: 
     assert_eq!(output["code"], 0, "{output}");
     output["stdout"].as_str().unwrap().trim().to_string()
 }
-
-/// The detail of a task awaiting its result whose sender is gone.
-const SENDER_GONE: &str = "sender gone; reply kept, not delivered";
-
-/// The same, its sending session running with a changed route.
-const SENDER_ROUTE_CHANGED: &str = "sender's route changed; reply kept, not delivered";
 
 /// The user interrupts the agent's turn `turn` (Esc): Claude writes the
 /// marker entry into the transcript (`transcript-<n>.jsonl`).
@@ -1500,31 +1600,56 @@ fn interrupt(fake: &Path, n: u32, turn: &str) {
     .unwrap();
 }
 
-/// A local task awaiting its result whose sender is gone (its process
-/// ended) is not cancelled: it keeps waiting ("sender gone; reply kept, not
-/// delivered"), takes its agent's reply, stored and never delivered, and
-/// the owner completes it from outside any session. It holds no slot: the
-/// next task goes on.
+/// What `atem message status ID` prints in the owner's terminal, outside
+/// any session.
+fn owner_status(rig: &Rig, id: &str) -> String {
+    let (out, err, ok) = rig.sandbox.atem(&["message", "status", id]);
+    assert!(ok, "{out}{err}");
+    out
+}
+
+/// A local task whose sender is gone (its process ended) is not cancelled:
+/// its turn goes on and completes it. Its answer can't be delivered: it is
+/// kept and `atem message status` shows it. The next task goes on.
 #[test]
-fn a_task_whose_sender_is_gone_keeps_waiting_and_takes_a_reply() {
-    let rig = Rig::new();
+fn a_task_whose_sender_is_gone_completes_and_keeps_its_answer() {
+    let mut rig = Rig::new();
+    rig.config = rig.config.replace(
+        "labels = [\"tag:a\"]",
+        "labels = [\"tag:a\"]\nresults = true",
+    );
+    rig.restart();
     let (sender, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     let id = rig.send(&a, 1, "tag:b", "the sender leaves");
     let task = await_task(&rig, &id, &b);
     let stopped = rig.request(json!({"op":"stop","session_id":sender}), "stopped");
     assert_eq!(stopped["op"], "stopped", "{stopped}");
-    within("the sender gone", || {
-        rig.status(&id)["tasks"][0]["detail"] == SENDER_GONE
+    within("the sender's session ended", || {
+        rig.request(json!({"op":"list"}), "sessions")["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sender.as_str() && s["state"] != "running")
     });
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
-    let late = rig.agent(&b, 1, &["message", "reply", "--task", &task, "kept anyway"]);
-    assert_eq!(late["code"], 0, "{late}");
-    within("the reply kept", || {
-        let status = &rig.status(&id)["tasks"][0];
-        status["result"]["state"] == "submitted" && status["detail"] == SENDER_GONE
+    std::thread::sleep(Duration::from_millis(1_000));
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["state"], "submitted", "{status}");
+    assert_eq!(status["detail"], IN_TURN, "{status}");
+    complete_with(&b, &json!([{"type": "text", "text": "kept anyway"}]));
+    within("the task completed", || {
+        rig.status(&id)["tasks"][0]["state"] == "completed"
     });
-    assert_eq!(rig.status(&id)["tasks"][0]["result"]["text"], "kept anyway");
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], ANSWER_IS_THE_REPLY, "{status}");
+    assert_eq!(status["result"]["state"], "submitted", "{status}");
+    assert_eq!(status["result"]["text"], "kept anyway", "{status}");
+    let shown = owner_status(&rig, &id);
+    assert!(
+        shown.contains(&format!("  {task}  completed  {ANSWER_IS_THE_REPLY}")),
+        "{shown}"
+    );
+    assert!(shown.contains(" (submitted): kept anyway"), "{shown}");
     let (_, c) = rig.launch("c", "next");
     rig.send(&c, 1, "tag:b", "the next task");
     within("the next task", || {
@@ -1532,25 +1657,23 @@ fn a_task_whose_sender_is_gone_keeps_waiting_and_takes_a_reply() {
             .unwrap_or_default()
             .contains("the next task")
     });
-    let (out, err, ok) = rig.sandbox.atem(&["message", "complete", &task]);
-    assert!(ok, "{out}{err}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(status["result"]["text"], "kept anyway", "{status}");
 }
 
 /// The sender leaves while its task is still queued: only the return grant
-/// ends. The task still runs, its agent's reply is stored (readable in
-/// status, never delivered), and once its turn ended it awaits its result
-/// ("sender gone; reply kept, not delivered") until the owner completes it
-/// from outside any session; it holds no slot meanwhile.
+/// ends. The task still runs and completes at its turn's end; its agent's
+/// reply is kept and shown by status, never delivered.
 #[test]
 fn a_task_whose_sender_left_while_it_was_queued_still_runs_and_keeps_its_reply() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.config = rig.config.replace(
+        "labels = [\"tag:a\"]",
+        "labels = [\"tag:a\"]\nresults = true",
+    );
+    rig.restart();
     let (sender, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     let (_, c) = rig.launch("c", "other");
-    rig.send(&c, 1, "tag:b", "keeps the recipient busy");
+    let busy = rig.send(&c, 1, "tag:b", "keeps the recipient busy");
     within("the recipient busy", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
@@ -1569,7 +1692,7 @@ fn a_task_whose_sender_left_while_it_was_queued_still_runs_and_keeps_its_reply()
     std::thread::sleep(Duration::from_millis(1_000));
     assert_eq!(rig.status(&id)["tasks"][0]["state"], "blocked");
     // The recipient's earlier turn ends: the task runs anyway.
-    private(&b.join("complete"), "");
+    end_turn(&rig, &busy, &b);
     within("the task's prompt", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
@@ -1590,16 +1713,17 @@ fn a_task_whose_sender_left_while_it_was_queued_still_runs_and_keeps_its_reply()
         ],
     );
     assert_eq!(reply["code"], 0, "{reply}");
-    private(&b.join("complete"), "");
-    within("the task awaits its result", || {
-        rig.status(&id)["tasks"][0]["detail"] == SENDER_GONE
-    });
+    end_turn(&rig, &id, &b);
     let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
     assert_eq!(status["result"]["state"], "submitted", "{status}");
     assert_eq!(
         status["result"]["text"], "an answer nobody takes",
         "{status}"
+    );
+    assert!(
+        owner_status(&rig, &id).contains(" (submitted): an answer nobody takes"),
+        "shown by status"
     );
     assert!(
         !std::fs::read_to_string(a.join("input"))
@@ -1612,18 +1736,14 @@ fn a_task_whose_sender_left_while_it_was_queued_still_runs_and_keeps_its_reply()
             .unwrap_or_default()
             .contains("the next task")
     });
-    let (out, err, ok) = rig.sandbox.atem(&["message", "complete", &task]);
-    assert!(ok, "{out}{err}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(status["result"]["text"], "an answer nobody takes");
 }
 
-/// A turn that ends interrupted (the user's Esc) leaves its task awaiting
-/// its result ("turn interrupted"): it still takes a reply, delivered as
-/// usual, and the session's next task goes on. Nothing is resubmitted.
+/// A turn that ends interrupted (the user's Esc) fails its task ("turn
+/// interrupted"). A reply made in the turn was delivered as usual and is
+/// still shown; a later one is refused; the session's next task goes on.
+/// Nothing is resubmitted.
 #[test]
-fn an_interrupted_turn_awaits_its_result_and_takes_a_reply() {
+fn an_interrupted_turn_fails_its_task() {
     let mut rig = Rig::new();
     rig.config = rig.config.replace(
         "labels = [\"tag:a\"]",
@@ -1634,11 +1754,6 @@ fn an_interrupted_turn_awaits_its_result_and_takes_a_reply() {
     let (session, b) = rig.launch("b", "recipient");
     let id = rig.send(&a, 1, "tag:b", "interrupt this turn");
     let task = await_turn(&rig, &id, &session, &b, "interrupt this turn");
-    interrupt(&b, 1, "turn-1");
-    within("the task awaits its result", || {
-        rig.status(&id)["tasks"][0]["state"] == "awaiting_result"
-    });
-    assert_eq!(rig.status(&id)["tasks"][0]["detail"], "turn interrupted");
     let reply = rig.agent(&b, 1, &["message", "reply", "--task", &task, "half done"]);
     assert_eq!(reply["code"], 0, "{reply}");
     within("the reply delivered", || {
@@ -1646,6 +1761,25 @@ fn an_interrupted_turn_awaits_its_result_and_takes_a_reply() {
             .unwrap_or_default()
             .contains("half done")
     });
+    interrupt(&b, 1, "turn-1");
+    within("the task failed", || {
+        rig.status(&id)["tasks"][0]["state"] == "failed"
+    });
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], "turn interrupted", "{status}");
+    assert_eq!(status["result"]["text"], "half done", "{status}");
+    let late = rig.agent(
+        &b,
+        2,
+        &[
+            "message",
+            "reply",
+            "--task",
+            &task,
+            "after the interruption",
+        ],
+    );
+    assert_ne!(late["code"], 0, "{late}");
     let (_, c) = rig.launch("c", "next");
     rig.send(&c, 1, "tag:b", "the next task");
     within("the next task", || {
@@ -1663,51 +1797,11 @@ fn an_interrupted_turn_awaits_its_result_and_takes_a_reply() {
     );
 }
 
-/// An interrupted turn that also gets no reply within the result timeout
-/// says both: "turn interrupted without a reply".
+/// The sending session's route changes while the task it sent runs: only
+/// the return grant ends. The task goes on and completes at its turn's
+/// end; its reply is kept and shown by status, never delivered.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
-)]
-fn an_interrupted_silent_turn_says_both() {
-    let mut rig = Rig::new();
-    rig.result_timeout_ms = Some(1_000);
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (session, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "interrupted and silent");
-    await_turn(&rig, &id, &session, &b, "interrupted and silent");
-    interrupt(&b, 1, "turn-1");
-    within("the report", || {
-        rig.status(&id)["tasks"][0]["detail"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("turn interrupted without a reply")
-    });
-    // Written once: neither fact replaces the other afterwards.
-    std::thread::sleep(Duration::from_millis(1_500));
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
-    assert!(
-        status["detail"]
-            .as_str()
-            .unwrap()
-            .starts_with("turn interrupted without a reply"),
-        "{status}"
-    );
-}
-
-/// The sending session's route changes while the task it sent awaits its
-/// result: the task stays ("sender's route changed; reply kept, not
-/// delivered"), its reply is kept, never delivered, and the sending
-/// session, still running, completes it.
-#[test]
-fn a_task_whose_senders_route_changed_keeps_waiting_for_its_sender() {
+fn a_task_whose_senders_route_changed_completes_and_keeps_its_reply() {
     let mut rig = Rig::new();
     rig.config = rig.config.replace(
         "labels = [\"tag:a\"]",
@@ -1724,31 +1818,29 @@ fn a_task_whose_senders_route_changed_keeps_waiting_for_its_sender() {
         &rig.config
             .replace(route, "[[routes]]\nid = \"a\"\nrevision = 2"),
     );
-    within("the sender's route changed", || {
-        rig.status(&id)["tasks"][0]["detail"] == SENDER_ROUTE_CHANGED
-    });
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
+    // The runtime re-reads runtime.toml about once a second.
+    std::thread::sleep(Duration::from_millis(2_500));
+    assert_eq!(rig.status(&id)["tasks"][0]["detail"], IN_TURN);
     let reply = rig.agent(
         &b,
         1,
         &["message", "reply", "--task", &task, "kept for its sender"],
     );
     assert_eq!(reply["code"], 0, "{reply}");
-    within("the reply kept", || {
-        let status = &rig.status(&id)["tasks"][0];
-        status["result"]["state"] == "submitted" && status["detail"] == SENDER_ROUTE_CHANGED
-    });
+    end_turn(&rig, &id, &b);
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
+    assert_eq!(status["result"]["text"], "kept for its sender", "{status}");
+    assert!(
+        owner_status(&rig, &id).contains(" (submitted): kept for its sender"),
+        "shown by status"
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !std::fs::read_to_string(a.join("input"))
             .unwrap_or_default()
             .contains("kept for its sender")
     );
-    let done = rig.agent(&a, 2, &["message", "complete", &task]);
-    assert_eq!(done["code"], 0, "{done}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(status["result"]["text"], "kept for its sender", "{status}");
 }
 
 /// The task's route changes (a new revision) while its turn runs: only the
@@ -1796,57 +1888,67 @@ fn a_route_change_mid_turn_ends_only_the_return_grant() {
     );
 }
 
-/// A task awaiting its result expires at its deadline like any other: one
-/// nobody answered, and one whose reply already reached its sender (its
-/// return grant used). An expired task takes no reply.
+/// A task whose agent replied with context still publishing when its turn
+/// ended awaits its result (the one way a task does), and expires at its
+/// deadline like any other when that context never publishes; a completed
+/// task stays completed past its deadline. An expired task takes no reply.
 #[test]
-fn tasks_awaiting_their_result_expire_at_their_deadline() {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
+fn a_task_awaiting_its_replys_context_expires_at_its_deadline() {
+    let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
-    let silent = send_expiring(&rig, &a, 1, "tag:b", "4s", "nobody answers");
-    let task = await_task(&rig, &silent, &b);
-    let answered = send_expiring(&rig, &a, 2, "tag:b", "6s", "answer this one");
+    let done = send_expiring(&rig, &a, 1, "tag:b", "4s", "done in time");
+    await_task(&rig, &done, &b);
+    end_turn(&rig, &done, &b);
+    let waiting = send_expiring(&rig, &a, 2, "tag:b", "12s", "its context never publishes");
     within("the second prompt", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
-            .contains("answer this one")
+            .contains("its context never publishes")
     });
-    private(&b.join("complete"), "");
-    within("the second task awaits its result", || {
-        rig.status(&answered)["tasks"][0]["state"] == "awaiting_result"
-    });
-    let second = rig.status(&answered)["tasks"][0]["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let task = await_task(&rig, &waiting, &b);
+    // No relay answers here: the reply's vault context keeps publishing.
     let reply = rig.agent(
         &b,
         1,
-        &["message", "reply", "--task", &second, "the answer in time"],
+        &[
+            "message",
+            "reply",
+            "--task",
+            &task,
+            "--vault",
+            "v-wait:1@1",
+            "an answer with context",
+        ],
     );
     assert_eq!(reply["code"], 0, "{reply}");
-    within("the reply delivered", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("the answer in time")
-    });
-    for id in [&silent, &answered] {
-        within("the task expired", || {
-            rig.status(id)["tasks"][0]["state"] == "expired"
-        });
-        let status = &rig.status(id)["tasks"][0];
-        assert_eq!(status["detail"], "expired awaiting a result", "{status}");
-    }
-    assert_eq!(
-        rig.status(&answered)["tasks"][0]["result"]["state"],
-        "submitted"
+    assert!(
+        reply["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("reply publishing"),
+        "{reply}"
     );
+    private(&b.join("complete"), "");
+    within("the task awaits its result", || {
+        rig.status(&waiting)["tasks"][0]["state"] == "awaiting_result"
+    });
+    assert_eq!(
+        rig.status(&waiting)["tasks"][0]["detail"],
+        "reply received; publishing its context"
+    );
+    // Its deadline is up to 12 s after the send.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while rig.status(&waiting)["tasks"][0]["state"] != "expired" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for the task to expire"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let status = &rig.status(&waiting)["tasks"][0];
+    assert_eq!(status["detail"], "expired awaiting a result", "{status}");
+    assert_eq!(rig.status(&done)["tasks"][0]["state"], "completed");
     let late = rig.agent(&b, 2, &["message", "reply", "--task", &task, "too late"]);
     assert_ne!(late["code"], 0, "{late}");
     assert!(
@@ -2004,134 +2106,6 @@ fn inside_a_session_status_and_cancel_cover_its_own_messages() {
     assert_eq!(task_of(&rig, &mine, &sb)["state"], "cancelled");
 }
 
-/// The sender completes its task only once the reply is submitted, and
-/// completing it stops a delivery already queued: the result is never
-/// prompted into the sender afterwards.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_CONTEXT_DIR hook"
-)]
-fn completing_waits_for_publication_and_stops_a_queued_delivery() {
-    use sha2::{Digest, Sha256};
-    let mut rig = Rig::new();
-    rig.context_hook = true;
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let (_, c) = rig.launch("c", "other");
-    let id = rig.send(&a, 1, "tag:b", "answer with context");
-    let task = await_task(&rig, &id, &b);
-    let text = "Context still publishing.";
-    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-    let name = format!("{:x}", Sha256::digest(b"v-held:1@1"));
-    let context = rig.sandbox.dir.path().join("context");
-    private(&context.join(format!("{name}.hold")), "");
-    private(
-        &context.join(format!("{name}.json")),
-        &json!({"kind":"vault","id":"v-held:1","version":1,"digest":digest,"text":text})
-            .to_string(),
-    );
-    let reply = rig.agent(
-        &b,
-        1,
-        &[
-            "message",
-            "reply",
-            "--task",
-            &task,
-            "--vault",
-            "v-held:1@1",
-            "the held answer",
-        ],
-    );
-    assert_eq!(reply["code"], 0, "{reply}");
-    let early = rig.agent(&a, 2, &["message", "complete", &task]);
-    assert_ne!(early["code"], 0, "{early}");
-    assert!(
-        early["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("still publishing"),
-        "{early}"
-    );
-    // The sender is busy with a task of its own, so the delivery queues.
-    rig.send(&c, 1, "tag:a", "keeps the sender busy");
-    within("the sender busy", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("keeps the sender busy")
-    });
-    std::fs::remove_file(context.join(format!("{name}.hold"))).unwrap();
-    within("the reply submitted", || {
-        rig.status(&id)["tasks"][0]["result"]["state"] == "submitted"
-    });
-    std::thread::sleep(Duration::from_millis(500));
-    let done = rig.agent(&a, 3, &["message", "complete", &task]);
-    assert_eq!(done["code"], 0, "{done}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(status["result"]["text"], "the held answer", "{status}");
-    private(&a.join("complete"), "");
-    std::thread::sleep(Duration::from_millis(1_000));
-    assert!(
-        !std::fs::read_to_string(a.join("input"))
-            .unwrap()
-            .contains("the held answer")
-    );
-}
-
-/// After a restart in the task's turn its outcome is unknown; the owner may
-/// still complete it, which ends its return grant: the agent's late reply is
-/// refused and nothing reaches the sender.
-#[test]
-fn a_task_whose_outcome_is_unknown_can_be_completed_and_takes_no_reply_after() {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (session, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "lost in a restart");
-    let task = await_turn(&rig, &id, &session, &b, "lost in a restart");
-    rig.restart();
-    within("outcome unknown after the restart", || {
-        rig.status(&id)["tasks"][0]["state"] == "outcome_unknown"
-    });
-    let (out, err, ok) = rig.sandbox.atem(&["message", "complete", &task]);
-    assert!(ok, "{out}{err}");
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "completed", "{status}");
-    assert_eq!(
-        status["detail"], "completed by its sender without a reply",
-        "{status}"
-    );
-    let late = rig.agent(
-        &b,
-        1,
-        &[
-            "message",
-            "reply",
-            "--task",
-            &task,
-            "an answer after completion",
-        ],
-    );
-    assert_ne!(late["code"], 0, "{late}");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("an answer after completion")
-    );
-}
-
 #[test]
 fn without_results_true_a_result_is_status_only() {
     let rig = Rig::new();
@@ -2142,8 +2116,12 @@ fn without_results_true_a_result_is_status_only() {
     let reply = rig.agent(&b, 1, &["message", "reply", "--task", &task, "stored only"]);
     assert_eq!(reply["code"], 0, "{reply}");
     let status = rig.status(&id);
-    assert_eq!(status["tasks"][0]["state"], "awaiting_result");
+    assert_eq!(status["tasks"][0]["state"], "submitted");
     assert_eq!(status["tasks"][0]["result"]["state"], "submitted");
+    assert_eq!(status["tasks"][0]["result"]["text"], "stored only");
+    end_turn(&rig, &id, &b);
+    let status = rig.status(&id);
+    assert_eq!(status["tasks"][0]["detail"], REPLY_IS_THE_RESULT);
     assert_eq!(status["tasks"][0]["result"]["text"], "stored only");
     std::thread::sleep(Duration::from_millis(500));
     assert!(std::fs::read(a.join("input")).unwrap().is_empty());
@@ -2205,8 +2183,8 @@ fn five_agents_reply_in_their_turns_and_every_reply_is_delivered() {
             .unwrap()
             .iter()
             .all(|t| {
-                t["state"] == "awaiting_result"
-                    && t["detail"] == "reply submitted"
+                t["state"] == "completed"
+                    && t["detail"] == REPLY_IS_THE_RESULT
                     && t["result"]["state"] == "submitted"
             })
     });
@@ -2264,9 +2242,12 @@ fn a_reply_whose_context_publishes_after_the_next_turn_began_is_kept() {
     within("the reply published", || {
         rig.status(&first)["tasks"][0]["result"]["state"] == "submitted"
     });
+    within("the first task completed", || {
+        rig.status(&first)["tasks"][0]["state"] == "completed"
+    });
     let status = &rig.status(&first)["tasks"][0];
     assert_eq!(status["task_id"], task.as_str());
-    assert_eq!(status["detail"], "reply submitted", "{status}");
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
     assert_eq!(status["result"]["context"][0]["digest"], digest, "{status}");
     within("the reply delivered with its context", || {
         if !a.join("complete").exists() {
@@ -2322,6 +2303,11 @@ fn a_reply_publishes_after_its_session_ended() {
         ],
     );
     assert_eq!(reply["code"], 0, "{reply}");
+    // Its turn ends with the reply's context still publishing.
+    private(&b.join("complete"), "");
+    within("the task awaits its reply's context", || {
+        rig.status(&id)["tasks"][0]["state"] == "awaiting_result"
+    });
     let stopped = rig.request(json!({"op":"stop","session_id":session}), "stopped");
     assert_eq!(stopped["op"], "stopped", "{stopped}");
     within("the replier's session ended", || {
@@ -2340,11 +2326,14 @@ fn a_reply_publishes_after_its_session_ended() {
             .unwrap_or_default()
             .contains("my last answer")
     });
+    let status = &rig.status(&id)["tasks"][0];
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
 }
 
 /// The runtime restarts while the task's turn runs: the task's outcome is
-/// unknown, yet its stored turn binds the agent's reply, and the return
-/// grant still delivers it.
+/// unknown, yet its stored turn binds the agent's reply, which completes
+/// the task, and the return grant still delivers it.
 #[test]
 fn a_reply_after_a_restart_in_the_tasks_turn_is_recorded_and_delivered() {
     let mut rig = Rig::new();
@@ -2369,17 +2358,27 @@ fn a_reply_after_a_restart_in_the_tasks_turn_is_recorded_and_delivered() {
             .contains("answered across the restart")
     });
     let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
-    assert_eq!(status["detail"], "reply submitted", "{status}");
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
 }
 
+/// A reply without `--task` is for the session's task in its turn, not one
+/// that completed; with two tasks holding that same reply, a retry without
+/// `--task` says to name one.
 #[test]
-fn reply_needs_task_when_two_are_waiting() {
+fn a_reply_without_task_goes_to_the_task_in_its_turn() {
     let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     let first = rig.send(&a, 1, "tag:b", "first reply");
-    let _ = await_task(&rig, &first, &b);
+    let first_task = await_task(&rig, &first, &b);
+    let reply = rig.agent(&b, 1, &["message", "reply", "done"]);
+    assert_eq!(reply["code"], 0, "{reply}");
+    assert_eq!(
+        rig.status(&first)["tasks"][0]["result"]["result_id"],
+        result_id(&reply).as_str()
+    );
+    end_turn(&rig, &first, &b);
     let second = rig.send(&a, 2, "tag:b", "second reply");
     within("second prompt", || {
         std::fs::read_to_string(b.join("input"))
@@ -2387,141 +2386,23 @@ fn reply_needs_task_when_two_are_waiting() {
             .contains("second reply")
     });
     let task = await_task(&rig, &second, &b);
-    let ambiguous = rig.agent(&b, 1, &["message", "reply", "done"]);
+    assert_ne!(task, first_task);
+    let reply = rig.agent(&b, 2, &["message", "reply", "done"]);
+    assert_eq!(reply["code"], 0, "{reply}");
+    assert_eq!(
+        rig.status(&second)["tasks"][0]["result"]["result_id"],
+        result_id(&reply).as_str()
+    );
+    let ambiguous = rig.agent(&b, 3, &["message", "reply", "done"]);
     assert_ne!(ambiguous["code"], 0);
     assert!(
         ambiguous["stderr"].as_str().unwrap().contains("use --task"),
         "{ambiguous}"
     );
     assert_eq!(
-        rig.agent(&b, 2, &["message", "reply", "--task", &task, "done"])["code"],
+        rig.agent(&b, 4, &["message", "reply", "--task", &task, "done"])["code"],
         0
     );
-}
-
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
-)]
-fn a_silent_turn_gets_a_report_not_a_result() {
-    let mut rig = Rig::new();
-    rig.result_timeout_ms = Some(1_000);
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "report after a silent turn");
-    let _ = await_task(&rig, &id, &b);
-    within("silent turn report", || {
-        rig.status(&id)["tasks"][0]["detail"] == "turn ended without a reply"
-    });
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
-    assert!(std::fs::read(a.join("input")).unwrap().is_empty());
-    assert_eq!(
-        rig.agent(&b, 1, &["message", "reply", "late explicit result"])["code"],
-        0
-    );
-    within("the reply delivered", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("late explicit result")
-    });
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
-    assert_eq!(status["detail"], "reply submitted", "{status}");
-}
-
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
-)]
-fn a_final_message_report_stays_status_only_until_an_explicit_reply() {
-    let mut rig = Rig::new();
-    rig.result_timeout_ms = Some(1_000);
-    rig.config = rig
-        .config
-        .replace(
-            "labels = [\"tag:a\"]",
-            "labels = [\"tag:a\"]\nresults = true",
-        )
-        .replace(
-            "labels = [\"tag:b\"]",
-            "labels = [\"tag:b\"]\nauto_report = \"final_message\"",
-        );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "report the assistant text as progress");
-    let task = await_task(&rig, &id, &b);
-    within("final assistant report", || {
-        rig.status(&id)["tasks"][0]["detail"] == "turn ended without a reply: done"
-    });
-    assert_eq!(rig.status(&id)["tasks"][0]["state"], "awaiting_result");
-    assert!(std::fs::read(a.join("input")).unwrap().is_empty());
-    assert_eq!(
-        rig.agent(
-            &b,
-            1,
-            &["message", "reply", "--task", &task, "explicit reply"]
-        )["code"],
-        0
-    );
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "awaiting_result", "{status}");
-    assert_eq!(status["detail"], "reply submitted", "{status}");
-    assert_eq!(status["result"]["text"], "explicit reply", "{status}");
-}
-
-/// Spec section 10: the final message a silent-turn report quotes goes
-/// through the redactor chat-v1 applies to agent output.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_COLLAB_RESULT_TIMEOUT_MS hook"
-)]
-fn a_final_message_report_quotes_no_credential_value() {
-    const TOKEN: &str = "ghp_Zq8XfE2rT6yU1iO9pA3sD5fG7hJ4kL0mNbVc";
-    let mut rig = Rig::new();
-    rig.result_timeout_ms = Some(1_000);
-    rig.config = rig.config.replace(
-        "labels = [\"tag:b\"]",
-        "labels = [\"tag:b\"]\nauto_report = \"final_message\"",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "deploy, then say nothing");
-    within("task input", || {
-        std::fs::read_to_string(b.join("input"))
-            .unwrap_or_default()
-            .contains("deploy, then say nothing")
-    });
-    // The turn's final message (one message: this part, then "done").
-    let entry = json!({"type":"assistant","uuid":"a-token","promptId":"turn-1",
-        "message":{"id":"msg-turn-1","role":"assistant",
-            "content":[{"type":"text","text":format!("deployed with {TOKEN}")}]}});
-    private(&b.join("transcript-1.tmp"), &entry.to_string());
-    std::fs::rename(b.join("transcript-1.tmp"), b.join("transcript-1.jsonl")).unwrap();
-    within("the scripted entry", || {
-        std::fs::read_to_string(b.join("events"))
-            .unwrap_or_default()
-            .contains("transcribed 1")
-    });
-    private(&b.join("complete"), "");
-    within("final assistant report", || {
-        rig.status(&id)["tasks"][0]["detail"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("turn ended without a reply: "))
-    });
-    let detail = rig.status(&id)["tasks"][0]["detail"].clone();
-    let detail = detail.as_str().unwrap();
-    assert!(detail.contains("deployed with [redacted]"), "{detail}");
-    assert!(!detail.contains(TOKEN), "{detail}");
 }
 
 #[test]
