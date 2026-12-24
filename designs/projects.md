@@ -240,6 +240,13 @@ fenced for good. Any other entry is handled as R9.2 to R9.4 say, unchanged.
 
 - Only a verifier that knows the action ends the hold. An updated Atem
   verifies the entry it kept and reads on from there.
+- An entry whose action no version knows never enters the account's list,
+  because Station stores none it holds at. It can only reach a host that a
+  device holding a manager's key carried it to directly. That host is paired
+  again (`atem unpair`, then `atem pair`) and pins the list Station holds,
+  which doesn't have the entry.
+- A verifier never forgets an action: one that a released version accepted
+  stays known to every later version for the life of the list.
 - A held host answers `init` as usual and refuses every `hello`, after its
   carriage, with the session `error` `busy`, detail `this host needs an
   update`, and `unknown_action: {seq, action}`: the form of the recovery
@@ -257,7 +264,7 @@ must have confirmed that it knows the entry's action.
 | Verifier | How it confirms | What counts |
 |---|---|---|
 | A current host | `verifier {version, actions}` in every r9 `welcome` (R9.2, R9.8; unchanged) | Its last answer, remembered |
-| A member device | Its signed verifier report (R9.2, "A member's signed verifier report"; unchanged) | Its last answer, remembered |
+| A member device | Its signed verifier report (R9.2, "A member's signed verifier report"; unchanged), which its app publishes by itself, at start and after an update | Its last answer, remembered |
 | Station | It answers the app when the change is made | A fresh answer only |
 
 - An answer confirms an action when it lists it, at a version at least the
@@ -287,40 +294,7 @@ messages, credentials, memory and vaults is the other documents'.
 a host that isn't current with `unknown_host` (R9.7b). When that proof's
 signature verifies under a host key the list held for that host id, Station
 still answers `membership_fetch` (host-work-v1 §11.4) on that link for 60
-seconds, and nothing else, before it closes the link. The host verifies the
-entries as any carriage. What it does on reading its own `remove_host` is
-`credentials.md`'s.
-
-## Open for Astation
-
-Each item is **Atem's proposal** where the agreed design is silent.
-
-1. Section 2: the fields sit in a `project` object and `project_remove`
-   carries `project_id`; the new details `project_removed`, `address_taken`
-   and `too_many_projects`; a native manager signs; at most 64 live
-   projects; the verifier checks a `name`'s bytes and control characters
-   only, and the apps apply the display-name rule.
-2. Section 2: `remove_host` takes the host out of every project with no
-   extra entry; a host paired again while current keeps its projects; a
-   `project_remove` of an id that isn't live is invalid.
-3. Section 2: a `messaging: true` project may list a host with no current
-   `host_enc_key`; one owner confirmation covers that batch.
-4. Section 3: `salt` in base64url without padding; `repos` 1 to 256; the
-   associated data; a host may keep a document it accepted.
-5. Section 3: the two calls, their paths and answers, the 128 KiB bound,
-   `PUT` by a manager's app only and before the entry is appended; the
-   documents sealed again before the `on` of a new account key.
-6. Section 4: `forbidden` with the two details and no list of choices; a
-   session whose named project stops matching has no project when several
-   match.
-7. Section 7: a service's `projects` are checked for form only.
-8. Section 8: the hold needs a native manager's valid signature, so a
-   service's key or the recovery key can't hold a host.
-9. Section 8: a held host still proves its route, so every device reads
-   its refusal: `busy` with `unknown_action: {seq, action}` and the detail
-   `this host needs an update`; open channels close with it.
-10. Section 9: a `host_enc_key` of a project's batch is under the check; a
-    newer answer that lists less takes a remembered one's place.
-11. Section 10: the 60 seconds of `membership_fetch` after `unknown_host`.
-12. Section 1: the machine proof is registered in `add_host`, as the
-    optional `host.machine`, checked for form only.
+seconds, up to and including the entry that removed that host and nothing
+newer, and answers nothing else, before it closes the link. The host
+verifies the entries as any carriage. What it does on reading its own
+`remove_host` is `credentials.md`'s.
