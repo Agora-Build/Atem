@@ -168,7 +168,7 @@ fn members_ok<V>(
     Ok(members)
 }
 
-fn sessions_ok(sessions: &[String]) -> bool {
+pub(super) fn sessions_ok(sessions: &[String]) -> bool {
     let mut sorted: Vec<&String> = sessions.iter().collect();
     sorted.sort_unstable();
     (1..=MAX_SESSIONS).contains(&sessions.len())

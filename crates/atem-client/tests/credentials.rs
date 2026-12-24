@@ -19,14 +19,26 @@ mod support;
 
 use std::collections::BTreeSet;
 
+use atem_client::credentials::commit::{
+    Change, Commit, CommitInput, Confirmation, CredKey, DeletedRow, KeyToGrant, ScopeState,
+    StoredRow, build_commit, build_commit_with_nonces, grant_request, grant_request_with_ikm,
+};
 use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
+use atem_client::credentials::holders::{
+    HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for,
+};
 use atem_client::credentials::list::{DefaultFor, Entry as ListEntry, NamesList};
 use atem_client::credentials::names::Reference;
-use atem_client::credentials::read::{ReadInput, Signed, check_read};
+use atem_client::credentials::read::{
+    ManifestPin, ReadInput, Signed, VerifiedDirectory, check_directory, check_manifest, check_read,
+    check_row,
+};
 use atem_client::credentials::sealed::{Content, Secret, open_value, seal_value_with_nonce};
+use atem_client::credentials::sign::CredStatementRequest;
 use atem_client::credentials::statements::{
-    Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
+    Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
+    StatementKind,
 };
 use atem_client::credentials::value::{CredText, TextBinding, open_name, seal_name_with_nonce};
 use atem_client::credentials::verify::{
@@ -1858,4 +1870,585 @@ fn a_grant_needs_its_device() {
         other.reason,
         "the device key isn't the one the grant was verified for"
     );
+}
+
+// ------------------------------------------------------- the commits
+
+fn unhex24(text: &str) -> [u8; 24] {
+    unhex(text).try_into().unwrap()
+}
+
+/// A directory of the vectors, as a manager verified it.
+fn verified_directory(list: &Membership, json: &Value) -> VerifiedDirectory {
+    check_directory(list, Floor::START, &signed(json))
+        .1
+        .unwrap()
+}
+
+/// A scope's state as a commit case gives it: its manifest pinned by the
+/// case's directory, or by the earlier one the case names.
+fn scope_state(list: &Membership, index: &CredKey, case: &Value, json: &Value) -> ScopeState {
+    let scope = scope_from(&json["scope"]);
+    let pinned_by = json.get("pinned_by").unwrap_or(&case["directory"]);
+    let directory = verified_directory(list, pinned_by);
+    let scope_hmac = IndexKeys::derive(index.key()).scope_hmac(&scope);
+    let ManifestPin::Pinned(manifest) =
+        check_manifest(list, &directory, &scope_hmac, &signed(&json["manifest"])).unwrap()
+    else {
+        panic!("a manifest above its pin: {json}");
+    };
+    ScopeState {
+        scope,
+        key: CredKey::new(s(&json["kid"]), &unhex32(s(&json["key"]))).unwrap(),
+        manifest,
+        rows: json["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| StoredRow {
+                row: signed(r),
+                value_c1: s(&r["value_c1"]).into(),
+                name_c1: s(&r["name_c1"]).into(),
+            })
+            .collect(),
+    }
+}
+
+fn change_from(json: &Value) -> Change {
+    let scope = || scope_from(&json["scope"]);
+    let reference = || Reference::parse(s(&json["ref"])).unwrap();
+    let key = || CredKey::new(s(&json["kid"]), &unhex32(s(&json["key"]))).unwrap();
+    match s(&json["change"]) {
+        "put" => Change::Put {
+            scope: scope(),
+            reference: reference(),
+            content: content_from(&json["content"]),
+        },
+        "delete" => Change::Delete {
+            scope: scope(),
+            reference: reference(),
+        },
+        "add_scope" => Change::AddScope {
+            scope: scope(),
+            key: key(),
+        },
+        "delete_scope" => Change::DeleteScope { scope: scope() },
+        "new_key" => Change::NewKey {
+            scope: scope(),
+            key: key(),
+        },
+        "names" => Change::Names(list_from(&json["content"]).unwrap()),
+        "remove_sessions" => Change::RemoveSessions {
+            scope: scope(),
+            reference: reference(),
+            sessions: strings(&json["sessions"]),
+        },
+        other => panic!("no such change: {other}"),
+    }
+}
+
+/// A commit case built by the core, with the case's nonces.
+fn build_case(v: &Value, list: &Membership, case: &Value) -> CredResult<Commit> {
+    let index = commit_index(v);
+    let directory =
+        (!case["directory"].is_null()).then(|| verified_directory(list, &case["directory"]));
+    let scopes: Vec<ScopeState> = case["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|json| scope_state(list, &index, case, json))
+        .collect();
+    let changes: Vec<Change> = case["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(change_from)
+        .collect();
+    let mut nonces = case["nonces"].as_array().unwrap().iter();
+    let input = CommitInput {
+        list,
+        signer: s(&case["signer"]),
+        index: &index,
+        directory: directory.as_ref(),
+        scopes: &scopes,
+    };
+    let commit = build_commit_with_nonces(&input, &changes, &mut || {
+        unhex24(s(nonces.next().expect("a nonce for every seal")))
+    })?;
+    if case.get("expect").is_some() {
+        assert_eq!(nonces.next(), None, "every nonce is used: {}", case["name"]);
+    }
+    Ok(commit)
+}
+
+fn commit_index(v: &Value) -> CredKey {
+    let index = &v["commits"]["index"];
+    CredKey::new(s(&index["kid"]), &unhex32(s(&index["key"]))).unwrap()
+}
+
+fn key_to_grant(json: &Value) -> KeyToGrant {
+    KeyToGrant {
+        grant_type: GrantType::parse(s(&json["type"])).unwrap(),
+        scope: (!json["scope"].is_null()).then(|| scope_from(&json["scope"])),
+        scope_hmac: json["scope_hmac"]
+            .as_str()
+            .map(|x| Hash32::from_hex(x).unwrap()),
+        kid: s(&json["kid"]).into(),
+        dir_counter: u(&json["dir_counter"]),
+    }
+}
+
+#[test]
+fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let cases = v["commits"]["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 11);
+    let mut routine = Vec::new();
+    for case in cases {
+        let name = s(&case["name"]);
+        let expect = &case["expect"];
+        let commit = build_case(&v, &list, case).unwrap_or_else(|r| panic!("{name}: {r:?}"));
+        assert_eq!(
+            commit.confirmation.as_str(),
+            s(&expect["confirmation"]),
+            "{name}"
+        );
+        if commit.confirmation == Confirmation::Routine {
+            routine.push(name);
+        }
+        let sign = |request: &CredStatementRequest| {
+            sign_cred_statement(&keys, &KeyId::new("mgr-1"), request).unwrap()
+        };
+        // The rows.
+        let rows = expect["rows"].as_array().unwrap();
+        assert_eq!(commit.rows.len(), rows.len(), "{name}");
+        for (row, e) in commit.rows.iter().zip(rows) {
+            assert_eq!(row.scope, scope_from(&e["scope"]), "{name}");
+            assert_eq!(row.scope_hmac, h(&e["scope_hmac"]), "{name}");
+            assert_eq!(row.name_hmac, h(&e["name_hmac"]), "{name}");
+            assert_eq!(row.value_c1, s(&e["value_c1"]), "{name}");
+            assert_eq!(row.name_c1, s(&e["name_c1"]), "{name}");
+            assert_eq!(hex(row.request.bytes()), s(&e["statement"]), "{name}");
+            assert_eq!(hex(&sign(&row.request)), s(&e["signature"]), "{name}");
+            let Statement::Row(statement) = row.request.statement() else {
+                panic!("{name}: a row's request is a row");
+            };
+            assert_eq!(statement.version, u(&e["version"]), "{name}");
+        }
+        let deleted: Vec<DeletedRow> = expect["deleted_rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| DeletedRow {
+                scope_hmac: h(&e["scope_hmac"]),
+                name_hmac: h(&e["name_hmac"]),
+            })
+            .collect();
+        assert_eq!(commit.deleted_rows, deleted, "{name}");
+        // Each touched manifest once, and the directory.
+        let manifests = expect["manifests"].as_array().unwrap();
+        assert_eq!(commit.manifests.len(), manifests.len(), "{name}");
+        for (request, e) in commit.manifests.iter().zip(manifests) {
+            assert_eq!(hex(request.bytes()), s(&e["statement"]), "{name}");
+            assert_eq!(hex(&sign(request)), s(&e["signature"]), "{name}");
+        }
+        let deleted_scopes: Vec<Hash32> = expect["deleted_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(h)
+            .collect();
+        assert_eq!(commit.deleted_scopes, deleted_scopes, "{name}");
+        assert_eq!(
+            hex(commit.directory.bytes()),
+            s(&expect["directory"]["statement"]),
+            "{name}"
+        );
+        assert_eq!(
+            hex(&sign(&commit.directory)),
+            s(&expect["directory"]["signature"]),
+            "{name}"
+        );
+        assert_eq!(
+            commit.requests().count(),
+            rows.len() + manifests.len() + 1,
+            "{name}"
+        );
+        let grants: Vec<KeyToGrant> = expect["grants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(key_to_grant)
+            .collect();
+        assert_eq!(commit.grants, grants, "{name}");
+
+        // A reader takes it: the directory above the one before, each
+        // manifest its pin, each row its manifest's entry.
+        let before = if case["directory"].is_null() {
+            Floor::START
+        } else {
+            check_directory(&list, Floor::START, &signed(&case["directory"])).0
+        };
+        let (floor, directory) = check_directory(&list, before, &signed(&expect["directory"]));
+        let directory = directory.unwrap();
+        assert_eq!(floor.counter(), before.counter() + 1, "{name}");
+        for (request, e) in commit.manifests.iter().zip(manifests) {
+            let Statement::Manifest(manifest) = request.statement() else {
+                panic!("{name}: a manifest's request is a manifest");
+            };
+            let pinned =
+                check_manifest(&list, &directory, &manifest.scope_hmac, &signed(e)).unwrap();
+            let ManifestPin::Pinned(pinned) = pinned else {
+                panic!("{name}: the manifest is its directory's pin");
+            };
+            for (row, e) in commit.rows.iter().zip(rows) {
+                if row.scope_hmac == manifest.scope_hmac {
+                    check_row(
+                        &list,
+                        &pinned,
+                        &row.name_hmac,
+                        &signed(e),
+                        &row.value_c1,
+                        &row.name_c1,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(
+        routine,
+        [
+            "a_new_key_from_the_service",
+            "a_session_ended",
+            "a_new_key_with_its_sessions_row",
+            "the_last_session_ended"
+        ]
+    );
+}
+
+#[test]
+fn the_builder_refuses_a_commit_that_breaks_a_rule() {
+    let v = vectors();
+    let list = device_list();
+    let refused = v["commits"]["refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 30);
+    let mut reasons = BTreeSet::new();
+    for case in refused {
+        let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
+        assert_eq!(refusal.code(), s(&case["class"]), "{}", case["name"]);
+        assert_eq!(refusal.reason, s(&case["reason"]), "{}", case["name"]);
+        reasons.insert(refusal.reason);
+    }
+    assert_eq!(reasons.len(), 28);
+}
+
+/// The first commit of an account, by the core, with fresh nonces.
+fn first_commit(list: &Membership, index: &CredKey, changes: &[Change]) -> CredResult<Commit> {
+    build_commit(
+        &CommitInput {
+            list,
+            signer: "mgr-1",
+            index,
+            directory: None,
+            scopes: &[],
+        },
+        changes,
+    )
+}
+
+#[test]
+fn a_commit_keeps_the_bounds_and_seals_with_fresh_nonces() {
+    let v = vectors();
+    let list = device_list();
+    let index = commit_index(&v);
+    let (key, kid) = scope_key(&v, "global");
+    let global = || Change::AddScope {
+        scope: Scope::Global,
+        key: CredKey::new(&kid, &key).unwrap(),
+    };
+    let entry = |name: &str| {
+        ListEntry::new(
+            Reference::parse(name).unwrap(),
+            None,
+            "",
+            vec![Scope::Global],
+        )
+        .unwrap()
+    };
+    let put = |name: &str, value: &str| Change::Put {
+        scope: Scope::Global,
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value)).unwrap(),
+    };
+    let names = |entries: Vec<ListEntry>| Change::Names(NamesList::new(entries, vec![]).unwrap());
+
+    // Two builds of one commit differ in every seal and open to the same.
+    let changes = [global(), names(vec![entry("NAME")]), put("NAME", "v-1")];
+    let a = first_commit(&list, &index, &changes).unwrap();
+    let b = first_commit(&list, &index, &changes).unwrap();
+    assert_eq!(a.confirmation, Confirmation::Fresh);
+    assert_eq!(a.rows.len(), 2);
+    let keys = IndexKeys::derive(index.key());
+    let scope_hmac = keys.scope_hmac(&Scope::Global);
+    for (x, y) in a.rows.iter().zip(&b.rows) {
+        assert_ne!(x.value_c1, y.value_c1);
+        assert_ne!(x.name_c1, y.name_c1);
+        let binding = TextBinding {
+            account: list.account_id().into(),
+            scope_hmac,
+            kid: kid.clone(),
+            name_hmac: x.name_hmac,
+            version: 1,
+        };
+        let reference = open_name(&key, &binding, &x.name_c1).unwrap();
+        assert_eq!(reference, open_name(&key, &binding, &y.name_c1).unwrap());
+        assert_eq!(
+            open_value(&key, &binding, &reference, &Scope::Global, &x.value_c1).unwrap(),
+            open_value(&key, &binding, &reference, &Scope::Global, &y.value_c1).unwrap()
+        );
+    }
+
+    // A sealed value over 65,536 bytes.
+    let big = "x".repeat(names::MAX_VALUE_BYTES);
+    let refusal = first_commit(
+        &list,
+        &index,
+        &[global(), names(vec![entry("BIG")]), put("BIG", &big)],
+    )
+    .unwrap_err();
+    assert_eq!(
+        (refusal.code(), refusal.reason.as_str()),
+        ("malformed", "a sealed value is at most 65,536 bytes")
+    );
+
+    // A manifest of more than 1,024 entries: 1,024 values and the list.
+    let all: Vec<String> = (0..1024).map(|i| format!("N{i:04}")).collect();
+    let mut changes = vec![
+        global(),
+        names(all.iter().map(|name| entry(name)).collect()),
+    ];
+    changes.extend(all.iter().map(|name| put(name, "v")));
+    let refusal = first_commit(&list, &index, &changes).unwrap_err();
+    assert_eq!(
+        (refusal.code(), refusal.reason.as_str()),
+        ("malformed", "more than 1,024 entries")
+    );
+    // One fewer fits.
+    changes.pop();
+    changes[1] = names(all[..1023].iter().map(|name| entry(name)).collect());
+    assert_eq!(
+        first_commit(&list, &index, &changes).unwrap().rows.len(),
+        1024
+    );
+
+    // A key never prints.
+    assert_eq!(format!("{index:?}"), format!("CredKey({})", index.kid()));
+    assert!(CredKey::new("1D2E3F40", &[0; 32]).is_err());
+}
+
+#[test]
+fn only_a_connections_new_version_and_ended_sessions_are_routine() {
+    let v = vectors();
+    let list = device_list();
+    let case = |name: &str| {
+        v["commits"]["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap_or_else(|| panic!("no case {name}"))
+            .clone()
+    };
+    let confirmation = |case: &Value| build_case(&v, &list, case).map(|commit| commit.confirmation);
+    // The routine commit, as it is.
+    let routine = case("a_new_key_from_the_service");
+    assert_eq!(confirmation(&routine), Ok(Confirmation::Routine));
+    // A named value's new version in the same commit asks the owner.
+    let mut with_value = routine.clone();
+    with_value["changes"].as_array_mut().unwrap().push(json!({
+        "change": "put", "scope": {"scope": "global"}, "ref": "FISH_AUDIO_API_KEY",
+        "content": {"kind": "value", "value": "fa-key-2"},
+    }));
+    with_value["nonces"] = json!([
+        "00".repeat(24),
+        "01".repeat(24),
+        "02".repeat(24),
+        "03".repeat(24)
+    ]);
+    with_value.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&with_value), Ok(Confirmation::Fresh));
+    // So does the list rewritten as it is, with the connection's version.
+    let mut with_list = routine.clone();
+    let list_as_it_is = case("first")["changes"][2].clone();
+    assert_eq!(list_as_it_is["change"], "names");
+    with_list["changes"]
+        .as_array_mut()
+        .unwrap()
+        .push(list_as_it_is);
+    with_list["nonces"] = with_value["nonces"].clone();
+    with_list.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&with_list), Ok(Confirmation::Fresh));
+    // A sessions row's new version without the committed row at hand: the
+    // builder can't see the sessions are the same, so it asks.
+    let mut unseen = case("a_new_key_with_its_sessions_row");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Routine));
+    let host = unseen["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|scope| scope["scope"]["scope"] == "host")
+        .unwrap();
+    host["rows"] = json!([]);
+    unseen.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Fresh));
+    // Session removals beside a connection's new version stay routine.
+    let mut both = case("a_new_key_with_its_sessions_row");
+    let changes = both["changes"].as_array_mut().unwrap();
+    changes[1] = json!({
+        "change": "remove_sessions", "scope": changes[1]["scope"], "ref": changes[1]["ref"],
+        "sessions": ["ses-zyxwvutsrq76"],
+    });
+    both["nonces"] = json!(["04".repeat(24), "05".repeat(24)]);
+    both.as_object_mut().unwrap().remove("expect");
+    let commit = build_case(&v, &list, &both).unwrap();
+    assert_eq!(commit.confirmation, Confirmation::Routine);
+    assert_eq!((commit.rows.len(), commit.deleted_rows.len()), (1, 1));
+}
+
+#[test]
+fn a_commits_keys_are_granted_to_current_hosts() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let dev = device(&v);
+    let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
+    let grants = v["commits"]["grants"].as_array().unwrap();
+    assert_eq!(grants.len(), 3);
+    for g in grants {
+        let grant = key_to_grant(&g["grant"]);
+        let key = CredKey::new(s(&g["kid"]), &unhex32(s(&g["key"]))).unwrap();
+        assert_eq!(s(&g["device_id"]), dev.device_id);
+        let (sealed, request) =
+            grant_request_with_ikm(&list, "mgr-1", &grant, &key, &dev, &unhex32(s(&g["ikm_e"])))
+                .unwrap();
+        assert_eq!(hex(&sealed.encapped_key), s(&g["encapped_key"]));
+        assert_eq!(hex(&sealed.ciphertext), s(&g["ciphertext"]));
+        assert_eq!(hex(request.bytes()), s(&g["statement"]));
+        let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), &request).unwrap();
+        assert_eq!(hex(&signature), s(&g["signature"]));
+        // The host takes it and opens the key.
+        let verified = verify_grant(&list, &dev, request.bytes(), &signature).unwrap();
+        let opened = open_grant_with_secret(&verified, &sealed, &device_secret).unwrap();
+        assert_eq!(&*opened, key.key());
+        // With a fresh ephemeral the seal differs and opens to the same.
+        let (fresh, _) = grant_request(&list, "mgr-1", &grant, &key, &dev).unwrap();
+        assert_ne!(fresh.encapped_key, sealed.encapped_key);
+    }
+    let refused = v["commits"]["grants_refused"].as_array().unwrap();
+    assert_eq!(refused.len(), 3);
+    for g in refused {
+        let to = Device {
+            device_id: s(&g["device_id"]).into(),
+            device_pub: unhex32(s(&g["device_pub"])),
+        };
+        let key = CredKey::new(s(&g["kid"]), &unhex32(s(&g["key"]))).unwrap();
+        let refusal =
+            grant_request(&list, "mgr-1", &key_to_grant(&g["grant"]), &key, &to).unwrap_err();
+        assert_eq!(refusal.code(), s(&g["class"]), "{g}");
+        assert_eq!(refusal.reason, s(&g["reason"]), "{g}");
+    }
+    // A signer a reader refuses signs no grant.
+    let grant = key_to_grant(&grants[0]["grant"]);
+    let key = CredKey::new(s(&grants[0]["kid"]), &unhex32(s(&grants[0]["key"]))).unwrap();
+    let refusal = grant_request(&list, "viewer-1", &grant, &key, &dev).unwrap_err();
+    assert_eq!(refusal.class, RefusalClass::SignerNotManager);
+
+    // The keys a committed directory pins.
+    let held = &v["commits"]["held"];
+    let directory = verified_directory(&list, &held["directory"]);
+    let index = commit_index(&v);
+    let keys = held["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 5);
+    for k in keys {
+        let got = if k["scope"].is_null() {
+            Ok(KeyToGrant::index(&directory))
+        } else {
+            KeyToGrant::scope(&directory, &index, &scope_from(&k["scope"]))
+        };
+        match k.get("expect") {
+            Some(expect) => assert_eq!(got.unwrap(), key_to_grant(expect), "{k}"),
+            None => {
+                let refusal = got.unwrap_err();
+                assert_eq!(refusal.code(), s(&k["class"]), "{k}");
+                assert_eq!(refusal.reason, s(&k["reason"]), "{k}");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------ who holds which key
+
+fn view_from(json: &Value) -> CredResult<ListView> {
+    let projects: Vec<LiveProject> = json["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| LiveProject {
+            project_id: s(&p["project_id"]).into(),
+            hosts: strings(&p["hosts"]),
+            repos: strings(&p["repos"]),
+        })
+        .collect();
+    ListView::new(&strings(&json["hosts"]), &projects)
+}
+
+fn scopes_from(json: &Value) -> Vec<Scope> {
+    json.as_array().unwrap().iter().map(scope_from).collect()
+}
+
+#[test]
+fn a_list_says_who_holds_which_key_and_what_a_change_calls_for() {
+    let v = vectors();
+    let holders = &v["holders"];
+    let invalid = holders["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 10);
+    for case in invalid {
+        let refusal = view_from(case).unwrap_err();
+        assert_eq!(refusal.class, RefusalClass::Malformed, "{case}");
+        assert_eq!(refusal.reason, s(&case["reason"]), "{case}");
+    }
+    let called = holders["called_for"].as_array().unwrap();
+    assert_eq!(called.len(), 4);
+    for case in called {
+        let view = view_from(&case["view"]).unwrap();
+        let got = keys_called_for(&view, &scopes_from(&case["scopes"]));
+        let expect: Vec<HostKeys> = case["expect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| HostKeys {
+                host_id: s(&e["host_id"]).into(),
+                scopes: scopes_from(&e["scopes"]),
+            })
+            .collect();
+        assert_eq!(got, expect, "{case}");
+    }
+    let changes = holders["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 6);
+    for case in changes {
+        let got = change_calls_for(
+            &view_from(&case["before"]).unwrap(),
+            &view_from(&case["after"]).unwrap(),
+            &scopes_from(&case["scopes"]),
+        );
+        let expect = KeyChanges {
+            index_key: case["expect"]["index_key"].as_bool().unwrap(),
+            new_keys: scopes_from(&case["expect"]["new_keys"]),
+            deleted: scopes_from(&case["expect"]["deleted"]),
+        };
+        assert_eq!(got, expect, "{}", case["name"]);
+    }
 }

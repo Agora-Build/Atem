@@ -1367,6 +1367,489 @@ def named_value(value):
     return {"kind": "value", "value": value}
 
 
+# ------------------------------------------------ the commit (a manager)
+
+# The hosts of the committed device list.
+HOSTS = {"dev-1": "current", "host-old": "removed"}
+
+
+def check_counter(highest, counter):
+    """What a manager may sign in a sequence whose highest verified counter
+    is `highest`."""
+    if counter > COUNTER_MAX:
+        raise Refused("counter_refused", "counter is above 2^62")
+    if counter <= highest:
+        raise Refused("counter_refused", f"counter {counter} isn't above the highest verified {highest}")
+    if counter - highest > 2**33:
+        raise Refused(
+            "counter_refused", f"counter {counter} is more than 2^33 above the highest verified {highest}"
+        )
+
+
+def open_c1(key, kid, text, aad):
+    _, text_kid, payload = text.split(".", 2)
+    if text_kid != kid:
+        raise Refused("mismatch", "the c1. text's kid isn't its row's kid")
+    raw = base64.b64decode(payload)
+    try:
+        return xchacha_open(key, raw[:24], raw[24:], aad).decode("utf-8")
+    except Exception:
+        raise Refused("mismatch", "the c1. text doesn't open")
+
+
+def check_row(members, context, manifest, nhmac, row):
+    """A stored row against its pinned manifest: the reader's own checks."""
+    entry = manifest["entries"].get(nhmac)
+    if entry is None:
+        raise Refused("not_listed", "the name isn't in its manifest")
+    r = verify_statement(
+        members, "row", row["statement"], row["signature"], dict(context, value_c1=row["value_c1"])
+    )
+    if r["scope_hmac"] != manifest["scope_hmac"]:
+        raise Refused("mismatch", "the row's scope_hmac isn't its manifest's")
+    if (r["name_hmac"], r["version"], r["ct_hash"]) != (nhmac, entry[0], entry[1]):
+        raise Refused("mismatch", "the row isn't its manifest entry")
+    if r["kid"] != manifest["kid"]:
+        raise Refused("mismatch", "the row's kid isn't its manifest's")
+    if row["name_c1"].split(".")[1] != r["kid"]:
+        raise Refused("mismatch", "the display name's c1. kid isn't the row's kid")
+    if ct_hash(row["name_c1"]) != r["name_ct_hash"]:
+        raise Refused("mismatch", "name_ct_hash isn't the SHA-256 of the display name's c1. text")
+
+
+def sessions_ok(ids):
+    return 1 <= len(ids) <= 32 and all(SESSION_RE.fullmatch(i) for i in ids) and len(set(ids)) == len(ids)
+
+
+def list_entry(names, ref, scope):
+    """The entry that names the row of `ref` in `scope`."""
+    for e in names["entries"]:
+        if ascii_lower(e["ref"]) == ascii_lower(ref) and scope in e["scopes"]:
+            return e
+    return None
+
+
+def commit_model(members, account, signer, index, directory, states, changes, nonces):
+    """One commit, as the core's builder makes it (credentials.md "The two
+    kinds", "The list of names"; e2e-encryption.md "Writing", "Versions and
+    counters"), in the builder's order.
+
+    `index`: (key, kid). `directory`: {"statement", "signature"} or None.
+    `states`: [{"scope": (kind, id), "key", "kid", "manifest": {"statement",
+    "signature"}, "rows": [{"statement", "signature", "value_c1",
+    "name_c1"}]}]. `changes`: ("put", scope, ref, content), ("delete", scope,
+    ref), ("add_scope", scope, key, kid), ("delete_scope", scope),
+    ("new_key", scope, key, kid), ("names", list), ("remove_sessions",
+    scope, ref, ids). `nonces`: two per sealed row, the value's then the
+    display name's, rows by scope_hmac then name_hmac."""
+    index_key, index_kid = index
+    context = {"account": account}
+    nonces = iter(nonces)
+
+    def refuse(reason, cls="malformed"):
+        raise Refused(cls, reason)
+
+    def hmac_of(scope):
+        return scope_hmac(index_key, *scope)
+
+    def name_of(scope, ref):
+        return name_hmac(index_key, hmac_of(scope), ref)
+
+    check_signer(members, signer)
+    d = None
+    if directory is not None:
+        d = verify_statement(members, "directory", directory["statement"], directory["signature"], context)
+        if d["index_kid"] != index_kid:
+            refuse("the index key's kid isn't the directory's", "mismatch")
+    if not changes:
+        refuse("a commit changes something")
+
+    def new_work(scope):
+        return {"scope": scope, "state": None, "manifest": None, "rows": {}, "key": None,
+                "added": False, "deleted": False, "changes": {}}
+
+    # The state given, against the directory.
+    work = {}
+    for state in states:
+        sh = hmac_of(state["scope"])
+        m_bytes = state["manifest"]["statement"]
+        m = verify_statement(members, "manifest", m_bytes, state["manifest"]["signature"], context)
+        if m["scope_hmac"] != sh:
+            refuse("a scope's manifest isn't that scope's under the index key", "mismatch")
+        pin = d["entries"].get(sh) if d else None
+        if pin != (m["counter"], sha256(m_bytes), m["kid"]):
+            refuse("a scope's manifest isn't the directory's pin", "mismatch")
+        if state["kid"] != m["kid"]:
+            refuse("a scope's key isn't at its manifest's kid", "mismatch")
+        w = new_work(state["scope"])
+        w["state"], w["manifest"] = state, m
+        for row in state["rows"]:
+            nh = parse_row(row["statement"])["name_hmac"]
+            check_row(members, context, m, nh, row)
+            if nh in w["rows"]:
+                refuse("a stored row is given once")
+            w["rows"][nh] = row
+        if sh in work:
+            refuse("a scope's state is given once")
+        work[sh] = w
+
+    def entries_of(w):
+        return w["manifest"]["entries"] if w["state"] else {}
+
+    def open_row(w, sh, nh):
+        """The committed row opened, (ref, content); None when not given."""
+        row = w["rows"].get(nh)
+        if w["state"] is None or row is None:
+            return None
+        key, kid = w["state"]["key"], w["state"]["kid"]
+        version = w["manifest"]["entries"][nh][0]
+        ref = open_c1(key, kid, row["name_c1"], name_aad(account, sh, kid, nh, version))
+        text = open_c1(key, kid, row["value_c1"], value_aad(account, sh, kid, nh, version))
+        try:
+            reference(ref)
+            content = sealed_value(text)
+            sealed_check(content, ref, w["scope"][0])
+        except Refused as r:
+            raise Refused("mismatch", r.reason)
+        return ref, content
+
+    # The scopes added, deleted and given a new key.
+    once = "a scope is added, deleted or given a new key once"
+    kids = {pin[2] for pin in d["entries"].values()} if d else set()
+    for ch in changes:
+        if ch[0] not in ("add_scope", "delete_scope", "new_key"):
+            continue
+        scope = ch[1]
+        sh = hmac_of(scope)
+        pinned = d is not None and sh in d["entries"]
+        if ch[0] != "delete_scope":
+            if ch[3] in kids:
+                refuse("a scope key's kid is used once in the account")
+            kids.add(ch[3])
+        if ch[0] == "add_scope":
+            if pinned:
+                refuse("the directory already holds a scope the commit adds", "mismatch")
+            if sh in work:
+                refuse(once)
+            work[sh] = dict(new_work(scope), added=True, key=(ch[2], ch[3]))
+        elif ch[0] == "delete_scope":
+            if not pinned:
+                refuse("the directory doesn't hold a scope the commit deletes", "mismatch")
+            w = work.setdefault(sh, new_work(scope))
+            if w["deleted"] or w["key"]:
+                refuse(once)
+            w["deleted"] = True
+        else:
+            w = work.get(sh)
+            if w is None:
+                refuse("the commit lacks the state of a scope it changes")
+            if w["added"] or w["deleted"] or w["key"]:
+                refuse(once)
+            w["key"] = (ch[2], ch[3])
+
+    # The rows put and deleted.
+    new_list = None
+    for ch in changes:
+        op = ch[0]
+        if op == "put":
+            _, scope, ref, content = ch
+            if reference(ref) == "names":
+                refuse("the list of names is changed as the list")
+            sealed_check(content, ref, scope[0])
+            asked = ("put", content)
+        elif op == "delete":
+            _, scope, ref = ch
+            if reference(ref) == "names":
+                refuse("the list of names is changed as the list")
+            asked = ("delete",)
+        elif op == "names":
+            new_list = ch[1]
+            scope, ref = ("global", None), NAMES_LIST
+            asked = ("put", dict(ch[1], kind="names"))
+        elif op == "remove_sessions":
+            _, scope, ref, ended = ch
+            if scope[0] != "host":
+                refuse("only a row in a host scope carries sessions")
+            if not sessions_ok(ended):
+                refuse("sessions is 1 to 32 session ids, each once")
+            asked = ("ended", ended)
+        else:
+            continue
+        sh, nh = hmac_of(scope), name_of(scope, ref)
+        w = work.get(sh)
+        if w is None:
+            refuse("the commit lacks the state of a scope it changes")
+        if w["deleted"]:
+            refuse("a deleted scope takes no other change")
+        if asked[0] == "put":
+            row = ("put", ref, asked[1])
+        else:
+            if nh not in entries_of(w):
+                refuse("the name isn't in its manifest", "not_listed")
+            row = ("delete",)
+            if asked[0] == "ended":
+                opened = open_row(w, sh, nh)
+                if opened is None:
+                    refuse("the commit lacks a stored row it needs")
+                committed_ref, content = opened
+                if "sessions" not in content:
+                    refuse("the row carries no sessions", "mismatch")
+                if not any(i in content["sessions"] for i in asked[1]):
+                    refuse("the row carries none of those sessions", "mismatch")
+                left = [i for i in content["sessions"] if i not in asked[1]]
+                if left:
+                    row = ("put", committed_ref, dict(content, sessions=left))
+        if nh in w["changes"]:
+            refuse("a row is changed once in a commit")
+        w["changes"][nh] = row
+
+    # The list of names describes the rows.
+    if any(ch[0] in ("put", "delete", "delete_scope", "names") for ch in changes):
+        old = {"entries": [], "defaults": []}
+        g = hmac_of(("global", None))
+        if d is not None and g in d["entries"]:
+            w = work.get(g)
+            if w is None or w["state"] is None:
+                refuse("the commit lacks the state of the global scope, which holds the list of names")
+            nh = name_of(("global", None), NAMES_LIST)
+            if nh in w["manifest"]["entries"]:
+                opened = open_row(w, g, nh)
+                if opened is None:
+                    refuse("the commit lacks the stored row of the list of names")
+                old = {"entries": opened[1]["entries"], "defaults": opened[1]["defaults"]}
+        names = new_list if new_list is not None else old
+        put, gone, gone_scopes = {}, set(), set()
+        for ch in changes:
+            if ch[0] == "put":
+                _, scope, ref, content = ch
+                e = list_entry(names, ref, scope)
+                if "sessions" in content:
+                    if e is not None:
+                        refuse("the list of names names a row the commit puts with sessions")
+                    gone.add((scope, name_of(scope, ref)))
+                    continue
+                if e is None:
+                    refuse("the list of names doesn't name a row the commit puts")
+                if e["ref"] != ref:
+                    refuse("a row's reference is spelled as its entry in the list of names")
+                put[(scope, name_of(scope, ref))] = content
+            elif ch[0] == "delete":
+                _, scope, ref = ch
+                if list_entry(names, ref, scope) is not None:
+                    refuse("the list of names still names a row the commit deletes")
+                gone.add((scope, name_of(scope, ref)))
+            elif ch[0] == "delete_scope":
+                gone_scopes.add(ch[1])
+        for e in names["entries"]:
+            if any(sc in gone_scopes for sc in e["scopes"]):
+                refuse("the list of names still names a scope the commit deletes")
+        if new_list is not None:
+            for e in names["entries"]:
+                for sc in e["scopes"]:
+                    before = list_entry(old, e["ref"], sc)
+                    unchanged = before is not None and before["ref"] == e["ref"]
+                    if not unchanged and (sc, name_of(sc, e["ref"])) not in put:
+                        refuse("the list of names names a row the commit doesn't write")
+            for e in old["entries"]:
+                for sc in e["scopes"]:
+                    if (
+                        list_entry(names, e["ref"], sc) is None
+                        and sc not in gone_scopes
+                        and (sc, name_of(sc, e["ref"])) not in gone
+                    ):
+                        refuse("the list of names drops a row the commit doesn't delete")
+        for ch in changes:
+            if ch[0] != "put" or reference(ch[2]) != "connection" or "sessions" in ch[3]:
+                continue
+            _, scope, ref, content = ch
+            for e in names["entries"]:
+                if ascii_lower(e["ref"]) != ascii_lower(ref):
+                    continue
+                for other in e["scopes"]:
+                    if other != scope and put.get((other, name_of(other, ref))) != content:
+                        refuse(
+                            "a connection's rows are written together, one in each scope of its entries, "
+                            "with the same content"
+                        )
+
+    # Which confirmation.
+    routine = True
+    for ch in changes:
+        if ch[0] == "remove_sessions":
+            continue
+        if ch[0] == "put" and reference(ch[2]) == "connection":
+            _, scope, ref, content = ch
+            sh, nh = hmac_of(scope), name_of(scope, ref)
+            if nh in entries_of(work[sh]):
+                if "sessions" not in content:
+                    continue
+                opened = open_row(work[sh], sh, nh)
+                if opened is not None and sorted(opened[1].get("sessions", [])) == sorted(content["sessions"]):
+                    continue
+        routine = False
+
+    # The statements.
+    current = d["counter"] if d else 0
+    dir_counter = current + 1
+    check_counter(current, dir_counter)
+    pins = dict(d["entries"]) if d else {}
+    out = {"confirmation": "routine" if routine else "fresh", "rows": [], "deleted_rows": [],
+           "manifests": [], "deleted_scopes": [], "grants": []}
+    if d is None:
+        out["grants"].append({"type": "index", "scope": None, "scope_hmac": None, "kid": index_kid,
+                              "dir_counter": dir_counter})
+    for sh in sorted(work):
+        w = work[sh]
+        if w["deleted"]:
+            del pins[sh]
+            out["deleted_scopes"].append(sh)
+            continue
+        if not w["changes"] and w["key"] is None:
+            continue
+        key, kid = w["key"] or (w["state"]["key"], w["state"]["kid"])
+        if w["state"]:
+            counter = w["manifest"]["counter"] + 1
+            check_counter(w["manifest"]["counter"], counter)
+        else:
+            counter = dir_counter
+        entries = dict(entries_of(w))
+        names_changed = set(w["changes"]) | (set(entries) if w["key"] is not None else set())
+        for nh in sorted(names_changed):
+            ch = w["changes"].get(nh)
+            if ch is not None and ch[0] == "delete":
+                del entries[nh]
+                out["deleted_rows"].append((sh, nh))
+                continue
+            if ch is not None:
+                _, ref, content = ch
+                version = entries[nh][0] + 1 if nh in entries else 1
+            else:
+                opened = open_row(w, sh, nh)
+                if opened is None:
+                    refuse("a new key seals every row of its scope again: the commit lacks one")
+                ref, content = opened
+                version = entries[nh][0]
+            sealed_check(content, ref, w["scope"][0])
+            text = sealed_json(content)
+            v_c1 = c1(kid, key, next(nonces), text.encode("utf-8"), value_aad(account, sh, kid, nh, version))
+            n_c1 = c1(kid, key, next(nonces), ref.encode("utf-8"), name_aad(account, sh, kid, nh, version))
+            entries[nh] = (version, ct_hash(v_c1))
+            out["rows"].append({
+                "scope": w["scope"], "scope_hmac": sh, "name_hmac": nh, "ref": ref, "content": content,
+                "version": version, "value_c1": v_c1, "name_c1": n_c1,
+                "statement": row_statement(account, signer, sh, kid, nh, version, ct_hash(v_c1), ct_hash(n_c1)),
+            })
+        if len(entries) > MAX_ENTRIES:
+            refuse("more than 1,024 entries")
+        statement = manifest_statement(account, signer, sh, kid, counter, [(nh, v, h) for nh, (v, h) in entries.items()])
+        pins[sh] = (counter, sha256(statement), kid)
+        out["manifests"].append({"scope": w["scope"], "scope_hmac": sh, "kid": kid, "key": key,
+                                 "statement": statement})
+        if w["key"] is not None:
+            out["grants"].append({"type": "scope", "scope": w["scope"], "scope_hmac": sh, "kid": kid,
+                                  "dir_counter": dir_counter})
+    out["directory"] = directory_statement(account, signer, dir_counter, index_kid,
+                                           [(sh, *pin) for sh, pin in pins.items()])
+    return out
+
+
+def grant_model(members, account, signer, grant, key, kid, device_id, device_pub, ikm_e):
+    """A key sealed to one host with its grant's statement:
+    (encapped_key, ciphertext, statement)."""
+    if kid != grant["kid"]:
+        raise Refused("mismatch", "the key isn't at the grant's kid")
+    if HOSTS.get(device_id) != "current":
+        raise Refused("mismatch", "the device isn't a current host of the device list")
+    scope = grant["scope_hmac"] or b""
+    info = grant_info(account, grant["type"], device_id, device_pub, kid, scope)
+    encapped, ciphertext = hpke_seal(device_pub, info, key, ikm_e)
+    statement = grant_statement(account, signer, grant["type"], device_id, device_pub, kid, scope,
+                                grant["dir_counter"], sealed_hash(encapped, ciphertext))
+    parse_grant(statement)
+    check_signer(members, signer)
+    return encapped, ciphertext, statement
+
+
+# --------------------------------------- who holds which key (the list)
+
+
+def list_view(hosts, projects):
+    """credentials.md "Scopes and keys": the current hosts and the live
+    projects (id, hosts, repo keys) of a verified device list, read
+    strictly. Returns (hosts, {project id: (hosts, repos)})."""
+
+    def refuse(reason):
+        raise Refused("malformed", reason)
+
+    seen = set()
+    for h in hosts:
+        if ID_RE.fullmatch(h) is None or h in seen:
+            refuse("a current host's id is by the id rule, there once")
+        seen.add(h)
+    out = {}
+    for p in projects:
+        if any(h not in seen for h in p["hosts"]) or len(set(p["hosts"])) != len(p["hosts"]):
+            refuse("a project's hosts are current hosts, each once")
+        if any(not scope_ok("repo", r) for r in p["repos"]) or len(set(p["repos"])) != len(p["repos"]):
+            refuse("a project's repos are repo keys, each once")
+        if not scope_ok("project", p["project_id"]) or p["project_id"] in out:
+            refuse("a live project's id is a lowercase UUID v4, there once")
+        out[p["project_id"]] = (set(p["hosts"]), set(p["repos"]))
+    return seen, out
+
+
+SCOPE_ORDER = {"global": 0, "host": 1, "project": 2, "repo": 3}
+
+
+def scope_sort(scopes):
+    """Scopes in the core's order: by kind (global, host, project, repo),
+    then by id."""
+    return sorted(scopes, key=lambda sc: (SCOPE_ORDER[sc[0]], sc[1] or ""))
+
+
+def reach(view, host):
+    """The scopes whose key a host is granted."""
+    hosts, projects = view
+    if host not in hosts:
+        return set()
+    out = {("global", None), ("host", host)}
+    for pid, (members, repos) in projects.items():
+        if host in members:
+            out.add(("project", pid))
+            out |= {("repo", r) for r in repos}
+    return out
+
+
+def keys_called_for(view, scopes):
+    """Every current host with the scopes, among those the directory holds,
+    whose key it is granted; each also holds the index grant."""
+    return [
+        {"host_id": h, "scopes": scope_sort(reach(view, h) & set(scopes))}
+        for h in sorted(view[0])
+    ]
+
+
+def change_calls_for(before, after, scopes):
+    """What a change of the list calls for among the directory's scopes: a
+    new key where a host that held it no longer does, the scopes deleted (a
+    removed project's, a removed host's own), and a new index key when a
+    host left the list."""
+    held = set(scopes)
+    deleted = {
+        sc for sc in held
+        if (sc[0] == "host" and sc[1] in before[0] and sc[1] not in after[0])
+        or (sc[0] == "project" and sc[1] in before[1] and sc[1] not in after[1])
+    }
+    lost = set()
+    for h in before[0]:
+        lost |= reach(before, h) - reach(after, h)
+    return {
+        "index_key": any(h not in after[0] for h in before[0]),
+        "new_keys": scope_sort((held & lost) - deleted),
+        "deleted": scope_sort(deleted),
+    }
+
+
 # --------------------------------------------------------- the vectors
 
 
@@ -1666,6 +2149,8 @@ def build():
         "references": build_references(scopes),
         "sealed_values": build_sealed(scopes),
         "names_list": build_names_list(),
+        "commits": build_commits(members),
+        "holders": build_holders(),
         "names": {
             "valid": ["A", "OPENAI_API_KEY", "a.b-c_d", "9lives", "x" * 64],
             "invalid": ["", "_lead", ".env", "-x", "x" * 65, "has space", "café", "a/b", "a\nb"],
@@ -2173,6 +2658,697 @@ def build_names_list():
             "service_alone": alone,
             "has_name": [{"word": w, "named_value": has_name(names, w)} for w in words],
         },
+    }
+
+
+def build_commits(members):
+    """A manager's commits (credentials.md "The two kinds", "The list of
+    names", "Scopes and keys"; e2e-encryption.md "Writing"): each case is
+    one commit built on a state, with what the builder is given and what it
+    makes, byte for byte with the case's nonces. `cases` is one history, each
+    built on the state the one before left; `refused` are commits the
+    builder refuses; `grants` seal a commit's keys to a host; `held` name a
+    key a committed directory pins."""
+    index = (INDEX_KEY, INDEX_KID)
+    G, P, H, R = ("global", None), ("project", PROJECT_ID), ("host", HOST_ID), ("repo", REPO_KEY)
+    keys = {G: SCOPE_KEYS["global"], P: SCOPE_KEYS["project"], H: SCOPE_KEYS["host"], R: SCOPE_KEYS["repo"]}
+    next_project_key = (b"\x18" * 32, "708192a3")
+    conn = "Agora:Astation dev"
+    fish = "FISH_AUDIO_API_KEY"
+
+    def agora(certificate):
+        return {"kind": "connection", "public": {"app_id": APP_ID}, "secret": {"certificate": certificate}}
+
+    def listed(entries, defaults=()):
+        return names_list(
+            [dict(e, scopes=[scope_json(sc) for sc in e["scopes"]]) for e in entries], list(defaults)
+        )
+
+    conn_entry = {"ref": conn, "description": "Test calls for Astation", "scopes": [P]}
+    fish_entry = {"ref": fish, "service": "Fish Audio", "description": "Voices for the demo page", "scopes": [G]}
+    fish_copy = {"ref": fish, "service": "Fish Audio", "description": "Voices, the project's own key", "scopes": [P]}
+    agora_default = {"service": "Agora", "ref": conn}
+    list_1 = listed([conn_entry, fish_entry], [agora_default])
+    list_2 = listed([conn_entry, fish_entry, fish_copy], [agora_default])
+    list_3 = listed([fish_entry])
+    list_4 = listed([])
+
+    # The world: what the Station holds after each commit.
+    def empty_world():
+        return {"directory": None, "scopes": {}}
+
+    def signed(statement, signer=SIGNER):
+        return {"statement": statement, "signature": sign_as(signer, statement)}
+
+    def state_of(world, scope, refs):
+        """A scope's state as a commit is given it, with the stored rows of
+        `refs` ("all": every row)."""
+        s = world["scopes"][scope]
+        rows = [r for r in s["rows"].values() if refs == "all" or r["ref"] in refs]
+        assert refs == "all" or len(rows) == len(refs), (scope, refs)
+        return {
+            "scope": scope, "key": s["key"], "kid": s["kid"], "manifest": s["manifest"],
+            "rows": [{k: r[k] for k in ("statement", "signature", "value_c1", "name_c1")} for r in rows],
+        }
+
+    def apply(world, changes, out, signer=SIGNER):
+        """The world after a commit."""
+        world = {"directory": signed(out["directory"], signer),
+                 "scopes": {sc: dict(s, rows=dict(s["rows"])) for sc, s in world["scopes"].items()}}
+        for sh in out["deleted_scopes"]:
+            scope = next(sc for sc in world["scopes"] if scope_hmac(INDEX_KEY, *sc) == sh)
+            del world["scopes"][scope]
+        for m in out["manifests"]:
+            s = world["scopes"].setdefault(m["scope"], {"rows": {}})
+            s.update(key=m["key"], kid=m["kid"], manifest=signed(m["statement"], signer))
+        for sh, nh in out["deleted_rows"]:
+            scope = next(sc for sc in world["scopes"] if scope_hmac(INDEX_KEY, *sc) == sh)
+            del world["scopes"][scope]["rows"][nh]
+        for r in out["rows"]:
+            world["scopes"][r["scope"]]["rows"][r["name_hmac"]] = dict(
+                signed(r["statement"], signer), ref=r["ref"], value_c1=r["value_c1"], name_c1=r["name_c1"]
+            )
+        # What a reader takes: every manifest is its directory's pin, every row its manifest's entry.
+        context = {"account": ACCOUNT}
+        d = verify_statement(members, "directory", world["directory"]["statement"],
+                             world["directory"]["signature"], context)
+        assert set(d["entries"]) == {scope_hmac(INDEX_KEY, *sc) for sc in world["scopes"]}
+        for sc, s in world["scopes"].items():
+            m = verify_statement(members, "manifest", s["manifest"]["statement"], s["manifest"]["signature"], context)
+            assert d["entries"][m["scope_hmac"]] == (m["counter"], sha256(s["manifest"]["statement"]), m["kid"])
+            assert set(m["entries"]) == set(s["rows"])
+            for nh, row in s["rows"].items():
+                check_row(members, context, m, nh, row)
+        return world
+
+    def change_vector(ch):
+        op = ch[0]
+        if op == "names":
+            return {"change": op, "content": content_vector(dict(ch[1], kind="names"))}
+        out = {"change": op, "scope": scope_json(ch[1])}
+        if op in ("put", "delete", "remove_sessions"):
+            out["ref"] = ch[2]
+        if op == "put":
+            out["content"] = content_vector(ch[3])
+        if op in ("add_scope", "new_key"):
+            out.update(key=ch[2].hex(), kid=ch[3])
+        if op == "remove_sessions":
+            out["sessions"] = ch[3]
+        return out
+
+    def hexed(part):
+        return {"statement": part["statement"].hex(), "signature": part["signature"].hex()}
+
+    def case_vector(name, about, world, given, changes, nonces, signer, pinned_by=None):
+        states = [state_of(world, scope, refs) for scope, refs in given]
+        return states, {
+            "name": name,
+            "about": about,
+            "signer": signer,
+            "directory": hexed(world["directory"]) if world["directory"] else None,
+            "scopes": [
+                dict(
+                    {"scope": scope_json(s["scope"]), "key": s["key"].hex(), "kid": s["kid"],
+                     "manifest": hexed(s["manifest"]),
+                     "rows": [dict(hexed(r), value_c1=r["value_c1"], name_c1=r["name_c1"]) for r in s["rows"]]},
+                    **({"pinned_by": hexed(pinned_by)} if pinned_by else {}),
+                )
+                for s in states
+            ],
+            "changes": [change_vector(ch) for ch in changes],
+            "nonces": [n.hex() for n in nonces],
+        }
+
+    cases, worlds = [], {}
+
+    def commit(name, about, world, given, changes, confirmation, rows):
+        """One commit of the history: its vector, and the world after it."""
+        nonces = [bytes([0x40 + len(cases)]) * 23 + bytes([i]) for i in range(2 * rows)]
+        states, vector = case_vector(name, about, world, given, changes, nonces, SIGNER)
+        out = commit_model(members, ACCOUNT, SIGNER, index, world["directory"], states, changes, nonces)
+        assert out["confirmation"] == confirmation, (name, out["confirmation"])
+        assert len(out["rows"]) == rows, (name, len(out["rows"]))
+        vector["expect"] = {
+            "confirmation": out["confirmation"],
+            "rows": [
+                {"scope": scope_json(r["scope"]), "scope_hmac": r["scope_hmac"].hex(),
+                 "name_hmac": r["name_hmac"].hex(), "version": r["version"],
+                 "value_c1": r["value_c1"], "name_c1": r["name_c1"],
+                 "statement": r["statement"].hex(), "signature": sign(r["statement"]).hex()}
+                for r in out["rows"]
+            ],
+            "deleted_rows": [{"scope_hmac": sh.hex(), "name_hmac": nh.hex()} for sh, nh in out["deleted_rows"]],
+            "manifests": [
+                {"statement": m["statement"].hex(), "signature": sign(m["statement"]).hex()}
+                for m in out["manifests"]
+            ],
+            "deleted_scopes": [sh.hex() for sh in out["deleted_scopes"]],
+            "directory": {"statement": out["directory"].hex(), "signature": sign(out["directory"]).hex()},
+            "grants": [
+                {"type": g["type"], "scope": scope_json(g["scope"]) if g["scope"] else None,
+                 "scope_hmac": g["scope_hmac"].hex() if g["scope_hmac"] else None,
+                 "kid": g["kid"], "dir_counter": g["dir_counter"]}
+                for g in out["grants"]
+            ],
+        }
+        cases.append(vector)
+        worlds[name] = apply(world, changes, out)
+        return out
+
+    def counters(world):
+        d = parse_directory(world["directory"]["statement"])
+        return d["counter"], {
+            sc: parse_manifest(s["manifest"]["statement"])["counter"] for sc, s in world["scopes"].items()
+        }
+
+    first = commit(
+        "first",
+        "The account's first commit, with no directory yet: the global scope and a project's, the list of "
+        "names, a named value in global and an Agora connection in the project. Every counter is 1; the "
+        "index key and both scope keys are to grant.",
+        empty_world(), [],
+        [("add_scope", G, *keys[G]), ("add_scope", P, *keys[P]), ("names", list_1),
+         ("put", G, fish, named_value("fa-key-1")), ("put", P, conn, agora(CERTIFICATE))],
+        "fresh", 3,
+    )
+    assert [g["type"] for g in first["grants"]] == ["index", "scope", "scope"]
+    assert counters(worlds["first"]) == (1, {G: 1, P: 1})
+    commit(
+        "a_new_key_from_the_service",
+        "Routine: the service handed over a new key, so the connection gets its next version in the one "
+        "scope its entry names, the list unchanged. The builder reads the list from the global scope's "
+        "state, which the commit doesn't touch: only the project's manifest and the directory are signed "
+        "again.",
+        worlds["first"], [(G, [NAMES_LIST]), (P, [])],
+        [("put", P, conn, agora("0f1e2d3c4b5a69788796a5b4c3d2e1f0"))],
+        "routine", 1,
+    )
+    assert counters(worlds["a_new_key_from_the_service"]) == (2, {G: 1, P: 2})
+    commit(
+        "for_two_sessions",
+        "The owner approves the connection for two sessions on one host: that host's scope with its first "
+        "row, which carries sessions and is in no entry of the list. A new scope's manifest starts at the "
+        "directory's counter.",
+        worlds["a_new_key_from_the_service"], [(G, [NAMES_LIST])],
+        [("add_scope", H, *keys[H]),
+         ("put", H, conn, dict(agora("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), sessions=[SESSION_A, SESSION_B]))],
+        "fresh", 1,
+    )
+    assert counters(worlds["for_two_sessions"]) == (3, {G: 1, P: 2, H: 3})
+    commit(
+        "a_session_ended",
+        "Routine: one session ended, so its id leaves the row, built from the committed row with nothing "
+        "else changed. The commit needs only the host scope's state with that row.",
+        worlds["for_two_sessions"], [(H, [conn])],
+        [("remove_sessions", H, conn, [SESSION_A])],
+        "routine", 1,
+    )
+    commit(
+        "a_new_key_with_its_sessions_row",
+        "Routine: the connection's next version in its entry's scope and in its sessions row, which keeps "
+        "exactly the sessions the committed row carries.",
+        worlds["a_session_ended"], [(G, [NAMES_LIST]), (P, []), (H, [conn])],
+        [("put", P, conn, agora("00112233445566778899aabbccddeeff")),
+         ("put", H, conn, dict(agora("00112233445566778899aabbccddeeff"), sessions=[SESSION_B]))],
+        "routine", 2,
+    )
+    commit(
+        "looks_routine_and_is_not",
+        "Looks like the commit before it, and asks the owner: the sessions row comes back with one more "
+        "session than the committed row carries, which gives access.",
+        worlds["a_new_key_with_its_sessions_row"], [(G, [NAMES_LIST]), (P, []), (H, [conn])],
+        [("put", P, conn, agora("ffeeddccbbaa99887766554433221100")),
+         ("put", H, conn, dict(agora("ffeeddccbbaa99887766554433221100"), sessions=[SESSION_B, SESSION_A]))],
+        "fresh", 2,
+    )
+    last = commit(
+        "the_last_session_ended",
+        "Routine: both sessions ended, so the row is deleted. The host's scope stays, with an empty "
+        "manifest.",
+        worlds["looks_routine_and_is_not"], [(H, [conn])],
+        [("remove_sessions", H, conn, [SESSION_B, SESSION_A])],
+        "routine", 0,
+    )
+    assert len(last["deleted_rows"]) == 1
+    commit(
+        "copy_to",
+        "Copy To: the named value in a second scope is a separate credential, with its own row and its own "
+        "entry in the list.",
+        worlds["the_last_session_ended"], [(G, [NAMES_LIST]), (P, [])],
+        [("names", list_2), ("put", P, fish, named_value("fa-key-project"))],
+        "fresh", 2,
+    )
+    rekey = commit(
+        "a_host_left_the_project",
+        "A host left the project: the project's scope gets a new key at a new kid, each row sealed again at "
+        "its version (the commit is given every row of the scope), and the key is to grant to the hosts "
+        "that stay.",
+        worlds["copy_to"], [(P, "all")],
+        [("new_key", P, *next_project_key)],
+        "fresh", 2,
+    )
+    before = {r["ref"]: parse_row(r["statement"])["version"] for r in worlds["copy_to"]["scopes"][P]["rows"].values()}
+    assert {r["ref"]: r["version"] for r in rekey["rows"]} == before == {conn: 4, fish: 1}
+    assert [(g["type"], g["kid"]) for g in rekey["grants"]] == [("scope", next_project_key[1])]
+    removed = commit(
+        "the_project_was_removed",
+        "project_remove: the project's scope is deleted with its rows, and the list, written in the same "
+        "commit, names neither any more.",
+        worlds["a_host_left_the_project"], [(G, [NAMES_LIST])],
+        [("delete_scope", P), ("names", list_3)],
+        "fresh", 1,
+    )
+    assert len(removed["deleted_scopes"]) == 1 and not removed["grants"]
+    commit(
+        "a_value_deleted",
+        "A named value deleted with its entry.",
+        worlds["the_project_was_removed"], [(G, [NAMES_LIST])],
+        [("delete", G, fish), ("names", list_4)],
+        "fresh", 1,
+    )
+    assert counters(worlds["a_value_deleted"]) == (11, {G: 4, H: 7})
+
+    # ------------------------------------------------------- the refusals
+    refused = []
+
+    def refuse(name, about, world, given, changes, cls, reason, signer=SIGNER, stale=None, key=None):
+        """A commit the builder refuses. `stale`: {scope: an earlier world},
+        that scope's state taken from there. `key`: {scope: (key, kid)},
+        that scope's key given so."""
+        nonces = [bytes([0x80 + len(refused)]) * 23 + bytes([i]) for i in range(8)]
+        pinned_by = None
+        states, vector = case_vector(name, about, world, [], changes, nonces, signer)
+        for scope, refs in given:
+            source = (stale or {}).get(scope, world)
+            s = state_of(source, scope, refs)
+            if key and scope in key:
+                s["key"], s["kid"] = key[scope]
+            states.append(s)
+            entry = {"scope": scope_json(scope), "key": s["key"].hex(), "kid": s["kid"],
+                     "manifest": hexed(s["manifest"]),
+                     "rows": [dict(hexed(r), value_c1=r["value_c1"], name_c1=r["name_c1"]) for r in s["rows"]]}
+            if source is not world:
+                entry["pinned_by"] = hexed(source["directory"])
+            vector["scopes"].append(entry)
+        try:
+            commit_model(members, ACCOUNT, signer, index, world["directory"], states, changes, nonces)
+        except Refused as r:
+            assert (r.cls, r.reason) == (cls, reason), (name, r.cls, r.reason)
+        else:
+            raise AssertionError(f"{name}: not refused")
+        vector.update({"class": cls, "reason": reason})
+        refused.append(vector)
+
+    w1, w2 = worlds["first"], worlds["a_new_key_from_the_service"]
+    w3, w4 = worlds["for_two_sessions"], worlds["a_session_ended"]
+    w8 = worlds["copy_to"]
+    names_row = [(G, [NAMES_LIST])]
+    refuse(
+        "a_named_value_in_a_second_scope",
+        "A named value in two scopes without Copy To's separate entry: the list names it in global only.",
+        w1, names_row + [(P, [])], [("put", P, fish, named_value("fa-key-project"))],
+        "malformed", "the list of names doesn't name a row the commit puts",
+    )
+    two_scopes = listed([dict(conn_entry, scopes=[P, R])])
+    refuse(
+        "a_connections_rows_differ",
+        "A connection in two scopes whose rows differ.",
+        empty_world(), [],
+        [("add_scope", G, *keys[G]), ("add_scope", P, *keys[P]), ("add_scope", R, *keys[R]),
+         ("names", two_scopes), ("put", P, conn, agora(CERTIFICATE)),
+         ("put", R, conn, agora("0f1e2d3c4b5a69788796a5b4c3d2e1f0"))],
+        "malformed",
+        "a connection's rows are written together, one in each scope of its entries, with the same content",
+    )
+    refuse(
+        "a_connection_in_one_of_its_scopes",
+        "A connection's new version in only one of the scopes its entry names.",
+        w1, names_row + [(P, [])],
+        [("names", listed([dict(conn_entry, scopes=[P, G]), fish_entry], [agora_default])),
+         ("put", G, conn, agora(CERTIFICATE))],
+        "malformed",
+        "a connection's rows are written together, one in each scope of its entries, with the same content",
+    )
+    refuse(
+        "the_list_names_a_row_not_written",
+        "A list that gains an entry whose row the commit doesn't write.",
+        w1, names_row, [("names", list_2)],
+        "malformed", "the list of names names a row the commit doesn't write",
+    )
+    refuse(
+        "the_list_drops_a_row_not_deleted",
+        "A list that drops an entry whose row the commit doesn't delete.",
+        w1, names_row, [("names", listed([conn_entry], [agora_default]))],
+        "malformed", "the list of names drops a row the commit doesn't delete",
+    )
+    refuse(
+        "the_list_still_names_a_deleted_row",
+        "A row deleted while the list goes on naming it.",
+        w1, names_row, [("delete", G, fish)],
+        "malformed", "the list of names still names a row the commit deletes",
+    )
+    refuse(
+        "the_list_still_names_a_deleted_scope",
+        "A scope deleted while the list goes on naming it.",
+        w1, names_row, [("delete_scope", P)],
+        "malformed", "the list of names still names a scope the commit deletes",
+    )
+    refuse(
+        "a_reference_spelled_otherwise",
+        "A row put under another spelling than its entry's: the display name a row seals is its entry's ref.",
+        w1, names_row + [(P, [])], [("put", P, "agora:Astation dev", agora(CERTIFICATE))],
+        "malformed", "a row's reference is spelled as its entry in the list of names",
+    )
+    refuse(
+        "a_sessions_row_in_the_list",
+        "A row with sessions in a scope the list names for it.",
+        empty_world(), [],
+        [("add_scope", G, *keys[G]), ("add_scope", H, *keys[H]),
+         ("names", listed([{"ref": "HOST_KEY", "description": "", "scopes": [H]}])),
+         ("put", H, "HOST_KEY", dict(named_value("k"), sessions=[SESSION_A]))],
+        "malformed", "the list of names names a row the commit puts with sessions",
+    )
+    refuse(
+        "sessions_outside_a_host_scope",
+        "A row with sessions in a project's scope.",
+        w1, names_row + [(P, [])],
+        [("put", P, conn, dict(agora(CERTIFICATE), sessions=[SESSION_A]))],
+        "malformed", "only a row in a host scope carries sessions",
+    )
+    refuse(
+        "a_kind_that_is_not_its_references",
+        "A named value under a connection's reference.",
+        w1, names_row + [(P, [])], [("put", P, conn, named_value("x"))],
+        "malformed", "the sealed value's kind isn't its reference's",
+    )
+    refuse(
+        "the_list_put_as_a_row",
+        "The list of names put as a row: it is its own change.",
+        w1, names_row, [("put", G, NAMES_LIST, dict(list_1, kind="names"))],
+        "malformed", "the list of names is changed as the list",
+    )
+    refuse(
+        "nothing_changed", "A commit with no change.", w1, [], [],
+        "malformed", "a commit changes something",
+    )
+    refuse(
+        "a_row_changed_twice", "One row put twice.",
+        w1, names_row + [(P, [])],
+        [("put", P, conn, agora(CERTIFICATE)), ("put", P, conn, agora(CERTIFICATE))],
+        "malformed", "a row is changed once in a commit",
+    )
+    refuse(
+        "a_row_that_is_not_there", "A delete of a row its manifest doesn't list.",
+        w1, names_row + [(P, [])], [("delete", P, fish)],
+        "not_listed", "the name isn't in its manifest",
+    )
+    refuse(
+        "a_scope_without_its_state",
+        "A row put in a scope whose state the commit wasn't given.",
+        w1, names_row, [("put", P, conn, agora(CERTIFICATE))],
+        "malformed", "the commit lacks the state of a scope it changes",
+    )
+    refuse(
+        "without_the_global_scope",
+        "A row put with no state of the global scope: the builder can't read the list of names.",
+        w1, [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "malformed", "the commit lacks the state of the global scope, which holds the list of names",
+    )
+    refuse(
+        "without_the_lists_row",
+        "A row put with the global scope's state and not the stored row of the list.",
+        w1, [(G, []), (P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "malformed", "the commit lacks the stored row of the list of names",
+    )
+    refuse(
+        "a_stale_manifest",
+        "A scope's manifest that an earlier directory pinned, not the current one.",
+        w2, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "mismatch", "a scope's manifest isn't the directory's pin", stale={P: w1},
+    )
+    refuse(
+        "a_key_at_another_kid",
+        "A scope's key that isn't at its manifest's kid.",
+        w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "mismatch", "a scope's key isn't at its manifest's kid", key={P: next_project_key},
+    )
+    refuse(
+        "a_scope_added_twice", "A scope the directory already holds, added.",
+        w1, [], [("add_scope", P, *next_project_key)],
+        "mismatch", "the directory already holds a scope the commit adds",
+    )
+    refuse(
+        "a_scope_that_is_not_there", "A scope the directory doesn't hold, deleted.",
+        w1, names_row, [("delete_scope", R)],
+        "mismatch", "the directory doesn't hold a scope the commit deletes",
+    )
+    refuse(
+        "a_new_key_at_a_used_kid",
+        "A scope's new key at a kid the directory already pins.",
+        w8, [(P, "all")], [("new_key", P, b"\x19" * 32, keys[G][1])],
+        "malformed", "a scope key's kid is used once in the account",
+    )
+    refuse(
+        "a_new_key_without_every_row",
+        "A scope's new key, the commit given only one of its two rows.",
+        w8, [(P, [conn])], [("new_key", P, *next_project_key)],
+        "malformed", "a new key seals every row of its scope again: the commit lacks one",
+    )
+    refuse(
+        "sessions_removed_from_a_row_with_none",
+        "Sessions taken from a row that carries none.",
+        w3, [(P, [conn])], [("remove_sessions", P, conn, [SESSION_A])],
+        "malformed", "only a row in a host scope carries sessions",
+    )
+    refuse(
+        "sessions_the_row_does_not_carry",
+        "Sessions taken from a row that carries none of them.",
+        w4, [(H, [conn])], [("remove_sessions", H, conn, [SESSION_A])],
+        "mismatch", "the row carries none of those sessions",
+    )
+    refuse(
+        "sessions_removed_without_the_row",
+        "Sessions taken from a row the commit wasn't given.",
+        w3, [(H, [])], [("remove_sessions", H, conn, [SESSION_A])],
+        "malformed", "the commit lacks a stored row it needs",
+    )
+    refuse(
+        "a_signer_that_is_no_manager",
+        "A commit by a member that doesn't hold manage.",
+        w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "signer_not_manager", "the signer isn't a current member holding manage", signer="viewer-1",
+    )
+    refuse(
+        "an_ed25519_manager",
+        "A commit by a manager whose auth_key isn't P-256.",
+        w1, names_row + [(P, [])], [("put", P, conn, agora(CERTIFICATE))],
+        "signer_not_p256", "the signer's auth_key isn't P-256", signer="mgr-ed",
+    )
+    # A directory at the last counter: nothing is signed above 2^62.
+    at_cap = directory_statement(ACCOUNT, SIGNER, COUNTER_MAX, INDEX_KID, [])
+    refuse(
+        "a_counter_above_its_cap",
+        "A commit on a directory whose counter is 2^62.",
+        {"directory": signed(at_cap), "scopes": {}}, [], [("add_scope", G, *keys[G])],
+        "counter_refused", "counter is above 2^62",
+    )
+
+    # --------------------------------------------------------- the grants
+    device_pub = x25519_public(DEVICE_SECRET)
+    grant_keys = {None: index, G: keys[G], P: keys[P]}
+    grants = []
+    for i, g in enumerate(first["grants"]):
+        key, kid = grant_keys[g["scope"]]
+        ikm_e = bytes([0xE8 + i]) * 32
+        encapped, ciphertext, statement = grant_model(
+            members, ACCOUNT, SIGNER, g, key, kid, DEVICE_ID, device_pub, ikm_e
+        )
+        assert hpke_open(DEVICE_SECRET, encapped, ciphertext,
+                         grant_info(ACCOUNT, g["type"], DEVICE_ID, device_pub, kid, g["scope_hmac"] or b"")) == key
+        verify_statement(members, "grant", statement, sign(statement),
+                         {"account": ACCOUNT, "device_id": DEVICE_ID, "device_pub": device_pub})
+        grants.append({
+            "grant": cases[0]["expect"]["grants"][i], "key": key.hex(), "kid": kid,
+            "device_id": DEVICE_ID, "device_pub": device_pub.hex(), "ikm_e": ikm_e.hex(),
+            "encapped_key": encapped.hex(), "ciphertext": ciphertext.hex(),
+            "statement": statement.hex(), "signature": sign(statement).hex(),
+        })
+    grants_refused = []
+    for about, key, kid, device_id, reason in [
+        ("A key that isn't at the grant's kid.", keys[P][0], keys[P][1], DEVICE_ID,
+         "the key isn't at the grant's kid"),
+        ("A host the list removed: a removed host gets no grant.", keys[G][0], keys[G][1], "host-old",
+         "the device isn't a current host of the device list"),
+        ("A device the list never held.", keys[G][0], keys[G][1], "host-new",
+         "the device isn't a current host of the device list"),
+    ]:
+        at = next(i for i, g in enumerate(first["grants"]) if g["scope"] == G)
+        g = first["grants"][at]
+        try:
+            grant_model(members, ACCOUNT, SIGNER, g, key, kid, device_id, device_pub, b"\xef" * 32)
+        except Refused as r:
+            assert (r.cls, r.reason) == ("mismatch", reason)
+        else:
+            raise AssertionError(about)
+        grants_refused.append({
+            "about": about, "grant": cases[0]["expect"]["grants"][at], "key": key.hex(), "kid": kid,
+            "device_id": device_id, "device_pub": device_pub.hex(), "class": "mismatch", "reason": reason,
+        })
+
+    # A key a committed directory pins, for a host that lacks it.
+    d8 = parse_directory(w8["directory"]["statement"])
+    held = {"directory": hexed(w8["directory"]), "keys": [
+        {"scope": None, "expect": {"type": "index", "scope": None, "scope_hmac": None, "kid": INDEX_KID,
+                                    "dir_counter": d8["counter"]}},
+    ]}
+    for sc in (G, P, H):
+        sh = scope_hmac(INDEX_KEY, *sc)
+        held["keys"].append({"scope": scope_json(sc), "expect": {
+            "type": "scope", "scope": scope_json(sc), "scope_hmac": sh.hex(), "kid": d8["entries"][sh][2],
+            "dir_counter": d8["counter"]}})
+    assert scope_hmac(INDEX_KEY, *R) not in d8["entries"]
+    held["keys"].append({"scope": scope_json(R), "class": "mismatch",
+                         "reason": "the directory doesn't hold the scope"})
+
+    return {
+        "about": (
+            "A manager's commits, built by the core's commit builder: `cases` is one history from an account "
+            "with no directory, each case on the state the one before left. A case gives the builder the "
+            "current `directory`, the `scopes` it touches (each with its key, its manifest as that directory "
+            "pins it and the stored rows the commit needs: every row of a scope that gets a new key, the row "
+            "of the list of names for a commit that puts or deletes a row, deletes a scope or changes the "
+            "list, a row whose sessions it changes) and the `changes`; `nonces` are taken two per sealed row, "
+            "the value's then the display name's, rows by scope_hmac then name_hmac. `expect` is the whole "
+            "commit: the confirmation to ask (routine: none), the rows, each touched manifest once and the "
+            "directory with their statements and signatures, what is deleted, and the keys to grant. "
+            "`refused` cases give a class and a reason; a scope there whose manifest another directory pins "
+            "carries it as `pinned_by`. `grants` seal the first commit's keys to dev-1 "
+            "(DeriveKeyPair(ikm_e)); `held` names keys the directory after `copy_to` pins."
+        ),
+        "index": {"key": INDEX_KEY.hex(), "kid": INDEX_KID},
+        "cases": cases,
+        "refused": refused,
+        "grants": grants,
+        "grants_refused": grants_refused,
+        "held": held,
+    }
+
+
+def build_holders():
+    """credentials.md "Scopes and keys": who holds which key, and what a
+    change of the list calls for."""
+    P1, P2 = PROJECT_ID, OTHER_PROJECT_ID
+    other_repo = "github.com/agora-build/atem"
+    every = [("global", None), ("host", "host-a"), ("host", "host-b"), ("project", P1), ("project", P2),
+             ("repo", REPO_KEY), ("repo", other_repo)]
+
+    def project(pid, hosts, repos):
+        return {"project_id": pid, "hosts": hosts, "repos": repos}
+
+    def view_json(hosts, projects):
+        return {"hosts": hosts, "projects": projects}
+
+    base = (["host-a", "host-b", "host-c"],
+            [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])])
+
+    invalid = []
+    for hosts, projects, reason in [
+        (["host-a", "host-a"], [], "a current host's id is by the id rule, there once"),
+        (["host a"], [], "a current host's id is by the id rule, there once"),
+        ([""], [], "a current host's id is by the id rule, there once"),
+        (["host-a"], [project(P1, ["host-b"], [])], "a project's hosts are current hosts, each once"),
+        (["host-a"], [project(P1, ["host-a", "host-a"], [])], "a project's hosts are current hosts, each once"),
+        (["host-a"], [project(P1, [], ["GitHub.com/Agora-Build/DialF"])],
+         "a project's repos are repo keys, each once"),
+        (["host-a"], [project(P1, [], ["local:scratch"])], "a project's repos are repo keys, each once"),
+        (["host-a"], [project(P1, [], [REPO_KEY, REPO_KEY])], "a project's repos are repo keys, each once"),
+        (["host-a"], [project("project-1", [], [])], "a live project's id is a lowercase UUID v4, there once"),
+        (["host-a"], [project(P1, [], []), project(P1, ["host-a"], [])],
+         "a live project's id is a lowercase UUID v4, there once"),
+    ]:
+        try:
+            list_view(hosts, projects)
+        except Refused as r:
+            assert (r.cls, r.reason) == ("malformed", reason), (hosts, projects, r.reason)
+        else:
+            raise AssertionError((hosts, projects))
+        invalid.append(dict(view_json(hosts, projects), reason=reason))
+
+    called = []
+    for about, (hosts, projects), scopes in [
+        ("Every scope the views name is in the directory: host-a holds global, its own scope, its project's "
+         "and that project's repo; host-b is in both projects; host-c, in no project, holds global alone "
+         "(the directory has no scope of its own for it).", base, every),
+        ("Only the scopes the directory holds are granted.", base, [("global", None), ("repo", other_repo)]),
+        ("No project: every current host holds global and its own scope.", (["host-a", "host-b"], []), every),
+        ("No host: no grant.", ([], [project(P1, [], [REPO_KEY])]), every),
+    ]:
+        called.append({
+            "about": about, "view": view_json(hosts, projects), "scopes": [scope_json(sc) for sc in scopes],
+            "expect": [
+                {"host_id": k["host_id"], "scopes": [scope_json(sc) for sc in k["scopes"]]}
+                for k in keys_called_for(list_view(hosts, projects), scopes)
+            ],
+        })
+    assert [len(k["scopes"]) for k in called[0]["expect"]] == [4, 6, 1]
+
+    two = ["host-a", "host-b"]
+    before = (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])])
+    changes = []
+    for name, about, start, after, expect in [
+        ("a_host_leaves_a_project",
+         "host-b leaves the first project: the project's scope gets a new key. The repo doesn't: host-b still "
+         "reaches it through the second project.",
+         before, (two, [project(P1, ["host-a"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY, other_repo])]),
+         (False, [("project", P1)], [])),
+        ("a_host_leaves_its_only_project_with_a_repo",
+         "host-b leaves the second project, the only one through which it reached the other repo: that "
+         "project's scope and that repo's get a new key.",
+         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, [], [REPO_KEY, other_repo])]),
+         (False, [("project", P2), ("repo", other_repo)], [])),
+        ("remove_host",
+         "host-b leaves the list: the index key and every scope key it held are rotated (global, both "
+         "projects', both repos'), and its own scope is deleted.",
+         before, (["host-a"], [project(P1, ["host-a"], [REPO_KEY]), project(P2, [], [REPO_KEY, other_repo])]),
+         (True, [("global", None), ("project", P1), ("project", P2), ("repo", other_repo), ("repo", REPO_KEY)],
+          [("host", "host-b")])),
+        ("project_remove",
+         "The second project is removed: its scope is deleted, and the repo only it held gets a new key (its "
+         "hosts no longer reach it).",
+         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY])]),
+         (False, [("repo", other_repo)], [("project", P2)])),
+        ("a_repo_leaves_a_project",
+         "The second project drops a repo: the hosts that reached it only there lose it, so it gets a new "
+         "key.",
+         before, (two, [project(P1, ["host-a", "host-b"], [REPO_KEY]), project(P2, ["host-b"], [REPO_KEY])]),
+         (False, [("repo", other_repo)], [])),
+        ("a_host_joins",
+         "A host joins the list and a project: nothing is rotated or deleted (the grants it lacks are what the "
+         "list calls for).",
+         (["host-a"], [project(P1, ["host-a"], [REPO_KEY])]),
+         (two, [project(P1, ["host-a", "host-b"], [REPO_KEY])]),
+         (False, [], [])),
+    ]:
+        got = change_calls_for(list_view(*start), list_view(*after), every)
+        assert (got["index_key"], got["new_keys"], got["deleted"]) == expect, (name, got)
+        changes.append({
+            "name": name, "about": about, "before": view_json(*start), "after": view_json(*after),
+            "scopes": [scope_json(sc) for sc in every],
+            "expect": {"index_key": got["index_key"], "new_keys": [scope_json(sc) for sc in got["new_keys"]],
+                       "deleted": [scope_json(sc) for sc in got["deleted"]]},
+        })
+    return {
+        "about": (
+            "Who holds which key. A view is the part of a verified device list that decides it: its current "
+            "hosts and its live projects, each with its hosts and the repo keys it holds. `invalid`: views "
+            "refused (malformed). `called_for`: the scopes, among those the directory holds, whose key each "
+            "current host is granted (every one of them also holds the index grant). `changes`: what the "
+            "change from `before` to `after` calls for among `scopes`: the scopes that get a new key, those "
+            "deleted, and whether the index key is rotated."
+        ),
+        "invalid": invalid,
+        "called_for": called,
+        "changes": changes,
     }
 
 
