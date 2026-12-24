@@ -876,9 +876,9 @@ fn committed_list(
     names_reference: &Reference,
 ) -> CredResult<NamesList> {
     let scope_hmac = index.scope_hmac(&Scope::Global);
-    if !input
+    if input
         .directory
-        .is_some_and(|directory| directory.pin(&scope_hmac).is_some())
+        .is_none_or(|directory| directory.pin(&scope_hmac).is_none())
     {
         return Ok(NamesList::empty());
     }

@@ -2066,7 +2066,14 @@ impl CredCommit {
         };
         let commit = match nonces {
             None => commit::build_commit(&input, &changes)?,
+            #[cfg(feature = "test-vectors")]
             Some(nonces) => with_nonces(&input, &changes, nonces)?,
+            #[cfg(not(feature = "test-vectors"))]
+            Some(_) => {
+                return Err(malformed(
+                    "nonces are given for the known-answer vectors only",
+                ));
+            }
         };
         Ok(CredCommit { commit, key_id })
     }
@@ -2119,13 +2126,6 @@ fn with_nonces(
         ));
     }
     Ok(commit)
-}
-
-#[cfg(not(feature = "test-vectors"))]
-fn with_nonces(_: &CommitInput<'_>, _: &[Change], _: Vec<Vec<u8>>) -> Result<Commit> {
-    Err(malformed(
-        "nonces are given for the known-answer vectors only",
-    ))
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
