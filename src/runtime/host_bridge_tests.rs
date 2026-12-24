@@ -4671,7 +4671,7 @@ async fn status(client: &mut RuntimeClient) -> crate::runtime::protocol::Runtime
 #[test]
 fn the_status_reply_reports_the_pin_and_the_journal() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let rt = Runtime::start(true).await;
         let mut client = rt.client().await;
         let s = status(&mut client).await;
         assert!(!s.list_pinned);
@@ -4679,7 +4679,7 @@ fn the_status_reply_reports_the_pin_and_the_journal() {
         assert!(s.host_error.is_none());
         rt.shutdown().await;
 
-        let mut rt = Runtime::start_prepared(true, |profile| {
+        let rt = Runtime::start_prepared(true, |profile| {
             let paths = crate::paths::ProfilePaths::in_dir(profile);
             test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
         })

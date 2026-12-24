@@ -19,10 +19,10 @@ const PHONE: &str = "member:dev-phone";
 /// The OS the delegated clock reads: synchronized, one boot, the wall
 /// clock and boot-time counter as the test sets them.
 #[derive(Clone)]
-struct ManualOs(Arc<Mutex<OsReading>>);
+pub(super) struct ManualOs(Arc<Mutex<OsReading>>);
 
 impl ManualOs {
-    fn at(wall_ms: u64) -> ManualOs {
+    pub(super) fn at(wall_ms: u64) -> ManualOs {
         ManualOs(Arc::new(Mutex::new(OsReading {
             wall_ms,
             boot_ns: 1_000_000_000_000,
@@ -53,7 +53,7 @@ fn manual_clock(rig: &mut LocalRig, os: &ManualOs) {
 
 /// [`manual_clock`] on a rig just made: the record its passes on the real
 /// clock wrote goes first.
-fn fresh_manual_clock(rig: &mut LocalRig, os: &ManualOs) {
+pub(super) fn fresh_manual_clock(rig: &mut LocalRig, os: &ManualOs) {
     let store = rig.bridge.work.store.as_ref().unwrap();
     store.db.execute("DELETE FROM clock", []).unwrap();
     rig.bridge.work.clock_due = Instant::now();
@@ -66,7 +66,6 @@ fn fresh_manual_clock(rig: &mut LocalRig, os: &ManualOs) {
 /// here; otherwise only the phone's own caught-up channel opens it). The
 /// phone's authority, and the list.
 fn delegated(rig: &mut LocalRig, root: &Path, os: &ManualOs, gate: bool) -> (Authority, TestLog) {
-    // On before the list opens: its deferral is kept on disk then.
     let (log, phone) = pin_phone_log(rig, root);
     fresh_manual_clock(rig, os);
     // The control feeds load as at a runtime's first pass, before any

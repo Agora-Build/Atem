@@ -7697,6 +7697,12 @@ launch = "on_message"
             let mut rig = LocalRig::new(root).await;
             // The payload pass (once a minute) is not this pass.
             rig.bridge.work.cleanup = Instant::now() + Duration::from_secs(3600);
+            // The delegated clock ahead of the wall clock, as its sibling in
+            // dispatch_tests has it: level with it, a pass looks for delegated
+            // tasks due in between only when `D` reads a millisecond later.
+            let os = delegated_tests::ManualOs::at(host_now().wall_ms + 2 * 3_600_000);
+            delegated_tests::fresh_manual_clock(&mut rig, &os);
+            rig.bridge.work.clock_due = Instant::now() + Duration::from_secs(3600);
             count_store_steps(&rig);
             add_awaiting(&rig, 500, 4096);
             drain(&mut rig);
