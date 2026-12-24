@@ -149,7 +149,7 @@ impl Resend {
         let action = record.action();
         let stop = matches!(
             action,
-            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
         );
         if !(in_force && stop) {
             return Resend::Once;

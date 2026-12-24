@@ -444,10 +444,7 @@ impl AwaitWelcome {
             Incoming::Error(error) => {
                 self.channel.close();
                 let next = NextStep::for_refusal(&error);
-                return Err(ConnectError::Refused {
-                    error: Box::new(error),
-                    next,
-                });
+                return Err(ConnectError::Refused { error, next });
             }
             _ => {
                 self.channel.close();
@@ -1741,9 +1738,9 @@ impl Attached {
                     );
                 if fence {
                     self.channel.close();
-                    events.push(Event::Fenced(error));
+                    events.push(Event::Fenced(*error));
                 } else {
-                    events.push(Event::Error(error));
+                    events.push(Event::Error(*error));
                 }
                 return Ok(events);
             }

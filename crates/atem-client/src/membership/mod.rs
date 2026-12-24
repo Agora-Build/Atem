@@ -1831,7 +1831,7 @@ impl Membership {
             .map(|value| {
                 Entry::from_strict(value).map_err(|reason| Unread {
                     reason,
-                    unknown: UnknownEntry::from_strict(value),
+                    unknown: UnknownEntry::from_strict(value).map(Box::new),
                 })
             })
             .collect::<Vec<_>>();
@@ -1855,7 +1855,7 @@ impl Membership {
             .map(|object| {
                 Entry::parse(object.clone()).map_err(|reason| Unread {
                     reason,
-                    unknown: UnknownEntry::read(&object.to_json()),
+                    unknown: UnknownEntry::read(&object.to_json()).map(Box::new),
                 })
             })
             .collect();
@@ -2327,7 +2327,7 @@ pub enum Stop {
 /// when it names an action it doesn't know.
 struct Unread {
     reason: Invalid,
-    unknown: Option<UnknownEntry>,
+    unknown: Option<Box<UnknownEntry>>,
 }
 
 /// The outcome of a carriage: the proposed next state and why it stopped.

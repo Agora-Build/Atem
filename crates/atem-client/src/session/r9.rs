@@ -936,7 +936,7 @@ impl HostEncKey {
 pub enum Incoming {
     Welcome(Box<Welcome>),
     /// A session `error` with r9's fields (also for r8's codes).
-    Error(SessionError),
+    Error(Box<SessionError>),
     MembershipHead {
         re: Option<String>,
         head: Head,
@@ -984,7 +984,7 @@ impl Incoming {
         let re = || data.get("re").and_then(Value::as_str).map(str::to_owned);
         Ok(match data.get("op").and_then(Value::as_str).ok_or("op")? {
             "welcome" => Incoming::Welcome(Box::new(Welcome::from_data(data)?)),
-            "error" => Incoming::Error(SessionError::from_data(data).ok_or("error")?),
+            "error" => Incoming::Error(Box::new(SessionError::from_data(data).ok_or("error")?)),
             "membership_head" => Incoming::MembershipHead {
                 re: re(),
                 head: data.get("head").and_then(Head::from_json).ok_or("head")?,

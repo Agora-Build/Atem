@@ -1504,7 +1504,7 @@ fn a_projects_scoped_bots_enqueue_is_forbidden() {
             BotScope::Projects,
             &BOT_OPS,
         );
-        let mut req = phone_enqueue(&mut rig, "PROJECTS_ENQUEUE");
+        let mut req = phone_enqueue(&rig, "PROJECTS_ENQUEUE");
         if let hw::Request::Enqueue { route_id, .. } = &mut req {
             *route_id = "rs".into();
         }

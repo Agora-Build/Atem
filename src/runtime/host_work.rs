@@ -839,8 +839,7 @@ impl Config {
         };
         let consents = match route {
             TaskRoute::Configured(route, _) => {
-                a.principal.starts_with("host:")
-                    || route.principals.iter().any(|p| *p == a.principal)
+                a.principal.starts_with("host:") || route.principals.contains(&a.principal)
             }
             TaskRoute::Direct => a.principal.starts_with("member:"),
         };

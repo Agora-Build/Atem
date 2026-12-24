@@ -956,7 +956,8 @@ fn reconciled_at_recovery(steps: &[RecoveryStep], task: &str) -> bool {
 /// the tasks settled already).
 #[test]
 fn every_entry_kind_is_replayed_after_a_crash() {
-    let cases: [(&str, fn() -> ListAction, Event); 4] = [
+    type Case = (&'static str, fn() -> ListAction, Event);
+    let cases: [Case; 4] = [
         ("leaving the project", hs_left, Event::Narrowed),
         ("messaging off", hs_muted, Event::Narrowed),
         ("the project's removal", hs_removed, Event::Narrowed),

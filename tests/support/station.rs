@@ -1592,7 +1592,7 @@ impl FakeStation {
                     .filter(|r| {
                         matches!(
                             r.action(),
-                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning { .. }
+                            ControlAction::Revoke { .. } | ControlAction::InterruptRunning
                         )
                     })
                     .map(|r| (*r).clone()),
