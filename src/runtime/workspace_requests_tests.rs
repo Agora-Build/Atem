@@ -788,42 +788,6 @@ fn wr_a_scoped_browse_compares_the_first_1024_names() {
     });
 }
 
-/// Review carry 5: the one `paths` entry of a launch route that can't be
-/// read now (a directory on its way this user can't search) may be read
-/// later: a local launch on message waits, never refused for good.
-#[test]
-fn wr_a_route_path_that_cannot_be_read_now_waits() {
-    local_test(async |root| {
-        if unsafe { libc::geteuid() } == 0 {
-            return;
-        }
-        let mut rig = LocalRig::new(root).await;
-        ws_configure(
-            &mut rig,
-            &[],
-            "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
-             principals = [\"member:owner\"]\n[[routes]]\nid = \"q\"\nrevision = 1\n\
-             profile_id = \"q\"\nprincipals = [\"local\"]\npaths = [\"locked/sub\"]\n\
-             launch = \"on_message\"\n",
-        );
-        std::fs::create_dir_all(root.join("locked/sub")).unwrap();
-        let route = rig.bridge.work.config.route("q").unwrap().clone();
-        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
-            .unwrap();
-        let waits = rig.bridge.local_launch_workspace(None, &route);
-        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
-        assert_eq!(
-            waits.unwrap_err(),
-            workspace_bridge::LaunchWorkspaceError::Unavailable(
-                "the workspace can't be checked now"
-            )
-        );
-        let ready = rig.bridge.local_launch_workspace(None, &route).unwrap();
-        assert_eq!(ready.dir, root.join("locked/sub"));
-    });
-}
-
 /// Ruling R10: a row whose project couldn't be read (a `.git` Git can't
 /// read) is left out of a list and a browse for every caller, scoped or
 /// not, never shown under `local:<folder>`, and its record never takes a

@@ -730,19 +730,6 @@ impl Roots {
         None
     }
 
-    /// Whether `dir` is one of the roots itself, by identity (whatever
-    /// spells it, a symlink to it included): no workspace.
-    pub fn is_root(&self, dir: &Path) -> bool {
-        let Ok(meta) = std::fs::metadata(dir) else {
-            return false;
-        };
-        let id = self.checker.id_of(dir, &meta);
-        self.roots.iter().any(|r| {
-            std::fs::symlink_metadata(&r.dir)
-                .is_ok_and(|m| self.checker.id_of(&r.dir, &m).same(&id))
-        })
-    }
-
     /// The root configured exactly as `root`.
     fn root(&self, root: &str) -> Result<&Root, PathRefusal> {
         self.roots

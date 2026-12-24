@@ -6,9 +6,7 @@
 # Set the workspace roots, fill in approved profiles/routes below, then
 # explicitly set enabled = true. Healthy enabled hosting keeps the runtime
 # online with zero agent sessions. Boot startup needs a separately installed
-# service. Local collaboration may launch an agent only when its route
-# explicitly sets launch = "on_message" (a Claude Code profile) and the sender
-# asks with `atem message send --launch`.
+# service.
 #
 # Version 2 (designs/agent-workspaces.md section 2): a profile says how to
 # launch an agent, a workspace where it works, a route who may give it work.
@@ -68,7 +66,6 @@ enabled = false
 # -- Local agent collaboration (optional, off by default) ----------------------
 # Owner labels address agents, never authorize work. Names use 1-32 lowercase
 # ASCII letters, digits or hyphens. At most 64 labels per instance or route.
-# Agents may add only their own self: labels with `atem agent tag`.
 # [instance]
 # labels = ["project:backend", "tag:workstation"]
 #
@@ -194,12 +191,6 @@ enabled = false
 # These optional keys belong to a [[routes]] table:
 # labels = ["tag:mobile"]
 # paths = ["mobile"]      # only sessions in workspaces under <root>/mobile
-# launch = "off"          # "on_message": `atem message send --launch` may start
-#                         # this route's profile when no agent runs, in the
-#                         # workspace the send names (--workspace ws-..., or
-#                         # --path <root>/<path>) or else the route's one
-#                         # `paths` entry; Claude Code profiles only for now
-#                         # (a Codex route is refused)
 # results = false         # opt in to receive correlated results as agent input
 # auto_report = "status"  # "final_message" opts in to assistant-text reports
 #

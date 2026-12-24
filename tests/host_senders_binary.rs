@@ -34,7 +34,7 @@ use support::{Sandbox, within};
 const ACCOUNT: &str = "acct-host-senders";
 const A: &str = "host-a";
 const B: &str = "host-b";
-/// The project both hosts share, granting every op (a launch included).
+/// The project both hosts share, granting every op.
 const PROJECT: &str = "pair";
 /// A call's deadline on a host's monotonic clock (§11.5 rule 8), and a
 /// little more.
@@ -72,27 +72,12 @@ impl HostRig for Host {
     }
 }
 
-/// The agent a launch on message started on a host (its own fake
-/// directory, `launched`).
-struct Launched<'a>(&'a Host);
-
-impl HostRig for Launched<'_> {
-    fn config_dir(&self) -> PathBuf {
-        self.0.sandbox.config()
-    }
-
-    fn fake_dir(&self) -> PathBuf {
-        self.0.sandbox.dir.path().join("launched-fake")
-    }
-}
-
 impl Host {
     /// Host `id` (its `host_key` from `seed`, its encryption key from
     /// `enc`) on `log`'s account: its pairing verified, the list pinned,
     /// its encryption key made (the one `log` signs), agent hosting on with
     /// a route `backend` for the owner, `project:pair` and `local` that
-    /// takes results, a route `launcher` that launches on message for
-    /// `project:pair`, and `[collab]`'s `send = true` and `collab`.
+    /// takes results, and `[collab]`'s `send = true` and `collab`.
     fn new(
         id: &'static str,
         seed: &str,
@@ -107,14 +92,7 @@ impl Host {
         write_pin(&config, log, id, 1, &secret(seed));
         SenderHost::write_enc_key(&config, 1, &secret(enc));
         let fake = sandbox.dir.path().join("fake");
-        let launched_fake = sandbox.dir.path().join("launched-fake");
-        // Beside `home`, under the same workspace root: route `launcher`
-        // launches there (its one `paths` entry), route `backend` reaches
-        // `home` only.
-        let launched_cwd = sandbox.dir.path().join("launched");
-        for dir in [&fake, &launched_fake, &launched_cwd] {
-            std::fs::create_dir_all(dir).unwrap();
-        }
+        std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/approvals/fake-agent.py");
         let env_file = sandbox.dir.path().join("provider.json");
@@ -122,28 +100,10 @@ impl Host {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let launched_env = sandbox.dir.path().join("launched.json");
-        private(
-            &launched_env,
-            &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": launched_fake}).to_string(),
-        );
         let mac = format!("member:{MAC}");
-        let (pair, launcher) = match hook {
-            Hook::On | Hook::Config => (
-                format!(r#", "project:{PROJECT}""#),
-                format!(
-                    r#"
-[[routes]]
-id = "launcher"
-revision = 1
-profile_id = "launched"
-principals = ["project:{PROJECT}"]
-paths = ["launched"]
-launch = "on_message"
-"#
-                ),
-            ),
-            Hook::Off => (String::new(), String::new()),
+        let pair = match hook {
+            Hook::On | Hook::Config => format!(r#", "project:{PROJECT}""#),
+            Hook::Off => String::new(),
         };
         let toml = format!(
             r#"
@@ -161,14 +121,6 @@ provider = "claude"
 principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env:?}
-[[profiles]]
-id = "launched"
-revision = 1
-label = "Launched"
-provider = "claude"
-principals = [{mac:?}]
-env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
-env_file = {launched_env:?}
 [[routes]]
 id = "backend"
 revision = 1
@@ -176,11 +128,9 @@ profile_id = "backend"
 principals = [{mac:?}{pair}, "local"]
 paths = ["home"]
 results = true
-{launcher}
 {host_senders}"#,
             workspaces = support::workspaces_toml(&sandbox.home),
             env = env_file.to_str().unwrap(),
-            launched_env = launched_env.to_str().unwrap(),
             host_senders = if hook == Hook::Config {
                 "[host_senders]\nenabled = true"
             } else {
@@ -553,16 +503,10 @@ impl Pair {
         }
     }
 
-    /// A's agent sends `text` to `to` (with `--launch` when `launch`): the
-    /// message id.
+    /// A's agent sends `text` to `to`: the message id.
     #[track_caller]
-    fn send(&self, number: u32, to: &str, text: &str, launch: bool) -> String {
-        let mut args = vec!["message", "send", "--to", to];
-        if launch {
-            args.push("--launch");
-        }
-        args.push(text);
-        let out = self.a.agent(number, &args);
+    fn send(&self, number: u32, to: &str, text: &str) -> String {
+        let out = self.a.agent(number, &["message", "send", "--to", to, text]);
         assert_eq!(out["code"], 0, "{out}");
         out["stdout"].as_str().unwrap().trim().to_owned()
     }
@@ -576,7 +520,7 @@ impl Pair {
 #[test]
 fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
     let mut pair = Pair::start(Hook::Config, "");
-    let id = pair.send(1, &format!("atem:{B}"), "HS_HELLO", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_HELLO");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_HELLO");
@@ -591,7 +535,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
         .b
         .agent(1, &["message", "reply", "--task", &tid, "HS_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
-    let queued = pair.send(3, &format!("atem:{B}"), "HS_WAITING", false);
+    let queued = pair.send(3, &format!("atem:{B}"), "HS_WAITING");
     let queued_task = pair.b.task_of(&queued);
     support::delegated::wait_stored(
         &pair.b,
@@ -659,7 +603,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
         )
         .unwrap();
     assert!(reply.contains("HS_REPLY"));
-    let inbound_while_off = pair.send(4, &format!("atem:{B}"), "HS_WHILE_OFF", false);
+    let inbound_while_off = pair.send(4, &format!("atem:{B}"), "HS_WHILE_OFF");
     let generation = pair.b.link;
     assert!(
         pair.b
@@ -727,7 +671,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
 )]
 fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
     let pair = Pair::start(Hook::On, "");
-    let id = pair.send(1, &format!("atem:{B}"), "HS_LONG_TURN", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_LONG_TURN");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
     support::delegated::in_turn(&pair.b, &task, "HS_LONG_TURN");
@@ -784,10 +728,10 @@ fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
 )]
 fn a_queued_task_on_another_host_is_cancelled() {
     let pair = Pair::start(Hook::On, "");
-    let first = pair.send(1, &format!("atem:{B}"), "HS_FIRST", false);
+    let first = pair.send(1, &format!("atem:{B}"), "HS_FIRST");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_FIRST");
-    let second = pair.send(2, &format!("atem:{B}"), "HS_SECOND", false);
+    let second = pair.send(2, &format!("atem:{B}"), "HS_SECOND");
     let t2 = pair.b.task_of(&second);
     let tid = t2.as_str().unwrap().to_owned();
     pair.a.message_status(
@@ -810,41 +754,10 @@ fn a_queued_task_on_another_host_is_cancelled() {
     support::delegated::complete_turn(&pair.b, &t1);
     // A later task of A's runs on that session: the cancelled one, ahead
     // of it in the queue, never did (review L7: an anchor, no fixed wait).
-    let third = pair.send(3, &format!("atem:{B}"), "HS_THIRD", false);
+    let third = pair.send(3, &format!("atem:{B}"), "HS_THIRD");
     let t3 = pair.b.task_of(&third);
     support::delegated::in_turn(&pair.b, &t3, "HS_THIRD");
     support::delegated::never_ran(&pair.b, &t2, "HS_SECOND");
-}
-
-/// A's `--launch` on `atem:<B>/launcher` starts an agent on B: B reserves
-/// the launch with the task, starts the route's agent, and the task runs
-/// in it once it is ready.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
-)]
-fn a_launch_on_message_starts_an_agent_on_the_other_host() {
-    let pair = Pair::start(Hook::On, "");
-    let id = pair.send(1, &format!("atem:{B}/launcher"), "HS_LAUNCHED", true);
-    let task = pair.b.task_of(&id);
-    let launched = Launched(&pair.b);
-    pair.b.within("the launched agent", || {
-        launched.fake_dir().join("events").exists()
-    });
-    support::delegated::in_turn(&launched, &task, "HS_LAUNCHED");
-    assert!(
-        !support::delegated::input(&pair.b).contains("HS_LAUNCHED"),
-        "not the route's other agent"
-    );
-    let record = support::delegated::record(&pair.b, &task);
-    assert_eq!(record["route_id"], "launcher");
-    let launches = pair.b.count(
-        "launches",
-        &format!("json_extract(record,'$.principal')='host:{A}'"),
-    );
-    assert_eq!(launches, 1);
-    support::delegated::complete_turn(&launched, &task);
 }
 
 /// A lost `mailbox_stored` on either side: A's envelope and B's status
@@ -863,7 +776,7 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
     private(&pair.b.faults().join("hold_admission"), "");
     pair.a.station().drop_stored(1);
     pair.b.station().drop_stored(1);
-    let id = pair.send(1, "atem:host-b/nowhere", "HS_LOST", false);
+    let id = pair.send(1, "atem:host-b/nowhere", "HS_LOST");
     pair.a.within("A's put", || pair.a.put_ids().contains(&id));
     pair.a.clock.add_mono(RETRY_MS);
     pair.a
@@ -908,7 +821,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     let mut pair = Pair::start(Hook::On, "");
     private(&pair.b.faults().join("crash_after_admission_commit"), "");
     pair.b.station().drop_done_results(1);
-    let id = pair.send(1, &format!("atem:{B}"), "HS_ONCE", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_ONCE");
     let deadline = std::time::Instant::now() + WAIT;
     let status = loop {
         if let Some(status) = pair.b.runtime.as_mut().unwrap().try_wait().unwrap() {
@@ -983,10 +896,10 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 )]
 fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
     let mut pair = Pair::start(Hook::On, "");
-    let first = pair.send(1, &format!("atem:{B}"), "HS_RUNNING", false);
+    let first = pair.send(1, &format!("atem:{B}"), "HS_RUNNING");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_RUNNING");
-    let second = pair.send(2, &format!("atem:{B}"), "HS_UNSTARTED", false);
+    let second = pair.send(2, &format!("atem:{B}"), "HS_UNSTARTED");
     let t2 = pair.b.task_of(&second);
     pair.log
         .append(MAC, host_sender_revoke(A, false, 0).unwrap());
@@ -996,7 +909,7 @@ fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
         support::delegated::stored(&pair.b, &t1)["state"],
         "submitted"
     );
-    let third = pair.send(3, &format!("atem:{B}"), "HS_REFUSED", false);
+    let third = pair.send(3, &format!("atem:{B}"), "HS_REFUSED");
     pair.b.within("A's envelope refused", || {
         pair.b.count("mailbox_refused", "reason='revoked_sender'") == 1
     });
@@ -1024,7 +937,7 @@ fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
 )]
 fn per_workflow_bounds_a_chain_across_hosts() {
     let pair = Pair::start(Hook::On, "per_workflow = 1");
-    let id = pair.send(1, &format!("atem:{B}"), "HS_CHAIN", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_CHAIN");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_CHAIN");
     let back = pair.b.agent(
@@ -1284,7 +1197,7 @@ fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
         (&json!(boot), &json!(boot_ms)),
         "the stamp's boot and counter"
     );
-    let id = pair.send(1, &format!("atem:{B}"), "HS_AFTER_THE_KILL", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_AFTER_THE_KILL");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_AFTER_THE_KILL");
     assert_eq!(put_kids(&pair, &id).first(), Some(&old));
@@ -1324,7 +1237,7 @@ fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
     assert_eq!(kid_of_slot(&file["previous"]), old, "{file}");
     assert!(file["previous"]["applied_d_ms"].is_u64(), "{file}");
     // In flight: A's list still names the old key.
-    let id = pair.send(1, &format!("atem:{B}"), "HS_OLD_KEY", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_OLD_KEY");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_OLD_KEY");
     assert_eq!(put_kids(&pair, &id).first(), Some(&old));
@@ -1335,7 +1248,7 @@ fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
     pair.a.within("A's list applies the rotation", || {
         list_head(&pair.a) == head
     });
-    let id = pair.send(2, &format!("atem:{B}"), "HS_NEW_KEY", false);
+    let id = pair.send(2, &format!("atem:{B}"), "HS_NEW_KEY");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_NEW_KEY");
     assert_eq!(put_kids(&pair, &id).first(), Some(&new));
@@ -1363,7 +1276,7 @@ fn a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key() {
     )
     .unwrap();
     assert_eq!(record["retired"], json!([old]), "{record}");
-    let id = pair.send(1, &format!("atem:{B}"), "HS_REFUSED_OLD_KEY", false);
+    let id = pair.send(1, &format!("atem:{B}"), "HS_REFUSED_OLD_KEY");
     pair.b.within("A's envelope refused", || {
         pair.b
             .count("mailbox_refused", "reason='enc_key_not_accepted'")
@@ -1378,7 +1291,7 @@ fn a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key() {
     pair.a.within("A's list applies the rotation", || {
         list_head(&pair.a) == head
     });
-    let id = pair.send(2, &format!("atem:{B}"), "HS_NEW_KEY_AFTER", false);
+    let id = pair.send(2, &format!("atem:{B}"), "HS_NEW_KEY_AFTER");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_NEW_KEY_AFTER");
     assert_eq!(put_kids(&pair, &id).first(), Some(&new));

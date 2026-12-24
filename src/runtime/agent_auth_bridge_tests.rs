@@ -4,7 +4,7 @@
 // fake CLIs through the real one. Included in `host_work_bridge.rs`'s
 // `local_tests` (the rig); every name here starts with `aa_`.
 
-use super::agent_auth_bridge::{Login, SIGN_IN_CONTROL_CHANGED, SIGNED_OUT_UNATTENDED, Terminal};
+use super::agent_auth_bridge::{Login, SIGN_IN_CONTROL_CHANGED, Terminal};
 use crate::runtime::agent_auth::Decision;
 use crate::runtime::sign_in::{SignInFailure, SignInProvider, SignInState};
 use crate::session_protocol::membership::r9log::{TestLog, host_now as now, secret};
@@ -2121,28 +2121,15 @@ fn aa_codes(script: &AaShared, n: usize) {
     }
 }
 
-/// A launch nobody holds a channel for (the runtime's own, a local
-/// launch) that finds its CLI signed out fails at once (I4), with no login
-/// started nobody could see. A native manager holding `control` follows
+/// A native manager holding `control` follows
 /// and drives any launch's sign-in: its report while it signs in (and once
 /// its sign-in ended it), never one that isn't signing in.
 #[test]
-fn aa_an_unattended_launch_fails_and_a_manager_follows_any_sign_in() {
+fn aa_a_manager_follows_any_sign_in() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         aa_configure(&mut rig);
         let script = aa_scripted(&mut rig);
-        let local = Sender::Local;
-        let id = aa_launch(&mut rig, &local, "claude", None, None);
-        aa_signs_in(&mut rig, &id, Some("/fake/claude"));
-        assert_eq!(aa_state(&rig, &id), LaunchState::Failed);
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        let record = store.launch(&id).unwrap().unwrap();
-        assert_eq!(record.status.detail.as_deref(), Some(SIGNED_OUT_UNATTENDED));
-        assert_eq!(record.report.unwrap().refusal, Some(Refusal::SignInFailed));
-        assert!(rig.bridge.work.sign_ins.is_empty());
-        assert!(script.lock().unwrap().starts.is_empty());
-
         let phone = aa_phone(&mut rig);
         let manager = Sender::Remote(Box::new(aa_native("other")));
         let signing = aa_launch(&mut rig, &phone, "claude", None, None);

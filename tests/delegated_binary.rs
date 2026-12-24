@@ -3507,8 +3507,7 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
 /// can't clear ends it `failed` at once, never `outcome_unknown`, nothing
 /// spawned: the Station's revoke of a waiting launch (`sender revoked`),
 /// and, on another host, a frozen device list (`sender's authority
-/// changed`). (A launch on message has no delegated sender in step 4, and
-/// a receipt-database fault keeps v1's fence: see the report.)
+/// changed`). (A receipt-database fault keeps v1's fence: see the report.)
 #[test]
 #[cfg_attr(
     not(debug_assertions),

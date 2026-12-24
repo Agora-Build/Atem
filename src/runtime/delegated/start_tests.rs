@@ -1569,34 +1569,14 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
         may_start(&host_view(&log, &["project:build"]), &bare, Some(0)),
         Err(Event::Narrowed)
     );
-    // A host sender's launch comes only with a `select`'s `launch` (it
-    // opens no channel), on its route, launching on message, with the
-    // project's `launch` op (`HostOp::LaunchOnMessage`): a route that
-    // doesn't launch on message, or a project without `launch`, fails it.
-    let launch = StartLaunch {
-        admission: task.admission.clone(),
-        profile: v.config.profiles[0].clone(),
-        workspace: workspace(),
-        expires_at: LATER,
-    };
-    assert_eq!(
-        launch_check(&host_view(&log, &["project:build"]), &launch, 0),
-        LaunchVerdict::Fail(details::ROUTE_CHANGED)
-    );
-    let mut v = host_view(&log, &["project:build"]);
-    v.config.routes[1].launch = crate::runtime::host_work::RouteLaunch::OnMessage;
-    assert_eq!(
-        launch_check(&v, &launch, 0),
-        LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
-    );
 }
 
 /// Final readings item 6's proviso (#120 comment 7028723996): the start
 /// check asks the gate for the task's own sender. A host sender with an
 /// inbox row waiting for admission (a request, cancel or complete
 /// committed, not yet decided) waits, `blocked` without holding its
-/// session, and so does its launch at the spawn boundary; another host
-/// sender's rows hold neither; the mailbox part closed holds both.
+/// session; another host sender's rows don't hold it; the mailbox part
+/// closed does.
 #[test]
 fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
     use atem_client::membership::{ProjectOp, project_set};
@@ -1639,21 +1619,6 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
         Err(Event::GateClosed),
         "the mailbox part closed"
     );
-    // A launch on message of the sender waits at the spawn boundary.
-    let mut v = with(&["host-b"], true);
-    v.config.routes[1].launch = crate::runtime::host_work::RouteLaunch::OnMessage;
-    let launch = StartLaunch {
-        admission: task.admission.clone(),
-        profile: v.config.profiles[0].clone(),
-        workspace: workspace(),
-        expires_at: LATER,
-    };
-    assert!(matches!(
-        launch_check(&v, &launch, 0),
-        LaunchVerdict::Wait(_)
-    ));
-    v.gates.set_mailbox_undecided(BTreeSet::new());
-    assert_eq!(launch_check(&v, &launch, 0), LaunchVerdict::Go);
 }
 
 /// No start crosses a missing stop (the owner's decision, 2026-11-22; design

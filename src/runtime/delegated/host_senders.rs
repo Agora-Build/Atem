@@ -47,7 +47,7 @@ use atem_client::membership::entry::Action;
 use atem_client::membership::{
     HostRecord, HostSenderState, ListAsOf, Membership, Project, ProjectOp, project_name_ok,
 };
-use atem_client::session::host_work::{LaunchState, WorkState};
+use atem_client::session::host_work::WorkState;
 use atem_client::session::wire::is_delegated_sender;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -116,14 +116,12 @@ pub fn classify_host(principal: &str, list: &Membership, features: HostFeatures)
 
 /// What a host sender asks of this host, by the ops it needs of a project
 /// (design II.2.3; collaboration §5). The start check asks `Task`; a
-/// launch on message and a notice come with mailbox admission (`admit_pass.rs`).
+/// notice comes with mailbox admission (`admit_pass.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum HostOp {
     /// A message task: `message`, `notify` and `prompt`.
     Task,
-    /// A launch on message: a task's ops and `launch`.
-    LaunchOnMessage,
     /// A host or project notice: `message`.
     Notice,
 }
@@ -133,12 +131,6 @@ impl HostOp {
     pub fn needs(self) -> &'static [ProjectOp] {
         match self {
             HostOp::Task => &[ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            HostOp::LaunchOnMessage => &[
-                ProjectOp::Launch,
-                ProjectOp::Message,
-                ProjectOp::Notify,
-                ProjectOp::Prompt,
-            ],
             HostOp::Notice => &[ProjectOp::Message],
         }
     }
@@ -447,19 +439,6 @@ pub struct ListStop {
     pub event: Event,
 }
 
-/// A host sender's launch on message this run reserved and hasn't spawned
-/// (its spawn check never let it go, `StartView::launch_gone`): what a
-/// project entry may stop (ruling R51). A launch of a run before a restart
-/// is the start's recovery's (`Store::recover`: of unknown outcome unless
-/// its session is live, never spawned again), never one of these.
-#[derive(Debug, Clone)]
-pub struct QueuedLaunch {
-    pub request_id: String,
-    /// Its admission record (the sender's grant when its request was
-    /// admitted, `device_list_seq` among it).
-    pub admission: super::Admission,
-}
-
 /// A `host_sender_revoke` entry of another host [`list_effects`] applied:
 /// what its result to the host's own Station names (host-work-v1 §11.4
 /// wire rule 4's entry form, [`super::acks::Acked::entry`]).
@@ -485,11 +464,6 @@ pub struct ReadmitApplied {
 pub struct ListEffects {
     /// A live attempt's withdrawal, the intents carried out.
     pub followups: Vec<Followup>,
-    /// The queued launches an entry stopped, with why (request id,
-    /// detail): `failed` in the transaction, with their waiting tasks; the
-    /// bridge drops them from its queue, and its spawn check refuses one the
-    /// launcher holds.
-    pub launches: Vec<(String, &'static str)>,
     /// Every `host_sender_revoke` of another host applied, in `seq` order:
     /// their results are written in the same transaction
     /// (`host_senders_pass`). This host's own revocation as a sender is no
@@ -503,9 +477,8 @@ pub struct ListEffects {
 
 /// The effects on host senders' tasks of `list`'s entries after `after`
 /// (host-work's applied `seq`) up to its head, in `tx`, entry by entry
-/// (design II.2.2, II.3.1, II.8), and on `launches` (this run's queued
-/// launches on message); what must wait for the commit is returned, with
-/// the revokes and readmits of other hosts applied. The caller writes the
+/// (design II.2.2, II.3.1, II.8); what must wait for the commit is
+/// returned, with the revokes and readmits of other hosts applied. The caller writes the
 /// new applied `seq` in the same transaction, and the revokes' results
 /// owed the host's own Station (host-work-v1 §11.4 wire rule 4's entry
 /// form), those the readmits lift kept but no longer sent.
@@ -533,14 +506,6 @@ pub struct ListEffects {
 ///   restores: a live attempt's task gets the stop on its record first
 ///   ([`ListStop`], review H1), for revokes and removals too. Tasks
 ///   awaiting their result or of unknown outcome are kept.
-///   A queued launch on message (ruling R51: a spawn is a start), admitted
-///   before `seq`, that the list as of `seq` no longer covers for a launch
-///   on message (its consent's projects with `launch` and a task's ops,
-///   [`HostOp::LaunchOnMessage`]) fails with the event's detail, its record
-///   `failed` and why kept (`admit::launch_failed`, as the spawn check's
-///   refusal), and every task waiting for it that waits still fails with
-///   it (`approved route launch not started: <why>`); a later restore
-///   revives neither.
 /// - **`host_sender_readmit`, `add_host`**: nothing (cancelled tasks stay
 ///   cancelled; a new key changes no authorization).
 ///
@@ -558,18 +523,15 @@ pub fn list_effects(
     list: &Membership,
     this_host: &str,
     after: u64,
-    launches: &[QueuedLaunch],
 ) -> Result<ListEffects> {
     let mut out = Vec::new();
-    let mut stopped = Vec::new();
     let mut revokes = Vec::new();
     let mut readmits = Vec::new();
     // The list as of each project entry (`ListAsOf`), read forward once
     // from the first one; host senders' tasks a project entry may stop,
-    // read at the first one; the queued launches not stopped yet.
+    // read at the first one.
     let mut prefixes = None;
     let mut reachable: Option<Vec<WorkRecord>> = None;
-    let mut queued: Vec<&QueuedLaunch> = launches.iter().collect();
     for seq in after.saturating_add(1)..=list.head().seq {
         let Some(entry) = list.entry(seq) else {
             continue;
@@ -620,14 +582,6 @@ pub fn list_effects(
                     None => reachable.insert(host_senders_tasks(store)?),
                 };
                 narrowed(store, tx, tasks, then, seq, this_host, &mut out)?;
-                stopped.extend(launches_narrowed(
-                    store,
-                    tx,
-                    &mut queued,
-                    then,
-                    seq,
-                    this_host,
-                )?);
             }
             _ => {}
         }
@@ -635,72 +589,9 @@ pub fn list_effects(
     first_withdrawals(&mut out);
     Ok(ListEffects {
         followups: out,
-        launches: stopped,
         revokes,
         readmits,
     })
-}
-
-/// The project entry at `seq`'s effect on `queued` launches, `then` the
-/// list as of it (ruling R51): each admitted before `seq` that `then` no
-/// longer covers for a launch on message leaves `queued`; if its record
-/// still says `starting`, it fails with the event's detail, why kept, and
-/// the tasks waiting for it that wait (no live attempt: none has its
-/// session) fail with it. What it stopped (request id, detail).
-fn launches_narrowed(
-    store: &Store,
-    tx: &Transaction,
-    queued: &mut Vec<&QueuedLaunch>,
-    then: &ListAsOf,
-    seq: u64,
-    this_host: &str,
-) -> Result<Vec<(String, &'static str)>> {
-    let mut reached = Vec::new();
-    queued.retain(|launch| {
-        let admission = &launch.admission;
-        let event = admission.host_admitted().and_then(|(host_id, admitted)| {
-            if admission.device_list_seq >= seq {
-                return None;
-            }
-            host_task_covered(then, this_host, host_id, admitted, HostOp::LaunchOnMessage).err()
-        });
-        match event {
-            Some(event) => {
-                reached.push((launch.request_id.clone(), event));
-                false
-            }
-            None => true,
-        }
-    });
-    let mut stopped = Vec::new();
-    for (request_id, event) in reached {
-        let Some(mut record) = store.launch(&request_id)? else {
-            continue;
-        };
-        if record.status.state != LaunchState::Starting {
-            continue;
-        }
-        let (_, detail) = event.outcome();
-        super::admit::launch_failed(tx, &request_id, detail)?;
-        record.status.state = LaunchState::Failed;
-        store.save_launch(&record)?;
-        let why = super::admit::launch_not_started(detail);
-        for task_id in super::admit::waiting_for(tx, &request_id)? {
-            let Some(mut r) = store.work(&task_id)? else {
-                continue;
-            };
-            if !matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
-                || store.live_attempt(&task_id)?.is_some()
-            {
-                continue;
-            }
-            r.status.state = WorkState::Failed;
-            r.status.detail = why.clone();
-            store.save_work(&r)?;
-        }
-        stopped.push((request_id, detail));
-    }
-    Ok(stopped)
 }
 
 /// Of the withdrawals `out` asks for one attempt, the first: a task's
@@ -894,15 +785,14 @@ mod tests {
     }
 
     /// Design II.2.3's table, each op: a message task needs `message`,
-    /// `notify` and `prompt`; a launch on message also `launch`; a notice
-    /// `message`. `host:<sender>` grants the union of every project listing
+    /// `notify` and `prompt`; a notice `message`. `host:<sender>` grants the union of every project listing
     /// both hosts; `project:<name>` that project's ops alone.
     #[test]
     fn every_op_by_each_consent() {
         let log = list();
         let b = add_seq(&log, "host-b");
         // `host:host-b`: build ∪ deploy, every op.
-        for op in [HostOp::Task, HostOp::LaunchOnMessage, HostOp::Notice] {
+        for op in [HostOp::Task, HostOp::Notice] {
             let permit = permits(&log, "host-b", &["host:host-b"], op).unwrap();
             assert_eq!(
                 permit,
@@ -916,7 +806,7 @@ mod tests {
                 "{op:?}"
             );
         }
-        // `project:build`: a task and a notice, no launch.
+        // `project:build`: a task and a notice.
         assert_eq!(
             permits(&log, "host-b", &["project:build"], HostOp::Task)
                 .unwrap()
@@ -929,10 +819,6 @@ mod tests {
                 .ops,
             [Message, Notify, Prompt]
         );
-        assert_eq!(
-            permits(&log, "host-b", &["project:build"], HostOp::LaunchOnMessage),
-            Err(Event::Narrowed)
-        );
         // `project:deploy`: a notice only (no `notify` or `prompt`).
         assert_eq!(
             permits(&log, "host-b", &["project:deploy"], HostOp::Notice)
@@ -940,22 +826,8 @@ mod tests {
                 .consent,
             "project:deploy"
         );
-        for op in [HostOp::Task, HostOp::LaunchOnMessage] {
-            assert_eq!(
-                permits(&log, "host-b", &["project:deploy"], op),
-                Err(Event::Narrowed),
-                "{op:?}"
-            );
-        }
-        // Per entry, never summed across entries: build's task ops and
-        // deploy's launch don't make a launch on message.
         assert_eq!(
-            permits(
-                &log,
-                "host-b",
-                &["project:deploy", "project:build"],
-                HostOp::LaunchOnMessage
-            ),
+            permits(&log, "host-b", &["project:deploy"], HostOp::Task),
             Err(Event::Narrowed)
         );
         // The first entry that covers the op admits: `host:` first.
