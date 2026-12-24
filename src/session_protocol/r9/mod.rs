@@ -861,8 +861,8 @@ impl R9Host {
     }
 
     /// While host work is off (hosting paused), whether `work_interrupt` of
-    /// `host.delegated` (when the runtime's hook turned it on) is still
-    /// taken and queued for the runtime: a stop always wins (ruling T27a,
+    /// `host.delegated` is still taken and queued for the runtime: a stop
+    /// always wins (ruling T27a,
     /// like the deadline's interrupt, T26a). The runtime says so only while
     /// it can serve it (its store recovered, no receipt-database fault).
     /// Only from a channel whose welcome listed `host.delegated` (one
@@ -3552,8 +3552,8 @@ impl R9Host {
     }
 
     /// The Station's messages received since the last call, in order (the
-    /// bridge reads them with the shared reader, or drops them while
-    /// `host.delegated` is off).
+    /// bridge reads them with the shared reader, or drops them while the
+    /// host has no Station link: no device list pinned).
     #[cfg(test)]
     pub fn take_station_messages(&mut self) -> Vec<String> {
         self.take_station_stamped()

@@ -5596,6 +5596,8 @@ fn host_work_has_its_internal_attachment() {
     let mut app = idle_app();
 
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
+    // A host with a pinned device list.
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let att = bridge
         .host_work_attachment()
@@ -5623,7 +5625,12 @@ fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     let dir = short_dir();
     let journal = dir.path().join("journal");
     let mut app = idle_app();
-    let open = || super::HostBridge::open(&journal, None, Clock::default()).unwrap();
+    // A host with a pinned device list.
+    let open = || {
+        let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
+        bridge.list_pinned_in_test = true;
+        bridge
+    };
 
     let mut bridge = open();
     pass(&mut bridge, &mut app);
@@ -5713,6 +5720,7 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, clock.clone()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let att = bridge.host_work_attachment().unwrap().to_string();
     // Sessions the host serves; the prompt's dispatch isn't performed here,
@@ -5857,7 +5865,7 @@ fn host_work_attempt(
     bridge.register(id, cx);
     let att = bridge
         .host_work_attachment()
-        .expect("with host.delegated")
+        .expect("on a pinned host")
         .to_string();
     let ctx = bridge.host().context().clone();
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -6039,6 +6047,7 @@ async fn a_consumed_write_is_reported_for_a_retry() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6115,6 +6124,7 @@ async fn an_error_after_queueing_is_reported_once() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6335,6 +6345,7 @@ async fn a_chat_refusal_leaves_another_holders_lease_and_the_workers_epoch() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6435,6 +6446,7 @@ async fn an_outstanding_write_is_never_written_twice() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6540,6 +6552,7 @@ async fn a_natives_bytes_at_the_worker_are_dropped_after_the_interrupt() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let mut cx = super::Cx {
         client: &app.astation_client,
@@ -6717,6 +6730,7 @@ async fn executing_host_work_is_reconciled_or_outcome_unknown() {
     }
     let (running, ended, gone, unjournaled) = (0, 1, 2, 3);
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let mut rids = Vec::new();
     let mut cx = super::Cx {
@@ -6767,6 +6781,7 @@ async fn executing_host_work_is_reconciled_or_outcome_unknown() {
     // The next broker: its first pass recovers; the adopted chats haven't
     // arrived.
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass_with(&mut bridge, &mut app, &mut sessions);
     let receipt = |bridge: &super::HostBridge, i: usize| bridge.host().receipt(&rids[i]).unwrap();
     for i in [running, ended] {
@@ -6902,6 +6917,7 @@ async fn restarted(
 ) {
     let journal = dir.join("journal");
     let mut bridge = super::HostBridge::open(&journal, None, clock.clone()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, app);
     let mut rids = Vec::new();
     let mut cx = super::Cx {
@@ -6926,6 +6942,7 @@ async fn restarted(
         adopted(session);
     }
     let mut bridge = super::HostBridge::open(&journal, None, clock).unwrap();
+    bridge.list_pinned_in_test = true;
     pass_with(&mut bridge, app, sessions);
     (bridge, rids, snapshots)
 }
@@ -7113,6 +7130,7 @@ async fn the_drive_hook_plays_host_works_side_through_the_bridge() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     bridge.install_drive_check();
     let id = session.id.clone();

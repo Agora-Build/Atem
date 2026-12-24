@@ -4421,7 +4421,7 @@ mod control_records {
     /// result per record), or its refusal naming the request. A service still
     /// gets `forbidden`, and nothing of it reaches the runtime.
     #[test]
-    fn control_records_is_handed_to_the_runtime_with_host_senders_on() {
+    fn control_records_is_handed_to_the_runtime() {
         let mut rig = senders_rig();
         for handle in ["ch-phone", "ch-bot"] {
             let features = welcome(&mut rig, handle).features;

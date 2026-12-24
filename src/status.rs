@@ -99,12 +99,14 @@ pub struct StatusReport {
     /// after a repair or a lowering.
     pub clock: Option<Line>,
     /// The runtime's control feeds (`Control feeds:`, host-work-v1 §11.4;
-    /// step 4's Decisions 12 and 20), on a host with a pinned device list or
-    /// a control state that doesn't read: the host's own Station's gate and
+    /// step 4's Decisions 12 and 20), on a host with a pinned device list
+    /// that keeps a control state, or one that doesn't read: the host's own
+    /// Station's gate and
     /// why it is closed, a refusal included.
     pub feeds: Option<Line>,
     /// The runtime's delegated tasks (`Delegated:`, host-work-v1 §11.6 "On
-    /// the host"): only while something is delegated.
+    /// the host"): on a host with a pinned device list, or while its store
+    /// holds a delegated task or an unresolved outcome.
     pub delegated: Option<Line>,
     /// The runtime's created workspaces (`Workspaces:`,
     /// designs/agent-workspaces.md §3, "Lifecycle"): how many, how many
@@ -1717,10 +1719,9 @@ pub(crate) mod tests {
 
     /// Host-work-v1 §11.6 "On the host" ("`atem status` shows the number of
     /// unresolved outcomes"), design I.4.6: the runtime's `Delegated:` line,
-    /// after the others, only while something is delegated (the runtime
-    /// sends it then: `HostBridge::delegated_status`). Without it the block
-    /// is byte for byte what it was before the line existed, the runtime
-    /// running or not.
+    /// after the others, only when the runtime sends it
+    /// (`HostBridge::delegated_status`); without it the block has no such
+    /// line, the runtime running or not.
     #[test]
     fn status_shows_unresolved_outcomes() {
         use crate::runtime::protocol::DelegatedStatus;
@@ -2665,7 +2666,6 @@ pub(crate) mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            self_tags: vec![],
             worker_build: None,
         }
     }

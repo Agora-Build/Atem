@@ -457,9 +457,8 @@ impl HostBridge {
     }
 
     /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
-    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only with
-    /// hosting on (off: `busy`, [`crate::runtime::delegated::request`]). Only
-    /// a delegated task, and only its sender holding `interrupt` with current
+    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only a
+    /// delegated task, and only its sender holding `interrupt` with current
     /// authority or the owner ([`interrupter`]): anything else is `forbidden`
     /// (a v1 task, one the host doesn't have, `local`), or `busy` while the
     /// rule can't be decided yet (a service while the control state doesn't
@@ -488,7 +487,8 @@ impl HostBridge {
     /// the session host allows today.
     ///
     /// Served while hosting is paused too, as a stop (ruling T27a, like
-    /// T26a's deadline step): see `stops_while_paused`.
+    /// T26a's deadline step): see [`HostBridge::stops_while_paused`]. Its
+    /// `rollback` part is refused then (`busy`, below).
     ///
     /// Otherwise (queued, an attempt not executing, its turn not shown
     /// running or still being reconciled after a restart, or ended) nothing

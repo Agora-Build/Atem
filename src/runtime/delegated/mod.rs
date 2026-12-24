@@ -103,8 +103,8 @@ pub enum DelegatedSender {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SenderClass {
     Delegated(DelegatedSender),
-    /// Host-work v1's (§4): browser grants, services no feed covers,
-    /// `local`, and everyone while `host.delegated` is off.
+    /// Host-work v1's (§4): browser grants, services no feed covers and
+    /// `local` (with no open device list, every sender but a host).
     V1,
     /// A service in effect on the list while the host's control state
     /// can't be read (`feeds::Feeds` damaged or not loaded): whether a feed

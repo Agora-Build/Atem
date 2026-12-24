@@ -2329,6 +2329,9 @@ impl HostBridge {
             // the very next request, never after it: the next channel finds
             // the list, and an r8 hello's refusal names it.
             self.reopen_list_if_changed(&mut cx);
+            // The control state a pin just made asks for, before any
+            // service's `hello` under it.
+            self.sync_services(&mut cx);
         }
         if !adopting && let Some(hosted) = app.hosted.as_mut() {
             let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
@@ -2905,9 +2908,10 @@ impl HostBridge {
     /// restarts the host). Unlike `local`'s it is never fenced: a frozen,
     /// faulted or held device list, or a halted journal, stops delegated
     /// tasks through the start check. A halted journal welcomes nobody, so a
-    /// missing one waits for the restart.
+    /// missing one waits for the restart. None is made on a host with no
+    /// pinned device list: nothing is delegated there.
     fn sync_host_work(&mut self, cx: &mut Cx) {
-        if self.host_work_attachment().is_some() {
+        if self.host_work_attachment().is_some() || !self.list_pinned() {
             return;
         }
         self.host_work = None;

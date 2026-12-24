@@ -248,24 +248,12 @@ pub enum AutoReport {
     FinalMessage,
 }
 
-pub fn label_problem(label: &str, owner: bool) -> Option<String> {
-    let prefixes: &[&str] = if owner {
-        &["project:", "tag:"]
-    } else {
-        &["self:"]
-    };
-    let Some(name) = prefixes
+pub fn label_problem(label: &str) -> Option<String> {
+    let Some(name) = ["project:", "tag:"]
         .iter()
         .find_map(|prefix| label.strip_prefix(prefix))
     else {
-        return Some(
-            if owner {
-                "owner labels are project: or tag:"
-            } else {
-                "agent labels are self:"
-            }
-            .into(),
-        );
+        return Some("owner labels are project: or tag:".into());
     };
     if name.is_empty()
         || name.len() > 32
@@ -285,7 +273,7 @@ fn labels_problem(labels: &[String]) -> Option<String> {
     }
     labels
         .iter()
-        .find_map(|label| label_problem(label, true).map(|p| format!("label {label:?}: {p}")))
+        .find_map(|label| label_problem(label).map(|p| format!("label {label:?}: {p}")))
 }
 
 /// What is wrong with a route's `paths`, if anything: at most 64, each a
@@ -377,17 +365,6 @@ impl Route {
                         .strip_prefix(prefix.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             })
-    }
-
-    /// The directory a launch on message uses when the send names none:
-    /// the route's one `paths` entry, under the first root where it is an
-    /// existing directory (designs/agent-workspaces.md §6); none with no
-    /// entry or several.
-    pub fn launch_path(&self) -> Option<&str> {
-        match self.paths.as_slice() {
-            [only] => Some(only),
-            _ => None,
-        }
     }
 }
 
@@ -911,15 +888,6 @@ impl Profile {
             model: self.model.clone().filter(|m| models.contains(m)),
             models,
         }
-    }
-
-    /// The mode and model a launch that names neither runs with: the first
-    /// mode and `model`.
-    pub fn launch_defaults(&self) -> (AuthMode, Option<String>) {
-        (
-            self.auth_mode(None).unwrap_or(AuthMode::None),
-            self.model.clone(),
-        )
     }
 
     /// The launch environment this profile approves: the runtime's basic
@@ -1949,7 +1917,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS resolutions (
                 message_id TEXT NOT NULL, recipient_id TEXT NOT NULL, task_id TEXT PRIMARY KEY,
                 route_id TEXT NOT NULL, session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
-                launch_request_id TEXT, record TEXT NOT NULL);
+                record TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS resolution_message ON resolutions(message_id);
             CREATE INDEX IF NOT EXISTS resolution_session ON resolutions(session_id);
             CREATE TABLE IF NOT EXISTS publications (
@@ -2696,7 +2664,7 @@ impl Store {
     }
 
     /// Whether an open task is a delegated sender's: the store then needs
-    /// the delegated clock, whatever the hook says now (step 4, Decision
+    /// the delegated clock, a device list pinned or not (step 4, Decision
     /// 10). Read through `open_records`, so closed records cost nothing.
     pub fn has_delegated(&self) -> Result<bool> {
         Ok(self.db.query_row(
@@ -5662,8 +5630,6 @@ mod tests {
                     control_gen: 1,
                     route: None,
                 },
-                launch: false,
-                workspace: None,
                 context: vec![ContextSpec::Memory {
                     memory: Box::new(memory()),
                 }],
@@ -5886,8 +5852,6 @@ mod tests {
                 control_gen: 1,
                 route: None,
             },
-            launch: false,
-            workspace: None,
             context: vec![crate::runtime::collab_context::ContextSpec::Memory {
                 memory: Box::new(memory()),
             }],
@@ -6920,14 +6884,11 @@ profile_id = "backend-codex"
         let mut config: Config = toml::from_str(PROFILE).unwrap();
         let route = &mut config.routes[0];
         assert!(route.covers_path("anything/at/all") && route.covers_path(""));
-        assert_eq!(route.launch_path(), None);
         route.paths = vec!["proj-a".into()];
         assert!(route.covers_path("proj-a") && route.covers_path("proj-a/sub"));
         assert!(!route.covers_path("proj-ab") && !route.covers_path("x/proj-a"));
-        assert_eq!(route.launch_path(), Some("proj-a"));
         route.paths.push("team/b".into());
         assert!(route.covers_path("team/b/c") && !route.covers_path("team"));
-        assert_eq!(route.launch_path(), None);
     }
 
     /// An enabled host's roots are checked on disk at load: each must be an
@@ -7105,12 +7066,6 @@ profile_id = "backend-codex"
         assert!(
             collaboration_error("\n[instance]\nlabels = [\"tag:Auth\"]")
                 .starts_with("[instance]: label")
-        );
-        assert!(label_problem("self:reviewer", false).is_none());
-        assert!(
-            label_problem("tag:reviewer", false)
-                .unwrap()
-                .contains("agent labels are self:")
         );
     }
 

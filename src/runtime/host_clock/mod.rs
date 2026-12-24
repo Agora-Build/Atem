@@ -6,7 +6,7 @@
 //! `HostClock` lives beside the host-work store (`host_work::Store`, table
 //! `clock`), held by the runtime's host bridge (`Option<HostClock>`). The
 //! bridge builds it once the store is open, on a host with a pinned device
-//! list.
+//! list or whose store holds an open delegated task.
 //!
 //! - **Readings.** The pass observes one a second (`tick`), and a Station's
 //!   `station_time` is observed with one (`station`). In debug builds

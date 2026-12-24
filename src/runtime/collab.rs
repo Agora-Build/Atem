@@ -24,50 +24,7 @@ pub struct SendRequest {
     pub memory: Vec<String>,
     #[serde(default)]
     pub vault: Vec<String>,
-    #[serde(default)]
-    pub launch: bool,
     pub expires_ms: u64,
-    /// Where `--launch` starts its agent (`--workspace`, `--path`,
-    /// `--create`); none: the route's one `paths` entry.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<SendWorkspace>,
-}
-
-/// The workspace a send's `--launch` names (designs/agent-workspaces.md
-/// §6): a recorded one (`--workspace ws-…`), a directory under a root
-/// (`--path <root>/<path>`, absolute, found as a local launch's is), or a
-/// new one (`--create [--repo … --ref … --branch …]`, not built yet).
-/// Used only when a launch starts: a route whose agent already runs, in
-/// whatever workspace, or whose launch is under way, takes the send there.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SendWorkspace {
-    Id(String),
-    Path(std::path::PathBuf),
-    Create {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        repo: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        git_ref: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        branch: Option<String>,
-    },
-}
-
-impl SendWorkspace {
-    /// What is wrong with it as given, if anything (before anything is
-    /// resolved): an id of a workspace id's form, an absolute path.
-    pub fn problem(&self) -> Option<&'static str> {
-        match self {
-            Self::Id(id) if !atem_client::session::workspace::is_workspace_id(id) => {
-                Some("--workspace takes a workspace id (ws- and 12 characters)")
-            }
-            Self::Path(path) if !path.is_absolute() => {
-                Some("--path takes an absolute directory under a workspace root")
-            }
-            _ => None,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,7 +63,6 @@ pub struct ResolvedTask {
     pub route_revision: u64,
     pub session_id: String,
     pub process_gen: String,
-    pub launch_request_id: Option<String>,
 }
 
 pub fn resolve(
@@ -143,7 +99,6 @@ pub fn resolve(
             route_revision: a.route_revision,
             session_id: a.session_id.clone(),
             process_gen: a.process_gen.clone(),
-            launch_request_id: None,
         })
         .collect()
 }
@@ -553,11 +508,6 @@ pub struct TaskView {
 pub(super) struct Publication {
     pub atem_id: String,
     pub origin: results::Origin,
-    /// The sender's `--launch`, kept until the message is accepted.
-    pub launch: bool,
-    /// Where `--launch` starts its agent, as the send named it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<SendWorkspace>,
     pub context: Vec<super::collab_context::ContextSpec>,
     /// Its part for other hosts (host senders), sealed once the context is
     /// frozen.
@@ -694,27 +644,11 @@ pub(super) fn persist(
         [&message.message_id],
     )?;
     for r in resolution {
-        tx.execute("INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,session_id,process_gen,launch_request_id,record)
-            VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![message.message_id, message.recipients[0].recipient_id,
-            r.task_id, r.route_id, r.session_id, r.process_gen, r.launch_request_id, serde_json::to_string(r)?])?;
+        tx.execute("INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,session_id,process_gen,record)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)", params![message.message_id, message.recipients[0].recipient_id,
+            r.task_id, r.route_id, r.session_id, r.process_gen, serde_json::to_string(r)?])?;
     }
     Ok(())
-}
-
-/// The reservation that made `session_id` a launched session: the task's
-/// resolution carrying the launch request id, if a local message started it.
-pub(super) fn launched_by(store: &Store, session_id: &str) -> Result<Option<ResolvedTask>> {
-    store
-        .db
-        .query_row(
-            "SELECT record FROM resolutions WHERE session_id=?1 AND launch_request_id IS NOT NULL
-            LIMIT 1",
-            [session_id],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()?
-        .map(|record| Ok(serde_json::from_str(&record)?))
-        .transpose()
 }
 
 /// The session that sent the local message of task `task_id`, if any.
@@ -863,53 +797,6 @@ pub(super) fn views(
         bounded.push(view);
     }
     Ok(bounded)
-}
-
-pub(super) fn save_tags(
-    state: &std::path::Path,
-    session: &super::broker::BrokerSession,
-) -> Result<()> {
-    super::worker::write_atomic(
-        &state.join(format!("collab-tags-{}.json", session.id)),
-        &serde_json::to_vec(&(&session.process_gen, session.self_tags()))?,
-    )?;
-    Ok(())
-}
-
-/// A removed session's tags go with it.
-pub(super) fn remove_tags(state: &std::path::Path, session_id: &str) {
-    let _ = std::fs::remove_file(state.join(format!("collab-tags-{session_id}.json")));
-}
-
-pub(super) fn restore_tags(state: &std::path::Path, session: &mut super::broker::BrokerSession) {
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-    let Ok(file) = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(state.join(format!("collab-tags-{}.json", session.id)))
-    else {
-        return;
-    };
-    let mut bytes = Vec::new();
-    if file.take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
-        return;
-    }
-    let Ok((generation, tags)) = serde_json::from_slice::<(String, BTreeSet<String>)>(&bytes)
-    else {
-        return;
-    };
-    if generation != session.process_gen
-        || tags.len() > 16
-        || tags
-            .iter()
-            .any(|t| super::host_work::label_problem(t, false).is_some())
-    {
-        return;
-    }
-    for tag in tags {
-        let _ = session.add_tag(tag);
-    }
 }
 
 #[cfg(test)]
