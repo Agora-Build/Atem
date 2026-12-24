@@ -85,18 +85,12 @@ pub enum DelegatedSender {
     /// A service (`service:<id>`) the feed covers: its stops come from that
     /// feed's control records and the device list.
     Service { device_id: String, feed: FeedRef },
-    /// Another host of the account (`host:<host_id>`, design II.2.1): its stops come from the device list
-    /// (`host_sender_revoke`, `remove_host`, project narrowing) and a
-    /// native manager's `interrupt_running` record (II.3). What it held when
-    /// classified: its authorization generation (II.3.1: the `seq` of its
-    /// first `add_host` or latest `host_sender_readmit`) and its membership
-    /// epoch (II.2.2), which a task records at admission and the start check
-    /// compares (I.4.3, condition 2).
-    Host {
-        host_id: String,
-        generation: u64,
-        epoch: u64,
-    },
+    /// Another host of the account (`host:<host_id>`): its stops come from
+    /// the device list (`remove_host`, and a project entry after which it
+    /// may no longer send to this host, designs/projects.md §6). What it
+    /// held when classified: its membership epoch, which a task records at
+    /// admission and the start check compares (I.4.3, condition 2).
+    Host { host_id: String, epoch: u64 },
 }
 
 /// Which lifecycle a sender's tasks get, decided when a task is admitted.
@@ -114,9 +108,9 @@ pub enum SenderClass {
     /// never gives it: the bridge does (`HostBridge::sender_class`).
     Unchecked,
     /// A host sender (`host:<host_id>`) that may not send now: not a current
-    /// host of the list, or revoked as a sender. Never v1: a host sender has
-    /// no v1 path (it never opens a channel, design II.2.1), so its work is
-    /// refused. No channel principal is a `host:` one.
+    /// host of the list. Never v1: a host sender has no v1 path (it never
+    /// opens a channel, design II.2.1), so its work is refused. No channel
+    /// principal is a `host:` one.
     Refused,
 }
 
@@ -168,7 +162,8 @@ pub struct Admission {
     pub route_id: String,
     pub route_revision: u64,
     /// The ops it held (`notify` and `prompt` among them), sorted: a
-    /// service's grant's, every op for a native member holding `control`.
+    /// service's grant's, every op for a native member holding `control`,
+    /// none for a host sender (a project's `messaging` is its whole grant).
     pub ops_at_admission: Vec<String>,
     /// A service's grant scope (`ops`, `hosts`, and `sessions` and
     /// `projects` when it has them); null for a native member (roles, no
@@ -178,20 +173,6 @@ pub struct Admission {
     pub grant_expires_at: Option<u64>,
     /// The device list's head `seq` at admission.
     pub device_list_seq: u64,
-    /// A service's `projects` scope entries the task's launch project
-    /// matched at admission, sorted (`h1.<kid>.<hash>`; Task 20 review I1):
-    /// a current grant covers the task's project when one of its entries
-    /// equals one of these, with no hash from the cred agent, whatever
-    /// became of the session ([`Admission::project_matches`]). Empty
-    /// without a `projects` scope, and in records written before it was
-    /// kept: the live comparison is the rule then.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub projects_matched: Vec<String>,
-    /// A host sender's grant at admission (design I.4.1, II.2.3): the route
-    /// entry that consented and the projects whose ops admitted it. None
-    /// for every other sender (written as before: no field).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host: Option<HostGrant>,
     /// A native's task admitted from its native mailbox, or a rollback task
     /// a native's `interrupt` from there queued (designs/offline-tasks.md
     /// §3.3 step 7): the object it came in, for logs. None for every other
@@ -227,23 +208,13 @@ pub fn native_authority(list: &Membership, device_id: &str) -> Option<Authority>
     Authority::of_member(&principal, &member.member, "", 0).ok()
 }
 
-/// What admitted a host sender's task (design I.4.1, "Changed for host
-/// senders"): the route entry that consented (`host:<host_id>` or
-/// `project:<name>`) and the projects whose ops admitted it. Its authority
-/// has no expiry (projects never expire, II.2.2).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostGrant {
-    pub consent: String,
-    pub projects: Vec<String>,
-}
-
 impl Admission {
-    /// The record of a host sender's task (design I.4.1, II.3.1) admitted
-    /// through `route_id` at `route_revision` under `permit`
-    /// ([`host_senders::host_sender_permits`]) on `list`: its principal
-    /// `host:<host_id>` and principal key (the hex SHA-256 of its newest
-    /// `add_host` key, kept for audit: authorization follows the `host_id`),
-    /// its generation and epoch, the consent and projects, their ops, no
+    /// The record of a host sender's task (design I.4.1) admitted through
+    /// `route_id` at `route_revision` on `list`, its sender in the
+    /// membership epoch `epoch` ([`host_senders::host_sender_permits`]): its
+    /// principal `host:<host_id>` and principal key (the hex SHA-256 of its
+    /// newest `add_host` key, kept for audit: authorization follows the
+    /// `host_id`), no ops (a project's `messaging` is its whole grant), no
     /// feed and no expiry. None when `host_id` isn't a current host of
     /// `list`. Mailbox admission (`admit_pass.rs`) is its caller; tests make
     /// host senders' tasks with it too.
@@ -251,7 +222,7 @@ impl Admission {
     pub fn for_host(
         list: &Membership,
         host_id: &str,
-        permit: &host_senders::HostPermit,
+        epoch: u64,
         route_id: &str,
         route_revision: u64,
     ) -> Option<Admission> {
@@ -262,21 +233,15 @@ impl Admission {
             principal_key: host_principal_key(key).to_hex(),
             sender: DelegatedSender::Host {
                 host_id: host_id.to_owned(),
-                generation: permit.generation,
-                epoch: permit.epoch,
+                epoch,
             },
             feed: None,
             route_id: route_id.to_owned(),
             route_revision,
-            ops_at_admission: permit.ops.iter().map(|op| op.as_str().to_owned()).collect(),
+            ops_at_admission: Vec::new(),
             scope_at_admission: Value::Null,
             grant_expires_at: None,
             device_list_seq: list.head().seq,
-            projects_matched: Vec::new(),
-            host: Some(HostGrant {
-                consent: permit.consent.clone(),
-                projects: permit.projects.clone(),
-            }),
             mailbox: None,
         })
     }
@@ -311,28 +276,14 @@ impl Admission {
         })
     }
 
-    /// A host sender's task: its `host_id` and what its admission recorded
-    /// (the generation, epoch and consent [`host_senders`] compares). None
-    /// for every other sender, and for a host sender's record without its
-    /// grant (unreadable as one: fail closed).
-    pub fn host_admitted(&self) -> Option<(&str, host_senders::Admitted<'_>)> {
-        let DelegatedSender::Host {
-            host_id,
-            generation,
-            epoch,
-        } = &self.sender
-        else {
-            return None;
-        };
-        let grant = self.host.as_ref()?;
-        Some((
-            host_id,
-            host_senders::Admitted {
-                generation: *generation,
-                epoch: *epoch,
-                consent: &grant.consent,
-            },
-        ))
+    /// A host sender's task: its `host_id` and the membership epoch its
+    /// admission recorded ([`host_senders`] compares it). None for every
+    /// other sender.
+    pub fn host_admitted(&self) -> Option<(&str, u64)> {
+        match &self.sender {
+            DelegatedSender::Host { host_id, epoch } => Some((host_id, *epoch)),
+            _ => None,
+        }
     }
 
     /// The record of a task `authority` enqueued through `route_id` at
@@ -380,42 +331,8 @@ impl Admission {
             scope_at_admission,
             grant_expires_at: authority.expires_at,
             device_list_seq,
-            projects_matched: Vec::new(),
-            host: None,
             mailbox: None,
         }
-    }
-
-    /// Whether the task's session is in the current grant's `projects`
-    /// entry `entry` (Task 20 review I1): yes when it equals an entry the
-    /// task's project matched at admission; no when another of those has
-    /// its kid (the project's hash under that kid is the frozen one); else,
-    /// for a kid the admission didn't see, the live comparison (`live`:
-    /// none while it can't be made). Without frozen entries, `live` alone,
-    /// as before they were kept.
-    pub fn project_matches(
-        &self,
-        entry: &str,
-        live: &dyn Fn(&str) -> Option<bool>,
-    ) -> Option<bool> {
-        use crate::runtime::project_scope::kid_of;
-        if self.projects_matched.iter().any(|m| m == entry) {
-            return Some(true);
-        }
-        let kid = kid_of(entry);
-        if kid.is_some() && self.projects_matched.iter().any(|m| kid_of(m) == kid) {
-            return Some(false);
-        }
-        live(entry)
-    }
-
-    /// With the `projects` scope entries the task's project matched at
-    /// admission (sorted, once each).
-    pub fn with_projects(mut self, mut matched: Vec<String>) -> Admission {
-        matched.sort();
-        matched.dedup();
-        self.projects_matched = matched;
-        self
     }
 }
 
@@ -425,12 +342,11 @@ impl Admission {
 /// services no feed covers, `local` and anything that isn't a principal of
 /// the list.
 ///
-/// A host sender (`host:<host_id>`, design II.2.1) is delegated only while it is a current
-/// host of the list (an `add_host`, no `remove_host` since) and authorized
-/// as a sender (II.3.1), with its generation and epoch now
-/// ([`DelegatedSender::Host`]); otherwise it is [`SenderClass::Refused`]:
-/// it has no v1 path. Whether a route and a project
-/// let it send is [`host_senders::host_sender_permits`].
+/// A host sender (`host:<host_id>`, design II.2.1) is delegated only while
+/// it is a current host of the list (an `add_host`, no `remove_host`
+/// since), with its membership epoch now ([`DelegatedSender::Host`]);
+/// otherwise it is [`SenderClass::Refused`]: it has no v1 path. Whether a
+/// project lets it send is [`host_senders::host_sender_permits`].
 ///
 /// The caller passes the host's device list only while it is open and
 /// serving (pinned, not held, frozen or faulted): otherwise a native member

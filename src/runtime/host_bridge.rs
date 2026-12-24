@@ -68,9 +68,9 @@ use super::delegated::station::{
     Call as StationCall, Inbound as StationInbound, LinkKind, Station,
 };
 use super::delegated::sync::Clocks;
-use super::project_scope::{AgentHasher, ProjectHasher, ProjectScopes};
 use super::refusal_log::{self, RefusalLog, Request};
 use super::session_model;
+use super::session_project::SessionRepos;
 use super::worker_approvals::Event as ApprovalEvent;
 use super::worker_protocol::{Activity as WorkerActivity, ApplyOutcome, HeldRule, RuleGrant};
 use crate::app::App;
@@ -150,6 +150,10 @@ const UNPAIRED: &str = "unpaired";
 const RUNTIME_EPOCH_FILE: &str = "runtime_epoch";
 /// How often the link's pairing capture is checked against the pairing.
 const CAPTURE_CHECK: Duration = Duration::from_secs(5);
+
+/// How often a session's worker record, not there yet or unreadable, is
+/// looked for again (its repo key and workspace).
+const RECORD_RETRY: Duration = Duration::from_secs(5);
 /// An r9 channel's terminal frames wait while this much is queued for it.
 const R9_FRAME_BACKLOG: usize = 512 * 1024;
 /// runtime.log's line for a paired host with no device list (session-v1
@@ -734,10 +738,10 @@ pub struct HostBridge {
     stale_envelopes: u64,
     /// The device-list files as last opened (a change reopens them).
     list_stamp: Vec<Option<(u64, u64, i64, i64)>>,
-    /// Service `projects` scopes: the sessions' launch projects and their
-    /// keyed hashes (§R9.6, `project_scope`).
-    projects: ProjectScopes,
-    /// Sessions whose worker record (and launch project) wasn't read yet.
+    /// The sessions' repo keys, as their launch records say: what decides
+    /// the project a session belongs to (designs/projects.md §4).
+    repos: SessionRepos,
+    /// Sessions whose worker record (and repo key) wasn't read yet.
     project_unread: HashMap<String, Instant>,
     /// The `config.toml` `display_name` last logged as ignored (one
     /// runtime.log line per value, not one per reload).
@@ -971,16 +975,6 @@ impl HostBridge {
             .as_ref()
             .map(membership::list_stamp)
             .unwrap_or_default();
-        let hasher: Arc<dyn ProjectHasher> = match profile {
-            #[cfg(debug_assertions)]
-            Some(_) if super::test_hooks::project_hashes().is_some() => {
-                Arc::new(super::project_scope::TableHasher {
-                    file: super::test_hooks::project_hashes().unwrap(),
-                })
-            }
-            Some(src) => Arc::new(AgentHasher { src: src.clone() }),
-            None => Arc::new(NoHasher),
-        };
         // The rotation driver's agent: the running one (never started for
         // it); none in unit tests unless one gives its own.
         #[cfg(not(test))]
@@ -1019,7 +1013,7 @@ impl HostBridge {
             host_work: None,
             start_view,
             work: host_work_bridge::State::open(dir, profile.is_some()),
-            projects: ProjectScopes::new(hasher),
+            repos: SessionRepos::default(),
             project_unread: HashMap::new(),
             display_name_ignored: None,
             unlock: crate::runtime::custody::carrier::Carrier::new(
@@ -1401,6 +1395,7 @@ impl HostBridge {
         }
         let chain = cached.clone().expect("built above");
         RouteState::Ready {
+            held: m.needs_update().is_some(),
             id: RouteIdentity {
                 account_id: log.account_id().to_owned(),
                 genesis_hash: log.genesis_hash(),
@@ -1499,7 +1494,7 @@ impl HostBridge {
     }
 
     /// A session the runtime just added (launched or adopted), before any
-    /// pass registered it: its launch project and its workspace are read
+    /// pass registered it: its repo key and its workspace are read
     /// now from its worker's record, written before the worker's `hello`,
     /// so a message sent right after a launch resolves to it (routes match
     /// on them); a pass would learn them only after requests handled in
@@ -1509,7 +1504,7 @@ impl HostBridge {
             && let Ok(record) =
                 super::worker::read_record(&super::worker::record_path(state, sid.as_str()))
         {
-            self.projects.session(sid.as_str(), record.project_key);
+            self.repos.session(sid.as_str(), record.project_key);
             // And where its workspace is: routes match on it.
             if let Some(id) = record.workspace_id {
                 self.note_workspace(&id);
@@ -1517,35 +1512,34 @@ impl HostBridge {
         }
     }
 
-    /// A session the runtime removed: its launch project goes with it when
-    /// the session host never got it (no pass registered it); one it has
-    /// keeps it until the pass sent its removal (`sync_sessions`), so the
-    /// removal reaches whoever saw it. Its workspace, if any, was used
+    /// A session the runtime removed: its repo key and project go with it
+    /// when the session host never got it (no pass registered it); one it
+    /// has keeps them until the pass sent its removal (`sync_sessions`), so
+    /// the removal reaches whoever saw it. Its workspace, if any, was used
     /// until now.
     pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
         if !self.per.get(sid.as_str()).is_some_and(|p| p.registered) {
-            self.projects.forget(sid.as_str());
-            self.host.forget_projects(sid.as_str());
+            self.repos.forget(sid.as_str());
+            self.host.forget_project(sid.as_str());
         }
         if let Some(id) = workspace {
             self.workspace_used(id);
         }
     }
 
-    /// The keyed hashes of the sessions' launch projects (never waiting
-    /// for the cred agent): once a session's hashes change, the session
-    /// host is given them (its copy, which decides who its changes go to
-    /// and what r9 lets through), so attachments whose `projects` scope now
-    /// holds it get its descriptor and those whose scope lost it get a
-    /// `sessions` snapshot without it (§4, §R9.6; out-of-scope ones still
-    /// get nothing). Only sessions: the delegated tasks' project keys
-    /// (`KeptProjects`) aren't.
+    /// The project each session belongs to (designs/projects.md §4): once
+    /// a session's changes, the session host is given it (its copy, which
+    /// decides who the session's changes go to and what r9 lets through),
+    /// so attachments whose `projects` scope now holds the session get its
+    /// descriptor and those whose scope lost it get a `sessions` snapshot
+    /// without it (§4 "Scope gap", §R9.6; out-of-scope ones still get
+    /// nothing).
     fn project_pass(&mut self, cx: &mut Cx) {
         if !self.project_unread.is_empty()
             && let Some(state) = self.dir.parent()
         {
             // A record not there yet (or unreadable) is looked for again
-            // every `RETRY`, not every pass.
+            // every `RECORD_RETRY`, not every pass.
             let now = Instant::now();
             let due: Vec<String> = self
                 .project_unread
@@ -1558,32 +1552,24 @@ impl HostBridge {
                 match super::worker::read_record(&path) {
                     Ok(record) => {
                         self.project_unread.remove(&sid);
-                        self.projects.session(&sid, record.project_key);
+                        self.repos.session(&sid, record.project_key);
                     }
                     Err(_) => {
-                        self.project_unread
-                            .insert(sid, now + super::project_scope::RETRY);
+                        self.project_unread.insert(sid, now + RECORD_RETRY);
                     }
                 }
             }
         }
-        let mut kids = self.r9.scope_project_kids();
-        if let Some(m) = &self.membership {
-            kids.extend(super::project_scope::project_kids_of(
-                m.membership(),
-                host_now().wall_ms,
-            ));
-        }
-        // Every session whose hashes changed, handed over at once: an
+        // Every session whose project changed, handed over at once: an
         // attachment that lost sight of any gets one snapshot.
-        let changes: Vec<(String, BTreeSet<String>)> = self
-            .projects
-            .pass(&kids, Instant::now())
-            .into_iter()
-            .filter(|sid| SessionId::parse(sid).is_some())
-            .map(|sid| {
-                let hashes = self.projects.hashes_of(&sid);
-                (sid, hashes)
+        let changes: Vec<(String, Option<String>)> = self
+            .per
+            .iter()
+            .filter(|(_, per)| per.registered)
+            .filter_map(|(sid, _)| {
+                let project = self.repos.project_of(sid);
+                (self.host.session_project(sid) != project.as_deref())
+                    .then(|| (sid.clone(), project))
             })
             .collect();
         if !changes.is_empty() {
@@ -1900,6 +1886,12 @@ impl HostBridge {
             station.custody.tick(now.mono_ms);
         }
         self.custody_drive(now.mono_ms);
+        // Held at an action this build doesn't know (designs/projects.md
+        // §8): the device list's fetch is the host's only Station call.
+        let fetch_only = self
+            .membership
+            .as_ref()
+            .is_some_and(|m| m.needs_update().is_some());
         let Some(station) = self.station.as_mut() else {
             return;
         };
@@ -1936,6 +1928,7 @@ impl HostBridge {
         let mut custody_put = false;
         for call in calls {
             let sent = linked
+                && (!fetch_only || matches!(call, StationCall::Fetch(_)))
                 && call
                     .to_text()
                     .is_some_and(|text| cx.client.try_send_wire(text, false).is_ok());
@@ -1977,7 +1970,7 @@ impl HostBridge {
             let Some(text) = self.ack_text(&due) else {
                 continue;
             };
-            if linked && cx.client.try_send_wire(text, false).is_ok() {
+            if linked && !fetch_only && cx.client.try_send_wire(text, false).is_ok() {
                 acked.push(due);
             }
         }
@@ -3050,7 +3043,7 @@ impl HostBridge {
     fn send(&mut self, attachment: &str, message: &Envelope) {
         if self.r9.owns(attachment) {
             let host_id = self.host.context().atem_device_id.clone();
-            // Filtered with the session host's own copy of the launch
+            // Filtered with the session host's own copy of the sessions'
             // projects, the one its `session_changed` are decided with.
             self.r9.deliver(
                 attachment,
@@ -3089,7 +3082,7 @@ impl HostBridge {
             attachment,
             &sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -3917,13 +3910,13 @@ impl HostBridge {
             self.host_interrupts_unanswered(&sid);
             self.revokes.retain(|_, (s, _)| s != &sid);
             // Only now, after every effect of the removal (its descriptor,
-            // filtered by the session host's copy of its launch project, and
-            // its chat closes, by the runtime's): whoever saw it got them,
-            // and what each attachment was sent of it (filled in as the
-            // removal went out) goes with it.
+            // filtered by the session host's copy of its project, and its
+            // chat closes, by the runtime's): whoever saw it got them, and
+            // what each attachment was sent of it (filled in as the removal
+            // went out) goes with it.
             self.last_messages.forget_session(&sid);
-            self.projects.forget(&sid);
-            self.host.forget_projects(&sid);
+            self.repos.forget(&sid);
+            self.host.forget_project(&sid);
         }
         let ids: Vec<SessionId> = cx.sessions.keys().cloned().collect();
         for id in ids {
@@ -3941,9 +3934,9 @@ impl HostBridge {
 
     fn register(&mut self, id: &SessionId, cx: &mut Cx) {
         let sid = id.to_string();
-        // Its launch project, as recorded at launch (§R9.6): the worker
-        // keeps it in its record (read when the session was added, and at
-        // the next passes until it is there).
+        // Its repo key, as recorded at launch: the worker keeps it in its
+        // record (read when the session was added, and at the next passes
+        // until it is there).
         self.project_unread.insert(sid.clone(), Instant::now());
         let session = &cx.sessions[id];
         let (rows, cols) = session.size();
@@ -3965,11 +3958,10 @@ impl HostBridge {
             models: session_model::switchable(&session.provider, &session.models),
             sign_in: session.sign_in,
         };
-        // Its launch project's hashes, if already known, before its first
-        // descriptor goes out.
-        let hashes = self.projects.hashes_of(&sid);
-        if !hashes.is_empty() {
-            self.host.registry_rescope(&sid, hashes);
+        // Its project, if already known, before its first descriptor goes
+        // out.
+        if let Some(project) = self.repos.project_of(&sid) {
+            self.host.registry_rescope(&sid, Some(project));
         }
         let result = if self.restore.remove(&sid) {
             self.host.restore_session(spec)
@@ -3991,7 +3983,7 @@ impl HostBridge {
             }
             Err(error) => {
                 eprintln!("atem runtime: {sid} is not served to Astation: {error}");
-                self.host.forget_projects(&sid);
+                self.host.forget_project(&sid);
                 false
             }
         };
@@ -4204,7 +4196,7 @@ impl HostBridge {
             attachment,
             sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -4955,7 +4947,7 @@ impl HostBridge {
                         &key.0,
                         &key.1,
                         &text,
-                        &self.projects,
+                        &r9host::HostProjects(&self.host),
                         &host_id,
                         host_now().mono_ms,
                     );
@@ -4994,7 +4986,7 @@ impl HostBridge {
             attachment,
             sid,
             &text,
-            &self.projects,
+            &r9host::HostProjects(&self.host),
             &host_id,
             host_now().mono_ms,
         );
@@ -5599,6 +5591,14 @@ pub(crate) fn device_list_status_of(
             _ => "held (a device-list write fault was recorded); remote access waits until a managing device (Astation on your Mac or phone) connects to reconcile".to_string(),
         };
         ("held", text, Some("Remote held"))
+    } else if let Some(at) = m.needs_update() {
+        // Held at an action this build doesn't know (designs/projects.md
+        // §8).
+        (
+            "update",
+            crate::session_protocol::membership::needs_update_list_text(at),
+            Some("Update Atem"),
+        )
     } else if let Some(wait) = wait {
         let label = match wait.state() {
             "waiting" => "Remote waiting",
@@ -5635,20 +5635,16 @@ pub(crate) fn device_list_status_of(
         pending_recovery: pending,
         clients,
         verifier_version: Some(atem_client::membership::VERIFIER_VERSION),
-        authorization: wait
-            .filter(|wait| state == wait.state())
-            .map(|wait| wait.authorization_text(now.wall_ms)),
+        authorization: match m.needs_update() {
+            Some(at) if state == "update" => {
+                Some(crate::session_protocol::membership::needs_update_authorization_text(at))
+            }
+            _ => wait
+                .filter(|wait| state == wait.state())
+                .map(|wait| wait.authorization_text(now.wall_ms)),
+        },
         ..Default::default()
     })
-}
-
-/// No profile (tests without one): no project hash is ever known.
-struct NoHasher;
-
-impl ProjectHasher for NoHasher {
-    fn hash(&self, _: &[(String, String)]) -> anyhow::Result<Vec<String>> {
-        anyhow::bail!("no profile")
-    }
 }
 
 /// The link generation r9's relay traffic runs on (the Station link, the

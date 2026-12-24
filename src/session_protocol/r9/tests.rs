@@ -923,7 +923,7 @@ fn welcome_features_unchanged() {
     let host_head = rig.log.log.head();
     let signed_at = r9log::host_now().wall_ms;
     let genesis = rig.log.genesis_hash();
-    for action in r9log::delegated_actions(
+    for action in r9log::project_actions(
         ACCOUNT,
         &genesis,
         HOST,

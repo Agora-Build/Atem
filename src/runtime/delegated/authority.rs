@@ -8,10 +8,10 @@
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
 //!   target (design I.3.3: "readable within the new grant"; a `projects`
-//!   entry the task's project matched at admission covers it with no hash,
-//!   `Admission::project_matches`). A changed
-//!   `control_gen` doesn't forbid anything (a renewal, any `set_roles`),
-//!   and neither does a route change (I.4.5).
+//!   scope by the project the task's session belongs to,
+//!   designs/projects.md §4). A changed `control_gen` doesn't forbid
+//!   anything (a renewal, any `set_roles`), and neither does a route
+//!   change (I.4.5).
 //! - **The owner** ([`Caller::Owner`]): a native member holding `control`
 //!   at the host's current head, under its own key. It reads any delegated
 //!   task, a revoked or removed sender's included (Decision 15); what it may
@@ -64,11 +64,6 @@ pub enum Refused {
     /// so it is answered `busy`, never let through (ruling T32b). The owner
     /// still reads.
     Unchecked,
-    /// The sender, whose current grant covers the task's target only if a
-    /// `projects` comparison that can't be made yet matches (a locked cred
-    /// agent, a hash just asked for: Task 32 review m1): `busy`, never a
-    /// `forbidden` that might not stand.
-    ProjectPending,
     /// The sender, asking `work_interrupt` with no `interrupt` in its
     /// current grant (host-work-v1 §11.2).
     NoInterrupt,
@@ -79,7 +74,7 @@ impl Refused {
     /// what decides can't be read yet, else `forbidden`.
     pub fn code(self) -> &'static str {
         match self {
-            Refused::Unchecked | Refused::ProjectPending => "busy",
+            Refused::Unchecked => "busy",
             _ => "forbidden",
         }
     }
@@ -100,13 +95,9 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// Whether the task's session is in a `projects` scope entry, for a
-    /// kid the admission didn't see (an entry it matched at admission
-    /// decides without it, `Admission::project_matches`): none while that
-    /// can't be compared (a locked cred agent, a hash not made yet), which
-    /// leaves it out of scope, as [`Refused::ProjectPending`] when that
-    /// comparison alone decides.
-    pub projects: &'a dyn Fn(&str) -> Option<bool>,
+    /// The project the task's session belongs to (designs/projects.md §4;
+    /// none: it belongs to none, and a `projects` scope leaves it out).
+    pub project: Option<&'a str>,
 }
 
 /// A caller rule ([`interaction`] or [`interrupter`]), as the bridge
@@ -216,29 +207,14 @@ fn sender_authority(
             _ => Refused::NotCovered,
         },
     )?;
-    // A `projects` entry the task's project matched at admission covers it
-    // without a hash (I1): the live comparison only for a kid it didn't see.
-    let projects = |entry: &str| task.project_matches(entry, at.projects);
     if !grant.allows(Need::Op(Op::Notify)) || !grant.allows(Need::Op(Op::Prompt)) {
         return Err(Refused::NotCovered);
     }
-    // Decided on the device list alone, like the ops above: before a
-    // comparison that may still be pending (PR 11), so it is never a `busy`
-    // that turns into `forbidden`.
     if interrupt && !grant.allows(Need::Op(Op::Interrupt)) {
         return Err(Refused::NoInterrupt);
     }
-    if !grant.session_in_scope(at.host_id, session_id, &projects) {
-        // In scope if every comparison still pending matched: not yet
-        // decided, never narrowed (as the start check's `waiting for
-        // unlock`); out of it whatever they say: not covered.
-        let pending_in =
-            grant.session_in_scope(at.host_id, session_id, &|e| projects(e).or(Some(true)));
-        return Err(if pending_in {
-            Refused::ProjectPending
-        } else {
-            Refused::NotCovered
-        });
+    if !grant.session_in_scope(at.host_id, session_id, at.project) {
+        return Err(Refused::NotCovered);
     }
     Ok(())
 }

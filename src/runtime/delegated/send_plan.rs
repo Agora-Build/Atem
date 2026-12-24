@@ -1,33 +1,31 @@
-//! The sending host's plan of a message to other hosts (the delegated
-//! host-work design II.6, as amended 2026-11-15; host-work-v1 §11.5,
-//! "`select` from host senders"). Pure: it reads only this host's committed
-//! device list.
+//! The sending host's plan of a message to other hosts (designs/projects.md
+//! §6; host-work-v1 §11.5, "`select` from host senders"). Pure: it reads
+//! only this host's committed device list.
 //!
 //! - **`atem:<atem_id>[/<route_id>]`** names one host: this host when the
 //!   id is its own (stage 1's local match), else the current host of the
 //!   list whose `host_id` is that `atem_id` (a host's `host_id` is its
 //!   `atem_id`). An id no current host has is refused.
-//! - **`project:<name>` terms** reach the hosts every named signed project
-//!   lists, other than this host, when each of those projects lists this
-//!   host too (a project lets a host reach the *other* hosts it lists,
-//!   II.2.2); one that doesn't (or isn't in effect) reaches no other host,
-//!   and the selector stays a local one. `tag:` and `self:` terms ride
-//!   along for each receiver to expand against its own labels.
+//! - **`project:<address>` terms** name projects by their address: they
+//!   reach the hosts every named project holds, other than this host, when
+//!   each of those projects is live, has `messaging` on and holds this
+//!   host too; one that doesn't reaches no other host, and the selector
+//!   stays a local one. `tag:` and `self:` terms ride along for each
+//!   receiver to expand against its own labels.
 //! - **Who can be a target:** a current host with a current `host_enc_key`
-//!   whose shared projects grant `message`, `notify` and `prompt`. A host
-//!   an `atem:` selector
-//!   names that isn't one refuses the send with the reason; a `project:`
-//!   fan-out skips one, the reason kept for the send's output and its
-//!   message's record (ruling R40; §11.5: "in each case only hosts with a
-//!   current `host_enc_key`").
+//!   that this host may message (a live project whose `messaging` is
+//!   `true` holds both). A host an `atem:` selector names that isn't one
+//!   refuses the send with the reason; a `project:` fan-out skips one, the
+//!   reason kept for the send's output and its message's record (ruling
+//!   R40; §11.5: "in each case only hosts with a current `host_enc_key`").
 //! - **This host signs only while its own list shows it** a current host
-//!   at its trust generation and `authorized` (§11.5's sender rule).
+//!   at its trust generation (§11.5's sender rule).
 //! - **One budget of 32 agents** across every part, local and remote (the
 //!   hosts skipped take none): the
 //!   local part (when a selector can reach this host's agents) first, then
 //!   each planned host by `host_id`, each the same share, the remainder one
 //!   each to the first.
-use atem_client::membership::{HostSenderState, Membership, ProjectOp};
+use atem_client::membership::Membership;
 use atem_client::session::select::{Label, MAX_AGENTS, Selector};
 use std::collections::BTreeMap;
 
@@ -79,9 +77,6 @@ pub struct Plan {
     pub remote: Vec<Target>,
     pub skipped: Vec<Skipped>,
 }
-
-/// The ops a message task needs from a host sender's project (II.2.3).
-const TASK_OPS: [ProjectOp; 3] = [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt];
 
 /// The plan of `to` (already valid selectors) from `me` on `list`; why it
 /// can't be sent otherwise.
@@ -161,37 +156,38 @@ pub fn plan(list: &Membership, me: Me<'_>, to: &[String]) -> Result<Plan, String
 }
 
 /// The hosts a label selector's `project:` terms reach: those every named
-/// project lists, other than `me`, when each lists `me` too.
+/// project (by its address) holds, other than `me`, when each is live, has
+/// `messaging` on and holds `me` too.
 fn project_hosts(list: &Membership, me: &str, labels: &[Label]) -> Vec<String> {
-    let mut names = labels.iter().filter_map(|l| match l {
+    let mut addresses = labels.iter().filter_map(|l| match l {
         Label::Project(p) => p.strip_prefix("project:"),
         _ => None,
     });
-    let Some(first) = names.next() else {
+    // The hosts of the project at `address` when it lets `me` message
+    // them.
+    let hosts_of = |address: &str| {
+        list.project_by_address(address)
+            .filter(|p| p.messaging && p.hosts.iter().any(|h| h == me))
+            .map(|p| &p.hosts)
+    };
+    let Some(first) = addresses.next() else {
         return Vec::new();
     };
-    let lists_me = |name: &str| list.project_hosts(name).contains(&me);
-    if !lists_me(first) {
+    let Some(first) = hosts_of(first) else {
         return Vec::new();
-    }
-    let mut hosts: Vec<String> = list
-        .project_hosts(first)
-        .into_iter()
-        .filter(|h| *h != me)
-        .map(str::to_owned)
-        .collect();
-    for name in names {
-        if !lists_me(name) {
+    };
+    let mut hosts: Vec<String> = first.iter().filter(|h| *h != me).cloned().collect();
+    for address in addresses {
+        let Some(theirs) = hosts_of(address) else {
             return Vec::new();
-        }
-        let theirs = list.project_hosts(name);
-        hosts.retain(|h| theirs.contains(&h.as_str()));
+        };
+        hosts.retain(|h| theirs.contains(h));
     }
     hosts
 }
 
 /// This host may sign envelopes: a current host at its own trust
-/// generation, `authorized` (§11.5's sender rule).
+/// generation (§11.5's sender rule).
 pub fn signs(list: &Membership, me: Me<'_>) -> Result<(), String> {
     if list
         .host(me.host_id)
@@ -202,17 +198,11 @@ pub fn signs(list: &Membership, me: Me<'_>) -> Result<(), String> {
             me.host_trust_gen
         ));
     }
-    match list.host_sender_state(me.host_id) {
-        Some(HostSenderState::Authorized { .. }) => Ok(()),
-        _ => Err(
-            "this host is revoked as a host sender (host_sender_revoke); a native manager readmits it"
-                .into(),
-        ),
-    }
+    Ok(())
 }
 
-/// `host_id` as a target: a current host with a current key whose shared
-/// projects grant a task's ops.
+/// `host_id` as a target: a current host with a current key that this
+/// host may message (designs/projects.md §6).
 fn target(list: &Membership, me: Me<'_>, host_id: &str) -> Result<Target, String> {
     let host = list.host(host_id).ok_or_else(|| {
         format!("{host_id}: no current host of this account's device list has that id")
@@ -224,10 +214,9 @@ fn target(list: &Membership, me: Me<'_>, host_id: &str) -> Result<Target, String
             "host {host_id} has no encryption key in the device list yet; it can't receive messages from other hosts"
         )
     })?;
-    let ops = list.project_ops_between(me.host_id, host_id);
-    if !TASK_OPS.iter().all(|op| ops.contains(op)) {
+    if !list.may_message(me.host_id, host_id) {
         return Err(format!(
-            "no signed project of this host and {host_id} grants message, notify and prompt"
+            "no project with messaging on holds both this host and {host_id}"
         ));
     }
     Ok(Target {

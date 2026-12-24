@@ -45,15 +45,11 @@ pub const KEY_RETIRED: &str =
 pub const WAITING_FOR_STATE: &str = "waiting for a manager's signed state for the account's current key, which Atem's runtime asks for while it runs";
 
 /// The agent's refusal of a kid it doesn't hold (neither current nor a
-/// retained previous generation): `"<NOT_RETAINED> <kid>"`. The runtime's
-/// project scopes drop every cached hash under that kid on it
-/// (`runtime::project_scope`), so the text is matched, never reworded
-/// apart from this constant.
+/// retained previous generation): `"<NOT_RETAINED> <kid>"`.
 pub const NOT_RETAINED: &str = "no retained key";
 
 /// The refusal of an encryption context with no cred agent (a device that
-/// isn't verified reads `off`): no `e1.`/`h1.` operation runs. Project
-/// scopes drop their cached hashes on it (fail closed).
+/// isn't verified reads `off`): no `e1.`/`h1.` operation runs.
 pub const ENCRYPTION_OFF: &str = "encryption is off for this account";
 
 /// Why a field doesn't open. All but `FIELD_UNAVAILABLE_KID` are its
@@ -791,9 +787,9 @@ mod tests {
         assert!(previous.starts_with(&format!("h1.{KID}.")), "{previous}");
         assert!(current.starts_with("h1.4567cdef."), "{current}");
         assert_eq!(hash(&at, Some("4567cdef")).unwrap(), current);
-        // The text the runtime's project scopes match (`NOT_RETAINED`):
-        // built from the shared constant, for a kid not held, and for one
-        // held that the newest k_backup no longer lists.
+        // The refusal is built from the shared constant (`NOT_RETAINED`),
+        // for a kid not held, and for one held that the newest k_backup no
+        // longer lists.
         let refused = hash(&at, Some("89abcdef")).unwrap_err().to_string();
         assert_eq!(refused, format!("{NOT_RETAINED} 89abcdef"));
         let dropped = status(&["4567cdef"], Some(KeyMode::On), &["4567cdef"]);

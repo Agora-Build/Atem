@@ -1540,7 +1540,7 @@ fn mac_keys() -> (atem_client::SoftwareKeys, atem_client::KeyId) {
 /// list (host-a at trust generation 1, its `host_key` the vectors' seed),
 /// each after the one before it.
 fn new_actions() -> Vec<atem_client::membership::Action> {
-    r9log::delegated_actions(
+    r9log::project_actions(
         "acct-test-1",
         &vectors().hash("E1"),
         "host-a",
@@ -1595,7 +1595,7 @@ fn carriage_with_new_actions_commits_without_fences() {
         };
         let (new, list) = signed_on(&base, &actions);
         carriage.extend(new);
-        assert_eq!(list.head().seq, 6 + with_removal as u64 + 7);
+        assert_eq!(list.head().seq, 6 + with_removal as u64 + 5);
         // Only a removal fences, at its own entry; the new entries after it
         // add nothing.
         let fenced = if with_removal {
@@ -1638,7 +1638,7 @@ fn carriage_with_new_actions_commits_without_fences() {
         // the evaluation, in order, and none is a fence.
         let eval = result.evaluation.as_ref().unwrap();
         assert_eq!(eval.stop, None, "{case}");
-        let first = 7 + with_removal as u64;
+        let demo = r9log::project_id("demo");
         let effects: Vec<&Change> = eval
             .effects
             .iter()
@@ -1652,22 +1652,13 @@ fn carriage_with_new_actions_commits_without_fences() {
                     host_id: "host-b".into()
                 },
                 &Change::ProjectSet {
-                    name: "demo".into()
+                    project_id: demo.clone()
                 },
                 &Change::ProjectSet {
-                    name: "demo".into()
+                    project_id: demo.clone()
                 },
                 &Change::ProjectRemoved {
-                    name: "demo".into()
-                },
-                &Change::HostSenderRevoked {
-                    host_id: "host-a".into(),
-                    seq: first + 4,
-                    interrupt_running: true
-                },
-                &Change::HostSenderReadmitted {
-                    host_id: "host-a".into(),
-                    seq: first + 5
+                    project_id: demo.clone()
                 },
                 &Change::HostEncKeySet {
                     host_id: "host-a".into(),

@@ -458,9 +458,7 @@ fn hex(bytes: Vec<u8>) -> String {
 
 /// Whether `ack` carries a result for `record_id`.
 fn names(ack: &ControlAck, record_id: &str) -> bool {
-    ack.results
-        .iter()
-        .any(|r| matches!(r, AckResult::Record { record_id: id, .. } if id == record_id))
+    ack.results.iter().any(|r| r.record_id == record_id)
 }
 
 /// III.5 on a routed host (B-1, B-2, B-3 and the re-enabling): the Station

@@ -64,6 +64,21 @@ pub fn secret(label: &str) -> [u8; 32] {
     sha2::Sha256::digest(format!("atem-r9-test-log {label}")).into()
 }
 
+/// A project id for tests: the UUID v4 made from `label` (the same label,
+/// the same id).
+pub fn project_id(label: &str) -> String {
+    let b = secret(&format!("project {label}"));
+    let hex: String = b[..16].iter().map(|x| format!("{x:02x}")).collect();
+    format!(
+        "{}-{}-4{}-8{}-{}",
+        &hex[..8],
+        &hex[8..12],
+        &hex[13..16],
+        &hex[17..20],
+        &hex[20..32]
+    )
+}
+
 pub fn auth(device: &str) -> KeyId {
     KeyId::new(format!("{device} auth"))
 }
@@ -234,6 +249,35 @@ impl TestLog {
         self.add_host_pub(host_id, host_trust_gen, &ed_pub(host_seed))
     }
 
+    /// A `project_set` by the Mac (designs/projects.md §2): the project
+    /// whose address and name are `address`, its id [`project_id`] of it,
+    /// with `hosts` and `messaging`, no repos. Its id.
+    pub fn set_project(&mut self, address: &str, hosts: &[&str], messaging: bool) -> String {
+        let id = project_id(address);
+        let project = atem_client::membership::Project {
+            id: id.clone(),
+            name: address.to_owned(),
+            address: address.to_owned(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            messaging,
+            repos_hash: None,
+        };
+        self.append(
+            MAC,
+            atem_client::membership::project_set(project, now_wall()).unwrap(),
+        );
+        id
+    }
+
+    /// A `project_remove` by the Mac of the project [`TestLog::set_project`]
+    /// made for `address`.
+    pub fn remove_project(&mut self, address: &str) -> Value {
+        self.append(
+            MAC,
+            atem_client::membership::project_remove(&project_id(address), now_wall()).unwrap(),
+        )
+    }
+
     pub fn add_host_pub(
         &mut self,
         host_id: &str,
@@ -335,8 +379,8 @@ impl TestLog {
         self.add_service_projects(device, hosts, None, sessions, ops, expires_at)
     }
 
-    /// [`TestLog::add_service`] with a `projects` scope (`h1.<kid>.<hash>`
-    /// entries, §R9.6).
+    /// [`TestLog::add_service`] with a `projects` scope (project ids,
+    /// designs/projects.md §7).
     pub fn add_service_projects(
         &mut self,
         device: &str,
@@ -766,14 +810,13 @@ pub fn host_pub_b64u(seed: &[u8; 32]) -> String {
     b64u(&ed_pub(seed))
 }
 
-/// The device-list entries of the delegated host-work design, for a list
-/// where `host_id` is a current host at `host_trust_gen` whose `host_key` is
-/// the Ed25519 key of `host_seed`, each valid after the one before it: an
-/// `add_host` of `other_host` (a project lists at least two hosts), then one
-/// of each new action: `project_set` (twice) and `project_remove` (II.2.2),
-/// `host_sender_revoke` and `host_sender_readmit` of `host_id` (II.3.1) and
-/// its `host_enc_key` (II.4.1, the `enc_sig` signed with `host_seed`).
-pub fn delegated_actions(
+/// The device-list entries about projects and a host's encryption key,
+/// for a list where `host_id` is a current host at `host_trust_gen` whose
+/// `host_key` is the Ed25519 key of `host_seed`, each valid after the one
+/// before it: an `add_host` of `other_host`, a `project_set` (twice: made,
+/// then changed) and a `project_remove` (designs/projects.md §2), and the
+/// host's `host_enc_key` (the `enc_sig` signed with `host_seed`).
+pub fn project_actions(
     account: &str,
     genesis: &Hash32,
     host_id: &str,
@@ -784,8 +827,7 @@ pub fn delegated_actions(
 ) -> Vec<Action> {
     use atem_client::KeyProvider;
     use atem_client::membership::{
-        ProjectOp, host_enc_key, host_sender_readmit, host_sender_revoke, project_remove,
-        project_set, sign_host_enc_key,
+        Project, host_enc_key, project_remove, project_set, sign_host_enc_key,
     };
     let mut keys = SoftwareKeys::new();
     let host_key = KeyId::new("host key");
@@ -803,7 +845,14 @@ pub fn delegated_actions(
         enc_key.as_32().unwrap(),
     )
     .unwrap();
-    let hosts = [host_id, other_host];
+    let demo = |messaging: bool| Project {
+        id: project_id("demo"),
+        name: "Demo".into(),
+        address: "demo".into(),
+        hosts: vec![host_id.into(), other_host.into()],
+        messaging,
+        repos_hash: None,
+    };
     vec![
         Action::AddHost {
             host: HostRecord {
@@ -811,26 +860,12 @@ pub fn delegated_actions(
                 host_trust_gen: 1,
                 host_key: PublicKey::new(Alg::Ed25519, &ed_pub(&secret("other host seed")))
                     .unwrap(),
-                    machine: None,
+                machine: None,
             },
         },
-        project_set(
-            "demo",
-            hosts,
-            [ProjectOp::Launch, ProjectOp::Message],
-            signed_at,
-        )
-        .unwrap(),
-        project_set(
-            "demo",
-            hosts,
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            signed_at,
-        )
-        .unwrap(),
-        project_remove("demo", signed_at).unwrap(),
-        host_sender_revoke(host_id, true, signed_at).unwrap(),
-        host_sender_readmit(host_id, signed_at).unwrap(),
+        project_set(demo(false), signed_at).unwrap(),
+        project_set(demo(true), signed_at).unwrap(),
+        project_remove(&project_id("demo"), signed_at).unwrap(),
         host_enc_key(
             host_id,
             host_trust_gen,

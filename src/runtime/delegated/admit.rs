@@ -7,7 +7,7 @@
 //! - **Early stops** (`mail_stops`, ruling R38): a `cancel` or `complete`
 //!   opened before its request (a free between two pages can open a later
 //!   object of a sender first) is kept, bound to its sender, its own object
-//!   id, the task it names and its sender's generation and epoch, until its
+//!   id, the task it names and its sender's membership epoch, until its
 //!   object's expiry (the mailbox's minute prune drops it, never under a
 //!   clock anchor: [`prune_stops`]); at most [`MAX_EARLY_STOPS`] per sender
 //!   (one more stays in the inbox, held, back-pressure as ruling R31's,
@@ -50,8 +50,7 @@ pub const MAX_EARLY_STOPS: u64 = 32;
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_stops (
         sender_host TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
-        kind TEXT NOT NULL, expires_at INTEGER NOT NULL, generation INTEGER NOT NULL,
-        epoch INTEGER NOT NULL,
+        kind TEXT NOT NULL, expires_at INTEGER NOT NULL, epoch INTEGER NOT NULL,
         PRIMARY KEY(sender_host, object_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mail_stops_task ON mail_stops(sender_host, task_id);
     CREATE TABLE IF NOT EXISTS mail_refusals (
@@ -76,9 +75,21 @@ const TABLES: &str = "
             VALUES(json_extract(NEW.record, '$.message.message_id'));
     END;";
 
-/// Admission's tables in `store`, made if missing.
+/// Admission's tables in `store`, made if missing. An early stop is bound
+/// to its sender's membership epoch alone: a `mail_stops` table that has a
+/// `generation` column loses it, its rows kept.
 pub fn prepare(store: &Store) -> Result<()> {
     store.db.execute_batch(TABLES)?;
+    let generation: bool = store.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_stops') WHERE name='generation')",
+        [],
+        |r| r.get(0),
+    )?;
+    if generation {
+        store
+            .db
+            .execute_batch("ALTER TABLE mail_stops DROP COLUMN generation")?;
+    }
     Ok(())
 }
 
@@ -157,8 +168,7 @@ pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
 
 /// `row`, a `cancel` or `complete` (`kind`) of `task_id` opened before its
 /// request, kept as an early stop until its expiry, bound to its sender's
-/// authorization generation and membership epoch now (`standing`; review
-/// L5: after a revoke and a readmit, or a removal and a re-add, it no
+/// membership epoch now (`epoch`: after a removal and a re-add it no
 /// longer applies); false when its sender has [`MAX_EARLY_STOPS`] already
 /// (it stays in the inbox).
 pub fn keep_stop(
@@ -166,7 +176,7 @@ pub fn keep_stop(
     row: &InboxRow,
     task_id: &str,
     kind: &str,
-    standing: (u64, u64),
+    epoch: u64,
 ) -> Result<bool> {
     let kept: u64 = tx.query_row(
         "SELECT count(*) FROM mail_stops WHERE sender_host=?1",
@@ -178,15 +188,14 @@ pub fn keep_stop(
     }
     tx.execute(
         "INSERT OR IGNORE INTO mail_stops(sender_host, object_id, task_id, kind, expires_at,
-            generation, epoch) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            epoch) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![
             row.sender_host,
             row.object_id,
             task_id,
             kind,
             row.expires_at,
-            standing.0,
-            standing.1
+            epoch
         ],
     )?;
     Ok(true)
@@ -199,8 +208,8 @@ pub struct TakenStop {
     pub object_id: String,
     /// `cancel` or `complete`.
     pub kind: String,
-    /// Kept at its sender's standing now (generation, epoch); else it no
-    /// longer applies (review L5).
+    /// Kept in its sender's membership epoch now; else it no longer
+    /// applies.
     pub current: bool,
 }
 
@@ -211,14 +220,14 @@ pub fn take_stops(
     tx: &Transaction,
     sender_host: &str,
     task_id: &str,
-    standing: (u64, u64),
+    epoch: u64,
 ) -> Result<Vec<TakenStop>> {
     let stops: Vec<TakenStop> = {
         let mut q = tx.prepare(
-            "SELECT object_id, kind, generation=?3 AND epoch=?4 FROM mail_stops
+            "SELECT object_id, kind, epoch=?3 FROM mail_stops
             WHERE sender_host=?1 AND task_id=?2 ORDER BY object_id",
         )?;
-        q.query_map(params![sender_host, task_id, standing.0, standing.1], |r| {
+        q.query_map(params![sender_host, task_id, epoch], |r| {
             Ok(TakenStop {
                 object_id: r.get(0)?,
                 kind: r.get(1)?,

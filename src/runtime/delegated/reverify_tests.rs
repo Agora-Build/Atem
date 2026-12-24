@@ -422,6 +422,7 @@ fn a_relay_route_retired_by_another_identity_reconnects_its_socket() {
         let mut log = TestLog::genesis("acct-rv", &secret("rv astation"));
         log.add_host("host-rv", 1, &secret("rv host 1"));
         let state = |log: &TestLog, seed: &str| RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-rv".into(),
                 genesis_hash: log.log.genesis_hash(),

@@ -563,9 +563,6 @@ impl HostBridge {
         if r.delegated.is_none() {
             return Err("forbidden".into());
         }
-        // As every request about the task (PR 11): its launch project
-        // registered first (ruling T20c).
-        self.keep_task_project(&r);
         let plan = match self
             .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
@@ -586,7 +583,7 @@ impl HostBridge {
             // It may have taken a native's early stop: a held one gets its
             // place on the next admission pass.
             self.work.native_held_due = true;
-            self.new_task_kept(record, a);
+            self.new_task_kept(record);
         }
         Ok(ResultBody::Work { work: answer })
     }
@@ -625,10 +622,7 @@ impl HostBridge {
         self.delegated_caller_by(a, &r, adm, interrupter)
             .map_err(|refused| PlanRefused {
                 error: refused.code().into(),
-                transient: matches!(
-                    refused,
-                    Refused::Unchecked | Refused::ProjectPending | Refused::NoList
-                ),
+                transient: matches!(refused, Refused::Unchecked | Refused::NoList),
             })?;
         // A rollback is a new task: none while hosting is paused, when the
         // stop alone is served (its own checks above passed, so the prefix
@@ -747,7 +741,7 @@ impl HostBridge {
             .is_some_and(|s| {
                 s.process_gen == target.process_gen
                     && s.state == crate::runtime::broker::SessionState::Running
-                    && self.projects.project_of(s.id.as_str()).is_none()
+                    && self.repos.repo_of(s.id.as_str()).is_none()
             })
     }
 

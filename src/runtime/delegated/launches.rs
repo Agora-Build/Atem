@@ -5,7 +5,7 @@
 //! ([`launch_check`]), so a refusal there proves that nothing ran.
 //!
 //! - **A reason that can clear** (the sender held, the gate closed, a
-//!   deferred entry, a scope waiting for unlock) makes it wait in the
+//!   deferred entry) makes it wait in the
 //!   bridge's queue, never handed to the launcher, while its expiry holds;
 //!   one still waiting at its expiry ends `failed` (`expired before the
 //!   spawn`).
@@ -121,13 +121,8 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // A launch has no route: the profile stands for it, and its
-        // `projects` entries are matched against its workspace's project
-        // (kept hashed by `resolve_workspace`).
-        let key = crate::runtime::project_scope::task_project_key(
-            workspace.project.as_deref().unwrap_or_default(),
-        );
-        let Some(admission) = self.admission(a, "", 0, &key)? else {
+        // A launch has no route: the profile stands for it.
+        let Some(admission) = self.admission(a, "", 0)? else {
             return Ok(None);
         };
         let launch = StartLaunch {

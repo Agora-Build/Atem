@@ -49,8 +49,6 @@ pub const NO_RESULTS: &str = "reply kept, not delivered: the sending route doesn
 pub const GRANT_EXPIRED: &str = "reply kept, not delivered: its return grant expired";
 /// A reply kept: its task ended at the host that ran it.
 pub const TASK_ENDED: &str = "reply kept, not delivered: its task ended";
-/// A reply kept: no current project lists both hosts (design II.4.4).
-pub const NOT_GRANTED: &str = "result not delivered: sender no longer granted";
 /// A reply's delivery its sender's complete ended
 /// ([`crate::runtime::collab::COMPLETED_BY_SENDER`]) once that complete
 /// ended without its effect (review N4): this, then how and why

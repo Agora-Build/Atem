@@ -384,7 +384,7 @@ const DIRECT_RESERVED: &str = "the id is reserved for native members' tasks";
 /// owner decision 2026-12-13, agreed with Astation, #120 7689758065). Every
 /// check of a task's route takes it from [`Config::task_route`], so none
 /// misses `direct`: the bridge's consent, matching and `host_routes`,
-/// [`Config::route_changed_as`] and the delegated start check's condition
+/// [`Config::route_changed`] and the delegated start check's condition
 /// 6. Messages, local collaboration and host senders name `runtime.toml`'s
 /// routes only ([`Config::route`]: `direct` is none of them).
 #[derive(Clone, Copy)]
@@ -442,10 +442,9 @@ fn principal_ok(principal: &str) -> bool {
 }
 
 /// What is wrong with a profile's or route's principals (after the paired
-/// Astation filled an empty list), if anything. Route consent is retained
-/// while host senders are disabled. Profiles only take member principals.
+/// Astation filled an empty list), if anything. Profiles only take member
+/// principals.
 fn principals_problem(principals: &[String], route: bool) -> Option<String> {
-    use super::delegated::host_senders::Consent;
     if principals.is_empty() {
         return Some(
             "no principals: list them, or pair with Astation (`atem pair`) so the paired \
@@ -460,15 +459,12 @@ fn principals_problem(principals: &[String], route: bool) -> Option<String> {
         if principal_ok(p) || route && p.as_str() == "local" {
             return None;
         }
-        if route && let Some(consent) = Consent::parse(p) {
-            return consent.err().map(|why| format!("`{p}`: {why}"));
-        }
         Some(format!(
             "`{p}` is not a principal: use {} (`atem runtime check` lists them)",
             match route {
                 true => {
-                    "`member:<id>`, `service:<id>`, `browser:<id>`, `local` (this runtime's own \
-                     agents), `project:<name>` or `host:<host_id>` (host senders)"
+                    "`member:<id>`, `service:<id>`, `browser:<id>` or `local` (this runtime's \
+                     own agents)"
                 }
                 false => "`member:<id>`, `service:<id>` or `browser:<id>`",
             }
@@ -827,28 +823,27 @@ impl Config {
     /// another revision (host-work v1, and the delegated start check's
     /// condition 4). A profile names no project: a task's is its session's
     /// workspace's, fixed at launch.
-    pub fn route_changed(&self, a: &Accepted) -> bool {
-        self.route_changed_as(a, &a.principal)
-    }
-
-    /// [`Config::route_changed`], with `consent` the route principal the
-    /// task was admitted under ([`WorkRecord::consent`]: its sender, or the
-    /// `project:<name>` or `host:<host_id>` entry that admitted a host
-    /// sender, design II.2.3) in place of the sender.
+    ///
+    /// A host sender is named by no route: its consent is the device
+    /// list's (designs/projects.md section 6), which the start check reads
+    /// itself.
     ///
     /// A `direct` task (designs/task-results.md §2.3) changes with no edit
-    /// of the file while its consent principal is a native member's
-    /// (`member:`): a demotion is its sender's own check (a v1 task's
-    /// `control_gen`, `sender's authority changed`; the delegated start
-    /// check's ops, `sender's authorization narrowed`). Any other
-    /// principal is a change: `direct` admits no one else.
-    pub fn route_changed_as(&self, a: &Accepted, consent: &str) -> bool {
+    /// of the file while its principal is a native member's (`member:`): a
+    /// demotion is its sender's own check (a v1 task's `control_gen`,
+    /// `sender's authority changed`; the delegated start check's ops,
+    /// `sender's authorization narrowed`). Any other principal is a change:
+    /// `direct` admits no one else.
+    pub fn route_changed(&self, a: &Accepted) -> bool {
         let Some(route) = self.task_route(&a.route_id) else {
             return true;
         };
         let consents = match route {
-            TaskRoute::Configured(route, _) => route.principals.iter().any(|p| p == consent),
-            TaskRoute::Direct => consent.starts_with("member:"),
+            TaskRoute::Configured(route, _) => {
+                a.principal.starts_with("host:")
+                    || route.principals.iter().any(|p| *p == a.principal)
+            }
+            TaskRoute::Direct => a.principal.starts_with("member:"),
         };
         route.revision() != a.route_revision
             || !consents
@@ -1249,16 +1244,6 @@ impl WorkRecord {
     /// same.
     pub fn is_task(&self) -> bool {
         self.message.is_none() && self.principal != "local" && !self.principal.starts_with("host:")
-    }
-
-    /// The route principal the task was admitted under (condition 4 of the
-    /// start check): its sender, or for a host sender the route entry that
-    /// consented (`project:<name>` or `host:<host_id>`, design II.2.3).
-    pub fn consent(&self) -> &str {
-        self.delegated
-            .as_ref()
-            .and_then(|a| a.host.as_ref())
-            .map_or(self.principal.as_str(), |grant| grant.consent.as_str())
     }
 
     pub fn accepted(&self) -> Accepted {
@@ -2675,25 +2660,6 @@ impl Store {
         )?)
     }
 
-    /// The launch projects (`project`, host-private) of the open delegated
-    /// tasks admitted under a `projects` scope (ruling T20c): what the
-    /// bridge has hashed under every kid in use, whatever became of their
-    /// sessions. Read through `open_records`, so closed records cost
-    /// nothing.
-    pub fn delegated_projects(&self) -> Result<BTreeSet<String>> {
-        let mut st = self.db.prepare(
-            "SELECT DISTINCT json_extract(w.record,'$.project') FROM open_records o
-            CROSS JOIN work w ON w.id=o.id
-            WHERE o.kind='work'
-            AND json_type(w.record,'$.delegated.scope_at_admission.projects')='array'",
-        )?;
-        let projects = st
-            .query_map([], |r| r.get::<_, Option<String>>(0))?
-            .filter_map(|p| p.transpose())
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(projects)
-    }
-
     /// Before its deadline, a task awaiting its result or of unknown
     /// outcome that `lost` names a reason for (from what it was accepted
     /// under: its sender's authority, its route and profile approval) fails
@@ -3381,33 +3347,14 @@ fn profile_lines(profile: &Profile, named: &dyn Fn(&[String]) -> String) -> Vec<
 
 /// What `atem runtime check` prints of `route` (`named` renders a list of
 /// principals): who may send through it (consent), then how agents address
-/// it (labels), on lines of their own. A host-sender principal (design II.2.3)
-/// says what it accepts, and a route that names one says what a `project:`
-/// label and a `project:` principal each mean; a route without one prints
-/// main's lines.
+/// it (labels), on lines of their own.
 fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String> {
-    use super::delegated::host_senders::Consent;
-    let mut senders = false;
-    let principals: Vec<String> = route
-        .principals
-        .iter()
-        .map(|p| match Consent::parse(p) {
-            Some(Ok(consent)) => {
-                senders = true;
-                match consent {
-                    Consent::Project(_) => format!("{p} (the hosts of that signed project)"),
-                    Consent::Host(_) => format!("{p} (that host)"),
-                }
-            }
-            _ => p.clone(),
-        })
-        .collect();
-    let mut lines = vec![
+    vec![
         format!(
             "  {} -> {}; may send: {}",
             route.id,
             route.profile_id,
-            named(&principals)
+            named(&route.principals)
         ),
         format!(
             "    workspaces: {}",
@@ -3430,15 +3377,7 @@ fn route_lines(route: &Route, named: &dyn Fn(&[String]) -> String) -> Vec<String
                 AutoReport::FinalMessage => "final_message",
             }
         ),
-    ];
-    if senders {
-        lines.push(
-            "    a `project:` label addresses agents; a `project:` principal grants consent to the \
-             hosts of that signed project (both may name the same project)"
-                .into(),
-        );
-    }
-    lines
+    ]
 }
 
 /// What `atem runtime check` prints of the owner's bounds: the workspace

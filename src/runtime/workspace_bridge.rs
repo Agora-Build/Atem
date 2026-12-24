@@ -106,9 +106,6 @@ const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECK
 pub(in crate::runtime) const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
 /// A scoped caller's `projects` don't hold the workspace's project.
 const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
-/// A scoped caller's comparison with the workspace's project is pending.
-pub(in crate::runtime) const SCOPE_PENDING: &str =
-    "the workspace's project is being compared with the caller's scope";
 pub(in crate::runtime) fn forbidden(detail: &'static str) -> HostWorkError {
     HostWorkError {
         code: "forbidden",
@@ -185,15 +182,6 @@ impl CreateLaunch {
             },
         }
     }
-}
-
-/// Whether a caller's scope holds a project ([`HostBridge::project_scope`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runtime) enum InScope {
-    Yes,
-    No,
-    /// Its keyed hash isn't made yet.
-    Pending,
 }
 
 impl HostBridge {
@@ -482,68 +470,37 @@ impl HostBridge {
         }
     }
 
-    /// Whether `a`'s scope covers a launch into a workspace of `project`
-    /// (designs/agent-workspaces.md §2, "An integration"): its `projects`
-    /// scope holds the project's keyed hash, `busy` while that comparison
-    /// is pending; `local`, natives and unscoped callers always. The
-    /// project is hashed as a probe (bounded: a refused launch keeps
-    /// nothing for good); an accepted launch keeps it (`keep_project`).
+    /// Whether `a`'s scope covers a launch into a workspace whose repo key
+    /// is `repo_key` (designs/agent-workspaces.md §2, "An integration"):
+    /// its `projects` scope holds the project a session there belongs to
+    /// ([`HostBridge::project_scope`]); `local`, natives and unscoped
+    /// callers always.
     ///
-    /// A project that couldn't be read (`None`, ruling R10: never guessed)
+    /// A repo key that couldn't be read (`None`, ruling R10: never guessed)
     /// is out of every `projects` scope: `busy` for a scoped caller (the
-    /// read is tried again), a launch with no project for the others.
-    fn workspace_in_scope(
-        &mut self,
-        a: &Sender,
-        project: Option<&str>,
-    ) -> Result<(), HostWorkError> {
-        let Some(project) = project else {
+    /// read is tried again), a launch with none for the others.
+    fn workspace_in_scope(&self, a: &Sender, repo_key: Option<&str>) -> Result<(), HostWorkError> {
+        let Some(repo_key) = repo_key else {
             return match projects_scoped(a) {
                 true => Err(busy(PROJECT_UNREAD)),
                 false => Ok(()),
             };
         };
-        match self.project_scope(a, project, false) {
-            InScope::Yes => Ok(()),
-            InScope::Pending => Err(busy(SCOPE_PENDING)),
-            InScope::No => Err(forbidden(OUT_OF_SCOPE)),
+        match self.project_scope(a, repo_key) {
+            true => Ok(()),
+            false => Err(forbidden(OUT_OF_SCOPE)),
         }
     }
 
-    /// Whether `a`'s scope holds `project` (designs/agent-workspaces.md
-    /// §2, "An integration"): always for `local`, natives and unscoped
-    /// callers; for one scoped to `projects`, when it lists the project's
-    /// keyed hash, `Pending` until that hash is made. The project is hashed
-    /// as a probe: a launch's (`listing` false) or a list's or a browse's
-    /// (`listing`), each bounded ([`KeptProjects`]).
-    pub(in crate::runtime) fn project_scope(
-        &mut self,
-        a: &Sender,
-        project: &str,
-        listing: bool,
-    ) -> InScope {
-        let Some(authority) = a.remote() else {
-            return InScope::Yes;
-        };
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if projects_scoped(a) {
-            let kept = &mut self.work.kept_projects;
-            if listing {
-                kept.listed(&mut self.projects, project);
-            } else {
-                kept.probe(&mut self.projects, project);
-            }
-        }
-        let host = self.host.context().atem_device_id.clone();
-        let matches = |entry: &str| self.projects.matches(&key, entry);
-        if authority.session_in_scope(&host, &key, &matches) {
-            return InScope::Yes;
-        }
-        // In scope if every comparison still pending matched: it waits.
-        if authority.session_in_scope(&host, &key, &|entry| matches(entry).or(Some(true))) {
-            return InScope::Pending;
-        }
-        InScope::No
+    /// Whether `a`'s scope holds the workspaces whose repo key is
+    /// `repo_key` (designs/agent-workspaces.md §2, "An integration"):
+    /// always for `local`, natives and unscoped callers; for one scoped to
+    /// `projects`, when it lists the project a session launched there
+    /// belongs to (designs/projects.md §4). A `sessions` scope covers no
+    /// workspace.
+    pub(in crate::runtime) fn project_scope(&self, a: &Sender, repo_key: &str) -> bool {
+        let host = &self.host.context().atem_device_id;
+        a.in_scope(host, "", recorded_project(repo_key).as_deref())
     }
 
     /// Whether `route` reaches a session in workspace `id` (its spot, as

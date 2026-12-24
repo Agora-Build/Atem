@@ -896,12 +896,14 @@ fn list_is_pinned(status: &crate::runtime::protocol::RuntimeStatus) -> bool {
 }
 
 /// Why the device list's own state stops remote access, from its `state`
-/// (`device_list_status_of`'s): frozen, held, or paused by a write fault.
+/// (`device_list_status_of`'s): frozen, held, paused by a write fault, or
+/// held at an action this build doesn't know.
 fn list_stopped(state: &str) -> Option<&'static str> {
     match state {
         "frozen" => Some("the device list is frozen"),
         "held" => Some("the device list is held"),
         "paused" => Some("the device list is paused"),
+        "update" => Some(crate::session_protocol::membership::NEEDS_UPDATE_HELD),
         _ => None,
     }
 }
