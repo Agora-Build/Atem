@@ -365,9 +365,11 @@ fn credentials_loads_for_claude_and_codex() {
 /// of `-c`/`--config`, `-p`/`--profile`, `--oss`, `--local-provider`,
 /// `--remote`, `--remote-auth-token-env`, `--enable` and `--disable`, and a
 /// subcommand (a lowercase word where Codex reads one), never a value of
-/// another option or Codex's other flags.
+/// another option or Codex's other flags. The words name a flag, never an
+/// argument's own text (one could be a secret).
 #[test]
 fn codex_args_that_route_past_the_proxy_are_refused() {
+    const SUBCOMMAND: &str = "a subcommand (a word that is no option's value)";
     let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
     for (list, what) in [
         (&["-c", "model=o3"][..], "`-c`"),
@@ -389,11 +391,11 @@ fn codex_args_that_route_past_the_proxy_are_refused() {
         ),
         (&["--enable", "memories"], "`--enable`"),
         (&["--disable=x"], "`--disable`"),
-        (&["exec", "do it"], "the subcommand `exec`"),
-        (&["--search", "login"], "the subcommand `login`"),
-        (&["-m", "o3", "app-server"], "the subcommand `app-server`"),
-        (&["resume", "--last"], "the subcommand `resume`"),
-        (&["e"], "the subcommand `e`"),
+        (&["exec", "do it"], SUBCOMMAND),
+        (&["--search", "login"], SUBCOMMAND),
+        (&["-m", "o3", "app-server"], SUBCOMMAND),
+        (&["resume", "--last"], SUBCOMMAND),
+        (&["e"], SUBCOMMAND),
         (&["--", "review"], "`--`"),
         (&["--search", "--", "Fix it"], "`--`"),
     ] {

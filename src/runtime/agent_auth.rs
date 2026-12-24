@@ -453,7 +453,8 @@ const CODEX_VALUE_FLAGS: &[&str] = &[
 ];
 
 /// The first of `args` (Codex's, in order) a `credentials` launch refuses,
-/// as words for a message: `--` (Atem's own arguments go last, and after it
+/// as words for a message (a flag's own name, never an argument's text):
+/// `--` (Atem's own arguments go last, and after it
 /// Codex would read them as its prompt), `-c`/`--config` (`-cK=V`,
 /// `--config=K=V`),
 /// `-p`/`--profile` (`-pNAME`, `--profile=NAME`), `--oss`,
@@ -504,7 +505,8 @@ pub fn codex_args_refused(args: &[String]) -> Option<String> {
             && arg
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        return word.then(|| format!("the subcommand `{arg}`"));
+        // Named, never shown: an argument can hold a secret.
+        return word.then(|| "a subcommand (a word that is no option's value)".to_string());
     }
     None
 }

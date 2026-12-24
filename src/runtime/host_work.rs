@@ -405,11 +405,12 @@ fn principals_problem(principals: &[String]) -> Option<String> {
             return None;
         }
         if let Some(consent) = Consent::parse(p) {
-            return consent.err().map(|why| format!("`{p}`: {why}"));
+            return consent.err().map(|why| format!("{}: {why}", shown(p)));
         }
         Some(format!(
-            "`{p}` is not a principal: use `member:<id>`, `service:<id>`, `browser:<id>`, `local` \
-             (this runtime's own agents), `project:<name>` or `host:<host_id>` (host senders)"
+            "{} is not a principal: use `member:<id>`, `service:<id>`, `browser:<id>`, `local` \
+             (this runtime's own agents), `project:<name>` or `host:<host_id>` (host senders)",
+            shown(p)
         ))
     })
 }
@@ -434,9 +435,12 @@ fn revision_ok(revision: u64) -> bool {
 
 const REVISION_RULE: &str = "revision must be 1 to 9007199254740991 (2^53 - 1)";
 
-/// A key or an id as a problem shows it: in backticks, without control
-/// characters, cut at 64 characters. A problem names keys, ids and rules,
-/// never an entry's other values (one could be a secret).
+/// A key, an id or a principal as a problem shows it: in backticks, without
+/// control characters, cut at 64 characters. A problem names the entry, the
+/// key and the rule. Where the rule is about a name, it shows that name (a
+/// folder's path, an `auth` mode, a model name, a route's label, path or
+/// principal); it never shows what could hold a secret: an argument, an
+/// `env_names` entry, `env_file`, a repo's `url`, an unknown key's value.
 fn shown(name: &str) -> String {
     let cut: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     format!("`{cut}`")
@@ -7243,6 +7247,11 @@ profile_id = "backend-codex"
             format!(
                 "[[profiles]]\nid = \"p\"\nrevision = 1\nlabel = \"P\"\nprovider = \"vim\"\n\
                  args = [\"--key\", \"{SECRET}\"]\n"
+            ),
+            // An argument Codex would read as a subcommand.
+            format!(
+                "[[profiles]]\nid = \"p\"\nrevision = 1\nlabel = \"P\"\nprovider = \"codex\"\n\
+                 auth = [\"credentials\"]\nargs = [\"--api-key\", \"{SECRET}\"]\n"
             ),
             // Unknown top-level keys and tables.
             format!("api_key = \"{SECRET}\"\n[secrets]\nvalue = \"{SECRET}\"\n"),

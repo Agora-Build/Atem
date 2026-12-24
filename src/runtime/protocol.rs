@@ -518,7 +518,8 @@ pub struct HostConfigStatus {
     /// passed their checks on disk, as written there.
     #[serde(default)]
     pub folders: Vec<String>,
-    /// What of the file isn't in use, and why (never a value).
+    /// What of the file isn't in use, and why (never a value that could
+    /// be a secret).
     #[serde(default)]
     pub problems: Vec<String>,
 }
