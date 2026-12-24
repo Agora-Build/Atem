@@ -626,8 +626,8 @@ fn replies_on(
 /// 2026-12-18, Atem's reading for Astation's agreement: a stop that starts
 /// nothing, as the native mailbox's `cancel` is served then; its checks
 /// unchanged). Every other host-work request is `busy`, as before; a
-/// `work_complete` is no host-work request any more (an unknown op,
-/// `invalid_request` at the channel, nothing recorded:
+/// `work_complete` completes nothing any more (answered as a request the
+/// core can't read, `invalid_request` at the channel, nothing recorded:
 /// designs/messages-and-tasks.md §8). Through the phone's real r9 channel: a
 /// `work_query`, a `work_complete`, a `work_interrupt` and `work_cancel`s
 /// of a queued task, of one whose attempt waits `accepted` and of a v1 task

@@ -83,8 +83,7 @@ names a task's own reply (`naming_reply`, `host_work.rs:122-144`; §11.5;
 - **Feature `host.turn_results`.** Listed with the other host-work features
   (hosting on and healthy, host-work-v1 §1). It names no op. It tells a
   client that this host completes tasks at their turn's end:
-  a client seeing it offers no "Complete", and one not seeing it
-  (an older host) knows tasks wait for `work_complete`.
+  a client offers no "Complete".
 - Core constants: `host_work::TURN_RESULTS_FEATURE = "host.turn_results"`.
 
 ### 1.3 Where the answer comes from
@@ -316,7 +315,7 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
 | host-work-v1 §4 "Dispatch" (`:1077-1085`) | Every task follows §1.4 |
 | host-work-v1 §4 "Query, cancel, complete" (`:1087-1102`) | `work_complete`: `invalid_request` |
 | host-work-v1 §4 "Reply" (`:1104-1167`) | A task's reply in its turn becomes its result at the turn's end; else the turn's final answer is stored as its reply |
-| host-work-v1 §4 "Observable behaviour" (`:1169-1272`) | The bullets on `turn interrupted`, `outcome_unknown → awaiting_result` and the explicit-result detail, for tasks |
+| host-work-v1 §4 "Observable behaviour" (`:1169-1272`) | The bullets on `turn interrupted`, an unknown outcome's reply and the turn-end details |
 | host-work-v1 §11.2 (`work_interrupt`) | The turn's end makes a task `failed`, `turn interrupted` |
 | host-work-v1 §11.6 "The deadline interrupt" (`:7292-7307`) and "Details" (`:7392-7410`) | The row `awaiting_result`, `interrupted at deadline` becomes `expired`. `delegated/details.rs:37-39` and its table test (`details.rs:82-120`) follow |
 | agent-hosting §7, AGENTS.md ("Host work extension", "Shared Task Queue") | Every task completes at its turn's end |
@@ -680,7 +679,7 @@ Atem's readings, made while building it; none changes the wire above.
 |---|---|---|---|
 | 1 | The reader takes the naming snapshot on a completed status; `TURN_RESULTS_FEATURE`, `DIRECT_ROUTE`, `revision::CHAT_TASK_TURNS`; vectors and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `revision.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py` | S |
 | 2 | `turn_answer` (pure) | `src/chat/history.rs`, `history_tests.rs` | S |
-| 3 | `WorkRecord::is_task`, `user_message_id`; `Reply.turn`; `Store::complete_task` | `src/runtime/host_work.rs`, `collab_results.rs` | S |
+| 3 | `WorkRecord.user_message_id`; `Reply.turn`; `Store::complete_task` | `src/runtime/host_work.rs`, `collab_results.rs` | S |
 | 4 | The turn-end rule: `reconcile_work`'s completed branch (with the sessions, and the reload wait), interrupted and deadline outcomes, `apply_reply` and the refusal path, details | `host_work_bridge.rs` (`:3671-3766`), `collab_bridge.rs`, `delegated/dispatch.rs` (`follow_receipt`), `delegated/details.rs` | L |
 | 5 | The `direct` route: `TaskRoute`, `Config::task_route`, the reserved id, `route_changed_as`, `host_routes`, the enqueue, condition 6, `atem runtime check` | `host_work.rs`, `host_work_bridge.rs`, `delegated/dispatch.rs`, `host_routes_tests.rs` | M |
 | 6 | History marks: `ChatMessage.task`, `bytes`, `MessageBody.task`, `chat_outs`, re-marking after restore and reload, the feature | `src/chat/session.rs`, `src/chat/wire.rs`, `src/runtime/host_bridge.rs`, `broker.rs`, `session_protocol/revision.rs` | M |

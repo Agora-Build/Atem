@@ -1058,7 +1058,8 @@ impl HostBridge {
     /// before its task still apply): a `cancel` still in effect (its
     /// sender's standing at the head it was signed at, unexpired) cancels
     /// it (`cancelled before submission`); an `interrupt` finds a task
-    /// just stored not running, so it changes nothing. For every new task a native's own may be: a
+    /// just stored not running, so it changes nothing. For every new task
+    /// a native's own may be: a
     /// channel `work_enqueue` ([`HostBridge::store_enqueued_task`]) and a
     /// rollback task an `interrupt` with `rollback` queues, on either
     /// transport (`store_stop`; final review I1). A task's admission from

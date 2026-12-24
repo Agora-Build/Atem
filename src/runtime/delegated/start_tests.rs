@@ -1565,7 +1565,7 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
 
 /// Final readings item 6's proviso (#120 comment 7028723996): the start
 /// check asks the gate for the task's own sender. A host sender with an
-/// inbox row waiting for admission (a request, cancel or complete
+/// inbox row waiting for admission (a request or cancel
 /// committed, not yet decided) waits, `blocked` without holding its
 /// session; another host sender's rows don't hold it; the mailbox part
 /// closed does.

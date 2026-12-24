@@ -2002,8 +2002,8 @@ fn result_id_of(run: &Value) -> String {
 /// `reply_query` (feature `host.reply`), with the authority `work_query`
 /// needs and nobody else's; reading it changes nothing. The reply is the
 /// task's result at its turn's end (designs/task-results.md §1.8): the
-/// status names it. `work_complete` is an op this host doesn't know
-/// (`invalid_request`, nothing recorded).
+/// status names it. `work_complete` is answered as a request the core
+/// can't read (`invalid_request`, nothing recorded).
 #[test]
 fn a_service_reads_its_tasks_reply_with_reply_query() {
     let rig = Rig::new("claude");
@@ -2077,7 +2077,7 @@ fn a_service_reads_its_tasks_reply_with_reply_query() {
         assert_eq!(asked, worked, "{name}");
     }
     // Nobody completes a task from the sender's side: `work_complete` is
-    // an unknown op, and the reply still reads.
+    // answered `invalid_request`, and the reply still reads.
     let result = json!({"kind":"vault","id":"result","version":1,"text":"implemented",
         "digest":atem_client::session::host_work::digest(b"implemented")});
     let done = dev.request(
@@ -3047,7 +3047,8 @@ fn remote_launch_deduplicates_and_adopts_original_worker_after_restart() {
 
 /// A task waits for a ready agent, is dispatched once, and completes at its
 /// turn's end with the turn's final answer as its reply
-/// (designs/task-results.md §1.4); `work_complete` is an unknown op.
+/// (designs/task-results.md §1.4); `work_complete` is answered
+/// `invalid_request`.
 #[test]
 fn notification_waits_for_readiness_dispatches_once_and_completes_at_its_turns_end() {
     let rig = Rig::new("claude");

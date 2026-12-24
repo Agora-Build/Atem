@@ -55,8 +55,8 @@
 //!   when the last of them expires); once room has freed since (an inbox
 //!   row or a kept result gone), or `D` passed that expiry (the Station has
 //!   dropped them), the cursor is rewound durably to just before it
-//!   ([`rewind_if_room_in`]) and it is read again. A request, cancel or
-//!   complete left there isn't committed: the gate's mailbox part stays
+//!   ([`rewind_if_room_in`]) and it is read again. A request or cancel
+//!   left there isn't committed: the gate's mailbox part stays
 //!   closed until a read after the rewind passes its position (the highest
 //!   such position this read left there, `skip_inbox_now`, folded at the
 //!   rewind into the highest awaiting the re-read, `skip_inbox`); a result

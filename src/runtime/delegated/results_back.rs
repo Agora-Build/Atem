@@ -4,8 +4,9 @@
 //!
 //! - **On the receiving host: a result owed** (`mail_result_owed`). A
 //!   trigger on `results` marks a host sender's task's reply owed in the
-//!   statement that makes it `submitted` (`atem message reply`, or its
-//!   context's publication), whoever writes it: the mark commits with the
+//!   statement that makes it `submitted` (`atem message reply`, its
+//!   context's publication, or the turn's answer stored at the turn's
+//!   end), whoever writes it: the mark commits with the
 //!   reply. The bridge seals `{"kind":"result","task_id","reply"}` to the
 //!   sender, enqueues it in the put engine (until stored) and records it
 //!   sent (`mail_result_sent`), in one transaction ([`result_sent`]), or
