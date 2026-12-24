@@ -2,9 +2,10 @@
 """Generates, or checks, the account Credentials vectors (build step 5).
 
 The formats are designs/e2e-encryption.md "Credentials formats (build step
-5)", pinned for Atem #236. This script writes them down a second time, from
-that text, with Python's standard library and the `cryptography` package
-only (as scripts/check-r9-vectors.py), and no code of this repository:
+5)" and designs/credentials.md (the four scopes and the references). This
+script writes them down a second time, from that text, with Python's
+standard library and the `cryptography` package only (as
+scripts/check-r9-vectors.py), and no code of this repository:
 
 - `enc`: a 4-byte big-endian length before every field, label first;
 - HKDF-SHA256 and HMAC-SHA256;
@@ -22,8 +23,8 @@ Before it writes anything it reproduces known answers the Rust code
 computed: the `e1.` field vector (src/memory/account_keys.rs `E1_VECTOR`),
 the device certificate's RFC 6979 signature and the K grant (opened to K)
 of src/memory/kat_tests.rs. So its primitives are the ones the shared core
-(`atem_client::credentials`, to be written) uses, and a mismatch there is a
-format question, not a primitive one.
+(`atem_client::credentials`) uses, and a mismatch there is a format
+question, not a primitive one.
 
 Every expectation is derived, not hand-typed: a strict reader written
 here (the statements' parsers, the host's signer classes against a modelled
@@ -359,21 +360,83 @@ def i_scope(index_key):
     return hkdf32(index_key, b"atem-idx-scope-v1")
 
 
-def scope_input(project_key):
-    """`enc("global")`, or `enc("project", project_key)`."""
-    if project_key is None:
-        return enc(["global"])
-    assert project_key and not project_key.startswith("local:")
-    return enc(["project", project_key])
+UUID4_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
 
-def scope_hmac(index_key, project_key):
-    return hmac256(i_scope(index_key), scope_input(project_key))
+def scope_ok(kind, ident=None):
+    """credentials.md "Scopes and keys": a scope's kind and its id."""
+    if kind == "global":
+        return ident is None
+    if not isinstance(ident, str):
+        return False
+    if kind == "host":
+        return ID_RE.fullmatch(ident) is not None
+    if kind == "project":
+        return UUID4_RE.fullmatch(ident) is not None
+    if kind == "repo":
+        return ident != "" and not ident.startswith("local:") and ident.lower() == ident
+    return False
 
 
-def name_hmac(index_key, scope, name):
-    assert name_ok(name)
-    return hmac256(i_name(index_key), enc([scope, ascii_lower(name)]))
+def scope_input(kind, ident=None):
+    """`enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`
+    or `enc("repo", repo_key)`."""
+    assert scope_ok(kind, ident), (kind, ident)
+    return enc([kind]) if ident is None else enc([kind, ident])
+
+
+def scope_hmac(index_key, kind, ident=None):
+    return hmac256(i_scope(index_key), scope_input(kind, ident))
+
+
+SERVICE_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9 ._-]{0,30}[A-Za-z0-9])?")
+NAMES_LIST = "atem.names"
+# White_Space (the core reads it from its pinned Unicode data): a
+# connection's name is in its canonical form, so none at either end.
+WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+
+
+def connection_name_ok(name):
+    """The display-name rule (atem-identity.md), as far as these vectors go:
+    the canonical form (NFC, no White_Space at either end), 1 to 64
+    characters, no Cc, Cf, Zl, Zp or Co. The rule's own edges (the joiners
+    a name may hold, a name of blank-like characters only) are
+    session/identity-v1.json's; no case here turns on them or on a Unicode
+    version."""
+    import unicodedata
+
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 64
+        and unicodedata.normalize("NFC", name) == name
+        and name[0] not in WHITE_SPACE
+        and name[-1] not in WHITE_SPACE
+        and not any(unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp", "Co") for c in name)
+    )
+
+
+def reference(text):
+    """credentials.md "The two kinds": what a row is named. A `:` makes it a
+    connection (the first one ends the service), `atem.names` in any ASCII
+    case is the list, anything else a named value. Returns its kind, or
+    raises `Refused("malformed", reason)`."""
+    if ":" in text:
+        service, name = text.split(":", 1)
+        if SERVICE_RE.fullmatch(service) is None:
+            raise Refused("malformed", "a connection's service is outside the service rule")
+        if not connection_name_ok(name):
+            raise Refused("malformed", "a connection's name is outside the display-name rule")
+        return "connection"
+    if ascii_lower(text) == NAMES_LIST:
+        return "names"
+    if not name_ok(text):
+        raise Refused("malformed", "a name is outside the name rule")
+    return "value"
+
+
+def name_hmac(index_key, scope, ref):
+    reference(ref)
+    return hmac256(i_name(index_key), enc([scope, ascii_lower(ref)]))
 
 
 def value_aad(account, scope, kid, nhmac, version):
@@ -833,12 +896,12 @@ def base_url_ok(value):
 
 
 def scopes_in_order(case):
-    """Project first (unless there is none, or it is a `local:` key), then
+    """The repo first (unless there is none, or it is a `local:` key), then
     global."""
     out = []
-    project = case["project"]
-    if project is not None and not project.startswith("local:"):
-        out.append(("project", case["scopes"]["project"]))
+    repo = case["repo"]
+    if repo is not None and not repo.startswith("local:"):
+        out.append(("repo", case["scopes"]["repo"]))
     out.append(("global", case["scopes"]["global"]))
     return out
 
@@ -931,7 +994,8 @@ def resolve_openai(case):
 
 
 def cred_get(case):
-    """`atem cred get <name>` (no --project/--global): exit code and scope."""
+    """`atem cred get <name>` (no --project/--global): exit code and scope,
+    for a host that reads its repo's scope and global."""
     if not case.get("index_grant", True):
         return {"exit": 3}
     want = ascii_lower(case["name"])
@@ -974,11 +1038,15 @@ DEVICE_ID = "dev-1"
 DEVICE_SECRET = b"\x11" * 32
 INDEX_KEY = b"\x12" * 32
 INDEX_KID = "1d2e3f40"
-PROJECT_KEY = "github.com/agora-build/dialf"
-SCOPE_KEYS = {"global": (b"\x13" * 32, "2a3b4c5d"), "project": (b"\x14" * 32, "3c4d5e6f")}
-# The project's next scope key (a rotation's), granted in the reads' kid case.
-NEXT_PROJECT_KEY = (b"\x15" * 32, "4d5e6f70")
-MANIFEST_COUNTERS = {"global": 3, "project": 5}
+REPO_KEY = "github.com/agora-build/dialf"
+HOST_ID = DEVICE_ID
+PROJECT_ID = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+# The four scopes of the vectors, by kind.
+SCOPE_IDS = {"global": None, "host": HOST_ID, "project": PROJECT_ID, "repo": REPO_KEY}
+SCOPE_KEYS = {"global": (b"\x13" * 32, "2a3b4c5d"), "repo": (b"\x14" * 32, "3c4d5e6f")}
+# The repo's next scope key (a rotation's), granted in the reads' kid case.
+NEXT_REPO_KEY = (b"\x15" * 32, "4d5e6f70")
+MANIFEST_COUNTERS = {"global": 3, "repo": 5}
 DIR_COUNTER = 7
 
 # The committed device list a host reads signers from.
@@ -1014,12 +1082,12 @@ def build():
     members = members_model()
     device_pub = x25519_public(DEVICE_SECRET)
     context = {"account": ACCOUNT, "device_id": DEVICE_ID, "device_pub": device_pub}
-    scopes = {"global": scope_hmac(INDEX_KEY, None), "project": scope_hmac(INDEX_KEY, PROJECT_KEY)}
+    scopes = {"global": scope_hmac(INDEX_KEY, "global"), "repo": scope_hmac(INDEX_KEY, "repo", REPO_KEY)}
     rows_in = [
         ("global", "ANTHROPIC_API_KEY", 2, "sk-ant-test-global"),
         ("global", "OPENAI_API_KEY", 1, "sk-openai-test-global"),
-        ("project", "ANTHROPIC_API_KEY", 3, "sk-ant-test-dialf"),
-        ("project", "ANTHROPIC_BASE_URL", 1, "https://gateway.example.com/anthropic"),
+        ("repo", "ANTHROPIC_API_KEY", 3, "sk-ant-test-dialf"),
+        ("repo", "ANTHROPIC_BASE_URL", 1, "https://gateway.example.com/anthropic"),
     ]
 
     def make_row(i, scope, name, version, value, row_scope=None):
@@ -1055,14 +1123,14 @@ def build():
         }
 
     rows = [make_row(i, *r) for i, r in enumerate(rows_in)]
-    by_scope = {"global": [], "project": []}
+    by_scope = {"global": [], "repo": []}
     for r in rows:
         by_scope[r["scope"]].append(
             (bytes.fromhex(r["name_hmac"]), r["version"], bytes.fromhex(r["ct_hash"]))
         )
 
     manifests, manifest_bytes = [], {}
-    for scope in ("global", "project"):
+    for scope in ("global", "repo"):
         _, kid = SCOPE_KEYS[scope]
         statement = manifest_statement(
             ACCOUNT, SIGNER, scopes[scope], kid, MANIFEST_COUNTERS[scope], by_scope[scope]
@@ -1083,16 +1151,16 @@ def build():
             }
         )
 
-    def pins(project_kid=None, project_bytes=None, project_counter=None):
+    def pins(repo_kid=None, repo_bytes=None, repo_counter=None):
         out = []
-        for s in ("global", "project"):
+        for s in ("global", "repo"):
             kid = SCOPE_KEYS[s][1]
             counter = MANIFEST_COUNTERS[s]
             mbytes = manifest_bytes[s]
-            if s == "project":
-                kid = project_kid or kid
-                counter = project_counter or counter
-                mbytes = project_bytes or mbytes
+            if s == "repo":
+                kid = repo_kid or kid
+                counter = repo_counter or counter
+                mbytes = repo_bytes or mbytes
             out.append((scopes[s], counter, sha256(mbytes), kid))
         return out
 
@@ -1113,8 +1181,8 @@ def build():
     grants_in = [
         ("index", INDEX_KID, b"", INDEX_KEY, b"\xe1" * 32),
         ("scope", SCOPE_KEYS["global"][1], scopes["global"], SCOPE_KEYS["global"][0], b"\xe2" * 32),
-        ("scope", SCOPE_KEYS["project"][1], scopes["project"], SCOPE_KEYS["project"][0], b"\xe3" * 32),
-        ("scope", NEXT_PROJECT_KEY[1], scopes["project"], NEXT_PROJECT_KEY[0], b"\xe4" * 32),
+        ("scope", SCOPE_KEYS["repo"][1], scopes["repo"], SCOPE_KEYS["repo"][0], b"\xe3" * 32),
+        ("scope", NEXT_REPO_KEY[1], scopes["repo"], NEXT_REPO_KEY[0], b"\xe4" * 32),
     ]
     for kind, kid, scope, key, ikm_e in grants_in:
         info = grant_info(ACCOUNT, kind, DEVICE_ID, device_pub, kid, scope)
@@ -1166,10 +1234,10 @@ def build():
     remote_cases = []
     for url in remotes:
         key = project_key_of_remote(url)
-        assert key == PROJECT_KEY
+        assert key == REPO_KEY
         remote_cases.append(
-            {"remote": url, "label": remote_label(url), "project_key": key,
-             "scope_hmac": scope_hmac(INDEX_KEY, key).hex()}
+            {"remote": url, "label": remote_label(url), "repo_key": key,
+             "scope_hmac": scope_hmac(INDEX_KEY, "repo", key).hex()}
         )
 
     return {
@@ -1193,9 +1261,11 @@ def build():
             "device_x25519_secret": DEVICE_SECRET.hex(),
             "index_key": INDEX_KEY.hex(),
             "index_kid": INDEX_KID,
-            "project_key": PROJECT_KEY,
+            "repo_key": REPO_KEY,
+            "host_id": HOST_ID,
+            "project_id": PROJECT_ID,
             "scope_keys": {s: {"key": k.hex(), "kid": kid} for s, (k, kid) in SCOPE_KEYS.items()},
-            "next_project_scope_key": {"key": NEXT_PROJECT_KEY[0].hex(), "kid": NEXT_PROJECT_KEY[1]},
+            "next_repo_scope_key": {"key": NEXT_REPO_KEY[0].hex(), "kid": NEXT_REPO_KEY[1]},
             "counter_max": str(COUNTER_MAX),
             "device_list": [
                 {
@@ -1216,33 +1286,33 @@ def build():
             "device_pub": device_pub.hex(),
             "i_name": i_name(INDEX_KEY).hex(),
             "i_scope": i_scope(INDEX_KEY).hex(),
-            "scope_input_global": scope_input(None).hex(),
-            "scope_input_project": scope_input(PROJECT_KEY).hex(),
-            "scope_hmac_global": scopes["global"].hex(),
-            "scope_hmac_project": scopes["project"].hex(),
+            **{f"scope_input_{kind}": scope_input(kind, ident).hex() for kind, ident in SCOPE_IDS.items()},
+            **{f"scope_hmac_{kind}": scope_hmac(INDEX_KEY, kind, ident).hex() for kind, ident in SCOPE_IDS.items()},
         },
         "remotes": {
             "same_scope": remote_cases,
             "label_is_never_hashed": {
                 "label": "github.com/Agora-Build/DialF",
                 "scope_hmac_if_hashed": hmac256(
-                    i_scope(INDEX_KEY), enc(["project", "github.com/Agora-Build/DialF"])
+                    i_scope(INDEX_KEY), enc(["repo", "github.com/Agora-Build/DialF"])
                 ).hex(),
             },
             "no_scope": ["local:DialF", "local:scratch"],
         },
+        "scopes": build_scopes(),
+        "references": build_references(scopes),
         "names": {
             "valid": ["A", "OPENAI_API_KEY", "a.b-c_d", "9lives", "x" * 64],
             "invalid": ["", "_lead", ".env", "-x", "x" * 65, "has space", "café", "a/b", "a\nb"],
             "same_hmac": {
-                "scope": "project",
+                "scope": "repo",
                 "spellings": ["OpenAI_API_Key", "OPENAI_API_KEY", "openai_api_key"],
-                "name_hmac": name_hmac(INDEX_KEY, scopes["project"], "openai_api_key").hex(),
+                "name_hmac": name_hmac(INDEX_KEY, scopes["repo"], "openai_api_key").hex(),
             },
             "per_scope": {
                 "name": "OPENAI_API_KEY",
                 "global": name_hmac(INDEX_KEY, scopes["global"], "OPENAI_API_KEY").hex(),
-                "project": name_hmac(INDEX_KEY, scopes["project"], "OPENAI_API_KEY").hex(),
+                "repo": name_hmac(INDEX_KEY, scopes["repo"], "OPENAI_API_KEY").hex(),
             },
         },
         "rows": rows,
@@ -1259,6 +1329,120 @@ def build():
     }
 
 
+def build_scopes():
+    """credentials.md "Scopes and keys" and "Lookup": the ids a scope takes,
+    and the order a lookup reads them in."""
+    invalid = [
+        ("global", "x"),
+        ("host", None),
+        ("host", ""),
+        ("host", "has space"),
+        ("host", "h" * 129),
+        ("project", None),
+        ("project", REPO_KEY),
+        ("project", PROJECT_ID.upper()),
+        ("project", PROJECT_ID.replace("-4b8a-", "-1b8a-")),
+        ("repo", None),
+        ("repo", ""),
+        ("repo", "local:scratch"),
+        ("repo", "github.com/Agora-Build/DialF"),
+        ("Global", None),
+        ("account", "x"),
+    ]
+    for kind, ident in invalid:
+        assert not scope_ok(kind, ident), (kind, ident)
+    orders = [
+        {"repo": REPO_KEY, "project": PROJECT_ID, "host": HOST_ID},
+        {"repo": REPO_KEY, "project": None, "host": HOST_ID},
+        {"repo": None, "project": PROJECT_ID, "host": HOST_ID},
+        {"repo": "local:scratch", "project": None, "host": HOST_ID},
+        {"repo": REPO_KEY, "project": None, "host": None},
+        {"repo": None, "project": None, "host": None},
+    ]
+    for o in orders:
+        o["order"] = [
+            {"scope": kind, "id": o[kind]}
+            for kind in ("repo", "project", "host")
+            if o[kind] is not None and not (kind == "repo" and o[kind].startswith("local:"))
+        ] + [{"scope": "global"}]
+    return {
+        "invalid": [{"scope": kind} if ident is None else {"scope": kind, "id": ident} for kind, ident in invalid],
+        "order": orders,
+    }
+
+
+def build_references(scopes):
+    """credentials.md "The two kinds": a reference's kind, its refusals, and
+    `name_hmac` over the whole reference in ASCII lowercase."""
+    valid = [
+        "OPENAI_API_KEY",
+        "a.b-c_d",
+        "Agora:Astation dev",
+        "Agora:Playground",
+        "OpenRouter:work",
+        "Fish Audio:Demo page",
+        "open-router.ai:a:b",
+        "Agora:Caf\u00e9",
+        "Agora:\u58f0\u7f51",
+        "S" * 32 + ":" + "n" * 64,
+        "atem.names",
+        "Atem.Names",
+        "ATEM.NAMES",
+        "atem.names:x",
+    ]
+    invalid = [
+        "",
+        "has space",
+        "_lead",
+        "x" * 65,
+        ":name",
+        " Agora:x",
+        "Agora :x",
+        ".Agora:x",
+        "Caf\u00e9:x",
+        "S" * 33 + ":x",
+        "Agora:",
+        "Agora: x",
+        "Agora:x ",
+        "Agora:a\nb",
+        "Agora:a\u200bb",
+        "Agora:Cafe\u0301",
+        "Agora:" + "n" * 65,
+    ]
+    valid_cases = []
+    for ref in valid:
+        kind = reference(ref)
+        case = {"ref": ref, "kind": kind, "lower": ascii_lower(ref),
+                "name_hmac": name_hmac(INDEX_KEY, scopes["repo"], ref).hex()}
+        if kind == "connection":
+            case["service"] = ref.split(":", 1)[0]
+        valid_cases.append(case)
+    invalid_cases = []
+    for ref in invalid:
+        try:
+            reference(ref)
+        except Refused as r:
+            assert r.cls == "malformed"
+            invalid_cases.append({"ref": ref, "reason": r.reason})
+        else:
+            raise AssertionError(f"{ref!r} is a reference")
+    spellings = ["Agora:Astation dev", "AGORA:Astation dev", "agora:Astation dev"]
+    hmacs = {name_hmac(INDEX_KEY, scopes["repo"], x) for x in spellings}
+    assert len(hmacs) == 1
+    # Only ASCII letters fold: another case of a non-ASCII letter is another name.
+    assert name_hmac(INDEX_KEY, scopes["repo"], "Agora:CAF\u00c9") != name_hmac(INDEX_KEY, scopes["repo"], "Agora:CAF\u00e9")
+    return {
+        "valid": valid_cases,
+        "invalid": invalid_cases,
+        "same_hmac": {"scope": "repo", "spellings": spellings, "name_hmac": hmacs.pop().hex()},
+        "not_the_same": {
+            "scope": "repo",
+            "refs": ["Agora:CAF\u00c9", "Agora:CAF\u00e9"],
+            "name_hmacs": [name_hmac(INDEX_KEY, scopes["repo"], x).hex() for x in ("Agora:CAF\u00c9", "Agora:CAF\u00e9")],
+        },
+    }
+
+
 def flip_s(signature):
     """The same signature with high S (n - s): valid ECDSA, refused by atem."""
     s = int.from_bytes(signature[32:], "big")
@@ -1269,9 +1453,9 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     """Single statements a reader must refuse. Each is signed, so only the
     rule refuses it; its class and effect are derived by the reader above."""
     out, at_cap = [], []
-    p_scope = scopes["project"]
-    p_kid = SCOPE_KEYS["project"][1]
-    entries = sorted(by_scope["project"], key=lambda e: e[0])
+    p_scope = scopes["repo"]
+    p_kid = SCOPE_KEYS["repo"][1]
+    entries = sorted(by_scope["repo"], key=lambda e: e[0])
     row = rows[2]
     rv = {
         "nh": bytes.fromhex(row["name_hmac"]),
@@ -1304,7 +1488,7 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
         f.update(over)
         return [f["label"], f["account"], f["signer"], f["scope"], f["kid"], f["nh"], f["ver"], f["ct"], f["nct"]]
 
-    def manifest(fields_after, counter=MANIFEST_COUNTERS["project"]):
+    def manifest(fields_after, counter=MANIFEST_COUNTERS["repo"]):
         return enc(["atem-cred-manifest-v1", ACCOUNT, SIGNER, p_scope, p_kid, u64(counter)] + fields_after)
 
     def directory(entries_raw, counter=DIR_COUNTER, index_kid=INDEX_KID):
@@ -1312,7 +1496,7 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
 
     def grant(kind="scope", kid=p_kid, scope=p_scope, dir_counter=DIR_COUNTER, device_id=DEVICE_ID,
               dpub=None, signer=SIGNER, extra=None):
-        sealed = grant_bytes[SCOPE_KEYS["project"][1]][1]
+        sealed = grant_bytes[SCOPE_KEYS["repo"][1]][1]
         fields = ["atem-cred-grant-v1", ACCOUNT, signer, kind, device_id, dpub or device_pub, kid, scope,
                   u64(dir_counter), sealed]
         return enc(fields + (extra or []))
@@ -1443,15 +1627,15 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
 
 
 def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants):
-    """Whole reads of the project's ANTHROPIC_API_KEY: this read's grants
+    """Whole reads of the repo's ANTHROPIC_API_KEY: this read's grants
     (indexes into `grants`), the floor, the directory (and, once, the
-    directory fetched again), the project's manifest and the row; each case
+    directory fetched again), the repo's manifest and the row; each case
     breaks one rule or shows one path. The outcome is derived by
     `read_model`."""
     row = rows[2]
-    p_scope = scopes["project"]
-    p_kid = SCOPE_KEYS["project"][1]
-    entries = by_scope["project"]
+    p_scope = scopes["repo"]
+    p_kid = SCOPE_KEYS["repo"][1]
+    entries = by_scope["repo"]
     valid_grants = [0, 1, 2]
     with_next_kid = [0, 1, 2, 3]
 
@@ -1464,22 +1648,22 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
         "floor": {"counter": 0, "hash": None},
         "grant_refs": valid_grants,
         "directory": signed(directory),
-        "manifest": signed(manifest_bytes["project"]),
+        "manifest": signed(manifest_bytes["repo"]),
         "row": {"statement": row["statement"], "signature": row["signature"]},
         "value_c1": row["value_c1"],
         "name_c1": row["name_c1"],
     }
     h7 = sha256(directory).hex()
-    other_dir = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_counter=4))
+    other_dir = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(repo_counter=4))
     m4 = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 4, entries)
     m6 = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 6, entries)
     d8 = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER + 1, INDEX_KID,
-                             pins(project_counter=6, project_bytes=m6))
+                             pins(repo_counter=6, repo_bytes=m6))
     m_fewer = manifest_statement(ACCOUNT, SIGNER, p_scope, p_kid, 5, entries[:1])
-    d_kid = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(project_kid=NEXT_PROJECT_KEY[1]))
-    other_scope = scope_hmac(INDEX_KEY, "github.com/agora-build/other")
+    d_kid = directory_statement(ACCOUNT, SIGNER, DIR_COUNTER, INDEX_KID, pins(repo_kid=NEXT_REPO_KEY[1]))
+    other_scope = scope_hmac(INDEX_KEY, "repo", "github.com/agora-build/other")
     m_other = manifest_statement(ACCOUNT, SIGNER, other_scope, p_kid, 5, entries)
-    key, kid = SCOPE_KEYS["project"]
+    key, kid = SCOPE_KEYS["repo"]
     nh = bytes.fromhex(row["name_hmac"])
     old_v = c1(kid, key, b"\xc0" * 24, b"sk-ant-test-dialf-old", value_aad(ACCOUNT, p_scope, kid, nh, 2))
     old_n = c1(kid, key, b"\xc1" * 24, b"ANTHROPIC_API_KEY", name_aad(ACCOUNT, p_scope, kid, nh, 2))
@@ -1532,7 +1716,7 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
 def build_floor(scopes, pins, directory):
     """A host's floor through grants and directories, step by step."""
     d7 = directory
-    d7b = directory_statement(ACCOUNT, SIGNER, 7, INDEX_KID, pins(project_counter=4))
+    d7b = directory_statement(ACCOUNT, SIGNER, 7, INDEX_KID, pins(repo_counter=4))
     d8 = directory_statement(ACCOUNT, SIGNER, 8, INDEX_KID, pins())
     d9 = directory_statement(ACCOUNT, SIGNER, 9, INDEX_KID, pins())
     steps_in = [
@@ -1557,11 +1741,11 @@ def build_floor(scopes, pins, directory):
     return {"start": {"counter": 0, "hash": None}, "steps": steps}
 
 
-def scenario(title, project, project_scope, global_scope, **extra):
+def scenario(title, repo, repo_scope, global_scope, **extra):
     return {
         "case": title,
-        "project": project,
-        "scopes": {"project": project_scope, "global": global_scope},
+        "repo": repo,
+        "scopes": {"repo": repo_scope, "global": global_scope},
         **extra,
     }
 
@@ -1582,23 +1766,23 @@ URL = "https://gateway.example.com/anthropic"
 
 
 def build_resolve_cases():
-    P = PROJECT_KEY
+    P = REPO_KEY
     none = S(in_directory=False)
     cases = [
-        scenario("project key and base URL", P, S(entries={**KEY_P, "ANTHROPIC_BASE_URL": URL}), S(entries=KEY_G)),
-        scenario("a project base URL without a key: no_key, never the global key", P,
+        scenario("repo key and base URL", P, S(entries={**KEY_P, "ANTHROPIC_BASE_URL": URL}), S(entries=KEY_G)),
+        scenario("a repo base URL without a key: no_key, never the global key", P,
                  S(entries={"ANTHROPIC_BASE_URL": URL}), S(entries=KEY_G)),
         scenario("global auth token with its own base URL", P, S(entries={"OPENAI_API_KEY": "sk-o"}),
                  S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-global", "ANTHROPIC_BASE_URL": URL})),
-        scenario("project scope not granted: no fallback", P, S(grant="none", entries=KEY_P), S(entries=KEY_G)),
-        scenario("project scope granted at an old kid only", P, S(grant="old", entries=KEY_P), S(entries=KEY_G)),
-        scenario("project manifest not served", P, S(entries=KEY_P, manifest_served=False), S(entries=KEY_G)),
-        scenario("project row not served", P, S(entries=KEY_P, rows_served=False), S(entries=KEY_G)),
-        scenario("project has no scope: global", P, none, S(entries=KEY_G)),
-        scenario("a local: key has no project scope", "local:scratch", S(entries=KEY_P),
+        scenario("repo scope not granted: no fallback", P, S(grant="none", entries=KEY_P), S(entries=KEY_G)),
+        scenario("repo scope granted at an old kid only", P, S(grant="old", entries=KEY_P), S(entries=KEY_G)),
+        scenario("repo manifest not served", P, S(entries=KEY_P, manifest_served=False), S(entries=KEY_G)),
+        scenario("repo row not served", P, S(entries=KEY_P, rows_served=False), S(entries=KEY_G)),
+        scenario("repo has no scope: global", P, none, S(entries=KEY_G)),
+        scenario("a local: key has no repo scope", "local:scratch", S(entries=KEY_P),
                  S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-global"})),
-        scenario("no project at all", None, S(entries=KEY_P), S(entries=KEY_G)),
-        scenario("auth token in the project scope", P, S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-dialf"}),
+        scenario("no repo at all", None, S(entries=KEY_P), S(entries=KEY_G)),
+        scenario("auth token in the repo scope", P, S(entries={"ANTHROPIC_AUTH_TOKEN": "tok-dialf"}),
                  S(entries=KEY_G)),
         scenario("both kinds in one scope", P,
                  S(entries={**KEY_P, "ANTHROPIC_AUTH_TOKEN": "tok-dialf"}), S(entries=KEY_G)),
@@ -1664,11 +1848,11 @@ OURL = "https://gateway.example.com/openai/v1"
 
 
 def build_openai_cases():
-    P = PROJECT_KEY
+    P = REPO_KEY
     none = S(in_directory=False)
     cases = [
-        scenario("project key and base URL", P, S(entries={**OKEY_P, "OPENAI_BASE_URL": OURL}), S(entries=OKEY_G)),
-        scenario("a project base URL without a key: no_key, never the global key", P,
+        scenario("repo key and base URL", P, S(entries={**OKEY_P, "OPENAI_BASE_URL": OURL}), S(entries=OKEY_G)),
+        scenario("a repo base URL without a key: no_key, never the global key", P,
                  S(entries={"OPENAI_BASE_URL": OURL}), S(entries=OKEY_G)),
         scenario("an Anthropic key alone is passed over: the global OpenAI key", P, S(entries=KEY_P),
                  S(entries=OKEY_G)),
@@ -1676,10 +1860,10 @@ def build_openai_cases():
                  S(entries={**OKEY_G, "OPENAI_BASE_URL": OURL})),
         scenario("an Anthropic and an OpenAI key in one scope", P, S(entries={**KEY_P, **OKEY_P}),
                  S(entries=OKEY_G)),
-        scenario("project scope not granted: no fallback", P, S(grant="none", entries=OKEY_P), S(entries=OKEY_G)),
-        scenario("project manifest not served", P, S(entries=OKEY_P, manifest_served=False), S(entries=OKEY_G)),
-        scenario("project row not served", P, S(entries=OKEY_P, rows_served=False), S(entries=OKEY_G)),
-        scenario("a local: key has no project scope", "local:scratch", S(entries=OKEY_P), S(entries=OKEY_G)),
+        scenario("repo scope not granted: no fallback", P, S(grant="none", entries=OKEY_P), S(entries=OKEY_G)),
+        scenario("repo manifest not served", P, S(entries=OKEY_P, manifest_served=False), S(entries=OKEY_G)),
+        scenario("repo row not served", P, S(entries=OKEY_P, rows_served=False), S(entries=OKEY_G)),
+        scenario("a local: key has no repo scope", "local:scratch", S(entries=OKEY_P), S(entries=OKEY_G)),
         scenario("a key with a space", P, S(entries={"OPENAI_API_KEY": "sk-openai test"}), S(entries=OKEY_G)),
         scenario("a key of 4,097 bytes", P, S(entries={"OPENAI_API_KEY": "k" * 4097}), S(entries=OKEY_G)),
         scenario("a base URL over http", P,
@@ -1699,22 +1883,22 @@ def build_openai_cases():
 
 
 def build_get_cases():
-    P = PROJECT_KEY
+    P = REPO_KEY
     none = S(in_directory=False)
     o = {"OPENAI_API_KEY": "sk-o"}
     cases = [
-        scenario("found in the project scope", P, S(entries=o), S(entries=o), name="OPENAI_API_KEY"),
-        scenario("not in the project's manifest: global", P, S(entries={"OTHER": "x"}), S(entries=o),
+        scenario("found in the repo scope", P, S(entries=o), S(entries=o), name="OPENAI_API_KEY"),
+        scenario("not in the repo's manifest: global", P, S(entries={"OTHER": "x"}), S(entries=o),
                  name="openai_api_key"),
-        scenario("project scope not granted: exit 3, no fallback", P, S(grant="none"), S(entries=o),
+        scenario("repo scope not granted: exit 3, no fallback", P, S(grant="none"), S(entries=o),
                  name="OPENAI_API_KEY"),
-        scenario("project scope granted at an old kid only: exit 3", P, S(grant="old", entries=o), S(entries=o),
+        scenario("repo scope granted at an old kid only: exit 3", P, S(grant="old", entries=o), S(entries=o),
                  name="OPENAI_API_KEY"),
-        scenario("project manifest not served: exit 1, no fallback", P, S(entries=o, manifest_served=False),
+        scenario("repo manifest not served: exit 1, no fallback", P, S(entries=o, manifest_served=False),
                  S(entries=o), name="OPENAI_API_KEY"),
         scenario("listed name whose row isn't served: exit 1, no fallback", P, S(entries=o, rows_served=False),
                  S(entries=o), name="OPENAI_API_KEY"),
-        scenario("project has no scope: global", P, none, S(entries=o), name="OPENAI_API_KEY"),
+        scenario("repo has no scope: global", P, none, S(entries=o), name="OPENAI_API_KEY"),
         scenario("found nowhere", P, S(entries={"OTHER": "x"}), S(entries={"OTHER": "x"}), name="OPENAI_API_KEY"),
         scenario("a local: key reads global only", "local:scratch", S(entries=o), S(), name="OPENAI_API_KEY"),
         scenario("global exists but isn't granted", P, S(entries={"OTHER": "x"}), S(grant="none", entries=o),

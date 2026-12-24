@@ -10,7 +10,8 @@
 //! XChaCha20-Poly1305 under the scope key `kid` names, a random 24-byte
 //! nonce, RFC 4648 standard base64 with padding (as `e1.`); the payload is
 //! at least 24 + 1 + 16 bytes. A value's plaintext is 1 to 65,536 bytes of
-//! UTF-8 with no NUL; a display name's is the name in its own spelling. The
+//! UTF-8 with no NUL; a display name's is the row's reference in its own
+//! spelling. The
 //! display name's associated data binds what the value's binds under its
 //! own label, so neither ciphertext can be read as the other or moved to
 //! another row, version or key. `ct_hash` is SHA-256 of a `c1.` text's
@@ -23,7 +24,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
-use super::names::{MAX_VALUE_BYTES, name_ok, value_ok};
+use super::names::{MAX_VALUE_BYTES, Reference, value_ok};
 use super::statements::kid_ok;
 use super::{CredResult, Refusal};
 use crate::domain::{CRED_NAME, CRED_VALUE};
@@ -54,7 +55,7 @@ impl CredText {
     fn plaintext_ok(self, text: &str) -> bool {
         match self {
             CredText::Value => value_ok(text),
-            CredText::DisplayName => name_ok(text),
+            CredText::DisplayName => Reference::parse(text).is_ok(),
         }
     }
 }
@@ -171,7 +172,7 @@ pub fn ct_hash(text: &str) -> Hash32 {
 /// the scope key `kid` names, with a fresh random nonce. Refused
 /// (`malformed`): a binding outside its rules (an empty account, a kid that
 /// isn't 8 lowercase hex characters, version 0) or a plaintext outside its
-/// rule (a value of 1 to 65,536 bytes with no NUL, a name of the name rule).
+/// rule (a value of 1 to 65,536 bytes with no NUL, a reference).
 pub fn seal(
     kind: CredText,
     scope_key: &[u8; 32],
@@ -208,7 +209,7 @@ fn seal_nonce(
     if !kind.plaintext_ok(plaintext) {
         return Err(Refusal::malformed(match kind {
             CredText::Value => "a value is 1 to 65,536 bytes of UTF-8 with no NUL",
-            CredText::DisplayName => "a display name is outside the name rule",
+            CredText::DisplayName => "a display name is outside the reference rule",
         }));
     }
     let aad = binding.associated_data(kind);
@@ -262,7 +263,7 @@ pub fn open(
     if !kind.plaintext_ok(text) {
         return Err(Refusal::mismatch(match kind {
             CredText::Value => "the c1. text opens to a value outside the value rule",
-            CredText::DisplayName => "the c1. text opens to a name outside the name rule",
+            CredText::DisplayName => "the c1. text opens to a name outside the reference rule",
         }));
     }
     Ok(Zeroizing::new(text.to_owned()))
@@ -367,7 +368,7 @@ mod tests {
             open(CredText::DisplayName, &key, &b, &forged)
                 .unwrap_err()
                 .reason,
-            "the c1. text opens to a name outside the name rule"
+            "the c1. text opens to a name outside the reference rule"
         );
     }
 

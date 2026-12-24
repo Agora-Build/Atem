@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 
 use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
+use atem_client::credentials::names::Reference;
 use atem_client::credentials::read::{ReadInput, Signed, check_read};
 use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
@@ -318,10 +319,23 @@ fn index_keys(v: &Value) -> IndexKeys {
     IndexKeys::derive(&unhex32(s(&v["inputs"]["index_key"])))
 }
 
+/// The scope a vector names by its kind: the inputs' id for it.
+fn scope_of(v: &Value, kind: &str) -> Scope {
+    let id = match kind {
+        "global" => None,
+        "host" => Some(s(&v["inputs"]["host_id"])),
+        "project" => Some(s(&v["inputs"]["project_id"])),
+        "repo" => Some(s(&v["inputs"]["repo_key"])),
+        other => panic!("no such scope: {other}"),
+    };
+    Scope::of(kind, id).unwrap()
+}
+
+/// `(global, repo)`: the two scopes the vectors' rows are in.
 fn scope_hmacs(v: &Value) -> (Hash32, Hash32) {
     (
         h(&v["derived"]["scope_hmac_global"]),
-        h(&v["derived"]["scope_hmac_project"]),
+        h(&v["derived"]["scope_hmac_repo"]),
     )
 }
 
@@ -341,17 +355,20 @@ fn derived_values() {
     let idx = index_keys(&v);
     assert_eq!(hex(idx.i_name()), s(&d["i_name"]));
     assert_eq!(hex(idx.i_scope()), s(&d["i_scope"]));
-    let project = Scope::project(s(&v["inputs"]["project_key"])).unwrap();
-    assert_eq!(hex(&Scope::Global.input()), s(&d["scope_input_global"]));
-    assert_eq!(hex(&project.input()), s(&d["scope_input_project"]));
-    assert_eq!(
-        idx.scope_hmac(&Scope::Global).to_hex(),
-        s(&d["scope_hmac_global"])
-    );
-    assert_eq!(
-        idx.scope_hmac(&project).to_hex(),
-        s(&d["scope_hmac_project"])
-    );
+    for kind in ["global", "host", "project", "repo"] {
+        let scope = scope_of(&v, kind);
+        assert_eq!(scope.kind(), kind);
+        assert_eq!(
+            hex(&scope.input()),
+            s(&d[format!("scope_input_{kind}")]),
+            "{kind}"
+        );
+        assert_eq!(
+            idx.scope_hmac(&scope).to_hex(),
+            s(&d[format!("scope_hmac_{kind}")]),
+            "{kind}"
+        );
+    }
     assert_eq!(
         u(&json!(
             s(&v["inputs"]["counter_max"]).parse::<u64>().unwrap()
@@ -373,28 +390,114 @@ fn remotes_normalize_to_one_scope_and_a_label_is_never_the_key() {
             "{remote}"
         );
         let key = project_key_of_remote(remote).unwrap();
-        assert_eq!(key, s(&c["project_key"]));
+        assert_eq!(key, s(&c["repo_key"]));
         assert_eq!(
-            idx.scope_hmac(&Scope::project(&key).unwrap()).to_hex(),
+            idx.scope_hmac(&Scope::repo(&key).unwrap()).to_hex(),
             s(&c["scope_hmac"])
         );
     }
-    // The label isn't a project key: no scope is made over it, and its hmac
+    // The label isn't a repo key: no scope is made over it, and its hmac
     // (computed here by hand) is another one.
     let label = s(&r["label_is_never_hashed"]["label"]);
-    assert_eq!(Scope::project(label).unwrap_err().code(), "malformed");
+    assert_eq!(Scope::repo(label).unwrap_err().code(), "malformed");
     let mut mac = Hmac::<Sha256>::new_from_slice(idx.i_scope()).unwrap();
-    mac.update(&atem_client::encoding::enc(&[b"project", label.as_bytes()]));
+    mac.update(&atem_client::encoding::enc(&[b"repo", label.as_bytes()]));
     let by_hand = hex(&mac.finalize().into_bytes());
     assert_eq!(
         by_hand,
         s(&r["label_is_never_hashed"]["scope_hmac_if_hashed"])
     );
-    assert_ne!(by_hand, s(&v["derived"]["scope_hmac_project"]));
+    assert_ne!(by_hand, s(&v["derived"]["scope_hmac_repo"]));
     for key in r["no_scope"].as_array().unwrap() {
-        assert_eq!(Scope::project(s(key)).unwrap_err().code(), "malformed");
-        assert_eq!(Scope::read_order(Some(s(key))).unwrap(), [Scope::Global]);
+        assert_eq!(Scope::repo(s(key)).unwrap_err().code(), "malformed");
+        assert_eq!(
+            Scope::read_order(Some(s(key)), None, None).unwrap(),
+            [Scope::Global]
+        );
     }
+}
+
+fn scope_json(scope: &Scope) -> Value {
+    match scope.id() {
+        None => json!({"scope": scope.kind()}),
+        Some(id) => json!({"scope": scope.kind(), "id": id}),
+    }
+}
+
+#[test]
+fn scopes_take_their_own_ids_and_a_lookup_its_order() {
+    let v = vectors();
+    let invalid = v["scopes"]["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 15);
+    for c in invalid {
+        let r = Scope::of(s(&c["scope"]), c["id"].as_str()).unwrap_err();
+        assert_eq!(r.code(), "malformed", "{c}");
+    }
+    let orders = v["scopes"]["order"].as_array().unwrap();
+    assert_eq!(orders.len(), 6);
+    for c in orders {
+        let order = Scope::read_order(
+            c["repo"].as_str(),
+            c["project"].as_str(),
+            c["host"].as_str(),
+        )
+        .unwrap();
+        let got: Vec<Value> = order.iter().map(scope_json).collect();
+        assert_eq!(Value::Array(got), c["order"], "{c}");
+    }
+}
+
+#[test]
+fn references() {
+    let v = vectors();
+    let idx = index_keys(&v);
+    let (_, repo) = scope_hmacs(&v);
+    let r = &v["references"];
+    let valid = r["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 14);
+    for c in valid {
+        let reference = Reference::parse(s(&c["ref"])).unwrap();
+        assert_eq!(reference.kind().as_str(), s(&c["kind"]), "{c}");
+        assert_eq!(reference.as_str(), s(&c["ref"]));
+        assert_eq!(reference.key(), s(&c["lower"]), "{c}");
+        assert_eq!(reference.service(), c["service"].as_str(), "{c}");
+        assert_eq!(
+            idx.name_hmac(&repo, s(&c["ref"])).unwrap().to_hex(),
+            s(&c["name_hmac"]),
+            "{c}"
+        );
+    }
+    let invalid = r["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 17);
+    for c in invalid {
+        let refused = Reference::parse(s(&c["ref"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        assert_eq!(
+            idx.name_hmac(&repo, s(&c["ref"])).unwrap_err().reason,
+            s(&c["reason"])
+        );
+    }
+    assert_eq!(s(&r["same_hmac"]["scope"]), "repo");
+    for spelling in r["same_hmac"]["spellings"].as_array().unwrap() {
+        assert_eq!(
+            idx.name_hmac(&repo, s(spelling)).unwrap().to_hex(),
+            s(&r["same_hmac"]["name_hmac"])
+        );
+    }
+    let other = &r["not_the_same"];
+    for (reference, hmac) in other["refs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(other["name_hmacs"].as_array().unwrap())
+    {
+        assert_eq!(
+            idx.name_hmac(&repo, s(reference)).unwrap().to_hex(),
+            s(hmac)
+        );
+    }
+    assert_ne!(other["name_hmacs"][0], other["name_hmacs"][1]);
 }
 
 #[test]
@@ -408,11 +511,11 @@ fn names() {
         assert!(!names::name_ok(s(name)), "{name}");
     }
     let idx = index_keys(&v);
-    let (global, project) = scope_hmacs(&v);
-    assert_eq!(s(&n["same_hmac"]["scope"]), "project");
+    let (global, repo) = scope_hmacs(&v);
+    assert_eq!(s(&n["same_hmac"]["scope"]), "repo");
     for spelling in n["same_hmac"]["spellings"].as_array().unwrap() {
         assert_eq!(
-            idx.name_hmac(&project, s(spelling)).unwrap().to_hex(),
+            idx.name_hmac(&repo, s(spelling)).unwrap().to_hex(),
             s(&n["same_hmac"]["name_hmac"])
         );
     }
@@ -422,8 +525,8 @@ fn names() {
         s(&n["per_scope"]["global"])
     );
     assert_eq!(
-        idx.name_hmac(&project, name).unwrap().to_hex(),
-        s(&n["per_scope"]["project"])
+        idx.name_hmac(&repo, name).unwrap().to_hex(),
+        s(&n["per_scope"]["repo"])
     );
 }
 
@@ -449,13 +552,13 @@ fn rows_reproduce_byte_for_byte() {
     let v = vectors();
     let list = device_list();
     let idx = index_keys(&v);
-    let (global, project) = scope_hmacs(&v);
+    let (global, repo) = scope_hmacs(&v);
     let account = s(&v["inputs"]["account"]);
     let rows = v["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 4);
     for r in rows {
         let scope = s(&r["scope"]);
-        let scope_hmac = if scope == "global" { global } else { project };
+        let scope_hmac = if scope == "global" { global } else { repo };
         let (key, kid) = scope_key(&v, scope);
         let name_hmac = idx.name_hmac(&scope_hmac, s(&r["name"])).unwrap();
         assert_eq!(name_hmac.to_hex(), s(&r["name_hmac"]));
@@ -560,12 +663,12 @@ fn manifest_of(v: &Value, m: &Value, scope_hmac: Hash32) -> Manifest {
 fn manifests_and_the_directory_reproduce_byte_for_byte() {
     let v = vectors();
     let list = device_list();
-    let (global, project) = scope_hmacs(&v);
+    let (global, repo) = scope_hmacs(&v);
     for m in v["manifests"].as_array().unwrap() {
         let scope_hmac = if s(&m["scope"]) == "global" {
             global
         } else {
-            project
+            repo
         };
         let manifest = manifest_of(&v, m, scope_hmac);
         assert_eq!(hex(&manifest.encode()), s(&m["statement"]));
@@ -631,7 +734,7 @@ fn manifests_and_the_directory_reproduce_byte_for_byte() {
         let scope_hmac = if s(&m["scope"]) == "global" {
             global
         } else {
-            project
+            repo
         };
         let pin = directory.pin(&scope_hmac).unwrap();
         assert_eq!(pin.manifest_counter, u(&m["counter"]));
@@ -1169,7 +1272,7 @@ fn reads_beyond_the_vectors() {
     );
 
     let other_scope =
-        index_keys(&v).scope_hmac(&Scope::project("github.com/agora-build/other").unwrap());
+        index_keys(&v).scope_hmac(&Scope::repo("github.com/agora-build/other").unwrap());
     let out = run(
         &fresh,
         None,
@@ -1183,7 +1286,7 @@ fn reads_beyond_the_vectors() {
         "the scope isn't in the directory"
     );
 
-    // The project's display name sealed under the global kid: its text
+    // The repo row's display name sealed under the global kid: its text
     // names another kid than the row's.
     let global_name_c1 = s(&v["rows"][0]["name_c1"]);
     let out = run(
