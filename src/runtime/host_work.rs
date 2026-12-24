@@ -1256,10 +1256,13 @@ impl WorkRecord {
     }
 
     /// Drops what the task carried (`Store::drop_payloads`): its prompt,
-    /// its context's text, its mark, and the copy of a reply its result is
-    /// (a local task's). Every id, digest, state and detail stays, the attachment
-    /// descriptors too, and a resolution's explicit result
-    /// (`work_resolve`), which `work_query` answers whole.
+    /// its context's text, its mark, and the copy of a reply a result
+    /// delivery's result is. Every id, digest, state and detail stays, the
+    /// attachment descriptors too, a resolution's explicit result
+    /// (`work_resolve`), which `work_query` answers whole, and the snapshot
+    /// naming the task's own reply (`ContextSnapshot::naming_reply`: ids and
+    /// a digest, nobody's text), without which a reader refuses the
+    /// completed status (`WorkStatus::valid`).
     fn drop_payload(&mut self) {
         self.task.prompt.clear();
         drop_context(&mut self.task.context);
@@ -1268,11 +1271,12 @@ impl WorkRecord {
         if let Some(message) = self.message.as_mut() {
             message.mark = None;
         }
+        let task_id = &self.task.task_id;
         if let Some(result) = self
             .status
             .result
             .as_mut()
-            .filter(|r| r.kind == ContextKind::Result)
+            .filter(|r| r.kind == ContextKind::Result && !r.names_reply_of(task_id))
         {
             result.text.clear();
         }
@@ -3725,6 +3729,43 @@ mod tests {
         let back: WorkRecord =
             serde_json::from_str(&serde_json::to_string(&known).unwrap()).unwrap();
         assert_eq!(back.user_message_id.as_deref(), Some("u-1"));
+    }
+
+    /// A task completed at its turn's end still reads once its payloads
+    /// went (`WorkStatus::valid`): the snapshot naming its own reply stays
+    /// whole, with a reply or without one. A result delivery's result, a
+    /// copy of the reply it carried, loses its text and keeps its digest.
+    #[test]
+    fn a_dropped_task_keeps_the_snapshot_naming_its_reply() {
+        for reply in [Some(digest(b"the answer")), None] {
+            let mut record = task();
+            record.status.state = WorkState::Completed;
+            record.status.result = Some(ContextSnapshot::naming_reply(
+                &record.task.task_id,
+                reply.as_deref(),
+            ));
+            let before = record.status.clone();
+            record.drop_payload();
+            assert_eq!(record.task.prompt, "");
+            assert_eq!(record.status, before);
+            assert!(record.status.valid());
+        }
+        let mut delivery = task();
+        delivery.status.state = WorkState::Completed;
+        let text = "another task's reply";
+        delivery.status.result = Some(ContextSnapshot {
+            kind: ContextKind::Result,
+            id: "result:another".into(),
+            version: 1,
+            digest: digest(text.as_bytes()),
+            text: text.into(),
+        });
+        delivery.drop_payload();
+        let result = delivery.status.result.unwrap();
+        assert_eq!(
+            (result.text.as_str(), result.digest),
+            ("", digest(text.as_bytes()))
+        );
     }
 
     /// designs/task-results.md §1.8: `complete_task` writes the task
