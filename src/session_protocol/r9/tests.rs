@@ -4706,8 +4706,65 @@ mod delegated_work_ops {
     /// (`enable_host_work_stops`: its store recovered, no
     /// receipt-database fault). So is `work_cancel` (the ruling of
     /// 2026-12-18, Atem's reading for Astation's agreement). Nothing else
-    /// is taken (`work_resolve`, `alert_list`, `work_complete`,
-    /// `work_query` stay `busy`), and no welcome lists more.
+    /// is taken (`work_resolve`, `alert_list`, `work_query` stay `busy`),
+    /// and no welcome lists more.
+    /// Nobody completes a task from the sender's side
+    /// (designs/messages-and-tasks.md §8): `work_complete` is an op this
+    /// host doesn't know. A well-formed one (the shared core still reads
+    /// it) on a channel is answered `invalid_request`, as any unknown op,
+    /// with hosting on, paused with the stops served, or off, and nothing
+    /// is queued for the runtime.
+    #[test]
+    fn work_complete_is_an_unknown_op() {
+        let mut rig = Rig::new();
+        rig.engine.enable_host_work(true);
+        rig.link_up();
+        rig.connect("ch-phone", phone());
+        let w = welcome(&mut rig, "ch-phone");
+        let text = "done";
+        let plain = json!({"type": "session", "data": {
+            "v": 1, "id": ID, "op": "work_complete",
+            "host": {
+                "account_id": w.account_id,
+                "atem_device_id": w.atem_device_id,
+                "host_trust_gen": w.host_trust_gen,
+            },
+            "task_id": TASK,
+            "result": {"kind": "memory", "id": "mem_done", "version": 1,
+                "digest": atem_client::session::host_work::digest(text.as_bytes()),
+                "text": text},
+        }})
+        .to_string()
+        .into_bytes();
+        assert!(matches!(
+            atem_client::session::host_work::Request::decode(&plain),
+            Ok(atem_client::session::host_work::Request::Complete { .. })
+        ));
+        for (hosting, stops) in [(true, false), (false, true), (false, false)] {
+            rig.engine.enable_host_work(hosting);
+            rig.engine.enable_host_work_stops(stops);
+            let (att, authority) = match &rig.engine.chans["ch-phone"].phase {
+                Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
+                _ => panic!("open"),
+            };
+            rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
+            rig.pump();
+            let events = rig.events("ch-phone");
+            assert_eq!(events.len(), 1, "{events:?}");
+            let CEvent::Error(e) = &events[0] else {
+                panic!("an error: {events:?}");
+            };
+            assert_eq!(
+                e.code, "invalid_request",
+                "hosting {hosting}, stops {stops}"
+            );
+            assert!(
+                rig.engine.take_host_work().is_empty(),
+                "nothing queued for the runtime"
+            );
+        }
+    }
+
     #[test]
     fn work_interrupt_is_taken_while_hosting_is_paused() {
         let take = |rig: &mut Rig, handle: &str, op: &str| {
@@ -4767,16 +4824,14 @@ mod delegated_work_ops {
                 "{op}"
             );
         }
-        // Every other host-work request `busy`, `work_complete` included.
+        // Every other host-work request `busy`.
         let disabled = || {
             (
                 "busy".to_string(),
                 Some("agent hosting is disabled or busy".to_string()),
             )
         };
-        for op in ["work_complete", "work_query"] {
-            assert_eq!(refusal(&mut rig, "ch-phone", op), disabled(), "{op}");
-        }
+        assert_eq!(refusal(&mut rig, "ch-phone", "work_query"), disabled());
         assert!(rig.engine.take_host_work().is_empty());
         // A new channel's welcome lists no host-work feature meanwhile.
         rig.advance(1000);

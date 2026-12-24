@@ -112,7 +112,6 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
         message_id: uuid::Uuid::new_v4().to_string(),
         mark: None,
     });
-    assert!(!r.is_task());
     store.save_work(&r).unwrap();
     id
 }

@@ -120,11 +120,6 @@ pub enum ClientMsg {
     MessageReply {
         request: super::collab::ReplyRequest,
     },
-    /// The sending agent (or, outside any session, the owner) completes a
-    /// local task. → `message_completed`
-    MessageComplete {
-        task_id: String,
-    },
     MessageStatus {
         message_id: Option<String>,
     },
@@ -293,7 +288,6 @@ impl ClientMsg {
             ClientMsg::List => "list",
             ClientMsg::MessageSend { .. } => "message_send",
             ClientMsg::MessageReply { .. } => "message_reply",
-            ClientMsg::MessageComplete { .. } => "message_complete",
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageCancel { .. } => "message_cancel",
             ClientMsg::MessageDirectory { .. } => "message_directory",
@@ -548,24 +542,21 @@ pub struct WorkspacesStatus {
     pub expiring: u32,
 }
 
-/// `atem message cancel` or `complete` of a task on another host (host
-/// senders): its host and what became of the stop.
+/// `atem message cancel` of a task on another host (host senders): its
+/// host and what became of the cancel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStop {
     pub host: String,
     pub outcome: StopOutcome,
 }
 
-/// What became of a stop of a task on another host.
+/// What became of a cancel of a task on another host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopOutcome {
     /// Sealed and committed now; put until the host's status shows it.
     Sent,
-    /// A `complete` of a task the host's status doesn't show awaiting its
-    /// result yet: held, sent once a status does.
-    Queued,
-    /// An earlier one of the task still stands (held or sent): nothing new.
+    /// An earlier one of the task still stands: nothing new.
     Pending,
     /// The host's status already shows its effect: nothing sent.
     Done,
@@ -641,13 +632,6 @@ pub enum RuntimeMsg {
         result_id: String,
         state: super::collab::results::ReplyState,
         detail: String,
-    },
-    MessageCompleted {
-        task_id: String,
-        /// A task on another host (host senders, behind the debug-only
-        /// hook): its host, and what became of the `complete`.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        remote: Option<RemoteStop>,
     },
     MessageStatus {
         messages: Vec<super::collab::MessageView>,

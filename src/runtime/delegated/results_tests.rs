@@ -318,7 +318,6 @@ fn rb_reply_with(task_id: &str, text: &str, context: Vec<hw::ContextSnapshot>) -
 /// replies delivered.
 fn rb_pass(rig: &mut LocalRig) {
     rig.bridge.results_drain();
-    rig.bridge.remote_stops_pass();
     rig.bridge.remote_deliveries(&rig.sessions);
 }
 

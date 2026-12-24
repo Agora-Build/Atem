@@ -104,7 +104,7 @@ use anyhow::{Result, anyhow};
 use atem_client::KeyProvider;
 use atem_client::encoding::Hash32;
 use atem_client::host_mail::mailbox::{MailboxEntry, MailboxSyncResult};
-use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED};
+use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED, PLAINTEXT_MALFORMED};
 use atem_client::host_mail::{
     EnvelopePlain, EnvelopeVerdict, MailBody, MailKind, Recipient, object_hash, open_envelope,
     parse_object,
@@ -1269,6 +1269,20 @@ fn record(
         sealed_hash: &body.sealed_hash,
         expires_at: body.expires_at,
     };
+    // Nobody completes a task from the sender's side
+    // (designs/messages-and-tasks.md §8): a `complete` is a plaintext this
+    // host doesn't read, refused as one that doesn't parse. No inbox row.
+    let verdict = match verdict {
+        EnvelopeVerdict::Open {
+            plain: EnvelopePlain::Complete { .. },
+            ..
+        } => EnvelopeVerdict::RefusedAuthenticated {
+            object_id: body.id.clone(),
+            reason: PLAINTEXT_MALFORMED,
+            sender: body.sender.clone(),
+        },
+        other => other,
+    };
     Ok(Some(match verdict {
         EnvelopeVerdict::Unavailable { .. } => return Ok(None),
         EnvelopeVerdict::Refused { reason, evidence } => {
@@ -1307,7 +1321,9 @@ fn record(
                 let kind = match &plain {
                     EnvelopePlain::Request { .. } => "request",
                     EnvelopePlain::Cancel { .. } => "cancel",
-                    EnvelopePlain::Complete { .. } => "complete",
+                    EnvelopePlain::Complete { .. } => {
+                        anyhow::bail!("a complete is refused before any inbox row")
+                    }
                 };
                 inbox_row(
                     tx,

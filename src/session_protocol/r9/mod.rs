@@ -2541,7 +2541,6 @@ impl R9Host {
                         | "work_query"
                         | "reply_query"
                         | "work_cancel"
-                        | "work_complete"
                         | "work_interrupt"
                         | "work_resolve"
                         | "alert_list"
@@ -2553,6 +2552,12 @@ impl R9Host {
                         | "workspace_delete"
                 )
             ) {
+                // `work_complete` is none of them: nobody completes a task
+                // from the sender's side (designs/messages-and-tasks.md §8),
+                // so it is an op this host doesn't know, answered
+                // `invalid_request` by the session host below as any unknown
+                // op, nothing queued or recorded.
+                //
                 // A host-work op of a feature this host doesn't advertise
                 // (`alert_list`'s; any with hosting off) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
