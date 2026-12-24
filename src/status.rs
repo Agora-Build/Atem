@@ -137,11 +137,14 @@ pub struct StatusReport {
     /// asked), else a passive look at the running cred agent, else
     /// `unknown`. Only for a paired host with a pinned list.
     pub memory_key: Option<Line>,
-    /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
-    /// why, as the runtime says it when it turns hosting off
-    /// (designs/agent-workspaces.md §8: a version 1 file, a profile's
-    /// `cwd`, …).
-    pub hosting: Option<Line>,
+    /// `Folders:`: the folders agents may start under (`runtime.toml`'s
+    /// `folders` in use), or that there is none, so nothing can be
+    /// launched from outside.
+    pub folders: Line,
+    /// One `runtime.toml:` line per problem of the file (an entry, key or
+    /// value skipped, and why), at most [`MAX_CONFIG_PROBLEMS`], then a
+    /// count of the rest.
+    pub config_problems: Vec<Line>,
     /// Printed after the block (e.g. the reset steps for broken key files).
     pub notes: Vec<String>,
 }
@@ -548,6 +551,7 @@ fn gather_report(
             ..
         } if status.list_pinned
     );
+    let (folders, config_problems) = host_config_lines(src, runtime);
     StatusReport {
         host: Line::new(crate::identity::host_line(&src.config)),
         account: account_line(src, crate::credentials::now_secs()),
@@ -570,7 +574,8 @@ fn gather_report(
         host_key: host_key_line(src, running),
         custody,
         memory_key,
-        hosting: hosting_line(src),
+        folders,
+        config_problems,
         notes,
     }
 }
@@ -619,17 +624,53 @@ fn memory_key_line(
     }))
 }
 
-/// `Agent hosting:`: why `runtime.toml` doesn't load, when it exists and
-/// doesn't, in the runtime's own words (`host_work::refused_text`). Read
-/// only.
-fn hosting_line(src: &Sources) -> Option<Line> {
-    let dir = src.paths.config.parent()?;
-    dir.join(crate::runtime::host_work::CONFIG_FILE)
-        .symlink_metadata()
-        .ok()?;
-    crate::runtime::host_work::Config::load(dir)
-        .err()
-        .map(|error| Line::new(crate::runtime::host_work::refused_text(&error)))
+/// How many `runtime.toml:` lines `atem status` prints before a count.
+pub const MAX_CONFIG_PROBLEMS: usize = 8;
+
+/// `Folders:` with no folder in use.
+pub const NO_FOLDERS: &str =
+    "none (nothing can be launched from outside: set `folders` in runtime.toml)";
+
+/// `Folders:` and the `runtime.toml:` lines: the folders in use and what
+/// of `runtime.toml` isn't, as the running runtime uses the file (so one
+/// that stopped being TOML shows what stays in use); with no runtime
+/// answering, or one that doesn't say, as this command reads the file.
+/// Read only.
+fn host_config_lines(src: &Sources, runtime: &Look) -> (Line, Vec<Line>) {
+    let told = match runtime {
+        Look::Running {
+            status: Some(status),
+            ..
+        } => status.host_config.clone(),
+        _ => None,
+    };
+    let (folders, problems) = match (told, src.paths.config.parent()) {
+        (Some(told), _) => (told.folders, told.problems),
+        (None, Some(dir)) => {
+            let loaded = crate::runtime::host_work::Config::load(dir);
+            (loaded.config.folders, loaded.problems)
+        }
+        (None, None) => Default::default(),
+    };
+    let folders = if folders.is_empty() {
+        Line::new(NO_FOLDERS)
+    } else {
+        Line::new(folders.join(", "))
+    };
+    let mut lines: Vec<Line> = problems
+        .iter()
+        .take(MAX_CONFIG_PROBLEMS)
+        .map(Line::new)
+        .collect();
+    if let Some(more) = problems
+        .len()
+        .checked_sub(MAX_CONFIG_PROBLEMS)
+        .filter(|n| *n > 0)
+    {
+        let s = if more == 1 { "" } else { "s" };
+        lines.push(Line::new(format!("{more} more problem{s}")));
+    }
+    (folders, lines)
 }
 
 /// `Host key:` (host-work-v1 §11.5): only while a runtime runs with a
@@ -1129,8 +1170,9 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.workspaces {
         out.push_str(&format!("{:<16}{}\n", "Workspaces:", line.value));
     }
-    if let Some(line) = &report.hosting {
-        out.push_str(&format!("{:<16}{}\n", "Agent hosting:", line.value));
+    out.push_str(&format!("{:<16}{}\n", "Folders:", report.folders.value));
+    for line in &report.config_problems {
+        out.push_str(&format!("{:<16}{}\n", "runtime.toml:", line.value));
     }
     for note in &report.notes {
         out.push_str(note);
@@ -1362,7 +1404,8 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
-            hosting: None,
+            folders: Line::new(NO_FOLDERS),
+            config_problems: Vec::new(),
             notes: Vec::new(),
         };
         assert!(render(&report).contains("\nDevice list:    held ("));
@@ -1521,7 +1564,8 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
-            hosting: None,
+            folders: Line::new(NO_FOLDERS),
+            config_problems: Vec::new(),
             notes: Vec::new(),
         };
         assert_eq!(
@@ -3273,42 +3317,110 @@ pub(crate) mod tests {
         );
     }
 
-    /// Review M7: `Agent hosting:` says why `runtime.toml` doesn't load, in
-    /// the runtime's own words; nothing without the file or once it loads.
+    /// `Folders:` shows the folders in use, or that there is none; each
+    /// problem of `runtime.toml` is a `runtime.toml:` line, at most 8 and
+    /// then a count. What the running runtime says it uses is shown; with
+    /// none (or one that doesn't say), this command's own reading.
     #[test]
-    fn the_hosting_line_says_why_runtime_toml_is_refused() {
+    fn the_folders_and_runtime_toml_lines_show_the_file_as_it_is_used() {
+        use crate::runtime::protocol::HostConfigStatus;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(report(dir.path()).hosting, None, "no file");
-        let file = dir.path().join(crate::runtime::host_work::CONFIG_FILE);
-        std::fs::write(&file, "version = 1\n").unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let line = report(dir.path()).hosting.unwrap();
-        let Err(error) = crate::runtime::host_work::Config::load(dir.path()) else {
-            panic!("version 1 loads");
+        let base = dir.path().canonicalize().unwrap();
+        // No file: no folder, no problem.
+        let none = report(&base);
+        assert_eq!(none.folders.value, NO_FOLDERS);
+        assert!(none.config_problems.is_empty());
+        let text = render(&none);
+        assert!(
+            text.contains("\nFolders:        none (nothing can be launched from outside: "),
+            "{text}"
+        );
+        assert!(!text.contains("runtime.toml:"), "{text}");
+        let file = base.join(crate::runtime::host_work::CONFIG_FILE);
+        let write = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         };
-        assert_eq!(line.value, crate::runtime::host_work::refused_text(&error));
-        assert!(
-            line.value
-                .starts_with("runtime.toml version 1 isn't supported"),
-            "{}",
-            line.value
+        let (work, other, missing) = (base.join("work"), base.join("other"), base.join("gone"));
+        std::fs::create_dir(&work).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        write(&format!(
+            "folders = [{work:?}, {other:?}, {missing:?}]\nenabled = true\n"
+        ));
+        let got = report(&base);
+        assert_eq!(
+            got.folders.value,
+            format!("{}, {}", work.display(), other.display())
         );
-        assert!(
-            line.value
-                .ends_with("agent hosting is off until it is fixed (`atem runtime check`)")
-        );
-        let mut rendered = gather_with(&Sources::in_dir(dir.path()), None);
+        let mut rendered = got.clone();
         rendered.notes.clear();
-        assert!(render(&rendered).contains("\nAgent hosting:  runtime.toml version 1 "));
-        std::fs::write(
-            &file,
-            format!(
-                "version = {}\n[workspaces]\nroots = [\"~\"]\n",
-                crate::runtime::host_work::CONFIG_VERSION
-            ),
-        )
-        .unwrap();
-        assert_eq!(report(dir.path()).hosting, None, "it loads");
+        let text = render(&rendered);
+        assert!(
+            text.contains(&format!(
+                "\nFolders:        {}, {}\n",
+                work.display(),
+                other.display()
+            )),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nruntime.toml:   `enabled` skipped: unknown key\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("\nruntime.toml:   folders: {missing:?} skipped: ")),
+            "{text}"
+        );
+        assert_eq!(got.config_problems.len(), 2);
+        assert!(text.ends_with('\n') && text.lines().last().unwrap().starts_with("runtime.toml:"));
+        // At most 8 lines, then a count of the rest.
+        let keys = |n: usize| (0..n).map(|i| format!("key{i:02} = 1\n")).collect::<String>();
+        write(&keys(8));
+        let got = report(&base);
+        assert_eq!(got.config_problems.len(), 8);
+        assert_eq!(got.folders.value, NO_FOLDERS);
+        write(&keys(9));
+        let got = report(&base);
+        assert_eq!(got.config_problems.len(), 9);
+        assert_eq!(got.config_problems[8].value, "1 more problem");
+        write(&keys(11));
+        let got = report(&base);
+        assert_eq!(got.config_problems.len(), 9);
+        assert_eq!(
+            got.config_problems[7].value,
+            "`key07` skipped: unknown key"
+        );
+        assert_eq!(got.config_problems[8].value, "3 more problems");
+        assert_eq!(render(&got).matches("\nruntime.toml:   ").count(), 9);
+        // The running runtime's own reading is the one shown.
+        let src = Sources::in_dir(&base);
+        let told = HostConfigStatus {
+            folders: vec!["/srv/agents".into()],
+            problems: vec![
+                "line 3: not TOML: invalid table header; what was last loaded stays in use".into(),
+            ],
+        };
+        let runtime = running(RuntimeStatus {
+            host_config: Some(told.clone()),
+            ..Default::default()
+        });
+        let got = gather_full(&src, None, &runtime);
+        assert_eq!(got.folders.value, "/srv/agents");
+        assert_eq!(got.config_problems, [Line::new(told.problems[0].clone())]);
+        // A runtime that doesn't say: this command's reading of the file.
+        let got = gather_full(&src, None, &running(RuntimeStatus::default()));
+        assert_eq!(got.folders.value, NO_FOLDERS);
+        assert_eq!(got.config_problems.len(), 9);
+        // The status round-trips the local protocol; an older runtime's
+        // status (no `host_config`) still reads.
+        let status = RuntimeStatus {
+            host_config: Some(told),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<RuntimeStatus>(&json).unwrap(), status);
+        let old: RuntimeStatus = serde_json::from_str(r#"{"astation":false}"#).unwrap();
+        assert_eq!(old.host_config, None);
     }
 }

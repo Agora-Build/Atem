@@ -1175,7 +1175,7 @@ impl HostBridge {
             // Its turn hasn't ended: its task's next write makes it due.
             None => return Ok(deadline),
         };
-        let report_at = since.saturating_add(self.work.config.collab.result_timeout_ms());
+        let report_at = since.saturating_add(collab::RESULT_TIMEOUT_MS);
         // A turn that ended interrupted keeps saying so.
         let reported = task.status.detail.starts_with(SILENT)
             || task.status.detail.starts_with(SILENT_INTERRUPTED);
@@ -1326,40 +1326,24 @@ impl HostBridge {
         Ok(())
     }
 
-    /// What pauses local collaboration, in the owner's words: `runtime.toml`
-    /// not loading, hosting switched off, the receipt database failed. A
-    /// pause only waits (spec section 9): queued local tasks, replies and
-    /// their deliveries wait, nothing is fenced, and
-    /// everything resumes once these are gone. Empty exactly when the pause is over (`local_healthy`
-    /// adds the authority checks). `[collab] send = false` is no pause: the
-    /// owner's setting refuses new sends only (`collab_unavailable`).
+    /// What pauses local collaboration, in the owner's words: the receipt
+    /// database failed, until a restart. A pause only waits (spec section
+    /// 9): queued local tasks, replies and their deliveries wait, nothing
+    /// is fenced. Empty exactly when the pause is over (`local_healthy`
+    /// adds the authority checks).
     pub(super) fn collab_paused(&self) -> Vec<String> {
-        if let Some(problem) = &self.work.config_problem {
-            return vec![format!(
-                "runtime.toml is not valid ({problem}); fix it, then see `atem runtime check`"
-            )];
-        }
-        let mut paused = Vec::new();
-        if !self.work.config.enabled {
-            paused.push("set `enabled = true` in runtime.toml".to_string());
-        }
         if self.work.error {
-            paused.push("agent hosting records are unavailable; run `atem runtime restart`".into());
+            vec!["agent hosting records are unavailable; run `atem runtime restart`".into()]
+        } else {
+            Vec::new()
         }
-        paused
     }
 
     /// What keeps a new send from going out, in the owner's words: the
-    /// pauses (`collab_paused`), sending switched off, the pairing and the
-    /// device list.
+    /// pause (`collab_paused`), the pairing and the device list. Sending
+    /// needs no setting: a paired host's agents may send.
     fn collab_unavailable(&self) -> Vec<String> {
         let mut missing = self.collab_paused();
-        if self.work.config_problem.is_some() {
-            return missing;
-        }
-        if !self.work.config.collab.send {
-            missing.push("set `[collab] send = true` in runtime.toml".to_string());
-        }
         missing.extend(self.collab_unauthorized());
         missing
     }
@@ -1426,7 +1410,7 @@ impl HostBridge {
             bail!(
                 "collaboration unavailable: {}",
                 if missing.is_empty() {
-                    "see `atem runtime check` and `atem status`".to_string()
+                    "see `atem status`".to_string()
                 } else {
                     missing.join("; ")
                 }
@@ -1681,7 +1665,7 @@ impl HostBridge {
         if !specs.is_empty() {
             collab::reserve_context(
                 self.work.store.as_ref().unwrap(),
-                &self.work.config.collab,
+                &collab::LIMITS,
                 &message,
                 &collab::Publication {
                     atem_id: atem_id.into(),
@@ -1819,14 +1803,14 @@ impl HostBridge {
                 // however many agents it reaches.
                 collab::count_send(
                     tx,
-                    &self.work.config.collab,
+                    &collab::LIMITS,
                     from,
                     &message.workflow_id,
                     message.created_at,
                 )?;
                 collab::count_received(
                     tx,
-                    &self.work.config.collab,
+                    &collab::LIMITS,
                     &message.workflow_id,
                     message.created_at,
                 )?;

@@ -504,6 +504,23 @@ pub struct RuntimeStatus {
     /// host waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<String>,
+    /// `runtime.toml` as the runtime uses it (`HostBridge::
+    /// host_config_status`): the folders in use and what its last read
+    /// skipped; none before its first read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_config: Option<HostConfigStatus>,
+}
+
+/// What `atem status`'s `Folders:` and `runtime.toml:` lines show.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostConfigStatus {
+    /// The folders agents may start under: `runtime.toml`'s `folders` that
+    /// passed their checks on disk, as written there.
+    #[serde(default)]
+    pub folders: Vec<String>,
+    /// What of the file isn't in use, and why (never a value).
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// Unlock custody's progress (`RuntimeStatus::custody_progress`).

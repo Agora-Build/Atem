@@ -27,8 +27,9 @@
 //!     started, or couldn't be recorded (the journal halted), leaves the
 //!     intent pending;
 //!   - `Done`: `done_ms` written; `Wait`: nothing.
-//! - **While hosting is paused** (`runtime.toml` doesn't load, or `enabled
-//!   = false`; ruling T26a): the stops still run (`paused_stops`), on the
+//! - **Without a pinned device list** (hosting is on whenever one is
+//!   pinned; this is a host whose list stopped opening while it ran;
+//!   ruling T26a): the stops still run (`stops_without_a_list`), on the
 //!   scheduling pass's 100 ms cadence, once the store was recovered and
 //!   with no receipt-database fault. Each such pass takes a fresh `D`,
 //!   writes the deadline's intents and carries every pending intent out. A
@@ -38,24 +39,17 @@
 //!   reconciled, settled or launched, so host-work starts nothing new. The
 //!   one record a stop changes: an attempt still waiting `accepted` at its
 //!   deadline is withdrawn and its task expires (`expired before
-//!   submission`), paused or not. An attempt already `accepted` behind
-//!   another turn follows the session host's queue and its start check,
-//!   which doesn't read the pause (PR 8 review n2). The requests
-//!   served meanwhile are `work_interrupt`, a stop too (ruling T27a,
-//!   `stops_while_paused`), and a delegated task's `work_cancel`, a stop
-//!   that starts nothing (the ruling of 2026-12-18, Atem's reading for
-//!   Astation's agreement; a v1 task's, whose rule reads its route, and
-//!   `work_complete` stay `busy`); so are the native mailbox's stops that
-//!   start nothing, a plain `interrupt` and a `cancel`, decided before the
-//!   intents are carried out (the owner's decision of 2026-12-18,
-//!   `admit_native_stops`). Host senders' mailbox stops wait. Two
-//!   residuals:
+//!   submission`). An attempt already `accepted` behind another turn
+//!   follows the session host's queue and its start check (PR 8 review
+//!   n2). No request is served meanwhile (no channel is open without a
+//!   pinned list), and both mailboxes' stops wait: no list says who sent
+//!   them. Two residuals:
 //!   - a **receipt-database fault** holds the intents in that database
 //!     until the restart it asks for (`atem runtime restart`); recovery's
 //!     step 3 and the first pass's deadline sweep carry them out then;
-//!   - a **runtime started while paused** opens and recovers its store
-//!     only once hosting is on: its pending intents (step 3) and deadlines
-//!     wait for that.
+//!   - a **runtime started without a pinned list** opens and recovers its
+//!     store only once one is pinned: its pending intents (step 3) and
+//!     deadlines wait for that.
 //! - **The reports** of host interrupt writes are taken at the start of
 //!   every scheduling pass (`take_interrupt_reports`, so a turn the Esc
 //!   ended reads `interrupted at deadline` in the pass that reconciles it),
@@ -69,8 +63,7 @@
 //!   run's writes (`Runs`), so a turn gets one Esc from it and a pending
 //!   intent together (ruling T27a: one Esc per attempt and turn, from any
 //!   source). A one-shot request: no intent, nothing repeated, and the
-//!   turn it ends reads `turn interrupted`. A stop, so it is served while
-//!   hosting is paused too (`stops_while_paused`), except after a
+//!   turn it ends reads `turn interrupted`. Not served after a
 //!   receipt-database fault or with the session journal halted (`busy`).
 //! - **`work_interrupt` with `rollback`** (feature `host.interrupt_rollback`;
 //!   owner decision 2026-12-15, for Astation's agreement; host-work-v1
@@ -127,8 +120,8 @@ fn not_running_status(mut status: WorkStatus) -> WorkStatus {
 const HOST_WORK_FULL: &str = "the task queue is full";
 
 /// A refusal of a `work_interrupt` with `rollback` for its rollback part
-/// (a rollback of a rollback task, a second rollback task, hosting paused,
-/// or `work_enqueue`'s checks of the rollback task): the whole request is
+/// (a rollback of a rollback task, a second rollback task, or
+/// `work_enqueue`'s checks of the rollback task): the whole request is
 /// refused, nothing written, no Esc; its detail says so, `rollback task
 /// refused: <why>` (the check's own detail, else its code), so the client
 /// knows to send the stop alone. The prefix and the reasons the host names
@@ -238,27 +231,13 @@ impl HostBridge {
         work.intents.reported(store, &reports, now)
     }
 
-    /// Whether a stop requested while hosting is paused (`work_interrupt`,
-    /// ruling T27a; `work_cancel`, the ruling of 2026-12-18) is served
-    /// now: the store open, recovered and without a
-    /// receipt-database fault, on a paired host. The r9 engine takes them
-    /// while paused only then (`R9Host::enable_host_work_stops`), and the
-    /// paused pass hands them to the bridge; everything else stays `busy`
-    /// until hosting is back.
-    pub(super) fn stops_while_paused(&self, identity: &HostTarget) -> bool {
-        identity.account_id != UNPAIRED
-            && !self.work.error
-            && self.work.recovered
-            && self.work.store.is_some()
-    }
-
-    /// Ruling T26a: hosting is paused (`runtime.toml` doesn't load, or
-    /// `enabled = false`), and the stops still run (see the module doc): a
-    /// fresh `D`, the deadline's intents of tasks past it, every pending
+    /// Ruling T26a: the host's device list stopped being pinned while it
+    /// ran (hosting is off), and the stops still run (see the module doc):
+    /// a fresh `D`, the deadline's intents of tasks past it, every pending
     /// intent carried out. Only once the store was recovered, with no
     /// receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
-    pub(super) fn paused_stops(&mut self, cx: &mut Cx) {
+    pub(super) fn stops_without_a_list(&mut self, cx: &mut Cx) {
         if self.work.error
             || !self.work.recovered
             || self.work.store.is_none()
@@ -486,10 +465,6 @@ impl HostBridge {
     /// `interrupt`) or the person at the terminal can still send its own, as
     /// the session host allows today.
     ///
-    /// Served while hosting is paused too, as a stop (ruling T27a, like
-    /// T26a's deadline step): see [`HostBridge::stops_while_paused`]. Its
-    /// `rollback` part is refused then (`busy`, below).
-    ///
     /// Otherwise (queued, an attempt not executing, its turn not shown
     /// running or still being reconciled after a restart, or ended) nothing
     /// happens: the status as it is, with `detail` `not running` in this
@@ -532,9 +507,6 @@ impl HostBridge {
     ///   stop lands even when the turn isn't shown yet (its prompt just
     ///   pasted) or is being rebound after a restart, and is written again
     ///   if an Esc wrote nothing.
-    /// - **While hosting is paused** it is `busy`, `rollback task refused:
-    ///   hosting is paused`, once the stop's own checks passed: a stop alone
-    ///   is served then, and the rollback is a new task.
     pub(super) fn work_interrupt(
         &mut self,
         a: &Sender,
@@ -596,8 +568,7 @@ impl HostBridge {
     /// `rollback` asked of `host` (the request's), each as
     /// [`HostBridge::work_interrupt`] makes them, before anything is
     /// written: the rule (`interrupter`'s code, `busy` while it can't be
-    /// decided yet, ruling T32b), a rollback while hosting is paused (a
-    /// refusal that can clear: a mailbox row waits), a rollback of a
+    /// decided yet, ruling T32b), a rollback of a
     /// rollback task, the same request again (a plain interrupt then), one
     /// rollback task per task,
     /// the attempt now, a task that never started (answered `not running`,
@@ -630,15 +601,6 @@ impl HostBridge {
                     Refused::Unchecked | Refused::ProjectPending | Refused::NoList
                 ),
             })?;
-        // A rollback is a new task: none while hosting is paused, when the
-        // stop alone is served (its own checks above passed, so the prefix
-        // tells the client so). It can clear.
-        if rollback.is_some() && !self.hosting_enabled() {
-            return Err(PlanRefused {
-                error: rollback_refused_for("busy", hw::ROLLBACK_HOSTING_PAUSED),
-                transient: true,
-            });
-        }
         // A rollback of a rollback task would keep it ahead of its
         // session's queue for ever.
         if rollback.is_some() && r.rollback_of.is_some() {

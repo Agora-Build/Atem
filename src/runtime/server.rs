@@ -1950,6 +1950,10 @@ impl Server {
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
+            host_config: self
+                .bridge
+                .as_ref()
+                .and_then(HostBridge::host_config_status),
         }
     }
 

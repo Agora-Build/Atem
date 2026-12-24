@@ -19,14 +19,11 @@ const HOUR_MS: u64 = 3_600_000;
 fn phone_toml(root: &Path, revision: u64) -> String {
     format!(
         r#"{head}
-[collab]
-send = true
 [[profiles]]
 id = "p"
 revision = {revision}
 label = "p"
 provider = "claude"
-principals = ["member:owner", "{PHONE}"]
 [[routes]]
 id = "r"
 revision = 1
@@ -50,7 +47,7 @@ fn configure(rig: &mut LocalRig, root: &Path, text: &str) {
     let path = root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    rig.bridge.work.config = Config::load(root).unwrap();
+    rig.bridge.work.config = Config::loaded(root);
 }
 
 /// The rig as a delegated host the phone may launch on (see `delegated`),
@@ -524,51 +521,34 @@ fn a_receipt_database_fault_still_fences_outcome_unknown() {
     });
 }
 
-/// Hosting §5, unchanged for delegated launches: hosting switched off
-/// (`enabled = false` in a file that loads) and a halted session journal
-/// alone (the device list usable) fence a delegated launch not yet started
-/// (`outcome_unknown`), and hosting on again doesn't revive it; a file that
-/// doesn't load is waited out, in the queue and at the spawn boundary
-/// (nothing spawned yet), the launch starting once it loads.
+/// Hosting §5, unchanged for delegated launches: a device list that
+/// stopped opening and a halted session journal alone (the device list
+/// usable) fence a delegated launch not yet started (`outcome_unknown`),
+/// and the list opening again doesn't revive it. A `runtime.toml` that
+/// isn't TOML holds nothing back: what was last loaded stays in use, in
+/// the queue and at the spawn boundary, and the launch starts.
 #[test]
-fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
+fn no_list_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let (phone, _) = launch_host(&mut rig, root, &os, true);
-        // A file that doesn't load: it waits, never fenced.
+        // A file that isn't TOML: what was last loaded stays in use, and
+        // the launch starts.
         let id = phone_launch(&mut rig, &phone, 60_000);
-        let good = rig.bridge.work.config.clone();
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        for _ in 0..3 {
-            assert!(rig.bridge.take_remote_launches().is_empty(), "held");
-        }
-        assert!(rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        rig.bridge.work.config = good.clone();
-        rig.bridge.work.config_problem = None;
-        let launches = handed(&mut rig);
-        assert_eq!(launches.len(), 1);
-        // Handed out, the file stops loading before the spawn: nothing is
-        // spawned yet, so it waits there too, handed back.
         std::fs::write(root.join("runtime.toml"), "not = [valid").unwrap();
-        let error = spawn(&mut rig, root, &launches[0])
-            .await
-            .expect("not spawned");
-        assert_eq!(error.downcast_ref::<NotSpawned>(), Some(&NotSpawned::Wait));
-        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
-        configure(&mut rig, root, &phone_toml(root, 1));
         let launches = handed(&mut rig);
         assert_eq!(launches.len(), 1);
         assert!(spawn(&mut rig, root, &launches[0]).await.is_none());
         assert_eq!(launch_state(&rig, &id), LaunchState::Started);
-        // Hosting switched off: fenced, never revived.
+        configure(&mut rig, root, &phone_toml(root, 1));
+        // The device list stops opening: fenced, never revived.
         let id = phone_launch(&mut rig, &phone, 60_000);
-        rig.bridge.work.config.enabled = false;
+        rig.list_fails();
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "released to fail, never held");
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
-        rig.bridge.work.config = good;
+        rig.list_opens();
         assert_eq!(launches[0].check.as_ref().unwrap()(), PreSpawn::Fence);
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
         assert_eq!(launch_state(&rig, &id), LaunchState::OutcomeUnknown);
@@ -708,30 +688,6 @@ fn a_launch_waits_without_a_reading_of_the_delegated_clock() {
         let mut both = vec![first, second];
         both.sort();
         assert_eq!(ids, both);
-    });
-}
-
-/// Design I.4.3 "As built" (Task 28 review m2(b)): a launch waiting out a
-/// `runtime.toml` that doesn't load still fails at its expiry on the
-/// delegated clock, `expired before the spawn`: nothing spawned, never
-/// `outcome_unknown`.
-#[test]
-fn the_expiry_fails_a_launch_waiting_out_an_invalid_file() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = launch_host(&mut rig, root, &os, true);
-        let id = phone_launch(&mut rig, &phone, 60_000);
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        for _ in 0..3 {
-            assert!(handed(&mut rig).is_empty(), "waits out the file");
-        }
-        assert_eq!(launch_state(&rig, &id), LaunchState::Starting);
-        os.pass(120_000);
-        assert!(handed(&mut rig).is_empty());
-        failed_with(&rig, &id, details::EXPIRED_BEFORE_THE_SPAWN);
-        assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }
 

@@ -47,7 +47,7 @@
 //! builders, and one a reader would refuse is never sent: `busy`, and why
 //! in `runtime.log`.
 use super::workspace_bridge::{
-    InScope, RECORDS_UNAVAILABLE, ROOTS_UNAVAILABLE, Spot, busy, forbidden,
+    InScope, RECORDS_UNAVAILABLE, Spot, busy, forbidden,
 };
 use super::*;
 use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all};
@@ -689,7 +689,6 @@ impl HostBridge {
         if !self.may_launch_any(a) {
             return Err(forbidden(NO_PROFILE));
         }
-        self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
         let key = ListKey {
             caller: a.name(),
             root: root.map(str::to_string),
@@ -797,7 +796,7 @@ impl HostBridge {
         };
         // A row left out now: the list is no longer full.
         let more = more && listed.len() == MAX_LIST;
-        let roots = self.work.config.workspaces.roots.clone();
+        let roots = self.work.config.folders.clone();
         let reason = workspaces_unsent_reason(&roots, &repos, &listed);
         hw::workspaces_result(roots, repos, listed, more).map_err(|_| {
             self.answer_unsent("workspace_list", reason);
@@ -862,7 +861,8 @@ impl HostBridge {
                 }
             }
         }
-        if waiting && let Ok(roots) = self.work_roots() {
+        if waiting {
+            let roots = self.work_roots();
             let state = self.workspace_state();
             self.work.lists.start_snapshot(state, roots);
             // Read at once (tests): taken by the reads waiting for it.
@@ -1061,7 +1061,7 @@ impl HostBridge {
         if !self.may_launch_any(a) {
             return Err(forbidden(NO_PROFILE));
         }
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let roots = self.work_roots();
         let rp = RootPath {
             root: root.to_string(),
             path: path.to_string(),

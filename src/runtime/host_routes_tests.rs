@@ -201,7 +201,7 @@ fn host_routes_lists_the_routes_a_callers_work_enqueue_could_name() {
         let c = callers(&rig);
         let sid = rig.sid.to_string();
         let pg = rig.sessions[&rig.sid].process_gen.clone();
-        let mut q = rig.bridge.work.config.profiles[0].clone();
+        let mut q = rig.bridge.work.config.profile("p").unwrap().clone();
         q.id = "q".into();
         q.label = "Elsewhere Claude".into();
         rig.bridge.work.config.profiles.push(q);
@@ -235,7 +235,6 @@ fn host_routes_lists_the_routes_a_callers_work_enqueue_could_name() {
                 )
             },
         ]);
-        rig.bridge.work.config.validate().unwrap();
 
         // Every caller, no session named.
         let phone = host_routes(&mut rig, &c.phone, None).unwrap();
@@ -369,7 +368,7 @@ principals = ["member:dev-other"]
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let config = Config::load(&profile).unwrap();
+        let config = Config::loaded(&profile);
         assert_eq!(config.routes[0].principals, ["member:dev-phone"]);
         rig.bridge.work.config = config;
         let routes = host_routes(&mut rig, &c.phone, None).unwrap();
@@ -408,7 +407,6 @@ fn host_routes_lists_up_to_64_routes_sorted_by_id() {
                 )
             })
             .collect();
-        rig.bridge.work.config.validate().unwrap();
         assert_eq!(
             listed(&host_routes(&mut rig, &c.phone, None).unwrap()),
             [("direct", vec![sid.as_str()])]
@@ -494,7 +492,7 @@ fn host_routes_follows_a_projects_scope() {
         let mut rig = LocalRig::new(root).await;
         let sid = rig.sid.to_string();
         let pg = rig.sessions[&rig.sid].process_gen.clone();
-        let mut q = rig.bridge.work.config.profiles[0].clone();
+        let mut q = rig.bridge.work.config.profile("p").unwrap().clone();
         q.id = "q".into();
         q.label = "Elsewhere Claude".into();
         rig.bridge.work.config.profiles.push(q);
@@ -566,7 +564,6 @@ fn host_routes_follows_a_projects_scope() {
                 ..route("rq", 1, "q", &all)
             },
         ]);
-        rig.bridge.work.config.validate().unwrap();
 
         // The launch projects hashed under the services' kid.
         let agent = TableAgent::new(true);
@@ -695,7 +692,6 @@ fn host_routes_workspace_form_names_each_sessions_workspace() {
                 ..route("rq", 1, "p", &[browser.as_str()])
             },
         ]);
-        rig.bridge.work.config.validate().unwrap();
         // The ordinary reply, byte for byte (the welcome lists
         // `host.workspaces` with hosting on: host_work_binary).
         let ordinary = ask_routes(&mut rig, &c.browser, None, false).unwrap();
@@ -815,14 +811,13 @@ fn host_routes_lists_direct_with_every_live_session_in_scope() {
         // A session of a provider no profile has, and a configured route
         // that names the phone: still `direct` alone.
         rig.bridge.work.config.profiles = profiles;
-        rig.bridge.work.config.profiles[0].provider = "codex".into();
+        rig.bridge.work.config.profile_mut("p").provider = "codex".into();
         rig.bridge.work.config.routes.push(route(
             "rs",
             1,
             "p",
             &["member:dev-phone", "service:svc-in"],
         ));
-        rig.bridge.work.config.validate().unwrap();
         assert_eq!(direct(&mut rig, None), ours);
         // (`rs` reaches no session of its provider: the service, scoped to
         // the session, is listed none.)
@@ -930,8 +925,7 @@ fn a_native_enqueues_through_direct_with_no_route_and_its_dispatch_checks_pass()
         let c = callers(&rig);
         let sid = rig.sid.to_string();
         rig.bridge.work.config.routes.clear();
-        rig.bridge.work.config.profiles[0].provider = "codex".into();
-        rig.bridge.work.config.validate().unwrap();
+        rig.bridge.work.config.profile_mut("p").provider = "codex".into();
         let project = rig.bridge.projects.key_of(&sid).unwrap().to_string();
         let id = || uuid::Uuid::new_v4().to_string();
         let host = rig.bridge.work_host();
@@ -1032,8 +1026,8 @@ fn a_native_enqueues_through_direct_with_no_route_and_its_dispatch_checks_pass()
         );
         assert_eq!(detail(&rig), waiting);
         // A profile edit changes nothing of a `direct` task.
-        rig.bridge.work.config.profiles[0].revision = 2;
-        rig.bridge.work.config.profiles[0].provider = "claude".into();
+        rig.bridge.work.config.profile_mut("p").revision = 2;
+        rig.bridge.work.config.profile_mut("p").provider = "claude".into();
         passes(&mut rig);
         assert!(allowed(&rig));
         assert_eq!(detail(&rig), waiting);

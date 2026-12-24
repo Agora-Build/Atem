@@ -44,7 +44,7 @@
 //!   the records and what the expiry and the lists last read of each
 //!   workspace's work (no Git for it), at most every [`STATUS_EVERY`].
 use super::workspace_bridge::{
-    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE, ROOTS_UNAVAILABLE,
+    InScope, PROJECT_UNREAD, READING_PROJECT, RECORDS_UNAVAILABLE,
     SCOPE_PENDING, busy, forbidden,
 };
 use super::*;
@@ -142,7 +142,7 @@ impl HostBridge {
         let row = row
             .filter(|row| row.state != WorkspaceState::Deleted)
             .ok_or(forbidden(NO_SUCH_WORKSPACE))?;
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let roots = self.work_roots();
         // 1. A scoped caller's projects, by its directory's project now
         // (read again by the job).
         let project = match projects_scoped(a) {
@@ -292,8 +292,8 @@ impl HostBridge {
         if self.work.lifecycle.expiry_due()
             && self.hosting_enabled()
             && self.work.preparing.settled()
-            && let Ok(roots) = self.work_roots()
         {
+            let roots = self.work_roots();
             self.start_expiry(roots, sessions);
         }
         if self.work.status_due || self.work.status_at.elapsed() >= STATUS_EVERY {

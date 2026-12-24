@@ -842,8 +842,9 @@ fn a_given_up_preparation_makes_nothing_more() {
 
 /// Final review M4: a preparation reads `runtime.toml` again for its repo:
 /// one no longer listed, listed at another URL, or whose patterns no longer
-/// allow the ref fails the create with its reason, nothing made; a file
-/// that doesn't load fails it too.
+/// allow the ref fails the create with its reason, nothing made; so does
+/// an entry skipped for a mistake in it. A file that isn't TOML keeps what
+/// was last loaded in use.
 #[test]
 fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
     use std::os::unix::fs::PermissionsExt;
@@ -853,7 +854,7 @@ fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
         std::fs::write(&path, text).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     };
-    let head = format!("version = 2\n[workspaces]\nroots = [{:?}]\n", rig.root());
+    let head = format!("folders = [{:?}]\n", rig.root());
     let repo = |url: &str, refs: &str| {
         format!("{head}[[repos]]\nrepo = \"{REPO}\"\nurl = \"{url}\"\nrefs = {refs}\n")
     };
@@ -867,7 +868,10 @@ fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
             "its repo's URL changed in runtime.toml",
         ),
         (repo(&rig.url, "[\"release/*\"]"), REF_NOT_ALLOWED),
-        ("version = 3\n".to_string(), "runtime.toml doesn't load"),
+        (
+            format!("{}surprise = 1\n", repo(&rig.url, "[\"*\"]")),
+            "its repo is no longer one this host may clone",
+        ),
     ] {
         write(&text);
         let plan = rig.plan(rig.git(&["*"], branch("main"), None));
@@ -877,6 +881,10 @@ fn a_repo_changed_in_runtime_toml_fails_its_preparation() {
     }
     assert!(rig.clones().is_empty(), "nothing cloned");
     write(&repo(&rig.url, "[\"*\"]"));
+    let loaded = crate::runtime::host_work::Config::load(&rig.config);
+    assert_eq!(loaded.problems, Vec::<String>::new());
+    // No longer TOML: what was last loaded stays in use.
+    write("not = [toml\n");
     ready(run(&rig.plan(rig.git(&["*"], branch("main"), None))));
 }
 

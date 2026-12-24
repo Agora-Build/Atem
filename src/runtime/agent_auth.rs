@@ -257,8 +257,9 @@ impl Profile {
     }
 
     /// The agent's environment under `mode` (from [`Profile::auth_mode`]):
-    /// [`Profile::env`], with the provider key names removed for `oauth`,
-    /// and the check the mode leaves. `none` is exactly [`Profile::env`].
+    /// the profile's own (`Profile::env_with`), with the provider key names
+    /// removed for `oauth`, and the check the mode leaves. `none` is exactly
+    /// the profile's own.
     pub fn launch_env(&self, mode: AuthMode) -> Result<ModeEnv> {
         self.launch_env_with(mode, |name| std::env::var(name).ok())
     }

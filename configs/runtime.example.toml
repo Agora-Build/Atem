@@ -1,28 +1,22 @@
-# Atem runtime - remote agent launch and directed work
-# Installed automatically as ~/.config/atem/runtime.toml by `atem runtime start`.
-# Keep the installed file private: chmod 0600 ~/.config/atem/runtime.toml
-# Validate your changes with `atem runtime check` (requires pairing).
-#
-# Set the workspace roots, fill in approved profiles/routes below, then
-# explicitly set enabled = true. Healthy enabled hosting keeps the runtime
-# online with zero agent sessions. Boot startup needs a separately installed
-# service.
-#
-# Version 2 (designs/agent-workspaces.md section 2): a profile says how to
-# launch an agent, a workspace where it works, a route who may give it work.
-# A version 1 file, or a profile with `cwd` or `project`, doesn't load:
-# rewrite it in this form (Atem never rewrites it).
-version = 2
-enabled = false
+# Atem runtime - where agents may start, and how they are launched
+# Copy to ~/.config/atem/runtime.toml and keep it private:
+#   chmod 0600 ~/.config/atem/runtime.toml
+# A paired host (a pinned device list) hosts agents; there is no switch. The
+# runtime reads the file again as it changes. One mistake never turns the
+# host off: a bad entry is skipped whole, the rest stays in use, and
+# `atem status` shows each problem on a `runtime.toml:` line.
 
-# -- Workspaces -----------------------------------------------------------------
-# Every agent works in a workspace: a directory under one of these roots (a
-# Git checkout or not). A launch names one by its path relative to a root.
-# Each root must be an existing directory of yours with no symlinked
-# component, writable by no other user, and no root may be inside another;
-# `~` is your home. They are checked once enabled = true.
-[workspaces]
-roots = ["~/Dev"]
+# -- Folders ------------------------------------------------------------------
+# Where agents may start. Every agent works in a workspace: a directory under
+# one of these folders (a Git checkout or not). A launch names one by its path
+# relative to a folder. Each folder must be an existing directory of yours
+# with no symlinked component, writable by no other user, and no folder may be
+# inside another; `~` is your home. With no folder nothing can be launched
+# from outside, and `atem status` says so on its `Folders:` line.
+folders = ["~/Dev"]
+
+# -- Limits on the workspaces Atem makes (optional) ---------------------------
+# [workspaces]
 # idle_days = 14          # an Atem-made Git workspace idle this long with nothing
 #                         # unsaved expires (checked daily); 0 = never. An Atem-made
 #                         # empty directory never expires; the same days bound how
@@ -40,51 +34,18 @@ roots = ["~/Dev"]
 # refs = ["main", "release/*"]                # branch and tag patterns; default ["*"]
 # agent_config = false                        # load the clone's own agent configuration?
 
-# A paired host always runs delegated tasks (a task from your phone keeps
-# running after the phone leaves; only signed data stops it: the device list,
-# its deadline, the Station's control records) and host messaging. Work runs
-# only with enabled = true above.
-
-# -- Local agent collaboration (optional, off by default) ----------------------
-# Owner labels address agents, never authorize work. Names use 1-32 lowercase
-# ASCII letters, digits or hyphens. At most 64 labels per instance or route.
-# [instance]
-# labels = ["project:backend", "tag:workstation"]
-#
-# [collab]
-# send = false            # true: agents may send local work to routes that
-#                         # list "local". Security is at user authentication:
-#                         # only your device list's members (by route or
-#                         # control) and your own user's processes reach an
-#                         # agent, each request bound to its sender and checked
-#                         # again before it runs, remote ones over end-to-end
-#                         # channels. Whoever may reach an agent acts through
-#                         # it as you: its sends are "local" and reach every
-#                         # route that lists "local". The agent's own tool
-#                         # approvals still apply. Collaboration runs only
-#                         # on a host with a pinned device list (run
-#                         # `atem pair verify`). Vault context needs your
-#                         # account's end-to-end encryption on.
-# per_hour = 30
-# per_workflow = 8        # messages per workflow, however many agents each reaches
-# result_timeout = "30m"  # 1s-24h; automatic status never completes a task
-
-# -- Who may launch and send work ---------------------------------------------
-# A profile or route that lists no `principals` is open to the Astation this
-# Atem is paired with (`member:<its id>`, the ID `atem status` shows on its
-# Pairing line). List principals on a profile or route only to allow other
-# devices or services. `atem runtime check` lists the members and services of
-# your device list with their exact IDs and whether each may launch.
-
-# -- Approved launch profiles -------------------------------------------------
-# Uncomment a profile. A profile names no directory: each launch names its
-# workspace under the roots above, and the session's project is that
-# directory's (its normalized Git remote, else `local:<folder name>`).
-# principals (optional, see above) are enrolled member/service/browser IDs,
-# not hostnames or logins. Whoever may launch a profile may pick its
-# workspace. These local approvals supplement the caller's current account
-# permissions (a service's signed projects scope bounds its workspaces).
-# Increase revision when changing a profile's approvals or launch settings.
+# -- Profiles (optional) ------------------------------------------------------
+# Two profiles are built in: `claude` (Claude Code) and `codex` (Codex), each
+# with no extra arguments, the CLI as this host set it up and the base
+# environment. Add an entry only to change arguments, model or environment:
+# one with the id `claude` or `codex` replaces that built-in whole; another id
+# adds a profile. A profile names no directory and no principals: pairing is
+# the consent to launch, so whoever your device list lets launch may use any
+# profile, and each launch names its workspace under the folders above (the
+# session's project is that directory's: its normalized Git remote, else
+# `local:<folder name>`). Remote callers select a profile and a workspace;
+# they cannot supply commands, arguments or environment values.
+# Increase revision when changing a profile.
 #
 # Codex example: runs `codex --profile oss` in the launch's workspace.
 # [[profiles]]
@@ -93,7 +54,6 @@ roots = ["~/Dev"]
 # label = "Backend Codex"
 # provider = "codex"
 # args = ["--profile", "oss"]
-# principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
 # env_names = ["OSS_API_KEY"]
 #
 # Optional private JSON object of variable names to string values (never sourced),
@@ -118,67 +78,56 @@ roots = ["~/Dev"]
 #                              # ANTHROPIC_AUTH_TOKEN or CLAUDE_CODE_OAUTH_TOKEN);
 #                              # "none" (also no auth) the CLI as this host set it up,
 #                              # unchecked (Bedrock, Vertex AI or Foundry use it);
-#                              # "credentials" (Claude only) the account's Anthropic key
-#                              # from Atem Credentials (`atem cred`), the workspace's
-#                              # project scope then global, through a per-session proxy
-#                              # on 127.0.0.1: the agent never holds the key, and a
-#                              # locked cred agent refuses the launch (`atem cred unlock`)
-# principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
+#                              # "credentials" the account's key from Atem Credentials
+#                              # (`atem cred`), the workspace's project scope then
+#                              # global, through a per-session proxy on 127.0.0.1: the
+#                              # agent never holds the key, and a locked cred agent
+#                              # refuses the launch (`atem cred unlock`)
 # env_names = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN"]
 # env_file = "/absolute/private/mobile.env"
 #
-# Remote callers select a profile and a workspace under the roots; they cannot
-# supply commands, args or environment values. List the provider variables your setup needs in env_names.
-# Named exports are captured when a new runtime starts with hosting enabled.
-# Repeating `runtime start` reuses the process and does not update its environment.
-# An approved env_file can supply values independently of the terminal's exports.
+# The variables env_names lists are taken from the environment of the command
+# that starts the runtime; a runtime the Atem service starts doesn't get them
+# (put them in the profile's env_file).
 
-# -- Notification routes ------------------------------------------------------
-# Enabled hosting also accepts text/context notices from authenticated native
-# members. Ordinary notices do not need a profile principal entry or start work.
-# Services need the scoped "message" op. Executable message recipients also
-# need "notify" and "prompt" plus the route's explicit principal approval.
-# Inspect delivery through the publishing client's message/task receipts.
-#
+# -- Routes and labels (optional) ---------------------------------------------
 # Tasks from your phone or Mac (native members holding control) need no route:
 # they reach any live session through the implied route "direct". Routes are
 # for services, browser grants, host senders, messages and local
 # collaboration. No route or profile may use the id "direct".
 #
-# A route selects an approved profile and the principals allowed to send work.
-# Work targets an existing session of that profile's provider in any workspace
-# under the roots, or only under the route's `paths` (relative to a root).
-# A coordinator may explicitly launch a session first, then enqueue work.
-# Remote launch-on-notification is not implemented. Local collaboration can
-# opt in per route (below). Busy agents, drafts, approvals and active control
-# leases hold work until safe delivery is possible.
+# A route selects a profile and the principals allowed to send work. A route
+# that lists no `principals` is open to the Astation this Atem is paired with
+# (`member:<its id>`, the ID `atem status` shows on its Pairing line); a list
+# of its own replaces that default. Work targets an existing session of that
+# profile's provider in any workspace under the folders, or only under the
+# route's `paths` (relative to a folder). Busy agents, drafts, approvals and
+# active control leases hold work until safe delivery is possible.
 # Increase revision when changing a route's approvals or selected profile.
 #
 # [[routes]]
 # id = "backend"
 # revision = 1
 # profile_id = "backend-codex"
-# principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
-#
-# [[routes]]
-# id = "mobile"
-# revision = 1
-# profile_id = "mobile-claude"
-# principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID"]  # optional; replaces the paired Astation
-#
-# Local collaboration requires explicit route consent: add "local" to that
-# route's principals. "local" is never valid in a profile's launch principals.
-# A route's own principals replaces the paired-Astation default: list
-# "member:YOUR_ASTATION_ID" beside "local" if the route should keep serving it.
-# These optional keys belong to a [[routes]] table:
-# labels = ["tag:mobile"]
-# paths = ["mobile"]      # only sessions in workspaces under <root>/mobile
+# principals = ["member:YOUR_ASTATION_ID", "service:YOUR_SERVICE_ID", "local"]
+# labels = ["tag:backend"]
+# paths = ["backend"]     # only sessions in workspaces under <folder>/backend
 # results = false         # opt in to receive correlated results as agent input
 # auto_report = "status"  # "final_message" opts in to assistant-text reports
+# launch = "off"          # "on_message": `atem message send --launch` may start
+#                         # one (Claude Code profiles only)
 #
-# Inside an Atem-launched agent, after enabling [collab] and route consent:
-#   atem message send --to tag:mobile "Review the mobile API contract"
+# Local collaboration: agents on a paired host may send each other work
+# (`atem message send`); it reaches the routes that list "local" in their
+# principals. Owner labels address agents, never authorize work: 1-32
+# lowercase ASCII letters, digits or hyphens after `project:` or `tag:`, at
+# most 64 per instance or route.
+# [instance]
+# labels = ["project:backend", "tag:workstation"]
+#
+# Inside an Atem-launched agent:
+#   atem message send --to tag:backend "Review the API contract"
 #   atem message reply --task TASK_ID "Contract verified"
 # Read progress with `atem message status MESSAGE_ID`.
 # Full examples: https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md
-# (section 2, this file's version 2).
+# (section 2).

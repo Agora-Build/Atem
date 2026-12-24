@@ -55,8 +55,8 @@ impl Fx {
         self.dir(rel).to_str().unwrap().to_string()
     }
 
-    /// A `runtime.toml` in `<base>/<rel>` (made first; version 2) with
-    /// `root` its one root, listing repo `repo` at `url` with every ref, its
+    /// A `runtime.toml` in `<base>/<rel>` (made first) with
+    /// `root` its one folder, listing repo `repo` at `url` with every ref, its
     /// agent configuration off: what a preparation reads again
     /// (`CreatePlan::config_dir`). Its directory.
     pub(super) fn repo_config(&self, rel: &str, root: &str, repo: &str, url: &str) -> PathBuf {
@@ -65,7 +65,7 @@ impl Fx {
         std::fs::write(
             &path,
             format!(
-                "version = 2\n[workspaces]\nroots = [{root:?}]\n[[repos]]\nrepo = \"{repo}\"\n\
+                "folders = [{root:?}]\n[[repos]]\nrepo = \"{repo}\"\n\
                  url = \"{url}\"\nrefs = [\"*\"]\n"
             ),
         )

@@ -281,10 +281,8 @@ fn a_page_through_the_bridge_reaches_the_start_view_at_its_commit() {
             Some(ORIGIN)
         ));
         drop(view);
-        // Hosting paused (a `runtime.toml` that doesn't load): the sync
-        // goes on, and a revoke is in the start view at its commit (ledger
-        // carry: a sender revoked during a pause keeps no standing).
-        rig.bridge.work.config_problem = Some("paused by the test".into());
+        // A revoke is in the start view at its commit (ledger carry: a
+        // revoked sender keeps no standing from then on).
         // A second on: the sync's pace.
         rig.bridge.feed_advance(clocks_after(2_000));
         bridge_heads(&mut rig, 2, head);
@@ -525,13 +523,13 @@ fn the_control_feeds_status_line() {
 }
 
 /// Task 33 review I1, the probe's sequence through the bridge: the link
-/// drops in an unpaused pass (the feed store's origin goes with it), hosting
-/// pauses, the link comes back and the Station rolls its feed back under
-/// the same `feed_id`. The sync's page is placed at the link's own Station
-/// (the bridge gives the store the link's origin, pause or not), so the
-/// gate never opens with the cursor anywhere but the announced head.
+/// drops (the feed store's origin goes with it), then comes back and the
+/// Station rolls its feed back under the same `feed_id`. The sync's page is
+/// placed at the link's own Station (the bridge gives the store the link's
+/// origin at each step), so the gate never opens with the cursor anywhere
+/// but the announced head.
 #[test]
-fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
+fn a_reset_read_once_the_link_is_back_lowers_the_cursor_before_the_gate_opens() {
     use crate::runtime::delegated::feeds::Feeds;
     use crate::runtime::delegated::station::LinkKind;
     use crate::runtime::delegated::{DelegatedSender, gate::GateView};
@@ -559,13 +557,12 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
             _ => panic!("loaded"),
         };
         assert!(open(&rig));
-        // The link drops in an unpaused pass.
+        // The link drops.
         let station = rig.bridge.station.as_mut().unwrap();
         station.sync_link(None, 0, || LinkKind::Routed, || None);
         rig.bridge.ensure_feeds();
         rig.bridge.feed_advance(clocks_after(2_000));
-        // Hosting pauses; the link comes back (what each pass does with it).
-        rig.bridge.work.config_problem = Some("paused by the test".into());
+        // The link comes back (what each pass does with it).
         let station = rig.bridge.station.as_mut().unwrap();
         station.sync_link(Some(2), 2, || LinkKind::Routed, || Some(ORIGIN.to_string()));
         tells_no_native(station, &s);
@@ -581,7 +578,7 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
 
 /// Task 33 fix round 1 (another path where the sync runs while host-work's
 /// pass doesn't): the feeds loaded for a device list that is no longer the
-/// committed one (a re-pin while hosting is paused, before the pass moves
+/// committed one (a re-pin, before the pass moves
 /// the store aside) take no page and open no gate.
 #[test]
 fn feeds_of_another_list_than_the_committed_one_take_no_page() {

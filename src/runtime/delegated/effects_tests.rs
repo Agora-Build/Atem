@@ -867,52 +867,6 @@ fn a_turn_a_revoke_interrupted_reads_turn_interrupted_beside_a_deadline_intent()
     });
 }
 
-/// Ruling T26a, ledger carry "standings at commit, pause included": a
-/// record's effects reach the tasks while hosting is paused (`runtime.toml`
-/// stopped loading; a stop always wins): a hold pauses the bot's unstarted
-/// task in its transaction and withdraws its attempt waiting `accepted`
-/// right after (no scheduling pass runs while paused), not counted; a later
-/// revoke cancels both. The phone's turn goes on.
-#[test]
-fn records_take_effect_while_hosting_is_paused() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = covered_bot(&mut rig, root, &os, start);
-        let running = phone_running(&mut rig, &s, "PAUSED_PHONE_RUNNING", start).await;
-        let queued = bot_task(&mut rig, &s, "PAUSED_QUEUED", start + HOUR);
-        let accepted = bot_task(&mut rig, &s, "PAUSED_ACCEPTED", start + HOUR);
-        for task in [&queued, &accepted] {
-            blocked(&mut rig, task, BEHIND).await;
-        }
-        let attempt = attempt_behind_the_turn(&mut rig, &accepted, "PAUSED_ACCEPTED");
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        assert!(!rig.bridge.hosting_enabled());
-        passes(&mut rig, 1);
-        feed(
-            &mut rig,
-            &s.log,
-            &[&bot_record(&s.log, ControlAction::Hold, 2)],
-        );
-        assert_eq!(settled(&rig, &queued), outcome(Event::Held));
-        passes(&mut rig, 1);
-        assert_eq!(settled(&rig, &accepted), outcome(Event::Held));
-        assert_eq!(
-            attempts(&rig, &accepted),
-            [(attempt, Some("withdrawn".into()), false)]
-        );
-        feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 3)]);
-        for task in [&queued, &accepted] {
-            assert_eq!(settled(&rig, task), outcome(Event::Revoked));
-        }
-        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        let text = input(&rig);
-        assert!(!text.contains("PAUSED_QUEUED") && !text.contains("PAUSED_ACCEPTED"));
-    });
-}
-
 /// Task 33 re-review N4: a new host identity moves the store aside, and
 /// with it what its records applied and asked of the bridge: the records a
 /// re-verification kept and the followups not carried out yet go, and the
@@ -1062,9 +1016,8 @@ fn attached(rig: &LocalRig, principal: &str) -> bool {
 /// service holds session-v1, as host-work answers it `busy`. A state found
 /// damaged closes every live service attachment (§H, after `busy`,
 /// `revocations not yet checked`) and refuses every service's `hello` the
-/// same way. Natives are admitted throughout. Repaired, with hosting
-/// paused, the state loads anyway (ruling T35d, A), and the bot, not
-/// revoked, is admitted again.
+/// same way. Natives are admitted throughout. Repaired, the state loads
+/// again, and the bot, not revoked, is admitted again.
 #[test]
 fn every_services_hello_is_busy_while_the_control_state_is_unchecked() {
     local_test(async |root| {
@@ -1099,9 +1052,9 @@ fn every_services_hello_is_busy_while_the_control_state_is_unchecked() {
             unchecked()
         );
         hello_as(&mut rig, &s.log, "phone-2", phone_identity()).unwrap();
-        // Repaired with hosting paused: the store, bound to this host's
-        // identity, keeps a control state, which loads whatever hosting
-        // does (ruling T35d, A): the bot, not revoked, is admitted.
+        // Repaired: the store, bound to this host's identity, keeps a
+        // control state, which loads again: the bot, not revoked, is
+        // admitted.
         rig.bridge
             .work
             .store
@@ -1114,8 +1067,6 @@ fn every_services_hello_is_busy_while_the_control_state_is_unchecked() {
             )
             .unwrap();
         rig.bridge.work.feeds = Feeds::Unloaded;
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
         passes(&mut rig, 2);
         assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
         service_hello(&mut rig, &s.log, "bot-3", "svc-bot").unwrap();
@@ -1230,10 +1181,9 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
 }
 
 /// Review I2 (D9, ruling T35c): the r9 engine's revoked services come back
-/// from the stored control state, never from memory. After a restart with
-/// hosting paused (probe B), the stored state loads anyway (ruling T35d,
-/// A), and the revoked bot's `hello` is refused `unauthorized`, `revoked`;
-/// so it is with hosting back. A channel of it live when the loaded state
+/// from the stored control state, never from memory. After a restart the
+/// stored state loads, and the revoked bot's `hello` is refused
+/// `unauthorized`, `revoked`. A channel of it live when the loaded state
 /// is first read (as one admitted before it) is fenced then, its
 /// `control_gen` raised once.
 #[test]
@@ -1251,16 +1201,13 @@ fn a_revoked_services_hello_stays_refused_across_a_restart() {
         );
         restart(&mut rig, root, &os, false, true);
         r9_link_up(&mut rig);
-        // As the restart finds them while hosting is paused: the feeds not
-        // loaded, nothing of the last run's in memory. The store keeps a
-        // control state of this identity: it loads anyway (ruling T35d, A).
-        let config = rig.bridge.work.config.clone();
+        // As the restart finds them: the feeds not loaded, nothing of the
+        // last run's in memory. The store keeps a control state of this
+        // identity, which loads.
         rig.bridge.work.feeds = Feeds::Unloaded;
         rig.bridge
             .r9
             .set_revoked_services(std::collections::HashSet::new());
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
         passes(&mut rig, 2);
         assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
         assert_eq!(
@@ -1268,14 +1215,6 @@ fn a_revoked_services_hello_stays_refused_across_a_restart() {
             revoked_refusal()
         );
         hello_as(&mut rig, &s.log, "phone-1", phone_identity()).unwrap();
-        rig.bridge.work.config = config;
-        rig.bridge.work.config_problem = None;
-        passes(&mut rig, 2);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        assert_eq!(
-            refusal(service_hello(&mut rig, &s.log, "bot-3", "svc-bot")),
-            revoked_refusal()
-        );
         // A channel of it live when the loaded state is read: as one
         // admitted before (the engine's set empty, its gate open).
         rig.bridge
@@ -1414,50 +1353,6 @@ fn a_release_makes_a_withdrawal_at_recovery_count() {
             attempts(&rig, &task),
             [(attempt, Some("withdrawn".into()), true)]
         );
-    });
-}
-
-/// Ruling T35d, A: hosting enabled, then switched off on purpose (and the
-/// runtime started again so): the store, bound to this host's identity,
-/// keeps a control state, which loads whatever hosting does. The revoked
-/// bot stays refused (`unauthorized`, `revoked`); another service, not
-/// revoked, is admitted.
-#[test]
-fn a_host_with_hosting_off_still_refuses_a_revoked_service_and_admits_another() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = fed_bot(&mut rig, root, &os, start);
-        let entry = s.log.add_service(
-            "svc-two",
-            &["host"],
-            None,
-            &["notify", "prompt", "view"],
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, entry);
-        feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 2)]);
-        rig.bridge.work.config.enabled = false;
-        assert!(!rig.bridge.hosting_enabled());
-        r9_link_up(&mut rig);
-        passes(&mut rig, 2);
-        assert_eq!(
-            refusal(service_hello(&mut rig, &s.log, "bot-1", "svc-bot")),
-            revoked_refusal()
-        );
-        service_hello(&mut rig, &s.log, "two-1", "svc-two").unwrap();
-        // A start with hosting off: nothing of the last run in memory.
-        restart(&mut rig, root, &os, false, true);
-        rig.bridge.work.config.enabled = false;
-        r9_link_up(&mut rig);
-        passes(&mut rig, 2);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        assert_eq!(
-            refusal(service_hello(&mut rig, &s.log, "bot-2", "svc-bot")),
-            revoked_refusal()
-        );
-        service_hello(&mut rig, &s.log, "two-2", "svc-two").unwrap();
     });
 }
 
@@ -1629,131 +1524,6 @@ fn a_reverify_never_admits_a_revoked_service_in_between() {
     });
 }
 
-/// Ruling T35e: hosting paused across a re-verify. The store, bound to the
-/// old identity, keeps a control state at every hosting state, and the new
-/// identity never read its feed: every service's `hello` is `busy` (the
-/// revoked bot's and an unrevoked one's), a native's admitted, in the
-/// running process and as a start finds it. Once hosting resumes and the
-/// new store's first read completes, the unrevoked service is admitted and
-/// the revoked one refused.
-#[test]
-fn a_reverify_while_hosting_is_paused_keeps_every_service_busy() {
-    use crate::session_protocol::membership::r9log::secret;
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = fed_bot(&mut rig, root, &os, start);
-        let entry = s.log.add_service(
-            "svc-two",
-            &["host"],
-            None,
-            &["notify", "prompt", "view"],
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, entry);
-        let cover = bot_record(&s.log, ControlAction::Cover, 1);
-        let revoked = bot_record(&s.log, revoke(false), 2);
-        feed(&mut rig, &s.log, &[&revoked]);
-        r9_link_up(&mut rig);
-        assert_eq!(
-            refusal(service_hello(&mut rig, &s.log, "bot-1", "svc-bot")),
-            revoked_refusal()
-        );
-        service_hello(&mut rig, &s.log, "two-1", "svc-two").unwrap();
-        // Hosting paused, then `atem pair verify`: the host's next trust
-        // generation on the same list, pinned, the session host rebound.
-        rig.bridge.work.config.enabled = false;
-        passes(&mut rig, 1);
-        s.log.add_host("host", 2, &secret("delegated host"));
-        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-            .paths
-            .pairing;
-        MembershipHost::pin(
-            &pairing,
-            &rig.bridge.dir,
-            &HostPin {
-                host_id: "host".into(),
-                host_trust_gen: 2,
-            },
-            &s.log.log,
-            &secret("delegated host"),
-        )
-        .unwrap();
-        let identity = crate::runtime::host_bridge::Identity {
-            account_id: "acct".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 2,
-        };
-        {
-            let mut cx = Cx {
-                client: &rig.app.astation_client,
-                sessions: &mut rig.sessions,
-            };
-            rig.bridge.pairing = Some(pairing);
-            rig.bridge.reopen_list_if_changed(&mut cx);
-            rig.bridge.pairing = None;
-            assert!(rig.bridge.adopt_identity(&identity, &mut cx));
-        }
-        let hello = |rig: &mut LocalRig, handle: &str, device: &str| {
-            refusal(hello_at(
-                rig,
-                &s.log,
-                handle,
-                Identity::service(device, auth(device)),
-                2,
-            ))
-        };
-        passes(&mut rig, 2);
-        assert_eq!(hello(&mut rig, "bot-a", "svc-bot"), unchecked());
-        assert_eq!(hello(&mut rig, "two-a", "svc-two"), unchecked());
-        assert!(!attached(&rig, "service:svc-two"), "fenced");
-        hello_at(&mut rig, &s.log, "phone-1", phone_identity(), 2).unwrap();
-        // As a start finds it, hosting still paused: nothing of the run in
-        // memory, the old identity's store on disk.
-        rig.bridge.work.feeds = Feeds::Unloaded;
-        rig.bridge.work.kept = None;
-        rig.bridge.r9.set_revoked_services(Default::default());
-        passes(&mut rig, 2);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Unloaded));
-        // `atem status` says why, with the way out.
-        let link = rig
-            .bridge
-            .station
-            .replace(crate::runtime::delegated::station::Station::new());
-        let line = rig.bridge.feeds_status().unwrap_or_default();
-        assert!(
-            line.contains("until this host identity's own store is made"),
-            "{line}"
-        );
-        rig.bridge.station = link;
-        assert_eq!(hello(&mut rig, "bot-b", "svc-bot"), unchecked());
-        assert_eq!(hello(&mut rig, "two-b", "svc-two"), unchecked());
-        hello_at(&mut rig, &s.log, "phone-2", phone_identity(), 2).unwrap();
-        // Hosting resumes: this identity's store, unread until the
-        // Station's feed is read from 0 into it.
-        rig.bridge.work.config.enabled = true;
-        passes(&mut rig, 1);
-        assert_eq!(
-            hello(&mut rig, "two-c", "svc-two"),
-            unchecked(),
-            "the new store, unread"
-        );
-        feed(&mut rig, &s.log, &[&cover, &revoked]);
-        passes(&mut rig, 1);
-        hello_at(
-            &mut rig,
-            &s.log,
-            "two-d",
-            Identity::service("svc-two", auth("svc-two")),
-            2,
-        )
-        .unwrap();
-        assert_eq!(hello(&mut rig, "bot-d", "svc-bot"), revoked_refusal());
-    });
-}
-
 /// Ruling T35f, m1: a new identity's store replaces the old one in one
 /// step. A failure at any step of the swap (or a crash there: nothing is
 /// undone, so the disk is as a crash just before that step leaves it)
@@ -1870,124 +1640,6 @@ fn reverify(rig: &mut LocalRig, root: &Path, s: &mut Senders) {
     assert!(rig.bridge.adopt_identity(&identity, &mut cx));
 }
 
-/// Ruling T35f, m3: a fresh store (made with its control tables, never
-/// bound) loads while hosting is paused, the host is verified again, and
-/// hosting resumes: the store's first use binds it to the new identity,
-/// whose control state it then keeps, so services are `busy` only until
-/// its first complete read, then served (not `busy` until a restart).
-#[test]
-fn a_fresh_store_loaded_while_paused_then_reverified_serves_services_after_its_read() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.work.controls = None;
-        rig.bridge.start_view().standings.clear();
-        // A first pairing's store, made with its tables, never bound.
-        let state = root.join("runtime");
-        rig.bridge.work.store = None;
-        let _ = std::fs::remove_file(state.join("host-work.sqlite"));
-        let store = Store::open(&state).unwrap();
-        FeedStore::prepare(&store).unwrap();
-        assert_eq!(store.bound().unwrap(), None);
-        rig.bridge.work.store = Some(store);
-        rig.bridge.work.kept = None;
-        rig.bridge.work.feeds = Feeds::Unloaded;
-        // Hosting paused before its first pass: the store loads.
-        rig.bridge.work.config.enabled = false;
-        passes(&mut rig, 1);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        reverify(&mut rig, root, &mut s);
-        r9_link_up(&mut rig);
-        let hello = |rig: &mut LocalRig, handle: &str| {
-            hello_at(
-                rig,
-                &s.log,
-                handle,
-                Identity::service("svc-bot", auth("svc-bot")),
-                2,
-            )
-        };
-        assert_eq!(refusal(hello(&mut rig, "bot-a")), unchecked());
-        // Hosting resumes: the store's first use binds it to this identity.
-        rig.bridge.work.config.enabled = true;
-        passes(&mut rig, 1);
-        let bound = rig.bridge.work.store.as_ref().unwrap().bound().unwrap();
-        assert_eq!(bound, Some(rig.bridge.work_host()));
-        assert_eq!(
-            refusal(hello(&mut rig, "bot-b")),
-            unchecked(),
-            "unread until its first complete read"
-        );
-        feed(
-            &mut rig,
-            &s.log,
-            &[&bot_record(&s.log, ControlAction::Cover, 1)],
-        );
-        passes(&mut rig, 1);
-        hello(&mut rig, "bot-c").unwrap();
-    });
-}
-
-/// Ruling T35f, m4 (§11.1 corrected): while hosting is paused across a
-/// re-verify, an owner's command that opens the store (`atem task list
-/// --unknown` here) moves the old identity's store aside and makes this
-/// identity's, as hosting does; `atem status` names that way out. The new
-/// store is this identity's, so it loads while paused, its first complete
-/// read is made then, and services are served, hosting still paused.
-#[test]
-fn an_owner_command_while_paused_makes_this_identitys_store() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = fed_bot(&mut rig, root, &os, start);
-        rig.bridge.work.config.enabled = false;
-        passes(&mut rig, 1);
-        reverify(&mut rig, root, &mut s);
-        passes(&mut rig, 1);
-        assert!(rig.bridge.kept_elsewhere());
-        let link = rig
-            .bridge
-            .station
-            .replace(crate::runtime::delegated::station::Station::new());
-        let line = rig.bridge.feeds_status().unwrap_or_default();
-        assert!(
-            line.contains(
-                "an owner command that opens the store, such as `atem task list --unknown`"
-            ),
-            "{line}"
-        );
-        rig.bridge.station = link;
-        assert!(rig.bridge.owner_unknown_tasks().unwrap().is_empty());
-        let bound = rig.bridge.work.store.as_ref().unwrap().bound().unwrap();
-        assert_eq!(bound, Some(rig.bridge.work_host()));
-        assert!(rig.bridge.kept_here());
-        passes(&mut rig, 1);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        r9_link_up(&mut rig);
-        let hello = |rig: &mut LocalRig, handle: &str| {
-            hello_at(
-                rig,
-                &s.log,
-                handle,
-                Identity::service("svc-bot", auth("svc-bot")),
-                2,
-            )
-        };
-        assert_eq!(refusal(hello(&mut rig, "bot-a")), unchecked());
-        feed(
-            &mut rig,
-            &s.log,
-            &[&bot_record(&s.log, ControlAction::Cover, 1)],
-        );
-        passes(&mut rig, 1);
-        assert!(!rig.bridge.hosting_enabled(), "still paused");
-        hello(&mut rig, "bot-b").unwrap();
-    });
-}
-
 /// The host's Station link up (generation `n`, the rig's r9 link with it)
 /// and the link's sends kept: what the bridge's Station step hands it.
 fn station_up(rig: &mut LocalRig, n: u64) -> crate::websocket_client::SentForTest {
@@ -1997,89 +1649,6 @@ fn station_up(rig: &mut LocalRig, n: u64) -> crate::websocket_client::SentForTes
     rig.bridge.station = Some(station);
     rig.bridge.r9_link = Some(n);
     rig.app.astation_client.capture_sent_for_test()
-}
-
-/// Task 35 re-review 2, notes for Task 36 (1 to 3): while hosting is paused
-/// across a re-verify, the store is the previous identity's: it takes no
-/// page (nothing is asked for it, nothing applies into it) and sends no
-/// ack, its unsent results included (never under the new identity's
-/// claim). Hosting resumes: the new identity's store reads the feed from
-/// 0 and acknowledges what it applied itself, under its own claim: the
-/// cover applied before is `applied` again (Atem's reading: results per
-/// identity; the Station counts per host, so nothing counts twice).
-#[test]
-fn another_identitys_store_takes_no_page_and_sends_no_ack() {
-    use atem_client::control::{AckResult, ApplicationResult};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.work.controls = None;
-        rig.bridge.start_view().standings.clear();
-        let cover = bot_record(&s.log, ControlAction::Cover, 1);
-        // Read with no send loop: its result is owed, unsent.
-        feed(&mut rig, &s.log, &[&cover]);
-        let unsent = |rig: &LocalRig| -> i64 {
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT count(*) FROM control_acks WHERE sent_gen IS NULL",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(unsent(&rig), 1);
-        rig.bridge.work.config.enabled = false;
-        passes(&mut rig, 1);
-        reverify(&mut rig, root, &mut s);
-        passes(&mut rig, 1);
-        assert!(rig.bridge.kept_elsewhere());
-        let mut sent = station_up(&mut rig, 1);
-        let heads = heads_text(&[(ORIGIN, OWN_FEED, 2)], s.log.log.head());
-        station_pass(&mut rig, 0, vec![heads.clone()]);
-        let page = page_text(&rig, 2, &[(2, &bot_record(&s.log, revoke(false), 2))]);
-        station_pass(&mut rig, 100, vec![page]);
-        assert!(
-            sent.texts().is_empty(),
-            "nothing asked, nothing acknowledged"
-        );
-        assert_eq!(unsent(&rig), 1, "still owed, never sent under gen 2");
-        let cursor = match &rig.bridge.work.feeds {
-            Feeds::Loaded(feeds) => feeds.cursor(ORIGIN, OWN_FEED),
-            _ => None,
-        };
-        assert_eq!(cursor, Some(1), "nothing applied into it");
-        // Hosting resumes: this identity's store, read from 0.
-        rig.bridge.work.config.enabled = true;
-        passes(&mut rig, 1);
-        assert_eq!(
-            unsent(&rig),
-            0,
-            "the old store's results went aside with it"
-        );
-        let mut sent = station_up(&mut rig, 2);
-        station_pass(
-            &mut rig,
-            1_000,
-            vec![heads_text(&[(ORIGIN, OWN_FEED, 1)], s.log.log.head())],
-        );
-        let page = page_text(&rig, 1, &[(1, &cover)]);
-        station_pass(&mut rig, 1_100, vec![page]);
-        let acks = acks_in(&sent.texts());
-        assert_eq!(acks.len(), 1, "{acks:?}");
-        assert_eq!(acks[0].host_trust_gen, 2);
-        let AckResult::Record { record_id, effects } = &acks[0].results[0] else {
-            panic!("a record's result");
-        };
-        assert_eq!(record_id, cover.record_id());
-        assert_eq!(effects[0].result, ApplicationResult::Applied);
-    });
 }
 
 /// Review m3 (ruling T36a; carry: "send a record's result only after the

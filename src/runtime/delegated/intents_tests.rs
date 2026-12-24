@@ -289,12 +289,13 @@ fn an_intent_withdraws_an_unstarted_attempt_and_the_task_expires() {
 }
 
 /// Task 26 re-review N2, PR 8 review n2: withdrawing an attempt still
-/// waiting `accepted` at its task's deadline is a stop, so it is done while
-/// hosting is paused too (`runtime.toml` stopped loading), and its task is
-/// `expired` (`expired before submission`) at once: the one record change
-/// of a pause. Nothing is written, and the other task's turn goes on.
+/// waiting `accepted` at its task's deadline is a stop, so it is done with
+/// hosting off too (the device list stopped opening while the runtime ran),
+/// and its task is `expired` (`expired before submission`) at once: the one
+/// record change made then. Nothing is written, and the other task's turn
+/// goes on.
 #[test]
-fn a_paused_host_withdraws_an_accepted_attempt_and_the_task_expires() {
+fn a_host_whose_list_stopped_opening_withdraws_an_accepted_attempt_and_the_task_expires() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -312,10 +313,8 @@ fn a_paused_host_withdraws_an_accepted_attempt_and_the_task_expires() {
         let attempt = attempt_behind_the_turn(&mut rig, &waiting, "PAUSED_W_WAITING");
         passes(&mut rig, 3);
         assert_eq!(attempts(&rig, &waiting), [(attempt.clone(), None, true)]);
-        // `runtime.toml` stops loading, then the deadline passes.
-        rig.bridge.work.config = Config::default();
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        assert!(!rig.bridge.hosting_enabled());
+        // The device list stops opening, then the deadline passes.
+        rig.list_fails();
         os.pass(10 * MIN);
         passes(&mut rig, 1);
         let receipt = rig.bridge.host.attempt_receipt(&attempt, &waiting).unwrap();
@@ -621,16 +620,16 @@ fn an_intent_revokes_a_native_takeover_again() {
     });
 }
 
-/// Hosting is paused (`runtime.toml` stopped loading: hosting off, as
-/// `work_config` leaves it) while a delegated turn runs, and the delegated
-/// clock reaches its deadline. Design I.4.4 still holds (ruling T26a): the
-/// deadline's intent is written and the Esc delivered once, while paused.
-/// Host-work dispatches nothing during the pause: the next task of the
-/// session gets no attempt, even once the interrupted turn ended. When the file loads
+/// Hosting is off (the device list stopped opening while the runtime ran)
+/// while a delegated turn runs, and the delegated clock reaches its
+/// deadline. Design I.4.4 still holds (ruling T26a): the deadline's intent
+/// is written and the Esc delivered once, with hosting off. Host-work
+/// dispatches nothing meanwhile: the next task of the session gets no
+/// attempt, even once the interrupted turn ended. When the list opens
 /// again, the task expires, `interrupted at deadline`, and the next task
 /// runs.
 #[test]
-fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
+fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -645,10 +644,8 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
             "waiting for an earlier task on this session",
         )
         .await;
-        // `runtime.toml` stops loading.
-        let config = std::mem::take(&mut rig.bridge.work.config);
-        rig.bridge.work.config_problem = Some("expected a table".into());
-        assert!(!rig.bridge.hosting_enabled());
+        // The device list stops opening.
+        rig.list_fails();
         os.pass(10 * MIN);
         passes(&mut rig, 1);
         let written = intents(&rig, &task);
@@ -656,7 +653,7 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
         assert_eq!(written[0].reason, IntentReason::Deadline);
         assert!(
             pending_write(&rig, &attempt).is_some(),
-            "written while paused"
+            "written with hosting off"
         );
         rig.until(|r| intents(r, &task)[0].delivered_turn.is_some())
             .await;
@@ -667,18 +664,17 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
         settle(&mut rig).await;
         escs_reach(&rig, 1).await;
         assert_eq!(escs(&rig), 1);
-        // The turn ends interrupted; host-work dispatches nothing while
-        // paused.
+        // The turn ends interrupted; host-work dispatches nothing with
+        // hosting off.
         turn_interrupted(&mut rig, &task).await;
         passes(&mut rig, 5);
         settle(&mut rig).await;
         assert!(intents(&rig, &task)[0].done_ms.is_some(), "its turn ended");
-        assert!(attempts(&rig, &next).is_empty(), "no attempt while paused");
+        assert!(attempts(&rig, &next).is_empty(), "no attempt with hosting off");
         assert!(!input(&rig).contains("PAUSED_NEXT"));
         assert_eq!(settled(&rig, &task).0, WorkState::Submitted, "untouched");
-        // The file loads again.
-        rig.bridge.work.config = config;
-        rig.bridge.work.config_problem = None;
+        // The list opens again.
+        rig.list_opens();
         passes(&mut rig, 1);
         assert_eq!(
             settled(&rig, &task),
@@ -687,36 +683,6 @@ fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
         rig.until(|r| input(r).contains("PAUSED_NEXT")).await;
         complete(&mut rig, &next).await;
         assert_eq!(escs(&rig), 1);
-    });
-}
-
-/// Hosting switched off (`enabled = false`, a deliberate stop) while a
-/// delegated turn runs past its deadline: the deadline's interrupt is
-/// still delivered, once (ruling T26a).
-#[test]
-fn hosting_switched_off_still_interrupts_a_turn_at_its_deadline() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let task = running_until_deadline(&mut rig, &phone, "OFF_RUNNING", start).await;
-        let attempt = stored_record(&rig, &task).status.receipt_id;
-        rig.bridge.work.config.enabled = false;
-        assert!(!rig.bridge.hosting_enabled());
-        os.pass(10 * MIN);
-        passes(&mut rig, 1);
-        assert!(pending_write(&rig, &attempt).is_some(), "written while off");
-        rig.until(|r| intents(r, &task)[0].delivered_turn.is_some())
-            .await;
-        for _ in 0..5 {
-            passes(&mut rig, 1);
-            assert_eq!(pending_write(&rig, &attempt), None, "once per turn");
-        }
-        settle(&mut rig).await;
-        escs_reach(&rig, 1).await;
-        assert_eq!(escs(&rig), 1);
-        assert_eq!(settled(&rig, &task).0, WorkState::Submitted);
     });
 }
 

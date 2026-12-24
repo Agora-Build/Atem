@@ -840,18 +840,24 @@ fn the_limits_refuse_a_request_busy() {
             );
             assert!(ad_tasks(rig, m).is_empty());
         };
-        // `per_workflow`.
-        rig.bridge.work.config.collab.per_workflow = 1;
+        // `per_workflow`: a workflow's messages up to the limit are
+        // admitted, the next refused, and refused again when resent.
         let first = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        let mut second = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        second.workflow_id = first.workflow_id.clone();
         ad_inbox_request(&rig, &first);
         ad_admit(&mut rig);
         assert_eq!(ad_tasks(&rig, &first).len(), 1);
+        for _ in 1..crate::runtime::collab::LIMITS.per_workflow {
+            let mut next = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+            next.workflow_id = first.workflow_id.clone();
+            ad_inbox_request(&rig, &next);
+            ad_admit(&mut rig);
+            assert_eq!(ad_tasks(&rig, &next).len(), 1);
+        }
+        let mut second = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        second.workflow_id = first.workflow_id.clone();
         ad_inbox_request(&rig, &second);
         ad_admit(&mut rig);
         busy(&rig, &second);
-        rig.bridge.work.config.collab.per_workflow = 64;
         ad_inbox_request(&rig, &second);
         ad_admit(&mut rig);
         busy(&rig, &second);

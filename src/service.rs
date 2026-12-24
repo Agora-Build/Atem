@@ -485,9 +485,11 @@ impl Service {
     }
 
     fn profiles_name_variables(&self) -> bool {
-        crate::runtime::host_work::Config::load(&self.home.join(".config/atem")).is_ok_and(
-            |config| config.enabled && config.profiles.iter().any(|p| !p.env_names.is_empty()),
-        )
+        crate::runtime::host_work::Config::load(&self.home.join(".config/atem"))
+            .config
+            .profiles
+            .iter()
+            .any(|p| !p.env_names.is_empty())
     }
 
     fn uninstall(&self, runner: &impl Runner) -> Option<String> {

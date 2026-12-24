@@ -171,10 +171,7 @@ fn wr_hash(i: usize) -> String {
 fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(
-            &mut rig,
-            &[],
-            "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
+        ws_configure(&mut rig, "[[repos]]\nrepo = \"example.com/a/repo\"\nurl = \"file:///nowhere\"\n\
              refs = [\"main\", \"release/*\"]\n",
         );
         let phone = ws_phone();
@@ -287,7 +284,7 @@ fn wr_a_list_answers_the_bounds_and_the_workspaces_it_knows() {
 fn wr_a_list_reads_each_directory_off_the_pass() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let checkout = root.join("proj-g");
         std::fs::create_dir_all(&checkout).unwrap();
         wr_git(&checkout, &["init", "-q"]);
@@ -362,8 +359,8 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
-        let roots = rig.bridge.work_roots().unwrap();
+        ws_configure(&mut rig, "");
+        let roots = rig.bridge.work_roots();
         let top = root.to_str().unwrap().to_string();
         for i in 0..300 {
             let name = format!("d{i:03}");
@@ -462,7 +459,7 @@ fn wr_a_list_of_many_records_answers_after_one_ask() {
 fn wr_a_caller_who_may_launch_no_profile_is_refused() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let stranger = wr_stranger();
         let refused = ws_refused("forbidden", "the caller may launch no profile");
         assert_eq!(
@@ -500,7 +497,7 @@ fn wr_a_caller_who_may_launch_no_profile_is_refused() {
 fn wr_a_browse_marks_checkouts_workspaces_and_sessions() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         std::fs::create_dir_all(root.join("proj-a/inner")).unwrap();
         std::fs::create_dir_all(root.join("proj-g")).unwrap();
@@ -557,7 +554,7 @@ fn wr_a_browse_marks_checkouts_workspaces_and_sessions() {
 fn wr_a_browse_reads_its_directory_off_the_pass() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         rig.bridge.work.browses.inline = false;
         let top = root.to_str().unwrap().to_string();
@@ -595,10 +592,7 @@ fn wr_a_scoped_service_lists_and_browses_only_its_projects() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(
-            &mut rig,
-            &["service:svc-proj"],
-            "[[repos]]\nrepo = \"example.com/a/in\"\nurl = \"file:///nowhere\"\n\
+        ws_configure(&mut rig, "[[repos]]\nrepo = \"example.com/a/in\"\nurl = \"file:///nowhere\"\n\
              [[repos]]\nrepo = \"example.com/a/out\"\nurl = \"file:///nowhere\"\n",
         );
         for name in ["proj-a", "proj-b"] {
@@ -736,7 +730,7 @@ fn wr_a_scoped_browse_compares_the_first_1024_names() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
+        ws_configure(&mut rig, "");
         let many = root.join("many");
         for i in 0..1030 {
             std::fs::create_dir_all(many.join(format!("n{i:04}"))).unwrap();
@@ -798,12 +792,12 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
     use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &["service:svc-proj"], "");
+        ws_configure(&mut rig, "");
         std::fs::create_dir_all(root.join("fine")).unwrap();
         std::fs::create_dir_all(root.join("broken")).unwrap();
         std::fs::write(root.join("broken/.git"), "gitdir: /nowhere/at/all\n").unwrap();
         let top = root.to_str().unwrap().to_string();
-        let roots = rig.bridge.work_roots().unwrap();
+        let roots = rig.bridge.work_roots();
         let at = roots
             .existing(&RootPath {
                 root: top.clone(),
@@ -903,7 +897,7 @@ fn wr_a_row_whose_project_was_cut_short_is_left_out_not_guessed() {
 fn wr_a_caller_holds_four_reads_and_an_unasked_one_is_dropped() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         // Under a budget that starts no background job, each read stays
         // under way however slow the host (on a slow one a later ask's job
@@ -945,7 +939,7 @@ fn wr_a_browse_answer_is_kept_from_when_it_is_first_given() {
     use crate::runtime::workspaces::DirId;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         std::fs::create_dir_all(root.join("one")).unwrap();
         let phone = ws_phone();
         let top = root.to_str().unwrap().to_string();
@@ -981,7 +975,7 @@ fn wr_a_browse_answer_is_kept_from_when_it_is_first_given() {
 fn wr_a_change_and_the_kept_time_drop_an_answer_given() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        ws_configure(&mut rig, &[], "");
+        ws_configure(&mut rig, "");
         let phone = ws_phone();
         rig.bridge.work.lists.forget();
         wr_workspaces(wr_list(&mut rig, &phone, None, None));
