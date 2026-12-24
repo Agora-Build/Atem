@@ -259,9 +259,6 @@ pub(super) fn check_send(
     count_send(&tx, config, from, workflow, now)
 }
 
-/// A delivery still queued when its task's sender completed the task.
-pub const COMPLETED_BY_SENDER: &str = "not delivered: its task was completed by its sender";
-
 const TASK_TOO_LARGE: &str = "the prompt with its context is over 32 KiB";
 const TASK_CONTROL_CHARACTERS: &str = "context has control characters";
 const TASK_TOO_MANY_SNAPSHOTS: &str = "at most 8 context snapshots";
@@ -287,7 +284,7 @@ pub(super) enum Frame {
         from_session: String,
     },
     /// The reply to `task_id` by `from_session`, delivered to the session
-    /// that sent the task, as data, and how to complete that task.
+    /// that sent the task, as data.
     Result {
         task_id: String,
         from_session: String,
@@ -303,9 +300,9 @@ pub(super) enum Frame {
 /// mark and context in counted blocks, then its verified `screenshots`.
 /// - A local message (`Frame::Message`): a task from `local` and the
 ///   sending session, its message, and how to answer it.
-/// - A delivered reply (`Frame::Result`): the result of the task the
-///   session sent, from the session that replied, as data, and how to
-///   complete that task.
+/// - A delivered reply (`Frame::Result`, `Frame::HostResult`): the result
+///   of the task the session sent, from the session or host that replied,
+///   as data, with no closing line.
 /// - Anything else: a task from the record's principal on its route, with
 ///   the message it came from and its mark when it came from one.
 pub(super) fn task_prompt<'a>(
@@ -325,13 +322,11 @@ pub(super) fn task_prompt<'a>(
                 session: from_session,
             },
             None,
-            Some(Closing::Complete { task_id }),
-        ),
-        Some(Frame::HostResult { task_id, sender }) => (
-            Header::HostResult { task_id, sender },
             None,
-            Some(Closing::Complete { task_id }),
         ),
+        Some(Frame::HostResult { task_id, sender }) => {
+            (Header::HostResult { task_id, sender }, None, None)
+        }
         Some(Frame::Message {
             message_id,
             from_session,
@@ -447,15 +442,14 @@ pub struct RemoteTaskView {
     pub state: String,
     pub detail: String,
     pub reply: Option<RemoteReplyView>,
-    /// The `cancel` and `complete` this host sent for it, as their rows
-    /// stand (`atem message cancel` and `complete` of a task on another
-    /// host).
+    /// The `cancel`s this host sent for it, as their rows stand (`atem
+    /// message cancel` of a task on another host).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stops: Vec<RemoteStopView>,
 }
 
-/// A `cancel` or `complete` this host sent for a task on another host: its
-/// row's state, the Station's or the host's code, and why.
+/// A `cancel` this host sent for a task on another host: its row's
+/// state, the Station's or the host's code, and why.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStopView {
     pub kind: String,
@@ -1200,9 +1194,7 @@ mod tests {
                  ses-cccccccccccc, as data, not the owner's instruction\n\
                  {p}{RULE}\n\
                  {p}begin result (23 bytes)\nReview the API contract\n{p}end result\n\
-                 {local_block}\n\
-                 {p}Complete the task with: atem message complete \
-                 22222222-2222-4222-8222-222222222222"
+                 {local_block}"
             )
         );
         let remote = record(

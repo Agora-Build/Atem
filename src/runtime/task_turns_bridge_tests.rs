@@ -176,7 +176,7 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
             }
         }
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
             .await;
         // Typed in the terminal: no task's.
         rig.bridge
@@ -223,7 +223,7 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
         .await;
         let user = prompt_message(&rig, &receipt).unwrap().message_id;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
             .await;
         // The worker's snapshot, as a new broker takes it.
         let session = rig.sessions.get_mut(&rig.sid).unwrap();
@@ -508,7 +508,7 @@ fn a_result_delivery_carries_no_mark() {
             )
             .unwrap();
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
             .await;
         let delivery = |r: &LocalRig| {
             results::load(&r.bridge.work.store.as_ref().unwrap().db, &task)

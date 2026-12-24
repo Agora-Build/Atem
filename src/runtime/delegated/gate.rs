@@ -150,7 +150,7 @@ impl Gates {
     }
 
     /// The host senders whose task starts their own inbox rows hold, as
-    /// the store committed them (a request, `cancel` or `complete` waiting
+    /// the store committed them (a request or `cancel` waiting
     /// for admission, one held for room among its sender's early stops
     /// included, ruling R47): read from the same store as the mailbox part,
     /// so a restart has them before the part opens.

@@ -4,7 +4,7 @@
 //! mailbox's. The decisions themselves are the bridge's (`admit_pass.rs`);
 //! here is what they keep.
 //!
-//! - **Early stops** (`mail_stops`, ruling R38): a `cancel` or `complete`
+//! - **Early stops** (`mail_stops`, ruling R38): a `cancel`
 //!   opened before its request (a free between two pages can open a later
 //!   object of a sender first) is kept, bound to its sender, its own object
 //!   id, the task it names and its sender's generation and epoch, until its
@@ -155,7 +155,7 @@ pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     Ok(())
 }
 
-/// `row`, a `cancel` or `complete` (`kind`) of `task_id` opened before its
+/// `row`, a `cancel` of `task_id` opened before its
 /// request, kept as an early stop until its expiry, bound to its sender's
 /// authorization generation and membership epoch now (`standing`; review
 /// L5: after a revoke and a readmit, or a removal and a re-add, it no
@@ -165,7 +165,6 @@ pub fn keep_stop(
     tx: &Transaction,
     row: &InboxRow,
     task_id: &str,
-    kind: &str,
     standing: (u64, u64),
 ) -> Result<bool> {
     let kept: u64 = tx.query_row(
@@ -178,12 +177,11 @@ pub fn keep_stop(
     }
     tx.execute(
         "INSERT OR IGNORE INTO mail_stops(sender_host, object_id, task_id, kind, expires_at,
-            generation, epoch) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            generation, epoch) VALUES(?1, ?2, ?3, 'cancel', ?4, ?5, ?6)",
         params![
             row.sender_host,
             row.object_id,
             task_id,
-            kind,
             row.expires_at,
             standing.0,
             standing.1
@@ -197,8 +195,6 @@ pub fn keep_stop(
 pub struct TakenStop {
     /// Its own object id: what answers it when it isn't reached.
     pub object_id: String,
-    /// `cancel` or `complete`.
-    pub kind: String,
     /// Kept at its sender's standing now (generation, epoch); else it no
     /// longer applies (review L5).
     pub current: bool,
@@ -206,7 +202,8 @@ pub struct TakenStop {
 
 /// The early stops of `sender_host` naming `task_id`, taken (all of them,
 /// by object id): each with whether it still applies, so the ones that
-/// don't are answered (review N3).
+/// don't are answered (review N3). Every early stop is a `cancel`; a row of
+/// another kind (an earlier build's) goes with them, unread.
 pub fn take_stops(
     tx: &Transaction,
     sender_host: &str,
@@ -215,14 +212,13 @@ pub fn take_stops(
 ) -> Result<Vec<TakenStop>> {
     let stops: Vec<TakenStop> = {
         let mut q = tx.prepare(
-            "SELECT object_id, kind, generation=?3 AND epoch=?4 FROM mail_stops
-            WHERE sender_host=?1 AND task_id=?2 ORDER BY object_id",
+            "SELECT object_id, generation=?3 AND epoch=?4 FROM mail_stops
+            WHERE sender_host=?1 AND task_id=?2 AND kind='cancel' ORDER BY object_id",
         )?;
         q.query_map(params![sender_host, task_id, standing.0, standing.1], |r| {
             Ok(TakenStop {
                 object_id: r.get(0)?,
-                kind: r.get(1)?,
-                current: r.get(2)?,
+                current: r.get(1)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
