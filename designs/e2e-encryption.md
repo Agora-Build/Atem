@@ -6113,8 +6113,8 @@ received, so no two encodings of one ciphertext pass for each other.
 
 **Versions and counters** (#236 review I2, I5, M6, M14, N2).
 - `version`: per scope and name, from 1, up by one at every change of the
-  value or the display name, never used again for that name in that scope
-  (also after a delete). A re-encryption under a new scope kid keeps it.
+  value or the display name. A name deleted and added again starts at 1.
+  A re-encryption under a new scope kid keeps it.
 - A manifest's `counter`: per `scope_hmac`, up at every change of the
   manifest. A re-encryption under a new kid is a change, and so is a
   re-sign of unchanged content: there is never a second statement at a
