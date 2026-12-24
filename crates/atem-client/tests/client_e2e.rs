@@ -4737,3 +4737,412 @@ mod workspace_ops {
         }
     }
 }
+
+/// v0.20.0's item requests (designs/messages-and-tasks.md §9, §12):
+/// `work_resume`, `work_done` and `activity_list` go only to a host that
+/// lists their feature, each tracked until an answer bound to it comes;
+/// `activity_changed` is read once a list was answered on the attachment.
+/// The host's side is a later step: the stand-in's answers are the test's
+/// (`HostCore::items`).
+mod item_ops {
+    use super::*;
+    use atem_client::session::host_work::{HostTarget, WORK_FEATURE};
+    use atem_client::session::items::{
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, Item, Kind,
+        Request, Response, ResultBody, Status,
+    };
+
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const OTHER: &str = "aaaaaaaa-0000-4000-8000-0000000000a2";
+    const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const AT: u64 = 1_793_264_005_000;
+
+    /// The host lists both features and answers with `items`.
+    fn serve(world: &World, items: fn(&Value, &str, &str) -> Vec<Value>) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| {
+            w.features
+                .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+        });
+        core.items = Some(items);
+    }
+
+    fn host_of(attached: &Attached) -> HostTarget {
+        let w = attached.welcome();
+        HostTarget {
+            account_id: w.account_id.clone(),
+            atem_device_id: w.atem_device_id.clone(),
+            host_trust_gen: w.host_trust_gen,
+        }
+    }
+
+    fn answer(data: &Value, attachment_gen: &str, channel_id: &str, result: ResultBody) -> Value {
+        Response {
+            id: ANSWER.into(),
+            re: data["id"].as_str().unwrap().into(),
+            host: serde_json::from_value(data["host"].clone()).unwrap(),
+            attachment_gen: attachment_gen.into(),
+            channel_id: channel_id.into(),
+            result,
+        }
+        .to_json()
+    }
+
+    fn status(task_id: &str, status: Status) -> ResultBody {
+        ResultBody::Item(Item::new(task_id, Kind::Task, status, None, 7, AT).unwrap())
+    }
+
+    fn entry(seq: u64, project: Option<&str>) -> Entry {
+        Entry::new(
+            seq,
+            TASK,
+            Kind::Task,
+            project,
+            EntryFrom {
+                sender: "member:dev-phone".into(),
+                session: None,
+            },
+            EntryTo::Host {
+                host_id: "host-a".into(),
+                sessions: vec![SES_A.into()],
+            },
+            Status::Working,
+            None,
+            4,
+            AT,
+            AT,
+        )
+        .unwrap()
+    }
+
+    fn change(seq: u64, project: Option<&str>) -> Value {
+        ActivityChanged {
+            id: ANSWER.into(),
+            entry: entry(seq, project),
+        }
+        .to_json()
+    }
+
+    /// A decision's task as it then stands; one entry after the cursor, and
+    /// the change after it.
+    fn honest(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let result = match data["op"].as_str() {
+            Some("work_resume") => status(task, Status::Delivered),
+            Some("work_done") => status(task, Status::Completed),
+            _ => {
+                let after = data["after"].as_u64().unwrap();
+                let project = data["project_id"].as_str();
+                let page = Activity::new(vec![entry(after + 1, project)], after + 1, false);
+                return vec![
+                    answer(
+                        data,
+                        attachment_gen,
+                        channel_id,
+                        ResultBody::Activity(page.unwrap()),
+                    ),
+                    change(after + 2, project),
+                ];
+            }
+        };
+        vec![answer(data, attachment_gen, channel_id, result)]
+    }
+
+    /// The `session` message of `op` a family event carries, if any.
+    fn family(events: &[Event], op: &str) -> Option<Value> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) => f.data.clone().filter(|d| d["op"] == op),
+            _ => None,
+        })
+    }
+
+    /// A host that lists neither feature is never sent the requests, by the
+    /// methods or by the generic `send`: nothing is sealed, so the channel
+    /// carries on. One that lists `host.work` alone is sent a decision, not
+    /// the list.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let none = Some(ConnectError::Request("host feature not available"));
+        assert_eq!(attached.send_work_resume(TASK, DECISION, now()).err(), none);
+        assert_eq!(attached.send_work_done(TASK, DECISION, now()).err(), none);
+        assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
+        let host = host_of(&attached);
+        for request in [
+            Request::work_resume(MINE, &host, TASK, DECISION),
+            Request::work_done(MINE, &host, TASK, DECISION),
+            Request::activity_list(MINE, &host, Some(PROJECT), 0),
+        ] {
+            assert_eq!(attached.send(&request.to_json(), now()).err(), none);
+        }
+        assert_eq!(list(&mut attached, &mut wire, now()), vec![SES_A, SES_B]);
+
+        world.core.lock().unwrap().welcome_override =
+            Some(|w| w.features.push(WORK_FEATURE.into()));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
+        attached.send_work_done(TASK, DECISION, now()).unwrap();
+    }
+
+    /// A decision is checked as the host reads it, sent once while it waits,
+    /// and answered with the task's status; the answer ends the wait.
+    #[test]
+    fn a_decision_is_answered_with_the_tasks_status() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let invalid = Some(ConnectError::Request("invalid_request"));
+        assert_eq!(
+            attached.send_work_resume(TASK, "again", now()).err(),
+            invalid
+        );
+        assert_eq!(
+            attached.send_work_done("task-1", DECISION, now()).err(),
+            invalid
+        );
+        let host = host_of(&attached);
+        let mut built = Request::work_resume(MINE, &host, TASK, DECISION).to_json();
+        built["data"]["detail"] = json!("try again");
+        assert_eq!(attached.send(&built, now()).err(), invalid);
+        let stale = HostTarget {
+            host_trust_gen: host.host_trust_gen + 1,
+            ..host.clone()
+        };
+        let other_gen = Request::work_resume(MINE, &stale, TASK, DECISION);
+        assert_eq!(
+            attached.send(&other_gen.to_json(), now()).err(),
+            Some(ConnectError::Request("stale host target"))
+        );
+
+        let request = Request::work_resume(MINE, &host, TASK, DECISION);
+        let frame = attached.send(&request.to_json(), now()).unwrap();
+        assert_eq!(
+            attached.send(&request.to_json(), now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "host_work_result").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert!(response.answers(&request));
+        let ResultBody::Item(item) = &response.result else {
+            panic!("an item");
+        };
+        assert_eq!(
+            (item.id(), item.status(), item.n()),
+            (TASK, Status::Delivered, 7)
+        );
+        // Answered: its id waits for nothing any more.
+        attached.send(&request.to_json(), now()).unwrap();
+
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let (id, frame) = attached.send_work_done(TASK, DECISION, now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "host_work_result").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert_eq!(response.re, id);
+        assert_eq!(response.result, status(TASK, Status::Completed));
+    }
+
+    /// An answer that isn't its request's (another task's status, another
+    /// attachment's result, a page for a decision) fails the record.
+    #[test]
+    fn an_answer_not_bound_to_its_request_is_refused() {
+        let another_task: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(OTHER, Status::Delivered),
+            )]
+        };
+        let another_attachment: fn(&Value, &str, &str) -> Vec<Value> = |data, _, channel| {
+            vec![answer(
+                data,
+                ANSWER,
+                channel,
+                status(TASK, Status::Delivered),
+            )]
+        };
+        let a_page: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let page = Activity::new(Vec::new(), 0, false).unwrap();
+            vec![answer(data, gen_, channel, ResultBody::Activity(page))]
+        };
+        let not_an_item: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = answer(data, gen_, channel, status(TASK, Status::Delivered));
+            sent["data"]["result"]["item"]["status"] = json!("failed");
+            vec![sent]
+        };
+        for (what, items, refused) in [
+            (
+                "another task's status",
+                another_task,
+                "unbound host work result",
+            ),
+            (
+                "another attachment's result",
+                another_attachment,
+                "unbound host work result",
+            ),
+            ("a page", a_page, "unbound host work result"),
+            ("a status no item has", not_an_item, "status"),
+        ] {
+            let world = World::new(&L);
+            serve(&world, items);
+            let now = || world.mono();
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
+    }
+
+    /// The list's page, then the host's `activity_changed`: both `session`
+    /// family events. A page that doesn't follow the cursor asked with is
+    /// refused.
+    #[test]
+    fn the_activity_list_then_its_changes() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (id, frame) = attached
+            .send_activity_list(Some(PROJECT), 41, now())
+            .unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            family(e, "activity_changed").is_some()
+        });
+        let response = Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+        assert_eq!(response.re, id);
+        let ResultBody::Activity(page) = &response.result else {
+            panic!("a page");
+        };
+        assert_eq!((page.next(), page.more()), (42, false));
+        assert_eq!(page.entries(), [entry(42, Some(PROJECT))]);
+        let changed =
+            ActivityChanged::from_data(&family(&events, "activity_changed").unwrap()).unwrap();
+        assert_eq!(changed.entry, entry(43, Some(PROJECT)));
+
+        let behind: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let page = Activity::new(vec![entry(41, None)], 41, false).unwrap();
+            vec![answer(data, gen_, channel, ResultBody::Activity(page))]
+        };
+        world.core.lock().unwrap().items = Some(behind);
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 41, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("unbound host work result"))
+        );
+    }
+
+    /// Before a list was answered on the attachment no `activity_changed`
+    /// is read: it is a message the client doesn't know. After one, a
+    /// change that doesn't read fails the record with why.
+    #[test]
+    fn a_change_is_read_only_after_a_list() {
+        let early: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            vec![
+                answer(data, gen_, channel, status(TASK, Status::Delivered)),
+                change(1, None),
+            ]
+        };
+        let world = World::new(&L);
+        serve(&world, early);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_work_resume(TASK, DECISION, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the answer");
+        assert!(
+            family(
+                &attached.on_frame(&reply, now()).unwrap(),
+                "host_work_result"
+            )
+            .is_some()
+        );
+        let reply = wire.recv().expect("the change");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("not a session-family message"))
+        );
+
+        let bad: fn(&Value, &str, &str) -> Vec<Value> = |data, gen_, channel| {
+            let mut sent = honest(data, gen_, channel);
+            sent[1]["data"]["entry"]["seq"] = json!(0);
+            sent
+        };
+        world.core.lock().unwrap().items = Some(bad);
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_activity_list(None, 0, now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("the page");
+        assert!(
+            family(
+                &attached.on_frame(&reply, now()).unwrap(),
+                "host_work_result"
+            )
+            .is_some()
+        );
+        let reply = wire.recv().expect("the change");
+        assert_eq!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed("seq"))
+        );
+    }
+
+    /// The host's error ends the wait: the same id may go again. (The
+    /// stand-in host, like today's runtime, doesn't know the ops.)
+    #[test]
+    fn an_error_ends_the_wait() {
+        let world = World::new(&L);
+        world.core.lock().unwrap().welcome_override = Some(|w| {
+            w.features
+                .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+        });
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+        let request = Request::activity_list(MINE, &host_of(&attached), None, 0);
+        let frame = attached.send(&request.to_json(), now()).unwrap();
+        assert_eq!(
+            attached.send(&request.to_json(), now()).err(),
+            Some(ConnectError::Request("duplicate host work message id"))
+        );
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            error_code(e).is_some()
+        });
+        assert_eq!(error_code(&events).as_deref(), Some("invalid_request"));
+        attached.send(&request.to_json(), now()).unwrap();
+    }
+}

@@ -32,13 +32,22 @@
 //! need (`KeyPlainInfo`); answer with `ClientConnection::send_key_get`, then
 //! `send_key_put`. `PushHintBook::offer_key` keeps it (a resolved hint
 //! dominates its need's opens).
+//!
+//! The sixth kind, `astation_message` (designs/messages-and-tasks.md §4.3:
+//! a message to the people in Astation, told to every member device
+//! holding `manage`; no host sends one yet), has its own verifier and
+//! object as well, `verify_astation_message_hint` and
+//! `AstationMessageHint`: `open` gives the message's id, the session that
+//! sent it and the start of its text (`AstationMessageInfo`).
+//! `PushHintBook::offer_astation_message` keeps it.
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
-    self, Accepted, AlertHint, AlertKey, ApprovalKey, DeviceClass, Hint, HintBook, HintState,
+    self, Accepted, AlertHint, AlertKey, ApprovalKey,
+    AstationMessageHint as CoreAstationMessageHint, DeviceClass, Hint, HintBook, HintState,
     Identity, KeyHint as CoreKeyHint, KeyHintState, KeyNeedKey, KeyReason as CoreKeyReason,
     RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey, UnlockHint as CoreUnlockHint,
     UnlockHintState, UnlockKey, UnlockReason as CoreUnlockReason, Verifier,
@@ -425,6 +434,17 @@ impl PushHintBook {
     /// Whether the book holds the resolved hint of `need`: close its prompt.
     pub fn is_key_resolved(&self, need: KeyNeedRef) -> Result<bool> {
         Ok(self.lock().is_key_resolved(&need.to_key()?))
+    }
+
+    /// Offers a verified `astation_message` hint: the same bytes again are
+    /// idempotent; any other hint for the same message and device (its
+    /// `hint_id` and `device_id`, another `created_at` included) is refused
+    /// `duplicate` (the first stays); a new one must carry its sealed part
+    /// (`bad_sealed`).
+    pub fn offer_astation_message(&self, hint: Arc<AstationMessageHint>) -> Result<HintOffer> {
+        Ok(offer_of(
+            self.lock().offer_astation_message(hint.hint.clone())?,
+        ))
     }
 
     /// Forgets hints whose `expires_at + 300 s` passed.
@@ -1110,6 +1130,245 @@ pub fn sign_key_resolved_hint(
         resolved_at,
     )?;
     Ok(object_json(&object))
+}
+
+// ------------------------------------------- the astation_message hint
+
+io_record! {
+    /// What an `astation_message` hint seals (designs/messages-and-tasks.md
+    /// §4.3): the message's id, the session that sent it (none from the
+    /// owner's terminal) and the start of its text, cut by the host as a
+    /// `task_status` hint's detail is (at most 256 bytes, no control or
+    /// format character, perhaps empty). The whole message is read over the
+    /// host's channel.
+    pub struct AstationMessageInfo {
+        pub message_id: String,
+        pub from_session: Option<String>,
+        pub text: String,
+    }
+}
+
+/// A verified `astation_message` hint (only `verify_astation_message_hint`
+/// makes one).
+#[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
+pub struct AstationMessageHint {
+    hint: CoreAstationMessageHint,
+}
+
+impl AstationMessageHint {
+    pub(crate) fn open_with(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &str,
+        device_id: &str,
+    ) -> Result<AstationMessageInfo> {
+        let plain = self
+            .hint
+            .open(provider, &KeyId::new(enc_key_id), device_id)?;
+        Ok(AstationMessageInfo {
+            message_id: plain.message_id,
+            from_session: plain.from_session,
+            text: plain.text,
+        })
+    }
+}
+
+/// §R9.9's verification of an `astation_message` hint with the verifier's
+/// log and wall clock, in a `task_status` hint's order: exact fields (an
+/// unknown field, another `kind`, a `hint_id` that isn't a lowercase UUID
+/// v4: `malformed`), the host's newest key, binding, the window
+/// (`expires_at` after `created_at` by at most 15 minutes:
+/// `invalid_times`), skew (the verifier's rule), staleness (`expires_at +
+/// 300 s`). `Push{code}` otherwise. Every other kind is `malformed` here,
+/// and this kind for theirs.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_astation_message_hint(
+    hint_json: String,
+    log: Arc<MembershipLog>,
+    now_ms: u64,
+    verifier: PushVerifier,
+) -> Result<Arc<AstationMessageHint>> {
+    let object = signed(&hint_json)?;
+    let verifier = match verifier {
+        PushVerifier::Client => Verifier::Client,
+        PushVerifier::Relay => Verifier::Relay,
+    };
+    let hint = CoreAstationMessageHint::verify(&object, &log.lock(), now_ms, verifier)?;
+    Ok(Arc::new(AstationMessageHint { hint }))
+}
+
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+impl AstationMessageHint {
+    /// What the hint is about, by its `hint_id` (the message's own id is in
+    /// the sealed part only: `open`): the notification collapses on it.
+    pub fn hint(&self) -> TaskHintRef {
+        self.hint.key().into()
+    }
+
+    /// The member device the hint is for.
+    pub fn device_id(&self) -> String {
+        self.hint.device_id().to_owned()
+    }
+
+    /// The id of that device's `enc_key` the hint is sealed to.
+    pub fn enc_kid(&self) -> String {
+        self.hint.enc_kid().to_owned()
+    }
+
+    pub fn sealed_hash(&self) -> String {
+        self.hint.sealed_hash().to_hex()
+    }
+
+    pub fn created_at(&self) -> u64 {
+        self.hint.created_at()
+    }
+
+    pub fn expires_at(&self) -> u64 {
+        self.hint.expires_at()
+    }
+
+    /// The hint's `push_ack` entry (canonical JSON).
+    pub fn ack_json(&self) -> String {
+        ack_json(&self.hint.identity())
+    }
+
+    /// The hint in canonical JSON (what to forward or store).
+    pub fn json(&self) -> String {
+        object_json(self.hint.object())
+    }
+
+    /// The sealed part is the one `sealed_hash` names.
+    pub fn check_sealed(&self) -> Result<()> {
+        Ok(self.hint.check_sealed()?)
+    }
+}
+
+#[cfg(feature = "uniffi")]
+#[uniffi::export]
+impl AstationMessageHint {
+    /// Opens the sealed part with this device's `enc_key` (`enc_key_id` in
+    /// the provider) as `device_id`: the message's id, its sending session
+    /// and the start of its text. Refused before anything is opened for
+    /// another device or key.
+    pub fn open(
+        &self,
+        provider: Arc<dyn crate::provider::AppKeyProvider>,
+        enc_key_id: String,
+        device_id: String,
+    ) -> Result<AstationMessageInfo> {
+        self.open_with(
+            &crate::provider::Platform(provider),
+            &enc_key_id,
+            &device_id,
+        )
+    }
+}
+
+#[cfg(all(feature = "host", feature = "uniffi"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sign_astation_message_hint_with(
+    provider: &dyn KeyProvider,
+    host_key_id: &str,
+    hint: &TaskHintRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKeyData,
+    plain: &AstationMessageInfo,
+    ikm_e: Option<Vec<u8>>,
+) -> Result<String> {
+    let key = TaskHintKey {
+        account_id: hint.account_id.clone(),
+        genesis_hash: hash_of(&hint.genesis_hash)?.to_hex(),
+        host_id: hint.host_id.clone(),
+        host_trust_gen: hint.host_trust_gen,
+        hint_id: hint.hint_id.clone(),
+    };
+    let host = KeyId::new(host_key_id);
+    let enc_key = enc_key.to_key()?;
+    let plain = push::AstationMessagePlain {
+        message_id: plain.message_id.clone(),
+        from_session: plain.from_session.clone(),
+        text: plain.text.clone(),
+    };
+    let object = match ikm_e {
+        None => push::astation_message_hint(
+            provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain,
+        )?,
+        #[cfg(feature = "test-vectors")]
+        Some(ikm) => {
+            let ikm: [u8; 32] = ikm
+                .as_slice()
+                .try_into()
+                .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
+            push::astation_message_hint_with_ikm(
+                provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain, &ikm,
+            )?
+        }
+        #[cfg(not(feature = "test-vectors"))]
+        Some(_) => return Err(AtemError::malformed("ikm_e is for the vectors only")),
+    };
+    Ok(object_json(&object))
+}
+
+/// Host role (feature `host`, never in an app build): one
+/// `astation_message` hint for the member device `device_id` (a native
+/// member holding `manage` at the head), the message's id, sending session
+/// and text sealed to its `enc_key`, signed with `host_channel_key`.
+#[cfg(all(feature = "uniffi", feature = "host"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_astation_message_hint(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    hint: TaskHintRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: AstationMessageInfo,
+) -> Result<String> {
+    sign_astation_message_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &hint,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        None,
+    )
+}
+
+/// `sign_astation_message_hint` with the HPKE ephemeral
+/// `DeriveKeyPair(ikm_e)`: the known-answer vectors only (features `host`
+/// and `test-vectors`).
+#[cfg(all(feature = "uniffi", feature = "host", feature = "test-vectors"))]
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn sign_astation_message_hint_with_ikm(
+    provider: Arc<dyn crate::provider::AppKeyProvider>,
+    host_key_id: String,
+    hint: TaskHintRef,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_key: PublicKeyData,
+    plain: AstationMessageInfo,
+    ikm_e: Vec<u8>,
+) -> Result<String> {
+    sign_astation_message_hint_with(
+        &crate::provider::Platform(provider),
+        &host_key_id,
+        &hint,
+        created_at,
+        expires_at,
+        &device_id,
+        &enc_key,
+        &plain,
+        Some(ikm_e),
+    )
 }
 
 /// The stages for one recipient and when each is due (signed `created_at`

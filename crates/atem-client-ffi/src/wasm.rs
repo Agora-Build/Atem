@@ -1579,6 +1579,169 @@ pub fn host_work_rollback_refusal_texts() -> JsResult<JsValue> {
     to_js(&crate::host_work::host_work_rollback_refusal_texts())
 }
 
+// --------------------------------------------- items (v0.20.0; no host yet)
+
+/// A safe integer that isn't a time.
+fn count(v: f64, what: &str) -> JsResult<u64> {
+    ms(v).map_err(|_| bad(&format!("{what} is a non-negative safe integer")))
+}
+
+/// The status with this wire name, itself; `null` for any other text.
+#[wasm_bindgen(js_name = itemStatusRead)]
+pub fn item_status_read(name: String) -> JsResult<JsValue> {
+    to_js(&crate::items::item_status_read(name))
+}
+
+/// What holds of a status: `{name, inReceipt, message, task}`.
+#[wasm_bindgen(js_name = itemStatusInfo)]
+pub fn item_status_info(status: &str) -> JsResult<JsValue> {
+    to_js(&crate::items::item_status_info(io_name(status, "status")?))
+}
+
+/// Whether an item of `kind` (`message`, `task`) with `status` is
+/// finished: Completed or Cancelled, or, for a message, Consumed.
+#[wasm_bindgen(js_name = itemFinished)]
+pub fn item_finished(kind: &str, status: &str) -> JsResult<bool> {
+    Ok(crate::items::item_finished(
+        io_name(kind, "kind")?,
+        io_name(status, "status")?,
+    ))
+}
+
+/// The reason `text` beside `status`: `{text, kind, host?, k?, n?,
+/// sessions, turnOver?}`, `kind` `unknown` for a text the table doesn't
+/// hold there; `null` for a text that is no reason at all.
+#[wasm_bindgen(js_name = itemReasonRead)]
+pub fn item_reason_read(status: &str, text: String) -> JsResult<JsValue> {
+    to_js(&crate::items::item_reason_read(
+        io_name(status, "status")?,
+        text,
+    ))
+}
+
+/// An `item` object read strictly: `{id, kind, status, reason?, n, at,
+/// content?}`.
+#[wasm_bindgen(js_name = itemRead)]
+pub fn item_read(item_json: String) -> JsResult<JsValue> {
+    ok(crate::items::item_read(item_json))
+}
+
+/// Which of two statuses of one item on one host to keep: the one with
+/// the higher `n`.
+#[wasm_bindgen(js_name = itemReplaces)]
+pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
+    Ok(crate::items::item_replaces(
+        count(n, "n")?,
+        count(held_n, "heldN")?,
+    ))
+}
+
+/// Checks a whole `work_resume`, `work_done` or `activity_list` request
+/// by the shared core's reader: throws `malformed`, its `detail` why, for
+/// one the reader refuses.
+#[wasm_bindgen(js_name = itemRequestCheck)]
+pub fn item_request_check(message_json: String) -> JsResult<()> {
+    err(crate::items::item_request_check(message_json))
+}
+
+/// Whether a host listing `features` is sent that request (`host.work`,
+/// `host.activity`).
+#[wasm_bindgen(js_name = itemRequestAvailable)]
+pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
+    crate::items::item_request_available(message_json, features)
+}
+
+/// The answer to one of the three requests, from a `Family` event's
+/// message: `{id, re, result}`, `result` `{type: "item", item}` or `{type:
+/// "activity", page: {entries, next, more}}`.
+#[wasm_bindgen(js_name = itemResultRead)]
+pub fn item_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::items::item_result_read(message_json))
+}
+
+/// Whether a `host_work_result` message reads and answers one of the three
+/// requests (both whole messages): the connection's reader and request
+/// correlation, not its channel binding.
+#[wasm_bindgen(js_name = itemResultAnswers)]
+pub fn item_result_answers(request_json: String, result_json: String) -> bool {
+    crate::items::item_result_answers(request_json, result_json)
+}
+
+/// One activity entry read strictly: `{seq, id, kind, projectId?, from,
+/// to, status, reason?, n, createdAt, changedAt}`, `to` `{type: "host",
+/// hostId, sessions}` or `{type: "astation"}`.
+#[wasm_bindgen(js_name = activityEntryRead)]
+pub fn activity_entry_read(entry_json: String) -> JsResult<JsValue> {
+    ok(crate::items::activity_entry_read(entry_json))
+}
+
+/// An `activity_changed` from a `Family` event's message: `{id, entry}`.
+#[wasm_bindgen(js_name = activityChangedRead)]
+pub fn activity_changed_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::items::activity_changed_read(message_json))
+}
+
+/// An address read by the splitting rule: `{type: "astation"}` or `{type:
+/// "project", project, host?, repo?, session?}`.
+#[wasm_bindgen(js_name = itemAddressParse)]
+pub fn item_address_parse(text: String) -> JsResult<JsValue> {
+    ok(crate::items::item_address_parse(text))
+}
+
+/// A project address's text from its parts (`undefined` for an absent
+/// part).
+#[wasm_bindgen(js_name = itemAddressFormat)]
+pub fn item_address_format(
+    project: String,
+    host: Option<String>,
+    repo: Option<String>,
+    session: Option<String>,
+) -> JsResult<String> {
+    err(crate::items::item_address_format(
+        project, host, repo, session,
+    ))
+}
+
+/// A channel request's `target` naming one session (canonical JSON).
+#[wasm_bindgen(js_name = itemTargetSession)]
+pub fn item_target_session(
+    account_id: String,
+    atem_device_id: String,
+    host_trust_gen: f64,
+    session_id: String,
+    process_gen: String,
+) -> JsResult<String> {
+    err(crate::items::item_target_session(
+        account_id,
+        atem_device_id,
+        count(host_trust_gen, "hostTrustGen")?,
+        session_id,
+        process_gen,
+    ))
+}
+
+/// A channel request's `target` naming a project on the host, with an
+/// address's repo and session parts (`undefined` for an absent one;
+/// canonical JSON).
+#[wasm_bindgen(js_name = itemTargetProject)]
+pub fn item_target_project(
+    account_id: String,
+    atem_device_id: String,
+    host_trust_gen: f64,
+    project_id: String,
+    repo: Option<String>,
+    session: Option<String>,
+) -> JsResult<String> {
+    err(crate::items::item_target_project(
+        account_id,
+        atem_device_id,
+        count(host_trust_gen, "hostTrustGen")?,
+        project_id,
+        repo,
+        session,
+    ))
+}
+
 // ------------------------------------------------------------ identity
 
 /// [`crate::identity::atem_id_ok`].
@@ -3596,6 +3759,12 @@ impl PushHintBook {
     pub fn offer_key(&self, hint: &KeyHint) -> JsResult<JsValue> {
         ok(self.0.offer_key(hint.0.clone()))
     }
+    /// Offers a verified `astation_message` hint
+    /// (`verifyAstationMessageHint`).
+    #[wasm_bindgen(js_name = offerAstationMessage)]
+    pub fn offer_astation_message(&self, hint: &AstationMessageHint) -> JsResult<JsValue> {
+        ok(self.0.offer_astation_message(hint.0.clone()))
+    }
     /// Whether the book holds the resolved hint of `need` (`{accountId,
     /// genesisHash, hostId, hostTrustGen, needId}`).
     #[wasm_bindgen(js_name = isKeyResolved)]
@@ -4037,6 +4206,42 @@ impl ClientConnection {
         ok(self
             .0
             .send_key_put(key_state_opt(state)?, key_grants(grants)?, ms(now_ms)?))
+    }
+    /// `work_resume` (a task Paused with its turn over goes to its agent
+    /// again): `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkResume)]
+    pub fn send_work_resume(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_work_resume(task_id, request_id, ms(now_ms)?))
+    }
+    /// `work_done` (a task Paused with its turn over is done as it
+    /// stands): `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkDone)]
+    pub fn send_work_done(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self.0.send_work_done(task_id, request_id, ms(now_ms)?))
+    }
+    /// `activity_list` after the cursor `after` (0 for the start), of one
+    /// project with `projectId` (else `undefined`): `{id, frame}`; only to
+    /// a host listing `host.activity`.
+    #[wasm_bindgen(js_name = sendActivityList)]
+    pub fn send_activity_list(
+        &self,
+        project_id: Option<String>,
+        after: f64,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_activity_list(project_id, count(after, "after")?, ms(now_ms)?))
     }
 }
 
@@ -5853,6 +6058,79 @@ impl KeyHint {
     }
     /// `{kid, need}`, opened with an X25519 key of a software store (tests
     /// and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
+}
+
+/// A verified `astation_message` hint.
+#[wasm_bindgen]
+pub struct AstationMessageHint(Arc<crate::push::AstationMessageHint>);
+
+/// An `astation_message` hint's verification
+/// (`verify_astation_message_hint`).
+#[wasm_bindgen(js_name = verifyAstationMessageHint)]
+pub fn verify_astation_message_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<AstationMessageHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(AstationMessageHint(err(
+        crate::push::verify_astation_message_hint(hint_json, log.0.clone(), ms(now_ms)?, verifier),
+    )?))
+}
+
+#[wasm_bindgen]
+impl AstationMessageHint {
+    /// `{accountId, genesisHash, hostId, hostTrustGen, hintId}`.
+    pub fn hint(&self) -> JsResult<JsValue> {
+        to_js(&self.0.hint())
+    }
+    #[wasm_bindgen(js_name = deviceId)]
+    pub fn device_id(&self) -> String {
+        self.0.device_id()
+    }
+    #[wasm_bindgen(js_name = encKid)]
+    pub fn enc_kid(&self) -> String {
+        self.0.enc_kid()
+    }
+    #[wasm_bindgen(js_name = sealedHash)]
+    pub fn sealed_hash(&self) -> String {
+        self.0.sealed_hash()
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// `{messageId, fromSession?, text}`, opened with an X25519 key of a
+    /// software store (tests and tools).
     #[cfg(feature = "software-keys")]
     pub fn open(
         &self,

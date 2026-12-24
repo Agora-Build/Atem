@@ -1,0 +1,740 @@
+//! The channel requests v0.20.0 adds (designs/messages-and-tasks.md §4.2,
+//! §9, §12), `session` messages answered by a `host_work_result` or an
+//! error as host work's are (host-work-v1 §1, §7): `work_resume` and
+//! `work_done`, a person's decision about a task Paused with its turn over,
+//! answered with the task's status; `activity_list`, one page of the host's
+//! activity list, answered with `{"kind":"activity","entries","next",
+//! "more"}`; and the unsolicited `activity_changed` that follows it.
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{Item, Kind, Reason, Status, built, check_state, number, object, read_state, text};
+use crate::canonical::MAX_SAFE_INTEGER;
+use crate::identity::atem_id_ok;
+use crate::membership::entry::id_ok;
+use crate::session::host_work::{HostTarget, MAX_REQUEST_BYTES, WORK_FEATURE};
+use crate::session::messages::MAX_RECIPIENTS;
+use crate::session::wire::{is_session_id, is_uuid_v4};
+
+/// `activity_list` and `activity_changed`.
+pub const ACTIVITY_FEATURE: &str = "host.activity";
+/// An activity page holds at most this many entries.
+pub const MAX_ACTIVITY_ENTRIES: usize = 64;
+
+/// One of the three requests. Exact fields, as host work's requests: `v` 1,
+/// a fresh UUID v4 `id`, the `host` triple the welcome named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op")]
+pub enum Request {
+    /// Resume (§9): one more attempt on the same agent. `busy` unless the
+    /// task is Paused with its turn over. `request_id` is a UUID v4: sent
+    /// again, it returns the task's status and does nothing more.
+    #[serde(rename = "work_resume")]
+    WorkResume {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        task_id: String,
+        request_id: String,
+    },
+    /// Done (§9): the task is Completed as it stands.
+    #[serde(rename = "work_done")]
+    WorkDone {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        task_id: String,
+        request_id: String,
+    },
+    /// One page of the host's activity list (§12), for a member device
+    /// holding `manage`: the entries after `after`, the `seq` of the last
+    /// entry read (0 at first), of one project when `project_id` names it.
+    #[serde(rename = "activity_list")]
+    ActivityList {
+        v: u8,
+        id: String,
+        host: HostTarget,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        after: u64,
+    },
+}
+
+impl Request {
+    pub fn work_resume(id: &str, host: &HostTarget, task_id: &str, request_id: &str) -> Request {
+        Request::WorkResume {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            task_id: task_id.to_owned(),
+            request_id: request_id.to_owned(),
+        }
+    }
+
+    pub fn work_done(id: &str, host: &HostTarget, task_id: &str, request_id: &str) -> Request {
+        Request::WorkDone {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            task_id: task_id.to_owned(),
+            request_id: request_id.to_owned(),
+        }
+    }
+
+    pub fn activity_list(
+        id: &str,
+        host: &HostTarget,
+        project_id: Option<&str>,
+        after: u64,
+    ) -> Request {
+        Request::ActivityList {
+            v: 1,
+            id: id.to_owned(),
+            host: host.clone(),
+            project_id: project_id.map(str::to_owned),
+            after,
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        match self {
+            Self::WorkResume { id, .. }
+            | Self::WorkDone { id, .. }
+            | Self::ActivityList { id, .. } => id,
+        }
+    }
+
+    pub fn host(&self) -> &HostTarget {
+        match self {
+            Self::WorkResume { host, .. }
+            | Self::WorkDone { host, .. }
+            | Self::ActivityList { host, .. } => host,
+        }
+    }
+
+    /// The feature a host lists to serve it: `host.work` for a decision,
+    /// `host.activity` for the list.
+    pub fn feature(&self) -> &'static str {
+        match self {
+            Self::WorkResume { .. } | Self::WorkDone { .. } => WORK_FEATURE,
+            Self::ActivityList { .. } => ACTIVITY_FEATURE,
+        }
+    }
+
+    /// Whether a host whose welcome lists `features` serves it.
+    pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
+        features.iter().any(|f| f.as_ref() == self.feature())
+    }
+
+    /// Every field within its rule: what [`Request::from_data`] takes.
+    pub fn valid(&self) -> bool {
+        let fields = match self {
+            Self::WorkResume {
+                v,
+                task_id,
+                request_id,
+                ..
+            }
+            | Self::WorkDone {
+                v,
+                task_id,
+                request_id,
+                ..
+            } => *v == 1 && is_uuid_v4(task_id) && is_uuid_v4(request_id),
+            Self::ActivityList {
+                v,
+                project_id,
+                after,
+                ..
+            } => {
+                *v == 1
+                    && project_id.as_deref().is_none_or(is_uuid_v4)
+                    && *after <= MAX_SAFE_INTEGER
+            }
+        };
+        fields && is_uuid_v4(self.id()) && self.host().valid()
+    }
+
+    /// Reads a request's `data` as the host reads it: within host work's
+    /// request bound, one of the three ops, exactly its fields, no `null`,
+    /// each within its rule. A refusal names what it found wrong; the host
+    /// answers every one `invalid_request`.
+    pub fn from_data(value: &Value) -> Result<Request, &'static str> {
+        if serde_json::to_vec(value).map_or(true, |b| b.len() > MAX_REQUEST_BYTES) {
+            return Err("too large");
+        }
+        let decision = match value.get("op").and_then(Value::as_str) {
+            Some("work_resume" | "work_done") => true,
+            Some("activity_list") => false,
+            _ if value.is_object() => return Err("op"),
+            _ => return Err("not an object"),
+        };
+        let o = if decision {
+            object(
+                value,
+                &["v", "op", "id", "host", "task_id", "request_id"],
+                &[],
+            )?
+        } else {
+            object(value, &["v", "op", "id", "host", "after"], &["project_id"])?
+        };
+        if o["v"] != 1 {
+            return Err("v");
+        }
+        let id = text(o, "id").ok().filter(|id| is_uuid_v4(id)).ok_or("id")?;
+        let host: HostTarget = serde_json::from_value(o["host"].clone())
+            .ok()
+            .filter(|host: &HostTarget| {
+                host.valid() && serde_json::to_value(host).ok().as_ref() == Some(&o["host"])
+            })
+            .ok_or("host")?;
+        let uuid = |key| text(o, key).ok().filter(|id| is_uuid_v4(id)).ok_or(key);
+        Ok(match o["op"].as_str() {
+            Some("activity_list") => Request::activity_list(
+                id,
+                &host,
+                match o.get("project_id") {
+                    None => None,
+                    Some(_) => Some(uuid("project_id")?),
+                },
+                number(o, "after")?,
+            ),
+            Some("work_resume") => {
+                Request::work_resume(id, &host, uuid("task_id")?, uuid("request_id")?)
+            }
+            _ => Request::work_done(id, &host, uuid("task_id")?, uuid("request_id")?),
+        })
+    }
+
+    /// The `session` message: [`Request::from_data`] reads its `data` back
+    /// when the request is [`Request::valid`].
+    pub fn to_json(&self) -> Value {
+        json!({"type": "session", "data": self})
+    }
+}
+
+// ------------------------------------------------------- the activity list
+
+/// Who sent an item (§12): the sender as a principal (`host:<host_id>`,
+/// `member:<device_id>`, `service:<id>` or `browser:<grant_id>`), and the
+/// sending session's id when a session sent it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFrom {
+    pub sender: String,
+    pub session: Option<String>,
+}
+
+/// Where an item went (§12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryTo {
+    /// `{host_id, sessions?}`: the target host and, on that host, the
+    /// agents the item reached (none yet: no `sessions`).
+    Host {
+        host_id: String,
+        sessions: Vec<String>,
+    },
+    /// `{"astation": true}`: the people in Astation.
+    Astation,
+}
+
+/// One entry of a host's activity list (§12): an item on one target host
+/// with the newest status this host has. It holds no text, context or
+/// answer. Only [`Entry::new`] and [`Entry::read`] make one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    seq: u64,
+    id: String,
+    kind: Kind,
+    project_id: Option<String>,
+    from: EntryFrom,
+    to: EntryTo,
+    status: Status,
+    reason: Option<Reason>,
+    n: u64,
+    created_at: u64,
+    changed_at: u64,
+}
+
+/// A sender as a principal: one of the four forms, its id by the device
+/// list's id rule, a host's by the host id rule ([`atem_id_ok`]).
+fn principal_ok(sender: &str) -> bool {
+    sender.strip_prefix("host:").is_some_and(atem_id_ok)
+        || ["member:", "service:", "browser:"]
+            .iter()
+            .any(|form| sender.strip_prefix(form).is_some_and(id_ok))
+}
+
+impl Entry {
+    /// An entry. `seq` counts from 1; `n` is 0 before the target's first
+    /// receipt: always with Sent and Relayed, and with a Cancelled this
+    /// host recorded itself; every other status has `n` from 1. A task
+    /// reached at most one agent, a message at most 32; only a message goes
+    /// to the people in Astation. The two times are never compared: an
+    /// item's `created_at` is its sender's clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        seq: u64,
+        id: &str,
+        kind: Kind,
+        project_id: Option<&str>,
+        from: EntryFrom,
+        to: EntryTo,
+        status: Status,
+        reason: Option<Reason>,
+        n: u64,
+        created_at: u64,
+        changed_at: u64,
+    ) -> Result<Entry, &'static str> {
+        built(&reason)?;
+        let entry = Entry {
+            seq,
+            id: id.to_owned(),
+            kind,
+            project_id: project_id.map(str::to_owned),
+            from,
+            to,
+            status,
+            reason,
+            n,
+            created_at,
+            changed_at,
+        };
+        entry.check()?;
+        Ok(entry)
+    }
+
+    fn check(&self) -> Result<(), &'static str> {
+        if self.seq == 0 || self.seq > MAX_SAFE_INTEGER {
+            return Err("seq");
+        }
+        if !is_uuid_v4(&self.id) {
+            return Err("id");
+        }
+        if self.project_id.as_deref().is_some_and(|p| !is_uuid_v4(p)) {
+            return Err("project_id");
+        }
+        if !principal_ok(&self.from.sender)
+            || self
+                .from
+                .session
+                .as_deref()
+                .is_some_and(|s| !is_session_id(s))
+        {
+            return Err("from");
+        }
+        let to_ok = match &self.to {
+            EntryTo::Astation => self.kind == Kind::Message,
+            EntryTo::Host { host_id, sessions } => {
+                let most = match self.kind {
+                    Kind::Message => MAX_RECIPIENTS,
+                    Kind::Task => 1,
+                };
+                id_ok(host_id)
+                    && sessions.len() <= most
+                    && sessions.iter().all(|s| is_session_id(s))
+                    && sessions
+                        .iter()
+                        .enumerate()
+                        .all(|(i, s)| !sessions[..i].contains(s))
+            }
+        };
+        if !to_ok {
+            return Err("to");
+        }
+        check_state(
+            Some(self.kind),
+            self.status,
+            self.reason.as_ref(),
+            self.n,
+            true,
+        )?;
+        if self.created_at > MAX_SAFE_INTEGER {
+            return Err("created_at");
+        }
+        if self.changed_at > MAX_SAFE_INTEGER {
+            return Err("changed_at");
+        }
+        Ok(())
+    }
+
+    /// The host's own sequence: each change of any entry takes the next
+    /// number, and an entry carries that of its latest change.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    /// None for an item with no project.
+    pub fn project_id(&self) -> Option<&str> {
+        self.project_id.as_deref()
+    }
+    pub fn from(&self) -> &EntryFrom {
+        &self.from
+    }
+    pub fn to(&self) -> &EntryTo {
+        &self.to
+    }
+    pub fn status(&self) -> Status {
+        self.status
+    }
+    pub fn reason(&self) -> Option<&Reason> {
+        self.reason.as_ref()
+    }
+    /// The newest counter this host has: 0 before the target's first
+    /// receipt.
+    pub fn n(&self) -> u64 {
+        self.n
+    }
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+    pub fn changed_at(&self) -> u64 {
+        self.changed_at
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut from = json!({"sender": self.from.sender});
+        if let Some(session) = &self.from.session {
+            from["session"] = json!(session);
+        }
+        let to = match &self.to {
+            EntryTo::Astation => json!({"astation": true}),
+            EntryTo::Host { host_id, sessions } => {
+                let mut to = json!({"host_id": host_id});
+                if !sessions.is_empty() {
+                    to["sessions"] = json!(sessions);
+                }
+                to
+            }
+        };
+        let mut o = json!({
+            "seq": self.seq,
+            "id": self.id,
+            "kind": self.kind.as_str(),
+            "from": from,
+            "to": to,
+            "status": self.status.as_str(),
+            "n": self.n,
+            "created_at": self.created_at,
+            "changed_at": self.changed_at,
+        });
+        if let Some(project_id) = &self.project_id {
+            o["project_id"] = json!(project_id);
+        }
+        if let Some(reason) = &self.reason {
+            o["reason"] = json!(reason.as_text());
+        }
+        o
+    }
+
+    /// Reads one entry: exactly its members, no `null`, no empty
+    /// `sessions`.
+    pub fn read(value: &Value) -> Result<Entry, &'static str> {
+        let o = object(
+            value,
+            &[
+                "seq",
+                "id",
+                "kind",
+                "from",
+                "to",
+                "status",
+                "n",
+                "created_at",
+                "changed_at",
+            ],
+            &["project_id", "reason"],
+        )?;
+        let from = object(&o["from"], &["sender"], &["session"]).map_err(|_| "from")?;
+        let from = EntryFrom {
+            sender: text(from, "sender").map_err(|_| "from")?.to_owned(),
+            session: match from.get("session") {
+                None => None,
+                Some(session) => Some(session.as_str().ok_or("from")?.to_owned()),
+            },
+        };
+        let to = if o["to"].get("astation").is_some() {
+            let to = object(&o["to"], &["astation"], &[]).map_err(|_| "to")?;
+            if to["astation"] != true {
+                return Err("to");
+            }
+            EntryTo::Astation
+        } else {
+            let to = object(&o["to"], &["host_id"], &["sessions"]).map_err(|_| "to")?;
+            let sessions = match to.get("sessions") {
+                None => Vec::new(),
+                Some(list) => list
+                    .as_array()
+                    .filter(|list| (1..=MAX_RECIPIENTS).contains(&list.len()))
+                    .and_then(|list| {
+                        list.iter()
+                            .map(|s| s.as_str().map(str::to_owned))
+                            .collect::<Option<Vec<String>>>()
+                    })
+                    .ok_or("to")?,
+            };
+            EntryTo::Host {
+                host_id: text(to, "host_id").map_err(|_| "to")?.to_owned(),
+                sessions,
+            }
+        };
+        let (status, reason, n) = read_state(o)?;
+        let entry = Entry {
+            seq: number(o, "seq")?,
+            id: text(o, "id")?.to_owned(),
+            kind: Kind::parse(text(o, "kind")?).ok_or("kind")?,
+            project_id: match o.get("project_id") {
+                None => None,
+                Some(_) => Some(text(o, "project_id")?.to_owned()),
+            },
+            from,
+            to,
+            status,
+            reason,
+            n,
+            created_at: number(o, "created_at")?,
+            changed_at: number(o, "changed_at")?,
+        };
+        entry.check()?;
+        Ok(entry)
+    }
+}
+
+/// One page of the activity list: at most 64 entries in ascending `seq`,
+/// the next page's cursor `next` (never below the last entry's `seq`) and
+/// whether more follows. Only [`Activity::new`] and [`Activity::read`] make
+/// one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Activity {
+    entries: Vec<Entry>,
+    next: u64,
+    more: bool,
+}
+
+impl Activity {
+    pub fn new(entries: Vec<Entry>, next: u64, more: bool) -> Result<Activity, &'static str> {
+        if entries.len() > MAX_ACTIVITY_ENTRIES
+            || !entries.windows(2).all(|pair| pair[0].seq < pair[1].seq)
+        {
+            return Err("entries");
+        }
+        if next > MAX_SAFE_INTEGER || entries.last().is_some_and(|last| next < last.seq) {
+            return Err("next");
+        }
+        Ok(Activity {
+            entries,
+            next,
+            more,
+        })
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+    /// The cursor to ask the next page with (`after`).
+    pub fn next(&self) -> u64 {
+        self.next
+    }
+    pub fn more(&self) -> bool {
+        self.more
+    }
+
+    /// Whether the page answers a list asked with `after` and
+    /// `project_id`: every entry after the cursor and of that project, the
+    /// next cursor never behind the one asked with, and ahead of it when
+    /// more follows.
+    pub fn follows(&self, after: u64, project_id: Option<&str>) -> bool {
+        self.entries.first().is_none_or(|first| first.seq > after)
+            && self.next >= after
+            && (!self.more || self.next > after)
+            && project_id.is_none_or(|p| self.entries.iter().all(|e| e.project_id() == Some(p)))
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "kind": "activity",
+            "entries": self.entries.iter().map(Entry::to_json).collect::<Vec<_>>(),
+            "next": self.next,
+            "more": self.more,
+        })
+    }
+
+    fn read(value: &Value) -> Result<Activity, &'static str> {
+        let o = object(value, &["kind", "entries", "next", "more"], &[])?;
+        let entries = o["entries"]
+            .as_array()
+            .filter(|list| list.len() <= MAX_ACTIVITY_ENTRIES)
+            .ok_or("entries")?
+            .iter()
+            .map(Entry::read)
+            .collect::<Result<Vec<Entry>, _>>()?;
+        Activity::new(
+            entries,
+            number(o, "next")?,
+            o["more"].as_bool().ok_or("more")?,
+        )
+    }
+}
+
+/// What a `host_work_result` answers one of the three requests with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResultBody {
+    /// `{"kind":"item","item":{…}}`: an item's status (§4.2).
+    Item(Item),
+    /// `{"kind":"activity","entries","next","more"}`: a page (§12).
+    Activity(Activity),
+}
+
+impl ResultBody {
+    pub fn to_json(&self) -> Value {
+        match self {
+            ResultBody::Item(item) => json!({"kind": "item", "item": item.to_json()}),
+            ResultBody::Activity(page) => page.to_json(),
+        }
+    }
+
+    /// Reads a `result`: by its `kind`, exactly that kind's members.
+    pub fn read(value: &Value) -> Result<ResultBody, &'static str> {
+        match value.get("kind").and_then(Value::as_str) {
+            Some("item") => {
+                let o = object(value, &["kind", "item"], &[])?;
+                Item::read(&o["item"]).map(ResultBody::Item)
+            }
+            Some("activity") => Activity::read(value).map(ResultBody::Activity),
+            _ => Err("kind"),
+        }
+    }
+}
+
+/// A `host_work_result` that answers one of the three requests: host
+/// work's result message (host-work-v1 §7) with a [`ResultBody`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub id: String,
+    pub re: String,
+    pub host: HostTarget,
+    pub attachment_gen: String,
+    pub channel_id: String,
+    pub result: ResultBody,
+}
+
+impl Response {
+    /// Reads a result's `data`: exactly its eight members, bound as host
+    /// work's results are.
+    pub fn from_data(value: &Value) -> Result<Response, &'static str> {
+        let o = object(
+            value,
+            &[
+                "v",
+                "op",
+                "id",
+                "re",
+                "host",
+                "attachment_gen",
+                "channel_id",
+                "result",
+            ],
+            &[],
+        )
+        .map_err(|_| "invalid host work result")?;
+        let host: HostTarget =
+            serde_json::from_value(o["host"].clone()).map_err(|_| "invalid host work result")?;
+        let field = |key| text(o, key).map_err(|_| "invalid host work result");
+        let response = Response {
+            id: field("id")?.to_owned(),
+            re: field("re")?.to_owned(),
+            attachment_gen: field("attachment_gen")?.to_owned(),
+            channel_id: field("channel_id")?.to_owned(),
+            result: ResultBody::read(&o["result"])?,
+            host,
+        };
+        if o["v"] != 1
+            || o["op"] != "host_work_result"
+            || !is_uuid_v4(&response.id)
+            || !is_uuid_v4(&response.re)
+            || !response.host.valid()
+            || serde_json::to_value(&response.host).ok().as_ref() != Some(&o["host"])
+            || !is_uuid_v4(&response.attachment_gen)
+            || response.channel_id.is_empty()
+        {
+            return Err("invalid host work result");
+        }
+        Ok(response)
+    }
+
+    /// Whether it answers `request`: its `re` and host, a task's status for
+    /// a decision about that task, a page that follows the cursor and the
+    /// project asked for a list.
+    pub fn answers(&self, request: &Request) -> bool {
+        if self.re != request.id() || &self.host != request.host() {
+            return false;
+        }
+        match (&self.result, request) {
+            (
+                ResultBody::Item(item),
+                Request::WorkResume { task_id, .. } | Request::WorkDone { task_id, .. },
+            ) => item.id() == task_id && item.kind() == Kind::Task,
+            (
+                ResultBody::Activity(page),
+                Request::ActivityList {
+                    project_id, after, ..
+                },
+            ) => page.follows(*after, project_id.as_deref()),
+            _ => false,
+        }
+    }
+
+    /// The `session` message.
+    pub fn to_json(&self) -> Value {
+        json!({"type": "session", "data": {
+            "v": 1,
+            "op": "host_work_result",
+            "id": self.id,
+            "re": self.re,
+            "host": self.host,
+            "attachment_gen": self.attachment_gen,
+            "channel_id": self.channel_id,
+            "result": self.result.to_json(),
+        }})
+    }
+}
+
+/// The unsolicited `activity_changed {entry}` (§12): after an
+/// `activity_list`, the host sends that channel one for every later change
+/// the request's `project_id` admits. A `session` message of exactly `v` 1,
+/// `op`, a fresh UUID v4 `id` and the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityChanged {
+    pub id: String,
+    pub entry: Entry,
+}
+
+impl ActivityChanged {
+    pub fn from_data(value: &Value) -> Result<ActivityChanged, &'static str> {
+        let o = object(value, &["v", "op", "id", "entry"], &[])
+            .map_err(|_| "invalid activity_changed")?;
+        let id = text(o, "id").map_err(|_| "invalid activity_changed")?;
+        if o["v"] != 1 || o["op"] != "activity_changed" || !is_uuid_v4(id) {
+            return Err("invalid activity_changed");
+        }
+        Ok(ActivityChanged {
+            id: id.to_owned(),
+            entry: Entry::read(&o["entry"])?,
+        })
+    }
+
+    /// The `session` message.
+    pub fn to_json(&self) -> Value {
+        json!({"type": "session", "data": {
+            "v": 1,
+            "op": "activity_changed",
+            "id": self.id,
+            "entry": self.entry.to_json(),
+        }})
+    }
+}

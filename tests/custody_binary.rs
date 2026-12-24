@@ -736,9 +736,11 @@ fn astation_saw(rig: &Rig, kind: &str, seen: &mut Vec<String>) -> (u64, Value) {
 /// the owner's decision of 2026-12-20), and the relay link proves its route
 /// at connect. Another link Astation authenticates may come in between
 /// under load (a local one, which never proves), so the rig's link is the
-/// first relay link after the pairing's that Astation authenticated. The
-/// CLI, the reveal, and the types of what the runtime sent Astation
-/// meanwhile.
+/// first relay link after the pairing's that Astation authenticated; the
+/// runtime may still reconnect it once to prove its route, and
+/// [`Rig::serve_until_proved`] then moves the rig's link to the one that
+/// proves. The CLI, the reveal, and the types of what the runtime sent
+/// Astation meanwhile.
 fn pair(
     rig: &mut Rig,
     ceremony: &mut Ceremony,
@@ -841,7 +843,7 @@ fn atem_pair_draws_fresh_keys_and_waits_for_the_first_rotation() {
         reveal["data"]["device_sign_pub"], old_sign_pub,
         "fresh keys, not the ones pinned before"
     );
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -948,7 +950,7 @@ fn atem_pair_says_custody_pending_when_the_first_rotation_waits() {
         "the plain file stays until the first rotation"
     );
     assert_eq!(rig.custody_status()["pending"], true);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     rig.custody_line("sealed for the Mac", |l| {
@@ -969,7 +971,7 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     let mut rig = Rig::start(Setup::pairing(1));
     let mut ceremony = Ceremony::new(ACCOUNT);
     let (mut cli, _, seen) = pair(&mut rig, &mut ceremony, &[]);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -1103,7 +1105,7 @@ fn atem_pair_stops_a_previous_releases_agent_and_completes() {
     assert!(!credentials.contains("unknown"), "{credentials}");
     let mut ceremony = Ceremony::new(ACCOUNT);
     let (mut cli, _, _) = pair(&mut rig, &mut ceremony, &[]);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     rig.heads();
     rig.until_complete(1);
     cli_wrote(&cli, "Custody complete");
@@ -1209,7 +1211,7 @@ fn atem_pair_during_the_accounts_recovery_waits_its_own_24_h_then_proves_and_rot
     // reconnects to prove its route, and the first rotation completes.
     rig.a_day_later();
     rig.link = rig.next_link(rig.link);
-    support::station::serve_until_verified(&rig.station, rig.link, &[]);
+    rig.serve_until_proved();
     assert_eq!(rig.head(), 4, "its add_host and host_enc_key committed");
     rig.heads();
     rig.until_complete(1);
