@@ -161,6 +161,7 @@ results = true
             .env("ATEM_TEST_PTY_FAULTS", self.faults())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.astation.relay_base())

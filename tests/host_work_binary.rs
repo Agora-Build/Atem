@@ -236,6 +236,7 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             command
                 .arg("runtime")
                 .env("HOME", &self.sandbox.home)
+                .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &self.sandbox.run)
                 .env("PATH", "/usr/bin:/bin")
                 .env("ASTATION_WS", &self.astation.url)

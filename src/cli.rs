@@ -1095,6 +1095,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     }
                     LeftoversRemoved::Nothing => println!("No pairing to remove."),
                 }
+                remove_service(&src);
                 return Ok(());
             }
             let what = match crate::status::pairing(&src) {
@@ -1123,6 +1124,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 println!("{notice}");
             }
             reload_runtime().await;
+            remove_service(&src);
             Ok(())
         }
         Commands::Message { command } => crate::runtime::commands::message(command).await,
@@ -1412,6 +1414,13 @@ fn prompt_yes_no(question: &str) -> bool {
     }
 }
 
+/// `atem unpair`: the runtime's service goes with the pairing.
+fn remove_service(src: &crate::profile::Sources) {
+    if let Some(line) = crate::service::after_unpair(src.service.as_ref(), &crate::service::System) {
+        println!("{line}");
+    }
+}
+
 /// Whether an Astation revoked this device (`atem unpair` sets its keys aside).
 fn revocation_recorded(src: &crate::profile::Sources) -> bool {
     crate::memory::trust::TrustStore::load_from(&src.paths.cred.trust)
@@ -1479,11 +1488,31 @@ async fn run_pair_with<F: std::future::Future<Output = Result<()>>>(
         let src = src.clone();
         crate::memory::cred_agent::blocking(move || Ok(crate::status::already_paired(&src))).await?
     };
-    if let Some(text) = already {
+    if let Some(mut text) = already {
+        // A host paired before the service, or whose install failed.
+        let line =
+            crate::service::install_if_missing(src.service.as_ref(), &crate::service::System);
+        if line.is_some() {
+            let src = src.clone();
+            if let Some(now) = crate::memory::cred_agent::blocking(move || {
+                Ok(crate::status::already_paired(&src))
+            })
+            .await?
+            {
+                text = now;
+            }
+        }
         print!("{text}");
+        if let Some(line) = line {
+            println!("{line}");
+        }
         return Ok(());
     }
-    op().await
+    op().await?;
+    if let Some(line) = crate::service::after_pair(src.service.as_ref(), &crate::service::System) {
+        println!("{line}");
+    }
+    Ok(())
 }
 
 /// `atem pair verify` — verifies this device with the paired Astation on the
