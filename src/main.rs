@@ -33,6 +33,7 @@ mod machine_key;
 mod paths;
 mod profile;
 mod records;
+mod service;
 mod status;
 mod version;
 mod chat;

@@ -145,6 +145,7 @@ impl Rig {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &sandbox.run)
             // No Astation anywhere: the local link is refused.
             .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
@@ -1147,6 +1148,7 @@ fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &sandbox.home)
+        .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", &sandbox.run)
         .env("ASTATION_WS", &astation.url)
         .env("ASTATION_RELAY_URL", astation.relay_base())
@@ -1280,6 +1282,7 @@ fn local_astation_other_than_the_paired_one(pinned: bool) {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &sandbox.home)
+        .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", &sandbox.run)
         .env("ASTATION_WS", &local)
         .env("ASTATION_RELAY_URL", &relay.url)

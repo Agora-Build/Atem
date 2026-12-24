@@ -982,6 +982,11 @@ fn atem_pair_completes_its_first_rotation_in_every_build() {
     rig.custody_line("sealed for the Mac", |l| {
         l == "sealed for 1 custodian (epoch 1, generation 1)"
     });
+    // `ATEM_SERVICE=off` (every sandbox's): no service installed, nothing
+    // said about one.
+    assert!(!cli.written().contains("service"), "{}", cli.written());
+    assert!(!rig.sandbox.home.join(".config/systemd").exists());
+    assert!(!rig.sandbox.home.join("Library/LaunchAgents").exists());
     assert!(
         !seen.iter().any(|kind| kind == "storageKeyRotate"),
         "{seen:?}"
