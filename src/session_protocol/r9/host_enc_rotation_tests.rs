@@ -41,7 +41,7 @@ fn rot() -> Rot {
     r
 }
 
-/// A pinned host holding a key `ensure` made after the pin (the hook's
+/// A pinned host holding a key `ensure` made after the pin (a runtime's
 /// start-time key, not the ceremony's), no entry having set it yet (its
 /// first key, or a key the list hasn't caught up with).
 fn unset_rot() -> Rot {

@@ -1990,9 +1990,8 @@ async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
     (dir, peer, keys)
 }
 
-/// `atem pair` on a host whose control feeds are on (opted in to delegated
-/// work, or controls only): the host counts as paired from the start
-/// (`app::paired_host_for`), so a broker pass drops a local link no
+/// `atem pair` on a host that counts as paired from the start
+/// (`App::paired_host`), so a broker pass drops a local link no
 /// operation runs on. The pairing's link is the operation's from its
 /// install (`OpCall::Install` hands it the link in the same step), so
 /// passes between the install and the ceremony (widened here) keep it, and
@@ -2000,14 +1999,14 @@ async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
 /// Before, a pass between the install and the operation's `Link` dropped
 /// it and the verification never began (#292's CI failure).
 #[test]
-fn a_first_pairing_keeps_its_local_link_with_the_control_feeds_on() {
+fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
     local(async {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let rt = Runtime::start_full(
             dir,
             None,
             Arc::new(test_agent(&keys)),
-            |app| app.host_features.controls = true,
+            |app| app.paired_host = true,
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;
@@ -4240,12 +4239,11 @@ fn the_storage_key_messages_have_no_effect() {
 
 /// The owner's decision of 2026-12-20 (Astation dropped its local Station
 /// proxy, #234 7879564098): a paired host (`paired_host`: a device list
-/// pinned, device-list files that don't open, or the control feeds on)
-/// connects only through the relay: the connect loop never tries the local
-/// `astation_ws`, even with a local Astation answering, also in a new App
-/// (a restarted runtime); with the relay unreachable it fails without
-/// trying local and retries in 30 s (no spin). A host that isn't paired so
-/// tries local first, as for its first pairing.
+/// pinned, device-list files that don't open) connects only through the relay:
+/// the connect loop never tries the local `astation_ws`, even with a local
+/// Astation answering, also in a new App (a restarted runtime); with the relay
+/// unreachable it fails without trying local and retries in 30 s (no spin). A
+/// host that isn't paired so tries local first, as for its first pairing.
 #[test]
 fn a_paired_host_never_connects_locally() {
     for paired_host in [true, false] {

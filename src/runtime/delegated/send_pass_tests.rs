@@ -255,36 +255,6 @@ fn a_context_send_seals_its_frozen_context() {
     });
 }
 
-/// With the hook off a send is exactly stage 1's: no plan and no outbox
-/// table; another host's `atem:` matches nothing here, the whole budget
-/// local.
-#[test]
-fn with_the_hook_off_a_send_is_stage_1() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
-        assert_eq!(
-            sp_local(&rig, &id),
-            ("accepted".into(), "no_match".into(), 32)
-        );
-        let made: bool = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master
-                WHERE name IN ('mail_outbox', 'remote_deliveries'))",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!made);
-    });
-}
-
 /// The puts the bridge hands the link now.
 fn sp_out(rig: &mut LocalRig) -> Vec<atem_client::host_mail::mailbox::MailboxPut> {
     use crate::runtime::delegated::station::Call;
@@ -698,32 +668,6 @@ fn an_outbox_that_cant_seal_retries_with_its_own_reason() {
     });
 }
 
-/// A publication completing on a runtime whose `host.senders` is off now
-/// seals nothing nothing would put: its rows to other hosts are refused
-/// with why, its local part accepted (review L3).
-#[test]
-fn a_publication_with_host_senders_off_refuses_its_remote_rows() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let id = sp_context_send(&mut rig, root, &["atem:atem-host", "atem:host-b"]);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        sp_publish(&mut rig, &id).await;
-        rig.until(|r| sp_outbox(r, &id).0 == "accepted").await;
-        let remote = crate::runtime::delegated::remote_send::rows(
-            &rig.bridge.work.store.as_ref().unwrap().db,
-            &id,
-        )
-        .unwrap();
-        assert_eq!(
-            (remote[0].state.as_str(), remote[0].detail.as_str()),
-            ("refused", "host senders are off on this host")
-        );
-        assert_eq!(rows(&rig, "mail_outbox"), 0);
-    });
-}
-
 /// A row whose bytes no longer read is refused (`malformed`) and leaves
 /// the due rows, instead of taking a place every pass (review L4).
 #[test]
@@ -1008,29 +952,6 @@ fn rows_where(rig: &LocalRig, table: &str, filter: &str) -> i64 {
             |r| r.get(0),
         )
         .unwrap()
-}
-
-/// A publication of a send to other hosts only, completing with
-/// `host.senders` off now, is refused whole: it has no other part.
-#[test]
-fn a_remote_only_publication_with_host_senders_off_is_refused() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let id = sp_context_send(&mut rig, root, &["atem:host-b"]);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        sp_publish(&mut rig, &id).await;
-        rig.until(|r| sp_outbox(r, &id).0 != "publishing").await;
-        assert_eq!(
-            sp_outbox(&rig, &id),
-            ("refused".into(), "host senders are off on this host".into())
-        );
-        assert_eq!(
-            sp_rows(&rig, &id),
-            [("host-b".into(), "refused".into(), None)]
-        );
-    });
 }
 
 /// `forbidden` is held to where its put went (review L-N2): a device-list

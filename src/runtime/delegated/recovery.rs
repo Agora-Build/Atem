@@ -50,11 +50,6 @@
 //!    holding its session).
 //! 7. **Gates closed**: every Station's revocation gate. A native's own
 //!    caught-up channel was carried in this run, so it still opens its own.
-//!
-//! With `host.delegated` off (the hook removed after tasks were accepted,
-//! step 4's Decision 10), attempts are reconciled the same way, a task
-//! going back to `queued` is `blocked`, `host.delegated is off`, and only
-//! the deadlines settle the rest.
 use super::delegated_dispatch::WAITING_FOR_A_READY_AGENT;
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
@@ -128,17 +123,15 @@ impl HostBridge {
         }
         steps.push(RecoveryStep::Reconcile(reconciled));
         let mut routed = Vec::new();
-        if self.features.delegated {
-            for mut r in self.delegated_active()? {
-                if unstarted(&r)
-                    && self
-                        .work
-                        .config
-                        .route_changed_as(&r.accepted(), r.consent())
-                {
-                    self.settle_task(&mut r, WorkState::Failed, details::ROUTE_CHANGED)?;
-                    routed.push(r.task.task_id);
-                }
+        for mut r in self.delegated_active()? {
+            if unstarted(&r)
+                && self
+                    .work
+                    .config
+                    .route_changed_as(&r.accepted(), r.consent())
+            {
+                self.settle_task(&mut r, WorkState::Failed, details::ROUTE_CHANGED)?;
+                routed.push(r.task.task_id);
             }
         }
         steps.push(RecoveryStep::Routes(routed));
@@ -155,9 +148,7 @@ impl HostBridge {
             expired.extend(store.settle_awaiting_delegated(d)?);
         }
         steps.push(RecoveryStep::Deadlines(expired));
-        if self.features.controls {
-            self.feeds_restart();
-        }
+        self.feeds_restart();
         steps.push(RecoveryStep::GatesClosed);
         Ok(steps)
     }
@@ -241,12 +232,8 @@ impl HostBridge {
     /// that settles it now (a revoked or removed sender, a frozen, held or
     /// faulted list, a narrowed grant, its host sender's cancel), else
     /// `queued` (its waits are the
-    /// dispatch's; a route change and the deadline are later steps). With
-    /// `host.delegated` off: `blocked`, `host.delegated is off`.
+    /// dispatch's; a route change and the deadline are later steps).
     fn unstarted_state(&self, r: &WorkRecord) -> (WorkState, &'static str) {
-        if !self.features.delegated {
-            return (WorkState::Blocked, details::HOST_DELEGATED_IS_OFF);
-        }
         let event =
             StartTask::of(r).and_then(|task| may_start(&self.start_view(), &task, None).err());
         match event {

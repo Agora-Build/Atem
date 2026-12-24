@@ -36,9 +36,8 @@
 //! the link once, in every build (`AstationClient::relay_route_retired`).
 //!
 //! Each `ok` that counts for the link's latest proof is followed on the
-//! same socket, with `host.senders` or `host.native_mail`
-//! on (the opt-ins, or the debug hook), by one `host_features` listing each
-//! that runs ([`LinkRoute::announcement`]; agreed with Astation, #120
+//! same socket by one `host_features` listing `host.senders` and
+//! `host.native_mail` ([`LinkRoute::announcement`]; agreed with Astation, #120
 //! 7428460136, and designs/offline-tasks.md §2.4): the Station takes it
 //! only on a connection whose latest proof verified, and a new proof, a
 //! refusal, a suspension or a disconnect retires it there.
@@ -767,46 +766,21 @@ impl LinkRoute {
 
     /// What the host sends on this link's socket right after `verdict`, its
     /// latest proof's as [`LinkRoute::on_reply_at`] counted it (agreed with
-    /// Astation, #120 7428460136): with `names` to announce (the runtime's
-    /// `HostFeatures::announced`: `host.senders` and `host.native_mail` as
-    /// each runs, designs/offline-tasks.md §2.4), after a verified proof's
-    /// `ok` ([`RouteResult::Routed`], counted once per proof, so a fresh
-    /// proof's `ok` on the same socket sends it again), one `host_features`
-    /// listing them all, which the Station takes only on a connection whose
-    /// latest proof verified. Nothing after a refusal, a suspension or a
-    /// reply the route didn't count (a duplicate, an earlier proof's),
-    /// nothing on a socket where this host's identity changed
-    /// ([`LinkRoute::retired`]), and nothing with no name to announce (a
-    /// host that isn't opted in, or runs neither). A name the shared
-    /// builder refuses (one breaking the name rule, a duplicate, a ninth:
-    /// never one this build defines, `HostFeatures::announced`'s test) is
-    /// left out with a runtime.log line, never the whole announcement, so
-    /// it can't silently take `host.senders`' with it.
-    pub fn announcement(
-        &mut self,
-        verdict: Option<&RouteResult>,
-        names: &[&str],
-    ) -> Option<String> {
-        use atem_client::host_features::HostFeatures;
-        if names.is_empty()
-            || self.retired()
-            || !matches!(verdict, Some(RouteResult::Routed { .. }))
-        {
+    /// Astation, #120 7428460136): after a verified proof's `ok`
+    /// ([`RouteResult::Routed`], counted once per proof, so a fresh proof's
+    /// `ok` on the same socket sends it again), one `host_features` listing
+    /// `host.senders` and `host.native_mail` (designs/offline-tasks.md
+    /// §2.4), which the Station takes only on a connection whose latest
+    /// proof verified. Nothing after a refusal, a suspension or a reply the
+    /// route didn't count (a duplicate, an earlier proof's), and nothing on
+    /// a socket where this host's identity changed ([`LinkRoute::retired`]).
+    pub fn announcement(&self, verdict: Option<&RouteResult>) -> Option<String> {
+        use atem_client::host_features::{HOST_NATIVE_MAIL, HOST_SENDERS, HostFeatures};
+        if self.retired() || !matches!(verdict, Some(RouteResult::Routed { .. })) {
             return None;
         }
-        let mut kept: Vec<&str> = Vec::with_capacity(names.len());
-        for name in names {
-            kept.push(name);
-            if HostFeatures::new(&kept).is_err() {
-                kept.pop();
-                self.write(format!(
-                    "host_features: {name:?} left out (the announcement's builder refuses it)"
-                ));
-            }
-        }
-        HostFeatures::new(&kept)
+        HostFeatures::new(&[HOST_SENDERS, HOST_NATIVE_MAIL])
             .ok()
-            .filter(|_| !kept.is_empty())
             .map(|features| features.to_json())
     }
 
@@ -1751,7 +1725,6 @@ mod tests {
     /// [`LinkRoute::announced_sent`]), through the cell its client keeps.
     #[test]
     fn a_routes_contact_counts_its_proofs_and_announcements() {
-        const NAMES: &[&str] = &["host.native_mail"];
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
         log.add_host("host-1", 1, &secret("route host"));
         let head = log.log.head();
@@ -1773,15 +1746,14 @@ mod tests {
         assert_eq!(relay.contact(), contact((1, 1), (0, 0, 0)));
         assert!(relay.contact().retired(), "a proof with no announcement");
         let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
-        assert!(relay.announcement(verdict.as_ref(), NAMES).is_some());
+        assert!(relay.announcement(verdict.as_ref()).is_some());
         // Counted only once handed to the socket (its send succeeded).
         assert_eq!(relay.contact().announced, 0);
         relay.announced_sent();
         assert_eq!(relay.contact(), contact((1, 1), (1, 1, 1)));
         assert!(!relay.contact().retired());
         // Nothing announced: nothing to count.
-        assert_eq!(relay.announcement(verdict.as_ref(), &[]), None);
-        assert_eq!(relay.announcement(None, NAMES), None);
+        assert_eq!(relay.announcement(None), None);
         assert_eq!(relay.contact().announced, 1);
         let shared = *cell.lock().unwrap();
         assert_eq!(shared, relay.contact(), "the client's cell");
@@ -1795,7 +1767,7 @@ mod tests {
         assert!(fresh.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         fresh.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = fresh.on_reply_at(&refused_reply, at(1_000));
-        assert_eq!(fresh.announcement(verdict.as_ref(), NAMES), None);
+        assert_eq!(fresh.announcement(verdict.as_ref()), None);
         assert_eq!(fresh.contact(), contact((1, 1), (0, 0, 0)));
         assert!(
             fresh
@@ -1804,7 +1776,7 @@ mod tests {
         );
         assert_eq!(fresh.contact(), contact((2, 2), (0, 0, 0)));
         let verdict = fresh.on_reply_at(&ok("host-1", head), at(32_000));
-        assert!(fresh.announcement(verdict.as_ref(), NAMES).is_some());
+        assert!(fresh.announcement(verdict.as_ref()).is_some());
         fresh.announced_sent();
         assert_eq!(fresh.contact(), contact((2, 2), (1, 2, 2)));
         assert!(!fresh.contact().retired());
@@ -1833,49 +1805,41 @@ mod tests {
         assert_eq!(refused.contact(), contact((0, 1), (0, 0, 0)));
     }
 
-    /// #120 7428460136: `host_features` listing `host.senders` follows each
-    /// `ok` the route counts for its latest proof, with the hook's
-    /// `host.senders` on: once per proof (a fresh proof's `ok` on the same
-    /// socket again), never for a duplicate, a refusal or a suspension,
-    /// never on a retired socket, and never with nothing to announce (the
-    /// hook off and not opted in).
+    /// #120 7428460136, designs/offline-tasks.md §2.4: one `host_features`
+    /// listing `host.senders` and `host.native_mail` follows each `ok` the
+    /// route counts for its latest proof: once per proof (a fresh proof's
+    /// `ok` on the same socket again), never for a duplicate, a refusal or a
+    /// suspension, and never on a retired socket.
     #[test]
     fn host_features_follow_each_verified_proof_only() {
         use atem_client::host_features::HostFeatures;
-        const SENDERS: &[&str] = &["host.senders"];
         let mut log = TestLog::genesis("acct-1", &secret("route astation"));
         log.add_host("host-1", 1, &secret("route host"));
         let head = log.log.head();
         let t0 = Instant::now();
         let at = |ms| after(t0, ms);
-        let announced = Some(HostFeatures::senders().to_json());
+        let names = ["host.senders", "host.native_mail"];
+        let announced = Some(HostFeatures::new(&names).unwrap().to_json());
         let parsed = HostFeatures::parse(announced.as_deref().unwrap().as_bytes()).unwrap();
-        assert!(parsed.lists_senders(), "the wire form the Station reads");
+        assert_eq!(parsed.names(), names, "the wire form the Station reads");
+        assert_eq!(parsed.known(), names, "names this build defines");
+        assert!(parsed.lists_senders() && parsed.lists_native_mail());
         let refused = RelayReply::refused(&HostRouteRefusal::StaleLog)
             .to_json()
             .to_string();
 
         // A relay link: its proof's `ok`, once.
         let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
-        assert_eq!(relay.announcement(None, SENDERS), None, "no verdict");
+        assert_eq!(relay.announcement(None), None, "no verdict");
         assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
         let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
         assert!(matches!(verdict, Some(RouteResult::Routed { .. })));
-        assert_eq!(relay.announcement(verdict.as_ref(), SENDERS), announced);
-        assert_eq!(relay.announcement(verdict.as_ref(), &[]), None, "hook off");
+        assert_eq!(relay.announcement(verdict.as_ref()), announced);
         let duplicate = relay.on_reply_at(&ok("host-1", head), at(2_000));
         assert_eq!(duplicate, None);
-        assert_eq!(
-            relay.announcement(duplicate.as_ref(), SENDERS),
-            None,
-            "a duplicate"
-        );
+        assert_eq!(relay.announcement(duplicate.as_ref()), None, "a duplicate");
         relay.retire();
-        assert_eq!(
-            relay.announcement(verdict.as_ref(), SENDERS),
-            None,
-            "retired"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "retired");
 
         // A relay link whose proof was refused (Astation authenticated it,
         // so the relay left it open): nothing; its fresh proof's `ok`: sent.
@@ -1884,11 +1848,7 @@ mod tests {
         relay.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = relay.on_reply_at(&refused, at(1_000));
         assert_eq!(verdict, Some(RouteResult::Refused("stale_log".into())));
-        assert_eq!(
-            relay.announcement(verdict.as_ref(), SENDERS),
-            None,
-            "refused"
-        );
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "refused");
         assert!(
             relay
                 .answer_at(&challenge_for(ROOM).1, at(31_000))
@@ -1896,7 +1856,7 @@ mod tests {
         );
         let verdict = relay.on_reply_at(&ok("host-1", head), at(32_000));
         assert_eq!(
-            relay.announcement(verdict.as_ref(), SENDERS),
+            relay.announcement(verdict.as_ref()),
             announced,
             "a fresh proof"
         );
@@ -1907,98 +1867,6 @@ mod tests {
         relay.authenticated_flag().store(true, Ordering::SeqCst);
         let verdict = relay.on_reply_at(&suspended(), at(1_000));
         assert_eq!(verdict, Some(RouteResult::Suspended(TEXT.into())));
-        assert_eq!(
-            relay.announcement(verdict.as_ref(), SENDERS),
-            None,
-            "suspended"
-        );
-    }
-
-    /// designs/offline-tasks.md §2.4, §3.1: one `host_features` carries
-    /// every name the runtime announces (`HostFeatures::announced`):
-    /// `host.native_mail` alone (`[delegated]` alone), `host.senders` alone
-    /// (`-host.native_mail`, debug builds), or both in one message, each a
-    /// name the Station's reader takes; on the same rules as before (after
-    /// a counted `ok` only, never on a retired socket).
-    #[test]
-    fn host_features_carry_every_announced_name_in_one_message() {
-        use atem_client::host_features::HostFeatures;
-        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
-        log.add_host("host-1", 1, &secret("route host"));
-        let head = log.log.head();
-        let t0 = Instant::now();
-        let at = |ms| after(t0, ms);
-        for names in [
-            &["host.native_mail"][..],
-            &["host.senders"][..],
-            &["host.senders", "host.native_mail"][..],
-        ] {
-            let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
-            assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
-            assert_eq!(relay.announcement(None, names), None, "no verdict");
-            let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
-            let sent = relay
-                .announcement(verdict.as_ref(), names)
-                .expect("announced");
-            assert_eq!(sent, HostFeatures::new(names).unwrap().to_json());
-            let parsed = HostFeatures::parse(sent.as_bytes()).unwrap();
-            assert_eq!(parsed.names(), names);
-            assert_eq!(parsed.known(), names, "names this build defines");
-            assert_eq!(parsed.lists_senders(), names.contains(&"host.senders"));
-            assert_eq!(
-                parsed.lists_native_mail(),
-                names.contains(&"host.native_mail")
-            );
-            relay.retire();
-            assert_eq!(relay.announcement(verdict.as_ref(), names), None, "retired");
-        }
-    }
-
-    /// A name the shared builder refuses (one breaking the name rule, a
-    /// duplicate) is left out of the announcement with a runtime.log line;
-    /// the others still go, `host.senders` included (review of row 4, M2).
-    /// Nothing at all only when no name is left.
-    #[test]
-    fn a_name_the_builder_refuses_is_left_out_not_the_announcement() {
-        use atem_client::host_features::HostFeatures;
-        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
-        log.add_host("host-1", 1, &secret("route host"));
-        let head = log.log.head();
-        let t0 = Instant::now();
-        let at = |ms| after(t0, ms);
-        let mut relay = LinkRoute::new(ready(&log), ROOM, "atem-x");
-        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
-        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
-        let sent = relay.announcement(
-            verdict.as_ref(),
-            &[
-                "host.senders",
-                "Not A Name",
-                "host.senders",
-                "host.native_mail",
-            ],
-        );
-        assert_eq!(
-            sent,
-            Some(
-                HostFeatures::new(&["host.senders", "host.native_mail"])
-                    .unwrap()
-                    .to_json()
-            )
-        );
-        let left_out: Vec<_> = relay
-            .written
-            .iter()
-            .filter(|line| line.starts_with("host_features: "))
-            .cloned()
-            .collect();
-        assert_eq!(
-            left_out,
-            [
-                "host_features: \"Not A Name\" left out (the announcement's builder refuses it)",
-                "host_features: \"host.senders\" left out (the announcement's builder refuses it)",
-            ]
-        );
-        assert_eq!(relay.announcement(verdict.as_ref(), &["Not A Name"]), None);
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "suspended");
     }
 }

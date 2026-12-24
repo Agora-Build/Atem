@@ -1,8 +1,7 @@
 //! Host senders' mailbox in the real runtime (host-work-v1 §11.5, "The
 //! mailbox calls" and "On the receiving host"; the delegated host-work
 //! design II.4.2 to II.5): the receiving host's mailbox client end to end,
-//! behind the debug-only hook (`host.delegated,host.senders`), against the
-//! fake Station's mailbox (tests/support/station.rs). A temp profile with a
+//! against the fake Station's mailbox (tests/support/station.rs). A temp profile with a
 //! pinned device list (this host, a sending host and another host) and
 //! agent hosting on (the host-work store, where the mailbox commits, opens
 //! only then); the fake Astation as the relay with Astation in the room
@@ -56,7 +55,7 @@ const OTHER_HOST: &str = "host-other";
 /// of its re-verified trust generation 2.
 const SENDER_SEED: &str = "host mail sender";
 const SENDER_SEED_2: &str = "host mail sender, verified again";
-/// This host's encryption key (with `host.senders`): set by the list.
+/// This host's encryption key : set by the list.
 const HOST_ENC_SEED: &str = "host mail host enc";
 /// The fake Station's origin when no runtime reaches it (the fake
 /// mailbox's own tests).
@@ -92,17 +91,6 @@ enum Via {
     Routed,
 }
 
-/// The debug-only hook's features the runtime runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hook {
-    /// None (as every release build).
-    Off,
-    /// `host.delegated` alone.
-    Delegated,
-    /// `host.delegated,host.senders`.
-    Senders,
-}
-
 struct Rig {
     sandbox: Sandbox,
     /// The fake Astation (`Local`) or relay (`Relay`, `Routed`).
@@ -119,7 +107,6 @@ struct Rig {
     /// The host's link (the fake's connection number), the newest.
     link: Cell<u64>,
     via: Via,
-    hook: Hook,
     /// The runtime's relay setting: the host's own Station's origin.
     relay_url: String,
     /// The sending host, in trust generation 1.
@@ -128,26 +115,25 @@ struct Rig {
 
 impl Rig {
     /// A verified host whose pinned list is the Mac, this host, the sending
-    /// host and another host, agent hosting on, the runtime running `hook`.
+    /// host and another host, agent hosting on, the runtime running.
     /// The fake Station holds the same list and requires the host's route
-    /// proof on each link ([`Rig::prove`]): with `host.senders` the host
-    /// announces it after its proof, and the Station's `heads` carry its
+    /// proof on each link ([`Rig::prove`]): the host
+    /// announces `host.senders` after its proof, and the Station's `heads` carry its
     /// mailbox. Admission waits (`<pty faults>/hold_admission`), and so
     /// does the judging of kept results (`hold_results`): these tests see
     /// the mailbox's own rows, and admit by hand ([`Rig::admit_all`]).
-    fn start(via: Via, hook: Hook) -> Rig {
-        Rig::build(via, hook, None)
+    fn start(via: Via) -> Rig {
+        Rig::build(via, None)
     }
 
     /// [`Rig::start`] on the relay with Astation in the room (a paired
-    /// host's only link) with `host.senders`, for
-    /// admission: the sending host has an encryption key in the list (so
+    /// host's only link), for admission: the sending host has an encryption key in the list (so
     /// statuses go back to it) and shares project [`PROJECT`] with this
     /// host, granting a task's ops; the route `backend` consents to
     /// `project:hm` too, and `collab` is `runtime.toml`'s `[collab]` table
     /// (empty: the defaults). Admission runs.
     fn admitting(collab: &str) -> Rig {
-        Rig::build(Via::Relay, Hook::Senders, Some(collab))
+        Rig::build(Via::Relay, Some(collab))
     }
 
     /// [`Rig::admitting`], this host sending too: `[collab] send = true`,
@@ -155,26 +141,20 @@ impl Rig {
     /// reply another host sends back is delivered into the session that
     /// sent the message (design II.4.4).
     fn sending() -> Rig {
-        Rig::build_with(
-            Via::Relay,
-            Hook::Senders,
-            Some("[collab]\nsend = true"),
-            true,
-            false,
-        )
+        Rig::build_with(Via::Relay, Some("[collab]\nsend = true"), true, false)
     }
 
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending
     /// host: project [`PROJECT`] lists it too.
     fn admitting_two() -> Rig {
-        Rig::build_with(Via::Relay, Hook::Senders, Some(""), false, true)
+        Rig::build_with(Via::Relay, Some(""), false, true)
     }
 
-    fn build(via: Via, hook: Hook, admitting: Option<&str>) -> Rig {
-        Rig::build_with(via, hook, admitting, false, false)
+    fn build(via: Via, admitting: Option<&str>) -> Rig {
+        Rig::build_with(via, admitting, false, false)
     }
 
-    fn build_with(via: Via, hook: Hook, admitting: Option<&str>, sending: bool, two: bool) -> Rig {
+    fn build_with(via: Via, admitting: Option<&str>, sending: bool, two: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("host mail host");
@@ -182,14 +162,12 @@ impl Rig {
         log.add_host(HOST, 1, &host_seed);
         log.add_host(SENDER, 1, &secret(SENDER_SEED));
         log.add_host(OTHER_HOST, 1, &secret("host mail other host"));
-        // With `host.senders`, this host's encryption key: written before
+        // This host's encryption key: written before
         // the runtime starts (the key it would make), and set by a manager's
         // entry in the list (only a key the committed list set opens mail).
-        if hook == Hook::Senders {
-            let me = SenderHost::new(&log, HOST, 1, &host_seed).with_enc(&secret(HOST_ENC_SEED));
-            log.append(support::r9log::MAC, me.enc_key_action());
-            SenderHost::write_enc_key(&sandbox.config(), 1, &secret(HOST_ENC_SEED));
-        }
+        let me = SenderHost::new(&log, HOST, 1, &host_seed).with_enc(&secret(HOST_ENC_SEED));
+        log.append(support::r9log::MAC, me.enc_key_action());
+        SenderHost::write_enc_key(&sandbox.config(), 1, &secret(HOST_ENC_SEED));
         let mut sender = SenderHost::new(&log, SENDER, 1, &secret(SENDER_SEED));
         if admitting.is_some() {
             sender = sender.with_enc(&secret("host mail sender enc"));
@@ -292,7 +270,6 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
             runtime: None,
             link: Cell::new(0),
             via,
-            hook,
             relay_url,
             sender,
         };
@@ -308,16 +285,11 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
 
     /// The Station serves the host's link until the host proved itself
     /// there and announced what it runs (`host_features`, #120 7428460136:
-    /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
-    /// §3.1, and `host.senders` with it).
+    /// `host.senders` and `host.native_mail`).
     fn prove(&self) {
         use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
-        let announced: &[&str] = match self.hook {
-            Hook::Off => &[],
-            Hook::Delegated => &[HOST_NATIVE_MAIL],
-            Hook::Senders => &[HOST_SENDERS, HOST_NATIVE_MAIL],
-        };
-        support::station::serve_until_verified(&self.station, self.link(), announced);
+        let announced = [HOST_SENDERS, HOST_NATIVE_MAIL];
+        support::station::serve_until_verified(&self.station, self.link(), &announced);
     }
 
     /// `atem runtime` with the rig's hooks, its output appended to
@@ -330,20 +302,6 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        match self.hook {
-            Hook::Senders => {
-                command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
-            }
-            Hook::Delegated => {
-                command.env("ATEM_TEST_HOST_FEATURES", "host.delegated");
-            }
-            // A release build compiles the hook out: it runs with it set,
-            // and nothing may change.
-            Hook::Off if !cfg!(debug_assertions) => {
-                command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
-            }
-            Hook::Off => {}
-        }
         // A paired host never connects locally: no local Astation.
         let local = "ws://127.0.0.1:1/ws";
         // A killed runtime's socket file and state dump aren't the new one's.
@@ -357,6 +315,7 @@ principals = [{mac:?}, "project:{PROJECT}"{local}]
             .env("ATEM_TEST_PTY_FAULTS", self.faults())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
@@ -1182,11 +1141,11 @@ fn the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn reads_its_mailbox_to_the_head_on_relay_and_routed_links() {
     for via in [Via::Relay, Via::Routed] {
-        let rig = Rig::start(via, Hook::Senders);
+        let rig = Rig::start(via);
         let to = rig.receiver(1);
         let head = rig.log.log.head();
         let request = rig.sender.request(&to, head, "Review the contract");
@@ -1327,11 +1286,11 @@ impl Rig {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart() {
     use std::os::unix::process::ExitStatusExt;
-    let mut rig = Rig::start(Via::Relay, Hook::Senders);
+    let mut rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     rig.fault("crash_after_mailbox_commit");
     rig.put(
@@ -1411,10 +1370,10 @@ fn a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads() {
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let a = rig.sender.request(&to, head, "A");
@@ -1471,10 +1430,10 @@ fn a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_read
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads() {
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let objects = [
@@ -1533,10 +1492,10 @@ fn a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn lost_done_results_send_the_done_again_and_a_late_page_is_drained() {
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     rig.put(&rig.sender.request(&to, head, "A"));
@@ -1599,10 +1558,10 @@ fn lost_done_results_send_the_done_again_and_a_late_page_is_drained() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances() {
-    let mut rig = Rig::start(Via::Relay, Hook::Senders);
+    let mut rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     rig.station().refuse(RefusedCall::MembershipFetch, true);
     rig.log.add_host(SENDER, 2, &secret(SENDER_SEED_2));
@@ -1657,10 +1616,10 @@ fn a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances()
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn an_object_over_the_pending_limits_is_marked_done() {
-    let mut rig = Rig::start(Via::Relay, Hook::Senders);
+    let mut rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     rig.station().refuse(RefusedCall::MembershipFetch, true);
     rig.log.add_host(SENDER, 2, &secret(SENDER_SEED_2));
@@ -1700,10 +1659,10 @@ fn an_object_over_the_pending_limits_is_marked_done() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let mailbox = rig.until_mailbox("the link", |m| !m.is_null());
@@ -1757,11 +1716,11 @@ fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     const ROOM: &str = "a mailbox object waits on the Station for room in this host's inbox";
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     {
@@ -1823,10 +1782,10 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
-    let rig = Rig::start(Via::Relay, Hook::Senders);
+    let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let b = SenderHost::new(&rig.log, OTHER_HOST, 1, &secret("host mail other host"));
@@ -1971,10 +1930,10 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_the_new_identity() {
-    let mut rig = Rig::start(Via::Relay, Hook::Senders);
+    let mut rig = Rig::start(Via::Relay);
     let old_link = rig.link();
     let to = rig.receiver(1);
     rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
@@ -2056,118 +2015,6 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
     });
 }
 
-// ── The hook off ──
-
-/// Hook off = main for host senders: with `host.delegated` alone (no
-/// `host.senders`), the host announces only `host.native_mail` after its
-/// proof (designs/offline-tasks.md §3.1), and a `heads` naming its host
-/// senders' mailbox anyway (a Station that sends it to every host) is one
-/// the link's reader refuses, unread; no mailbox is synced or marked done,
-/// no mailbox state is kept, and the store gets no mailbox table. The
-/// pairing gets the host encryption key: native mail brings it.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() {
-    use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
-    let rig = Rig::start(Via::Relay, Hook::Delegated);
-    let to = Receiver::other(HOST, 1, "a key the host doesn't hold");
-    rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
-    let native_mail = atem_client::host_features::HostFeatures::new(&[HOST_NATIVE_MAIL])
-        .unwrap()
-        .to_json();
-    assert_eq!(
-        rig.station()
-            .host_features()
-            .iter()
-            .map(|seen| seen.message.as_str())
-            .collect::<Vec<_>>(),
-        [native_mail.as_str()],
-        "native mail alone"
-    );
-    assert!(!rig.station().announced(rig.link(), HOST_SENDERS));
-    assert!(rig.station().announced(rig.link(), HOST_NATIVE_MAIL));
-    {
-        let mut station = rig.station();
-        station.serve(rig.link());
-        station.heads_naming_the_mailbox();
-    }
-    rig.within("the heads refused", || {
-        rig.dump()["station"]["unread"].as_u64() >= Some(1)
-    });
-    rig.two_passes();
-    rig.station().serve(rig.link());
-    assert!(rig.station().mailbox_calls().is_empty());
-    let station = rig.dump()["station"].clone();
-    assert_eq!(station["mailbox"], Value::Null, "{station}");
-    assert_eq!(station["heads"], 0, "{station}");
-    assert!(
-        rig.runtime_log()
-            .contains("Station message(s) the reader refused were dropped")
-    );
-    assert_eq!(mailbox_tables(&rig), 0);
-    assert!(rig.sandbox.config().join("pairing/host_enc_key").exists());
-    assert_eq!(rig.station().mailbox_positions(), [1], "nothing done");
-}
-
-/// The mailbox's tables in the host-work store.
-fn mailbox_tables(rig: &Rig) -> i64 {
-    rig.db()
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name GLOB 'mailbox_*'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
-}
-
-/// Hook off and not opted in = main (every build runs this; nothing sets the
-/// hook's variable): the host announces nothing after its proof, a `heads`
-/// naming its mailbox anyway (a Station that sends it to every host) is read
-/// and dropped as main drops it, and nothing of the mailbox happens: no
-/// Station call, no mailbox table in the host-work store, no host encryption
-/// key. Observed through the transport and the files only (no debug state
-/// dump): a `push_ack` sent after the `heads` was read (its runtime.log
-/// line), so they were too.
-#[test]
-fn with_the_hook_off_the_host_reads_no_mailbox() {
-    let rig = Rig::start(Via::Relay, Hook::Off);
-    let to = Receiver::other(HOST, 1, "the host's key, never made");
-    rig.put(&rig.sender.request(&to, rig.log.log.head(), "A"));
-    {
-        let mut station = rig.station();
-        station.serve(rig.link());
-        station.heads_naming_the_mailbox();
-    }
-    rig.astation.send(
-        rig.link(),
-        json!({"type": "relay", "op": "push_ack", "acks": []}).to_string(),
-    );
-    within("the push_ack", || {
-        rig.runtime_log()
-            .contains("a push_ack acknowledged nothing pending")
-    });
-    // The store agent hosting opens.
-    within("the host-work store", || {
-        rig.store().is_some_and(|db| {
-            db.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name='work'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )
-            .is_ok_and(|n| n == 1)
-        })
-    });
-    assert!(rig.station().serve(rig.link()).is_empty());
-    assert!(rig.station().sent().is_empty(), "no Station call");
-    assert!(rig.station().host_features().is_empty(), "no announcement");
-    assert_eq!(mailbox_tables(&rig), 0);
-    assert!(!rig.sandbox.config().join("pairing/host_enc_key").exists());
-    assert_eq!(rig.station().mailbox_positions(), [1], "nothing done");
-}
-
 // ── Admission (design II.4.2 step 7, II.4.4, II.7; VII.B 23, 28, 30, 31, 34,
 // 35, 37) ──
 
@@ -2182,7 +2029,7 @@ fn with_the_hook_off_the_host_reads_no_mailbox() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     let rig = Rig::admitting("");
@@ -2253,7 +2100,7 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
     let mut rig = Rig::admitting("");
@@ -2299,7 +2146,7 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
     let mut rig = Rig::admitting_two();
@@ -2349,7 +2196,7 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_admission_applies_nothing_twice() {
     use std::os::unix::process::ExitStatusExt;
@@ -2407,7 +2254,7 @@ fn a_kill_after_admission_applies_nothing_twice() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_request_signed_before_a_readmit_is_refused() {
     use atem_client::membership::{host_sender_readmit, host_sender_revoke};
@@ -2458,7 +2305,7 @@ fn a_request_signed_before_a_readmit_is_refused() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
     use atem_client::membership::host_sender_revoke;
@@ -2512,7 +2359,7 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
     use atem_client::control::{AckResult, ApplicationResult, EffectKind};
@@ -2592,45 +2439,6 @@ fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
     assert!(station.acks().pending_reports().is_empty());
 }
 
-/// Hook off = main for host senders: with `host.delegated` alone, a
-/// `host_sender_revoke` the device list carries is no result the host
-/// owes: its acks (the cursor's) carry no entry form, and nothing was
-/// refused.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn without_host_senders_a_revoke_entry_is_no_acknowledgment() {
-    use atem_client::control::AckResult;
-    use atem_client::membership::host_sender_revoke;
-    let mut rig = Rig::start(Via::Relay, Hook::Delegated);
-    rig.online();
-    rig.within("the feed's cursor acknowledged", || {
-        !rig.station().acks_sent().is_empty()
-    });
-    rig.log.append(
-        support::r9log::MAC,
-        host_sender_revoke(SENDER, true, 0).unwrap(),
-    );
-    rig.station().set_log(&rig.log);
-    let seq = rig.log.log.head().seq;
-    rig.within("the revoke in the host's list", || {
-        rig.dump()["membership"]["head"]["seq"].as_u64() == Some(seq)
-    });
-    rig.two_passes();
-    rig.two_passes();
-    let station = rig.station();
-    assert!(
-        station
-            .acks_sent()
-            .iter()
-            .flat_map(|ack| ack.results.iter())
-            .all(|r| !matches!(r, AckResult::Entry { .. }))
-    );
-    assert!(station.ack_refusals().is_empty());
-}
-
 /// Host-work-v1 §11.2, §11.5 (Astation's ask, #120 comment 7028723996),
 /// over the Mac's native channel (the owner: a native member holding
 /// `control`): a host sender's request admitted into a selector task (its
@@ -2649,7 +2457,7 @@ fn without_host_senders_a_revoke_entry_is_no_acknowledgment() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
     use support::delegated::{Dev, HostIds, HostRig, escs, in_turn, wait_stored};
@@ -2788,7 +2596,7 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     use support::delegated::{Dev, HostIds, complete_turn, in_turn, stored};
@@ -2920,7 +2728,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     let rig = Rig::admitting("");
@@ -2970,7 +2778,7 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn per_workflow_bounds_a_host_senders_messages() {
     let rig = Rig::admitting("[collab]\nper_workflow = 1\n");
@@ -3128,7 +2936,7 @@ fn delivery_id(message: &str, task: &str) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_goes_back_to_its_host_sender_once_stored() {
     use atem_client::host_mail::{ExpectedResult, HostRef, ResultVerdict};
@@ -3208,7 +3016,7 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_another_host_is_delivered_and_shown() {
     let rig = Rig::sending();
@@ -3249,7 +3057,7 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
     use atem_client::membership::host_sender_revoke;
@@ -3300,7 +3108,7 @@ fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_narrowing_and_its_restore_read_together_fail_the_queued_task() {
     use atem_client::membership::project_set;

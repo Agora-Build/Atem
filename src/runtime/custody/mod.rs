@@ -5,12 +5,10 @@
 //! driver begins nothing and says to pair again.
 //!
 //! Row 7 (this host's plumbing): the custody puts on the Station link
-//! ([`puts`]), which runs without the control feeds when custody runs
-//! (`HostBridge::sync_station_link`), beside its device-list part (the
-//! fetch, `delegated::fetch`); the delegated clock `D` built whenever
-//! custody runs (`HostBridge::ensure_clock`); the relay link's route
-//! proof is the puts' credential, and a paired host connects only through
-//! the relay (`app::paired_host_for`).
+//! ([`puts`]; `HostBridge::sync_station_link`), beside its device-list part
+//! (the fetch, `delegated::fetch`); the delegated clock `D` built whenever
+//! custody runs (`HostBridge::ensure_clock`); the relay link's route proof is
+//! the puts' credential, and a paired host connects only through the relay.
 //!
 //! Row 9 (the rotation driver): [`driver`] decides when a rotation begins,
 //! which copies to seal and put, what the Station's answers move, the

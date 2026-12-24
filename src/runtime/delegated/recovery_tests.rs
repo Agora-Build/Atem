@@ -12,7 +12,7 @@ const MIN: u64 = 60_000;
 
 /// The broker goes with no clean close (nothing of it is written: a crash)
 /// and the next one opens over the same journal, store, device list and
-/// `runtime.toml`, with the same features and the delegated clock on `os`;
+/// `runtime.toml`, with the delegated clock on `os`;
 /// its start view is new. The rig's session is adopted as its worker runs,
 /// or, with `gone`, its worker is gone. With `gate`, the host's own
 /// Station's gate is open in the new view before anything runs (as if a
@@ -26,7 +26,6 @@ fn restart(
     gate: bool,
 ) -> Vec<RecoveryStep> {
     let config = rig.bridge.work.config.clone();
-    let features = rig.bridge.features;
     // The journal is the old broker's until it goes.
     let scratch = HostBridge::open(
         &root.join("scratch/runtime/journal"),
@@ -38,7 +37,6 @@ fn restart(
     let mut bridge =
         HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
     bridge.list_pinned_in_test = true;
-    bridge.features = features;
     bridge.work.config = config;
     bridge.work.store = Some(Store::open(&root.join("runtime")).unwrap());
     rig.bridge = bridge;
@@ -691,51 +689,6 @@ fn deadlines_settle_on_the_delegated_clock_at_recovery() {
         complete(&mut rig, &running).await;
         rig.until(|r| input(r).contains("DUE_LATER")).await;
         assert!(!input(&rig).contains("DUE_WAITING"));
-    });
-}
-
-/// Step 4's Decision 10 at a start: the runtime comes back without
-/// `host.delegated` (the hook removed) while a delegated task's attempt
-/// waited `accepted`. The session journal withdraws it at recovery as
-/// ever; the attempt ends `withdrawn` and the task is `blocked`,
-/// `host.delegated is off`, never dispatched again, while the started one
-/// follows its receipt.
-#[test]
-fn with_the_hook_off_a_withdrawn_attempts_task_is_blocked_never_run() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let running = phone_task(&mut rig, &phone, "OFF_RUNNING", start + 3 * HOUR);
-        turn_journaled(&mut rig, &running, "OFF_RUNNING").await;
-        let waiting = phone_task(&mut rig, &phone, "OFF_WAITING", start + 3 * HOUR);
-        blocked(
-            &mut rig,
-            &waiting,
-            "waiting for an earlier task on this session",
-        )
-        .await;
-        let attempt = attempt_behind_the_turn(&mut rig, &waiting, "OFF_WAITING");
-        rig.bridge.features = HostFeatures::default();
-        let steps = restart(&mut rig, root, &os, false, false);
-        let off = Some((
-            WorkState::Blocked,
-            details::HOST_DELEGATED_IS_OFF.to_string(),
-        ));
-        assert_eq!(reconciled(&steps, &waiting), off);
-        assert_eq!(
-            attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()), true)]
-        );
-        complete(&mut rig, &running).await;
-        passes(&mut rig, 5);
-        assert_eq!(
-            settled(&rig, &waiting),
-            (WorkState::Blocked, details::HOST_DELEGATED_IS_OFF.into())
-        );
-        assert!(!input(&rig).contains("OFF_WAITING"));
-        assert_eq!(attempts(&rig, &waiting).len(), 1);
     });
 }
 

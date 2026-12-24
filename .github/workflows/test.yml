@@ -119,9 +119,8 @@ jobs:
           exit $status
 
       # The atem binary's release-only unit tests (`#[cfg(not(debug_assertions))]`:
-      # they prove the debug-only hooks are compiled out, e.g. that a release
-      # build can't turn on `host.delegated` through the hook; its
-      # `[host_senders]` opt-in can), each by its exact name, in the
+      # they prove the debug-only hooks are compiled out), each by its
+      # exact name, in the
       # release build the step above made (nothing is rebuilt): the step
       # fails unless every one of them ran and passed, on every target.
       - name: Run the release-only unit tests (release build)
@@ -129,9 +128,7 @@ jobs:
         run: |
           set -o pipefail
           units=(runtime::test_hooks::tests::host_work_drive_is_off_in_release
-                 runtime::test_hooks::tests::host_features_are_off_in_release
-                 runtime::test_hooks::tests::chat_paste_and_hook_events_are_off_in_release
-                 runtime::delegated::tests::release_builds_never_turn_on_host_features)
+                 runtime::test_hooks::tests::chat_paste_and_hook_events_are_off_in_release)
           # Every such test in src is in the list: a test fn whose attributes
           # (the lines above it, doc comments included) say
           # `cfg(not(debug_assertions))`. The scan is the same on every

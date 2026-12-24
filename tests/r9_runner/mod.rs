@@ -33,7 +33,6 @@
 //!   answer by itself; `turn_complete`: the fake Claude ends its turn;
 //! - `local_input`: the frontend's `input`;
 //! - delegated host work (session-v1 R9.14; the `host_work_*` steps): the
-//!   runtime runs `host.delegated` (`ATEM_TEST_HOST_FEATURES`) and the
 //!   harness plays host-work's side through the drive hook
 //!   (`ATEM_TEST_HOST_WORK_DRIVE`): each step a command file, its result a
 //!   line the runtime appends to `done`; `adopted_chat` waits until the
@@ -500,6 +499,7 @@ impl Rt {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", relay)
@@ -516,9 +516,7 @@ impl Rt {
             command.env("ATEM_TEST_NO_INIT_LIMIT", "1");
         }
         if let Some(drive) = &self.drive {
-            command
-                .env("ATEM_TEST_HOST_FEATURES", "host.delegated")
-                .env("ATEM_TEST_HOST_WORK_DRIVE", drive);
+            command.env("ATEM_TEST_HOST_WORK_DRIVE", drive);
         }
         let _ = std::fs::remove_file(&self.dump);
         self.sandbox.runtime = Some(command.spawn().unwrap());
@@ -2692,6 +2690,7 @@ impl Runner {
                     .env_clear()
                     .env("PATH", "/usr/bin:/bin")
                     .env("HOME", &host.sandbox.home)
+                    .env("ATEM_SERVICE", "off")
                     .env("XDG_RUNTIME_DIR", &host.sandbox.run)
                     .stdin(Stdio::null())
                     .output()
@@ -3122,6 +3121,7 @@ impl Runner {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &host.sandbox.home)
+                .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &host.sandbox.run)
                 .env("ATEM_TEST_HOST_CLOCK", &host.host_clock)
                 .stdin(Stdio::null())

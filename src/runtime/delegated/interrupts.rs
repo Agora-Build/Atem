@@ -224,10 +224,10 @@ impl HostBridge {
     /// this run's intents (a delivery's turn stored as `delivered_turn`)
     /// before the scheduling pass reconciles any receipt, so a turn the
     /// deadline's Esc ended is known as the deadline's in that pass (Task 26
-    /// review M1). With nothing delegated possible they are dropped.
+    /// review M1).
     pub(super) fn take_interrupt_reports(&mut self) -> anyhow::Result<()> {
         let reports = self.host_interrupt_reports();
-        if reports.is_empty() || !self.may_hold_delegated() {
+        if reports.is_empty() {
             return Ok(());
         }
         let now = self.clock.now();
@@ -240,14 +240,13 @@ impl HostBridge {
 
     /// Whether a stop requested while hosting is paused (`work_interrupt`,
     /// ruling T27a; `work_cancel`, the ruling of 2026-12-18) is served
-    /// now: `host.delegated` on, the store open, recovered and without a
+    /// now: the store open, recovered and without a
     /// receipt-database fault, on a paired host. The r9 engine takes them
     /// while paused only then (`R9Host::enable_host_work_stops`), and the
     /// paused pass hands them to the bridge; everything else stays `busy`
     /// until hosting is back.
     pub(super) fn stops_while_paused(&self, identity: &HostTarget) -> bool {
-        self.features.delegated
-            && identity.account_id != UNPAIRED
+        identity.account_id != UNPAIRED
             && !self.work.error
             && self.work.recovered
             && self.work.store.is_some()
@@ -257,13 +256,12 @@ impl HostBridge {
     /// `enabled = false`), and the stops still run (see the module doc): a
     /// fresh `D`, the deadline's intents of tasks past it, every pending
     /// intent carried out. Only once the store was recovered, with no
-    /// receipt-database fault, and where a delegated task may exist; on the
+    /// receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
     pub(super) fn paused_stops(&mut self, cx: &mut Cx) {
         if self.work.error
             || !self.work.recovered
             || self.work.store.is_none()
-            || !self.may_hold_delegated()
             // Debug builds: held by the test (`hold_host_work`).
             || crate::runtime::test_hooks::host_work_held()
         {
@@ -306,14 +304,9 @@ impl HostBridge {
 
     /// One pass of the pending interrupt intents (see the module doc): the
     /// task ids of the intents it looked at, oldest first. The reports of
-    /// host interrupt writes are taken whatever the store holds; with
-    /// nothing delegated possible (`may_hold_delegated`) nothing else is
-    /// read, as on main.
+    /// host interrupt writes are taken whatever the store holds.
     pub(super) fn carry_out_intents(&mut self, cx: &mut Cx) -> anyhow::Result<Vec<String>> {
         let reports = self.host_interrupt_reports();
-        if !self.may_hold_delegated() {
-            return Ok(Vec::new());
-        }
         let now = self.clock.now();
         let mut runs = std::mem::take(&mut self.work.intents);
         let decided = {
@@ -464,14 +457,12 @@ impl HostBridge {
     }
 
     /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
-    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only with
-    /// `host.delegated` on (off: `busy`, as before the hook,
-    /// [`crate::runtime::delegated::request`]). Only a delegated task, and
-    /// only its sender holding `interrupt` with current authority or the
-    /// owner ([`interrupter`]): anything else is `forbidden` (a v1 task,
-    /// one the host doesn't have, `local`), or `busy` while the rule can't
-    /// be decided yet (a service while the control state doesn't read,
-    /// ruling T32b; a `projects` comparison not made yet, its launch
+    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only a
+    /// delegated task, and only its sender holding `interrupt` with current
+    /// authority or the owner ([`interrupter`]): anything else is `forbidden`
+    /// (a v1 task, one the host doesn't have, `local`), or `busy` while the
+    /// rule can't be decided yet (a service while the control state doesn't
+    /// read, ruling T32b; a `projects` comparison not made yet, its launch
     /// project registered first, ruling T20c), as for the task's other
     /// requests.
     ///
@@ -496,7 +487,8 @@ impl HostBridge {
     /// the session host allows today.
     ///
     /// Served while hosting is paused too, as a stop (ruling T27a, like
-    /// T26a's deadline step): see `stops_while_paused`.
+    /// T26a's deadline step): see [`HostBridge::stops_while_paused`]. Its
+    /// `rollback` part is refused then (`busy`, below).
     ///
     /// Otherwise (queued, an attempt not executing, its turn not shown
     /// running or still being reconciled after a restart, or ended) nothing
@@ -546,15 +538,12 @@ impl HostBridge {
     pub(super) fn work_interrupt(
         &mut self,
         a: &Sender,
-        req: &hw::Request,
+        host: &HostTarget,
         task_id: &str,
         rollback: Option<&hw::Rollback>,
         wall: u64,
         cx: &mut Cx,
     ) -> Result<ResultBody, HostWorkError> {
-        if !self.features.delegated {
-            return crate::runtime::delegated::request(self.features, req);
-        }
         // A receipt-database fault (§11.2, "Still `busy`"), also one earlier
         // in the request batch: a report it lost could make this a second
         // Esc (Task 27 re-review N2).
@@ -578,7 +567,7 @@ impl HostBridge {
         // registered first (ruling T20c).
         self.keep_task_project(&r);
         let plan = match self
-            .interrupt_plan(a, req.host(), r, rollback, wall, cx)
+            .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
         {
             Interrupt::NotRunning(status) => return Ok(not_running(status)),

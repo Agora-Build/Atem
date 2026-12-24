@@ -62,9 +62,9 @@ pub struct Receiver {
 
 impl Receiver {
     /// The receiving host `host_id` whose runtime made its encryption key
-    /// in the profile `config` (`pairing/host_enc_key`, with `host.senders`
-    /// on): its generation and public half, as a sender learns them from
-    /// the device list. `None` until the file is there and reads.
+    /// in the profile `config` (`pairing/host_enc_key`): its generation and
+    /// public half, as a sender learns them from the device list. `None` until
+    /// the file is there and reads.
     pub fn of(config: &Path, host_id: &str) -> Option<Receiver> {
         let text = std::fs::read(config.join("pairing/host_enc_key")).ok()?;
         let file: serde_json::Value = serde_json::from_slice(&text).ok()?;

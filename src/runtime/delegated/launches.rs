@@ -38,9 +38,9 @@
 //!   `outcome_unknown` (§3), the restart can't tell it never reached the
 //!   launcher.
 //!
-//! Only a delegated sender's (`host.delegated` on, the sender classified
-//! delegated, Decision 13): every other launch, local ones included, keeps
-//! its guard and hosting §5's rules, unchanged.
+//! Only a delegated sender's (the sender classified delegated, Decision 13):
+//! every other launch, local ones included, keeps its guard and hosting §5's
+//! rules, unchanged.
 use super::*;
 use crate::runtime::adopt::{NotSpawned, PreSpawn, PreSpawnCheck, SpawnGuard};
 use crate::runtime::delegated::start::{LaunchVerdict, StartLaunch, StartView, launch_check};
@@ -121,10 +121,6 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // With the hook off nobody is delegated: every launch is v1's.
-        if !self.features.delegated {
-            return Ok(None);
-        }
         // A launch has no route: the profile stands for it, and its
         // `projects` entries are matched against its workspace's project
         // (kept hashed by `resolve_workspace`).
