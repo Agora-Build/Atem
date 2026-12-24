@@ -172,9 +172,8 @@ this kind in its `info`, the same window, resends and acknowledgment. Its
 sealed part is the `jcs` of `{"message_id","from_session"?,"text"}`: the
 message's id, the sending session's id, and the first 256 bytes of the
 message's text under the hint detail's rules. No hint goes for a later
-change. A credential request is carried the same way, as the
-`cred_requested` hint to each custodian ([credentials.md](credentials.md),
-"Requests").
+change. A credential request is also a sealed push hint, a kind of its
+own with its own rules ([credentials.md](credentials.md), "Requests").
 
 ## 5. Statuses
 
@@ -450,7 +449,7 @@ Each item is **Atem's proposal** on a point the agreed design leaves open.
 4. Section 4.1: `target` is sealed, so Station reads no repo name and no session id. This differs from the envelope's field list in section 7 of Astation's design, where `target` stands beside the ciphertext; nothing on Station needs it.
 5. Section 7: `mailbox_stored` gains `online`, the only source of `<host> is offline`; without it that reason goes.
 6. Section 4.2: the channel keeps the Task and the Message with their field names; `target` gains the address form; a mark rides on a task; both kinds answer one status shape, a status being its lowercase name.
-7. Section 4.3: a message to `astation` stays on its host and is read over a channel by a member device holding `manage`; one `astation_message` push hint to each such member wakes it, carried as the `task_status` hint is and as `credentials.md`'s `cred_requested` hint is, with none for a later change. Station relays the new kind as it relays the others.
+7. Section 4.3: a message to `astation` stays on its host and is read over a channel by a member device holding `manage`; one `astation_message` push hint to each such member wakes it, carried as the `task_status` hint is, with none for a later change. Station relays the new kind as it relays the others.
 8. Section 8: a reply to a member device's or a service's message is read with `reply_query`; it isn't a new item.
 9. Section 6: the reasons `host not ready`, `waiting for attachments`, `sender on hold`, `taken by <k> of <n> agents`, `by owner` and `not accepted`.
 10. Section 7: the `task_status` hint keeps `state` and `detail`, and goes at Delivered, Paused with the turn over, Completed and Cancelled.
