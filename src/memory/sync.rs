@@ -678,7 +678,7 @@ fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
     };
     let field = |name: &str| row[name].as_str().unwrap_or_default();
     let (project, content_hash) = (field("project"), field("content_hash"));
-    let kid = atem_client::project::kid_of_project_hash;
+    let kid = atem_client::repo::kid_of_repo_key_hash;
     if content_hash.starts_with("h1.") || state.encrypts() {
         if kid(project).is_some() && kid(content_hash).is_some() && kid(project) != kid(content_hash) {
             return ModeRefusal::Own(

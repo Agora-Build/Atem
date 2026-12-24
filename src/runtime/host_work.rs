@@ -3505,7 +3505,7 @@ fn bounds_lines(config: &Config) -> Vec<String> {
         // A clone's project is read from its `origin` (its url): a key
         // that isn't the url's makes its workspaces another project than
         // the one a scope was compared with at the request (review N7).
-        match atem_client::project::project_key_of_remote(&r.url) {
+        match atem_client::repo::repo_key_of_remote(&r.url) {
             Some(key) if key == r.repo => {}
             Some(key) => lines.push(format!(
                 "    warning: its url's project key is {key:?}, not {:?}: its clones' sessions take the url's",

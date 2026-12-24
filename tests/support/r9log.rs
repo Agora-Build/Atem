@@ -255,6 +255,7 @@ impl TestLog {
             host_id: host_id.into(),
             host_trust_gen,
             host_key: PublicKey::new(Alg::Ed25519, host_pub).unwrap(),
+            machine: None,
         };
         self.append(signer, Action::AddHost { host })
     }
@@ -810,6 +811,7 @@ pub fn delegated_actions(
                 host_trust_gen: 1,
                 host_key: PublicKey::new(Alg::Ed25519, &ed_pub(&secret("other host seed")))
                     .unwrap(),
+                    machine: None,
             },
         },
         project_set(

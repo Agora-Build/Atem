@@ -298,6 +298,9 @@ fn admission_fields(adm: &Admission, m: &Membership, clock: &Clock) -> Value {
         Admission::Unauthorized(detail) => {
             json!({"op": "error", "code": "unauthorized", "detail": detail})
         }
+        Admission::UnknownAction(unknown) => json!({"op": "error", "code": "busy",
+            "detail": "this host needs an update",
+            "unknown_action.seq": unknown.seq, "unknown_action.action": unknown.action}),
         Admission::Member { head, state } => {
             let kind = match state.member.kind {
                 MemberKind::Native { .. } => "member",
@@ -1495,7 +1498,7 @@ fn membership_scenarios() {
     let names = scenario_files();
     assert_eq!(
         names.len(),
-        42,
+        40,
         "chain, recovery and service-expiry scenarios"
     );
     let mut total = (0, 0);

@@ -80,9 +80,7 @@
 //! **Delivery progress is not application** (I.5.8). A `control_ack` reports
 //! the host's scan `cursor` apart from its per-effect application results,
 //! and only a result of `applied` or `duplicate` is the host saying an
-//! effect is in force. A result names the exact record (`record_id`), or,
-//! for a host sender's revoke, the device-list entry (`seq`, `entry_hash`)
-//! and host-work's applied device-list `seq`.
+//! effect is in force. A result names the exact record (`record_id`).
 //!
 //! **Typed reasons** (O5, Astation's review of PR 2, #120 comment
 //! 6848326392). An effect `pending` or `refused` may say why: `why`, a
@@ -925,13 +923,6 @@ impl HeadsWithMailbox {
 
 // ------------------------------------------------------------ control_ack
 
-/// A device-list entry a result names: its `seq` and `entry_hash`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EntryRef {
-    pub seq: u64,
-    pub entry_hash: Hash32,
-}
-
 /// The effects of a record, as its results list them (the order of
 /// `EffectKind::of`; the ledger's tests check that every set it gives is
 /// one of these): a `cover`, a `revoke` (with the interrupt, when it asks
@@ -943,13 +934,6 @@ const RECORD_EFFECTS: [&[EffectKind]; 6] = [
     &[EffectKind::Hold],
     &[EffectKind::Release],
     &[EffectKind::Interrupt],
-];
-
-/// A host sender's revoke entry: the revocation, and the interrupt when the
-/// entry asked for one.
-const ENTRY_EFFECTS: [&[EffectKind]; 2] = [
-    &[EffectKind::Revocation],
-    &[EffectKind::Revocation, EffectKind::Interrupt],
 ];
 
 fn effects_are(effects: &[EffectResult], sets: &[&[EffectKind]]) -> bool {
@@ -1021,116 +1005,37 @@ fn read_effects(f: &Fields) -> Result<Vec<EffectResult>> {
         .collect()
 }
 
-/// One result in a `control_ack`: exactly one of two forms, by what it
-/// names (I.5.8, "Delivery progress is not application"). Each carries a
-/// result per effect, never the cursor's progress, and each effect not in
-/// force may say why (O5, the module docs).
+/// One result in a `control_ack`: a control record, by its `record_id`,
+/// with a result per effect it carries, once each, in a record's order
+/// (I.5.8, "Delivery progress is not application"); never the cursor's
+/// progress. Each effect not in force may say why (O5, the module docs).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AckResult {
-    /// A control record, by its `record_id`: the effects it carries, once
-    /// each, in a record's order.
-    Record {
-        record_id: String,
-        effects: Vec<EffectResult>,
-    },
-    /// A host sender's device-list revoke, by `{seq, entry_hash}`, with
-    /// host-work's applied device-list `seq` (II.3.1): its revocation, and
-    /// the interrupt when the entry asked for one. A result of `applied` or
-    /// `duplicate` means the effect is durable, so `applied_seq` has
-    /// reached `entry.seq`; behind it only `pending` or `refused` is said.
-    /// Its reason, written by host-work (host-work-v1 §11.4 wire rule 10):
-    /// `revoke_not_applied` beside an effect `pending` while `applied_seq`
-    /// is behind the entry, and none otherwise in this version.
-    Entry {
-        entry: EntryRef,
-        applied_seq: u64,
-        effects: Vec<EffectResult>,
-    },
+pub struct AckResult {
+    pub record_id: String,
+    pub effects: Vec<EffectResult>,
 }
 
 impl AckResult {
     fn check(&self) -> Result<()> {
-        let effects = match self {
-            AckResult::Record { effects, .. } | AckResult::Entry { effects, .. } => effects,
-        };
-        effects.iter().try_for_each(check_why)?;
-        match self {
-            AckResult::Record { record_id, effects } => {
-                if !is_uuid_v4(record_id) {
-                    return Err(RelayError::Malformed("record_id"));
-                }
-                if !effects_are(effects, &RECORD_EFFECTS) {
-                    return Err(RelayError::Malformed("effects"));
-                }
-            }
-            AckResult::Entry {
-                entry,
-                applied_seq,
-                effects,
-            } => {
-                if !(1..=MAX_SAFE_INTEGER).contains(&entry.seq) {
-                    return Err(RelayError::Malformed("entry"));
-                }
-                check_safe(*applied_seq, "applied_seq")?;
-                if !effects_are(effects, &ENTRY_EFFECTS) {
-                    return Err(RelayError::Malformed("effects"));
-                }
-                let in_force = effects.iter().any(|e| {
-                    matches!(
-                        e.result,
-                        ApplicationResult::Applied | ApplicationResult::Duplicate
-                    )
-                });
-                if in_force && *applied_seq < entry.seq {
-                    return Err(RelayError::Malformed("applied_seq"));
-                }
-            }
+        self.effects.iter().try_for_each(check_why)?;
+        if !is_uuid_v4(&self.record_id) {
+            return Err(RelayError::Malformed("record_id"));
+        }
+        if !effects_are(&self.effects, &RECORD_EFFECTS) {
+            return Err(RelayError::Malformed("effects"));
         }
         Ok(())
     }
 
     fn to_json(&self) -> Value {
-        match self {
-            AckResult::Record { record_id, effects } => {
-                json!({"record_id": record_id, "effects": effects_json(effects)})
-            }
-            AckResult::Entry {
-                entry,
-                applied_seq,
-                effects,
-            } => json!({
-                "entry": {"seq": entry.seq, "entry_hash": entry.entry_hash.to_hex()},
-                "applied_seq": applied_seq,
-                "effects": effects_json(effects),
-            }),
-        }
+        json!({"record_id": self.record_id, "effects": effects_json(&self.effects)})
     }
 
     fn read(value: &Value) -> Result<Self> {
-        let o = value.as_object().ok_or(RelayError::Malformed("results"))?;
-        let result = match (o.contains_key("record_id"), o.contains_key("entry")) {
-            (true, false) => {
-                let f = Fields::of(value, &["record_id", "effects"], "results")?;
-                AckResult::Record {
-                    record_id: f.text("record_id")?.to_owned(),
-                    effects: read_effects(&f)?,
-                }
-            }
-            (false, true) => {
-                let f = Fields::of(value, &["entry", "applied_seq", "effects"], "results")?;
-                let e = Fields::of(f.get("entry")?, &["seq", "entry_hash"], "entry")?;
-                AckResult::Entry {
-                    entry: EntryRef {
-                        seq: e.uint("seq")?,
-                        entry_hash: Hash32::from_hex(e.text("entry_hash")?)
-                            .map_err(|_| RelayError::Malformed("entry_hash"))?,
-                    },
-                    applied_seq: f.uint("applied_seq")?,
-                    effects: read_effects(&f)?,
-                }
-            }
-            // Both forms, or neither: never one result of two kinds.
-            _ => return Err(RelayError::Malformed("results")),
+        let f = Fields::of(value, &["record_id", "effects"], "results")?;
+        let result = AckResult {
+            record_id: f.text("record_id")?.to_owned(),
+            effects: read_effects(&f)?,
         };
         result.check()?;
         Ok(result)
@@ -1158,7 +1063,7 @@ pub struct ControlAck {
     pub origin: String,
     pub feed_id: String,
     pub cursor: u64,
-    /// At most [`MAX_ACK_RESULTS`]: one per record and one per entry.
+    /// At most [`MAX_ACK_RESULTS`]: one per record.
     pub results: Vec<AckResult>,
 }
 
@@ -1195,14 +1100,9 @@ impl ControlAck {
         check_feed_id(&self.feed_id)?;
         check_safe(self.cursor, "cursor")?;
         let mut records = BTreeSet::new();
-        let mut entries = BTreeSet::new();
         for result in &self.results {
             result.check()?;
-            let fresh = match result {
-                AckResult::Record { record_id, .. } => records.insert(record_id.as_str()),
-                AckResult::Entry { entry, .. } => entries.insert(entry.seq),
-            };
-            if !fresh {
+            if !records.insert(result.record_id.as_str()) {
                 return Err(RelayError::Malformed("results"));
             }
         }
@@ -2003,25 +1903,11 @@ mod tests {
     }
 
     fn record_ack(n: u64) -> AckResult {
-        AckResult::Record {
+        AckResult {
             record_id: record_id(n),
             effects: vec![
                 effect(EffectKind::Revocation, ApplicationResult::Duplicate),
                 effect(EffectKind::Interrupt, ApplicationResult::Applied),
-            ],
-        }
-    }
-
-    fn entry_ack() -> AckResult {
-        AckResult::Entry {
-            entry: EntryRef {
-                seq: 20,
-                entry_hash: hash(0x44),
-            },
-            applied_seq: 21,
-            effects: vec![
-                effect(EffectKind::Revocation, ApplicationResult::Applied),
-                effect(EffectKind::Interrupt, ApplicationResult::Pending),
             ],
         }
     }
@@ -2057,7 +1943,7 @@ mod tests {
             ("heads", heads().to_json().unwrap()),
             (
                 "control_ack",
-                ack(vec![record_ack(1), entry_ack()]).to_json().unwrap(),
+                ack(vec![record_ack(1), record_ack(3)]).to_json().unwrap(),
             ),
             (
                 "membership_fetch",
@@ -2161,11 +2047,10 @@ mod tests {
         let wire = list_only.to_json().unwrap();
         assert_eq!(Heads::decode(&bytes(&wire)).unwrap(), list_only);
 
-        // Both result forms, and an ack that is only a cursor.
+        // Results, and an ack that is only a cursor.
         let sent = ack(vec![
             record_ack(1),
-            entry_ack(),
-            AckResult::Record {
+            AckResult {
                 record_id: record_id(2),
                 effects: vec![effect(EffectKind::Cover, ApplicationResult::Refused)],
             },
@@ -2292,14 +2177,13 @@ mod tests {
         // Nested objects take exactly their fields too.
         let result = sync_result(2).to_json().unwrap();
         let heads = heads().to_json().unwrap();
-        let acks = ack(vec![record_ack(1), entry_ack()]).to_json().unwrap();
+        let acks = ack(vec![record_ack(1), record_ack(3)]).to_json().unwrap();
         let fetched = fetch_result(2).to_json().unwrap();
         for (op, message, object) in [
             ("control_sync_result", &result, "/records/0"),
             ("heads", &heads, "/feeds/0"),
             ("heads", &heads, "/membership"),
             ("control_ack", &acks, "/results/0/effects/0"),
-            ("control_ack", &acks, "/results/1/entry"),
             ("membership_fetch_result", &fetched, "/head"),
         ] {
             assert_eq!(
@@ -2315,8 +2199,6 @@ mod tests {
             ("heads", &heads, "/membership/hash"),
             ("control_ack", &acks, "/results/0/record_id"),
             ("control_ack", &acks, "/results/0/effects/0/result"),
-            ("control_ack", &acks, "/results/1/entry/entry_hash"),
-            ("control_ack", &acks, "/results/1/applied_seq"),
             ("membership_fetch_result", &fetched, "/head/seq"),
             ("membership_fetch_result", &fetched, "/entries/0"),
         ] {
@@ -3346,66 +3228,29 @@ mod tests {
     // ------------------------------------------------ acknowledgments
 
     #[test]
-    fn ack_result_forms_exclusive() {
-        let message = ack(vec![record_ack(1), entry_ack()]).to_json().unwrap();
+    fn an_ack_result_is_read_strictly() {
+        let message = ack(vec![record_ack(1), record_ack(3)]).to_json().unwrap();
         let record = message["results"][0].clone();
-        let entry = message["results"][1].clone();
         // An ack with one result, replaced by `value`.
         let alone = ack(vec![record_ack(2)]).to_json().unwrap();
         let with_result = |value: Value| with(&alone, "/results/0", value);
-
-        // Each form, alone, reads.
         assert!(ControlAck::decode(&with_result(record.clone())).is_ok());
-        assert!(ControlAck::decode(&with_result(entry.clone())).is_ok());
 
-        // A record's result: exactly `record_id` and `effects`.
-        let mut both = record.clone();
-        both["entry"] = entry["entry"].clone();
-        assert!(is_malformed(read("control_ack", &with_result(both))));
-        let mut both = record.clone();
-        both["entry"] = entry["entry"].clone();
-        both["applied_seq"] = entry["applied_seq"].clone();
-        assert!(is_malformed(read("control_ack", &with_result(both))));
-        let mut applied = record.clone();
-        applied["applied_seq"] = json!(21);
-        assert_eq!(
-            read("control_ack", &with_result(applied)),
-            Err(RelayError::UnknownField)
-        );
-        // An entry's: exactly `entry`, `applied_seq` and `effects`.
-        let mut named = entry.clone();
-        named["record_id"] = record["record_id"].clone();
-        assert!(is_malformed(read("control_ack", &with_result(named))));
-        let mut without_applied = entry.clone();
-        without_applied
-            .as_object_mut()
-            .unwrap()
-            .remove("applied_seq");
-        assert!(is_malformed(read(
-            "control_ack",
-            &with_result(without_applied)
-        )));
-        let mut without_entry = entry.clone();
-        without_entry.as_object_mut().unwrap().remove("entry");
-        assert!(is_malformed(read(
-            "control_ack",
-            &with_result(without_entry)
-        )));
-        let mut unknown = entry.clone();
-        unknown["extra"] = json!(1);
-        assert_eq!(
-            read("control_ack", &with_result(unknown)),
-            Err(RelayError::UnknownField)
-        );
-        // Neither, or no effects, or no object.
+        // Exactly `record_id` and `effects`.
+        for extra in ["entry", "applied_seq", "extra"] {
+            let mut unknown = record.clone();
+            unknown[extra] = json!(21);
+            assert_eq!(
+                read("control_ack", &with_result(unknown)),
+                Err(RelayError::UnknownField),
+                "{extra}"
+            );
+        }
         for bad in [
             json!({}),
             json!({"effects": record["effects"]}),
-            json!({"applied_seq": 21, "effects": record["effects"]}),
             json!({"record_id": record["record_id"]}),
             json!({"record_id": record["record_id"], "effects": []}),
-            json!({"entry": entry["entry"], "applied_seq": 21}),
-            json!({"entry": entry["entry"], "applied_seq": 21, "effects": []}),
             json!(7),
             json!(null),
         ] {
@@ -3414,32 +3259,14 @@ mod tests {
                 "{bad}"
             );
         }
-
-        // A record's result names a UUID v4 record; an entry's a `seq` of
-        // at least 1 and a hash.
-        for (pointer, value) in [
-            ("/results/0/record_id", json!("nope")),
-            ("/results/1/entry/seq", json!(0)),
-            ("/results/1/entry/entry_hash", json!("44".repeat(31))),
-            ("/results/1/entry/entry_hash", json!("AB".repeat(32))),
-        ] {
-            assert!(
-                is_malformed(read("control_ack", &with(&message, pointer, value))),
-                "{pointer}"
-            );
-        }
-        // One result per record, and per entry.
+        // It names a UUID v4 record.
+        let named = with(&message, "/results/0/record_id", json!("nope"));
+        assert!(is_malformed(read("control_ack", &named)));
+        // One result per record.
         let mut dup = message.clone();
         dup["results"][1] = dup["results"][0].clone();
         assert!(is_malformed(read("control_ack", &bytes(&dup))));
         assert!(ack(vec![record_ack(1), record_ack(1)]).to_json().is_err());
-        assert!(ack(vec![entry_ack(), entry_ack()]).to_json().is_err());
-        // A record's and an entry's results are kept apart.
-        assert!(
-            ack(vec![record_ack(1), record_ack(2), entry_ack()])
-                .to_json()
-                .is_ok()
-        );
     }
 
     #[test]
@@ -3447,7 +3274,7 @@ mod tests {
         // Results are per effect (I.5.8): the effects a record can carry,
         // each once, in the order a record's effects are listed.
         let ok = |effects: Vec<EffectResult>| {
-            ack(vec![AckResult::Record {
+            ack(vec![AckResult {
                 record_id: record_id(1),
                 effects,
             }])
@@ -3496,76 +3323,6 @@ mod tests {
             json!([{"effect": "revocation", "result": "duplicate"},
                    {"effect": "interrupt", "result": "applied"}])
         );
-        // A host sender's revoke entry has a revocation, and an interrupt
-        // only beside it.
-        let entry_ok = |effects: Vec<EffectResult>| {
-            ack(vec![AckResult::Entry {
-                entry: EntryRef {
-                    seq: 20,
-                    entry_hash: hash(0x44),
-                },
-                applied_seq: 20,
-                effects,
-            }])
-            .to_json()
-            .is_ok()
-        };
-        assert!(entry_ok(vec![effect(Revocation, Applied)]));
-        assert!(entry_ok(vec![
-            effect(Revocation, Applied),
-            effect(Interrupt, Applied)
-        ]));
-        assert!(!entry_ok(vec![effect(Interrupt, Applied)]));
-        assert!(!entry_ok(vec![effect(Hold, Applied)]));
-        assert!(!entry_ok(vec![effect(Cover, Applied)]));
-    }
-
-    #[test]
-    fn a_revoke_is_reported_applied_only_once_host_work_reached_it() {
-        // I.5.8, II.3.1: the result names the entry and host-work's applied
-        // `seq`, not the downloaded head. `applied` and `duplicate` say the
-        // effects are durable, so the applied `seq` has reached the entry's.
-        use ApplicationResult::*;
-        use EffectKind::*;
-        let entry = |applied_seq: u64, result| {
-            ack(vec![AckResult::Entry {
-                entry: EntryRef {
-                    seq: 20,
-                    entry_hash: hash(0x44),
-                },
-                applied_seq,
-                effects: vec![effect(Revocation, result)],
-            }])
-            .to_json()
-        };
-        assert!(entry(20, Applied).is_ok());
-        assert!(entry(25, Duplicate).is_ok());
-        assert_eq!(
-            entry(19, Applied),
-            Err(RelayError::Malformed("applied_seq"))
-        );
-        assert_eq!(
-            entry(0, Duplicate),
-            Err(RelayError::Malformed("applied_seq"))
-        );
-        // Not yet in force: behind is exactly what pending says.
-        assert!(entry(19, Pending).is_ok());
-        assert!(entry(0, Pending).is_ok());
-        assert!(entry(19, Refused).is_ok());
-        // The reader says the same.
-        let wire = entry(20, Applied).unwrap();
-        let behind = with(&wire, "/results/0/applied_seq", json!(19));
-        assert!(is_malformed(read("control_ack", &behind)));
-        // One effect applied is enough to need it.
-        let mixed = ack(vec![AckResult::Entry {
-            entry: EntryRef {
-                seq: 20,
-                entry_hash: hash(0x44),
-            },
-            applied_seq: 19,
-            effects: vec![effect(Revocation, Pending), effect(Interrupt, Applied)],
-        }]);
-        assert!(mixed.to_json().is_err());
     }
 
     // ------------------------------------------------- device-list fetch
@@ -3742,15 +3499,15 @@ mod tests {
     // ------------------------------------------------ typed reasons (O5)
 
     /// An ack whose effects not in force say why, beside effects in force
-    /// that say nothing: a record's and an entry's.
+    /// that say nothing.
     fn reasoned_ack() -> ControlAck {
         use ApplicationResult::{Applied, Duplicate, Pending, Refused};
         ack(vec![
-            AckResult::Record {
+            AckResult {
                 record_id: record_id(1),
                 effects: vec![effect_why(EffectKind::Release, Refused, Why::NotAfterHold)],
             },
-            AckResult::Record {
+            AckResult {
                 record_id: record_id(2),
                 effects: vec![effect_why(
                     EffectKind::Interrupt,
@@ -3758,14 +3515,14 @@ mod tests {
                     Why::Pending(PendingReason::NotRevoked),
                 )],
             },
-            AckResult::Record {
+            AckResult {
                 record_id: record_id(3),
                 effects: vec![
                     effect(EffectKind::Revocation, Duplicate),
                     effect(EffectKind::Interrupt, Applied),
                 ],
             },
-            AckResult::Record {
+            AckResult {
                 record_id: record_id(4),
                 effects: vec![
                     effect_why(
@@ -3779,18 +3536,6 @@ mod tests {
                         Why::Refused(RefusalReason::RemovedManager),
                     ),
                 ],
-            },
-            AckResult::Entry {
-                entry: EntryRef {
-                    seq: 20,
-                    entry_hash: hash(0x44),
-                },
-                applied_seq: 19,
-                effects: vec![effect_why(
-                    EffectKind::Revocation,
-                    Pending,
-                    Why::Pending(PendingReason::RevokeNotApplied),
-                )],
             },
         ])
     }
@@ -3808,7 +3553,6 @@ mod tests {
         assert_eq!(results[0]["effects"][0]["why"], "not_after_hold");
         assert_eq!(results[1]["effects"][0]["why"], "not_revoked");
         assert_eq!(results[3]["effects"][1]["why"], "removed_manager");
-        assert_eq!(results[4]["effects"][0]["why"], "revoke_not_applied");
         for e in results[2]["effects"].as_array().unwrap() {
             assert!(e.get("why").is_none(), "in force: no reason");
         }
@@ -3819,11 +3563,8 @@ mod tests {
         let later = "a_later_reason";
         let unknown = with(&wire, "/results/0/effects/0/why", json!(later));
         let read = ControlAck::decode(&unknown).unwrap();
-        let AckResult::Record { effects, .. } = &read.results[0] else {
-            panic!("a record's result")
-        };
         assert_eq!(
-            effects[0],
+            read.results[0].effects[0],
             EffectResult {
                 effect: EffectKind::Release,
                 result: ApplicationResult::Refused,
@@ -3844,11 +3585,8 @@ mod tests {
         }
         // Absent: no reason, as every step-3 ack.
         let bare = without(&wire, "/results/0/effects/0", "why");
-        let AckResult::Record { effects, .. } = &ControlAck::decode(&bare).unwrap().results[0]
-        else {
-            panic!("a record's result")
-        };
-        assert_eq!(effects[0].why, None);
+        let read = ControlAck::decode(&bare).unwrap();
+        assert_eq!(read.results[0].effects[0].why, None);
     }
 
     /// A reason is read strictly: `null`, a non-string, an empty string,
@@ -3910,7 +3648,7 @@ mod tests {
     #[test]
     fn the_builder_writes_a_reason_only_where_the_reader_takes_one() {
         let set = |why: EffectWhy, result: ApplicationResult| {
-            ack(vec![AckResult::Record {
+            ack(vec![AckResult {
                 record_id: record_id(1),
                 effects: vec![EffectResult {
                     effect: EffectKind::Release,

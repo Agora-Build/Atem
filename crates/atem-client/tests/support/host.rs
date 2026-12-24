@@ -41,8 +41,9 @@ pub const LEASE_MS: u64 = 15_000;
 pub struct HostSession {
     pub session_id: String,
     pub process_gen: String,
-    /// The recorded launch project hash (`h1.<kid>.<hex>`).
-    pub project: String,
+    /// The project the session belongs to, by its id (designs/projects.md
+    /// §4), if any.
+    pub project: Option<String>,
 }
 
 #[derive(Debug)]
@@ -93,9 +94,6 @@ pub struct HostCore {
     /// A misbehaving host for client tests: rewrites the welcome's JSON
     /// (after `welcome_override`), for what `Welcome` itself can't hold.
     pub welcome_json_override: Option<fn(&mut Value)>,
-    /// A misbehaving host for client tests: rewrites the result it sends
-    /// for a `control_records` message.
-    pub control_records_override: Option<fn(&mut atem_client::session::r9::ControlRecordsResult)>,
     /// A misbehaving host for client tests: rewrites its `host_enc_key`
     /// answer.
     pub host_enc_key_override: Option<fn(&mut atem_client::session::r9::HostEncKey)>,
@@ -211,7 +209,6 @@ impl HostCore {
             refusals: Vec::new(),
             welcome_override: None,
             welcome_json_override: None,
-            control_records_override: None,
             host_enc_key_override: None,
             host_routes_override: None,
             host_routes_result_override: None,
@@ -303,9 +300,11 @@ impl HostCore {
     }
 
     fn in_scope(&self, authority: &Authority, session: &HostSession) -> bool {
-        authority.session_in_scope(&self.host_id, &session.session_id, &|entry| {
-            Some(entry == session.project)
-        })
+        authority.session_in_scope(
+            &self.host_id,
+            &session.session_id,
+            session.project.as_deref(),
+        )
     }
 
     fn descriptor(&self, s: &HostSession) -> Descriptor {
@@ -693,12 +692,10 @@ impl HostConn {
                 .map(|sid| core.sessions.iter().find(|s| s.session_id == sid).cloned());
             let host_id = core.host_id.clone();
             let check = |s: &HostSession| -> Result<(), Denied> {
-                let project = s.project.clone();
-                let matches = move |entry: &str| Some(entry == project);
                 let r = SessionRef {
                     host_id: &host_id,
                     session_id: &s.session_id,
-                    project_matches: &matches,
+                    project_id: s.project.as_deref(),
                 };
                 authority.authorize(need, Some(Some(&r)))
             };
@@ -763,38 +760,6 @@ impl HostConn {
                             .to_string()
                             .into_bytes(),
                     ];
-                }
-                Some("control_records") => {
-                    // A stand-in for the real host (this carries the op, it
-                    // applies nothing): every record is kept pending.
-                    use atem_client::control::{ApplicationResult, EffectKind, EffectResult};
-                    use atem_client::session::r9::{
-                        ControlRecordsRequest, ControlRecordsResult, RecordResult,
-                    };
-                    let Ok(request) = ControlRecordsRequest::decode(plain) else {
-                        return vec![error(code::INVALID_REQUEST, None)];
-                    };
-                    let mut result = ControlRecordsResult {
-                        id: uuid(0x9004),
-                        re: id.clone(),
-                        results: request
-                            .records
-                            .iter()
-                            .map(|r| RecordResult {
-                                record_id: r.record_id().to_owned(),
-                                result: ApplicationResult::Pending,
-                                effects: vec![EffectResult {
-                                    effect: EffectKind::Interrupt,
-                                    result: ApplicationResult::Pending,
-                                    why: None,
-                                }],
-                            })
-                            .collect(),
-                    };
-                    if let Some(rewrite) = core.control_records_override {
-                        rewrite(&mut result);
-                    }
-                    return vec![result.to_json().to_string().into_bytes()];
                 }
                 Some("host_routes") => {
                     // A stand-in for the real host (routes are the runtime's

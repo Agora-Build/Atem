@@ -33,7 +33,7 @@ pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
 /// The remote as `<host>/<path>` with its own capitalization
 /// (`github.com/Agora-Build/Atem`); credentials, port and `.git` dropped.
 pub fn remote_label(url: &str) -> Option<String> {
-    atem_client::project::remote_label(url)
+    atem_client::repo::remote_label(url)
 }
 
 /// What listings show for a project this Atem can't name yet (an `h1.`
@@ -67,7 +67,7 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
     let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
     let label = git(&root, &["remote", "get-url", "origin"])
         .and_then(|u| remote_label(&u))
-        .unwrap_or_else(|| atem_client::project::local_project_key(&dir_name(&root)));
+        .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(&root)));
     // `local:` keys keep the folder name's case, as they always have.
     let key = if label.starts_with("local:") { label.clone() } else { label.to_lowercase() };
     Some(RepoInfo { root, key, label })
@@ -79,7 +79,7 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
 pub fn project_key_for(cwd: &Path) -> String {
     detect_repo(cwd)
         .map(|r| r.key)
-        .unwrap_or_else(|| atem_client::project::local_project_key(&dir_name(cwd)))
+        .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(cwd)))
 }
 
 #[cfg(test)]
@@ -116,7 +116,7 @@ mod tests {
     fn label_keeps_the_remotes_case_and_key_does_not() {
         assert_eq!(remote_label("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/Agora-Build/Atem"));
         assert_eq!(remote_label("https://user:tok@github.com/Agora-Build/Atem.git/").as_deref(), Some("github.com/Agora-Build/Atem"));
-        assert_eq!(atem_client::project::project_key_of_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
+        assert_eq!(atem_client::repo::repo_key_of_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
     }
 
     #[test]

@@ -938,7 +938,7 @@ pub const PROJECT_KEY_TIMEOUT: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyRead {
     /// Git answered: its repository's `origin`
-    /// ([`atem_client::project::project_key_of_remote`]), else
+    /// ([`atem_client::repo::repo_key_of_remote`]), else
     /// `local:<the repository root's folder name>`.
     Read(String),
     /// No `.git` from the directory up to its root (roots bound the
@@ -1002,7 +1002,7 @@ pub(crate) fn project_key_in(
     slots: Option<&git::Slots>,
 ) -> KeyRead {
     if !git_on_the_way_in(dir, path) {
-        let key = atem_client::project::local_project_key(&git::folder_name(dir));
+        let key = atem_client::repo::local_folder_key(&git::folder_name(dir));
         return match is_project_key(&key) {
             true => KeyRead::NoGit(key),
             false => KeyRead::Unknown,
@@ -1026,7 +1026,7 @@ pub(crate) fn project_key_in(
     }
     match git::run(dir, &["remote", "get-url", "origin"], left()) {
         Ok(url) => {
-            if let Some(key) = atem_client::project::project_key_of_remote(url.trim())
+            if let Some(key) = atem_client::repo::repo_key_of_remote(url.trim())
                 .filter(|key| is_project_key(key))
             {
                 return KeyRead::Read(key);
@@ -1045,7 +1045,7 @@ pub(crate) fn project_key_in(
     match git::run(dir, &["rev-parse", "--show-toplevel"], left()) {
         Ok(top) if !top.trim().is_empty() => {
             let key =
-                atem_client::project::local_project_key(&git::folder_name(Path::new(top.trim())));
+                atem_client::repo::local_folder_key(&git::folder_name(Path::new(top.trim())));
             match is_project_key(&key) {
                 true => KeyRead::Read(key),
                 false => KeyRead::Unknown,

@@ -9,12 +9,11 @@
 //! signed entry stays valid on every host). [`Membership::capacity`] reads
 //! the verifier's own counters against its own limits, so the two can't
 //! drift; [`check_change`] is what a managing device asks before it drafts
-//! an entry, so a bot's renewals can't use up the list, and a host
-//! sender's redundant revoke or readmit, a host encryption key set
-//! before, or a `k_backup` that drops a key the account still lists,
-//! isn't drafted at all.
+//! an entry, so a bot's renewals can't use up the list, and a 65th
+//! project, a host encryption key set before, or a `k_backup` that drops a
+//! key the account still lists, isn't drafted at all.
 use super::entry::{Action, MemberKind, RolesChange, Scope};
-use super::{HostSenderState, MAX_ENTRIES, MAX_HOSTS, MAX_MEMBERS, MemberStatus, Membership};
+use super::{MAX_ENTRIES, MAX_HOSTS, MAX_MEMBERS, MAX_PROJECTS, MemberStatus, Membership};
 
 /// A limit counts as nearly full from this share of it (%), for each
 /// limit: 922 of 1024 entries, 231 of 256 members, 58 of 64 hosts.
@@ -150,13 +149,10 @@ pub enum ChangeRefusal {
     /// that grants anything new waits until `retry_at`
     /// ([`SERVICE_CHANGE_MIN_INTERVAL_MS`]).
     ServiceChangeTooSoon { last_signed_at: u64, retry_at: u64 },
-    /// A `host_sender_revoke` of a host already revoked (the verifier
-    /// would refuse it, `already_revoked`; II.3.1). "Also interrupt" after
-    /// a revoke is a control record, not another revoke.
-    AlreadyRevoked,
-    /// A `host_sender_readmit` of a host that isn't revoked (the verifier
-    /// would refuse it, `not_revoked`; II.3.1).
-    NotRevoked,
+    /// [`MAX_PROJECTS`] live projects: no `project_set` of an id that isn't
+    /// live until one is removed (the verifier would refuse it,
+    /// `too_many_projects`; a live project's change still fits).
+    ProjectsFull,
     /// A `host_enc_key` of a key already set for that host since its newest
     /// `add_host` (the verifier would refuse it, `enc_key_reused`; II.4.1):
     /// e.g. two managers handed the same key, the second redrafting after
@@ -195,8 +191,7 @@ impl ChangeRefusal {
             ChangeRefusal::MembersFull => "members_full",
             ChangeRefusal::HostsFull => "hosts_full",
             ChangeRefusal::ServiceChangeTooSoon { .. } => "service_change_too_soon",
-            ChangeRefusal::AlreadyRevoked => "already_revoked",
-            ChangeRefusal::NotRevoked => "not_revoked",
+            ChangeRefusal::ProjectsFull => "projects_full",
             ChangeRefusal::EncKeyReused => "enc_key_reused",
             ChangeRefusal::KBackupDropsKid { .. } => "k_backup_drops_kid",
             ChangeRefusal::KBackupOlderKidFirst { .. } => "k_backup_older_kid_first",
@@ -216,9 +211,8 @@ impl std::error::Error for ChangeRefusal {}
 
 /// Whether a signer should draft `action` as the next entry of `log` at
 /// `now_ms` (the signer's clock, as its `signed_at` would be). Advisory
-/// and deterministic; it judges capacity, pace, a host sender's redundant
-/// drafts and a reused host encryption key only (the verifier still judges
-/// the entry itself):
+/// and deterministic; it judges capacity, pace and a reused host
+/// encryption key only (the verifier still judges the entry itself):
 ///
 /// - a full log ([`MAX_ENTRIES`]) refuses every action;
 /// - full members refuse `add` and `recovery_add`;
@@ -230,16 +224,14 @@ impl std::error::Error for ChangeRefusal {}
 ///   `add` or a `set_roles` that granted something new) is refused; one
 ///   that only narrows is never rate-limited, nor is `remove`. A last grant
 ///   signed after `now_ms` counts as within the interval;
-/// - project entries (`project_set`, `project_remove`, delegated host-work
-///   II.2.2) take one entry each and are never paced: a project adds no
-///   member or host;
-/// - a host sender's revoke and readmit (II.3.1) are never paced (both are
-///   rare, and a revoke must never wait), but a revoke of a host already
-///   revoked is refused ([`ChangeRefusal::AlreadyRevoked`]) and a readmit of
-///   one that isn't revoked ([`ChangeRefusal::NotRevoked`], a host never
-///   added included): the drafting guard, so a manager doesn't sign an
-///   entry every verifier refuses. A revoke of a host never added isn't
-///   refused here: the verifier refuses it (`unknown_host`);
+/// - project entries (`project_set`, `project_remove`,
+///   designs/projects.md §2) take one entry each and are never paced: a
+///   project adds no member or host. With [`MAX_PROJECTS`] live, a
+///   `project_set` of an id that isn't live is refused
+///   ([`ChangeRefusal::ProjectsFull`]): the drafting guard for the
+///   verifier's `too_many_projects`. The entry's other rules (a removed
+///   id, a host that isn't current, an address taken) are the verifier's
+///   to judge;
 /// - a host's encryption key (`host_enc_key`, II.4.1) takes one entry per
 ///   host and rotation and is never paced: the key a host gets after
 ///   `atem pair verify` must not wait (it gets no host-sender mail until
@@ -333,15 +325,14 @@ pub fn check_change(log: &Membership, action: &Action, now_ms: u64) -> Result<()
         | Action::RecoveryApprove { .. }
         | Action::RecoveryVeto { .. } => Ok(()),
         Action::KBackup(record) => k_backup_order(log, &record.kids, &[]),
-        Action::ProjectSet { .. } | Action::ProjectRemove { .. } => Ok(()),
-        Action::HostSenderRevoke { host_id, .. } => match log.host_sender_state(host_id) {
-            Some(HostSenderState::Revoked { .. }) => Err(ChangeRefusal::AlreadyRevoked),
-            Some(HostSenderState::Authorized { .. }) | None => Ok(()),
-        },
-        Action::HostSenderReadmit { host_id } => match log.host_sender_state(host_id) {
-            Some(HostSenderState::Revoked { .. }) => Ok(()),
-            Some(HostSenderState::Authorized { .. }) | None => Err(ChangeRefusal::NotRevoked),
-        },
+        Action::ProjectSet { project } => {
+            if log.project(&project.id).is_none() && log.projects().count() >= MAX_PROJECTS {
+                Err(ChangeRefusal::ProjectsFull)
+            } else {
+                Ok(())
+            }
+        }
+        Action::ProjectRemove { .. } => Ok(()),
         Action::HostEncKey {
             host_id, enc_key, ..
         } => {
@@ -862,6 +853,7 @@ mod tests {
                 host_id: id.into(),
                 host_trust_gen: trust_gen,
                 host_key: keys(7).recovery_key(),
+                machine: None,
             },
         };
         for i in 0..MAX_HOSTS {
@@ -998,7 +990,7 @@ mod tests {
                 expires_at,
             },
         };
-        let project = "h1.k1.".to_string() + &"ab".repeat(32);
+        let project = "11111111-1111-4111-8111-111111111111".to_string();
         for action in [
             narrow(&["view"], None, T0 + 30 * DAY),
             narrow(&["prompt", "view"], None, T0 + DAY),

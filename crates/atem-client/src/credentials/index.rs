@@ -12,7 +12,7 @@
 //!
 //! An empty salt is 32 zero bytes (RFC 5869). `scope_hmac` is 32 raw bytes
 //! inside `name_hmac`'s input, as the HMAC gave it. A project key is the
-//! lowercase canonical key `crate::project::project_key_of_remote` makes
+//! lowercase canonical key `crate::repo::repo_key_of_remote` makes
 //! (`github.com/agora-build/dialf`), never empty, never a remote as typed
 //! or its original-case label (`github.com/Agora-Build/DialF`, which would
 //! give another hmac: #236 review M15), and never a `local:` key: a reader

@@ -1,5 +1,5 @@
 //! Service member builders and the project-hash helper (§R9.6) over
-//! `atem_client::membership::service` and `atem_client::project`: the
+//! `atem_client::membership::service` and `atem_client::repo`: the
 //! builders return the action JSON `MembershipLog::draft_entry` and
 //! `check_change` take, already checked by the verifier's structural
 //! parse; nothing here is a second wire form.
@@ -112,20 +112,20 @@ pub fn service_key_fingerprint(auth_key: PublicKeyData) -> Result<String> {
 /// path.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_key_of_remote(url: String) -> Option<String> {
-    atem_client::project::project_key_of_remote(&url)
+    atem_client::repo::repo_key_of_remote(&url)
 }
 
 /// The launch project key of a folder without a usable remote:
 /// `local:<folder name>`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn local_project_key(folder_name: String) -> String {
-    atem_client::project::local_project_key(&folder_name)
+    atem_client::repo::local_folder_key(&folder_name)
 }
 
 /// The bytes to HMAC-SHA256 under `K` (the project key's UTF-8).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_hash_input(project_key: String) -> Vec<u8> {
-    atem_client::project::project_hash_input(&project_key).to_vec()
+    atem_client::repo::repo_key_hash_input(&project_key).to_vec()
 }
 
 /// `h1.<kid>.<hex>` of a 32-byte HMAC-SHA256 the platform computed under
@@ -133,7 +133,7 @@ pub fn project_hash_input(project_key: String) -> Vec<u8> {
 /// the platform key store).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_hash_from_mac(kid: String, mac: Vec<u8>) -> Result<String> {
-    Ok(atem_client::project::project_hash_from_mac(&kid, &mac)?)
+    Ok(atem_client::repo::repo_key_hash_from_mac(&kid, &mac)?)
 }
 
 /// The software form: `h1.<kid>.<hex HMAC-SHA256(k, project key)>` under
@@ -152,13 +152,13 @@ pub fn project_hash(key: AccountKey, project_key: String) -> Result<String> {
         kid,
         k: Zeroizing::new(bytes),
     };
-    Ok(atem_client::project::project_hash(&key, &project_key)?)
+    Ok(atem_client::repo::repo_key_hash(&key, &project_key)?)
 }
 
 /// Whether `text` is a scope's project entry (`h1.<kid>.<64 hex>`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn is_project_hash(text: String) -> bool {
-    atem_client::project::is_project_hash(&text)
+    atem_client::repo::is_repo_key_hash(&text)
 }
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]

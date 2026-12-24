@@ -128,9 +128,6 @@ pub enum Need {
     RevokeGrant,
     /// Read the host-sender setting as a native manager at the current head.
     HostSendersStatus,
-    /// `control_records` (delegated host work, II.3.1): a `native` member;
-    /// the records' own signatures carry the authority.
-    ControlRecords,
     /// `alert_list` (delegated host work, I.4.6, feature `host.alerts`): a
     /// `native` member holding `control`, the members that get approval
     /// hints. A service never does, whatever its ops, nor a browser.
@@ -188,7 +185,6 @@ impl Need {
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
             ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
-            ("session", "control_records") => Need::ControlRecords,
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
             ("session", "unlock_get" | "unlock_answer") => Need::Unlock,
@@ -277,12 +273,13 @@ impl Denied {
 }
 
 /// The session a request names, as the host knows it: `None` when the
-/// host has no such session; else its host id and how its recorded launch
-/// project matches a scope entry (see [`Authority::session_in_scope`]).
+/// host has no such session; else its host id and the project it belongs
+/// to, if any (designs/projects.md §4; see
+/// [`Authority::session_in_scope`]).
 pub struct SessionRef<'a> {
     pub host_id: &'a str,
     pub session_id: &'a str,
-    pub project_matches: &'a dyn Fn(&str) -> Option<bool>,
+    pub project_id: Option<&'a str>,
 }
 
 /// `view` and `control`, as `welcome.permissions` lists them.
@@ -815,14 +812,9 @@ impl Authority {
         match (&self.scope, need) {
             (_, Need::Control) => control,
             (_, Need::RevokeGrant) => self.client_kind != ClientKind::Browser && control,
-            (
-                _,
-                Need::ControlRecords
-                | Need::HostEncKey
-                | Need::HostSendersStatus
-                | Need::Unlock
-                | Need::Keys,
-            ) => self.client_kind == ClientKind::Native,
+            (_, Need::HostEncKey | Need::HostSendersStatus | Need::Unlock | Need::Keys) => {
+                self.client_kind == ClientKind::Native
+            }
             (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),
@@ -850,7 +842,7 @@ impl Authority {
     ) -> std::result::Result<(), Denied> {
         match session {
             Some(None) => return Err(Denied::UnknownSession),
-            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.project_matches) => {
+            Some(Some(s)) if !self.session_in_scope(s.host_id, s.session_id, s.project_id) => {
                 return Err(Denied::UnknownSession);
             }
             _ => {}
@@ -862,17 +854,17 @@ impl Authority {
         }
     }
 
-    /// Whether a session is in scope (`unknown_session` otherwise): its host
-    /// is listed, its id (when `sessions` is present), and its launch
-    /// project (when `projects` is present). `project_matches(entry)` tells
-    /// whether the session's recorded project matches a scope entry
-    /// (`h1.<kid>.<hash>` under that entry's `kid`); `None` while it can't
-    /// be computed (a locked cred agent), which leaves the session out.
+    /// Whether a session is in scope (`unknown_session` otherwise;
+    /// designs/projects.md §7): its host is listed, its id (when `sessions`
+    /// is present), and the project it belongs to (when `projects` is
+    /// present). `project_id` is that project's id as the host judges it
+    /// now, `None` for a session that belongs to none, which a scope with
+    /// `projects` leaves out.
     pub fn session_in_scope(
         &self,
         host_id: &str,
         session_id: &str,
-        project_matches: &dyn Fn(&str) -> Option<bool>,
+        project_id: Option<&str>,
     ) -> bool {
         let Some(scope) = &self.scope else {
             return true;
@@ -888,7 +880,7 @@ impl Authority {
             return false;
         }
         if let Some(projects) = &scope.projects {
-            return projects.iter().any(|p| project_matches(p) == Some(true));
+            return project_id.is_some_and(|id| projects.iter().any(|p| p == id));
         }
         true
     }
@@ -953,6 +945,7 @@ pub fn admission_error(
             detail: Some((*detail).to_owned()),
             ..SessionError::new(code::UNAUTHORIZED)
         },
+        Admission::UnknownAction(unknown) => SessionError::host_needs_update(unknown.clone()),
     };
     e.re = re.map(str::to_owned);
     Some(e)

@@ -5,26 +5,28 @@
 //! exactly the fields of its action (no unknown field anywhere in the body,
 //! §R9.1), the fixed algorithm of every key inside it (`auth_key` P-256 or
 //! Ed25519, `enc_key` X25519, `host_key` and `recovery_key` Ed25519), id
-//! syntax, roles, scope and service expiry, a project's shape
-//! ([`super::projects`]), a host sender's revoke and readmit
-//! ([`super::host_senders`]), a host encryption key's shape
+//! syntax, roles, scope and service expiry, a host's machine proof, a
+//! project's shape ([`super::projects`]), a host encryption key's shape
 //! ([`super::host_enc_key`](mod@super::host_enc_key)), and who may sign
 //! which action.
 //! Rules that need the chain (signer authority, ids never reused, version
-//! floors) are [`super::Membership`]'s.
+//! floors) are [`super::Membership`]'s. An entry whose action this verifier
+//! doesn't know is read by [`UnknownEntry`] alone (designs/projects.md §8).
 use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
 use crate::backup::kid_ok;
 use crate::canonical::StrictValue;
-use crate::encoding::{Hash32, b64u_decode_array};
+use crate::canonical::jcs;
+use crate::encoding::{Hash32, b64u_decode, b64u_decode_array};
 use crate::error::Error;
 use crate::keys::{Alg, PublicKey};
-use crate::signed::SignedObject;
+use crate::session::wire::is_uuid_v4;
+use crate::signed::{MAX_BODY_BYTES, SignedObject};
 
 use super::Invalid;
-use super::projects::{Project, project_name};
+use super::projects::{Project, project_id};
 
 /// The reserved signer of `recovery_add` (no device id may equal it).
 pub const RECOVERY_SIGNER: &str = "recovery";
@@ -84,10 +86,13 @@ impl Role {
     }
 }
 
-/// A service's scope (§R9.6). Absent lists don't restrict.
+/// A service's scope (§R9.6, designs/projects.md §7). Absent lists don't
+/// restrict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub hosts: Vec<String>,
+    /// Project ids (UUID v4), a sorted set. Their form only: an id that
+    /// names no live project reaches no session.
     pub projects: Option<Vec<String>>,
     pub sessions: Option<Vec<String>>,
     pub ops: Vec<String>,
@@ -154,6 +159,58 @@ pub struct HostRecord {
     pub host_id: String,
     pub host_trust_gen: u64,
     pub host_key: PublicKey,
+    /// The machine proof the host revealed at pairing, when it gave one.
+    pub machine: Option<Machine>,
+}
+
+/// A host's machine proof (designs/projects.md §1): what the host revealed
+/// at pairing, copied into its `add_host`. The verifier checks its form
+/// only; what it is for and who checks it is designs/credentials.md's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Machine {
+    /// A key held by the machine's Secure Enclave (P-256).
+    SecureEnclave { key: PublicKey },
+    /// A key held by the machine's TPM 2.0 (P-256).
+    Tpm2 { key: PublicKey },
+    /// A machine with neither: the SHA-256 it named.
+    Fingerprint { value: Hash32 },
+}
+
+impl Machine {
+    /// The `kind` member's value.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Machine::SecureEnclave { .. } => "secure_enclave",
+            Machine::Tpm2 { .. } => "tpm2",
+            Machine::Fingerprint { .. } => "fingerprint",
+        }
+    }
+
+    /// Exactly the members of its kind: `{kind, key{alg: "p256", pub}}`, or
+    /// `{kind: "fingerprint", value}` with 64 lowercase hex characters.
+    fn parse(value: &Value) -> Result<Machine, Invalid> {
+        const WHAT: Invalid = Invalid::Malformed("machine");
+        let object = value.as_object().ok_or(WHAT)?;
+        let kind = object.get("kind").and_then(Value::as_str).ok_or(WHAT)?;
+        match kind {
+            "secure_enclave" | "tpm2" => {
+                only_fields(object, &["kind", "key"])?;
+                let key = key(field(object, "key")?, &[Alg::P256])?;
+                Ok(if kind == "tpm2" {
+                    Machine::Tpm2 { key }
+                } else {
+                    Machine::SecureEnclave { key }
+                })
+            }
+            "fingerprint" => {
+                only_fields(object, &["kind", "value"])?;
+                Ok(Machine::Fingerprint {
+                    value: hash_value(field(object, "value")?, "machine")?,
+                })
+            }
+            _ => Err(WHAT),
+        }
+    }
 }
 
 /// What a `set_roles` sets.
@@ -200,25 +257,13 @@ pub enum Action {
         target: Hash32,
     },
     KBackup(KBackupRecord),
-    /// A project's whole new state (delegated host-work design II.2.2).
+    /// A project's whole new state (designs/projects.md §2).
     ProjectSet {
         project: Project,
     },
-    /// Ends the project `name` (one in effect).
+    /// Ends the live project `project_id`.
     ProjectRemove {
-        name: String,
-    },
-    /// Revokes the host `host_id` as a sender (delegated host-work design
-    /// II.3.1); `interrupt_running` asks for interrupt intents for its
-    /// started tasks.
-    HostSenderRevoke {
-        host_id: String,
-        interrupt_running: bool,
-    },
-    /// Authorizes a revoked host as a sender again, for work signed at or
-    /// after this entry only (II.3.1).
-    HostSenderReadmit {
-        host_id: String,
+        project_id: String,
     },
     /// The host's encryption key for its newest `add_host` (delegated
     /// host-work design II.4.1, option (b)): `enc_key` (X25519) with the
@@ -259,8 +304,6 @@ action_names! {
     Action::AddHost { .. } => "add_host",
     Action::Genesis { .. } => "genesis",
     Action::HostEncKey { .. } => "host_enc_key",
-    Action::HostSenderReadmit { .. } => "host_sender_readmit",
-    Action::HostSenderRevoke { .. } => "host_sender_revoke",
     Action::KBackup(_) => "k_backup",
     Action::ProjectRemove { .. } => "project_remove",
     Action::ProjectSet { .. } => "project_set",
@@ -274,15 +317,11 @@ action_names! {
 }
 
 /// The version of this verifier's action set and rules (R9.2 "How a
-/// verifier reports itself"). Versions only widen.
-///
-/// - 1: the eleven actions `genesis` to `k_backup` with the rules of v0.8.2
-///   to v0.8.5, whose service scopes take ten ops ([`OPS`]). v0.8.0 and
-///   v0.8.1 lack the scope ops `launch`, `message` and `notify`. No release
-///   from v0.8.0 to v0.8.5 reports an inventory, so an absent one means any
-///   of them.
-/// - 2: adds delegated host work's five (`project_set`, `project_remove`,
-///   `host_sender_revoke`, `host_sender_readmit`, `host_enc_key`).
+/// verifier reports itself"): 3, the fourteen actions of v0.20.0's device
+/// list (designs/projects.md §1). Every account's list begins at its own
+/// v0.20.0 genesis, so no verifier of a list reports less. A verifier never
+/// forgets an action: one a released version accepted stays known to every
+/// later version for the life of the list.
 ///
 /// Every change to [`known_actions`], or to what this verifier accepts in
 /// one of them, is a new version. For the rules that is any entry of a
@@ -293,22 +332,21 @@ action_names! {
 /// the `r9-chain-*` fixtures) then pin the new rule. And
 /// [`required_version`](fn@super::required_version) must change with any
 /// verifier rule: it must name the first version that accepts the changed
-/// entries, so that an entry some released verifier refuses never reads as
-/// needing none (R9.2 "How the signing gate uses it"; its vectors are
+/// entries (designs/projects.md §9, the device check; its vectors are
 /// `r9-vectors-required-verifier`).
 /// `verifier_version_pins_its_action_set` pins the set, and
 /// `required_version` classifies each action by an exhaustive match and
 /// each op of [`OPS`] by a table a test pins to `OPS`; the other rules have
 /// no mechanical guard.
-pub const VERIFIER_VERSION: u32 = 2;
+pub const VERIFIER_VERSION: u32 = 3;
 
 /// A verifier reports at most this many actions.
 pub const MAX_VERIFIER_ACTIONS: usize = 64;
 
 /// The actions this build's verifier knows, sorted by bytes, each once:
-/// every `action` [`Entry::parse`] reads (an entry of any other is
-/// `malformed`, and a strict verifier stops the chain there, R9.2 "the
-/// signing gate").
+/// every `action` [`Entry::parse`] reads. An entry of any other holds the
+/// verifier when it is a native manager's, validly signed, at its head
+/// ([`UnknownEntry`], designs/projects.md §8), and is `malformed` otherwise.
 pub fn known_actions() -> &'static [&'static str] {
     KNOWN_ACTIONS
 }
@@ -384,8 +422,7 @@ impl Entry {
             "remove" => &["device_id"],
             "set_roles" => &["device_id", "roles", "scope", "expires_at"],
             "add_host" => &["host"],
-            "remove_host" | "host_sender_readmit" => &["host_id"],
-            "host_sender_revoke" => &["host_id", "interrupt_running"],
+            "remove_host" => &["host_id"],
             "host_enc_key" => &[
                 "host_id",
                 "host_trust_gen",
@@ -397,7 +434,7 @@ impl Entry {
             "recovery_approve" | "recovery_veto" => &["target"],
             "k_backup" => &["k_backup"],
             "project_set" => &["project"],
-            "project_remove" => &["name"],
+            "project_remove" => &["project_id"],
             _ => return Err(Invalid::Malformed("unknown action")),
         };
         const COMMON: [&str; 9] = [
@@ -487,7 +524,7 @@ impl Entry {
                 let host = field(body, "host")?
                     .as_object()
                     .ok_or(Invalid::Malformed("host"))?;
-                only_fields(host, &["host_id", "host_trust_gen", "host_key"])?;
+                only_fields(host, &["host_id", "host_trust_gen", "host_key", "machine"])?;
                 let host_id = str_field(host, "host_id")?;
                 if !id_ok(host_id) {
                     return Err(Invalid::Malformed("host_id"));
@@ -501,6 +538,7 @@ impl Entry {
                         host_id: host_id.to_owned(),
                         host_trust_gen,
                         host_key: key(field(host, "host_key")?, &[Alg::Ed25519])?,
+                        machine: host.get("machine").map(Machine::parse).transpose()?,
                     },
                 }
             }
@@ -553,16 +591,7 @@ impl Entry {
                 project: Project::parse(field(body, "project")?)?,
             },
             "project_remove" => Action::ProjectRemove {
-                name: project_name(str_field(body, "name")?)?,
-            },
-            "host_sender_revoke" => Action::HostSenderRevoke {
-                host_id: host_id(body)?,
-                interrupt_running: field(body, "interrupt_running")?
-                    .as_bool()
-                    .ok_or(Invalid::Malformed("interrupt_running"))?,
-            },
-            "host_sender_readmit" => Action::HostSenderReadmit {
-                host_id: host_id(body)?,
+                project_id: project_id(field(body, "project_id")?)?,
             },
             "host_enc_key" => {
                 let host_id = host_id(body)?;
@@ -645,6 +674,132 @@ impl Entry {
     }
 }
 
+/// What a verifier reads of an entry whose action it doesn't know
+/// (designs/projects.md §8): the wire object's `body` and `sig`, and of the
+/// body R9.2's common fields. It reads no other field: not the action's own
+/// fields (so no array rule applies to them), nor anything beside `body`
+/// and `sig`. Whether the verifier holds at the entry needs its chain
+/// ([`super::Membership::holds_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownEntry {
+    account_id: String,
+    genesis_hash: Hash32,
+    seq: u64,
+    prev_hash: Hash32,
+    action: String,
+    signer: String,
+    jcs: String,
+    sig: Vec<u8>,
+}
+
+impl UnknownEntry {
+    /// Reads a wire entry that was parsed strictly (no duplicate keys, safe
+    /// integers). `Some` only when the body is strict JSON within the size
+    /// cap (an object with no `null` anywhere, `jcs` at most 4096 bytes), is
+    /// an `atem-membership-entry` at `v` 1 with every common field in its
+    /// form (`account_id`, `genesis_hash`, `seq`, `prev_hash`, `action`,
+    /// `signer`, `signed_at`), and names an `action` that is well formed
+    /// ([`action_name_ok`]) and not one of [`known_actions`].
+    pub fn read(value: &Value) -> Option<UnknownEntry> {
+        let object = value.as_object()?;
+        let sig = b64u_decode(object.get("sig")?.as_str()?).ok()?;
+        let body_value = object.get("body")?;
+        let body = body_value.as_object()?;
+        if body.get("type")?.as_str()? != "atem-membership-entry" || body.get("v")?.as_u64()? != 1 {
+            return None;
+        }
+        let action = body.get("action")?.as_str()?;
+        if !action_name_ok(action) || known_actions().contains(&action) {
+            return None;
+        }
+        let account_id = body.get("account_id")?.as_str()?;
+        if account_id.is_empty() || account_id.len() > 128 {
+            return None;
+        }
+        let genesis_hash = Hash32::from_hex(body.get("genesis_hash")?.as_str()?).ok()?;
+        let seq = body.get("seq")?.as_u64().filter(|seq| *seq > 0)?;
+        let prev_hash = Hash32::from_hex(body.get("prev_hash")?.as_str()?).ok()?;
+        let signer = body.get("signer")?.as_str()?;
+        if signer != RECOVERY_SIGNER && !id_ok(signer) {
+            return None;
+        }
+        body.get("signed_at")?.as_u64()?;
+        if has_null(body_value) {
+            return None;
+        }
+        let jcs = jcs(body_value)
+            .ok()
+            .filter(|jcs| jcs.len() <= MAX_BODY_BYTES)?;
+        Some(UnknownEntry {
+            account_id: account_id.to_owned(),
+            genesis_hash,
+            seq,
+            prev_hash,
+            action: action.to_owned(),
+            signer: signer.to_owned(),
+            jcs,
+            sig,
+        })
+    }
+
+    /// [`read`](Self::read) of a part of a strictly parsed message (a
+    /// carriage's `entries`).
+    pub fn from_strict(value: &StrictValue) -> Option<UnknownEntry> {
+        UnknownEntry::read(value.value())
+    }
+
+    pub fn account_id(&self) -> &str {
+        &self.account_id
+    }
+
+    pub fn genesis_hash(&self) -> Hash32 {
+        self.genesis_hash
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    pub fn prev_hash(&self) -> Hash32 {
+        self.prev_hash
+    }
+
+    /// The action's name: well formed, and none this verifier knows.
+    pub fn action(&self) -> &str {
+        &self.action
+    }
+
+    pub fn signer(&self) -> &str {
+        &self.signer
+    }
+
+    /// `entry_hash`, as [`Entry::hash`] computes it.
+    pub fn hash(&self) -> Hash32 {
+        Hash32::of_enc(&[
+            crate::domain::MEMBERSHIP_HASH.as_bytes(),
+            self.jcs.as_bytes(),
+        ])
+    }
+
+    /// Whether `sig` is `key`'s over this body (`enc([label, jcs(body)])`).
+    pub(super) fn signed_by(&self, key: &PublicKey) -> bool {
+        let input = crate::domain::SigningInput::new(
+            crate::domain::SignLabel::MembershipEntry,
+            self.jcs.as_bytes(),
+        );
+        key.verify(&input, &self.sig).is_ok()
+    }
+}
+
+fn has_null(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Object(map) => map.values().any(has_null),
+        Value::Array(items) => items.iter().any(has_null),
+        _ => false,
+    }
+}
+
 pub(super) fn field<'a>(
     object: &'a Map<String, Value>,
     name: &'static str,
@@ -693,8 +848,7 @@ fn key(value: &Value, algs: &[Alg]) -> Result<PublicKey, Invalid> {
     Ok(key)
 }
 
-/// The body's `host_id` (`remove_host`, `host_sender_revoke`,
-/// `host_sender_readmit`, `host_enc_key`): an opaque id.
+/// The body's `host_id` (`remove_host`, `host_enc_key`): an opaque id.
 fn host_id(body: &Map<String, Value>) -> Result<String, Invalid> {
     let host_id = str_field(body, "host_id")?;
     if !id_ok(host_id) {
@@ -763,7 +917,7 @@ fn scope(value: &Value) -> Result<Scope, Invalid> {
             .transpose()
     };
     let hosts = list("hosts", MAX_SCOPE_HOSTS, &id_ok)?.ok_or(Invalid::BadScope)?;
-    let projects = list("projects", MAX_SCOPE_ITEMS, &project_hash_ok)?;
+    let projects = list("projects", MAX_SCOPE_ITEMS, &is_uuid_v4)?;
     let sessions = list("sessions", MAX_SCOPE_ITEMS, &session_id_ok)?;
     let ops = list("ops", OPS.len(), &|op| OPS.contains(&op))?.ok_or(Invalid::BadScope)?;
     if !ops.iter().any(|op| op == "view") {
@@ -775,18 +929,6 @@ fn scope(value: &Value) -> Result<Scope, Invalid> {
         sessions,
         ops,
     })
-}
-
-/// `h1.<kid>.<64 lowercase hex>` (memory sync's keyed project hash).
-pub(crate) fn project_hash_ok(text: &str) -> bool {
-    let mut parts = text.splitn(3, '.');
-    matches!(
-        (parts.next(), parts.next(), parts.next()),
-        (Some("h1"), Some(kid), Some(hash))
-            if kid_ok(kid) && !kid.contains('.')
-                && hash.len() == 64
-                && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    )
 }
 
 /// `ses-` + 12 lowercase base32 characters (atem's session ids).
@@ -1039,7 +1181,14 @@ mod tests {
                 "{name} is listed but the parser doesn't know it"
             );
         }
-        for name in ["", "Add", "add-host", "project_rename", "host_sender_pause"] {
+        for name in [
+            "",
+            "Add",
+            "add-host",
+            "project_rename",
+            "host_sender_revoke",
+            "host_sender_readmit",
+        ] {
             assert!(!known_actions().contains(&name), "{name}");
             assert_eq!(
                 parse(body(json!({"action": name}))).map(|_| ()),
@@ -1059,13 +1208,8 @@ mod tests {
             },
             Action::RecoveryApprove { target: h },
             Action::RecoveryVeto { target: h },
-            Action::ProjectRemove { name: "p".into() },
-            Action::HostSenderRevoke {
-                host_id: "h".into(),
-                interrupt_running: false,
-            },
-            Action::HostSenderReadmit {
-                host_id: "h".into(),
+            Action::ProjectRemove {
+                project_id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
             },
         ] {
             assert!(known_actions().contains(&action.name()), "{action:?}");
@@ -1089,33 +1233,16 @@ mod tests {
         }
     }
 
-    /// A verifier's version names its action set and rules. Version 1 is
-    /// the eleven actions with v0.8.2 to v0.8.5's rules (never reported:
-    /// those releases predate the field; v0.8.0 and v0.8.1 also lack three
-    /// scope ops); 2 adds delegated host work's five. A change to the set is
-    /// a new version, pinned here.
+    /// A verifier's version names its action set and rules: version 3 is
+    /// the fourteen actions of designs/projects.md §2. A change to the set
+    /// is a new version, pinned here.
     #[test]
     fn verifier_version_pins_its_action_set() {
-        const V1: [&str; 11] = [
-            "add",
-            "add_host",
-            "genesis",
-            "k_backup",
-            "recovery_add",
-            "recovery_approve",
-            "recovery_veto",
-            "remove",
-            "remove_host",
-            "set_recovery_key",
-            "set_roles",
-        ];
-        const V2: [&str; 16] = [
+        const V3: [&str; 14] = [
             "add",
             "add_host",
             "genesis",
             "host_enc_key",
-            "host_sender_readmit",
-            "host_sender_revoke",
             "k_backup",
             "project_remove",
             "project_set",
@@ -1127,19 +1254,10 @@ mod tests {
             "set_recovery_key",
             "set_roles",
         ];
-        assert_eq!(VERIFIER_VERSION, 2);
-        assert_eq!(known_actions(), V2);
-        let added: Vec<&str> = V2.iter().copied().filter(|a| !V1.contains(a)).collect();
-        assert_eq!(
-            added,
-            [
-                "host_enc_key",
-                "host_sender_readmit",
-                "host_sender_revoke",
-                "project_remove",
-                "project_set"
-            ]
-        );
-        assert!(V1.iter().all(|a| V2.contains(a)));
+        assert_eq!(VERIFIER_VERSION, 3);
+        assert_eq!(known_actions(), V3);
+        let ours = crate::membership::VerifierInventory::ours();
+        assert_eq!(ours.version(), 3);
+        assert_eq!(ours.actions(), V3);
     }
 }

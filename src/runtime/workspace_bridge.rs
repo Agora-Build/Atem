@@ -1004,7 +1004,7 @@ impl HostBridge {
                 return Err(forbidden(OUT_OF_SCOPE));
             }
             CreateKind::Empty => {
-                atem_client::project::local_project_key(path.rsplit('/').next().unwrap_or(&path))
+                atem_client::repo::local_folder_key(path.rsplit('/').next().unwrap_or(&path))
             }
         };
         self.workspace_in_scope(a, Some(&project))?;

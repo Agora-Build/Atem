@@ -815,7 +815,7 @@ mod tests {
         );
     }
 
-    /// The shared core's project-hash helper (`atem_client::project`, what
+    /// The shared core's project-hash helper (`atem_client::repo`, what
     /// a manager uses to draft a service `projects` scope, §R9.6) makes
     /// exactly the hash the cred agent compares: the session's launch
     /// project key (`project_key_for`) HMAC'd under the named generation.
@@ -865,7 +865,7 @@ mod tests {
                     .remove(0)
                     .into_text()
                     .unwrap();
-                let core = atem_client::project::project_hash(
+                let core = atem_client::repo::repo_key_hash(
                     &atem_client::backup::BackupKey {
                         kid: kid.into(),
                         k: Zeroizing::new([byte; 32]),
@@ -874,11 +874,11 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(core, agent, "{project_key} under {kid}");
-                assert!(atem_client::project::is_project_hash(&core));
+                assert!(atem_client::repo::is_repo_key_hash(&core));
             }
         }
         assert_eq!(
-            atem_client::project::project_hash(
+            atem_client::repo::repo_key_hash(
                 &atem_client::backup::BackupKey {
                     kid: KID.into(),
                     k: Zeroizing::new([7; 32]),

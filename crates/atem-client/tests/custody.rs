@@ -565,7 +565,7 @@ fn epoch_1s_copy_to_dev_mac_is_the_designs_table() {
     assert!(object.sealed_ok());
     assert_eq!(
         hex(object.sig()),
-        "98bc40ff07e9d34a5a7babf435f675d16ae3ea9c51026d1b04ed6732c6a2d16f00975e6b35c76059258530f343d06e94d2b37341b1a07fdc33b8dacba8da1a08"
+        "17df012e2ac2023043cd6f74896d46500644a22ff73192b37daecd4696fcd4cbc03904eb95d84f2ad0c9397f4d70681cf38f594d32bdd628a995d500409b3707"
     );
     // seal_info is the free function over the rotation and its custodian.
     assert_eq!(seal_info(&body.rotation, &body.custodian), body.seal_info());
@@ -1592,6 +1592,7 @@ fn a_rotation_is_never_sealed_on_a_frozen_list_or_to_nobody() {
                     host_id: "host-a".into(),
                     host_trust_gen: 1,
                     host_key: rig.book.public("host-a/host_key"),
+                    machine: None,
                 },
             },
         ),

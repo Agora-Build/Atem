@@ -127,11 +127,9 @@ pub fn rollback_refusal(why: &str) -> String {
 }
 /// `alert_list`: the host's alerts. Planned: no host advertises it yet.
 pub const ALERTS_FEATURE: &str = "host.alerts";
-/// Host senders (`control_records`, the op that exists only for them; and
-/// `host_enc_key_get` and `host_enc_key_new`, which [`NATIVE_MAIL_FEATURE`]
-/// serves too). A client sends none of them to a host that doesn't list it
-/// (or, for the key ops, `host.native_mail`), and such a host refuses them
-/// ([`crate::session::r9::control_records_op`]).
+/// Host senders (with `host_enc_key_get` and `host_enc_key_new`, which
+/// [`NATIVE_MAIL_FEATURE`] serves too). A client sends neither key op to a
+/// host that lists neither feature, and such a host refuses them.
 pub const SENDERS_FEATURE: &str = "host.senders";
 /// The host reads natives' sealed objects from its native mailbox
 /// (designs/offline-tasks.md §3.1, §7.1): listed in the welcome beside

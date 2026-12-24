@@ -2788,7 +2788,7 @@ Epoch 1's copy to dev-mac (`e1-dev-mac`, at head 6):
 | `enc` | `f72ee94fa3cf75736061091a696f23273b741cb94bc13273605a40b34596131c` |
 | `ct` | `a41d49300fa3d11eac488ce3f3fb5b5d94c2f2480ec371a9f3ba5ed23332a77eab1b947666142c4e71677b28938f10ba` |
 | `sealed_hash` | `a916a05a066d80c9943ce2e44dbce3b6c0cc47a4c08a9d4fec54f35c66beb396` |
-| signature (Ed25519, host-a) | `98bc40ff07e9d34a5a7babf435f675d16ae3ea9c51026d1b04ed6732c6a2d16f00975e6b35c76059258530f343d06e94d2b37341b1a07fdc33b8dacba8da1a08` |
+| signature (Ed25519, host-a) | `17df012e2ac2023043cd6f74896d46500644a22ff73192b37daecd4696fcd4cbc03904eb95d84f2ad0c9397f4d70681cf38f594d32bdd628a995d500409b3707` |
 
 dev-mac's grant for host-a's request for epoch 2's kid:
 

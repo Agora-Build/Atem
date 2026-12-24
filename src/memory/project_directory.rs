@@ -104,7 +104,7 @@ fn plain_text(text: &str) -> bool {
 }
 
 /// A project key an entry may hold, in one of the two forms Atem makes
-/// (`atem_client::project`): a remote's `<host>/<path>`, lowercase, with no
+/// (`atem_client::repo`): a remote's `<host>/<path>`, lowercase, with no
 /// white space and every segment non-empty plain text; or `local:<folder>`,
 /// the folder name plain text with no `/` or surrounding white space. At most
 /// [`MAX_NAME_BYTES`] bytes.

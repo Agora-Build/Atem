@@ -54,7 +54,6 @@ pub mod draft;
 pub mod entry;
 pub mod held;
 pub mod host_enc_key;
-pub mod host_senders;
 pub mod projects;
 pub mod publish;
 pub mod required_version;
@@ -68,18 +67,19 @@ pub use capacity::{
 };
 pub use draft::{check_body, draft_on, sign_entry, sign_entry_cosigned};
 pub use entry::{
-    Action, Entry, HostRecord, KBackupRecord, KitMode, MAX_VERIFIER_ACTIONS, Member, MemberKind,
-    RECOVERY_SIGNER, Role, RolesChange, Scope, VERIFIER_VERSION, action_name_ok, known_actions,
+    Action, Entry, HostRecord, KBackupRecord, KitMode, MAX_VERIFIER_ACTIONS, Machine, Member,
+    MemberKind, RECOVERY_SIGNER, Role, RolesChange, Scope, UnknownEntry, VERIFIER_VERSION,
+    action_name_ok, known_actions,
 };
 pub use held::{HeldCheck, HeldRefusal, HeldTail};
 pub use host_enc_key::{
     EncKey, HostEncKeys, PreviousEncKey, host_enc_key, host_enc_sig_input, sign_host_enc_key,
     verify_host_enc_sig,
 };
-pub use host_senders::{HostSenderState, host_sender_readmit, host_sender_revoke};
 pub use projects::{
-    MAX_PROJECT_HOSTS, MAX_PROJECT_NAME, MIN_PROJECT_HOSTS, Project, ProjectOp, project_name_ok,
-    project_remove, project_set,
+    DEFAULT_ADDRESS, MAX_PROJECT_ADDRESS, MAX_PROJECT_HOSTS, MAX_PROJECT_NAME_BYTES, MAX_PROJECTS,
+    Project, RESERVED_ADDRESS, address_from_name, project_address_ok, project_id_ok,
+    project_name_ok, project_remove, project_set,
 };
 pub use required_version::{VerifierRequirement, required_version};
 pub use service::{
@@ -91,9 +91,9 @@ pub use wait::{HostNow, RECOVERY_WAIT_MS, WaitClock};
 
 /// What a verifier reports about itself (R9.2 "How a verifier reports
 /// itself", the r9 `welcome`'s `verifier`, R9.8): its version and the
-/// actions it knows. Atem's proposal, for Astation's agreement. A signer
-/// reads it as a claim of the verifier that sent it, over the channel that
-/// authenticated it; it never opens the signing gate alone.
+/// actions it knows. A signer reads it as a claim of the verifier that sent
+/// it, over the channel that authenticated it (the device check,
+/// designs/projects.md §9).
 ///
 /// Built only through [`VerifierInventory::new`] (or [`ours`](Self::ours),
 /// [`from_json`](Self::from_json)), which checks what a reader checks: a
@@ -243,21 +243,20 @@ pub enum Invalid {
     BlobVersionNotIncreasing,
     /// A `k_backup` naming a kit that is neither current nor pending.
     KBackupKitNotCurrent,
-    /// A `project_set` or `project_remove` outside a project's rules (the
-    /// name grammar, 2 to 64 host ids, a non-empty set of the four ops,
-    /// `notify` only with `message` and `prompt`; II.2.2).
+    /// A `project_set` whose `project`, or a `project_remove` whose
+    /// `project_id`, doesn't follow its field rules (designs/projects.md
+    /// §2's table; `astation` as an address included).
     BadProject,
-    /// A `project_remove` of a name no project in effect has.
+    /// A `project_set` whose `id` a `project_remove` ended: a removed id is
+    /// never set again.
+    ProjectRemoved,
+    /// A `project_set` whose `address` another live project has, ignoring
+    /// ASCII case.
+    AddressTaken,
+    /// A `project_set` that would make more than 64 projects live.
+    TooManyProjects,
+    /// A `project_remove` of an id no live project has.
     NotAProject,
-    /// A `host_sender_revoke` of a host already `revoked` at `seq-1`
-    /// (II.3.1).
-    AlreadyRevoked,
-    /// A `host_sender_revoke` of a host no `add_host` of the log named
-    /// (current or removed; II.3.1).
-    UnknownHost,
-    /// A `host_sender_readmit` of a host that isn't `revoked` at `seq-1`
-    /// (`authorized`, or never added; II.3.1).
-    NotRevoked,
     /// A `host_enc_key` whose `host_trust_gen` isn't the host's newest
     /// `add_host`'s at `seq-1` (II.4.1).
     HostTrustGenNotCurrent,
@@ -314,10 +313,10 @@ impl Invalid {
             Invalid::BlobVersionNotIncreasing => "blob_version_not_increasing",
             Invalid::KBackupKitNotCurrent => "k_backup_kit_not_current",
             Invalid::BadProject => "bad_project",
+            Invalid::ProjectRemoved => "project_removed",
+            Invalid::AddressTaken => "address_taken",
+            Invalid::TooManyProjects => "too_many_projects",
             Invalid::NotAProject => "not_a_project",
-            Invalid::AlreadyRevoked => "already_revoked",
-            Invalid::UnknownHost => "unknown_host",
-            Invalid::NotRevoked => "not_revoked",
             Invalid::HostTrustGenNotCurrent => "host_trust_gen_not_current",
             Invalid::BadEncSig => "bad_enc_sig",
             Invalid::EncKeyReused => "enc_key_reused",
@@ -588,29 +587,14 @@ pub enum Effect {
     KBackupRecorded {
         blob_version: u64,
     },
-    /// A project's new state took effect (II.2.2): host-work re-evaluates
-    /// the unstarted tasks of the senders it affects (step 4).
+    /// A project's new state took effect (designs/projects.md §2): a host
+    /// stops the items of the senders that may no longer message it.
     ProjectSet {
-        name: String,
+        project_id: String,
     },
-    /// A project ended (II.2.2).
+    /// A project stopped being live (designs/projects.md §10).
     ProjectRemoved {
-        name: String,
-    },
-    /// The host was revoked as a sender by the entry at `seq` (II.3.1):
-    /// host-work cancels its unstarted tasks (`sender revoked`) and, with
-    /// `interrupt_running`, writes an interrupt intent for each of its
-    /// started ones, in step 4.
-    HostSenderRevoked {
-        host_id: String,
-        seq: u64,
-        interrupt_running: bool,
-    },
-    /// The host was readmitted as a sender by the entry at `seq`: it is
-    /// `authorized(seq)` again, for work signed at or after `seq` only.
-    HostSenderReadmitted {
-        host_id: String,
-        seq: u64,
+        project_id: String,
     },
     /// The host's encryption key was set (II.4.1): its first for this
     /// trust generation, or a rotation. The key it replaced is retired at
@@ -640,11 +624,14 @@ pub enum Check {
 struct HostState {
     record: HostRecord,
     removed: bool,
+    /// The `seq` of its first `add_host` after its last `remove_host` (its
+    /// first, if it was never removed).
+    epoch: u64,
 }
 
 /// What follows from a chain prefix: members, hosts, keys, the newest K
-/// backup, projects, host senders, host encryption keys. Pure function of
-/// the entries and the recorded decisions.
+/// backup, projects, host encryption keys. Pure function of the entries
+/// and the recorded decisions.
 #[derive(Debug, Clone, PartialEq)]
 struct Derived {
     members: BTreeMap<String, MemberState>,
@@ -656,7 +643,6 @@ struct Derived {
     pending_keys: Vec<(Hash32, PublicKey)>,
     k_backup: Option<KBackupRecord>,
     projects: projects::Projects,
-    host_senders: host_senders::HostSenders,
     host_enc_keys: host_enc_key::EncKeys,
 }
 
@@ -686,7 +672,6 @@ impl Derived {
             pending_keys: Vec::new(),
             k_backup: None,
             projects: projects::Projects::default(),
-            host_senders: host_senders::HostSenders::default(),
             host_enc_keys: host_enc_key::EncKeys::default(),
         }
     }
@@ -741,14 +726,22 @@ impl Derived {
                 }
             }
             Action::AddHost { host } => {
+                // A current host paired again keeps its epoch (and every
+                // project it is in); one added after its removal starts a
+                // new one.
+                let epoch = self
+                    .hosts
+                    .get(&host.host_id)
+                    .filter(|earlier| !earlier.removed)
+                    .map_or(entry.seq, |earlier| earlier.epoch);
                 self.hosts.insert(
                     host.host_id.clone(),
                     HostState {
                         record: host.clone(),
                         removed: false,
+                        epoch,
                     },
                 );
-                self.host_senders.host_added(&host.host_id, entry.seq);
                 // A newer `add_host` voids both keys (II.4.1).
                 self.host_enc_keys.void(&host.host_id);
             }
@@ -756,8 +749,9 @@ impl Derived {
                 if let Some(host) = self.hosts.get_mut(host_id) {
                     host.removed = true;
                 }
+                // Out of every live project at once (designs/projects.md
+                // §10); no entry is signed for it.
                 self.projects.host_removed(host_id);
-                self.host_senders.host_removed(host_id);
                 self.host_enc_keys.void(host_id);
             }
             Action::SetRecoveryKey { recovery_key, kit } => {
@@ -770,13 +764,7 @@ impl Derived {
             Action::RecoveryApprove { .. } | Action::RecoveryVeto { .. } => {}
             Action::KBackup(record) => self.k_backup = Some(record.clone()),
             Action::ProjectSet { project } => self.projects.set(project),
-            Action::ProjectRemove { name } => self.projects.remove(name),
-            Action::HostSenderRevoke { host_id, .. } => {
-                self.host_senders.revoke(host_id, entry.seq);
-            }
-            Action::HostSenderReadmit { host_id } => {
-                self.host_senders.readmit(host_id, entry.seq);
-            }
+            Action::ProjectRemove { project_id } => self.projects.remove(project_id),
             Action::HostEncKey {
                 host_id,
                 host_trust_gen,
@@ -856,6 +844,14 @@ impl Derived {
             .filter(|h| !h.removed)
             .map(|h| &h.record)
     }
+
+    /// A current host's membership epoch.
+    fn host_epoch(&self, host_id: &str) -> Option<u64> {
+        self.hosts
+            .get(host_id)
+            .filter(|h| !h.removed)
+            .map(|h| h.epoch)
+    }
 }
 
 /// A verified membership log on one verifier.
@@ -879,17 +875,17 @@ pub struct Membership {
 /// those decisions), without verifying anything again: each entry of a
 /// `Membership` was verified when it was appended. One pass over the log
 /// however many positions are asked (each entry applied once), so a host
-/// can judge what an entry did on the list as it was then (delegated
-/// host-work design II.8: a project entry's effect on host senders' tasks,
-/// judged per entry).
+/// can judge what an entry did on the list as it was then (a project
+/// entry's or a `remove_host`'s effect on host senders' tasks, judged per
+/// entry; designs/projects.md §10).
 pub struct Prefixes<'a> {
     list: &'a Membership,
     view: ListAsOf,
 }
 
 /// A verified list's standing as of one of its entries ([`Prefixes::as_of`]):
-/// its head there and the grants and standings the entries up to it give
-/// (hosts, host senders, projects). Read-only, and not a [`Membership`]: it
+/// its head there and what the entries up to it give (hosts, projects, who
+/// may message whom). Read-only, and not a [`Membership`]: it
 /// can't be stored, carried onto, or read for serving or a freeze (the
 /// list's own freeze and evidence are the verifier's, not the entries'),
 /// and holds no member or recovery state.
@@ -908,6 +904,12 @@ impl ListAsOf {
     /// A current host's newest key then ([`Membership::host`]).
     pub fn host(&self, host_id: &str) -> Option<&HostRecord> {
         self.derived.current_host(host_id)
+    }
+
+    /// `host_id`'s membership epoch then
+    /// ([`Membership::host_membership_epoch`]).
+    pub fn host_membership_epoch(&self, host_id: &str) -> Option<u64> {
+        self.derived.host_epoch(host_id)
     }
 }
 
@@ -954,6 +956,45 @@ pub struct Verified {
     /// The first entry that depends on one still pending on this verifier
     /// (its index and the pending entry); the chain stops before it.
     pub deferred: Option<(usize, Hash32)>,
+    /// The entry the list is held at ([`Membership::holds_at`]; its index):
+    /// the chain stops before it. Only [`Membership::verify_chain_values`]
+    /// reads an entry of an action this verifier doesn't know.
+    pub unknown_action: Option<(usize, UnknownAction)>,
+}
+
+/// Where a list is held (designs/projects.md §8): the entry at `seq` names
+/// `action`, which this verifier doesn't know, and is otherwise the list's
+/// next entry by a manager in effect. Nothing from that entry on is applied
+/// until a verifier that knows the action reads it. On the wire it is the
+/// `unknown_action` member of a held host's `busy` refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownAction {
+    pub seq: u64,
+    pub action: String,
+}
+
+impl UnknownAction {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({"seq": self.seq, "action": self.action})
+    }
+
+    /// `seq` (1 to 2^53−1) and a well-formed action name; other members
+    /// are ignored, as a session `error`'s are.
+    pub fn from_json(value: &serde_json::Value) -> Option<UnknownAction> {
+        let object = value.as_object()?;
+        let seq = object
+            .get("seq")?
+            .as_u64()
+            .filter(|seq| (1..=crate::canonical::MAX_SAFE_INTEGER).contains(seq))?;
+        let action = object
+            .get("action")?
+            .as_str()
+            .filter(|a| action_name_ok(a))?;
+        Some(UnknownAction {
+            seq,
+            action: action.to_owned(),
+        })
+    }
 }
 
 impl Membership {
@@ -1026,6 +1067,7 @@ impl Membership {
                                 return Ok(Verified {
                                     membership,
                                     deferred: Some((index, on)),
+                                    unknown_action: None,
                                 });
                             }
                         }
@@ -1037,6 +1079,74 @@ impl Membership {
         Ok(Verified {
             membership,
             deferred: None,
+            unknown_action: None,
+        })
+    }
+
+    /// [`verify_chain`](Self::verify_chain) of entries as received. The
+    /// first entry that doesn't read ends the read: when the entries before
+    /// it verify with none deferred and it holds the list
+    /// ([`holds_at`](Self::holds_at)), the result is the list up to it with
+    /// `unknown_action`; otherwise the chain fails at it with the reason it
+    /// didn't read. Nothing after it is read.
+    pub fn verify_chain_values(
+        account_id: &str,
+        genesis_hash: &Hash32,
+        entries: &[StrictValue],
+        now: &HostNow,
+    ) -> Result<Verified, ChainError> {
+        let mut read = Vec::with_capacity(entries.len());
+        let mut unread = None;
+        for (index, value) in entries.iter().enumerate() {
+            match Entry::from_strict(value) {
+                Ok(entry) => read.push(entry),
+                Err(reason) => {
+                    unread = Some((index, reason, UnknownEntry::from_strict(value)));
+                    break;
+                }
+            }
+        }
+        let mut verified = Self::verify_chain(account_id, genesis_hash, &read, now)?;
+        let Some((index, reason, candidate)) = unread else {
+            return Ok(verified);
+        };
+        let held = candidate
+            .filter(|_| verified.deferred.is_none())
+            .and_then(|entry| verified.membership.holds_at(&entry));
+        match held {
+            Some(unknown) => {
+                verified.unknown_action = Some((index, unknown));
+                Ok(verified)
+            }
+            None => Err(ChainError { index, reason }),
+        }
+    }
+
+    /// Whether `entry`, of an action this verifier doesn't know, holds the
+    /// list at this head (designs/projects.md §8): this list's account and
+    /// genesis, the next `seq` chained to the head, signed by a native
+    /// member holding `manage` in effect here, the signature verifying. No
+    /// other field of it is read. `None` when any of that fails, and on a
+    /// frozen list: the entry is then judged as before (it doesn't read).
+    pub fn holds_at(&self, entry: &UnknownEntry) -> Option<UnknownAction> {
+        let head = self.head();
+        let holds = self.frozen.is_none()
+            && entry.account_id() == self.account_id
+            && entry.genesis_hash() == self.genesis_hash
+            && head.seq.checked_add(1) == Some(entry.seq())
+            && entry.prev_hash() == head.hash
+            && self
+                .derived
+                .members
+                .get(entry.signer())
+                .is_some_and(|signer| {
+                    signer.member.is_manager()
+                        && signer.status == MemberStatus::Active
+                        && entry.signed_by(&signer.member.auth_key)
+                });
+        holds.then(|| UnknownAction {
+            seq: entry.seq(),
+            action: entry.action().to_owned(),
         })
     }
 
@@ -1194,6 +1304,22 @@ impl Membership {
             .values()
             .filter(|h| !h.removed)
             .map(|h| &h.record)
+    }
+
+    /// `host_id`'s membership epoch: the `seq` of its first `add_host` after
+    /// its last `remove_host` (its first, if it was never removed). Pairing
+    /// again keeps it; an `add_host` after a removal starts a new one. A
+    /// task records it at admission and the start check refuses a task
+    /// whose sender's epoch has changed. `None` for a host never added, or
+    /// removed and not added again.
+    pub fn host_membership_epoch(&self, host_id: &str) -> Option<u64> {
+        self.derived.host_epoch(host_id)
+    }
+
+    /// The `entry_hash` of the entry at `seq` (1-based): what an envelope's
+    /// `signed_at_head{seq, hash}` must name. `None` beyond the head.
+    pub fn entry_hash_at(&self, seq: u64) -> Option<Hash32> {
+        self.entry(seq).map(|entry| entry.hash())
     }
 
     /// A removed host's newest key: the record of its last `add_host`. `None`
@@ -1421,39 +1547,15 @@ impl Membership {
                     return Err(Invalid::KBackupKitNotCurrent);
                 }
             }
-            // II.2.2: every listed host current at `seq-1` (an `add_host`
-            // and no later `remove_host`); a removal needs a project in
-            // effect.
+            // designs/projects.md §2, after R9.2's own checks above and in
+            // its order: the id not a removed project's, every listed host
+            // current at `seq-1`, the address no other live project's, at
+            // most 64 live; a removal needs a live project.
             Action::ProjectSet { project } => {
-                if project
-                    .hosts
-                    .iter()
-                    .any(|h| d.hosts.get(h).is_none_or(|s| s.removed))
-                {
-                    return Err(Invalid::NotAHost);
-                }
+                d.projects
+                    .check_set(project, |host| d.current_host(host).is_some())?;
             }
-            Action::ProjectRemove { name } => {
-                if !d.projects.contains(name) {
-                    return Err(Invalid::NotAProject);
-                }
-            }
-            // II.3.1: a revoke needs an `add_host` of the host in the log
-            // (current or removed) and `authorized` at `seq-1`; a readmit
-            // needs `revoked` at `seq-1`.
-            Action::HostSenderRevoke { host_id, .. } => match d.host_senders.state(host_id) {
-                None => return Err(Invalid::UnknownHost),
-                Some(HostSenderState::Revoked { .. }) => return Err(Invalid::AlreadyRevoked),
-                Some(HostSenderState::Authorized { .. }) => {}
-            },
-            Action::HostSenderReadmit { host_id } => {
-                if !matches!(
-                    d.host_senders.state(host_id),
-                    Some(HostSenderState::Revoked { .. })
-                ) {
-                    return Err(Invalid::NotRevoked);
-                }
-            }
+            Action::ProjectRemove { project_id } => d.projects.check_remove(project_id)?,
             // II.4.1: a current host, its newest `add_host`'s generation,
             // and the host's `enc_sig` with that `add_host`'s key.
             Action::HostEncKey {
@@ -1554,22 +1656,10 @@ impl Membership {
                 blob_version: record.blob_version,
             }),
             Action::ProjectSet { project } => effects.push(Effect::ProjectSet {
-                name: project.name.clone(),
+                project_id: project.id.clone(),
             }),
-            Action::ProjectRemove { name } => {
-                effects.push(Effect::ProjectRemoved { name: name.clone() })
-            }
-            Action::HostSenderRevoke {
-                host_id,
-                interrupt_running,
-            } => effects.push(Effect::HostSenderRevoked {
-                host_id: host_id.clone(),
-                seq: head.seq,
-                interrupt_running: *interrupt_running,
-            }),
-            Action::HostSenderReadmit { host_id } => effects.push(Effect::HostSenderReadmitted {
-                host_id: host_id.clone(),
-                seq: head.seq,
+            Action::ProjectRemove { project_id } => effects.push(Effect::ProjectRemoved {
+                project_id: project_id.clone(),
             }),
             Action::HostEncKey {
                 host_id,
@@ -1736,7 +1826,15 @@ impl Membership {
     /// planner budgets: the compact JSON of the `entries` array (what the
     /// crate's hello builder sends).
     pub fn evaluate(&self, carried: &[StrictValue], now: &HostNow) -> Evaluation {
-        let parsed = carried.iter().map(Entry::from_strict).collect::<Vec<_>>();
+        let parsed = carried
+            .iter()
+            .map(|value| {
+                Entry::from_strict(value).map_err(|reason| Unread {
+                    reason,
+                    unknown: UnknownEntry::from_strict(value),
+                })
+            })
+            .collect::<Vec<_>>();
         let sizes = carried
             .iter()
             .map(|v| v.value().to_string().len())
@@ -1752,13 +1850,21 @@ impl Membership {
             .iter()
             .map(|o| o.to_json().to_string().len())
             .collect::<Vec<_>>();
-        let parsed = carried.iter().cloned().map(Entry::parse).collect();
+        let parsed = carried
+            .iter()
+            .map(|object| {
+                Entry::parse(object.clone()).map_err(|reason| Unread {
+                    reason,
+                    unknown: UnknownEntry::read(&object.to_json()),
+                })
+            })
+            .collect();
         self.evaluate_parsed(parsed, &sizes, now)
     }
 
     fn evaluate_parsed(
         &self,
-        parsed: Vec<Result<Entry, Invalid>>,
+        parsed: Vec<Result<Entry, Unread>>,
         sizes: &[usize],
         now: &HostNow,
     ) -> Evaluation {
@@ -1795,28 +1901,60 @@ impl Membership {
             });
             return eval;
         }
+        // An entry that doesn't read refuses the carriage, nothing applied,
+        // unless it names an action this verifier doesn't know and follows
+        // the entries before it: then those are judged first, and it holds
+        // the list or refuses the carriage as any other (below). Nothing
+        // after it is read.
+        let mut unknown = None;
         for (index, entry) in parsed.into_iter().enumerate() {
-            let checked = entry.and_then(|entry| {
-                if eval
-                    .carried
+            let follows = |seq: u64| {
+                eval.carried
                     .last()
-                    .is_some_and(|prev: &Entry| entry.seq != prev.seq + 1)
-                {
-                    Err(Invalid::Gap)
-                } else {
-                    Ok(entry)
+                    .is_none_or(|prev: &Entry| seq == prev.seq + 1)
+            };
+            let reason = match entry {
+                Ok(entry) if follows(entry.seq) => {
+                    eval.carried.push(entry);
+                    continue;
                 }
-            });
-            match checked {
-                Ok(entry) => eval.carried.push(entry),
-                Err(reason) => {
-                    eval.carried.clear();
-                    eval.stop = Some(Stop::Invalid { index, reason });
-                    return eval;
+                Ok(_) => Invalid::Gap,
+                Err(Unread {
+                    reason,
+                    unknown: Some(entry),
+                }) if follows(entry.seq()) => {
+                    unknown = Some((index, reason, entry));
+                    break;
                 }
-            }
+                Err(unread) => unread.reason,
+            };
+            eval.carried.clear();
+            eval.stop = Some(Stop::Invalid { index, reason });
+            return eval;
         }
+        let Some((index, reason, entry)) = unknown else {
+            return self.evaluate_read(eval, now);
+        };
+        let mut eval = self.evaluate_read(eval, now);
+        match eval.next.holds_at(&entry).filter(|_| eval.stop.is_none()) {
+            Some(unknown) => {
+                eval.stop = Some(Stop::UnknownAction { index, unknown });
+                eval
+            }
+            // Not the list's next entry by a manager in effect: the entry
+            // that doesn't read refuses the whole carriage.
+            None => Evaluation {
+                next: self.clone(),
+                carried: Vec::new(),
+                appended: 0,
+                effects: Vec::new(),
+                stop: Some(Stop::Invalid { index, reason }),
+            },
+        }
+    }
 
+    /// Steps 2 on of a carriage whose entries read.
+    fn evaluate_read(&self, mut eval: Evaluation, now: &HostNow) -> Evaluation {
         // Time first: a wait that ended is applied before the carriage.
         eval.effects = eval.next.advance(now);
 
@@ -2176,6 +2314,20 @@ pub enum Stop {
         index: usize,
         outcome: Conflict,
     },
+    /// The list is held at this entry (designs/projects.md §8): the entries
+    /// before it apply, nothing from it on. Not a conflict, not invalid,
+    /// nothing frozen.
+    UnknownAction {
+        index: usize,
+        unknown: UnknownAction,
+    },
+}
+
+/// A carried entry that didn't read: why, and what of it a verifier reads
+/// when it names an action it doesn't know.
+struct Unread {
+    reason: Invalid,
+    unknown: Option<UnknownEntry>,
 }
 
 /// The outcome of a carriage: the proposed next state and why it stopped.
@@ -2214,6 +2366,9 @@ pub enum Admission {
     },
     /// `unauthorized` with this detail (`removed`, `not a member`).
     Unauthorized(&'static str),
+    /// `busy`, `this host needs an update`, with `unknown_action{seq,
+    /// action}`: the list is held (designs/projects.md §8).
+    UnknownAction(UnknownAction),
     /// A member in effect at the committed head.
     Member { head: Head, state: MemberState },
 }
@@ -2252,6 +2407,9 @@ impl Evaluation {
                     reason: Invalid::WrongPrevHash,
                     need_before: Some(*seq),
                 };
+            }
+            Some(Stop::UnknownAction { unknown, .. }) => {
+                return Admission::UnknownAction(unknown.clone());
             }
             _ => {}
         }

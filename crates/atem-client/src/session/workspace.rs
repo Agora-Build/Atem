@@ -266,7 +266,7 @@ pub fn ref_pattern_ok(pattern: &str) -> bool {
 }
 
 /// A repo as `[[repos]].repo` names it, the project key of its `origin`
-/// (`github.com/agora-build/atem`, [`crate::project::project_key_of_remote`]):
+/// (`github.com/agora-build/atem`, [`crate::repo::repo_key_of_remote`]):
 /// **Atem's reading**, `<host>/<path>`, 1 to [`MAX_ROOT_PATH_BYTES`] bytes
 /// of printable ASCII other than space and `A`-`Z` (the key is lowercase),
 /// the host non-empty with no `:` or `@`, the path non-empty and not ending

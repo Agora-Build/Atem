@@ -360,6 +360,7 @@ mod tests {
             host_id: "host-a".into(),
             host_trust_gen: 2,
             host_key: provider.recovery_key(),
+            machine: None,
         };
         let genesis = Hash32([1; 32]);
         let enc = x(9);

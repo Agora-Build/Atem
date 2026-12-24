@@ -3881,7 +3881,7 @@ fn a_remote_launch_whose_profile_changed_in_a_pause_never_starts() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_PROJECT_HASHES hooks"
 )]
 fn a_project_scoped_launch_waits_out_an_invalid_runtime_toml() {
-    let hash = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
+    let hash = atem_client::repo::repo_key_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
     let scope = ServiceScope::new([HOST])
         .ops(["launch", "view"])
         .projects(Some([hash.clone()]));
@@ -4419,8 +4419,8 @@ fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
     ignore = "needs the debug ATEM_TEST_PROJECT_HASHES hook"
 )]
 fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
-    let mine = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
-    let theirs = atem_client::project::project_hash_from_mac("aaaa0001", &[8; 32]).unwrap();
+    let mine = atem_client::repo::repo_key_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
+    let theirs = atem_client::repo::repo_key_hash_from_mac("aaaa0001", &[8; 32]).unwrap();
     let scope = ServiceScope::new([HOST])
         .ops(["launch", "view"])
         .projects(Some([mine.clone()]));
