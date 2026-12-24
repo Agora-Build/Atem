@@ -582,7 +582,7 @@ pub fn cred_name_valid(name: String) -> bool {
 
 /// `scope_hmac` under the 32-byte index key: global when `project_key` is
 /// absent, else the project's (its lowercase canonical key, as
-/// `project_key_of_remote` makes it; a `local:` key, an empty one or a
+/// `repo_key_of_remote` makes it; a `local:` key, an empty one or a
 /// label is `Credential{malformed}`: a manager makes no scope for it).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> Result<String> {

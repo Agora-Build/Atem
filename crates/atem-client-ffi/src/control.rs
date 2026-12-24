@@ -1,9 +1,9 @@
 //! Control records (delegated host-work design I.5.3 to I.5.5, I.5.8;
 //! `designs/protocol/atem-host-work-v1.md` §11.1): signed stops of a
-//! service or a host sender, which hosts apply to the delegated work they
-//! hold for it. A host reads them from its Station's feed with its control
-//! feeds on (opted in, `[host_senders] enabled = true`, or in host-work-v1
-//! §11's controls-only mode), and a host sender's only with `host.senders`.
+//! service, which hosts apply to the delegated work they hold for it. A
+//! host reads them from its Station's feed with its control feeds on
+//! (opted in, `[host_senders] enabled = true`, or in host-work-v1 §11's
+//! controls-only mode).
 //!
 //! These are production exports for Station builders (plan decision 6): a
 //! Station that isn't written in Rust uses them instead of reimplementing
@@ -87,23 +87,14 @@ impl ControlRecordBody {
         o.insert("v".into(), json!(1));
         o.insert("account_id".into(), json!(self.account_id));
         o.insert("genesis_hash".into(), json!(self.genesis_hash));
-        if let Some(origin) = &self.origin {
-            o.insert("origin".into(), json!(origin));
-        }
-        if let Some(feed_id) = &self.feed_id {
-            o.insert("feed_id".into(), json!(feed_id));
-        }
+        o.insert("origin".into(), json!(self.origin));
+        o.insert("feed_id".into(), json!(self.feed_id));
         o.insert("principal".into(), json!(self.principal));
-        if let Some(key) = &self.principal_key {
-            o.insert("principal_key".into(), json!(key));
-        }
+        o.insert("principal_key".into(), json!(self.principal_key));
         o.insert("signer".into(), json!(self.signer));
         o.insert("action".into(), json!(self.action));
         if let Some(interrupt_running) = self.interrupt_running {
             o.insert("interrupt_running".into(), json!(interrupt_running));
-        }
-        if let Some(seq) = self.revoke_seq {
-            o.insert("revoke_seq".into(), json!(safe_int(seq, "revoke_seq")?));
         }
         o.insert("record_id".into(), json!(self.record_id));
         o.insert(
@@ -111,31 +102,27 @@ impl ControlRecordBody {
             json!(safe_int(self.issued_at, "issued_at")?),
         );
         let mut about = Map::new();
-        if let Some(id) = &self.integration_id {
-            about.insert("integration_id".into(), json!(id));
-        }
+        about.insert("integration_id".into(), json!(self.integration_id));
         about.insert("by".into(), json!(self.by));
         o.insert("about".into(), Value::Object(about));
         Ok(ControlBody::from_json(&Value::Object(o))?)
     }
 
     pub(crate) fn of(body: &ControlBody) -> Self {
-        let (interrupt_running, revoke_seq) = match body.action {
-            ControlAction::Revoke { interrupt_running } => (Some(interrupt_running), None),
-            ControlAction::InterruptRunning { revoke_seq } => (None, revoke_seq),
-            _ => (None, None),
+        let interrupt_running = match body.action {
+            ControlAction::Revoke { interrupt_running } => Some(interrupt_running),
+            _ => None,
         };
         ControlRecordBody {
             account_id: body.account_id.clone(),
             genesis_hash: body.genesis_hash.to_hex(),
-            origin: body.feed.as_ref().map(|feed| feed.origin.clone()),
-            feed_id: body.feed.as_ref().map(|feed| feed.feed_id.clone()),
+            origin: body.feed.origin.clone(),
+            feed_id: body.feed.feed_id.clone(),
             principal: body.principal.name(),
-            principal_key: body.principal_key.map(|key| key.to_hex()),
+            principal_key: body.principal_key.to_hex(),
             signer: body.signer.name(&body.principal),
             action: body.action.name().into(),
             interrupt_running,
-            revoke_seq,
             record_id: body.record_id.clone(),
             issued_at: body.issued_at,
             integration_id: body.about.integration_id.clone(),
@@ -256,8 +243,8 @@ pub fn verify_control_record(
 /// candidate feed isn't a UUID v4, the list is frozen; `detail` which);
 /// `not_a_stop` (the original is a `cover`, `hold` or `release`: never
 /// copied, the Station signs those anew); `original_invalid` (it isn't a
-/// manager's stop that verifies: `service_key_signed` or
-/// `host_key_signed` for the principal's own key, `unknown_signer` for a
+/// manager's stop that verifies: `service_key_signed` for the principal's
+/// own key, `unknown_signer` for a
 /// `member:` the list records no key of, `not_a_manager` for one that
 /// never held `manage` at any `seq`, `bad_signature` when no `auth_key`
 /// that member had in the list's history verifies it; the original's
@@ -268,9 +255,9 @@ pub fn verify_control_record(
 /// `signed_by_principal`); `same_record_id`; then field by field in the
 /// body's order, `intent_mismatch` naming the first field that differs
 /// (`account_id`, `genesis_hash`, `origin`, `principal`, `principal_key`,
-/// `action`, `interrupt_running`, `revoke_seq`, `about.integration_id`,
-/// `about.by`), or at `feed_id`'s place `feed_mismatch` for a service's
-/// copy naming neither the original's feed nor the candidate. `signer`,
+/// `action`, `interrupt_running`, `about.integration_id`, `about.by`), or
+/// at `feed_id`'s place `feed_mismatch` for a copy naming neither the
+/// original's feed nor the candidate. `signer`,
 /// `record_id` and `issued_at` may differ; `origin` never.
 ///
 /// It is stricter than `check_control_snapshot_consistency`, whose
@@ -298,7 +285,7 @@ pub fn check_resigned_copy(
         signer: copy.signer,
         principal: copy.principal,
         action: copy.action.name().into(),
-        feed: copy.feed.map(|feed| feed.code().into()),
+        feed: copy.feed.code().into(),
     })
 }
 
@@ -565,8 +552,7 @@ impl ControlStateHandle {
         self.state.principals()
     }
 
-    /// `principal`'s part (`service:<id>`, `host:<host_id>`), canonical
-    /// JSON, or `None` when the state has none: what a store keeping one
+    /// `principal`'s part (`service:<id>`), canonical JSON, or `None` when the state has none: what a store keeping one
     /// row per principal writes for each principal a transition `touched`.
     pub fn part(&self, principal: String) -> Option<String> {
         self.state
@@ -574,15 +560,14 @@ impl ControlStateHandle {
             .map(|part| canonical_lossy(&part))
     }
 
-    /// What is in force for `principal` (`service:<id>`, `host:<host_id>`):
-    /// its revocation, the revocations whose interrupt is in force, the
-    /// hold and the covering feed. A principal the state holds nothing for
+    /// What is in force for `principal` (`service:<id>`): its revocation,
+    /// whether its interrupt is in force, the hold and the covering feed. A principal the state holds nothing for
     /// (or a name that is none) has nothing in force.
     pub fn standing(&self, principal: String) -> ControlStanding {
         let standing = self.state.standing(&principal);
         ControlStanding {
             revoked: standing.revoked,
-            interrupted: standing.interrupted.into_iter().collect(),
+            interrupted: standing.interrupted,
             held: standing.held,
             coverage: standing.coverage.map(|c| ControlCoverage {
                 origin: c.origin,
@@ -600,9 +585,7 @@ impl ControlStateHandle {
     /// syncs from, never one taken from a page or the record (that bounds
     /// a part's `order`). A record whose body names another `origin`
     /// or `feed_id` than `pos` counts as read at no position: its hold
-    /// still applies, its cover and release don't. `host_applied_seq` is
-    /// host-work's applied device-list `seq` (a host principal's interrupt
-    /// waits for it). A list of another account or genesis applies nothing
+    /// still applies, its cover and release don't. A list of another account or genesis applies nothing
     /// (`refused`, no evidence); a frozen one applies nothing new
     /// (`pending`).
     ///
@@ -615,7 +598,6 @@ impl ControlStateHandle {
         record_json: String,
         log: Arc<MembershipLog>,
         pos: Option<ControlFeedPos>,
-        host_applied_seq: u64,
     ) -> Result<ControlTransition> {
         let rec = record(&record_json)?;
         let pos = match pos {
@@ -626,7 +608,7 @@ impl ControlStateHandle {
             }),
             None => None,
         };
-        let transition = self.state.apply(&rec, &log.lock(), pos, host_applied_seq);
+        let transition = self.state.apply(&rec, &log.lock(), pos);
         Ok(ControlTransition {
             touched: transition.touched(),
             applied: applied_info(transition.applied),

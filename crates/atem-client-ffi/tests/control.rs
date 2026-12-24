@@ -86,8 +86,8 @@ fn s(v: &Value) -> String {
     v.as_str().unwrap().to_owned()
 }
 
-/// The typed body of a record's body JSON (`None` for a field it can't
-/// express: a field the body doesn't have).
+/// The typed body of a record's body JSON (`None` for a body it can't
+/// express: a field the body doesn't have, or one it requires missing).
 fn body_of(body: &Value) -> Option<ControlRecordBody> {
     let o = body.as_object()?;
     let known = [
@@ -102,7 +102,6 @@ fn body_of(body: &Value) -> Option<ControlRecordBody> {
         "signer",
         "action",
         "interrupt_running",
-        "revoke_seq",
         "record_id",
         "issued_at",
         "about",
@@ -114,31 +113,26 @@ fn body_of(body: &Value) -> Option<ControlRecordBody> {
     Some(ControlRecordBody {
         account_id: text("account_id")?,
         genesis_hash: text("genesis_hash")?,
-        origin: text("origin"),
-        feed_id: text("feed_id"),
+        origin: text("origin")?,
+        feed_id: text("feed_id")?,
         principal: text("principal")?,
-        principal_key: text("principal_key"),
+        principal_key: text("principal_key")?,
         signer: text("signer")?,
         action: text("action")?,
         interrupt_running: o.get("interrupt_running").and_then(Value::as_bool),
-        revoke_seq: o.get("revoke_seq").and_then(Value::as_u64),
         record_id: text("record_id")?,
         issued_at: o["issued_at"].as_u64()?,
         integration_id: body["about"]
             .get("integration_id")
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(str::to_owned)?,
         by: body["about"]["by"].as_str()?.to_owned(),
     })
 }
 
-/// The test key a vector names: a member's `auth`, or a host's `host_key`.
+/// The test key a vector names: a member's `auth`.
 fn key_id(signed_with: &str) -> String {
-    if signed_with.starts_with("host-") {
-        format!("{signed_with}/host_key")
-    } else {
-        format!("{signed_with}/auth")
-    }
+    format!("{signed_with}/auth")
 }
 
 fn result_code(r: ControlResultKind) -> &'static str {
@@ -354,10 +348,16 @@ fn the_builders_reproduce_every_record() {
     let recorder = Recorder::new();
     let provider: Arc<dyn AppKeyProvider> = recorder.clone();
     let mut built = 0;
+    let mut unbuilt = Vec::new();
     for r in file["records"].as_array().unwrap() {
         let label = r["label"].as_str().unwrap();
         let Some(body) = body_of(&r["record"]["body"]) else {
-            assert_eq!(r["parse_error"], "unknown_field", "{label}");
+            // An unknown field, or no feed or integration.
+            assert!(
+                ["unknown_field", "malformed"].contains(&r["parse_error"].as_str().unwrap()),
+                "{label}"
+            );
+            unbuilt.push(label);
             continue;
         };
         let signer = key_id(r["signed_with"].as_str().unwrap());
@@ -401,6 +401,10 @@ fn the_builders_reproduce_every_record() {
         built += 1;
     }
     assert!(built >= 44, "{built} built");
+    assert_eq!(
+        unbuilt,
+        ["P3_no_feed", "P4_unknown_field", "P6_no_integration_id"]
+    );
     // A malformed field the builder takes: an unsafe integer, an X25519
     // signer, a hex that isn't one.
     let s1 = &file["records"][0];
@@ -491,12 +495,7 @@ fn the_sequences_through_the_state_handle() {
             let (record, principal) = &records[step["record"].as_str().unwrap()];
             let before = state.to_json();
             let got = state
-                .apply(
-                    record.clone(),
-                    log_after(&v, &chain_of(step)),
-                    pos,
-                    step["host_applied_seq"].as_u64().unwrap(),
-                )
+                .apply(record.clone(), log_after(&v, &chain_of(step)), pos)
                 .unwrap();
             assert_eq!(
                 applied_json(&got.applied),
@@ -544,7 +543,7 @@ fn the_state_loads_from_its_parts_only_as_written() {
     let v = Vectors::load();
     let file = control();
     let l = log_after(&v, &[]);
-    // Q17 holds a service's part and a host principal's.
+    // Q17 holds two services' parts.
     let q = file["sequences"]
         .as_array()
         .unwrap()
@@ -560,7 +559,7 @@ fn the_state_loads_from_its_parts_only_as_written() {
             .iter()
             .map(|p| p.principal.as_str())
             .collect::<Vec<_>>(),
-        ["host:host-a", "service:svc-discord"]
+        ["service:svc-discord", "service:svc-other"]
     );
     let reversed: Vec<_> = parts.iter().rev().cloned().collect();
     assert_eq!(
@@ -577,7 +576,7 @@ fn the_state_loads_from_its_parts_only_as_written() {
             .to_json(),
         ControlStateHandle::new(l.clone()).to_json()
     );
-    assert_eq!(state.part("service:svc-other".into()), None);
+    assert_eq!(state.part("service:svc-none".into()), None);
     let stored = |e: AtemError| match e {
         AtemError::Stored { code, .. } => code,
         other => panic!("{other:?}"),
@@ -591,15 +590,14 @@ fn the_state_loads_from_its_parts_only_as_written() {
         principal: principal.into(),
         part_json: part_json.into(),
     };
-    let host = parts[0].part_json.clone();
-    let svc = parts[1].part_json.clone();
+    let svc = parts[0].part_json.clone();
+    let other = parts[1].part_json.clone();
     let cases: Vec<(Vec<ControlStatePart>, &str)> = vec![
-        (vec![parts[1].clone(), parts[1].clone()], "stored_invalid"),
+        (vec![parts[0].clone(), parts[0].clone()], "stored_invalid"),
         (vec![with("service:svc-discord", "{")], "malformed"),
-        (vec![with("service:svc-discord", &host)], "stored_invalid"),
         (vec![with("host:host-a", &svc)], "stored_invalid"),
         (vec![with("svc-discord", &svc)], "stored_invalid"),
-        (vec![with("member:dev-mac", &host)], "stored_invalid"),
+        (vec![with("member:dev-mac", &svc)], "stored_invalid"),
         (
             vec![with(
                 "service:svc-discord",
@@ -609,7 +607,7 @@ fn the_state_loads_from_its_parts_only_as_written() {
         ),
         (
             vec![with(
-                "host:host-a",
+                "service:svc-other",
                 &" ".repeat(atem_client_ffi::control::MAX_CONTROL_STATE_JSON + 1),
             )],
             "too_large",
@@ -619,22 +617,22 @@ fn the_state_loads_from_its_parts_only_as_written() {
         // string or missing.
         (
             vec![with(
-                "host:host-a",
-                &host.replace(&genesis_hash().to_hex(), "zz"),
+                "service:svc-other",
+                &other.replace(&genesis_hash().to_hex(), "zz"),
             )],
             "stored_invalid",
         ),
         (
             vec![with(
-                "host:host-a",
-                &host.replace(&format!("\"{}\"", genesis_hash().to_hex()), "7"),
+                "service:svc-other",
+                &other.replace(&format!("\"{}\"", genesis_hash().to_hex()), "7"),
             )],
             "stored_invalid",
         ),
         (
             vec![with(
-                "host:host-a",
-                &host.replace(
+                "service:svc-other",
+                &other.replace(
                     &format!(",\"genesis_hash\":\"{}\"", genesis_hash().to_hex()),
                     "",
                 ),
@@ -642,13 +640,16 @@ fn the_state_loads_from_its_parts_only_as_written() {
             "stored_invalid",
         ),
         (
-            vec![with("host:host-a", &host.replace("\"acct-test-1\"", "7"))],
+            vec![with(
+                "service:svc-other",
+                &other.replace("\"acct-test-1\"", "7"),
+            )],
             "stored_invalid",
         ),
         (
             vec![with(
-                "host:host-a",
-                &host.replace("\"account_id\":\"acct-test-1\",", ""),
+                "service:svc-other",
+                &other.replace("\"account_id\":\"acct-test-1\",", ""),
             )],
             "stored_invalid",
         ),
@@ -663,12 +664,12 @@ fn the_state_loads_from_its_parts_only_as_written() {
         &svc.replace("\"acct-test-1\"", "\"acct-other\""),
     );
     let other_genesis = with(
-        "host:host-a",
-        &host.replace(&genesis_hash().to_hex(), &"11".repeat(32)),
+        "service:svc-other",
+        &other.replace(&genesis_hash().to_hex(), &"11".repeat(32)),
     );
     let loaded =
-        control_state_from_parts(l.clone(), vec![parts[1].clone(), other_genesis]).unwrap();
-    assert_eq!(loaded.foreign, ["host:host-a"]);
+        control_state_from_parts(l.clone(), vec![parts[0].clone(), other_genesis]).unwrap();
+    assert_eq!(loaded.foreign, ["service:svc-other"]);
     assert_eq!(
         loaded.state.principals(),
         ["service:svc-discord"],
@@ -686,18 +687,18 @@ fn the_state_loads_from_its_parts_only_as_written() {
     );
     // Re-paired (another genesis): the old list's parts load into nothing,
     // every key reported for deletion.
-    let other = MembershipLog::verify(
+    let repaired = MembershipLog::verify(
         ACCOUNT.into(),
         v.hash("SUB1").to_hex(),
         wires(&v, &["SUB1", "SUB2", "SUB3"]),
         now(),
     )
     .unwrap();
-    let loaded = control_state_from_parts(other.clone(), parts).unwrap();
-    assert_eq!(loaded.foreign, ["host:host-a", "service:svc-discord"]);
+    let loaded = control_state_from_parts(repaired.clone(), parts).unwrap();
+    assert_eq!(loaded.foreign, ["service:svc-discord", "service:svc-other"]);
     assert_eq!(
         loaded.state.to_json(),
-        ControlStateHandle::new(other).to_json()
+        ControlStateHandle::new(repaired).to_json()
     );
 }
 
@@ -816,14 +817,10 @@ fn the_state_loads_only_as_written_for_its_own_list() {
             }),
             "stored_invalid",
         ),
-        // Host seqs out of their strict order.
+        // A principal that is no service.
         (
             edit(&|s| {
-                s["principals"]["host:host-a"] = json!({
-                    "account_id": ACCOUNT, "genesis_hash": genesis_hash().to_hex(),
-                    "interrupted": [7, 7],
-                    "records": [["00000000-0000-4000-8000-000000000001", "11".repeat(32), 1]],
-                })
+                s["principals"]["host:host-a"] = s["principals"]["service:svc-discord"].clone();
             }),
             "stored_invalid",
         ),
@@ -839,8 +836,9 @@ fn the_state_loads_only_as_written_for_its_own_list() {
                         ])
                     })
                     .collect();
-                s["principals"]["host:host-a"] = json!({
-                    "account_id": ACCOUNT, "genesis_hash": genesis_hash().to_hex(), "records": ids,
+                s["principals"]["service:svc-other"] = json!({
+                    "account_id": ACCOUNT, "genesis_hash": genesis_hash().to_hex(),
+                    "held": false, "interrupted": false, "records": ids,
                 });
             }),
             "stored_invalid",
@@ -871,7 +869,7 @@ fn the_state_loads_only_as_written_for_its_own_list() {
     );
     let s1 = file["records"][0]["record"].to_string();
     let state = ControlStateHandle::new(l.clone());
-    let refused = state.apply(s1.clone(), other, None, 6).unwrap().applied;
+    let refused = state.apply(s1.clone(), other, None).unwrap().applied;
     assert_eq!(refused.result, ControlResultKind::Refused);
     assert!(!refused.evidence && refused.actions.is_empty());
     // A position above 2^53 - 1 never enters the state.
@@ -882,7 +880,7 @@ fn the_state_loads_only_as_written_for_its_own_list() {
         feed_seq: u64::MAX,
     };
     assert_eq!(
-        code(state.apply(s1, l, Some(unsafe_pos), 6).unwrap_err()),
+        code(state.apply(s1, l, Some(unsafe_pos)).unwrap_err()),
         "not_canonical"
     );
     assert_eq!(
@@ -921,21 +919,21 @@ fn a_failed_commit_loses_no_effect() {
     let state = ControlStateHandle::new(l.clone());
     let before = state.to_json();
     let first = state
-        .apply(record("S5_revoke_interrupt"), l.clone(), pos(1), 6)
+        .apply(record("S5_revoke_interrupt"), l.clone(), pos(1))
         .unwrap();
     assert_eq!(first.applied.actions.len(), 2);
     // The caller's transaction failed: nothing was stored, and the state
     // it applies on next is the one it had.
     assert_eq!(state.to_json(), before);
     let again = state
-        .apply(record("S5_revoke_interrupt"), l.clone(), pos(1), 6)
+        .apply(record("S5_revoke_interrupt"), l.clone(), pos(1))
         .unwrap();
     assert_eq!(again.applied, first.applied);
     assert_eq!(again.next.to_json(), first.next.to_json());
     // Committed this time: the next state goes on from it.
     let state = again.next;
     let after = state
-        .apply(record("S5_revoke_interrupt"), l, pos(1), 6)
+        .apply(record("S5_revoke_interrupt"), l, pos(1))
         .unwrap();
     assert_eq!(after.applied.result, ControlResultKind::Duplicate);
     assert!(after.applied.actions.is_empty());

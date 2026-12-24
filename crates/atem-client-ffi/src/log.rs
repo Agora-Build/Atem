@@ -8,24 +8,38 @@
 //!
 //! Mutating calls (`extend`, `advance`, a publisher's reply) change the
 //! object in place, so every holder sees the new state; `snapshot` copies.
+//!
+//! **The hold at an unknown action** (designs/projects.md §8). An entry
+//! whose action this verifier doesn't know, signed by a native manager in
+//! effect and chained to the head, holds the list: `verify` and `extend`
+//! keep the entries before it and nothing from it on, `evaluate` and
+//! `extend` report it as `CarriageStop::UnknownAction`, and
+//! `unknown_action()` names it for as long as the head stays where it is.
+//! While a log is held its app commits nothing more, signs no entry, opens
+//! no channel to a host and tells its user to update the app. A Station
+//! stores no entry it holds at. Only a build that knows the action reads
+//! on; the snapshot (`stored_json`) is the list before the entry, so
+//! nothing is lost by keeping it.
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use atem_client::SignedObject;
-use atem_client::canonical::{Numbers, parse_strict};
+use atem_client::canonical::{Numbers, StrictValue, parse_strict};
 use atem_client::channel::HeadRelation;
 use atem_client::encoding::Hash32;
 use atem_client::membership::{
     Action, CapacityLevel, ChangeAdvisory, ChangeRefusal, Conflict, Effect, Entry, Evaluation,
-    Head, HostNow, Invalid, Member, MemberKind, MemberStatus, Membership, Stop,
+    Head, HostNow, Invalid, Machine, Member, MemberKind, MemberStatus, Membership, Stop,
+    UnknownAction, UnknownEntry,
 };
+use atem_client::signed::MAX_OBJECT_BYTES;
 
 use crate::encoding::{MAX_SAFE, canonical, canonical_lossy, hash_of, safe_int, signed, strict};
 use crate::error::{AtemError, Result};
 use crate::types::{
     CapacityInfo, CapacityLevelKind, CarriageResult, CarriageStop, ChangeAdvisoryInfo,
     ChangeRefusalInfo, ChangeReviewInfo, FreezeInfo, HeadRelationKind, HostClock, HostInfo,
-    KBackupInfo, LogHead, MemberInfo, MemberStatusKind, MembershipEffect, PendingRecoveryInfo,
-    VerifierInventory,
+    KBackupInfo, LogHead, MachineInfo, MemberInfo, MemberStatusKind, MembershipEffect,
+    PendingRecoveryInfo, UnknownActionInfo, VerifierInventory,
 };
 
 /// Largest durable snapshot `MembershipLog::from_stored` reads: the host's
@@ -39,15 +53,13 @@ pub const MAX_STORED_JSON: usize = 16 << 20;
 /// than its own (`Stored{unsupported_version}`).
 pub const STORED_VERSION: u64 = 1;
 
-/// The signing gate's requirement of one unsigned membership-entry body
-/// (session-v1 R9.2 "How the signing gate uses it";
-/// `atem_client::membership::required_version`; **Atem's proposal, for
-/// Astation's agreement**). `body_json` is the body's JSON text (not the
-/// `{body, sig}` object). `None` for an entry every release from v0.8.0 to
-/// v0.8.5 accepts, else the action and the first verifier version that
-/// accepts it: 2 for the five delegated host-work actions, 1 for a service
-/// `add` or `set_roles` whose scope carries `launch`, `message` or
-/// `notify`.
+/// The device check's requirement of one unsigned membership-entry body
+/// (designs/projects.md §9; `atem_client::membership::required_version`).
+/// `body_json` is the body's JSON text (not the `{body, sig}` object).
+/// `None` for an entry that doesn't wait for the check, else the action
+/// and the first verifier version that accepts the entry: 3 for
+/// `project_set`, `project_remove` and a service `add` or `set_roles`
+/// whose scope carries `launch`, `message` or `notify`.
 ///
 /// A body that doesn't parse as an entry throws `AtemError::Membership{code:
 /// "membership_invalid", detail, index: None}`, `detail` the verifier's code
@@ -132,6 +144,43 @@ pub(crate) fn objects_of(json: &[String]) -> Result<Vec<SignedObject>> {
     json.iter().map(|t| signed(t)).collect()
 }
 
+/// Entries as received, for the verifier's own reader. Each is strict JSON
+/// and a signed object, as `objects_of` requires, except one that names an
+/// action this verifier doesn't know: of that entry the verifier reads the
+/// common fields only (designs/projects.md §8), so its other fields are
+/// left to it, and it holds the list or is refused where it stands.
+pub(crate) fn carried_of(json: &[String]) -> Result<Vec<StrictValue>> {
+    json.iter().map(|text| carried(text)).collect()
+}
+
+fn carried(text: &str) -> Result<StrictValue> {
+    let value =
+        StrictValue::parse(text.as_bytes(), MAX_OBJECT_BYTES).map_err(atem_client::Error::from)?;
+    if UnknownEntry::from_strict(&value).is_none() {
+        SignedObject::from_strict(&value)?;
+    }
+    Ok(value)
+}
+
+fn unknown_info(unknown: &UnknownAction) -> UnknownActionInfo {
+    UnknownActionInfo {
+        seq: unknown.seq,
+        action: unknown.action.clone(),
+    }
+}
+
+fn machine_info(machine: &Machine) -> MachineInfo {
+    let (key, value) = match machine {
+        Machine::SecureEnclave { key } | Machine::Tpm2 { key } => (Some(key.into()), None),
+        Machine::Fingerprint { value } => (None, Some(value.to_hex())),
+    };
+    MachineInfo {
+        kind: machine.kind().into(),
+        key,
+        value,
+    }
+}
+
 pub(crate) fn object_json(object: &SignedObject) -> String {
     canonical_lossy(&object.to_json())
 }
@@ -188,8 +237,7 @@ fn refusal_info(refusal: ChangeRefusal) -> ChangeRefusalInfo {
             last_signed_at,
             retry_at,
         },
-        ChangeRefusal::AlreadyRevoked => ChangeRefusalInfo::AlreadyRevoked,
-        ChangeRefusal::NotRevoked => ChangeRefusalInfo::NotRevoked,
+        ChangeRefusal::ProjectsFull => ChangeRefusalInfo::ProjectsFull,
         ChangeRefusal::EncKeyReused => ChangeRefusalInfo::EncKeyReused,
         ChangeRefusal::KBackupDropsKid { kid } => ChangeRefusalInfo::KBackupDropsKid { kid },
         ChangeRefusal::KBackupOlderKidFirst { kid } => {
@@ -243,20 +291,11 @@ pub(crate) fn effect_info(effect: &Effect) -> MembershipEffect {
         Effect::KBackupRecorded { blob_version } => MembershipEffect::KBackupRecorded {
             blob_version: *blob_version,
         },
-        Effect::ProjectSet { name } => MembershipEffect::ProjectSet { name: name.clone() },
-        Effect::ProjectRemoved { name } => MembershipEffect::ProjectRemoved { name: name.clone() },
-        Effect::HostSenderRevoked {
-            host_id,
-            seq,
-            interrupt_running,
-        } => MembershipEffect::HostSenderRevoked {
-            host_id: host_id.clone(),
-            seq: *seq,
-            interrupt_running: *interrupt_running,
+        Effect::ProjectSet { project_id } => MembershipEffect::ProjectSet {
+            project_id: project_id.clone(),
         },
-        Effect::HostSenderReadmitted { host_id, seq } => MembershipEffect::HostSenderReadmitted {
-            host_id: host_id.clone(),
-            seq: *seq,
+        Effect::ProjectRemoved { project_id } => MembershipEffect::ProjectRemoved {
+            project_id: project_id.clone(),
         },
         Effect::HostEncKeySet {
             host_id,
@@ -296,6 +335,19 @@ pub(crate) fn stop_info(stop: &Stop) -> CarriageStop {
                 Conflict::ReplacedVeto => "replaced_veto".into(),
             },
         },
+        Stop::UnknownAction { index, unknown } => CarriageStop::UnknownAction {
+            index: *index as u64,
+            seq: unknown.seq,
+            action: unknown.action.clone(),
+        },
+    }
+}
+
+/// The entry `stop` holds the list at, if it is a hold.
+fn held_at(stop: Option<&Stop>) -> Option<UnknownAction> {
+    match stop {
+        Some(Stop::UnknownAction { unknown, .. }) => Some(unknown.clone()),
+        _ => None,
     }
 }
 
@@ -321,13 +373,24 @@ pub(crate) fn structural_entry(body: &serde_json::Value) -> std::result::Result<
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct MembershipLog {
     inner: Mutex<Membership>,
+    /// The entry the last `verify` or `extend` found the list held at.
+    held: Mutex<Option<UnknownAction>>,
 }
 
 impl MembershipLog {
     pub(crate) fn wrap(log: Membership) -> Arc<Self> {
+        Self::wrap_held(log, None)
+    }
+
+    fn wrap_held(log: Membership, held: Option<UnknownAction>) -> Arc<Self> {
         Arc::new(MembershipLog {
             inner: Mutex::new(log),
+            held: Mutex::new(held),
         })
+    }
+
+    fn held(&self) -> MutexGuard<'_, Option<UnknownAction>> {
+        self.held.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, Membership> {
@@ -407,7 +470,10 @@ pub fn verifier_inventory() -> VerifierInventory {
 impl MembershipLog {
     /// Verifies a whole chain from its genesis (`genesis_hash` the anchor
     /// the app holds: the kit's or the pairing's). Entries after one that
-    /// depends on a still-pending entry are left out (see `deferred`).
+    /// depends on a still-pending entry are left out (compare `head()`
+    /// with what was passed), and so is everything from an entry that
+    /// holds the list on (`unknown_action()` names it; see the module
+    /// docs).
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     pub fn verify(
         account_id: String,
@@ -415,15 +481,29 @@ impl MembershipLog {
         entries: Vec<String>,
         now: HostClock,
     ) -> Result<Arc<Self>> {
-        let entries = entries_of(&entries)?;
-        let verified = Membership::verify_chain(
+        let carried = entries
+            .iter()
+            .enumerate()
+            .map(|(i, text)| {
+                carried(text).map_err(|e| match e {
+                    AtemError::Invalid { code, detail } => AtemError::Membership {
+                        code,
+                        detail,
+                        index: Some(i as u64),
+                    },
+                    other => other,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let verified = Membership::verify_chain_values(
             &account_id,
             &hash_of(&genesis_hash)?,
-            &entries,
+            &carried,
             &now.host_now()?,
         )
         .map_err(|e| AtemError::membership(&e.reason, Some(e.index)))?;
-        Ok(Self::wrap(verified.membership))
+        let held = verified.unknown_action.map(|(_, unknown)| unknown);
+        Ok(Self::wrap_held(verified.membership, held))
     }
 
     /// Rebuilds a log from its durable snapshot (`stored_json()`), checked
@@ -542,7 +622,22 @@ impl MembershipLog {
 
     /// A copy (later changes to either don't affect the other).
     pub fn snapshot(&self) -> Arc<Self> {
-        Self::wrap(self.lock().clone())
+        Self::wrap_held(self.lock().clone(), self.held().clone())
+    }
+
+    /// The entry this list is held at (designs/projects.md §8): the one
+    /// right after the head, whose action this verifier doesn't know, as
+    /// the last `verify` or `extend` found it. `None` when neither found
+    /// one, and once the head moved. While it is set: commit nothing more,
+    /// sign no entry, open no channel to a host, and tell the user to
+    /// update the app. A log rebuilt with `from_stored` knows of no hold
+    /// until it reads the entry again.
+    pub fn unknown_action(&self) -> Option<UnknownActionInfo> {
+        let next = self.lock().head().seq + 1;
+        self.held()
+            .as_ref()
+            .filter(|unknown| unknown.seq == next)
+            .map(unknown_info)
     }
 
     pub fn account_id(&self) -> String {
@@ -599,6 +694,7 @@ impl MembershipLog {
             host_id: h.host_id.clone(),
             host_trust_gen: h.host_trust_gen,
             host_key: (&h.host_key).into(),
+            machine: h.machine.as_ref().map(machine_info),
         })
     }
 
@@ -654,21 +750,26 @@ impl MembershipLog {
 
     /// Evaluates entries (fetched from the relay, or carried) without
     /// changing this log: the §R9.3 carriage algorithm and §R9.4 conflict
-    /// rows.
+    /// rows. An entry that holds the list stops it as
+    /// `CarriageStop::UnknownAction` (a Station stores no such entry).
     pub fn evaluate(&self, entries: Vec<String>, now: HostClock) -> Result<CarriageResult> {
-        let objects = objects_of(&entries)?;
-        let eval = self.lock().evaluate_objects(&objects, &now.host_now()?);
+        let carried = carried_of(&entries)?;
+        let eval = self.lock().evaluate(&carried, &now.host_now()?);
         Ok(carriage_result(&eval, false))
     }
 
     /// Evaluates entries and keeps the result: the valid prefix, ended
     /// waits, evidence or a freeze (a client extending its log with a fetch
     /// from the relay). Check `stop`: entries after it were not applied.
+    /// A stop at an unknown action is remembered (`unknown_action()`).
     pub fn extend(&self, entries: Vec<String>, now: HostClock) -> Result<CarriageResult> {
-        let objects = objects_of(&entries)?;
+        let carried = carried_of(&entries)?;
         let mut log = self.lock();
-        let eval = log.evaluate_objects(&objects, &now.host_now()?);
+        let eval = log.evaluate(&carried, &now.host_now()?);
         let result = carriage_result(&eval, true);
+        if let Some(unknown) = held_at(eval.stop.as_ref()) {
+            *self.held() = Some(unknown);
+        }
         *log = eval.next;
         Ok(result)
     }
@@ -723,8 +824,8 @@ impl MembershipLog {
     /// ahead, else why not (`LogFull`, `MembersFull`, `HostsFull`, or `ServiceChangeTooSoon` for a
     /// service change that grants anything new, e.g. a renewal, within
     /// 24 h of that service's last grant; narrowing and `remove` are never
-    /// paced and never restart the 24 h; `AlreadyRevoked`/`NotRevoked` for
-    /// a host sender's revoke or readmit the verifier would refuse;
+    /// paced and never restart the 24 h; `ProjectsFull` for a
+    /// `project_set` of a new project beside 64 live ones;
     /// `EncKeyReused` for a `host_enc_key` of a key already set for that
     /// host since its newest `add_host`; `KBackupDropsKid` for a
     /// `k_backup` whose `kids` leave out a kid the newest committed
@@ -845,11 +946,14 @@ impl MembershipLog {
         now: HostClock,
     ) -> Result<AdmissionInfo> {
         use atem_client::membership::Admission;
-        let objects = objects_of(&entries)?;
+        let carried = carried_of(&entries)?;
         let now: HostNow = now.host_now()?;
         let mut log = self.lock();
-        let eval = log.evaluate_objects(&objects, &now);
+        let eval = log.evaluate(&carried, &now);
         let admission = eval.admission(&device_id, more, &now);
+        if let Some(unknown) = held_at(eval.stop.as_ref()) {
+            *self.held() = Some(unknown);
+        }
         *log = eval.next;
         Ok(match admission {
             Admission::Frozen => AdmissionInfo::Frozen,
@@ -874,6 +978,10 @@ impl MembershipLog {
             },
             Admission::Unauthorized(detail) => AdmissionInfo::Unauthorized {
                 detail: detail.into(),
+            },
+            Admission::UnknownAction(unknown) => AdmissionInfo::UnknownAction {
+                seq: unknown.seq,
+                action: unknown.action,
             },
             Admission::Member { head, state } => AdmissionInfo::Member {
                 head: head.into(),

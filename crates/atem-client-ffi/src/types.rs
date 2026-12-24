@@ -55,15 +55,11 @@ unit_enum! {
         Roles,
         /// `add_host` / `remove_host`.
         Host,
-        /// `project_set` / `project_remove`: a project grant, which hosts of
-        /// the account may send each other which operations (show the
-        /// project's name, its hosts and ops, or that it is removed).
+        /// `project_set` / `project_remove` (designs/projects.md §2): a
+        /// project's whole state (show its name, its address, its hosts,
+        /// whether they may message each other and whether it has repos),
+        /// or that it is removed.
         Project,
-        /// `host_sender_revoke` / `host_sender_readmit`: stop (and with
-        /// `interrupt_running`, also interrupt what it already started) or
-        /// resume accepting one host as a sender of host work (show the host
-        /// and which of the two).
-        HostSender,
         /// `host_enc_key`: install a host's encryption key, the one it
         /// vouched for itself (`enc_sig`), which other hosts seal mail to
         /// (show the host, its trust generation, the key's `enc_kid`, and
@@ -72,11 +68,9 @@ unit_enum! {
         HostEncKey,
         /// A native manager's control record (`atem-host-work-control`,
         /// delegated host-work I.5.3, `signer` `member:<device_id>`): a
-        /// signed stop of a service or a host sender, `revoke` or
-        /// `interrupt_running` only. A fresh confirmation of the exact body:
-        /// show the principal, the action and `interrupt_running`; for a
-        /// host principal (`host:<host_id>`), the host and the `revoke_seq`
-        /// of the device-list revoke it follows.
+        /// signed stop of a service, `revoke` or `interrupt_running` only.
+        /// A fresh confirmation of the exact body: show the principal, the
+        /// action and `interrupt_running`.
         ControlRecord,
         /// A control record signed with the principal's own service key
         /// (`signer` equal to `principal`, `service:<id>`): the Station that
@@ -119,8 +113,8 @@ unit_enum! {
         /// and `candidate_feed_id`), the Station (`challenge.origin`), the
         /// counts (`journal.records`, `journal.drafts`), and that this
         /// device's recovery barrier holds its stops of the plan (a
-        /// service's `revoke` or `interrupt_running` at that origin, and
-        /// every host sender's `interrupt_running`) until the plan ends.
+        /// service's `revoke` or `interrupt_running` at that origin) until
+        /// the plan ends.
         /// The core builds the body from the journal's own bodies
         /// (`body_json` shows it); the barrier itself is the app's.
         SignerReport,
@@ -315,6 +309,11 @@ data_enum! {
         /// `effective_at` (ms, the host's clock; earlier once a manager
         /// approves it): show when the host becomes usable, retry after it.
         HostWaitsForRecovery { entry_hash: String, effective_at: u64 },
+        /// `busy` carrying `unknown_action`: the host's device list is held
+        /// at the entry `seq`, whose `action` its Atem doesn't know
+        /// (designs/projects.md §8). It serves no client until its Atem is
+        /// updated: say so, naming the host; don't retry on a timer.
+        HostNeedsUpdate { seq: u64, action: String },
         /// `busy`: retry later.
         RetryLater,
         /// Show the error; don't loop.
@@ -358,6 +357,9 @@ record! {
         pub host_id: String,
         pub host_trust_gen: u64,
         pub host_key: PublicKeyData,
+        /// The machine proof the host revealed at pairing, when it gave
+        /// one.
+        pub machine: Option<MachineInfo>,
     }
 }
 
@@ -771,10 +773,9 @@ data_enum! {
         /// service's last grant (its add, or a change that granted
         /// something new; signed at `last_signed_at`): retry at `retry_at`.
         ServiceChangeTooSoon { last_signed_at: u64, retry_at: u64 },
-        /// A `host_sender_revoke` of a host already revoked.
-        AlreadyRevoked,
-        /// A `host_sender_readmit` of a host that isn't revoked.
-        NotRevoked,
+        /// 64 live projects: no `project_set` of a new project until one
+        /// is removed (a live project's new state still fits).
+        ProjectsFull,
         /// A `host_enc_key` of a key already set for that host since its
         /// newest `add_host` (current, previous, retired or no longer
         /// kept): ask the host for a new key.
@@ -866,7 +867,8 @@ record! {
     /// (canonical order).
     pub struct ServiceScopeInfo {
         pub hosts: Vec<String>,
-        /// `h1.<kid>.<64 hex>` launch project hashes (`project_hash`).
+        /// Project ids (lowercase UUID v4, 1 to 64): the service reaches the
+        /// sessions that belong to one of them (designs/projects.md §7).
         pub projects: Option<Vec<String>>,
         /// `ses-…` session ids.
         pub sessions: Option<Vec<String>>,
@@ -882,31 +884,50 @@ record! {
     }
 }
 
-data_enum! {
-    /// A host's sending authorization (delegated host-work II.3.1), from its
-    /// `add_host` and the `host_sender_revoke` / `host_sender_readmit`
-    /// entries after it.
-    pub enum HostSenderStateInfo {
-        /// Its envelopes signed at or after `generation` are accepted: the
-        /// `seq` of its first `add_host`, or of its latest readmit.
-        Authorized { generation: u64 },
-        /// Revoked by the entry at `seq`: none are accepted.
-        Revoked { seq: u64 },
+record! {
+    /// A project (designs/projects.md §2): a live one as a log holds it, or
+    /// the whole state a `project_set` signs.
+    pub struct ProjectInfo {
+        /// A lowercase UUID v4. It never changes; a removed id never
+        /// returns.
+        pub id: String,
+        /// 1 to 256 bytes of UTF-8 with no control character. Apply the
+        /// display-name rule (`display_name_check`) before signing one and
+        /// when showing one.
+        pub name: String,
+        /// 1 to 32 of `[A-Za-z0-9-]`, never `astation`, unique among the
+        /// live projects ignoring ASCII case (`project_address_from_name`
+        /// makes one).
+        pub address: String,
+        /// The hosts in the project (sorted). On a log: the hosts in it
+        /// now, a host a `remove_host` took out left out.
+        pub hosts: Vec<String>,
+        /// Whether the project's hosts may message each other.
+        pub messaging: bool,
+        /// The SHA-256 of the repos document's exact bytes (lowercase
+        /// hex); `None`: the project has no repos.
+        pub repos_hash: Option<String>,
     }
 }
 
 record! {
-    /// A project in effect (II.2.2): the hosts it lets send each other the
-    /// `ops` (`launch`, `message`, `notify`, `prompt`).
-    pub struct ProjectInfo {
-        pub name: String,
-        /// The hosts as the latest `project_set` signed them (sorted).
-        pub hosts: Vec<String>,
-        /// The hosts of `hosts` whose membership is still in effect (no
-        /// `remove_host` of them since; sorted).
-        pub members: Vec<String>,
-        /// Sorted.
-        pub ops: Vec<String>,
+    /// The entry a list is held at (designs/projects.md §8): its `seq` and
+    /// its `action`, which this verifier doesn't know.
+    pub struct UnknownActionInfo {
+        pub seq: u64,
+        pub action: String,
+    }
+}
+
+record! {
+    /// A host's machine proof as its `add_host` carries it
+    /// (designs/projects.md §1): `kind` is `secure_enclave` or `tpm2` with
+    /// a P-256 `key`, or `fingerprint` with `value` (64 lowercase hex).
+    /// The verifier checks its form only.
+    pub struct MachineInfo {
+        pub kind: String,
+        pub key: Option<PublicKeyData>,
+        pub value: Option<String>,
     }
 }
 
@@ -959,10 +980,8 @@ data_enum! {
         RecoveryCancelled { entry_hash: String, reason: String },
         RecoveryKeyReplaced,
         KBackupRecorded { blob_version: u64 },
-        ProjectSet { name: String },
-        ProjectRemoved { name: String },
-        HostSenderRevoked { host_id: String, seq: u64, interrupt_running: bool },
-        HostSenderReadmitted { host_id: String, seq: u64 },
+        ProjectSet { project_id: String },
+        ProjectRemoved { project_id: String },
         HostEncKeySet { host_id: String, retire_previous: bool },
         VetoReplaced { head: LogHead },
         Evidence { reason: String },
@@ -983,6 +1002,11 @@ data_enum! {
         /// A conflicting entry: `freeze`, `ignored:<reason>` or
         /// `replaced_veto`.
         Conflict { index: u64, outcome: String },
+        /// The entry at `index` names an action this verifier doesn't know
+        /// and holds the list (designs/projects.md §8): the entries before
+        /// it apply, nothing from it on. Neither a conflict nor an invalid
+        /// entry; nothing is frozen.
+        UnknownAction { index: u64, seq: u64, action: String },
     }
 }
 
@@ -1021,6 +1045,9 @@ data_enum! {
         Incomplete { head: LogHead },
         RecoveryPending { entry_hash: String, effective_at: u64 },
         Unauthorized { detail: String },
+        /// The list is held: `busy`, `this host needs an update`, with
+        /// `unknown_action{seq, action}`.
+        UnknownAction { seq: u64, action: String },
         Member { head: LogHead, device_id: String },
     }
 }
@@ -1478,39 +1505,36 @@ data_enum! {
 
 record! {
     /// A control record's body (`atem-host-work-control`, delegated host
-    /// work I.5.3; host-work-v1 §11.1), field by field. Absent fields are
-    /// `None` and omitted from the body. A service's record (`principal`
-    /// `service:<id>`) has `origin`, `feed_id`, `principal_key` (the
-    /// integration's `r9Svc`: `service_key_fingerprint` of its `auth_key`)
-    /// and `integration_id`; a host principal's (`host:<host_id>`) is
-    /// `interrupt_running` only, with `revoke_seq` and none of those.
-    /// `interrupt_running` is present exactly on `revoke`.
+    /// work I.5.3; host-work-v1 §11.1), field by field. A record is about
+    /// a service (`principal` `service:<id>`): its Station's `origin` and
+    /// `feed_id`, its `principal_key` (the integration's `r9Svc`:
+    /// `service_key_fingerprint` of its `auth_key`) and `integration_id`.
+    /// `interrupt_running` is present exactly on `revoke` (`None` is
+    /// omitted from the body).
     pub struct ControlRecordBody {
         pub account_id: String,
         /// Lowercase hex.
         pub genesis_hash: String,
         /// The Station's exact origin (`https://…`).
-        pub origin: Option<String>,
+        pub origin: String,
         /// The Station feed's UUID v4.
-        pub feed_id: Option<String>,
-        /// `service:<device_id>` or `host:<host_id>`.
+        pub feed_id: String,
+        /// `service:<device_id>`.
         pub principal: String,
         /// Lowercase hex SHA-256 of the principal's `auth_key` bytes.
-        pub principal_key: Option<String>,
+        pub principal_key: String,
         /// The principal itself, or `member:<device_id>` (a native manager).
         pub signer: String,
         /// `cover`, `revoke`, `hold`, `release` or `interrupt_running`.
         pub action: String,
         pub interrupt_running: Option<bool>,
-        /// A host principal's: the `seq` of its `host_sender_revoke`.
-        pub revoke_seq: Option<u64>,
         /// A fresh UUID v4: the record's identity, kept before it is sent.
         pub record_id: String,
         /// Milliseconds since the epoch (orders covers by `(issued_at,
         /// record_id)`).
         pub issued_at: u64,
         /// `about.integration_id`: Auth's client id (`i-…`).
-        pub integration_id: Option<String>,
+        pub integration_id: String,
         /// `about.by`: a label of 1 to 32 characters of `[a-z_]`; display
         /// only (an unknown value is accepted).
         pub by: String,
@@ -1522,16 +1546,15 @@ record! {
     /// (`check_resigned_copy`; host-work-v1 §11.1, condition (c)): the two
     /// records' ids, the copy's signer (`member:<device_id>`, a current
     /// native manager), the principal, the stop (`revoke` or
-    /// `interrupt_running`), and which feed a service's copy names:
-    /// `original` (the original's) or `candidate` (the plan's candidate
-    /// feed); `None` for a host principal's record, which names no feed.
+    /// `interrupt_running`), and which feed the copy names: `original`
+    /// (the original's) or `candidate` (the plan's candidate feed).
     pub struct ResignedCopy {
         pub original_record_id: String,
         pub copy_record_id: String,
         pub signer: String,
         pub principal: String,
         pub action: String,
-        pub feed: Option<String>,
+        pub feed: String,
     }
 }
 
@@ -1607,14 +1630,14 @@ record! {
 
 data_enum! {
     /// What the host does in the transaction that applies a record (I.5.5).
-    /// Principals are named in full (`service:<id>`, `host:<host_id>`).
+    /// Principals are named in full (`service:<id>`).
     pub enum ControlHostAction {
         /// Refuse the service's requests, fence it, cancel its unstarted
         /// tasks.
         Revoke { principal: String },
         /// An interrupt intent for each started task of `principal`
-        /// admitted before `revocation` (the revoking record's `record_id`,
-        /// or a host principal's `revoke_seq` in decimal).
+        /// admitted before `revocation` (the revoking record's
+        /// `record_id`).
         Interrupt {
             principal: String,
             revocation: String,
@@ -1668,15 +1691,10 @@ record! {
     /// (`ControlStateHandle::standing`; I.5.5). A principal the state holds
     /// nothing for has nothing in force.
     pub struct ControlStanding {
-        /// A service's revocation: the `record_id` of the revoke that
-        /// revoked it. Always `None` for a host principal, whose
-        /// revocation is a device-list entry.
+        /// Its revocation: the `record_id` of the revoke that revoked it.
         pub revoked: Option<String>,
-        /// The revocations whose interrupt a record put in force, as
-        /// `ControlHostAction::Interrupt` names them (a service's revoking
-        /// `record_id`, a host principal's `revoke_seq` in decimal), sorted
-        /// as text (`"10"` before `"9"`).
-        pub interrupted: Vec<String>,
+        /// Its revocation's interrupt is in force.
+        pub interrupted: bool,
         /// A hold is in force.
         pub held: bool,
         /// The covering feed: its future tasks are delegated, under that
@@ -1698,7 +1716,7 @@ record! {
     /// writes it (canonical JSON), for a store that keeps one row per
     /// principal (`control_state_from_parts`).
     pub struct ControlStatePart {
-        /// `service:<id>` or `host:<host_id>`.
+        /// `service:<id>`.
         pub principal: String,
         pub part_json: String,
     }
@@ -1835,8 +1853,8 @@ data_enum! {
         /// leave it out of `provisioned` until its `service_add` is in the
         /// list), then `stop_lost` or `stop_not_resigned` (a removed
         /// manager's retained stop, `reason` `removed_manager`: a current
-        /// manager signs it again; `effect`: `revocation` or `interrupt`;
-        /// `revoke_seq`: a host principal's interrupt). `index` is
+        /// manager signs it again; `effect`: `revocation` or
+        /// `interrupt`). `index` is
         /// otherwise the snapshot record's position (from 0), or the
         /// snapshot's length for what only the whole snapshot shows (a
         /// covered principal with no cover, `coverage_dropped`, a retained
@@ -1849,7 +1867,6 @@ data_enum! {
             record_id: Option<String>,
             reason: Option<String>,
             effect: Option<String>,
-            revoke_seq: Option<u64>,
         },
     }
 }
@@ -1895,20 +1912,11 @@ record! {
     }
 }
 
-data_enum! {
-    /// One result of a `control_ack` (I.5.8): a record's, or a host
-    /// sender's device-list revoke entry's, per effect.
-    pub enum RelayAckResult {
-        Record {
-            record_id: String,
-            effects: Vec<ControlEffectResult>,
-        },
-        Entry {
-            seq: u64,
-            entry_hash: String,
-            applied_seq: u64,
-            effects: Vec<ControlEffectResult>,
-        },
+record! {
+    /// One result of a `control_ack` (I.5.8): a record's, per effect.
+    pub struct RelayAckResult {
+        pub record_id: String,
+        pub effects: Vec<ControlEffectResult>,
     }
 }
 

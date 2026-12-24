@@ -1,5 +1,122 @@
 {
   "account_id": "acct-test-1",
+  "addresses": [
+    {
+      "address": "Truck-and-Genie",
+      "name": "Truck and Genie",
+      "taken": []
+    },
+    {
+      "address": "Truck-and-Genie-2",
+      "name": "Truck and Genie",
+      "taken": [
+        "truck-and-genie"
+      ]
+    },
+    {
+      "address": "truck-and-genie-3",
+      "name": "truck  and  genie",
+      "taken": [
+        "Truck-and-Genie-2",
+        "truck-and-genie"
+      ]
+    },
+    {
+      "address": "Atem",
+      "name": "  --Atem!!  ",
+      "taken": []
+    },
+    {
+      "address": "a-b",
+      "name": "a/b",
+      "taken": []
+    },
+    {
+      "address": "2-fast",
+      "name": "2 fast",
+      "taken": []
+    },
+    {
+      "address": "Caf-Z-rich",
+      "name": "Café Zürich",
+      "taken": []
+    },
+    {
+      "address": "Atem-2-2",
+      "name": "Atem 2",
+      "taken": [
+        "atem-2"
+      ]
+    },
+    {
+      "address": "Astation-2",
+      "name": "Astation",
+      "taken": []
+    },
+    {
+      "address": "astation-3",
+      "name": "astation",
+      "taken": [
+        "ASTATION-2"
+      ]
+    },
+    {
+      "address": "project",
+      "name": "卡车",
+      "taken": []
+    },
+    {
+      "address": "project",
+      "name": "",
+      "taken": []
+    },
+    {
+      "address": "project-2",
+      "name": "卡车 🚚",
+      "taken": [
+        "Project"
+      ]
+    },
+    {
+      "address": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "taken": []
+    },
+    {
+      "address": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "taken": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      ]
+    },
+    {
+      "address": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-10",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "taken": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-3",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-4",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-5",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-6",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-7",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-8",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-9"
+      ]
+    },
+    {
+      "address": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx y",
+      "taken": []
+    },
+    {
+      "address": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-2",
+      "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx y",
+      "taken": [
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxx-y"
+      ]
+    }
+  ],
   "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
   "head": {
     "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
@@ -220,7 +337,7 @@
     }
   ],
   "name": "r9-vectors-membership-log",
-  "note": "Log L: E1..E6, head (6, E6.entry_hash). Signing input = enc([\"atem-membership-entry-v1\", jcs(body)]); entry_hash = hex(SHA-256(enc([\"atem-membership-hash-v1\", jcs(body)]))) (the signature is not hashed). P-256 signatures are RFC 6979 deterministic here, normalized to low S; verifiers accept any valid low-S signature. Recovery decisions (R9.5): recovery_approve / recovery_veto name the pending entry's entry_hash in target; set_recovery_key carries recovery_key and kit (current | lost), and with kit current a kit_sig beside sig: Ed25519 by the current recovery key over enc([\"atem-recovery-cosign-v1\", jcs(body)]) (not hashed, like sig). k_backup (R9.5) records {blob_version, kids, recovery_key, backup_hash} of the newest K backup. SUB1-SUB3 are a substitute chain (another genesis reusing kit 1's public key) that a restore must refuse because its genesis differs from the kit's.",
+  "note": "Log L: E1..E6, head (6, E6.entry_hash). Signing input = enc([\"atem-membership-entry-v1\", jcs(body)]); entry_hash = hex(SHA-256(enc([\"atem-membership-hash-v1\", jcs(body)]))) (the signature is not hashed). P-256 signatures are RFC 6979 deterministic here, normalized to low S; verifiers accept any valid low-S signature. Recovery decisions (R9.5): recovery_approve / recovery_veto name the pending entry's entry_hash in target; set_recovery_key carries recovery_key and kit (current | lost), and with kit current a kit_sig beside sig: Ed25519 by the current recovery key over enc([\"atem-recovery-cosign-v1\", jcs(body)]) (not hashed, like sig). k_backup (R9.5) records {blob_version, kids, recovery_key, backup_hash} of the newest K backup. SUB1-SUB3 are a substitute chain (another genesis reusing kit 1's public key) that a restore must refuse because its genesis differs from the kit's. `addresses` (designs/projects.md §2: the apps make a project's address from its name; Atem's proposal for how): `address` is what an app gives a project named `name` beside the live projects' addresses `taken`: the name's ASCII letters and digits kept as written, every other run of characters one `-`, none at either end, cut to 32 characters (again none at the end), `project` when nothing is left; when that is taken, ignoring ASCII case, or is `astation`, the first free of `<address>-2`, `<address>-3`, …, the address cut (none at its end) so that each stays within 32.",
   "others": [
     {
       "entry": {

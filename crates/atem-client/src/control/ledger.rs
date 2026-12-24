@@ -3493,10 +3493,6 @@ mod ack_ledger_tests {
                 Box::new(|v| v["records"][rid(1)]["effects"] = json!(["interrupt", "revocation"])),
             ),
             (
-                "a revoke_seq",
-                Box::new(|v| v["records"][rid(1)]["revoke_seq"] = json!(5)),
-            ),
-            (
                 "a host principal",
                 Box::new(|v| v["records"][rid(3)]["principal"] = json!("host:host-z")),
             ),

@@ -176,11 +176,16 @@ fun main(args: Array<String>) {
         for (v in vectors) {
             val label = v["label"].s()
             if (label == "K7_current_no_kit_sig") continue
-            // A set out of order: the signed-object parse itself refuses it.
-            if (v.obj()["reason"] == "array_not_canonical") {
-                throwsCode("array_not_canonical") { signedObjectInfo(Json.write(v["entry"])) }
+            // A set out of order, a body over the size cap: the signed-object
+            // parse itself refuses it.
+            val reason = v.obj()["reason"]
+            if (reason == "array_not_canonical" || reason == "too_large") {
+                throwsCode(reason as String) { signedObjectInfo(Json.write(v["entry"])) }
                 continue
             }
+            // An entry of an action this verifier doesn't know is read by the
+            // log alone (designs/projects.md §8).
+            if (v.obj().containsKey("hold")) continue
             val info = signedObjectInfo(Json.write(v["entry"]))
             v.obj()["jcs"]?.let { eq(info.bodyJcs, it, "$label jcs") }
             v.obj()["signing_input_hex"]?.let { eq(hex(info.signingInput), it, "$label input") }
@@ -233,12 +238,15 @@ fun main(args: Array<String>) {
     // hello_refusals; #234 item 2): a busy naming a recovery is a host paired
     // during the account's recovery and waiting for it,
     // HostWaitsForRecovery(entryHash, effectiveAt on the host's clock), apart
-    // from this device's own WaitForRecovery; a record the connection
-    // wouldn't read throws malformed.
-    check("hello refusals: the next step, a waiting host's recovery among them") {
+    // from this device's own WaitForRecovery; a busy carrying unknown_action
+    // is a host held at an entry of an action its verifier doesn't know
+    // (designs/projects.md §8), HostNeedsUpdate(seq, action); a record the
+    // connection wouldn't read throws malformed.
+    check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them") {
         val refusals = load("r9-vectors-held-tail")["hello_refusals"].arr()
-        eq(refusals.size, 12)
+        eq(refusals.size, 20)
         var waits = 0
+        var updates = 0
         for (c in refusals) {
             val error = Json.write(c["error"])
             val next = c["next"]
@@ -252,6 +260,10 @@ fun main(args: Array<String>) {
                     NextStep.HostWaitsForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
                 }
                 "wait_for_recovery" -> NextStep.WaitForRecovery(next["entry_hash"].s(), next["effective_at"].l().toULong())
+                "host_needs_update" -> {
+                    updates++
+                    NextStep.HostNeedsUpdate(next["seq"].l().toULong(), next["action"].s())
+                }
                 "reconnect" -> NextStep.Reconnect((next["need_before"] as Long?)?.toULong())
                 "retry_later" -> NextStep.RetryLater
                 "stop" -> NextStep.Stop
@@ -259,7 +271,7 @@ fun main(args: Array<String>) {
             }
             eq(refusedNextStep(error), want, c["case"].s())
         }
-        eq(waits, 2)
+        eq(waits to updates, 2 to 3)
     }
     check("the log's durable snapshot restores against the app's anchors") {
         val log = logL()
@@ -385,12 +397,11 @@ fun main(args: Array<String>) {
         val svcKey = PublicKeyData(KeyAlg.ED25519, unhex(keys["svc-discord"]["auth"]["pub_hex"].s()))
         fun strs(v: Any?) = v.arr().map { it.s() }
         val hosts = strs(svc["scope"]["hosts"])
-        val projects = strs(svc["scope"]["projects"])
         val ops = strs(svc["scope"]["ops"])
         // E5's member, rebuilt from its parts in another order: the vector's bytes.
-        val shuffled = ServiceScopeInfo(hosts, projects.reversed(), null, listOf("prompt", "interrupt"))
+        val shuffled = ServiceScopeInfo(hosts, null, null, ops.reversed().filter { it != "view" })
         eq(serviceAddAction("svc-discord", svcKey, shuffled, exp, at), canonicalJson(Json.write(mapOf("action" to "add", "member" to svc))))
-        eq(log.serviceGrant("svc-discord"), ServiceGrantInfo(ServiceScopeInfo(hosts, projects, null, ops), exp))
+        eq(log.serviceGrant("svc-discord"), ServiceGrantInfo(ServiceScopeInfo(hosts, null, null, ops), exp))
         eq(log.serviceGrant("dev-phone"), null)
         val newSvc = serviceAddAction("svc-new", svcKey, ServiceScopeInfo(listOf("host-a"), null, listOf("ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"), listOf("prompt")), at + 3_600_000uL, at)
         eq(Json.write(Json.parse(newSvc)["member"]["scope"]), "{\"hosts\":[\"host-a\"],\"ops\":[\"prompt\",\"view\"],\"sessions\":[\"ses-aaaaaaaaaaaa\",\"ses-bbbbbbbbbbbb\"]}")
@@ -402,13 +413,13 @@ fun main(args: Array<String>) {
         val renew = log.serviceRenewalAction("svc-discord", exp + day, at + day)
         eq(renew, change(ops, exp + day), "renewal")
         eq(log.checkChange(renew, at + 3_600_000uL), ChangeRefusalInfo.ServiceChangeTooSoon(at, at + day), "a renewal is paced")
-        val viewOnly = ServiceScopeInfo(hosts, projects, null, listOf("view"))
+        val viewOnly = ServiceScopeInfo(hosts, null, null, listOf("view"))
         val narrow = log.serviceNarrowingAction("svc-discord", viewOnly, null, at + 3_600_000uL)
         eq(narrow, change(listOf("view"), exp), "narrowing")
         eq(log.checkChange(narrow, at + 3_600_000uL), null, "a narrowing isn't paced")
         eq(serviceSetRolesAction("svc-discord", viewOnly, exp, at), narrow)
-        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, projects, null, listOf("stop", "view")), null, at) }
-        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, projects, null, ops), null, at) }
+        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, null, null, listOf("stop", "view")), null, at) }
+        throwsCode("not_a_narrowing") { log.serviceNarrowingAction("svc-discord", ServiceScopeInfo(hosts, null, null, ops), null, at) }
         throwsCode("not_a_renewal") { log.serviceRenewalAction("svc-discord", exp, at) }
         throwsCode("not_a_service") { log.serviceRenewalAction("dev-phone", exp + day, at) }
         throwsCode("bad_scope") { serviceSetRolesAction("svc-discord", ServiceScopeInfo(listOf(), null, null, listOf("view")), exp, at) }
@@ -434,38 +445,47 @@ fun main(args: Array<String>) {
     // The host's own vector (src/memory/account_keys.rs H1_VECTOR): h1. of
     // "github.com/agora/atem" under K = [7; 32], kid 0123abcd.
     val h1Vector = "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6"
-    check("project keys and hashes (§R9.6)") {
-        eq(projectKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
-        eq(projectKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
-        eq(projectKeyOfRemote("file:///srv/repo.git"), null)
-        eq(localProjectKey("Scratch"), "local:Scratch")
-        eq(hex(projectHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
-        eq(projectHash(AccountKey("0123abcd", ByteArray(32) { 7 }), "github.com/agora/atem"), h1Vector)
+    check("repo keys and their keyed hashes") {
+        eq(repoKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem")
+        eq(repoKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem")
+        eq(repoKeyOfRemote("file:///srv/repo.git"), null)
+        eq(localFolderKey("Scratch"), "local:Scratch")
+        eq(hex(repoKeyHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")))
+        eq(repoKeyHash(AccountKey("0123abcd", ByteArray(32) { 7 }), "github.com/agora/atem"), h1Vector)
         val hmac = javax.crypto.Mac.getInstance("HmacSHA256")
         hmac.init(javax.crypto.spec.SecretKeySpec(ByteArray(32) { 7 }, "HmacSHA256"))
-        val mac = hmac.doFinal(projectHashInput("github.com/agora/atem"))
-        eq(projectHashFromMac("0123abcd", mac), h1Vector)
-        throwsCode("malformed") { projectHashFromMac("01.23", mac) }
-        throwsCode("malformed") { projectHashFromMac("0123abcd", ByteArray(31)) }
-        eq(isProjectHash(byLabel.getValue("E5")["entry"]["body"]["member"]["scope"]["projects"][0].s()), true)
-        eq(isProjectHash("h1.0123abcd.zz"), false)
+        val mac = hmac.doFinal(repoKeyHashInput("github.com/agora/atem"))
+        eq(repoKeyHashFromMac("0123abcd", mac), h1Vector)
+        throwsCode("malformed") { repoKeyHashFromMac("01.23", mac) }
+        throwsCode("malformed") { repoKeyHashFromMac("0123abcd", ByteArray(31)) }
+        eq(isRepoKeyHash(h1Vector), true)
+        eq(isRepoKeyHash("h1.0123abcd.zz"), false)
     }
 
-    // ------------------------------- delegated host work: device-list actions
-    // The vectors of `others` that follow a `chain` on log L (P*, EK*, HS*): a
-    // valid one carries `expect`, the state a verifier derives after it (read
-    // here through the log's queries); a refused one `valid: false` and
-    // `reason` (`evaluate` stops with it at index 0; a body the signed-object
-    // parse refuses, `array_not_canonical`, never reaches the log: `evaluate`
-    // throws). The five actions are also rebuilt by their builders, byte for
-    // byte, where a builder can write the body, and a manager signs them
-    // through the foreign provider under purposes that name them.
-    val fiveActions = setOf("project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key")
-    val delegated = mlog["others"].arr().filter { it.obj().containsKey("chain") }
+    // --------------------- the device list: projects, a host's encryption key
+    // The vectors of `others` that follow a `chain` on log L (P*, F*, H*,
+    // SV*, U*, EK*; designs/projects.md): a valid one may carry `expect`, the
+    // state a verifier derives after it (read here through the log's
+    // queries: the live projects, the removed ones, the hosts that may
+    // message each other, a host's machine proof and its encryption keys); a
+    // held one `hold`, the entry of an action this verifier doesn't know that
+    // the list is held at (`evaluate` and `extend` stop there,
+    // `unknownAction` says where); a refused one `valid: false` and `reason`
+    // (`evaluate` stops with it at index 0; a body the signed-object parse
+    // refuses, `array_not_canonical` or `too_large`, never reaches the log:
+    // `evaluate` throws). `project_set`, `project_remove` and `host_enc_key`
+    // are also rebuilt by their builders, byte for byte, where a builder can
+    // write the body, and a manager signs them through the foreign provider
+    // under purposes that name them.
+    val builtActions = setOf("project_set", "project_remove", "host_enc_key")
+    // The projects the P* vectors use.
+    val projectIds = listOf("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15")
+    val chained = mlog["others"].arr().filter { it.obj().containsKey("chain") }
     fun strs(v: Any?) = v.arr().map { it.s() }
     fun logAfter(chain: List<String>): MembershipLog {
         val log = logL()
-        eq(log.extend(chain.map(::entry), now).stop, null, "chain $chain")
+        // A carriage holds at most 64 entries.
+        for (part in chain.chunked(32)) eq(log.extend(part.map(::entry), now).stop, null, "chain $chain")
         return log
     }
     fun hostKeyName(hostId: String, gen: Long) = if (gen == 1L) hostId else "$hostId-gen-$gen"
@@ -479,27 +499,41 @@ fun main(args: Array<String>) {
             else -> error(alg)
         },
         b64u(k["pub"].s()))
+    fun pubOut(raw: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
+    fun algName(alg: KeyAlg) = when (alg) {
+        KeyAlg.P256 -> "p256"
+        KeyAlg.ED25519 -> "ed25519"
+        KeyAlg.X25519 -> "x25519"
+    }
+    fun idsOf(projects: List<ProjectInfo>) = projects.map { it.id }
+    // A project as the vectors' `expect` states it.
+    fun projectOut(p: ProjectInfo): Map<String, Any?> {
+        val out = linkedMapOf<String, Any?>("name" to p.name, "address" to p.address, "hosts" to p.hosts, "messaging" to p.messaging)
+        p.reposHash?.let { out["repos_hash"] = it }
+        return out
+    }
+    // What the vectors' `expect` writes down, read through the queries.
     fun stateOf(log: MembershipLog): Map<String, Any?> {
         val hosts = LinkedHashMap<String, Any?>()
-        val senders = LinkedHashMap<String, Any?>()
+        val machines = LinkedHashMap<String, Any?>()
         val encKeys = LinkedHashMap<String, Any?>()
         fun keyOut(k: HostEncKeyInfo) = linkedMapOf<String, Any?>(
             "enc_kid" to k.encKid,
-            "pub" to Base64.getUrlEncoder().withoutPadding().encodeToString(k.key.raw),
+            "pub" to pubOut(k.key.raw),
             "seq" to k.seq.toLong(),
             "host_trust_gen" to k.hostTrustGen.toLong())
         for (id in listOf("host-a", "host-b")) {
-            log.host(id)?.let { hosts[id] = it.hostTrustGen.toLong() }
-            val sender = log.hostSenderState(id)
+            val host = log.host(id)
             val epoch = log.hostMembershipEpoch(id)
-            if (sender != null) {
-                val entry = linkedMapOf<String, Any?>()
-                when (sender) {
-                    is HostSenderStateInfo.Authorized -> { entry["state"] = "authorized"; entry["seq"] = sender.generation.toLong() }
-                    is HostSenderStateInfo.Revoked -> { entry["state"] = "revoked"; entry["seq"] = sender.seq.toLong() }
+            if (host != null) {
+                hosts[id] = host.hostTrustGen.toLong()
+                if (epoch == null) throw AssertionError("$id: a host without a membership epoch")
+                host.machine?.let { m ->
+                    val machine = linkedMapOf<String, Any?>("kind" to m.kind)
+                    m.key?.let { machine["key"] = mapOf("alg" to algName(it.alg), "pub" to pubOut(it.raw)) }
+                    m.value?.let { machine["value"] = it }
+                    machines[id] = machine
                 }
-                if (epoch != null) entry["membership_epoch"] = epoch.toLong()
-                senders[id] = entry
             } else {
                 eq(epoch, null, "$id epoch without an add_host")
             }
@@ -512,25 +546,68 @@ fun main(args: Array<String>) {
             }
         }
         val projects = LinkedHashMap<String, Any?>()
-        for (p in log.projects()) projects[p.name] = mapOf("hosts" to p.hosts, "members" to p.members, "ops" to p.ops)
-        return mapOf("hosts" to hosts, "projects" to projects, "host_senders" to senders, "host_enc_keys" to encKeys)
+        for (p in log.projects()) projects[p.id] = projectOut(p)
+        val granted = idsOf(log.messagingProjects("host-a", "host-b"))
+        val messaging = if (granted.isEmpty()) emptyList<Any?>() else listOf(mapOf("hosts" to listOf("host-a", "host-b"), "projects" to granted))
+        val state = linkedMapOf<String, Any?>(
+            "hosts" to hosts,
+            "projects" to projects,
+            "removed_projects" to projectIds.filter { log.projectRemoved(it) },
+            "messaging" to messaging,
+            "host_enc_keys" to encKeys)
+        if (machines.isNotEmpty()) state["machines"] = machines
+        return state
     }
-    fun opsBetween(expect: Any?, a: String, b: String): List<String> {
-        if (a == b) return listOf()
-        val ops = java.util.TreeSet<String>()
-        for (p in expect["projects"].obj().values) if (strs(p["members"]).containsAll(listOf(a, b))) ops.addAll(strs(p["ops"]))
-        return ops.toList()
-    }
-    check("device-list actions: the queries read every vector's expect, refusals carry their reason") {
+    check("device list: the queries read every vector's expect, refusals carry their reason, a held list says where it is held") {
         var valid = 0
+        var stated = 0
         var refused = 0
-        for (v in delegated) {
+        var thrown = 0
+        var held = 0
+        for (v in chained) {
             val label = v["label"].s()
-            val log = logAfter(strs(v["chain"]))
+            val chain = strs(v["chain"])
+            val log = logAfter(chain)
+            val before = log.head()
+            val hold = v.obj()["hold"]
+            if (hold != null) {
+                held++
+                val unknown = UnknownActionInfo(hold["seq"].l().toULong(), hold["action"].s())
+                val stop = CarriageStop.UnknownAction(0uL, unknown.seq, unknown.action)
+                // A look changes nothing; an extend remembers where it stopped.
+                val looked = log.evaluate(listOf(entry(label)), now)
+                eq(looked.stop, stop, label)
+                eq(looked.appended, 0uL, label)
+                eq(log.unknownAction(), null, label)
+                val r = log.extend(listOf(entry(label)), now)
+                eq(r.stop, stop, label)
+                eq(r.appended, 0uL, label)
+                eq(log.head(), before, "$label: nothing committed")
+                eq(log.frozen(), null, "$label: nothing frozen")
+                eq(log.unknownAction(), unknown, label)
+                eq(log.snapshot().unknownAction(), unknown, label)
+                // The whole chain read at once: the entries before it, and the hold.
+                val read = MembershipLog.verify(account, genesis, l + chain.map(::entry) + entry(label), now)
+                eq(read.head(), before, label)
+                eq(read.unknownAction(), unknown, label)
+                continue
+            }
             if (v.obj()["valid"] == false) {
                 refused++
-                if (v["reason"].s() == "array_not_canonical") throwsCode("array_not_canonical") { log.evaluate(listOf(entry(label)), now) }
-                else eq(log.evaluate(listOf(entry(label)), now).stop, CarriageStop.Invalid(0uL, v["reason"].s()), label)
+                val reason = v["reason"].s()
+                try {
+                    val r = log.evaluate(listOf(entry(label)), now)
+                    eq(r.stop, CarriageStop.Invalid(0uL, reason), label)
+                    eq(r.appended, 0uL, label)
+                } catch (e: AtemException) {
+                    // The parse refuses it before the log sees it: `evaluate`
+                    // throws that code, nothing is carried.
+                    if (e.codeOf() != reason || reason !in setOf("array_not_canonical", "too_large")) {
+                        throw AssertionError("$label: ${e.codeOf()}/${e.detailOf()}")
+                    }
+                    thrown++
+                }
+                eq(log.unknownAction(), null, "$label: no hold")
                 continue
             }
             valid++
@@ -538,50 +615,128 @@ fun main(args: Array<String>) {
             eq(r.stop, null, label)
             eq(r.appended, 1uL, label)
             eq(r.head.hash, v["entry_hash"], label)
-            eq(stateOf(log), v["expect"].obj(), label)
-            for ((a, b) in listOf("host-a" to "host-b", "host-b" to "host-a", "host-a" to "host-a")) {
-                eq(log.projectOpsBetween(a, b), opsBetween(v["expect"], a, b), "$label $a $b")
+            eq(log.unknownAction(), null, label)
+            val expect = v.obj()["expect"] ?: continue
+            stated++
+            eq(stateOf(log), expect.obj(), label)
+            val granted = expect["messaging"].arr().firstOrNull()?.let { strs(it["projects"]) } ?: emptyList()
+            for ((a, b) in listOf("host-a" to "host-b", "host-b" to "host-a")) {
+                eq(idsOf(log.messagingProjects(a, b)), granted, "$label $a $b")
+                eq(log.mayMessage(a, b), granted.isNotEmpty(), "$label $a $b")
             }
+            // A host and itself are not two hosts.
+            eq(log.mayMessage("host-a", "host-a"), false, label)
+            eq(log.messagingProjects("host-a", "host-a"), emptyList<ProjectInfo>(), label)
             for (id in listOf("host-a", "host-b")) {
-                val inEffect = v["expect"]["projects"].obj().filter { strs(it.value["members"]).contains(id) }.keys.sorted()
-                eq(log.hostProjects(id), inEffect, "$label $id")
+                val ofHost = expect["projects"].obj().filter { strs(it.value["hosts"]).contains(id) }.keys.sorted()
+                eq(idsOf(log.hostProjects(id)), ofHost, "$label $id")
             }
+            for (p in log.projects()) {
+                eq(log.project(p.id), p, label)
+                eq(log.projectByAddress(p.address.uppercase()), p, "$label: an address is compared ignoring ASCII case")
+                eq(log.projectRemoved(p.id), false, label)
+            }
+            for (id in strs(expect["removed_projects"])) eq(log.project(id), null, label)
         }
-        check(valid >= 34 && refused >= 35) { "$valid valid, $refused refused" }
+        eq(held, 3)
+        // The sets out of order of the actions this verifier knows, and the
+        // body over the size cap.
+        eq(thrown, 5)
+        check(valid >= 100 && stated >= 29 && refused >= 87) { "$valid valid ($stated with expect), $refused refused" }
+    }
+    check("device list: a carriage commits up to an unknown action and stops there; the hold ends when the head moves; one that doesn't hold is refused") {
+        val log = logL()
+        val r = log.extend(listOf("P7_add_host_b", "P8_set", "U9_hold").map(::entry), now)
+        eq(r.appended, 2uL)
+        eq(r.stop, CarriageStop.UnknownAction(2uL, 9uL, "project_archive"))
+        eq(log.head().seq, 8uL)
+        eq(log.unknownAction(), UnknownActionInfo(9uL, "project_archive"))
+        // The entries before it count: the project is live.
+        eq(log.projects().size, 1)
+        // Nothing behind the held entry is read.
+        val again = log.extend(listOf("U9_hold", "P9_second").map(::entry), now)
+        eq(again.appended, 0uL)
+        eq(log.head().seq, 8uL)
+        // Another entry at that seq this verifier knows moves the head: the
+        // hold it remembered names no next entry any more.
+        val moved = log.extend(listOf(entry("P9_second")), now)
+        eq(moved.appended, 1uL)
+        eq(moved.stop, null)
+        eq(log.unknownAction(), null)
+        // An unknown action that doesn't hold (not one past the head) refuses
+        // the chain it is read in, and a carriage whole.
+        try {
+            MembershipLog.verify(account, genesis, l + entry("U7_wrong_seq"), now)
+            throw AssertionError("a chain with an unknown action that doesn't hold verified")
+        } catch (e: AtemException.Membership) {
+            eq(e.detail, "malformed")
+            eq(e.index, 6uL)
+        }
+        val fresh = logL()
+        val refused = fresh.extend(listOf("P7_add_host_b", "U7_wrong_seq").map(::entry), now)
+        eq(refused.appended, 0uL)
+        eq(refused.stop, CarriageStop.Invalid(1uL, "malformed"))
+        eq(fresh.head().seq, 6uL)
+        eq(fresh.unknownAction(), null)
+    }
+    // The project a `project_set` body carries, when every field has the
+    // type the builder takes (null for a body no caller of the builder can
+    // express: a field missing or of another type).
+    fun projectOf(project: Any?): ProjectInfo? {
+        val o = project as? Map<*, *> ?: return null
+        val hosts = (o["hosts"] as? List<*> ?: return null).map { it as? String ?: return null }
+        val reposHash = if (o.containsKey("repos_hash")) (o["repos_hash"] as? String ?: return null) else null
+        return ProjectInfo(
+            o["id"] as? String ?: return null,
+            o["name"] as? String ?: return null,
+            o["address"] as? String ?: return null,
+            hosts,
+            o["messaging"] as? Boolean ?: return null,
+            reposHash)
     }
     fun buildAction(body: Any?): String {
         val at = body["signed_at"].l().toULong()
         return when (val action = body["action"].s()) {
-            "project_set" -> projectSetAction(body["project"]["name"].s(), strs(body["project"]["hosts"]), strs(body["project"]["ops"]), at)
-            "project_remove" -> projectRemoveAction(body["name"].s(), at)
-            "host_sender_revoke" -> hostSenderRevokeAction(body["host_id"].s(), body["interrupt_running"] as Boolean, at)
-            "host_sender_readmit" -> hostSenderReadmitAction(body["host_id"].s(), at)
+            "project_set" -> projectSetAction(projectOf(body["project"])!!, at)
+            "project_remove" -> projectRemoveAction(body["project_id"].s(), at)
             "host_enc_key" -> hostEncKeyAction(body["host_id"].s(), body["host_trust_gen"].l().toULong(), keyOf(body["enc_key"]), body["enc_sig"].s(), body["retire_previous"] == true, at)
             else -> error(action)
         }
     }
     // A body no builder writes: another signer's entry (a builder's action is
     // drafted for the signer that asks), or a shape outside the builders'
-    // inputs (`retire_previous: false`, a revoke without `interrupt_running`,
-    // a field the action doesn't have, a set out of order).
+    // inputs (`retire_previous: false`, a field of another type or missing, a
+    // field the action doesn't have, a set out of order).
     fun unbuildable(v: Any?): Boolean {
         val body = v["entry"]["body"]
         return body["signer"] != "dev-mac" ||
             body["retire_previous"] == false ||
-            (body["action"] == "host_sender_revoke" && body["interrupt_running"] !is Boolean) ||
+            (body["action"] == "project_set" && projectOf(body["project"]) == null) ||
+            (body["action"] == "project_remove" && body["project_id"] !is String) ||
             v.obj()["reason"] in setOf<Any?>("unknown_field", "array_not_canonical")
     }
-    check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation") {
+    val unbuiltWant = listOf(
+        "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
+        "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+        "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false")
+    check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation") {
         var built = 0
+        var refusedByBuilder = 0
+        var full = 0
         var advised = 0
-        for (v in delegated.filter { fiveActions.contains(it["entry"]["body"]["action"].s()) }) {
+        val unbuilt = ArrayList<String>()
+        for (v in chained.filter { builtActions.contains(it["entry"]["body"]["action"].s()) }) {
             val label = v["label"].s()
             val body = v["entry"]["body"]
-            if (unbuildable(v)) continue
+            if (unbuildable(v)) {
+                unbuilt.add(label)
+                continue
+            }
             // A shape the verifier refuses by itself is the builder's refusal too.
             val reason = v.obj()["reason"]
             if (reason in setOf<Any?>("bad_project", "malformed", "wrong_alg")) {
                 throwsCode(reason as String) { buildAction(body) }
+                refusedByBuilder++
                 continue
             }
             val log = logAfter(strs(v["chain"]))
@@ -589,13 +744,16 @@ fun main(args: Array<String>) {
             built++
             val signedAt = body["signed_at"].l().toULong()
             eq(log.draftEntry("dev-mac", signedAt, action), v["jcs"], label)
-            val want = when (reason) {
-                "already_revoked" -> ChangeRefusalInfo.AlreadyRevoked
-                "not_revoked" -> ChangeRefusalInfo.NotRevoked
-                "enc_key_reused" -> ChangeRefusalInfo.EncKeyReused
+            // A project that isn't live, beside 64 live ones.
+            val newAtTheLimit = body["action"] == "project_set" && log.projects().size == 64 && log.project(body["project"]["id"].s()) == null
+            if (newAtTheLimit) full++
+            val want = when {
+                newAtTheLimit -> ChangeRefusalInfo.ProjectsFull
+                reason == "enc_key_reused" -> ChangeRefusalInfo.EncKeyReused
                 else -> null
             }
             eq(log.checkChange(action, signedAt), want, "$label check_change")
+            if (reason == "too_many_projects") eq(want, ChangeRefusalInfo.ProjectsFull, label)
             // change_advisories: check_change's refusal, else
             // previous_key_window for a host_enc_key of a host whose previous
             // key isn't retired and was replaced by an entry signed less
@@ -607,26 +765,105 @@ fun main(args: Array<String>) {
             eq(log.changeAdvisories(action, signedAt), ChangeReviewInfo(want, window), "$label change_advisories")
             advised += window.size
         }
-        check(built >= 38) { "$built built" }
+        // A new project beside 64: the one the verifier refuses for it, and
+        // the one it refuses for its address first; one that follows a
+        // removal is let through.
+        eq(full, 2)
+        // Every vector of the three actions reproduces through its builder,
+        // but those no builder writes and the shapes the builder itself
+        // refuses.
+        eq(unbuilt, unbuiltWant)
+        check(built >= 100 && refusedByBuilder >= 20) { "$built built, $refusedByBuilder refused by the builder" }
         check(advised >= 1) { "$advised advised" }
     }
-    check("device-list actions: shapes the verifier refuses by itself") {
-        val two = listOf("host-a", "host-b")
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf("deploy"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf(), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", listOf("host-a"), listOf("message"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("Astation", two, listOf("message"), 1uL) }
-        throwsCode("bad_project") { projectSetAction("astation", two, listOf("notify", "prompt"), 1uL) }
-        throwsCode("bad_project") { projectRemoveAction("Bad Name", 1uL) }
-        throwsCode("malformed") { hostSenderRevokeAction("Not an id", false, 1uL) }
-        throwsCode("malformed") { hostSenderReadmitAction("", 1uL) }
+    check("device list: shapes the verifier refuses by itself") {
+        fun good() = ProjectInfo(projectIds[0], "Atem", "atem", listOf("host-b", "host-a", "host-b"), true, null)
+        // A project's hosts are a set, in any order.
+        eq(projectSetAction(good(), 1uL),
+            "{\"action\":\"project_set\",\"project\":{\"address\":\"atem\",\"hosts\":[\"host-a\",\"host-b\"],\"id\":\"${projectIds[0]}\",\"messaging\":true,\"name\":\"Atem\"}}")
+        val edits = listOf<(ProjectInfo) -> ProjectInfo>(
+            { it.copy(id = it.id.uppercase()) },
+            { it.copy(id = "atem") },
+            { it.copy(name = "") },
+            { it.copy(name = "a\nb") },
+            { it.copy(address = "astation") },
+            { it.copy(address = "AStation") },
+            { it.copy(address = "a_b") },
+            { it.copy(hosts = listOf("Not an id")) },
+            { it.copy(reposHash = "AB".repeat(32)) },
+            { it.copy(reposHash = "ab".repeat(31)) })
+        for ((i, edit) in edits.withIndex()) {
+            try {
+                projectSetAction(edit(good()), 1uL)
+                throw AssertionError("edit $i built")
+            } catch (e: AtemException.Membership) {
+                eq(e.code, "membership_invalid", "edit $i")
+                eq(e.detail, "bad_project", "edit $i")
+            }
+        }
+        throwsCode("bad_project") { projectRemoveAction("atem", 1uL) }
+        throwsCode("bad_project") { projectRemoveAction(projectIds[0].uppercase(), 1uL) }
+        eq(projectRemoveAction(projectIds[0], 1uL), "{\"action\":\"project_remove\",\"project_id\":\"${projectIds[0]}\"}")
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val hostA = PublicKeyData(KeyAlg.ED25519, unhex(keys["host-a"]["host_key"]["pub_hex"].s()))
         throwsCode("wrong_alg") { hostEncKeyAction("host-a", 1uL, hostA, ek["enc_sig"].s(), false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), "AAAA", false, 1uL) }
         throwsCode("malformed") { hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s() + "=", false, 1uL) }
     }
-    check("device-list actions: verifyHostEncSig binds every field of a host's enc_sig") {
+    // The address an app gives a project (designs/projects.md §2; the
+    // vectors' `addresses`): through the export, and the log's own form,
+    // which passes its live projects' addresses.
+    check("device list: an address is made from a name") {
+        val cases = mlog["addresses"].arr()
+        check(cases.size >= 18) { "${cases.size} cases" }
+        for (c in cases) eq(projectAddressFromName(c["name"].s(), strs(c["taken"])), c["address"].s(), c["name"].s())
+        // P8_set's project has the address `atem`.
+        val log = logAfter(listOf("P7_add_host_b", "P8_set"))
+        eq(log.projectAddress("Atem"), "Atem-2")
+        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
+        eq(log.projectAddress("Atem"), projectAddressFromName("Atem", listOf("atem")))
+    }
+    // A service scope's `projects` are project ids (the SV7* vectors): the
+    // builder writes their bodies and refuses what the verifier refuses, and
+    // the log reads the grant back.
+    check("device list: a service scope lists project ids") {
+        var built = 0
+        var refused = 0
+        for (v in chained.filter { it["label"].s().startsWith("SV7_") }) {
+            val label = v["label"].s()
+            val reason = v.obj()["reason"] as String?
+            // A set out of order: the builder sorts what it is given.
+            if (reason == "array_not_canonical") continue
+            val body = v["entry"]["body"]
+            val scope = body["scope"].obj()
+            val info = ServiceScopeInfo(strs(scope["hosts"]), scope["projects"]?.let { strs(it) }, scope["sessions"]?.let { strs(it) }, strs(scope["ops"]))
+            val signedAt = body["signed_at"].l().toULong()
+            fun action() = serviceSetRolesAction(body["device_id"].s(), info, body["expires_at"].l().toULong(), signedAt)
+            if (reason != null) {
+                refused++
+                throwsCode(reason) { action() }
+                continue
+            }
+            built++
+            val log = logL()
+            eq(log.draftEntry("dev-mac", signedAt, action()), v["jcs"], label)
+            eq(log.extend(listOf(entry(label)), now).stop, null, label)
+            eq(log.serviceGrant("svc-discord")!!.scope, info, label)
+        }
+        eq(built to refused, 3 to 5)
+    }
+    // What a host replays from an entry: its effects.
+    check("device list: the effects name a project set or removed and a host's key") {
+        fun effects(label: String): List<MembershipEffect> {
+            val r = logAfter(strs(byLabel.getValue(label)["chain"])).evaluate(listOf(entry(label)), now)
+            eq(r.stop, null, label)
+            return r.effects
+        }
+        eq(effects("P8_set").contains(MembershipEffect.ProjectSet(projectIds[0])), true, "P8_set")
+        eq(effects("P10_remove").contains(MembershipEffect.ProjectRemoved(projectIds[0])), true, "P10_remove")
+        eq(effects("EK9_rotate_retire").contains(MembershipEffect.HostEncKeySet("host-a", true)), true, "EK9_rotate_retire")
+    }
+    check("device list: verifyHostEncSig binds every field of a host's enc_sig") {
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val sig = ek["enc_sig"].s()
         fun hostKey(name: String) = PublicKeyData(KeyAlg.ED25519, unhex(keys[name]["host_key"]["pub_hex"].s()))
@@ -647,7 +884,7 @@ fun main(args: Array<String>) {
         eq(verify(hostKey("host-a"), account, genesis, "host-a", 1uL, key, "AAAA"), false, "a short signature")
         // Every enc_sig of the vectors whose binding fields parse (they carry
         // enc_sig_input_hex) verifies under the host key of its generation, but the bad one.
-        for (v in delegated.filter { it.obj().containsKey("enc_sig_input_hex") }) {
+        for (v in chained.filter { it.obj().containsKey("enc_sig_input_hex") }) {
             val b = v["entry"]["body"]
             val gen = b["host_trust_gen"].l()
             eq(verify(hostKey(hostKeyName(b["host_id"].s(), gen)), account, genesis, b["host_id"].s(), gen.toULong(), encKeyOf(b["enc_key"]), b["enc_sig"].s()),
@@ -657,31 +894,30 @@ fun main(args: Array<String>) {
     // The verifier's own inventory: r9-vectors-delegated-wire's `verifier`,
     // what this binding's verifier reports about itself (session-v1 R9.2 "How
     // a verifier reports itself"; Atem's proposal, for Astation's
-    // agreement): version 2, the sixteen actions, sorted by bytes (ASCII,
+    // agreement): version 3, the fourteen actions, sorted by bytes (ASCII,
     // so String order), each once; every action the membership-log vectors
-    // sign is one of them.
+    // sign is one of them, but the unknown action of the U* vectors.
     val wireShapes = load("r9-vectors-delegated-wire")
     check("verifier inventory: version and known actions (R9.2)") {
         val ours = verifierInventory()
         eq(ours.version.toLong(), wireShapes["verifier"]["version"].l(), "version")
         eq(ours.actions, wireShapes["verifier"]["actions"].arr().map { it.s() }, "actions")
-        eq(ours.version, 2u)
-        eq(ours.actions.size, 16)
+        eq(ours.version, 3u)
+        eq(ours.actions.size, 14)
         for ((a, b) in ours.actions.zipWithNext()) if (a >= b) throw AssertionError("not sorted at $b")
+        val unknown = setOf("project_archive", "Project-Archive")
         for (v in vectors) {
             val action = v["entry"]["body"]["action"].s()
-            if (action !in ours.actions) throw AssertionError("${v["label"].s()}: $action isn't listed")
+            if ((action in ours.actions) == (action in unknown)) throw AssertionError("${v["label"].s()}: $action")
         }
-        for (a in listOf("project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key")) {
-            if (a !in ours.actions) throw AssertionError("$a isn't listed")
-        }
+        for (a in builtActions) if (a !in ours.actions) throw AssertionError("$a isn't listed")
     }
     // The signing gate's requirement of each unsigned body (session-v1 R9.2
     // "How the signing gate uses it"; Atem's proposal, for Astation's
     // agreement): r9-vectors-required-verifier's requirement, or its refusal
     // as Membership(membership_invalid, the case's reason).
     val requirements = load("r9-vectors-required-verifier")["cases"].arr()
-    check("required verifier: the cases") { eq(requirements.size, 56) }
+    check("required verifier: the cases") { eq(requirements.size, 58) }
     for (value in requirements) {
         check("required verifier: ${value["label"].s()}") {
             if (value.obj()["reject"] == true) {
@@ -1026,7 +1262,7 @@ fun main(args: Array<String>) {
         keysUsed.addP256("dev-phone/auth", unhex(k["secret_hex"].s()), unhex(k["pub_hex"].s()))
         val report = signSignerReport(keysUsed, log, Json.write(c["challenge"]), c["signer"].s(), c["slot"].s(), c["station"].s(),
             journalIn(c), "dev-phone/auth", c["now_ms"].l().toULong())
-        val records = listOf("phone_revoke", "phone_interrupt", "phone_host_interrupt").map { label ->
+        val records = listOf("phone_revoke", "phone_interrupt", "phone_plain_revoke").map { label ->
             canonicalJson(Json.write(srep["records"].arr().first { it["label"] == label }["record"]))
         }
         val roster = journalIn(c).processes
@@ -1215,19 +1451,18 @@ fun main(args: Array<String>) {
                 sbindClaims(c["expected"]), "dev-mac/auth", c["now_ms"].l().toULong())
         }
     }
-    check("device-list actions: a manager signs each under a purpose that names it (R9.6 rule 4)") {
+    check("device list: a manager signs each action under a purpose that names it (R9.6 rule 4)") {
         val mac = JdkKeys()
         mac.addP256("dev-mac/auth", unhex(keys["dev-mac"]["auth"]["secret_hex"].s()), unhex(keys["dev-mac"]["auth"]["pub_hex"].s()))
-        // L plus host-b (P7_add_host_b), so a project can list two hosts.
+        // L plus host-b (P7_add_host_b), so a project can hold two hosts.
         val log = logAfter(listOf("P7_add_host_b"))
         val ek = byLabel.getValue("EK7_set")["entry"]["body"]
         val at = 1_793_620_800_000uL
+        val project = ProjectInfo(projectIds[1], "Truck and Genie", log.projectAddress("Truck and Genie"), listOf("host-b", "host-a"), true, null)
         val steps = listOf(
-            Triple(projectSetAction("astation", listOf("host-b", "host-a"), listOf("prompt", "message"), at + 8000uL), SigningPurpose.PROJECT, "project_set"),
-            Triple(hostSenderRevokeAction("host-b", true, at + 9000uL), SigningPurpose.HOST_SENDER, "host_sender_revoke"),
-            Triple(hostSenderReadmitAction("host-b", at + 10000uL), SigningPurpose.HOST_SENDER, "host_sender_readmit"),
-            Triple(hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s(), false, at + 11000uL), SigningPurpose.HOST_ENC_KEY, "host_enc_key"),
-            Triple(projectRemoveAction("astation", at + 12000uL), SigningPurpose.PROJECT, "project_remove"))
+            Triple(projectSetAction(project, at + 8000uL), SigningPurpose.PROJECT, "project_set"),
+            Triple(hostEncKeyAction("host-a", 1uL, encKeyOf(ek["enc_key"]), ek["enc_sig"].s(), false, at + 9000uL), SigningPurpose.HOST_ENC_KEY, "host_enc_key"),
+            Triple(projectRemoveAction(project.id, at + 10000uL), SigningPurpose.PROJECT, "project_remove"))
         for ((action, purpose, name) in steps) {
             eq(log.checkChange(action, at), null, name)
             val body = log.draftEntry("dev-mac", at, action)
@@ -1241,10 +1476,18 @@ fun main(args: Array<String>) {
             eq(sent.label, "atem-membership-entry-v1", name)
             eq(p.replyStored(log, now) is PublishOutcome.Committed, true, name)
             p.destroy()
+            if (name == "project_set") {
+                // The two hosts are in one live project whose messaging is on.
+                eq(log.mayMessage("host-a", "host-b"), true, name)
+                eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie-2", name)
+            }
         }
-        eq(log.head().seq, 12uL)
+        eq(log.head().seq, 10uL)
+        // The project is gone for good; host-a has its key.
         eq(log.projects().isEmpty(), true)
-        eq(log.hostSenderState("host-b"), HostSenderStateInfo.Authorized(10uL))
+        eq(log.projectRemoved(project.id), true)
+        eq(log.mayMessage("host-a", "host-b"), false)
+        eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie")
         val keysOf = log.hostEncKey("host-a")!!
         eq(keysOf.current.encKid, encKid(encKeyOf(ek["enc_key"])))
         eq(keysOf.previous, null)
@@ -1266,30 +1509,30 @@ fun main(args: Array<String>) {
     val ctlRecords = ctl["records"].arr()
     val ctlByLabel = ctlRecords.associateBy { it["label"].s() }
     val controlFields = setOf("type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key",
-        "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about")
-    // The typed body of a record's body JSON (null: a field the body doesn't have).
+        "signer", "action", "interrupt_running", "record_id", "issued_at", "about")
+    // The typed body of a record's body JSON (null for a body it can't
+    // express: a field the body doesn't have, or one it requires missing).
     fun controlBodyOf(b: Any?): ControlRecordBody? {
         val o = b.obj()
         if (!controlFields.containsAll(o.keys)) return null
         return ControlRecordBody(
             accountId = o["account_id"].s(),
             genesisHash = o["genesis_hash"].s(),
-            origin = o["origin"] as String?,
-            feedId = o["feed_id"] as String?,
+            origin = o["origin"] as? String ?: return null,
+            feedId = o["feed_id"] as? String ?: return null,
             principal = o["principal"].s(),
-            principalKey = o["principal_key"] as String?,
+            principalKey = o["principal_key"] as? String ?: return null,
             signer = o["signer"].s(),
             action = o["action"].s(),
             interruptRunning = o["interrupt_running"] as Boolean?,
-            revokeSeq = (o["revoke_seq"] as Long?)?.toULong(),
             recordId = o["record_id"].s(),
             issuedAt = o["issued_at"].l().toULong(),
-            integrationId = o["about"].obj()["integration_id"] as String?,
+            integrationId = o["about"].obj()["integration_id"] as? String ?: return null,
             by = o["about"]["by"].s())
     }
-    // A test key by name: a member's auth key, or a host's host_key.
+    // A test key by name: a member's auth key.
     fun testKeyOf(name: String): Triple<KeyAlg, ByteArray, ByteArray> {
-        val k = keys[name].obj()["auth"] ?: keys[name]["host_key"]
+        val k = keys[name]["auth"]
         val alg = if (k["alg"].s() == "p256") KeyAlg.P256 else KeyAlg.ED25519
         return Triple(alg, unhex(k["pub_hex"].s()), unhex(k["secret_hex"].s()))
     }
@@ -1339,11 +1582,14 @@ fun main(args: Array<String>) {
     }
     check("control records: the builders reproduce every record; a body the parse refuses is refused") {
         var built = 0
+        val unbuilt = ArrayList<String>()
         for (r in ctlRecords) {
             val label = r["label"].s()
             val body = controlBodyOf(r["record"]["body"])
             if (body == null) {
-                eq(r["parse_error"], "unknown_field", label)
+                // An unknown field, or no feed or integration.
+                check(r.obj()["parse_error"] in setOf<Any?>("unknown_field", "malformed")) { "$label: ${r.obj()["parse_error"]}" }
+                unbuilt.add(label)
                 continue
             }
             val (alg, pub, secret) = testKeyOf(r["signed_with"].s())
@@ -1367,6 +1613,7 @@ fun main(args: Array<String>) {
             built++
         }
         check(built >= 44) { "$built built" }
+        eq(unbuilt, listOf("P3_no_feed", "P4_unknown_field", "P6_no_integration_id"))
     }
     fun controlActionOf(a: ControlHostAction): Map<String, Any?> = when (a) {
         is ControlHostAction.Revoke -> mapOf("type" to "revoke", "principal" to a.principal)
@@ -1411,7 +1658,7 @@ fun main(args: Array<String>) {
                 val r = ctlByLabel.getValue(step["record"].s())
                 val principal = r["record"]["body"]["principal"].s()
                 val record = Json.write(r["record"])
-                val t = state.apply(record, logAfter(strs(step["chain"])), ctlPos(step.obj()["pos"]), step["host_applied_seq"].l().toULong())
+                val t = state.apply(record, logAfter(strs(step["chain"])), ctlPos(step.obj()["pos"]))
                 eq(controlAppliedOf(t.applied), step["expect"].obj(), "$label step ${i + 1}")
                 eq(controlStandingOf(t.next.standing(principal)), step["standing"].obj(), "$label step ${i + 1} standing")
                 val changed = state.part(principal) != t.next.part(principal)
@@ -1430,31 +1677,34 @@ fun main(args: Array<String>) {
         throwsCode("malformed") { ControlStateHandle.fromJson(logL(), "[") }
     }
     check("control records: a state's parts per principal load in any order, only as written") {
+        // Q17 holds two services' parts.
         val q = ctl["sequences"].arr().first { it["label"].s() == "Q17_record_ids_per_principal" }
         val state = ControlStateHandle.fromJson(logL(), canonicalJson(Json.write(q["state"])))
         val parts = controlPartsOf(state)
-        eq(parts.map { it.principal }, listOf("host:host-a", "service:svc-discord"))
+        eq(parts.map { it.principal }, listOf("service:svc-discord", "service:svc-other"))
         for (part in parts) eq(part.partJson, canonicalJson(Json.write(q["state"]["principals"][part.principal])), part.principal)
         eq(controlStateFromParts(logL(), parts.reversed()).state.toJson(), state.toJson(), "any order")
         eq(controlStateFromParts(logL(), emptyList()).state.toJson(), ControlStateHandle(logL()).toJson(), "none")
-        eq(state.part("service:svc-other"), null)
-        eq(controlStandingOf(state.standing("member:dev-mac")), mapOf("held" to false, "interrupted" to emptyList<String>()))
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(parts[1], parts[1])) }
+        eq(state.part("service:svc-none"), null)
+        eq(controlStandingOf(state.standing("member:dev-mac")), mapOf("held" to false, "interrupted" to false))
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(parts[0], parts[0])) }
         throwsCode("malformed") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-discord", "{"))) }
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-discord", parts[0].partJson))) }
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("svc-discord", parts[1].partJson))) }
+        // A key that names no service.
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("host:host-a", parts[0].partJson))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("member:dev-mac", parts[0].partJson))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("svc-discord", parts[0].partJson))) }
         // A part whose device list can't be read might be this list's: it fails.
-        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("host:host-a", parts[0].partJson.replace(ctl["genesis_hash"].s(), "zz")))) }
+        throwsCode("stored_invalid") { controlStateFromParts(logL(), listOf(ControlStatePart("service:svc-other", parts[1].partJson.replace(ctl["genesis_hash"].s(), "zz")))) }
         // Each part names its device list: another list's (an earlier pairing's
         // leftovers) is skipped and reported for deletion, this list's loads.
-        val otherAccount = ControlStatePart("service:svc-discord", parts[1].partJson.replace("\"acct-test-1\"", "\"acct-other\""))
-        val otherGenesis = ControlStatePart("host:host-a", parts[0].partJson.replace(ctl["genesis_hash"].s(), "11".repeat(32)))
-        val mixed = controlStateFromParts(logL(), listOf(otherGenesis, parts[1]))
-        eq(mixed.foreign, listOf("host:host-a"))
+        val otherAccount = ControlStatePart("service:svc-discord", parts[0].partJson.replace("\"acct-test-1\"", "\"acct-other\""))
+        val otherGenesis = ControlStatePart("service:svc-other", parts[1].partJson.replace(ctl["genesis_hash"].s(), "11".repeat(32)))
+        val mixed = controlStateFromParts(logL(), listOf(otherGenesis, parts[0]))
+        eq(mixed.foreign, listOf("service:svc-other"))
         eq(mixed.state.principals(), listOf("service:svc-discord"))
-        eq(mixed.state.part("service:svc-discord"), parts[1].partJson)
+        eq(mixed.state.part("service:svc-discord"), parts[0].partJson)
         val foreign = controlStateFromParts(logL(), listOf(otherAccount, otherGenesis))
-        eq(foreign.foreign, listOf("host:host-a", "service:svc-discord"))
+        eq(foreign.foreign, listOf("service:svc-discord", "service:svc-other"))
         eq(foreign.state.toJson(), ControlStateHandle(logL()).toJson())
     }
     check("control records: a failed commit loses no effect (apply leaves its handle as it was)") {
@@ -1463,15 +1713,15 @@ fun main(args: Array<String>) {
         val record = Json.write(ctlByLabel.getValue("S5_revoke_interrupt")["record"])
         val a = ctl["stations"]["A"]
         val pos = ControlFeedPos(a["origin"].s(), a["feed_id"].s(), 1uL)
-        val first = state.apply(record, logL(), pos, 6uL)
+        val first = state.apply(record, logL(), pos)
         eq(first.applied.actions.size, 2)
         // The caller's transaction failed: apply again to the handle it kept.
         eq(state.toJson(), before)
-        val again = state.apply(record, logL(), pos, 6uL)
+        val again = state.apply(record, logL(), pos)
         eq(again.applied, first.applied, "the same results and actions")
         eq(again.next.toJson(), first.next.toJson())
         // Committed: the next state goes on, and the record is a duplicate.
-        eq(again.next.apply(record, logL(), pos, 6uL).applied.result, ControlResultKind.DUPLICATE)
+        eq(again.next.apply(record, logL(), pos).applied.result, ControlResultKind.DUPLICATE)
     }
     check("control records: a Station's service key signs with no confirmation, a native manager's asks a fresh one") {
         val station = JdkKeys()
@@ -1483,7 +1733,7 @@ fun main(args: Array<String>) {
             Triple("S1_cover", "svc-discord/auth", SigningPurpose.SERVICE_CONTROL),
             Triple("S4_revoke", "svc-discord/auth", SigningPurpose.SERVICE_CONTROL),
             Triple("M1_revoke", "dev-mac/auth", SigningPurpose.CONTROL_RECORD),
-            Triple("H1_interrupt_7", "dev-mac/auth", SigningPurpose.CONTROL_RECORD))) {
+            Triple("M2_interrupt", "dev-mac/auth", SigningPurpose.CONTROL_RECORD))) {
             val r = ctlByLabel.getValue(label)
             val made = buildControlRecord(station, keyId, controlBodyOf(r["record"]["body"])!!)
             val sent = station.requests.last()
@@ -1690,7 +1940,6 @@ fun main(args: Array<String>) {
             a.recordId?.let { v["record_id"] = it }
             a.reason?.let { v["reason"] = it }
             a.effect?.let { v["effect"] = it }
-            a.revokeSeq?.let { v["revoke_seq"] = it.toLong() }
         }
     }
     fun snapshotRun(c: Any?, origin: String = c["origin"].s(), candidate: String = c["candidate_feed_id"].s(),
@@ -1755,7 +2004,7 @@ fun main(args: Array<String>) {
                 verdicts++
             }
         }
-        check(verdicts >= 100) { "$verdicts verdicts" }
+        check(verdicts >= 84) { "$verdicts verdicts" }
     }
     check("resigned copy: every case through checkResignedCopy") {
         eq(resignedCopyCodes(), strs(rcopy["codes"]), "codes")
@@ -1772,7 +2021,7 @@ fun main(args: Array<String>) {
             }
             val v = judge()
             val out = linkedMapOf<String, Any?>("original_record_id" to v.originalRecordId, "copy_record_id" to v.copyRecordId,
-                "signer" to v.signer, "principal" to v.principal, "action" to v.action).also { o -> v.feed?.let { o["feed"] = it } }
+                "signer" to v.signer, "principal" to v.principal, "action" to v.action, "feed" to v.feed)
             eq(canon(out), canon(expect), c["label"].s())
         }
         eq(codes.toList(), strs(rcopy["codes"]).sorted(), "every code")
@@ -1995,14 +2244,7 @@ fun main(args: Array<String>) {
                         "account_id" to ack.accountId, "cursor" to ack.cursor.toLong(), "feed_id" to ack.feedId,
                         "genesis_hash" to ack.genesisHash, "host_id" to ack.hostId,
                         "host_trust_gen" to ack.hostTrustGen.toLong(), "origin" to ack.origin,
-                        "results" to ack.results.map { r ->
-                            when (r) {
-                                is RelayAckResult.Record -> mapOf("effects" to effectsOf(r.effects), "record_id" to r.recordId)
-                                is RelayAckResult.Entry -> mapOf(
-                                    "applied_seq" to r.appliedSeq.toLong(), "effects" to effectsOf(r.effects),
-                                    "entry" to mapOf("entry_hash" to r.entryHash, "seq" to r.seq.toLong()))
-                            }
-                        })
+                        "results" to ack.results.map { r -> mapOf("effects" to effectsOf(r.effects), "record_id" to r.recordId) })
                     eq(decoded, f.obj(), "$name decoded")
                 }
                 "membership_fetch" -> {
@@ -2190,7 +2432,7 @@ fun main(args: Array<String>) {
             built++
         }
         check(built >= 20) { "$built built" }
-        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil")
+        val b = listOf("M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project")
         val toB = MailRecipientData("host-b", 1uL, listOf(MailKeyData("host-b-enc-1", encKid(encKey("host-b-enc-1")))), listOf(encKid(encKey("host-b-enc-1"))))
         val req = mailObject.getValue("request")
         val plain = req["sealed"]["plaintext"].s()
@@ -3432,7 +3674,7 @@ fun main(args: Array<String>) {
         eq(credScopeHmac(credIndex, null), credScope("global"))
         eq(credScopeHmac(credIndex, cred["inputs"]["project_key"].s()), credScope("project"))
         for (c in cred["remotes"]["same_scope"].arr()) {
-            eq(credScopeHmac(credIndex, projectKeyOfRemote(c["remote"].s())), c["scope_hmac"].s(), c["remote"].s())
+            eq(credScopeHmac(credIndex, repoKeyOfRemote(c["remote"].s())), c["scope_hmac"].s(), c["remote"].s())
         }
         eq(credCode { credScopeHmac(credIndex, cred["remotes"]["label_is_never_hashed"]["label"].s()) }.first, "malformed")
         for (k in cred["remotes"]["no_scope"].arr()) eq(credCode { credScopeHmac(credIndex, k.s()) }.first, "malformed")
