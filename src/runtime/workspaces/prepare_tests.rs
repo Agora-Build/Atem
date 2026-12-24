@@ -738,8 +738,13 @@ fn a_given_up_preparation_holds_its_repos_queue_until_it_ends() {
     while alive(&pid) {
         assert!(Instant::now() < deadline);
         ended.extend(preparing.pass());
-        assert_eq!(preparing.counts(), (1, 1), "a's queue held, b waits");
-        waited += 1;
+        let counts = preparing.counts();
+        // Judged only while the transport still runs after the read: a's
+        // thread can't have ended before it.
+        if alive(&pid) {
+            assert_eq!(counts, (1, 1), "a's queue held, b waits");
+            waited += 1;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(waited > 0, "b waited for a's thread");

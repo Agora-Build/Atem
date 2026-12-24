@@ -57,13 +57,6 @@ impl Agent {
         [Agent::Claude, Agent::Codex]
     }
 
-    pub fn name(&self) -> &'static str {
-        match self {
-            Agent::Claude => "claude",
-            Agent::Codex => "codex",
-        }
-    }
-
     pub fn discover(&self, ctx: &Ctx) -> bool {
         match self {
             Agent::Claude => ctx.home.join(".claude").is_dir(),
@@ -522,7 +515,7 @@ mod tests {
         let skills = vec![sk(Scope::Project, unnamed, "ship", 1, "# ship"), sk(Scope::Global, unnamed, "lint", 1, "# lint")];
         for agent in Agent::all() {
             apply_memory(agent, &ctx, &mems);
-            assert!(apply_skills(agent, &ctx, &skills).is_empty(), "{}", agent.name());
+            assert!(apply_skills(agent, &ctx, &skills).is_empty(), "{agent:?}");
         }
         let repo = ctx.repo.as_ref().unwrap();
         let text = [ctx.home.join(".claude/CLAUDE.md"), ctx.home.join(".codex/AGENTS.md"), repo.root.join("CLAUDE.local.md"), repo.root.join("AGENTS.md")]

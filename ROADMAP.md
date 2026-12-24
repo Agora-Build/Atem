@@ -56,4 +56,4 @@ Recent notable additions (see [releases](https://github.com/Agora-Build/Atem/rel
 - MCP server support in `convo.toml` — agents can call tools from MCP servers
 - `atem serv files` — serve a directory/file over HTTPS, with Markdown rendering
 - ConvoAI MLLM pipeline (OpenAI Realtime, Gemini Live) end-to-end
-- `atem config convo` wizard — interactive ConvoAI agent configuration
+- `atem serv convo --setup` wizard — interactive ConvoAI agent configuration

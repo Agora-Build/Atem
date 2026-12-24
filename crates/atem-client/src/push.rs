@@ -86,6 +86,23 @@
 //! one answers over the host's channel (`key_get`, `key_put`,
 //! [`crate::session::keys`]): there is no Station grant store.
 //!
+//! A sixth kind, **`astation_message`** (designs/messages-and-tasks.md
+//! §4.3), tells every native member holding `manage` at the host's
+//! committed head that an agent sent a message to the people in Astation:
+//! [`astation_message_hint`] builds one per recipient
+//! ([`astation_message_recipients`]), the message's id, its sending session
+//! and the start of its text sealed to that member's `enc_key`
+//! ([`AstationMessagePlain`]); [`AstationMessageHint::verify`] and
+//! [`AstationMessageHint::open`] read it. It is built and carried as a
+//! `task_status` hint is: the same body with one fresh `hint_id` for the
+//! message (the same in every recipient's hint), this kind in its seal's
+//! `info`, the same window, resends and acknowledgment
+//! ([`Identity::AstationMessage`]). One hint goes per message and
+//! recipient, none for a later change, so nothing dominates it: a book
+//! holds one per `hint_id` and device, and another for that pair is a
+//! duplicate. The other verifiers refuse it `malformed`, and its verifier
+//! theirs.
+//!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
 //! `recipient.device_id` for a hint and `device_id` for a seen; every match,
@@ -144,6 +161,8 @@ pub const TASK_KIND: &str = "task_status";
 /// The `kind` of the `key_needed` hint, open and resolved (and of their ack
 /// entries).
 pub const KEY_KIND: &str = "key_needed";
+/// The `kind` of the `astation_message` hint (and of its ack entry).
+pub const ASTATION_MESSAGE_KIND: &str = "astation_message";
 /// A `task_status` hint's sealed `detail` is at most this long: an alert's
 /// reason's bound, so the hint stays a small push payload. The host cuts a
 /// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
@@ -529,6 +548,13 @@ pub enum Identity {
     KeyResolved {
         key: KeyNeedKey,
     },
+    /// An `astation_message` hint: its message's `hint_id` (the body a
+    /// task hint has, so the same key), its `created_at` and its device.
+    AstationMessage {
+        key: TaskHintKey,
+        created_at: u64,
+        device_id: String,
+    },
 }
 
 impl Identity {
@@ -544,7 +570,8 @@ impl Identity {
             | Identity::UnlockResolved { .. }
             | Identity::Task { .. }
             | Identity::KeyOpen { .. }
-            | Identity::KeyResolved { .. } => None,
+            | Identity::KeyResolved { .. }
+            | Identity::AstationMessage { .. } => None,
         }
     }
 
@@ -629,6 +656,16 @@ impl Identity {
                 key.fields(&mut o);
                 o.insert("state".into(), json!("resolved"));
             }
+            Identity::AstationMessage {
+                key,
+                created_at,
+                device_id,
+            } => {
+                o.insert("kind".into(), json!(ASTATION_MESSAGE_KIND));
+                key.fields(&mut o);
+                o.insert("created_at".into(), json!(created_at));
+                o.insert("device_id".into(), json!(device_id));
+            }
         }
         Value::Object(o)
     }
@@ -702,6 +739,23 @@ impl Identity {
                 return Err(Error::Malformed("unknown field in an ack"));
             }
             return Ok(Identity::Task {
+                key: TaskHintKey::read(o)?,
+                created_at: o
+                    .get("created_at")
+                    .and_then(Value::as_u64)
+                    .filter(|t| *t <= crate::canonical::MAX_SAFE_INTEGER)
+                    .ok_or(Error::Malformed("created_at"))?,
+                device_id: device()?,
+            });
+        }
+        // An `astation_message` hint's ack: a task hint's, with its own
+        // kind (designs/messages-and-tasks.md §4.3, "the same
+        // acknowledgment").
+        if o.get("kind").and_then(Value::as_str) == Some(ASTATION_MESSAGE_KIND) {
+            if o.len() != 8 {
+                return Err(Error::Malformed("unknown field in an ack"));
+            }
+            return Ok(Identity::AstationMessage {
                 key: TaskHintKey::read(o)?,
                 created_at: o
                     .get("created_at")
@@ -2406,6 +2460,17 @@ pub fn task_hint_detail(detail: &str) -> String {
     out
 }
 
+/// The rule a `task_status` hint's `detail` reads under: at most
+/// [`MAX_TASK_DETAIL_BYTES`] with no control (Cc) or format (Cf) character,
+/// empty allowed. An item's reason (designs/messages-and-tasks.md §6) and an
+/// `astation_message` hint's `text` read under it too.
+pub fn task_detail_ok(detail: &str) -> bool {
+    detail.len() <= MAX_TASK_DETAIL_BYTES
+        && !detail
+            .chars()
+            .any(|c| c.is_control() || crate::session::framing::is_format(c))
+}
+
 impl TaskPlain {
     fn check(&self) -> Result<()> {
         if !is_uuid_v4(&self.task_id) {
@@ -2414,12 +2479,7 @@ impl TaskPlain {
         if self.state == crate::session::host_work::WorkState::OutcomeUnknown {
             return Err(Error::Malformed("state"));
         }
-        if self.detail.len() > MAX_TASK_DETAIL_BYTES
-            || self
-                .detail
-                .chars()
-                .any(|c| c.is_control() || crate::session::framing::is_format(c))
-        {
+        if !task_detail_ok(&self.detail) {
             return Err(Error::Malformed("detail"));
         }
         Ok(())
@@ -3255,6 +3315,373 @@ fn key_identity(key: &KeyNeedKey, state: &KeyHintState) -> Identity {
     }
 }
 
+// --------------------------------------------- the astation_message hint
+
+/// An `astation_message` hint's sealed `text` is at most this long: the
+/// hint detail's bound.
+pub const MAX_ASTATION_TEXT_BYTES: usize = MAX_TASK_DETAIL_BYTES;
+
+/// The sealed plaintext of an `astation_message` hint:
+/// `jcs({"from_session"?:…, "message_id":…, "text":…})`
+/// (designs/messages-and-tasks.md §4.3): the message's id (a UUID v4), the
+/// sending session's id when a session sent it (none from the owner's
+/// terminal), and the start of the message's text under the hint detail's
+/// rules ([`task_detail_ok`]: at most 256 bytes with no control or format
+/// character, empty allowed). The host cuts the text with
+/// [`task_hint_detail`]; `message_query` reads it whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstationMessagePlain {
+    pub message_id: String,
+    pub from_session: Option<String>,
+    pub text: String,
+}
+
+impl AstationMessagePlain {
+    fn check(&self) -> Result<()> {
+        if !is_uuid_v4(&self.message_id) {
+            return Err(Error::Malformed("message_id"));
+        }
+        if self
+            .from_session
+            .as_deref()
+            .is_some_and(|s| !crate::session::wire::is_session_id(s))
+        {
+            return Err(Error::Malformed("from_session"));
+        }
+        if !task_detail_ok(&self.text) {
+            return Err(Error::Malformed("text"));
+        }
+        Ok(())
+    }
+
+    fn bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.check()?;
+        let mut o = json!({"message_id": self.message_id, "text": self.text});
+        if let Some(session) = &self.from_session {
+            o["from_session"] = json!(session);
+        }
+        Ok(Zeroizing::new(jcs(&o)?.into_bytes()))
+    }
+
+    /// Exactly the canonical fields (anything else refused).
+    fn parse(plain: &[u8]) -> Result<AstationMessagePlain> {
+        let value =
+            crate::canonical::parse_strict(plain, 4096, crate::canonical::Numbers::IntegersOnly)?;
+        let o = value.as_object().ok_or(Error::Malformed("plaintext"))?;
+        let field = |k: &'static str| -> Result<String> {
+            o.get(k)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(Error::Malformed(k))
+        };
+        let from_session = match o.contains_key("from_session") {
+            true => Some(field("from_session")?),
+            false => None,
+        };
+        if o.len() != 2 + usize::from(from_session.is_some()) {
+            return Err(Error::Malformed("plaintext fields"));
+        }
+        let parsed = AstationMessagePlain {
+            message_id: field("message_id")?,
+            from_session,
+            text: field("text")?,
+        };
+        if *parsed.bytes()? != plain {
+            return Err(Error::Malformed("plaintext not canonical"));
+        }
+        Ok(parsed)
+    }
+}
+
+/// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
+/// u64(host_trust_gen), "astation_message", hint_id, u64(created_at),
+/// u64(expires_at), device_id, enc_kid])`: a task hint's layout with this
+/// kind, so neither's sealed part opens as the other's.
+pub fn astation_message_seal_info(
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_kid: &str,
+) -> Result<Vec<u8>> {
+    let genesis = Hash32::from_hex(&key.genesis_hash)?;
+    Ok(enc(&[
+        domain::PUSH_SEAL.as_bytes(),
+        key.account_id.as_bytes(),
+        genesis.as_bytes(),
+        key.host_id.as_bytes(),
+        &u64_field(key.host_trust_gen),
+        ASTATION_MESSAGE_KIND.as_bytes(),
+        key.hint_id.as_bytes(),
+        &u64_field(created_at),
+        &u64_field(expires_at),
+        device_id.as_bytes(),
+        enc_kid.as_bytes(),
+    ]))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_astation_message(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    kid: &str,
+    sealed: Sealed,
+) -> Result<SignedObject> {
+    let mut o = Map::new();
+    o.insert("type".into(), json!("atem-push-hint"));
+    o.insert("v".into(), json!(1));
+    o.insert("kind".into(), json!(ASTATION_MESSAGE_KIND));
+    key.fields(&mut o);
+    o.insert("created_at".into(), json!(created_at));
+    o.insert("expires_at".into(), json!(expires_at));
+    o.insert(
+        "recipient".into(),
+        json!({"device_id": device_id, "enc_kid": kid}),
+    );
+    o.insert("sealed_hash".into(), json!(sealed.hash().to_hex()));
+    Ok(
+        SignedObject::sign(provider, host_key, Value::Object(o))?.with_sealed(SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        }),
+    )
+}
+
+/// The host signs one `astation_message` hint for the recipient
+/// `device_id`, the message's id, sending session and text sealed to its
+/// `enc_key` (with `host_channel_key` behind `provider`). `key` carries the
+/// fresh `hint_id` the host drew for the message, never the message id,
+/// which stays sealed. The window is a task hint's: the host's exactly 15
+/// minutes ([`MAX_HINT_LIFETIME_MS`]), the verifiers take any of at most
+/// that.
+#[allow(clippy::too_many_arguments)]
+pub fn astation_message_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &AstationMessagePlain,
+) -> Result<SignedObject> {
+    task_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = astation_message_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal(recipient, &info, b"", &plain.bytes()?)?;
+    sign_astation_message(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// `astation_message_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)`
+/// (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[allow(clippy::too_many_arguments)]
+pub fn astation_message_hint_with_ikm(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    plain: &AstationMessagePlain,
+    ikm_e: &[u8; 32],
+) -> Result<SignedObject> {
+    task_check(key, created_at, expires_at)?;
+    let kid = enc_kid(enc_key)?;
+    let info = astation_message_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = hpke::seal_with_ikm(recipient, &info, b"", &plain.bytes()?, ikm_e)?;
+    sign_astation_message(
+        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
+    )
+}
+
+/// Where a message's `astation_message` hints go: every native member in
+/// effect holding `manage` at `log`'s head, with its `enc_key`.
+pub fn astation_message_recipients(log: &Membership) -> Vec<(String, PublicKey)> {
+    log.members()
+        .into_iter()
+        .filter_map(|id| {
+            let state = log.member(id)?;
+            match &state.member.kind {
+                MemberKind::Native { enc_key, roles }
+                    if state.status == MemberStatus::Active && roles.contains(&Role::Manage) =>
+                {
+                    Some((id.to_owned(), enc_key.clone()))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// A verified `astation_message` hint. Its fields are private: only
+/// [`AstationMessageHint::verify`] makes one, so a hint can only be opened
+/// (its decryption `info` built from its fields) after its signature
+/// verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstationMessageHint {
+    object: SignedObject,
+    key: TaskHintKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: String,
+    enc_kid: String,
+    sealed_hash: Hash32,
+}
+
+impl AstationMessageHint {
+    pub fn object(&self) -> &SignedObject {
+        &self.object
+    }
+    pub fn key(&self) -> &TaskHintKey {
+        &self.key
+    }
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    /// The recipient device.
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+    pub fn enc_kid(&self) -> &str {
+        &self.enc_kid
+    }
+    pub fn sealed_hash(&self) -> &Hash32 {
+        &self.sealed_hash
+    }
+
+    /// §R9.9's verification, as for a task's hint and in the same order:
+    /// exact fields (a task hint's twelve; another `kind`: `malformed`),
+    /// signature by the host's newest key, binding, `expires_at >
+    /// created_at` and ≤ 15 min, skew (the verifier's rule), staleness; the
+    /// sealed part is checked by [`HintBook::offer_astation_message`] after
+    /// the duplicate check, and by [`AstationMessageHint::open`].
+    pub fn verify(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<AstationMessageHint, Refusal> {
+        Self::verify_reporting(object, log, now_ms, verifier).map_err(|(r, _)| r)
+    }
+
+    /// [`AstationMessageHint::verify`], also naming the hint's identity in
+    /// a refusal once its signature verified (binding, times, skew,
+    /// staleness): the relay acknowledges every hint it can identify.
+    pub fn verify_reporting(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<AstationMessageHint, Reported> {
+        let unidentified = |r: Refusal| (r, None);
+        if object.body_type() != "atem-push-hint" {
+            return Err(unidentified(Refusal::Malformed("type")));
+        }
+        let o = object
+            .body()
+            .as_object()
+            .ok_or(unidentified(Refusal::Malformed("body")))?;
+        if o.get("kind").and_then(Value::as_str) != Some(ASTATION_MESSAGE_KIND) {
+            return Err(unidentified(Refusal::Malformed("kind")));
+        }
+        if o.len() != TASK_FIELDS.len() || !o.keys().all(|k| TASK_FIELDS.contains(&k.as_str())) {
+            return Err(unidentified(Refusal::Malformed("fields")));
+        }
+        let key = TaskHintKey::read(o).map_err(|_| unidentified(Refusal::Malformed("identity")))?;
+        let created_at = u64_of(o, "created_at").map_err(unidentified)?;
+        let expires_at = u64_of(o, "expires_at").map_err(unidentified)?;
+        let (device_id, enc_kid, sealed_hash) = open_recipient(o).map_err(unidentified)?;
+        let identity = Identity::AstationMessage {
+            key: key.clone(),
+            created_at,
+            device_id: device_id.clone(),
+        };
+        check_binding(
+            object,
+            (
+                &key.account_id,
+                &key.genesis_hash,
+                &key.host_id,
+                key.host_trust_gen,
+            ),
+            log,
+        )
+        .map_err(|(r, signed)| (r, signed.then(|| Box::new(identity.clone()))))?;
+        check_times(created_at, expires_at, now_ms, verifier, true)
+            .map_err(|r| (r, Some(Box::new(identity.clone()))))?;
+        Ok(AstationMessageHint {
+            object: object.clone(),
+            key,
+            created_at,
+            expires_at,
+            device_id,
+            enc_kid,
+            sealed_hash,
+        })
+    }
+
+    /// The hint carries its sealed part, the one `sealed_hash` names.
+    pub fn check_sealed(&self) -> std::result::Result<(), Refusal> {
+        match self.object.sealed() {
+            Some(sealed) if Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == self.sealed_hash => {
+                Ok(())
+            }
+            _ => Err(Refusal::BadSealed),
+        }
+    }
+
+    pub fn identity(&self) -> Identity {
+        Identity::AstationMessage {
+            key: self.key.clone(),
+            created_at: self.created_at,
+            device_id: self.device_id.clone(),
+        }
+    }
+
+    /// The recipient opens its sealed part with its `enc_key` behind
+    /// `provider` (`enc_key_id`), as `device_id`: the message's id, its
+    /// sending session and the start of its text. A hint for another device
+    /// or another `enc_key` (its `enc_kid`) is refused before opening.
+    pub fn open(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &KeyId,
+        device_id: &str,
+    ) -> Result<AstationMessagePlain> {
+        if self.device_id != device_id {
+            return Err(Error::Malformed("not this device's hint"));
+        }
+        let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
+        if !crate::encoding::ct_eq(ours.as_bytes(), self.enc_kid.as_bytes()) {
+            return Err(Error::Malformed("not this enc_key's hint"));
+        }
+        self.check_sealed().map_err(|_| Error::OpenFailed)?;
+        let sealed = self.object.sealed().ok_or(Error::OpenFailed)?;
+        let info = astation_message_seal_info(
+            &self.key,
+            self.created_at,
+            self.expires_at,
+            device_id,
+            &self.enc_kid,
+        )?;
+        let plain = provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, &info, b"")?;
+        AstationMessagePlain::parse(&plain)
+    }
+}
+
 // ------------------------------------------------------------- the book
 
 /// What happened to a hint offered to a [`HintBook`].
@@ -3287,6 +3714,9 @@ pub struct HintBook {
     /// The accepted `key_needed` hints, open and resolved.
     keys: BTreeMap<Identity, KeyHint>,
     keys_resolved: BTreeSet<KeyNeedKey>,
+    /// The accepted `astation_message` hints, one per `hint_id` and device:
+    /// nothing resolves or replaces one.
+    astation_messages: BTreeMap<(TaskHintKey, String), AstationMessageHint>,
 }
 
 impl HintBook {
@@ -3489,6 +3919,36 @@ impl HintBook {
             .is_some_and(|latest| *latest > hint.created_at)
     }
 
+    /// Offers a verified `astation_message` hint. The book holds one per
+    /// `hint_id` and device: the same bytes again are idempotent, any other
+    /// hint for that pair, one with another `created_at` included, is
+    /// [`Refusal::Duplicate`] (the first stays); a new one must carry its
+    /// sealed part ([`AstationMessageHint::check_sealed`]).
+    pub fn offer_astation_message(
+        &mut self,
+        hint: AstationMessageHint,
+    ) -> std::result::Result<Accepted, Refusal> {
+        let pair = (hint.key.clone(), hint.device_id.clone());
+        if let Some(stored) = self.astation_messages.get(&pair) {
+            return if stored.object == hint.object {
+                Ok(Accepted::Idempotent)
+            } else {
+                Err(Refusal::Duplicate)
+            };
+        }
+        hint.check_sealed()?;
+        self.astation_messages.insert(pair, hint);
+        Ok(Accepted::Accepted)
+    }
+
+    /// The accepted `astation_message` hint with exactly these bytes, if
+    /// any.
+    pub fn stored_astation_message(&self, object: &SignedObject) -> Option<&AstationMessageHint> {
+        self.astation_messages
+            .values()
+            .find(|h| h.object == *object)
+    }
+
     pub fn is_resolved(&self, key: &ApprovalKey) -> bool {
         self.resolved.contains(key)
     }
@@ -3545,6 +4005,8 @@ impl HintBook {
                 device_id: device.clone(),
             })
         });
+        self.astation_messages
+            .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
     }
 }
 
@@ -3788,6 +4250,9 @@ pub struct RelayLedger {
     /// The `key_needed` hints' episodes, silent (no push of any kind),
     /// each forgotten 300 s after its latest `expires_at`.
     key_needs: BTreeMap<KeyNeedKey, KeyRelayState>,
+    /// The `astation_message` hints, by message and device, on a task
+    /// hint's schedule (collapse id: `hint_id`).
+    astation_messages: BTreeMap<(TaskHintKey, String), TaskRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -3839,6 +4304,9 @@ impl RelayLedger {
             };
             return (verdict, Some(stored.identity()));
         }
+        if let Some(stored) = self.book.stored_astation_message(object) {
+            return (Verdict::Idempotent, Some(stored.identity()));
+        }
         // An `unlock_requested`, `task_status` or `outcome_unknown` hint
         // carries a `kind`, which no approval hint has: each is verified as
         // its own kind, strictly (a kind none knows is the alert verifier's
@@ -3851,6 +4319,9 @@ impl RelayLedger {
         }
         if object.body().get("kind").and_then(Value::as_str) == Some(KEY_KIND) {
             return self.receive_key(object, log, now);
+        }
+        if object.body().get("kind").and_then(Value::as_str) == Some(ASTATION_MESSAGE_KIND) {
+            return self.receive_astation_message(object, log, now);
         }
         if object.body().get("kind").is_some() {
             return self.receive_alert(object, log, now);
@@ -4054,6 +4525,43 @@ impl RelayLedger {
         }
     }
 
+    /// An `astation_message` hint arrives: verified as the relay does
+    /// ([`Verifier::Relay`]: the skew bound, as for an open), offered to the
+    /// book (identical bytes idempotent, another hint for its `hint_id` and
+    /// device refused, a missing or mismatched sealed part refused) and
+    /// scheduled for its device as a task's hint is.
+    fn receive_astation_message(
+        &mut self,
+        object: &SignedObject,
+        log: &Membership,
+        now: u64,
+    ) -> (Verdict, Option<Identity>) {
+        let hint = match AstationMessageHint::verify_reporting(object, log, now, Verifier::Relay) {
+            Ok(h) => h,
+            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
+        };
+        let identity = hint.identity();
+        let message = (hint.key.clone(), hint.device_id.clone());
+        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
+        match self.book.offer_astation_message(hint) {
+            Err(r) => (Verdict::Refused(r), Some(identity)),
+            Ok(Accepted::Accepted) => {
+                // The first hint of a message to a device keeps its
+                // schedule: no later one replaces it.
+                self.astation_messages
+                    .entry(message)
+                    .or_insert(TaskRelayState {
+                        created_at,
+                        expires_at,
+                        accepted_at: now,
+                        sent: BTreeSet::new(),
+                    });
+                (Verdict::Accepted, Some(identity))
+            }
+            Ok(_) => (Verdict::Idempotent, Some(identity)),
+        }
+    }
+
     /// A seen arrives (`push_seen`).
     pub fn receive_seen(
         &mut self,
@@ -4212,8 +4720,13 @@ impl RelayLedger {
                 }
             }
         }
-        // `key_needed` is silent: nothing is pushed for it.
-        for ((key, d), t) in &mut self.tasks {
+        // `key_needed` is silent: nothing is pushed for it. An
+        // `astation_message` hint is pushed as a task's.
+        for ((key, d), t) in self
+            .tasks
+            .iter_mut()
+            .chain(self.astation_messages.iter_mut())
+        {
             for (stage, due) in stages(t.created_at, device(d)) {
                 if !stage.is_provider_push() || t.sent.contains(&stage) {
                     continue;
@@ -4262,7 +4775,8 @@ impl RelayLedger {
                         .min()
                 })
         });
-        let tasks = self.tasks.iter().filter_map(|((_, d), t)| {
+        let tasks = self.tasks.iter().chain(&self.astation_messages);
+        let tasks = tasks.filter_map(|((_, d), t)| {
             stages(t.created_at, device(d))
                 .into_iter()
                 .filter(|(s, due)| {
@@ -4802,6 +5316,29 @@ impl Outbox {
     /// what it replaces, as [`Outbox::on_ack`] takes); returns the
     /// `push_hint` message to send now.
     pub fn send_task_hints(&mut self, hints: &[TaskHint], now: u64) -> Value {
+        for h in hints {
+            self.order += 1;
+            self.pending.insert(
+                h.identity(),
+                Pending {
+                    object: h.object.clone(),
+                    next_at: now + RESEND_MS,
+                    live_until: h.expires_at + CLIENT_SKEW_MS,
+                    order: self.order,
+                },
+            );
+        }
+        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
+    }
+
+    /// Queues `astation_message` hints, resent like any hint until their
+    /// identity is acknowledged or `expires_at + 300 s` passes; returns the
+    /// `push_hint` message to send now.
+    pub fn send_astation_message_hints(
+        &mut self,
+        hints: &[AstationMessageHint],
+        now: u64,
+    ) -> Value {
         for h in hints {
             self.order += 1;
             self.pending.insert(

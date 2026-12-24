@@ -229,7 +229,7 @@ run_contains "atem serv --help"        ""                -- "$ATEM" serv --help
 run_contains "atem serv list --help"   ""                -- "$ATEM" serv list --help
 run_contains "atem login --help"       ""                -- "$ATEM" login --help
 run_contains "atem logout --help"      ""                -- "$ATEM" logout --help
-run_contains "atem pair --help"        "save"            -- "$ATEM" pair --help
+run_contains "atem pair --help"        "verify"          -- "$ATEM" pair --help
 run_contains "atem unpair --help"      ""                -- "$ATEM" unpair --help
 echo
 
@@ -533,9 +533,9 @@ run "assets/convo/VERSION has sha"                 -- bash -c "grep -q '^sha:' a
 
 # Missing config — the error message should point users at the wizard
 # command, not the obsolete "wizard coming soon" line.
-printf "  %s ... " "$(dim "atem serv convo missing-config error mentions \`atem config convo\`")"
+printf "  %s ... " "$(dim "atem serv convo missing-config error mentions \`atem serv convo --setup\`")"
 MISSING_OUT="$("$ATEM" serv convo --config /tmp/atem-does-not-exist-$$.toml --no-browser 2>&1 || true)"
-if echo "$MISSING_OUT" | grep -q "atem config convo"; then
+if echo "$MISSING_OUT" | grep -q "atem serv convo --setup"; then
     green "PASS"; echo
     PASS=$((PASS + 1))
 else
@@ -556,8 +556,8 @@ user_id = "1001"
 [advanced_features]
 enable_rtm = true
 EOF
-printf "  %s ... " "$(dim "atem config convo --validate rejects typo'd field")"
-VAL_OUT="$("$ATEM" config convo --validate --config "$TYPO_TOML" 2>&1 || true)"
+printf "  %s ... " "$(dim "atem serv convo --setup --validate rejects typo'd field")"
+VAL_OUT="$("$ATEM" serv convo --setup --validate --config "$TYPO_TOML" 2>&1 || true)"
 if echo "$VAL_OUT" | grep -q "unknown field" && echo "$VAL_OUT" | grep -q "hippa"; then
     green "PASS"; echo
     PASS=$((PASS + 1))
@@ -565,7 +565,7 @@ else
     red "FAIL"; echo
     echo "$VAL_OUT" | sed 's/^/      /'
     FAIL=$((FAIL + 1))
-    FAILED_NAMES+=("atem config convo --validate typo")
+    FAILED_NAMES+=("atem serv convo --setup --validate typo")
 fi
 rm -f "$TYPO_TOML"
 

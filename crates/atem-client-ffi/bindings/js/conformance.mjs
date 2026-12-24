@@ -2,12 +2,14 @@
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
 // result, routes result and workspace result vectors
-// (fixtures/host-work/requests-v1.json) and the session descriptor vectors
+// (fixtures/host-work/requests-v1.json), the item vectors
+// (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the unlock custody vectors
-// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) run through the WASM binding
+// (fixtures/custody/custody-v1.json), the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) and the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) run through the WASM binding
 // under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
@@ -2329,6 +2331,98 @@ check("task_status hints: refusals, a later hint dominating, refused facts and a
   eq(acks.map((a) => JSON.parse(a)), push.task_status_acks);
   for (const c of push.task_status_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
 });
+// The astation_message hints (designs/messages-and-tasks.md §4.3): an agent's
+// message to the people in Astation, one hint to each member device holding
+// manage; its own verifier and object, as an unlock's and a key need's.
+check("astation_message hints verify and open for their recipient only", () => {
+  eq(push.astation_message.length, 4);
+  push.astation_message.forEach((h, i) => {
+    const d = push.astation_message_details[i];
+    const hint = m.verifyAstationMessageHint(str(h), logL(), NOWP, "client");
+    eq(m.verifyAstationMessageHint(str(h), logL(), NOWP, "relay").json(), hint.json());
+    eq(hex(m.signedObjectInfo(str(h)).signingInput), d.signing_input_hex);
+    hint.checkSealed();
+    eq(hint.createdAt(), h.body.created_at);
+    eq(hint.expiresAt(), h.body.expires_at);
+    eq(hint.hint(), { accountId: h.body.account_id, genesisHash: h.body.genesis_hash, hostId: h.body.host_id, hostTrustGen: h.body.host_trust_gen, hintId: h.body.hint_id });
+    eq(hint.deviceId(), d.device_id);
+    eq(hint.encKid(), d.enc_kid);
+    eq(hint.sealedHash(), d.sealed_hash);
+    eq(JSON.parse(hint.ackJson()), push.astation_message_acks[i]);
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[d.device_id]));
+    const plain = hint.open(store, "enc", d.device_id);
+    eq({ message_id: plain.messageId, from_session: plain.fromSession ?? null, text: plain.text },
+      { message_id: d.facts.message_id, from_session: d.facts.from_session ?? null, text: d.facts.text });
+    const other = d.device_id === "dev-phone" ? "dev-mac" : "dev-phone";
+    throwsCode(() => hint.open(store, "enc", other), "malformed");
+  });
+});
+check("astation_message hints: refusals, sequences, refused facts, the other kinds and acks", () => {
+  const hints = push.astation_message;
+  eq(push.astation_message_invalid.length, 29);
+  for (const c of push.astation_message_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), c.now, field));
+      let got;
+      try {
+        got = book.offerAstationMessage(m.verifyAstationMessageHint(str(c.hint), logL(), c.now, field));
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  // Nothing dominates a message's hint: the same bytes again are
+  // idempotent, another hint for the same message and device a duplicate.
+  eq(push.astation_message_sequences.length, 6);
+  for (const seq of push.astation_message_sequences) {
+    const book = new m.PushHintBook();
+    const verdicts = seq.hints.map((i) => {
+      try {
+        return book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), NOWP, "relay"));
+      } catch (e) {
+        return e.code;
+      }
+    });
+    eq(verdicts, seq.verdicts, seq.name);
+  }
+  // Well signed and well sealed, but sealed facts the recipient refuses:
+  // verified and kept, refused at open.
+  eq(push.astation_message_invalid_facts.length, 11);
+  for (const c of push.astation_message_invalid_facts) {
+    for (const verifier of ["client", "relay"]) m.verifyAstationMessageHint(str(c.hint), logL(), NOWP, verifier);
+    const hint = m.verifyAstationMessageHint(str(c.hint), logL(), NOWP, "client");
+    hint.checkSealed();
+    const store = new m.SoftwareKeyStore();
+    store.insertX25519("enc", unhex(push.recipient_secrets[c.device_id]));
+    throwsCode(() => hint.open(store, "enc", c.device_id), c.code);
+  }
+  // Each kind's verifier refuses the other kinds' hints (approvals, alerts
+  // and task hints share verifyPushHint).
+  const verifiers = {
+    astation_message: m.verifyAstationMessageHint,
+    unlock: m.verifyUnlockHint,
+    key: m.verifyKeyHint,
+    approval: m.verifyPushHint,
+    alert: m.verifyPushHint,
+    task: m.verifyPushHint,
+  };
+  eq(push.astation_message_cross_kind.length, 11);
+  for (const c of push.astation_message_cross_kind) {
+    const hint = c.index === undefined ? push[c.from] : push[c.from][c.index];
+    for (const verifier of ["client", "relay"]) {
+      throwsCode(() => verifiers[c.verifier](str(hint), logL(), NOWP, verifier), c.code);
+    }
+  }
+  // The ack entries, and those of the kind that don't read.
+  const acks = hints.map((h) => m.verifyAstationMessageHint(str(h), logL(), NOWP, "client").ackJson());
+  eq(m.parsePushAck(m.pushAckMessage(acks)), acks);
+  eq(acks.map((a) => JSON.parse(a)), push.astation_message_acks);
+  eq(push.astation_message_invalid_acks.length, 9);
+  for (const c of push.astation_message_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+});
 check("resolved and seen", () => {
   const r = m.verifyPushHint(str(push.resolved), logL(), NOWP, "client");
   eq(r.state(), { type: "resolved", reason: "answered_remote", resolvedAt: push.resolved.body.resolved_at });
@@ -2837,6 +2931,201 @@ check("host work: rollback refusals", () => {
   eq(detail("rollback_of_a_rollback"), texts.prefix + texts.rollbackOfARollback, "rollback_of_a_rollback");
   eq(detail("already_rolled_back"), texts.prefix + texts.alreadyRolledBack, "already_rolled_back");
   eq(detail("hosting_paused"), texts.prefix + texts.hostingPaused, "hosting_paused");
+});
+
+// ------------------------------------------------------------------- items
+// Items of v0.20.0 (designs/messages-and-tasks.md) over
+// designs/protocol/fixtures/host-work/items-v1.json: a message or a task,
+// its eight statuses and their reasons, an item's status and an activity
+// entry as an app reads them, addresses, a channel request's target, and
+// the requests work_resume, work_done and activity_list with their results
+// and activity_changed. No host serves them yet. A refused value is
+// `malformed` with the core's reason (the vectors' `why`) as its detail.
+const items = loadWork("items-v1");
+const refusedFor = (f, why, what) => {
+  try {
+    f();
+  } catch (e) {
+    if (e.code === "malformed" && e.detail === why) return;
+    throw new Error(`${what}: expected malformed/${why}, got ${e.code}/${e.detail}`);
+  }
+  throw new Error(`${what}: expected malformed/${why}, nothing thrown`);
+};
+// What was read, written again as the vectors write it.
+const reasonObject = (r) => {
+  const out = { name: r.kind };
+  if (r.host != null) out.host = r.host;
+  if (r.k != null) {
+    out.k = r.k;
+    out.n = r.n;
+  }
+  if (r.sessions.length > 0) out.sessions = r.sessions;
+  if (r.turnOver != null) out.turn_over = r.turnOver;
+  return out;
+};
+const itemObject = (i) => {
+  const out = { id: i.id, kind: i.kind, status: i.status, n: i.n, at: i.at };
+  if (i.reason != null) out.reason = i.reason.text;
+  if (i.content != null) {
+    out.text = i.content.text;
+    out.context = i.content.context.map((c) => JSON.parse(c));
+    if (i.content.fromSession != null) out.from_session = i.content.fromSession;
+  }
+  return out;
+};
+const entryObject = (e) => {
+  const out = { seq: e.seq, id: e.id, kind: e.kind, status: e.status, n: e.n, created_at: e.createdAt, changed_at: e.changedAt, from: { sender: e.from.sender } };
+  if (e.projectId != null) out.project_id = e.projectId;
+  if (e.from.session != null) out.from.session = e.from.session;
+  if (e.to.type === "astation") out.to = { astation: true };
+  else out.to = e.to.sessions.length > 0 ? { host_id: e.to.hostId, sessions: e.to.sessions } : { host_id: e.to.hostId };
+  if (e.reason != null) out.reason = e.reason.text;
+  return out;
+};
+// The builder call for a `target` object's members; null for one the
+// builders' arguments can't express (a member of another type or one they
+// don't have, both forms or neither).
+const targetBuilder = (t) => {
+  if (t === null || typeof t !== "object" || Array.isArray(t)) return null;
+  const known = ["account_id", "atem_device_id", "host_trust_gen", "session_id", "process_gen", "project_id", "repo", "session"];
+  if (Object.keys(t).some((k) => !known.includes(k))) return null;
+  const text = (k) => typeof t[k] === "string";
+  if (!text("account_id") || !text("atem_device_id") || !Number.isSafeInteger(t.host_trust_gen)) return null;
+  const aimed = ["session_id", "process_gen", "project_id", "repo", "session"].filter((k) => k in t);
+  if ("session_id" in t || "process_gen" in t) {
+    if (aimed.length !== 2 || !text("session_id") || !text("process_gen")) return null;
+    return () => m.itemTargetSession(t.account_id, t.atem_device_id, t.host_trust_gen, t.session_id, t.process_gen);
+  }
+  if (!text("project_id") || aimed.some((k) => !text(k))) return null;
+  return () => m.itemTargetProject(t.account_id, t.atem_device_id, t.host_trust_gen, t.project_id, t.repo, t.session);
+};
+check("items: every status and reason reads as the vectors say (§5, §6)", () => {
+  eq(items.statuses.length, 8);
+  for (const c of items.statuses) {
+    const status = m.itemStatusRead(c.status);
+    eq(status, c.status);
+    const info = m.itemStatusInfo(status);
+    same({ status: info.name, finished_message: m.itemFinished("message", status), finished_task: m.itemFinished("task", status), receipt: info.inReceipt, message: info.message, task: info.task }, c, c.status);
+  }
+  for (const name of ["", "Sent", "done", "failed"]) eq(m.itemStatusRead(name) ?? null, null, name);
+  throwsCode(() => m.itemStatusInfo("done"), "malformed");
+  throwsCode(() => m.itemFinished("note", "completed"), "malformed");
+  eq(items.reasons.length, 28);
+  for (const c of items.reasons) {
+    const reason = m.itemReasonRead(c.status, c.text);
+    eq(reason.text, c.text);
+    same(reasonObject(reason), c.reason, c.text);
+  }
+  // A text the table doesn't hold beside that status keeps its text.
+  eq(items.reasons_unknown.length, 30);
+  for (const c of items.reasons_unknown) {
+    const reason = m.itemReasonRead(c.status, c.text);
+    eq(reason.text, c.text);
+    same(reasonObject(reason), { name: "unknown" }, c.text);
+  }
+  eq(items.reasons_refused.length, 10);
+  for (const c of items.reasons_refused) {
+    for (const s of items.statuses) eq(m.itemReasonRead(s.status, c.text) ?? null, null, `${c.name} beside ${s.status}`);
+  }
+});
+check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)", () => {
+  eq(items.items.length, 19);
+  for (const c of items.items) same(itemObject(m.itemRead(str(c.result.item))), c.result.item, c.name);
+  eq(items.items_refused.length, 40);
+  for (const c of items.items_refused) refusedFor(() => m.itemRead(str(c.result.item)), c.why, c.name);
+  throwsCode(() => m.itemRead('{"n":1,"n":2}'), "not_strict_json");
+  // Of two statuses of one item on one host, the higher counter is kept.
+  eq(m.itemReplaces(2, 1), true);
+  eq(m.itemReplaces(1, 1), false);
+  eq(m.itemReplaces(1, 2), false);
+  eq(items.entries.length, 11);
+  for (const c of items.entries) same(entryObject(m.activityEntryRead(str(c.entry))), c.entry, c.name);
+  eq(items.entries_refused.length, 40);
+  for (const c of items.entries_refused) refusedFor(() => m.activityEntryRead(str(c.entry)), c.why, c.name);
+  eq(items.addresses.length, 15);
+  for (const c of items.addresses) {
+    const address = m.itemAddressParse(c.text);
+    if (c.astation) {
+      eq(address, { type: "astation" }, c.text);
+      continue;
+    }
+    same({ type: address.type, project: address.project, host: address.host ?? null, repo: address.repo ?? null, session: address.session ?? null },
+      { type: "project", project: c.project, host: c.host ?? null, repo: c.repo ?? null, session: c.session ?? null }, c.text);
+    eq(m.itemAddressFormat(c.project, c.host, c.repo, c.session), c.text, `${c.text}: formatted`);
+  }
+  eq(m.itemAddressParse("Astation"), { type: "astation" }, "the word in any case");
+  eq(items.addresses_refused.length, 27);
+  for (const c of items.addresses_refused) refusedFor(() => m.itemAddressParse(c.text), c.why, c.text);
+  refusedFor(() => m.itemAddressFormat("atem", undefined, "atem", undefined), "host", "a repo part with no host part");
+  refusedFor(() => m.itemAddressFormat("astation", undefined, undefined, undefined), "project", "the word is no project");
+  eq(items.targets.length, 6);
+  for (const c of items.targets) eq(targetBuilder(c.target)(), m.canonicalJson(str(c.target)), c.name);
+  // The refused targets the builders' arguments can express, each with its
+  // reason; the others can't be asked of a builder at all.
+  eq(items.targets_refused.length, 22);
+  const built = [];
+  for (const c of items.targets_refused) {
+    const build = targetBuilder(c.target);
+    if (build === null) continue;
+    refusedFor(build, c.why, c.name);
+    built.push(c.name);
+  }
+  eq(built.length, 10, `the refused targets a builder is asked for: ${built}`);
+});
+check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)", () => {
+  const session = (data) => str({ type: "session", data });
+  eq(items.requests.length, 5);
+  for (const c of items.requests) {
+    m.itemRequestCheck(str(c.message));
+    eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
+  }
+  eq(items.requests_refused.length, 18);
+  for (const c of items.requests_refused) {
+    refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
+    eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
+  }
+  eq(items.gates.length, 7);
+  for (const g of items.gates) {
+    const request = items.requests.find((c) => c.message.data.op === g.request);
+    eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
+  }
+  throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
+  refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
+  // A result as the Family event carries it: the whole session message.
+  eq(items.results.length, 6);
+  for (const c of items.results) {
+    const read = m.itemResultRead(session(c.result));
+    eq(read.id, c.result.id, c.name);
+    eq(read.re, c.result.re, c.name);
+    const body = read.result.type === "item"
+      ? { kind: "item", item: itemObject(read.result.item) }
+      : { kind: "activity", entries: read.result.page.entries.map(entryObject), next: read.result.page.next, more: read.result.page.more };
+    same(body, c.result.result, c.name);
+    refusedFor(() => m.itemResultRead(str(c.result)), "not a session message", c.name);
+  }
+  eq(items.results_refused.length, 17);
+  for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
+  eq(items.answers.length, 21);
+  for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+  eq(items.activity_changed.length, 3);
+  for (const c of items.activity_changed) {
+    const changed = m.activityChangedRead(str(c.message));
+    eq(changed.id, c.message.data.id, c.name);
+    same(entryObject(changed.entry), c.message.data.entry, c.name);
+  }
+  eq(items.activity_changed_refused.length, 8);
+  for (const c of items.activity_changed_refused) refusedFor(() => m.activityChangedRead(str(c.message)), c.why, c.name);
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`), its arguments converted first; the bindings' Rust tests
+  // send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const task = items.requests[0].message.data.task_id;
+  const decision = items.requests[0].message.data.request_id;
+  throwsCode(() => conn.sendWorkResume(task, decision, 1000), "request");
+  throwsCode(() => conn.sendWorkDone(task, decision, 1000), "request");
+  throwsCode(() => conn.sendActivityList(undefined, 0, 1000), "request");
+  throwsCode(() => conn.sendActivityList(undefined, -1, 1000), "malformed");
 });
 
 // ------------------------------------------------------ session descriptors
@@ -3697,6 +3986,89 @@ check("key_needed hints: verify, open, acks, refusals and the other kinds", () =
   eq(book.offerKey(m.verifyKeyHint(str(hints[3]), logL(), nowK, "client")), "accepted");
   eq(book.isKeyResolved(open.need()), true);
   eq(book.offerKey(m.verifyKeyHint(str(hints[1]), logL(), nowK, "client")), "ignored_after_resolved");
+});
+
+// ------------------------------- the field seal and a project's repos document
+const pr = JSON.parse(readFileSync(join(fixturesDir, "projects", "project-repos-v1.json"), "utf8"));
+const prK = (kid) => unhex(pr.inputs.k[kid].secret);
+function refusal(kind, f) {
+  try {
+    f();
+  } catch (e) {
+    eq(e.kind, kind, `${e.code}/${e.detail}`);
+    return [e.code, e.detail];
+  }
+  throw new Error(`expected a ${kind} refusal`);
+}
+check("project repos: the field seals, both ways", () => {
+  for (const c of pr.field_seals) {
+    const plain = unhex(c.plain);
+    eq(m.fieldSealWithNonce(c.kid, unhex(c.key), c.record, c.field, plain, unhex(c.nonce)), c.text, c.name);
+    const fresh = m.fieldSeal(c.kid, unhex(c.key), c.record, c.field, plain);
+    for (const text of [c.text, fresh]) {
+      eq(hex(m.fieldOpen(c.kid, unhex(c.key), c.record, c.field, text)), c.plain, c.name);
+      if (text !== "") eq(m.fieldKid(text), c.kid);
+    }
+  }
+});
+check("project repos: a field that doesn't open", () => {
+  for (const c of pr.field_open_refused) {
+    eq(refusal("field", () => m.fieldOpen(c.kid, prK(c.kid), c.record, c.field, c.text))[0], c.code, c.name);
+  }
+  eq(refusal("field", () => m.fieldSeal("0123abcd", new Uint8Array(31), "r", "f", utf8("x")))[0], "bad_key");
+  eq(refusal("field", () => m.fieldSeal("0123ABCD", new Uint8Array(32), "r", "f", utf8("x")))[0], "bad_kid");
+});
+check("project repos: documents built, read, hashed, sealed and opened", () => {
+  for (const c of pr.documents) {
+    const made = m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos);
+    eq(hex(made.document), hex(utf8(c.document)), c.name);
+    eq([made.projectId, made.repos, made.reposHash], [c.project_id, c.sorted, c.repos_hash]);
+    eq(m.projectReposHash(utf8(c.document)), c.repos_hash);
+    const built = m.projectReposBuild(c.project_id, c.repos);
+    eq(built.repos, c.sorted);
+    eq(built.reposHash !== c.repos_hash, true, "a fresh salt");
+    for (const [kid, sealed] of Object.entries(c.sealed)) {
+      eq(m.projectReposSealWithNonce(kid, prK(kid), made.document, unhex(sealed.nonce)), sealed.text, c.name);
+      for (const text of [sealed.text, m.projectReposSeal(kid, prK(kid), made.document)]) {
+        eq(hex(m.projectReposOpen(kid, prK(kid), c.project_id, text)), hex(made.document));
+      }
+    }
+  }
+  for (const c of pr.remotes) {
+    const key = m.projectKeyOfRemote(c.remote);
+    eq(key ?? null, c.key, c.remote);
+    if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
+  }
+  for (const c of pr.reads) {
+    const got = m.projectReposRead(utf8(c.document));
+    eq(hex(got.document), hex(utf8(c.document)), c.name);
+    eq([got.projectId, got.repos, got.reposHash], [c.project_id, c.repos, c.repos_hash]);
+  }
+});
+check("project repos: documents the builder and the reader refuse", () => {
+  for (const c of pr.build_refused) {
+    eq(refusal("repos", () => m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos)), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.read_refused) {
+    eq(refusal("repos", () => m.projectReposRead(utf8(c.document))), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.read_refused_bytes) {
+    eq(refusal("repos", () => m.projectReposRead(unhex(c.document_hex))), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.padded.cases) {
+    const bytes = utf8(pr.padded.document.padEnd(c.bytes, " "));
+    eq(m.projectReposHash(bytes), c.repos_hash);
+    if (c.code === null) eq(m.projectReposRead(bytes).reposHash, c.repos_hash);
+    else eq(refusal("repos", () => m.projectReposRead(bytes)), [c.code, c.reason]);
+  }
+});
+check("project repos: an opened document accepted for its entry, in order", () => {
+  for (const c of pr.acceptance) {
+    const accept = () => m.projectReposAccept(utf8(c.document), c.entry.repos_hash, c.entry.id);
+    if (c.code === null) eq(accept().reposHash, c.entry.repos_hash, c.name);
+    else eq(refusal("repos", accept), [c.code, c.reason], c.name);
+  }
+  eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

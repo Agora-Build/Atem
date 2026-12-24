@@ -20,7 +20,7 @@ cp configs/webhooks.example.toml ~/.config/atem/webhooks.toml
 
 Each file is heavily commented — open it before editing. Anything not
 documented in the example is documented in the per-command `--help`
-output (`atem serv convo --help`, `atem config convo --help`, etc.)
+output (`atem serv convo --help`, etc.)
 or the project's main [README](../README.md).
 
 For runtime configuration, write `runtime.toml` yourself (mode 0600); none is

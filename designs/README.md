@@ -30,7 +30,7 @@ implemented)", and a design with nothing built says so in its status line.
 | [vault.md](vault.md) | The shared, versioned context store for handing work between agents |
 | [atem-identity.md](atem-identity.md) | `instance_id` and the relay `atem_id` |
 | [atem-core.md](atem-core.md) | The atem-core token library and its C ABI |
-| [convo.md](convo.md) | ConvoAI: `atem serv convo` and the `atem config convo` wizard |
+| [convo.md](convo.md) | ConvoAI: `atem serv convo` and its `--setup` wizard |
 
 ## Planned
 

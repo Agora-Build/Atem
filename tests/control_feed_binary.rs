@@ -512,13 +512,25 @@ impl Rig {
         let at = self.append(SVC, ControlAction::Cover);
         self.clock.add_mono(1_000);
         self.announce();
-        // A native's tasks wait for its native mailbox too, once announced
-        // (designs/offline-tasks.md §3.7).
+        // A native's tasks wait for its native mailbox too (§3.7): read
+        // here, or its sync stays unanswered once this returns and the
+        // native's task waits `waiting for the Station's mailbox`.
         self.serve_until("the cover read", |rig| {
-            rig.cursor() == Some(at)
-                && rig.gate_open()
-                && rig.dump()["station"]["native_part"] != "closed"
+            rig.cursor() == Some(at) && rig.gate_open() && rig.native_mail_read()
         });
+    }
+
+    /// Whether the host read its native mailbox to its head (the dump's
+    /// `native_part` is `open`; closed, it says `closed: <why>`), on a
+    /// link it announced `host.native_mail` on ([`Rig::prove`]). On any
+    /// other link the part stays closed (the host can't tell whether a
+    /// native mailbox is announced) and no native's task starts: nothing
+    /// to wait for.
+    fn native_mail_read(&self) -> bool {
+        let announced = self
+            .station()
+            .announced(self.link(), support::station::HOST_NATIVE_MAIL);
+        !announced || self.dump()["station"]["native_part"] == "open"
     }
 
     /// A record of the Station's about `service:<service>`, stored at the

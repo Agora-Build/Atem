@@ -129,6 +129,12 @@ pub struct HostCore {
     pub key_agent: Option<StandInKeys>,
     /// A misbehaving host for client tests: rewrites its `key_info`.
     pub key_info_override: Option<fn(&mut atem_client::session::keys::KeyInfo)>,
+    /// v0.20.0's item requests (`work_resume`, `work_done`, `activity_list`;
+    /// designs/messages-and-tasks.md §9, §12). The host's side is a later
+    /// step, so a test gives the answers itself: from the request's `data`
+    /// and the attachment's `attachment_gen` and `channel_id`, the `session`
+    /// messages to send, in order. None: refused as any op it doesn't know.
+    pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
 }
 
 /// The stand-in host's cred agent for K delivery: its book, the keys it
@@ -225,6 +231,7 @@ impl HostCore {
             keys_listed: false,
             key_agent: None,
             key_info_override: None,
+            items: None,
         }
     }
 
@@ -674,6 +681,19 @@ impl HostConn {
             }
             .to_bytes()
         };
+        if let Some(serve) = core.items
+            && value["type"] == "session"
+            && matches!(
+                data["op"].as_str(),
+                Some("work_resume" | "work_done" | "activity_list")
+            )
+        {
+            let a = &core.attachments[&self.id];
+            return serve(data, &a.attachment_gen, &a.channel_id)
+                .iter()
+                .map(|m| m.to_string().into_bytes())
+                .collect();
+        }
         let authority = core.attachments[&self.id].authority.clone();
         // The one authority check for every request (§R9.6), before any
         // field decoding: the named session first (out of scope or unknown:

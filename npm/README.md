@@ -34,7 +34,7 @@ atem repl                               # Interactive REPL with AI command inter
 ```bash
 atem login                              # Log in with Agora Console (opens browser)
 atem logout                             # Log out from SSO
-atem status                             # Account, pairing, verification, credentials, Astation link and sessions (read-only)
+atem status                             # Account, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
 atem pair                               # Pair with Astation, then verify this device (shows the status when already paired)
 atem pair verify                        # Verify this device with the paired Astation (no re-pairing)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first; your own login stays)
@@ -147,9 +147,6 @@ atem config show                        # Show resolved config
 atem config set astation_ws <URL>       # Set Astation WebSocket URL
 atem config set astation_relay_url <URL> # Set Astation relay URL
 atem config clear                       # Clear active project selection
-atem config convo                       # Interactive wizard to configure ConvoAI agent
-atem config convo --validate            # Validate existing config without modifying
-atem config convo --config <PATH>       # Use a specific config file
 ```
 
 ### Vault (shared cross-agent context)
@@ -157,12 +154,12 @@ atem config convo --config <PATH>       # Use a specific config file
 ```bash
 atem vault new --summary "auth refactor context"   # Create a vault, prints its id
 atem vault list                                     # List vaults you can read
-atem vault read --vault-id <id>                     # Current contents
-atem vault read --vault-id <id> --history           # Every version (shown eN vM)
-atem vault read --vault-id <id> --format plain      # Bare text (pipe into a prompt)
-atem vault write --vault-id <id> --text "decided: JWT in cookie"   # Append an entry
-atem vault write --vault-id <id> --entry-id 3 --text "..."         # Override entry e3
-atem vault set-summary --vault-id <id> --text "..."  # Update the summary
+atem vault read <id>                                # Current contents
+atem vault read <id> --history                      # Every version (shown eN vM)
+atem vault read <id> --format plain                 # Bare text (pipe into a prompt)
+atem vault write <id> --text "decided: JWT in cookie"   # Append an entry
+atem vault write <id> --entry-id 3 --text "..."         # Override entry e3
+atem vault write <id> --summary "..."                   # Update the summary (with --text, both)
 ```
 
 Requires pairing with Astation. Lets multiple atems (each driving an agent)
@@ -186,16 +183,14 @@ atem memory search "valkey"                      # Local full-text search (offli
 atem memory replace <id> "the fact as it is now" # New fact replaces the old one (history kept)
 atem memory invalidate <id>                      # Mark outdated without a replacement
 atem memory rm <id>                              # Remove everywhere
-atem memory purge <id> [--yes]                   # Remove a fact that contained a credential, stop re-harvesting it (asks first)
-atem memory apply                                # Rewrite the managed blocks and skills from the local store
-atem memory status                               # Account, machine, project, pending changes
+atem memory rm <id> --purge [--yes]              # Remove a fact that contained a credential, stop re-harvesting it (asks first)
 
 atem skill add ./my-skill                        # Directory with SKILL.md (global by default)
 atem skill list
 atem skill rm <name>                             # Remove everywhere
 atem skill history <name>                        # Every version, newest first
 atem skill restore <name> --version 3            # Re-push an old version as a new one
-atem skill purge <name> --version 3 [--yes]      # Erase versions that contained a credential (or --all-versions; asks first)
+atem skill rm <name> --purge --version 3 [--yes] # Erase versions that contained a credential (or --all-versions; asks first)
 ```
 
 Listings show short ids like `8245ecf6…e6fe` (first 8 + last 4 characters).
@@ -244,6 +239,9 @@ and [protocol design](https://github.com/Agora-Build/Atem/blob/main/designs/e2e-
 atem serv convo                         # Launch ConvoAI test page (HTTPS)
 atem serv convo --config ~/convo.toml   # Use custom config
 atem serv convo --background            # Detached daemon — POSTs /join, registers, exits
+atem serv convo --setup                 # Interactive wizard that writes convo.toml
+atem serv convo --setup --validate      # Validate the config without modifying it
+atem serv convo --setup --config <PATH> # Use a specific config file
 atem serv attach <ID>                   # Open UI bound to a running convo daemon (talk to live agent)
 atem serv attach 3                      # …or by index from `atem serv list`
 atem serv rtc                           # Launch RTC test page (HTTPS)
@@ -255,9 +253,9 @@ atem serv webhooks                      # Receive Agora webhooks locally (auto-t
 atem serv webhooks --no-tunnel          # Local listener only — bring your own tunnel
 atem serv webhooks --background         # Run as background daemon
 atem serv list                          # List running background servers (#, ID, PID, PORT, STATUS, URL)
-atem serv info <ID|#>                   # One server: status, start, every URL with its access code, log
+atem serv list <ID|#>                   # One server: status, start, every URL with its access code, log
 atem serv kill <ID|#>                   # Kill a server (POSTs /leave for convo)
-atem serv killall                       # Kill all background servers
+atem serv kill --all                    # Kill all background servers
 
 # Fleet test loop — {appid} and {ts} are expanded by atem
 for i in $(seq -f '%04g' 1 10); do
@@ -267,7 +265,7 @@ done
 
 **`serv convo`** — ConvoAI voice agent: live transcription (RTM), preset selection, avatar (Akool, LiveAvatar, Anam), RTC Stats, API History, camera toggle, RTC encryption (key + salt forwarded to the agent), HIPAA mode (routes via `/hipaa/api/...`), audio dump.
 
-`--background` re-execs as a detached daemon: parent POSTs `/join`, registers in `~/.config/atem/servers/<channel>.json`, exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `kill`/`killall` SIGTERM the daemon, which catches the signal and POSTs `/leave` before exiting. Daemon log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked.
+`--background` re-execs as a detached daemon: parent POSTs `/join`, registers in `~/.config/atem/servers/<channel>.json`, exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `atem serv kill` SIGTERMs the daemon, which catches the signal and POSTs `/leave` before exiting. Daemon log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked.
 
 **`serv attach <id>`** — opens a foreground HTTPS UI bound to a running convo daemon's channel. The page hides Start/Stop because the daemon owns the agent; you Join to talk to the live agent. Encryption / HIPAA / geofence read from the same `convo.toml` so the local SDK matches what the daemon used.
 

@@ -1,6 +1,6 @@
 # Vault — Shared cross-agent context store (atem ↔ relay-server ↔ Postgres)
 
-Status: v1 implemented (`atem vault new/list/read/write/set-summary`).
+Status: v1 implemented (`atem vault new/list/read/write`).
 **Not implemented:** `atem vault watch` and the `vault-updated` hints (v1.5), and v2.
 Owner: Brent G
 
@@ -14,11 +14,11 @@ copy-pasting between terminals.
 Concretely:
 
 - `atem vault new --summary "..."` creates a vault and prints a short vault id.
-- `atem vault write --vault-id <id> --text "..."` appends an entry (or edits an
+- `atem vault write <id> --text "..."` appends an entry (or edits an
   existing one with `--entry-id`).
-- `atem vault read --vault-id <id>` prints the current contents; `--history`
+- `atem vault read <id>` prints the current contents; `--history`
   shows every version ever written.
-- **Not implemented:** `atem vault watch --vault-id <id>` (planned, v1.5)
+- **Not implemented:** `atem vault watch <id>` (planned, v1.5)
   blocks and re-renders when another atem writes.
 
 The store is hosted by the **relay-server (station)** and backed by **Postgres**.
@@ -93,8 +93,8 @@ a project can still name its rows ([e2e-encryption.md](e2e-encryption.md),
 such vaults (made at once, or brought together by a merge) read as one; a
 writer appends to the oldest. It is a vault like any other on the relay
 (it migrates with the vault), but agents never get its contents: `atem
-vault list` hides it unless `--all`, `atem vault read`, `write` and
-`set-summary` refuse it, `atem vault new` and `set-summary` refuse
+vault list` hides it unless `--all`, `atem vault read` and `write`
+refuse it, `atem vault new` and `write --summary` refuse
 `atem.projects` as a summary, and a message refuses it as `--vault`
 context. An entry that doesn't open or isn't a project key is skipped.
 
@@ -119,7 +119,7 @@ POST /api/vault/<id>?id=<client_id>     Authorization: session <session_id>
 Authorization predicates (server-side):
 
 ```
-can_read(vault, caller):                               # also list + set-summary
+can_read(vault, caller):                               # also list + write --summary
     caller.work_session_id == vault.work_session_id    # same account only
 
 can_write(vault, caller):                              # append / override content
@@ -173,9 +173,9 @@ CREATE TABLE vault_entries (
 
 ### Append vs. override (no separate "override" kind)
 
-- **Append** (`atem vault write --vault-id <id> --text "..."`): allocate
+- **Append** (`atem vault write <id> --text "..."`): allocate
   `entry_no = vaults.next_entry_no++`, insert with `version = 1`.
-- **Override / edit** (`atem vault write --vault-id <id> --entry-id 3 --text "..."`, entry e3):
+- **Override / edit** (`atem vault write <id> --entry-id 3 --text "..."`, entry e3):
   keep `entry_no = 3`, insert with `version = max(version for that entry_no) + 1`.
 
 Whether a write was an append or an override is fully derivable from `version`
@@ -190,7 +190,7 @@ editing e3 never renumbers it and never reorders the view.
 
 ## Render rules
 
-**Current view** (`atem vault read --vault-id <id>`):
+**Current view** (`atem vault read <id>`):
 
 - For each `entry_no`, take the row with the highest `version` (latest edit
   wins).
@@ -198,12 +198,12 @@ editing e3 never renumbers it and never reorders the view.
   an entry — e3 stays in slot 3 after being edited.
 - Show the summary at the top, then `e1 e2 e3 …` with their current text.
 
-**History** (`atem vault read --vault-id <id> --history`):
+**History** (`atem vault read <id> --history`):
 
 - Every row, ordered by `seq` (true write order), labeled `eN vM` so overrides
   are visible in the order they happened.
 
-**Incremental** (`atem vault read --vault-id <id> --since <seq>`):
+**Incremental** (`atem vault read <id> --since <seq>`):
 
 - Only rows with `seq > <since>`. Lets `watch` fetch just what's new; the
   largest `seq` seen becomes the next cursor.
@@ -214,10 +214,10 @@ editing e3 never renumbers it and never reorders the view.
 |---------|--------|
 | `atem vault new --summary "<text>"` | Create a vault in the caller's current work session; print the new `vault_id`. |
 | `atem vault list [--all]` | List the account's vaults, with id + summary; `--all` also lists Atem's project-name directory (`atem.projects`). |
-| `atem vault read --vault-id <id> [--since <seq>] [--history] [--format human\|plain]` | Render current view (default), history, or only-new entries. |
-| `atem vault write --vault-id <id> [--entry-id <N>] --text "<text>"` | Append (no `--entry-id`) or override entry `eN` (with `--entry-id N`, a number). Adds caller to `writer_list`. |
-| `atem vault set-summary --vault-id <id> --text "<text>"` | Update the mutable summary (read-permission only). |
-| `atem vault watch --vault-id <id>` | **Not implemented:** subscribe to `vault-updated` on the relay room; re-render (via `--since`) on each nudge. |
+| `atem vault read <id> [--since <seq>] [--history] [--format human\|plain]` | Render current view (default), history, or only-new entries. |
+| `atem vault write <id> [--entry-id <N>] --text "<text>"` | Append (no `--entry-id`) or override entry `eN` (with `--entry-id N`, a number). Adds caller to `writer_list`. |
+| `atem vault write <id> --summary "<text>"` | Update the mutable summary (read-permission only); alone, no entry is written; with `--text`, both. |
+| `atem vault watch <id>` | **Not implemented:** subscribe to `vault-updated` on the relay room; re-render (via `--since`) on each nudge. |
 
 `--format human` (default) is pretty; `--format plain` is bare text for piping
 into a prompt / agent.
@@ -236,7 +236,7 @@ writes and `watch` do not start agent turns.
 atem A: POST /api/vault/v-7Kf3qD   (append e4)
             └─ server commits the row, then broadcasts to the relay room:
 relay room ── vault-updated { vault_id: "v-7Kf3qD", seq: 128 } ──▶ atem B, atem C (watching)
-atem B/C: atem vault read --vault-id v-7Kf3qD --since <last_seq>   (re-render)
+atem B/C: atem vault read v-7Kf3qD --since <last_seq>   (re-render)
 ```
 
 - The relay carries only `{vault_id, seq}` — never content. Keeps the
@@ -296,6 +296,6 @@ without one blanks it; the route's cap is 1 MiB, 16 MiB after #402).
 
 | Phase | Deliverable |
 |-------|-------------|
-| **v1** | Postgres tables; relay-server `/api/vault` CRUD with session + writer-list authz; `atem vault new/list/read/write/set-summary`. Manual re-read (no watch). |
+| **v1** | Postgres tables; relay-server `/api/vault` CRUD with session + writer-list authz; `atem vault new/list/read/write`. Manual re-read (no watch). |
 | v1.5 (not implemented) | `vault-updated` relay broadcast + `atem vault watch` (re-render via `--since`). |
 | v2 (not implemented) | Summary history, richer list filters, optional per-entry tags; revisit transport if vaults grow large. |

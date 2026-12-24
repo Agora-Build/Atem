@@ -78,9 +78,22 @@
 //!   state judged against the log, the migration report's check, and the
 //!   `host.keys` ops' messages (`ClientConnection::send_key_get` and
 //!   `send_key_put` send them); the `key_needed` hint is [`push`]'s;
+//! - [`field_seal`]: the `e1.` field seal under the account key
+//!   (e2e-encryption.md "What gets encrypted");
+//! - [`project_repos`]: a project's repos document (designs/projects.md
+//!   §3): built, read, hashed, sealed under the account key, opened, and
+//!   accepted for a signed project entry;
 //! - [`host_work`]: a task's `result_id` (host-work-v1 §11.5), the
 //!   derivation the connection checks a `reply_query`'s reply against, and
 //!   the request reader and result correlation the connection applies;
+//! - [`items`]: items of v0.20.0 (designs/messages-and-tasks.md; no host
+//!   serves them yet): a message's or a task's status and its reason, the
+//!   status shape a request is answered with, the activity list's entries
+//!   and pages, an address and a channel request's target, and the checks
+//!   the connection applies to `work_resume`, `work_done` and
+//!   `activity_list` (`ClientConnection::send_work_resume`,
+//!   `send_work_done` and `send_activity_list` send them); the
+//!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
 //!   Unicode version pinned for them and a task's preflight size check
@@ -111,17 +124,20 @@ pub mod credentials;
 pub mod custody;
 pub mod encoding;
 pub mod error;
+pub mod field_seal;
 pub mod framing;
 pub mod host_actions;
 #[cfg(feature = "host")]
 pub mod host_mail;
 pub mod host_work;
 pub mod identity;
+pub mod items;
 pub mod kit;
 pub mod log;
 pub mod mailbox;
 pub mod member_report;
 pub mod native_mail;
+pub mod project_repos;
 pub mod provider;
 pub mod publish;
 pub mod push;
