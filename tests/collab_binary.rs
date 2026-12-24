@@ -24,6 +24,9 @@ fn private(path: &Path, text: &str) {
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online from the first `start` (none with no
+    /// device list pinned).
+    station: Option<support::station::Online>,
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
@@ -98,7 +101,8 @@ paths = ["{route}"]
         }
         Self {
             sandbox,
-            astation: FakeAstation::start(),
+            astation: FakeAstation::start_with_relay(),
+            station: None,
             runtime: None,
             config,
             context_hook: false,
@@ -114,6 +118,16 @@ paths = ["{route}"]
     }
 
     fn start(&mut self) {
+        // The host's own Station, before the runtime connects.
+        if let (None, Some(log)) = (&self.station, &self.log) {
+            self.station = Some(support::station::Online::start(
+                &self.astation,
+                &self.sandbox.config(),
+                log,
+                HOST,
+                1,
+            ));
+        }
         private(&self.sandbox.config().join("runtime.toml"), &self.config);
         let output = std::fs::File::create(self.sandbox.dir.path().join("runtime.log")).unwrap();
         let context = self.sandbox.dir.path().join("context");

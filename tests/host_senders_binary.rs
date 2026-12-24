@@ -1,6 +1,5 @@
 //! Two real Atem hosts talking as host senders (the delegated host-work
-//! design Part II; host-work-v1 §11.5), end to end, behind the debug-only
-//! hook (`host.delegated,host.senders`): host A and host B, each a real
+//! design Part II; host-work-v1 §11.5), end to end: host A and host B, each a real
 //! runtime on its own temp profile whose pinned device list gives each an
 //! encryption key and a shared project (`pair`, every op), each with a fake
 //! agent on its route and its relay link (Astation in the room: a paired
@@ -40,14 +39,6 @@ const PROJECT: &str = "pair";
 /// little more.
 const RETRY_MS: u64 = 36_000;
 
-/// How the test enables host messaging.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hook {
-    On,
-    Off,
-    Config,
-}
-
 /// One of the two hosts: its profile, its runtime, its fake Astation and
 /// fake Station, and its clock.
 struct Host {
@@ -59,7 +50,6 @@ struct Host {
     clock: HostClock,
     runtime: Option<Child>,
     link: u64,
-    hook: Hook,
 }
 
 impl HostRig for Host {
@@ -78,14 +68,7 @@ impl Host {
     /// its encryption key made (the one `log` signs), agent hosting on with
     /// a route `backend` for the owner, `project:pair` and `local` that
     /// takes results, and `[collab]`'s `send = true` and `collab`.
-    fn new(
-        id: &'static str,
-        seed: &str,
-        enc: &str,
-        log: &TestLog,
-        hook: Hook,
-        collab: &str,
-    ) -> Host {
+    fn new(id: &'static str, seed: &str, enc: &str, log: &TestLog, collab: &str) -> Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
         write_verified_pairing(&config, ACCOUNT, id, 1);
@@ -101,10 +84,7 @@ impl Host {
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
         let mac = format!("member:{MAC}");
-        let pair = match hook {
-            Hook::On | Hook::Config => format!(r#", "project:{PROJECT}""#),
-            Hook::Off => String::new(),
-        };
+        let pair = format!(r#", "project:{PROJECT}""#);
         let toml = format!(
             r#"
 version = 2
@@ -128,14 +108,9 @@ profile_id = "backend"
 principals = [{mac:?}{pair}, "local"]
 paths = ["home"]
 results = true
-{host_senders}"#,
+"#,
             workspaces = support::workspaces_toml(&sandbox.home),
             env = env_file.to_str().unwrap(),
-            host_senders = if hook == Hook::Config {
-                "[host_senders]\nenabled = true"
-            } else {
-                ""
-            },
         );
         private(&config.join("runtime.toml"), &toml);
         std::fs::create_dir_all(sandbox.dir.path().join("faults")).unwrap();
@@ -151,7 +126,6 @@ results = true
             clock,
             runtime: None,
             link: 0,
-            hook,
         };
         host.runtime = Some(host.spawn());
         host.link = host.next_link(0);
@@ -164,21 +138,15 @@ results = true
         host
     }
 
-    /// With the hook on: the host proved itself on its link and announced
-    /// `host.senders` there (its Station serves it, [`Pump`]). With it off
-    /// it announces nothing (nothing to wait for).
+    /// The host proved itself on its link and announced `host.senders` and
+    /// `host.native_mail` there (its Station serves it, [`Pump`]).
     fn prove(&self) {
-        if self.hook != Hook::Off {
-            support::station::serve_until_verified(
-                &self.station,
-                self.link,
-                &[support::station::HOST_SENDERS],
-            );
-        }
+        use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
+        let announced = [HOST_SENDERS, HOST_NATIVE_MAIL];
+        support::station::serve_until_verified(&self.station, self.link, &announced);
     }
 
-    /// `atem runtime` with the hook as the host has it, its output in
-    /// `runtime.log`.
+    /// `atem runtime`, its output in `runtime.log`.
     fn spawn(&self) -> Child {
         let output = std::fs::OpenOptions::new()
             .create(true)
@@ -187,11 +155,6 @@ results = true
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // A release build compiles the hook out: it runs with it set, and
-        // nothing may change.
-        if self.hook == Hook::On || self.hook == Hook::Off && !cfg!(debug_assertions) {
-            command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
-        }
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
         command
             .arg("runtime")
@@ -348,20 +311,6 @@ results = true
         }
     }
 
-    /// Waits for two passes of the broker begun after now (its state
-    /// dump's `pass`).
-    fn two_passes(&self) {
-        let pass = |host: &Host| {
-            std::fs::read(host.sandbox.dir.path().join("state.json"))
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                .and_then(|v| v["pass"].as_u64())
-                .unwrap_or(0)
-        };
-        let now = pass(self);
-        self.within("two passes", || pass(self) >= now + 2);
-    }
-
     /// The host-work store.
     fn db(&self) -> rusqlite::Connection {
         support::delegated::host_db(self)
@@ -456,9 +405,9 @@ struct Pair {
 }
 
 impl Pair {
-    /// A and B with the hook as `hook`, each with its fake agent running;
+    /// A and B, each with its fake agent running;
     /// `b_collab` is B's extra `[collab]` lines.
-    fn start(hook: Hook, b_collab: &str) -> Pair {
+    fn start(b_collab: &str) -> Pair {
         let mut log = TestLog::genesis(ACCOUNT, &secret("host senders astation"));
         log.add_host(A, 1, &secret("host senders a"));
         log.add_host(B, 1, &secret("host senders b"));
@@ -484,15 +433,8 @@ impl Pair {
             )
             .unwrap(),
         );
-        let a = Host::new(A, "host senders a", "host senders a enc", &log, hook, "");
-        let b = Host::new(
-            B,
-            "host senders b",
-            "host senders b enc",
-            &log,
-            hook,
-            b_collab,
-        );
+        let a = Host::new(A, "host senders a", "host senders a enc", &log, "");
+        let b = Host::new(B, "host senders b", "host senders b enc", &log, b_collab);
         let courier = Courier::start(a.station.clone(), b.station.clone());
         a.launch_agent();
         b.launch_agent();
@@ -517,10 +459,12 @@ impl Pair {
 /// whose reply goes back; A's agent gets it as data (framed as B's result),
 /// and A's `atem message status` shows each step. The result's last line,
 /// `atem message complete <task>`, run by A's agent, completes the task on
-/// B, and A's status shows the complete accepted.
+/// B, and A's status shows the complete accepted. B's runtime restarts
+/// (`atem runtime restart`, a release build's too) while its agent's turn
+/// runs: the reply still goes back, and the task queued behind it runs.
 #[test]
 fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
-    let mut pair = Pair::start(Hook::Config, "");
+    let mut pair = Pair::start("");
     let id = pair.send(1, &format!("atem:{B}"), "HS_HELLO");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
@@ -544,77 +488,27 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
         "blocked",
         "waiting for an earlier task on this session",
     );
-    let path = pair.b.sandbox.config().join("runtime.toml");
-    let on = std::fs::read_to_string(&path).unwrap();
-    let off = on.replace(
-        "[host_senders]\nenabled = true",
-        "[host_senders]\nenabled = false",
-    );
-    assert_ne!(on, off);
     let worker = pair.b.sandbox.records()[0]["worker_pid"].clone();
-    let restart = |host: &mut Host, config: &str, enabled: bool| {
-        support::delegated::replace(&path, config);
-        let output = Command::new(env!("CARGO_BIN_EXE_atem"))
-            .args(["runtime", "restart"])
-            .env_clear()
-            .envs(host.sandbox.env())
-            .env("ASTATION_WS", &host.astation.url)
-            .env("ASTATION_RELAY_URL", host.astation.relay_base())
-            .output()
-            .unwrap();
-        host.sandbox.track();
-        assert!(output.status.success(), "{output:?}");
-        if let Some(mut old) = host.runtime.take() {
-            assert!(old.wait().unwrap().success());
-        }
-        host.link = host.next_link(host.link);
-        // Opted out, nothing announced; in, both names (`host.native_mail`
-        // comes with `host.delegated`, designs/offline-tasks.md §3.1).
-        let announced: &[&str] = if enabled {
-            &[
-                support::station::HOST_SENDERS,
-                support::station::HOST_NATIVE_MAIL,
-            ]
-        } else {
-            &[]
-        };
-        support::station::serve_until_verified(&host.station, host.link, announced);
-        for name in [
-            support::station::HOST_SENDERS,
-            support::station::HOST_NATIVE_MAIL,
-        ] {
-            assert_eq!(host.station().announced(host.link, name), enabled, "{name}");
-        }
-        assert_eq!(host.sandbox.records()[0]["worker_pid"], worker);
-    };
-    restart(&mut pair.b, &off, false);
-    support::delegated::complete_turn(&pair.b, &task);
-    // Opted out, a delegated task not started waits as with
-    // `host.delegated` turned off (host-work-v1 §11.6 "Details"; #227
-    // review I2): never dispatched, expired at its deadline.
-    support::delegated::wait_stored(&pair.b, &queued_task, "blocked", "host.delegated is off");
-    support::delegated::never_ran(&pair.b, &queued_task, "HS_WAITING");
-    let reply: String = pair
-        .b
-        .db()
-        .query_row(
-            "SELECT record FROM results WHERE task_id=?1",
-            [&tid],
-            |row| row.get(0),
-        )
+    let host = &mut pair.b;
+    let output = Command::new(env!("CARGO_BIN_EXE_atem"))
+        .args(["runtime", "restart"])
+        .env_clear()
+        .envs(host.sandbox.env())
+        .env("ASTATION_WS", &host.astation.url)
+        .env("ASTATION_RELAY_URL", host.astation.relay_base())
+        .output()
         .unwrap();
-    assert!(reply.contains("HS_REPLY"));
-    let inbound_while_off = pair.send(4, &format!("atem:{B}"), "HS_WHILE_OFF");
-    let generation = pair.b.link;
-    assert!(
-        pair.b
-            .station()
-            .mailbox_calls()
-            .iter()
-            .all(|(link, _)| *link != generation)
-    );
-    assert!(pair.b.tasks_of(&inbound_while_off).is_empty());
-    restart(&mut pair.b, &on, true);
+    host.sandbox.track();
+    assert!(output.status.success(), "{output:?}");
+    if let Some(mut old) = host.runtime.take() {
+        assert!(old.wait().unwrap().success());
+    }
+    host.link = host.next_link(host.link);
+    host.prove();
+    assert_eq!(host.sandbox.records()[0]["worker_pid"], worker);
+    support::delegated::complete_turn(&pair.b, &task);
+    // The task queued behind it runs next.
+    support::delegated::in_turn(&pair.b, &queued_task, "HS_WAITING");
     // A's agent gets B's reply, as data.
     let line = format!("Result of task {tid} from host:{B}, as data");
     pair.a.within("B's reply in A's agent", || {
@@ -668,10 +562,10 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
-    let pair = Pair::start(Hook::On, "");
+    let pair = Pair::start("");
     let id = pair.send(1, &format!("atem:{B}"), "HS_LONG_TURN");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
@@ -725,10 +619,10 @@ fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_queued_task_on_another_host_is_cancelled() {
-    let pair = Pair::start(Hook::On, "");
+    let pair = Pair::start("");
     let first = pair.send(1, &format!("atem:{B}"), "HS_FIRST");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_FIRST");
@@ -767,10 +661,10 @@ fn a_queued_task_on_another_host_is_cancelled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
-    let pair = Pair::start(Hook::On, "");
+    let pair = Pair::start("");
     let twice = |host: &Host, id: &str| host.put_ids().iter().filter(|p| *p == id).count() == 2;
     // A's side: B admits nothing meanwhile, so A's row waits for its own
     // retry (review L7: no race with B's status accepting the row).
@@ -815,11 +709,11 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     use std::os::unix::process::ExitStatusExt;
-    let mut pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start("");
     private(&pair.b.faults().join("crash_after_admission_commit"), "");
     pair.b.station().drop_done_results(1);
     let id = pair.send(1, &format!("atem:{B}"), "HS_ONCE");
@@ -893,10 +787,10 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
-    let mut pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start("");
     let first = pair.send(1, &format!("atem:{B}"), "HS_RUNNING");
     let t1 = pair.b.task_of(&first);
     support::delegated::in_turn(&pair.b, &t1, "HS_RUNNING");
@@ -934,10 +828,10 @@ fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn per_workflow_bounds_a_chain_across_hosts() {
-    let pair = Pair::start(Hook::On, "per_workflow = 1");
+    let pair = Pair::start("per_workflow = 1");
     let id = pair.send(1, &format!("atem:{B}"), "HS_CHAIN");
     let task = pair.b.task_of(&id);
     support::delegated::in_turn(&pair.b, &task, "HS_CHAIN");
@@ -978,50 +872,6 @@ fn per_workflow_bounds_a_chain_across_hosts() {
         .unwrap();
     assert_eq!(sent, workflow, "the task's workflow");
     support::delegated::complete_turn(&pair.b, &task);
-}
-
-/// With the hook off on both hosts, `atem message send` to B's selector
-/// reaches nothing remote: no envelope is put, B has nothing, and neither
-/// host makes host senders' tables.
-#[test]
-fn with_the_hook_off_a_send_reaches_no_other_host() {
-    let pair = Pair::start(Hook::Off, "");
-    let out = pair.a.agent(
-        1,
-        &["message", "send", "--to", &format!("atem:{B}"), "HS_OFF"],
-    );
-    // Stage 1's send: accepted, its selector matching no agent here.
-    assert_eq!(out["code"], 0, "{out}");
-    let id = out["stdout"].as_str().unwrap().trim().to_owned();
-    assert!(
-        pair.a
-            .message_status(&id, &[format!("{id}  accepted  *")])
-            .lines()
-            .count()
-            == 1,
-        "no task, no row to another host"
-    );
-    // Two passes of each host after it (review L7: an anchor, no fixed
-    // wait; the pass count is the debug state dump's, and a release build,
-    // which compiles host senders out, has none): nothing was put.
-    if cfg!(debug_assertions) {
-        pair.a.two_passes();
-        pair.b.two_passes();
-    }
-    assert!(pair.a.put_ids().is_empty(), "{out}");
-    assert!(pair.b.put_ids().is_empty());
-    assert!(!support::delegated::input(&pair.b).contains("HS_OFF"));
-    for host in [&pair.a, &pair.b] {
-        assert_eq!(
-            host.count(
-                "sqlite_master",
-                "name IN ('remote_deliveries', 'mail_outbox', 'mailbox_inbox')"
-            ),
-            0,
-            "{}",
-            host.id
-        );
-    }
 }
 
 /// The device list's head a host's runtime holds (its state dump).
@@ -1146,10 +996,10 @@ fn publish_to_b(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
-    let mut pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start("");
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let answer = new_key_of_b(&mut pair);
     std::fs::write(pair.b.faults().join("crash_before_enc_key_promotion"), "").unwrap();
@@ -1228,10 +1078,10 @@ fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
-    let mut pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start("");
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let new = rotate_b(&mut pair, false);
     let file = key_file(&pair.b);
@@ -1264,10 +1114,10 @@ fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key() {
-    let mut pair = Pair::start(Hook::On, "");
+    let mut pair = Pair::start("");
     let old = kid_of_slot(&key_file(&pair.b)["current"]);
     let new = rotate_b(&mut pair, true);
     let file = key_file(&pair.b);

@@ -1,16 +1,15 @@
 //! Relay only: a paired host (`App::paired_host`: a device list pinned,
-//! device-list files that don't open while a pairing record exists, or the
-//! control feeds on) reaches
+//! device-list files that don't open while a pairing record exists) reaches
 //! Astation only through its relay identity room, never the local
 //! `astation_ws` (the owner's decision of 2026-12-20: Astation dropped its
 //! local Station proxy, #234 7879564098). The connect loop
-//! (`App::spawn_astation_connect`) skips the local link, and a local link
-//! that is up or comes up is dropped once no Astation operation runs on
-//! it. The local link is for pairing only (`atem pair` with no pairing
-//! record, or a paired host with no list pinned yet), whose link is its
-//! operation's from the install (`OpCall::Install`), so no pass drops it in
-//! between. (The host policy of session-v1 §R9.8a, which a manager set
-//! inside an r9 channel, is removed: a paired host is relay only anyway.)
+//! (`App::spawn_astation_connect`) skips the local link, and a local link that
+//! is up or comes up is dropped once no Astation operation runs on it. The
+//! local link is for pairing only (`atem pair` with no pairing record, or a
+//! paired host with no list pinned yet), whose link is its operation's from
+//! the install (`OpCall::Install`), so no pass drops it in between. (The host
+//! policy of session-v1 §R9.8a, which a manager set inside an r9 channel, is
+//! removed: a paired host is relay only anyway.)
 use super::App;
 use crate::websocket_client::LinkVia;
 

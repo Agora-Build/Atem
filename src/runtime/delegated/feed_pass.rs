@@ -6,14 +6,13 @@
 //! it changes; the pending records re-verified when the list moves; the
 //! `atem status` line.
 //!
-//! - **When the sync runs.** On every pass with the control feeds on, the
-//!   feeds loaded and the receipt database healthy, a pause included (an
-//!   invalid `runtime.toml`, hosting switched off): a record's standing is
-//!   published at its commit whatever host-work's pass does (Decision 16),
-//!   so a sender revoked during a pause doesn't keep its standing. A
-//!   runtime started paused loads the feeds when hosting resumes; until
-//!   then nothing syncs, services are `busy` and no delegated task starts
-//!   (fail closed).
+//! - **When the sync runs.** On every pass with the feeds loaded and the
+//!   receipt database healthy, a pause included (an invalid `runtime.toml`,
+//!   hosting switched off): a record's standing is published at its commit
+//!   whatever host-work's pass does (Decision 16), so a sender revoked during
+//!   a pause doesn't keep its standing. A runtime started paused loads the
+//!   feeds when hosting resumes; until then nothing syncs, services are `busy`
+//!   and no delegated task starts (fail closed).
 //! - **Re-verification** (Task 32 review). The pending records are applied
 //!   again once at start after the load, and whenever the device list the
 //!   start view holds moved (its head, every commit path alike: carriages,
@@ -21,15 +20,12 @@
 //!   applied device-list `seq` did, in their own transaction; after a
 //!   record whose revocation applied, in that record's own (the sync does
 //!   it). Host-work's applied device-list `seq` is the one host senders'
-//!   device-list effects are written up to (`host_senders_pass`), with
-//!   `host.senders` on; with it off it is 0, so a host principal's
-//!   interrupt waits, as in step 4.
+//!   device-list effects are written up to (`host_senders_pass`).
 //! - **Records carried on channels** (design II.3.1, host-work-v1 §11.1
-//!   "Carriage"), with `host.senders` on: a native member's
-//!   `control_records`, host principals' records only (the r9 engine
-//!   refused anything else), applied as a feed's records are, in one
-//!   transaction with their effects, and answered on the channel
-//!   ([`HostBridge::control_records_pass`]).
+//!   "Carriage"): a native member's `control_records`, host principals'
+//!   records only (the r9 engine refused anything else), applied as a feed's
+//!   records are, in one transaction with their effects, and answered on the
+//!   channel ([`HostBridge::control_records_pass`]).
 //! - **What the feed store sees** (Task 33 review I1). The sync runs
 //!   whether or not host-work's pass does (a pause skips it), so each step
 //!   gives the store the Station link's own origin itself (positions name
@@ -59,9 +55,9 @@ use crate::runtime::delegated::sync::{Clocks, Closed, PageCx};
 use crate::session_protocol::membership::ListState;
 use atem_client::control::{ControlSyncResult, Heads, RelayError};
 
-/// Why a `control_records` call isn't applied now (`busy`): the hook off,
-/// the device list not serving, the control state not loaded, or its
-/// transaction failed. The carrier delivers it again.
+/// Why a `control_records` call isn't applied now (`busy`): the device list
+/// not serving, the control state not loaded, or its transaction failed. The
+/// carrier delivers it again.
 const RECORDS_NOT_APPLIED: &str = "control records not applied now";
 
 /// The re-verified records kept for Task 35 at most (`keep_reapplied`).
@@ -102,16 +98,12 @@ pub(crate) fn sync_clocks() -> Clocks {
 impl HostBridge {
     /// Host-work's applied device-list `seq` for `list` (design II.3.1): host
     /// senders' device-list effects are durable up to it
-    /// (`host_senders_pass`), with `host.senders` on; 0 otherwise, as in step
-    /// 4 (nothing writes them: a host principal's interrupt waits). A row
+    /// (`host_senders_pass`). A row
     /// that can't be read counts as 0: the interrupt waits (fail closed),
     /// and the next pass of host senders' effects faults on it. Kept in
     /// memory once that pass wrote or read it, for this identity and list;
     /// the store is read only while it is unknown.
     pub(crate) fn host_applied_seq(&self, list: &ListState) -> u64 {
-        if !(self.features.delegated && self.features.senders) {
-            return 0;
-        }
         let genesis = list.membership.genesis_hash();
         if let Some((identity, kept, seq)) = &self.work.applied_seq
             && *kept == genesis
@@ -191,7 +183,7 @@ impl HostBridge {
     /// gate closed (`Station::on_identity`), and the App asked to reconnect
     /// it at the pass's end.
     pub(crate) fn station_identity(&mut self) {
-        // No Station link without `host.delegated`: nothing to hand over.
+        // No Station link (no pinned list): nothing to hand over.
         if self.station.is_none() {
             return;
         }
@@ -345,9 +337,6 @@ impl HostBridge {
     /// doesn't serve; a transaction that fails is tried again at the next
     /// pass.
     pub(crate) fn feeds_reverify(&mut self) {
-        if !self.may_hold_delegated() {
-            return;
-        }
         let Some(list) = self.start_view().list.clone() else {
             return;
         };
@@ -424,8 +413,7 @@ impl HostBridge {
     /// effects on the tasks (`effects::act`: an intent for each of the
     /// host's tasks admitted before that revoke whose turn may run). Their
     /// results, in order, once committed; what the effects ask after the
-    /// commit goes with the feed's. `busy` with nothing applied: the hook
-    /// off, the list not serving, the control state not loaded for it, or a
+    /// commit goes with the feed's. `busy` with nothing applied: the list not serving, the control state not loaded for it, or a
     /// transaction that failed.
     pub(crate) fn apply_carried_records(
         &mut self,
@@ -437,9 +425,6 @@ impl HostBridge {
             code: "busy",
             detail: Some(RECORDS_NOT_APPLIED.into()),
         };
-        if !(self.features.delegated && self.features.senders) {
-            return Err(busy());
-        }
         let list = self.start_view().list.clone().ok_or_else(busy)?;
         if !FeedStore::serves(&list) || loaded(&self.work, Some(&list), &self.work_host()).is_none()
         {
@@ -527,11 +512,7 @@ impl HostBridge {
             return Vec::new();
         };
         let now_d = self.start_view().now_d_ms;
-        // Host senders' revoke entries' results only with `host.senders`:
-        // with it off, rows an earlier run wrote wait as they are (ruling
-        // R57, L1).
-        let entries = self.features.delegated && self.features.senders;
-        feeds.acks_due(link, now_d, entries)
+        feeds.acks_due(link, now_d)
     }
 
     /// An ack's wire text, by the shared core's builder; one it refuses
@@ -657,8 +638,7 @@ impl HostBridge {
     /// its socket yet and the App's link still is; it is dropped only once
     /// neither is (the socket gone), the book's acknowledgments sent on
     /// that socket still read as never sent, so they go again on the next
-    /// link (review N2). With no Station link (the hook off) it does
-    /// nothing.
+    /// link (review N2). With no Station link it does nothing.
     pub(crate) fn station_suspension(&mut self, app: &crate::app::App) {
         if let Some(s) = app.service_suspension.as_ref()
             && let (Some(notice), Some(socket)) = (s.notice, s.socket())
@@ -730,18 +710,15 @@ impl HostBridge {
     /// transaction committed ([`Followup`], design I.5.5 to I.5.7), carried
     /// out after the Station's messages and in host-work's pass, hosting
     /// paused or not (a stop always wins), in their order:
-    /// - **the fences** first, at once (a later error drops none): with
-    ///   the control feeds on, session-v1's §H fence of the revoked service,
-    ///   each attachment closed after `unauthorized`, `revoked`
-    ///   (`R9Host::fence_revoked`, once per revoke), and of the held one,
-    ///   each closed after `busy`, `paused` (`R9Host::fence_held`, when the
-    ///   session host knows it), checked or not, released since or not, so
-    ///   a hold's result goes only after its fence; a hold of a service the
-    ///   same batch revokes (one page or pass, either order) asks none: the
-    ///   revoke's fence wins and closes after `unauthorized`, `revoked`;
-    ///   with it off a record
-    ///   still reaches the tasks it holds, but nothing of session-v1 (hook
-    ///   off = main);
+    /// - **the fences** first, at once (a later error drops none):
+    ///   session-v1's §H fence of the revoked service, each attachment closed
+    ///   after `unauthorized`, `revoked` (`R9Host::fence_revoked`, once per
+    ///   revoke), and of the held one, each closed after `busy`, `paused`
+    ///   (`R9Host::fence_held`, when the session host knows it), checked or
+    ///   not, released since or not, so a hold's result goes only after its
+    ///   fence; a hold of a service the same batch revokes (one page or pass,
+    ///   either order) asks none: the revoke's fence wins and closes after
+    ///   `unauthorized`, `revoked`;
     /// - then the services' r9 admission as the control state stands
     ///   ([`HostBridge::sync_services`]: the held services' `hello`s
     ///   refused, `HostBridge::sync_held`);
@@ -772,13 +749,11 @@ impl HostBridge {
         for followup in followups {
             match followup {
                 Followup::Fence { principal } => {
-                    if self.features.controls {
-                        let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
-                        self.r9_exec(effects, cx);
-                    }
+                    let effects = self.r9_call(|r9, parts| r9.fence_revoked(&principal, parts));
+                    self.r9_exec(effects, cx);
                 }
                 Followup::HoldFence { principal } => {
-                    if self.features.controls && !revoked.contains(&principal) {
+                    if !revoked.contains(&principal) {
                         let effects = self.r9_call(|r9, parts| r9.fence_held(&principal, parts));
                         self.r9_exec(effects, cx);
                     }
@@ -821,10 +796,7 @@ impl HostBridge {
 
     /// The services' r9 admission as the host's control state stands, so
     /// it never disagrees with host work's answer to the same service
-    /// (`service_refused`; ruling T35c). Only with the control feeds on
-    /// (opted in, or controls only); with them off nothing is refused for
-    /// the control state, delegated rows or not (review m2: off = main for
-    /// session-v1).
+    /// (`service_refused`; ruling T35c).
     /// - **Unchecked** (`controls_unchecked`: damaged, not loaded, never
     ///   read, another identity's, or a receipt-database fault): every
     ///   service's `hello` is refused `busy`, `revocations not yet
@@ -841,20 +813,11 @@ impl HostBridge {
     /// `revoked`, then `busy`, `revocations not yet checked`, then `busy`,
     /// `paused`.
     pub(in crate::runtime::host_bridge) fn sync_services(&mut self, cx: &mut Cx) {
-        if self.features.controls {
-            self.read_kept();
-        }
-        let unchecked = self.features.controls && self.controls_unchecked();
+        self.read_kept();
+        let unchecked = self.controls_unchecked();
         if unchecked != self.r9.services_unchecked() {
             let effects = self.r9_call(|r9, parts| r9.set_services_unchecked(unchecked, parts));
             self.r9_exec(effects, cx);
-        }
-        if !self.features.controls {
-            if !self.r9.revoked_services().is_empty() {
-                self.r9.set_revoked_services(HashSet::new());
-            }
-            self.clear_held(cx);
-            return;
         }
         if !unchecked {
             self.sync_revoked(cx);
@@ -912,8 +875,8 @@ impl HostBridge {
         self.r9_exec(effects, cx);
     }
 
-    /// No service held in the r9 engine (the hook off, as on main; or
-    /// another identity's standings): nothing is fenced for it.
+    /// No service held in the r9 engine (another identity's standings, say):
+    /// nothing is fenced for it.
     fn clear_held(&mut self, cx: &mut Cx) {
         if self.r9.held_services().is_empty() {
             return;
@@ -1061,11 +1024,6 @@ impl HostBridge {
         for line in station.feed.take_lines() {
             eprintln!("{line}");
         }
-        // A link that runs for unlock custody alone (#234) has no gate to
-        // publish: nothing reads the start view without the control feeds.
-        if !self.features.controls {
-            return;
-        }
         if let Some((own, open)) = station.feed.take_gates() {
             self.start_view().gates.set_feeds(own, open);
         }
@@ -1087,13 +1045,13 @@ impl HostBridge {
 
     /// `atem status`'s `Control feeds:` line (host-work-v1 §11.4, Decisions
     /// 12 and 20): a control state that doesn't read, with the way out;
-    /// else, with the control feeds on (`host.delegated`, or an opted-out
-    /// host's controls-only mode), the host's own Station's gate in the
+    /// else the host's own Station's gate in the
     /// start check's order (`device list update pending` before
     /// `revocations not yet checked`), with the evidence and pending
     /// counts and the sync's alerts (how many in this run, the latest; their
-    /// runtime.log lines are hourly). None otherwise (the feeds off: as
-    /// main).
+    /// runtime.log lines are hourly). None with no Station link (no list
+    /// pinned), or while the host keeps no control state (hosting off since
+    /// its store was made).
     pub fn feeds_status(&self) -> Option<String> {
         let store = self
             .dir
@@ -1101,24 +1059,12 @@ impl HostBridge {
             .unwrap_or(&self.dir)
             .join("host-work.sqlite");
         if matches!(self.work.feeds, Feeds::Damaged) {
-            // Services are refused for it only with the control feeds on
-            // (ruling T35f, m2: with them off nothing is, as on main).
-            let services = if self.features.controls {
-                "; services are refused (busy) until it reads"
-            } else {
-                ""
-            };
             return Some(format!(
-                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`{services}",
+                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
                 store.display()
             ));
         }
-        // A Station link that runs for unlock custody alone (#234) has no
-        // feed: no line.
-        if !self.features.controls {
-            return None;
-        }
-        let station = self.station.as_ref()?;
+        let station = self.station.as_ref().filter(|_| self.keeps_controls())?;
         let view = self.start_view();
         let list = view.list.as_ref();
         let deferred = list.is_some_and(|l| l.deferred.is_some());
@@ -1187,7 +1133,7 @@ impl HostBridge {
         };
         // Why services are refused, if they are (ruling T35d), with the way
         // out.
-        let services = if !(self.features.controls && self.controls_unchecked()) {
+        let services = if !self.controls_unchecked() {
             String::new()
         } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
             // First: a store that can't be opened faults the receipt
@@ -1209,8 +1155,8 @@ impl HostBridge {
             "; services are refused (busy) until the control state loads".to_string()
         };
         // The mailboxes' parts (design II.5; designs/offline-tasks.md
-        // §3.2): host senders' with `host.senders`, the native mailbox's
-        // with `host.native_mail` once one is announced.
+        // §3.2): host senders', and the native mailbox's once one is
+        // announced.
         let mail = self
             .mail_status()
             .map(|m| format!("; {m}"))

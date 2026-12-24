@@ -1,8 +1,7 @@
 //! (`impl HostBridge`) `atem message cancel` and `complete` of a task on
 //! another host (the delegated host-work design II.4.4, II.7; host-work-v1
-//! §11.5, "On the sending host"), with `host.senders` on (the
-//! `[host_senders]` opt-in, or the debug-only hook; with it off, or for a
-//! task no status of another host named, the commands are stage 1's).
+//! §11.5, "On the sending host"; for a task no status of another host named,
+//! the commands are stage 1's).
 //!
 //! - **Which task.** A task id another host's status recorded for one of
 //!   this host's messages (`remote_tasks`).
@@ -69,8 +68,7 @@ impl HostBridge {
     /// `stop` of the task `task_id` on another host, by `caller` (none: the
     /// owner; `sessions` for a complete's process check), as the module
     /// docs say: its host and what became of it, once committed; `None`
-    /// when no other host's task has that id (or host senders are off), so
-    /// stage 1's answer stands.
+    /// when no other host's task has that id, so stage 1's answer stands.
     pub(super) fn remote_stop(
         &mut self,
         caller: Option<&SessionId>,
@@ -78,9 +76,6 @@ impl HostBridge {
         stop: Stop,
         sessions: Option<&BTreeMap<SessionId, BrokerSession>>,
     ) -> Result<Option<RemoteStop>> {
-        if !self.senders_on() {
-            return Ok(None);
-        }
         let Some(store) = self.work.store.as_ref() else {
             return Ok(None);
         };
@@ -177,7 +172,7 @@ impl HostBridge {
         })
     }
 
-    /// The held `complete`s, each pass with `host.senders` on (ruling R50):
+    /// The held `complete`s, each pass (ruling R50):
     /// those whose message expired on `D` expired; each one a status made
     /// due sealed under its own id with the result frozen at the command,
     /// and enqueued with its row `ready`, in one transaction; one that can't
@@ -185,7 +180,7 @@ impl HostBridge {
     /// longer signing) dropped with why; none while nothing can be sealed
     /// (no list, host key or `D`).
     pub(super) fn remote_stops_pass(&mut self) {
-        if !self.senders_on() || self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
+        if self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
             return;
         }
         let Some(now_d) = self.start_view().now_d_ms else {

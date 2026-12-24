@@ -289,7 +289,6 @@ pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bo
 mod tests {
     use super::*;
     use crate::runtime::delegated::{FeedRef, SenderClass, classify};
-    use crate::runtime::test_hooks::HostFeatures;
     use crate::session_protocol::membership::r9log::{TestLog, auth, host_now, secret};
     use atem_client::KeyProvider;
 
@@ -381,13 +380,13 @@ mod tests {
                 Principal::Native {
                     device_id: id.into(),
                 },
-                classify(principal, &log.log, &Covers, on()),
+                classify(principal, &log.log, &Covers),
             ),
             None => (
                 Principal::Service {
                     device_id: principal.strip_prefix("service:").unwrap().into(),
                 },
-                classify(principal, &log.log, &Covers, on()),
+                classify(principal, &log.log, &Covers),
             ),
         };
         let mut now = host_now();
@@ -398,10 +397,6 @@ mod tests {
             panic!("{principal} is delegated");
         };
         Admission::freeze(&authority, sender, "r", 1, log.log.head().seq)
-    }
-
-    fn on() -> HostFeatures {
-        HostFeatures::parse("host.delegated").unwrap()
     }
 
     fn ask(

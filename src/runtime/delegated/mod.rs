@@ -1,14 +1,7 @@
 //! Delegated host work (the delegated host-work design, Part I;
 //! host-work-v1 §11 and §11.6, session-v1 R9.14): the lifecycle a delegated
-//! sender's task has, behind `host.delegated` and `host.alerts`, and host
-//! senders' side of it behind `host.senders`. The runtime's start decides
-//! them once (`host_work::startup_features`, `HostMode`): `host.delegated`
-//! with the `[delegated]` opt-in (the owner's decision, 2026-12-13), and
-//! with `host.senders` the `[host_senders]` opt-in, in every build;
-//! `host.alerts` only with the debug-only hook (`test_hooks::host_features`),
-//! which can turn the others on too and which release builds compile out.
-//! Not opted in, a host keeps at most the control feeds' enforcement
-//! (controls only) and admits nothing delegated.
+//! sender's task has, and host senders' side of it. It runs on every host
+//! with a pinned device list.
 //!
 //! Here: who is delegated ([`classify`]: design I.1.3),
 //! the admission record a delegated sender's task gets ([`Admission`],
@@ -18,8 +11,7 @@
 //! ([`start::launch_check`], I.4.3 "Launches"), who may query, cancel or
 //! complete it ([`authority`], I.4.5), the interrupt intents
 //! that stop its attempt at its deadline ([`intents`], I.4.4, I.5.7), which
-//! `work_interrupt` shares (§11.2; the bridge serves it), what the bridge
-//! answers the delegated ops it doesn't serve ([`request`]), the owner's
+//! `work_interrupt` shares (§11.2; the bridge serves it), the owner's
 //! alerts and the capacity limits on unknown outcomes ([`alerts`], I.4.6),
 //! the resolution of an unknown outcome ([`resolve`], I.4.6), §11.6's
 //! detail texts ([`details`]), the host's Station link with its own
@@ -29,15 +21,14 @@
 //! tasks, in that transaction ([`effects`], I.5.5 to I.5.7), and the
 //! acknowledgments of their results to the host's Station, written there
 //! too ([`acks`], I.5.8, §11.4). Host senders (`host:<host_id>`, design
-//! Part II; host-work-v1 §11.5), behind `host.senders`, which the opt-in
-//! turns on with `host.delegated` (and the hook only with it): who they are
+//! Part II; host-work-v1 §11.5): who they are
 //! and what they may do
 //! ([`host_senders`]); on the receiving host the mailbox ([`mailbox`],
 //! [`mailbox_store`]) and the admission of what it opens ([`admit`]); on
 //! the sending host the plan, the delivery rows and the puts
 //! ([`send_plan`], [`remote_send`], [`outbox`], [`puts`]); and the results
 //! back on both ([`results_back`]). Natives' sealed objects (designs/
-//! offline-tasks.md, behind `host.native_mail`): the native mailbox, a
+//! offline-tasks.md): the native mailbox, a
 //! second client on the same Station link ([`mailbox`]) over its own tables
 //! ([`native_mail_store`], admission's early stops among them), and the
 //! admission of what it opens (the bridge's `admit_native.rs`: tasks with
@@ -69,20 +60,12 @@ pub mod station;
 pub mod sync;
 pub mod task_hints;
 
-use crate::runtime::test_hooks::HostFeatures;
-use crate::session_protocol::r9::HostWorkError;
 use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberStatus, Membership, service_key_fingerprint};
 use atem_client::principal::{Authority, Need, Op, op_names};
-use atem_client::session::host_work::{DELEGATED_FEATURE, Request, ResultBody};
 use atem_client::session::wire::is_delegated_sender;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-/// The detail of a `host.delegated` op the host advertises but doesn't
-/// serve yet (`busy`, host-work-v1 §7: a request it can't take now). Not a
-/// §11.6 detail: it names no task's state.
-pub const DELEGATED_NOT_SERVED: &str = "host.delegated is not served yet";
 
 /// The Station feed that covers a service (design I.5.2): the Station's
 /// origin and the feed's id.
@@ -102,8 +85,7 @@ pub enum DelegatedSender {
     /// A service (`service:<id>`) the feed covers: its stops come from that
     /// feed's control records and the device list.
     Service { device_id: String, feed: FeedRef },
-    /// Another host of the account (`host:<host_id>`, design II.2.1), with
-    /// `host.senders` on: its stops come from the device list
+    /// Another host of the account (`host:<host_id>`, design II.2.1): its stops come from the device list
     /// (`host_sender_revoke`, `remove_host`, project narrowing) and a
     /// native manager's `interrupt_running` record (II.3). What it held when
     /// classified: its authorization generation (II.3.1: the `seq` of its
@@ -121,8 +103,8 @@ pub enum DelegatedSender {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SenderClass {
     Delegated(DelegatedSender),
-    /// Host-work v1's (§4): browser grants, services no feed covers,
-    /// `local`, and everyone while `host.delegated` is off.
+    /// Host-work v1's (§4): browser grants, services no feed covers and
+    /// `local` (with no open device list, every sender but a host).
     V1,
     /// A service in effect on the list while the host's control state
     /// can't be read (`feeds::Feeds` damaged or not loaded): whether a feed
@@ -131,11 +113,10 @@ pub enum SenderClass {
     /// wouldn't stop (ruling T32b: damage loosens nothing). `classify`
     /// never gives it: the bridge does (`HostBridge::sender_class`).
     Unchecked,
-    /// A host sender (`host:<host_id>`) that may not send now: `host.senders`
-    /// off, not a current host of the list, or revoked as a sender. Never v1:
-    /// a host sender has no v1 path (it never opens a channel, design
-    /// II.2.1), so its work is refused. No channel principal is a `host:`
-    /// one, so with the hook off nothing reaches this (as on main).
+    /// A host sender (`host:<host_id>`) that may not send now: not a current
+    /// host of the list, or revoked as a sender. Never v1: a host sender has
+    /// no v1 path (it never opens a channel, design II.2.1), so its work is
+    /// refused. No channel principal is a `host:` one.
     Refused,
 }
 
@@ -438,34 +419,27 @@ impl Admission {
     }
 }
 
-/// Who is delegated (design I.1.3, step 4's Decision 13), with
-/// `host.delegated` on: a native member in effect on the host's pinned
+/// Who is delegated (design I.1.3, step 4's Decision 13): a native member in effect on the host's pinned
 /// device list (`list`), and a service in effect there that a feed this
 /// host syncs covers (`controls`). Everyone else keeps v1: browser grants,
 /// services no feed covers, `local` and anything that isn't a principal of
 /// the list.
 ///
-/// A host sender (`host:<host_id>`, design II.2.1) is delegated only with
-/// `host.senders` on (which needs `host.delegated`), while it is a current
+/// A host sender (`host:<host_id>`, design II.2.1) is delegated only while it is a current
 /// host of the list (an `add_host`, no `remove_host` since) and authorized
 /// as a sender (II.3.1), with its generation and epoch now
-/// ([`DelegatedSender::Host`]); otherwise it is [`SenderClass::Refused`],
-/// whatever the hook says: it has no v1 path. Whether a route and a project
+/// ([`DelegatedSender::Host`]); otherwise it is [`SenderClass::Refused`]:
+/// it has no v1 path. Whether a route and a project
 /// let it send is [`host_senders::host_sender_permits`].
 ///
 /// The caller passes the host's device list only while it is open and
 /// serving (pinned, not held, frozen or faulted): otherwise a native member
 /// is v1, never delegated (`HostBridge::sender_class`).
-pub fn classify(
-    principal: &str,
-    list: &Membership,
-    controls: &dyn ControlView,
-    features: HostFeatures,
-) -> SenderClass {
+pub fn classify(principal: &str, list: &Membership, controls: &dyn ControlView) -> SenderClass {
     if principal.starts_with("host:") {
-        return host_senders::classify_host(principal, list, features);
+        return host_senders::classify_host(principal, list);
     }
-    if !features.delegated || !is_delegated_sender(principal) {
+    if !is_delegated_sender(principal) {
         return SenderClass::V1;
     }
     let kind = |device_id: &str| {
@@ -501,30 +475,11 @@ pub fn active_service<'p>(principal: &'p str, list: &Membership) -> Option<&'p s
         .map(|_| device_id)
 }
 
-/// What the bridge answers a `host.delegated` or `host.alerts` op that
-/// reached it (`work_interrupt`, `work_resolve`, `alert_list`) while it
-/// doesn't serve it, after the checks every host-work request has. With its
-/// feature off: `busy` and nothing else, as before the hook existed (the
-/// channel refuses the op while the feature isn't listed, so none gets here
-/// then; one that did is never half-served). `host.delegated`'s ops with it
-/// on: `busy`, saying the feature isn't served yet ([`DELEGATED_NOT_SERVED`]);
-/// none comes here now: the bridge serves `work_resolve` and
-/// `work_interrupt` with `host.delegated` on ([`resolve`], [`intents`]), and
-/// `alert_list` with `host.alerts` on ([`alerts`]).
-pub fn request(features: HostFeatures, req: &Request) -> Result<ResultBody, HostWorkError> {
-    let detail =
-        (req.feature() == DELEGATED_FEATURE && features.delegated).then_some(DELEGATED_NOT_SERVED);
-    Err(HostWorkError {
-        code: "busy",
-        detail: detail.map(Into::into),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
-    use atem_client::session::host_work::{self as hw, HostTarget};
+    use atem_client::session::host_work::{self as hw};
 
     const HOST: &str = "host-d";
 
@@ -544,11 +499,6 @@ mod tests {
             host_now().wall_ms + 3_600_000,
         );
         log
-    }
-
-    /// The hook's value with `host.delegated` on.
-    fn on() -> HostFeatures {
-        HostFeatures::parse("host.delegated").unwrap()
     }
 
     fn feed() -> FeedRef {
@@ -577,62 +527,18 @@ mod tests {
         })
     }
 
-    /// The three delegated ops, as a channel hands them to the runtime.
-    fn ops() -> [hw::Request; 3] {
-        let host = HostTarget {
-            account_id: "acct-d".into(),
-            atem_device_id: HOST.into(),
-            host_trust_gen: 1,
-        };
-        let id = || uuid::Uuid::new_v4().to_string();
-        [
-            hw::Request::WorkInterrupt {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                task_id: id(),
-                rollback: None,
-            },
-            hw::Request::WorkResolve {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                task_id: id(),
-                resolution: hw::Resolution::Failed {
-                    detail: "agent exited".into(),
-                },
-            },
-            hw::Request::AlertList {
-                v: 1,
-                id: id(),
-                host,
-                after: None,
-            },
-        ]
-    }
-
-    /// `busy` with no detail: what the bridge answered before the hook
-    /// existed.
-    fn busy() -> Result<hw::ResultBody, HostWorkError> {
-        Err(HostWorkError {
-            code: "busy",
-            detail: None,
-        })
-    }
-
     /// Design I.1.3, Decision 13: a native member on a host with a pinned
     /// device list is delegated (its stops come from the device list, so no
-    /// feed is needed), once the hook turns `host.delegated` on. Only a
-    /// native member in effect on the list is.
+    /// feed is needed). Only a native member in effect on the list is.
     #[test]
     fn native_member_tasks_are_delegated() {
         let log = list();
         assert_eq!(
-            classify("member:dev-phone", &log.log, &NoFeeds, on()),
+            classify("member:dev-phone", &log.log, &NoFeeds),
             native("dev-phone")
         );
         assert_eq!(
-            classify("member:dev-mac", &log.log, &NoFeeds, on()),
+            classify("member:dev-mac", &log.log, &NoFeeds),
             native("dev-mac")
         );
         // A feed's standing changes nothing for a native.
@@ -640,26 +546,15 @@ mod tests {
             classify(
                 "member:dev-phone",
                 &log.log,
-                &Covers(vec!["member:dev-phone"]),
-                on()
+                &Covers(vec!["member:dev-phone"])
             ),
             native("dev-phone")
-        );
-        // Without the hook nobody is delegated.
-        assert_eq!(
-            classify(
-                "member:dev-phone",
-                &log.log,
-                &NoFeeds,
-                HostFeatures::default()
-            ),
-            SenderClass::V1
         );
         // Removed, unknown, or a service named as a member: not a native
         // member in effect.
         for principal in ["member:dev-old", "member:dev-unknown", "member:svc-bot"] {
             assert_eq!(
-                classify(principal, &log.log, &NoFeeds, on()),
+                classify(principal, &log.log, &NoFeeds),
                 SenderClass::V1,
                 "{principal}"
             );
@@ -669,12 +564,12 @@ mod tests {
     /// Design I.1.3: a service is delegated only while a feed this host
     /// syncs covers it (none while the feeds aren't loaded: [`NoFeeds`]); browser
     /// grants, `local` and anything else keep v1, covered or not. A host
-    /// sender is never v1 (`host_senders_are_delegated_only_with_the_hook`).
+    /// sender is never v1 (`host_senders_are_delegated_while_authorized`).
     #[test]
     fn uncovered_service_browser_and_local_keep_v1() {
         let log = list();
         assert_eq!(
-            classify("service:svc-bot", &log.log, &NoFeeds, on()),
+            classify("service:svc-bot", &log.log, &NoFeeds),
             SenderClass::V1
         );
         let covers = Covers(vec![
@@ -687,21 +582,11 @@ mod tests {
             "host-work",
         ]);
         assert_eq!(
-            classify("service:svc-bot", &log.log, &covers, on()),
+            classify("service:svc-bot", &log.log, &covers),
             SenderClass::Delegated(DelegatedSender::Service {
                 device_id: "svc-bot".into(),
                 feed: feed(),
             })
-        );
-        assert_eq!(
-            classify(
-                "service:svc-bot",
-                &log.log,
-                &covers,
-                HostFeatures::default()
-            ),
-            SenderClass::V1,
-            "not without the hook"
         );
         for principal in [
             // Covered, but not a service in effect on the list.
@@ -716,14 +601,14 @@ mod tests {
             "member:dev phone",
         ] {
             assert_eq!(
-                classify(principal, &log.log, &covers, on()),
+                classify(principal, &log.log, &covers),
                 SenderClass::V1,
                 "{principal:?}"
             );
         }
         // Covered or not, a host sender is never v1.
         assert_eq!(
-            classify("host:host-other", &log.log, &covers, on()),
+            classify("host:host-other", &log.log, &covers),
             SenderClass::Refused
         );
     }
@@ -793,11 +678,6 @@ mod tests {
         }
     }
 
-    /// The hook's value with `host.delegated` and `host.senders` on.
-    fn senders_on() -> HostFeatures {
-        HostFeatures::parse("host.delegated,host.senders").unwrap()
-    }
-
     fn host_sender(host_id: &str, generation: u64, epoch: u64) -> SenderClass {
         SenderClass::Delegated(DelegatedSender::Host {
             host_id: host_id.into(),
@@ -807,59 +687,45 @@ mod tests {
     }
 
     /// Design I.1.3, II.2.1, II.3.1: a host sender (`host:<host_id>`) is
-    /// delegated only with `host.senders` on (it needs `host.delegated`),
-    /// while it is a current host of the list and authorized as a sender;
+    /// delegated while it is a current host of the list and authorized as a sender;
     /// its class names its authorization generation and its membership
-    /// epoch. Otherwise it is refused, never v1: hook off, a host no
+    /// epoch. Otherwise it is refused, never v1: a host no
     /// `add_host` names, a removed one, a revoked one. Key changes never
     /// change its authorization: a re-verification keeps both numbers; a
     /// readmit gives a new generation, a re-add a new epoch.
     #[test]
-    fn host_senders_are_delegated_only_with_the_hook() {
+    fn host_senders_are_delegated_while_authorized() {
         use crate::session_protocol::membership::r9log::MAC;
         use atem_client::membership::entry::Action;
         use atem_client::membership::{host_sender_readmit, host_sender_revoke};
         let mut log = list();
         log.add_host("host-b", 1, &secret("host b"));
         let added = log.log.head().seq;
-        let class = |log: &TestLog, features| classify("host:host-b", &log.log, &NoFeeds, features);
-        assert_eq!(
-            class(&log, senders_on()),
-            host_sender("host-b", added, added)
-        );
-        // The hook off, or `host.delegated` alone: refused, never v1.
-        for features in [HostFeatures::default(), on()] {
-            assert_eq!(class(&log, features), SenderClass::Refused, "{features:?}");
-        }
+        let class = |log: &TestLog| classify("host:host-b", &log.log, &NoFeeds);
+        assert_eq!(class(&log), host_sender("host-b", added, added));
         // No `add_host` names it, or not a host principal of the grammar.
         for principal in ["host:host-z", "host:", "host:a b", "host:host-b "] {
             assert_eq!(
-                classify(principal, &log.log, &NoFeeds, senders_on()),
+                classify(principal, &log.log, &NoFeeds),
                 SenderClass::Refused,
                 "{principal:?}"
             );
         }
         // Re-verification (a newer `add_host`, no removal): unchanged.
         log.add_host("host-b", 2, &secret("host b 2"));
-        assert_eq!(
-            class(&log, senders_on()),
-            host_sender("host-b", added, added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", added, added));
         // Revoked: refused; readmitted: the readmit's generation.
         log.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
-        assert_eq!(class(&log, senders_on()), SenderClass::Refused);
+        assert_eq!(class(&log), SenderClass::Refused);
         log.add_host("host-b", 3, &secret("host b 3"));
         assert_eq!(
-            class(&log, senders_on()),
+            class(&log),
             SenderClass::Refused,
             "a new key never readmits"
         );
         log.append(MAC, host_sender_readmit("host-b", 0).unwrap());
         let readmitted = log.log.head().seq;
-        assert_eq!(
-            class(&log, senders_on()),
-            host_sender("host-b", readmitted, added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", readmitted, added));
         // Removed: refused; added again: a new epoch, the same generation.
         log.append(
             MAC,
@@ -867,15 +733,12 @@ mod tests {
                 host_id: "host-b".into(),
             },
         );
-        assert_eq!(class(&log, senders_on()), SenderClass::Refused);
+        assert_eq!(class(&log), SenderClass::Refused);
         log.add_host("host-b", 4, &secret("host b 4"));
         let re_added = log.log.head().seq;
-        assert_eq!(
-            class(&log, senders_on()),
-            host_sender("host-b", readmitted, re_added)
-        );
+        assert_eq!(class(&log), host_sender("host-b", readmitted, re_added));
         // The admission record reads back (its sender is the task's).
-        let SenderClass::Delegated(sender) = class(&log, senders_on()) else {
+        let SenderClass::Delegated(sender) = class(&log) else {
             unreachable!()
         };
         let text = serde_json::to_value(&sender).unwrap();
@@ -909,8 +772,7 @@ mod tests {
         let phone = resolve(Principal::Native {
             device_id: "dev-phone".into(),
         });
-        let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds, on())
-        else {
+        let SenderClass::Delegated(sender) = classify(&phone.name(), &log.log, &NoFeeds) else {
             panic!("a native member is delegated");
         };
         let a = Admission::freeze(&phone, sender.clone(), "r", 3, head);
@@ -941,7 +803,7 @@ mod tests {
             device_id: "svc-bot".into(),
         });
         let covers = Covers(vec!["service:svc-bot"]);
-        let SenderClass::Delegated(sender) = classify(&bot.name(), &log.log, &covers, on()) else {
+        let SenderClass::Delegated(sender) = classify(&bot.name(), &log.log, &covers) else {
             panic!("a covered service is delegated");
         };
         let a = Admission::freeze(&bot, sender, "r", 1, head);
@@ -995,113 +857,5 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_value(&a).unwrap(), old);
-    }
-
-    /// With the hook off the delegated ops that reach the bridge are
-    /// answered as before it existed: `busy`, no detail, nothing else.
-    /// `host.alerts` without `host.delegated` turns nothing on, and
-    /// `alert_list` needs `host.alerts`.
-    #[test]
-    fn delegated_ops_stay_busy_without_the_hook() {
-        let alerts_only = HostFeatures {
-            delegated: false,
-            alerts: true,
-            senders: true,
-            native_mail: true,
-            controls: true,
-        };
-        for req in &ops() {
-            assert_eq!(request(HostFeatures::default(), req), busy(), "{req:?}");
-            assert_eq!(request(alerts_only, req), busy(), "{req:?}");
-        }
-        assert_eq!(
-            request(on(), &ops()[2]),
-            busy(),
-            "alert_list needs host.alerts"
-        );
-    }
-
-    /// With the hook on, `host.delegated`'s ops that reach `delegated` are
-    /// `busy` (§7: a request the host can't take now), saying their feature
-    /// isn't served yet. None does: `work_resolve` (Task 23) and
-    /// `work_interrupt` (Task 27) are the bridge's, and never come here with
-    /// the hook on. `alert_list` is the bridge's (Task 22): here, whatever
-    /// the hook, it is `busy` with no detail, as before the hook existed.
-    #[test]
-    fn hooked_delegated_ops_are_busy_until_served() {
-        let both = HostFeatures::parse("host.delegated,host.alerts").unwrap();
-        let [interrupt, resolve, alerts] = ops();
-        for req in [&interrupt, &resolve] {
-            assert_eq!(
-                request(both, req),
-                Err(HostWorkError {
-                    code: "busy",
-                    detail: Some(DELEGATED_NOT_SERVED.into()),
-                }),
-                "{req:?}"
-            );
-        }
-        assert_eq!(request(both, &alerts), busy());
-        assert!(DELEGATED_NOT_SERVED.starts_with(hw::DELEGATED_FEATURE));
-        // Not a detail of §11.6's table: it says nothing about a task.
-        assert!(!details::ALL.contains(&DELEGATED_NOT_SERVED));
-    }
-
-    /// Release builds compile the hook out (step 4, Decision 10): with the
-    /// variable set (every feature named), the hook reads no features, and
-    /// with them the engine lists none of `host.delegated`, `host.alerts`
-    /// and `host.senders` with hosting on, nobody is delegated and the ops
-    /// are answered as before (only the opt-ins turn them on in a release
-    /// build: the first `[delegated]` or `[host_senders]`, the last
-    /// `[host_senders]`). Run by every release test job
-    /// (`.github/workflows/test.yml`).
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn release_builds_never_turn_on_host_features() {
-        use crate::session_protocol::r9::R9Host;
-        // SAFETY: the tests that write this variable (this one and
-        // `test_hooks::tests::host_features_are_off_in_release`) write this
-        // one value, and release builds never read it at all.
-        unsafe {
-            std::env::set_var(
-                "ATEM_TEST_HOST_FEATURES",
-                "host.delegated,host.alerts,host.senders",
-            )
-        };
-        let features = crate::runtime::test_hooks::host_features();
-        assert_eq!(features, HostFeatures::default());
-        assert!(!features.senders);
-        // The hook off, a host is paired as the link rules read it (relay
-        // only, the owner's decision of 2026-12-20) only with a pinned
-        // list, never for the control feeds.
-        assert!(!crate::app::paired_host_for(features, false));
-        assert!(crate::app::paired_host_for(features, true));
-        let mut r9 = R9Host::default();
-        r9.enable_host_work(true);
-        r9.set_delegated_features(features.delegated, features.alerts);
-        r9.set_senders_feature(features.senders);
-        r9.set_native_mail_feature(features.native_mail);
-        let advertised = r9.advertised_features();
-        assert!(
-            advertised.iter().any(|f| f == hw::WORK_FEATURE),
-            "hosting is on: {advertised:?}"
-        );
-        for feature in [
-            hw::DELEGATED_FEATURE,
-            hw::ALERTS_FEATURE,
-            hw::SENDERS_FEATURE,
-            hw::NATIVE_MAIL_FEATURE,
-            hw::TASK_HINTS_FEATURE,
-        ] {
-            assert!(!advertised.iter().any(|f| f == feature), "{feature}");
-        }
-        let log = list();
-        assert_eq!(
-            classify("member:dev-phone", &log.log, &NoFeeds, features),
-            SenderClass::V1
-        );
-        for req in &ops() {
-            assert_eq!(request(features, req), busy(), "{req:?}");
-        }
     }
 }

@@ -524,13 +524,10 @@ its deadline only its text is dropped. Sending and result prompts are off by
 default.
 
 See the [runtime sample](configs/runtime.example.toml). This stage is local and
-released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
-account, as host senders) is a release opt-in, default off: `[host_senders]
-enabled = true` in `runtime.toml` on both hosts
-([agent hosting](designs/agent-hosting.md) section 2). Tasks from your phone
-that keep running after the phone leaves (delegated tasks) are a release
-opt-in of their own, default off: `[delegated] enabled = true` in
-`runtime.toml` (host senders turn them on too; same section).
+released in v0.8.5. A paired host with hosting on also runs tasks from your
+phone that keep running after the phone leaves (delegated tasks) and delivers
+messages between agents on two Atem hosts of one account
+([agent hosting](designs/agent-hosting.md) section 2).
 
 ### Vault (shared cross-agent context)
 

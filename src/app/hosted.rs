@@ -20,15 +20,12 @@ pub const INBOX_LIMIT: usize = 1024;
 /// identity).
 pub const RELAY_MESSAGE_BYTES: usize = 256 * 1024;
 /// The bound of the relay message `text` (bytes): [`RELAY_MESSAGE_BYTES`],
-/// or, while a mailbox of the host's own runs (`mailboxes`:
-/// `HostFeatures::mailboxes`, host senders' with `host.senders` or the
-/// native mailbox with `host.native_mail`), 512 KiB for a mailbox message
-/// (host-work-v1 §11.5 rule 9; designs/offline-tasks.md §2.4), told by its
-/// top-level `type` and `op` (a scan that builds no tree). With neither,
-/// as on main.
-pub fn relay_bound_with(text: &str, mailboxes: bool) -> usize {
+/// or 512 KiB for a mailbox message (host-work-v1 §11.5 rule 9;
+/// designs/offline-tasks.md §2.4), told by its top-level `type` and `op`
+/// (a scan that builds no tree).
+pub fn relay_bound(text: &str) -> usize {
     use atem_client::host_mail::mailbox::{MAX_MAILBOX_MESSAGE_BYTES, is_mailbox_op};
-    if mailboxes && crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
+    if crate::session_protocol::r9::peek::relay_op(text, is_mailbox_op) {
         MAX_MAILBOX_MESSAGE_BYTES
     } else {
         RELAY_MESSAGE_BYTES
@@ -166,8 +163,7 @@ impl App {
             return;
         };
         if hosted.relay.len() < RELAY_LIMIT
-            && (text.len() <= RELAY_MESSAGE_BYTES
-                || text.len() <= relay_bound_with(&text, self.host_features.mailboxes()))
+            && (text.len() <= RELAY_MESSAGE_BYTES || text.len() <= relay_bound(&text))
         {
             hosted.relay.push_back((link, text, stamp));
             return;
@@ -374,23 +370,21 @@ impl App {
     }
 
     /// host-work-v1 §11.4 "An identity change" (Astation's item 15 on
-    /// #120; the broker asks with the control feeds on, and in every build
-    /// when a relay link's route found another route identity at a fresh
-    /// challenge, §R9.7b: `identity_reconnect`): the host's identity moved
-    /// while its link was up, or while Astation authenticated it again (the
-    /// same socket), so that socket's association (Astation's
-    /// authentication of it, and on the relay the route proof its challenge
-    /// got) is the old identity's, and the host never relabels it the new
-    /// one's. Once nothing is in
-    /// flight (the waits of the route reconnect, above: the re-verify's own
-    /// operation first, and a re-authentication until Astation answered,
-    /// then the link is up again), the link is dropped and the normal
-    /// reconnect opens a new socket, which Astation authenticates and whose
-    /// challenge the host answers under the new identity; its Station link
-    /// then reads the feed from 0. Once per event: no link, or a link on
-    /// another socket already (a reconnect came first), ends it unused. Any
-    /// link kind: a local link's (`:8080`) authentication is the socket's
-    /// too.
+    /// #120; the broker asks, also when a relay link's route found another
+    /// route identity at a fresh challenge, §R9.7b: `identity_reconnect`): the
+    /// host's identity moved while its link was up, or while Astation
+    /// authenticated it again (the same socket), so that socket's association
+    /// (Astation's authentication of it, and on the relay the route proof its
+    /// challenge got) is the old identity's, and the host never relabels it
+    /// the new one's. Once nothing is in flight (the waits of the route
+    /// reconnect, above: the re-verify's own operation first, and a
+    /// re-authentication until Astation answered, then the link is up again),
+    /// the link is dropped and the normal reconnect opens a new socket, which
+    /// Astation authenticates and whose challenge the host answers under the
+    /// new identity; its Station link then reads the feed from 0. Once per
+    /// event: no link, or a link on another socket already (a reconnect came
+    /// first), ends it unused. Any link kind: a local link's (`:8080`)
+    /// authentication is the socket's too.
     pub fn identity_reconnect_due(&mut self, op_running: bool, admitting: bool) -> bool {
         let Some((since, socket)) = self.identity_reconnect else {
             return false;
@@ -514,14 +508,11 @@ mod tests {
         assert_eq!(app.hosted.as_ref().unwrap().relay_dropped, 1);
     }
 
-    /// host-work-v1 §11.5 rule 9: while a mailbox of the host's own runs
-    /// (`host.senders`, or `host.native_mail` alone:
-    /// designs/offline-tasks.md §2.4), a mailbox message (told by its
-    /// top-level `type` and `op`, scanned) keeps a 512 KiB bound; every
-    /// other relay message, `heads` included, and every message with
-    /// neither (as on main) keeps 256 KiB.
+    /// host-work-v1 §11.5 rule 9: a mailbox message (told by its top-level
+    /// `type` and `op`, scanned) keeps a 512 KiB bound; every other relay
+    /// message, `heads` included, keeps 256 KiB.
     #[test]
-    fn mailbox_messages_keep_their_own_bound_only_with_a_mailbox() {
+    fn mailbox_messages_keep_their_own_bound() {
         let padded = |op: &str, len: usize| {
             let head = format!(r#"{{"type":"relay","op":"{op}","pad":""#);
             let pad = "a".repeat(len - head.len() - 2);
@@ -529,37 +520,20 @@ mod tests {
         };
         let big = padded("mailbox_sync_result", RELAY_MESSAGE_BYTES + 1);
         assert_eq!(big.len(), RELAY_MESSAGE_BYTES + 1);
-        assert_eq!(relay_bound_with(&big, true), 512 * 1024);
-        assert_eq!(relay_bound_with(&big, false), RELAY_MESSAGE_BYTES);
+        assert_eq!(relay_bound(&big), 512 * 1024);
         let heads = padded("heads", RELAY_MESSAGE_BYTES + 1);
-        assert_eq!(relay_bound_with(&heads, true), RELAY_MESSAGE_BYTES);
+        assert_eq!(relay_bound(&heads), RELAY_MESSAGE_BYTES);
         let not_relay = big.replacen(r#""relay""#, r#""other""#, 1);
-        assert_eq!(relay_bound_with(&not_relay, true), RELAY_MESSAGE_BYTES);
-        // The App keeps such a page for the broker with either mailbox,
-        // `host.native_mail` alone included (offline-tasks.md §2.4: a native
-        // page over 256 KiB is never dropped), and drops it with neither.
+        assert_eq!(relay_bound(&not_relay), RELAY_MESSAGE_BYTES);
+        // The App keeps such a page for the broker (offline-tasks.md §2.4: a
+        // native page over 256 KiB is never dropped).
         let _profile = crate::test_profile::temp();
-        let kept = |features: crate::runtime::test_hooks::HostFeatures| {
-            let mut app = App::new();
-            app.hosted = Some(Hosted::default());
-            app.astation_routed = true;
-            app.host_features = features;
-            app.relay_message(big.clone(), None);
-            let hosted = app.hosted.as_ref().unwrap();
-            (hosted.relay.len(), hosted.relay_dropped)
-        };
-        let parse = |v: &str| crate::runtime::test_hooks::HostFeatures::parse(v).unwrap();
-        assert_eq!(kept(parse("host.delegated")), (1, 0), "native mail alone");
-        assert_eq!(
-            kept(parse("host.delegated,host.senders,-host.native_mail")),
-            (1, 0),
-            "host senders alone"
-        );
-        assert_eq!(
-            kept(parse("host.delegated,-host.native_mail")),
-            (0, 1),
-            "neither"
-        );
+        let mut app = App::new();
+        app.hosted = Some(Hosted::default());
+        app.astation_routed = true;
+        app.relay_message(big, None);
+        let hosted = app.hosted.as_ref().unwrap();
+        assert_eq!((hosted.relay.len(), hosted.relay_dropped), (1, 0));
     }
 
     /// §R9.7b: the reconnect after a pin waits for a running operation (or

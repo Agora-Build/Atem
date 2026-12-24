@@ -27,7 +27,7 @@
 //!   sender's task starts only, never another sender's (final readings
 //!   item 6's proviso, #120 comment 7028723996). Natives and services never
 //!   wait for the mailbox.
-//! - **A native member, with `host.native_mail`** (designs/offline-tasks.md
+//! - **A native member** also waits for the native mailbox (designs/offline-tasks.md
 //!   §3.7; agreed with Astation, #120 7689760742, item 8): its gate above,
 //!   and then the native mailbox's part ([`Gates::set_native_mail`]): the
 //!   host's native mailbox read to its announced head, nothing waiting for
@@ -81,9 +81,6 @@ pub enum GateWait {
 /// (`HostBridge::native_mail_gate`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum NativeMail {
-    /// `host.native_mail` doesn't run: no such part (the gate as before).
-    #[default]
-    Off,
     /// No native mailbox to wait for: no Station on the link, or the live
     /// link's `heads`, read after this host's `host_features` announcement
     /// on its socket, carry none. Nothing waits on the part: a native's
@@ -96,7 +93,9 @@ pub enum NativeMail {
     /// fault or reset waiting, an object left on the Station for want of
     /// room), or whether one is announced isn't known on the live link (no
     /// `heads` yet, an identity change, a suspension, this host's
-    /// announcement not yet told): every native waits.
+    /// announcement not yet told): every native waits. The default: closed
+    /// until the bridge reads it.
+    #[default]
     Closed,
 }
 
@@ -167,18 +166,6 @@ impl Gates {
         self.native_undecided = undecided;
     }
 
-    /// Whether `host.native_mail` runs: while it does, the part is never
-    /// `Off` (closed until the bridge reads it, designs/offline-tasks.md
-    /// §3.7); while it doesn't, it is `Off`.
-    pub fn native_runs(&mut self, runs: bool) {
-        if !runs {
-            self.native = NativeMail::Off;
-            self.native_undecided.clear();
-        } else if self.native == NativeMail::Off {
-            self.native = NativeMail::Closed;
-        }
-    }
-
     /// The native mailbox's part as the view holds it now (tests).
     #[cfg(test)]
     pub fn native_mail(&self) -> NativeMail {
@@ -194,9 +181,7 @@ impl Gates {
     pub fn close_stations(&mut self) {
         self.open.clear();
         self.mailbox = false;
-        if self.native != NativeMail::Off {
-            self.native = NativeMail::Closed;
-        }
+        self.native = NativeMail::Closed;
         #[cfg(test)]
         self.stood_in.clear();
     }
@@ -256,11 +241,13 @@ impl Gates {
     }
 
     /// Tests: `origin`'s feed part is open, and it is the host's own
-    /// Station's; its device-list part is the fetch's.
+    /// Station's, the native mailbox's part open; its device-list part is
+    /// the fetch's.
     #[cfg(test)]
     pub fn open_feed(&mut self, origin: &str) {
         self.own = Some(origin.to_string());
         self.open.insert(origin.to_string());
+        self.native = NativeMail::Open;
     }
 
     /// `origin`'s gate: its feed part, and its device-list part (`fetched`
@@ -313,6 +300,7 @@ mod tests {
     #[test]
     fn closed_gates_pass_only_a_caught_up_native() {
         let mut gates = Gates::default();
+        gates.set_native_mail(NativeMail::NotAnnounced, BTreeSet::new());
         assert!(!gates.open_for(&native("dev-phone"), None));
         assert!(!gates.open_for(&service(ORIGIN), None));
         gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
@@ -334,9 +322,12 @@ mod tests {
         assert!(!gates.open_for(&service("https://other.example"), None));
 
         // A start's recovery closes every Station's gate; a native's own
-        // caught-up channel still opens its own.
+        // caught-up channel still opens its own, once the native mailbox's
+        // part is read again.
         gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
         gates.close_stations();
+        assert!(!gates.open_for(&native("dev-phone"), None));
+        gates.set_native_mail(NativeMail::NotAnnounced, BTreeSet::new());
         assert!(!gates.any_station_open());
         assert!(!gates.open_for(&native("dev-tablet"), None));
         assert!(!gates.open_for(&service(ORIGIN), None));
@@ -405,19 +396,18 @@ mod tests {
         assert!(gates.open_for(&service(ORIGIN), fetched));
     }
 
-    /// designs/offline-tasks.md §3.7: with `host.native_mail`, a native's
-    /// gate is its Station's (feed and device-list parts) or its own
-    /// caught-up channel, as before, and then the native mailbox's part:
-    /// open, or none announced (no Station on the link, or the live link's
-    /// `heads` told none: the caught-up channel alone opens it then); closed
-    /// (announced and not read to its head, or not known on the live link),
-    /// every native waits. Which part holds it is the wait's: the Station's
-    /// or channel's first (`revocations not yet checked`), then the
-    /// mailbox's (`waiting for the Station's mailbox`). Every combination.
+    /// designs/offline-tasks.md §3.7: a native's gate is its Station's (feed
+    /// and device-list parts) or its own caught-up channel, as before, and
+    /// then the native mailbox's part: open, or none announced (no Station on
+    /// the link, or the live link's `heads` told none: the caught-up channel
+    /// alone opens it then); closed (announced and not read to its head, or
+    /// not known on the live link), every native waits. Which part holds it is
+    /// the wait's: the Station's or channel's first (`revocations not yet
+    /// checked`), then the mailbox's (`waiting for the Station's mailbox`).
+    /// Every combination.
     #[test]
     fn a_natives_gate_needs_the_native_mailbox_part_too() {
         let parts = [
-            NativeMail::Off,
             NativeMail::NotAnnounced,
             NativeMail::Open,
             NativeMail::Closed,
@@ -523,7 +513,7 @@ mod tests {
         gates.set_mailbox(true);
         gates.set_mailbox_undecided(BTreeSet::from(["host-b".to_string()]));
         assert_eq!(gates.wait_for(&host, None), Some(GateWait::Station));
-        // A recovery closes it; a part that is off stays off.
+        // A recovery closes it.
         let mut gates = Gates::default();
         gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
         gates.set_native_mail(NativeMail::Open, BTreeSet::new());
@@ -533,34 +523,6 @@ mod tests {
             gates.wait_for(&native("dev-phone"), None),
             Some(GateWait::Mailbox)
         );
-        let mut gates = Gates::default();
-        gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
-        gates.close_stations();
-        assert_eq!(gates.native_mail(), NativeMail::Off);
-        assert_eq!(gates.wait_for(&native("dev-phone"), None), None);
-    }
-
-    /// The re-review's R4: while `host.native_mail` runs the part is never
-    /// `Off`: closed by default (`native_runs(true)` from `Off`), a part the
-    /// bridge read kept; with it off, `Off` again and no rows.
-    #[test]
-    fn the_native_part_is_closed_by_default_while_native_mail_runs() {
-        let mut gates = Gates::default();
-        gates.open_own_station(ORIGIN);
-        assert_eq!(gates.native_mail(), NativeMail::Off);
-        assert_eq!(gates.wait_for(&native("dev-phone"), None), None);
-        gates.native_runs(true);
-        assert_eq!(gates.native_mail(), NativeMail::Closed);
-        assert_eq!(
-            gates.wait_for(&native("dev-phone"), None),
-            Some(GateWait::Mailbox)
-        );
-        gates.set_native_mail(NativeMail::Open, BTreeSet::from(["dev-tablet".to_string()]));
-        gates.native_runs(true);
-        assert_eq!(gates.native_mail(), NativeMail::Open, "kept");
-        gates.native_runs(false);
-        assert_eq!(gates.native_mail(), NativeMail::Off);
-        assert_eq!(gates.wait_for(&native("dev-tablet"), None), None, "no rows");
     }
 
     /// Final readings item 6's proviso (#120 comment 7028723996): a host

@@ -35,13 +35,10 @@
 //! an unstarted task the grant no longer covers, a route change only an
 //! unstarted one; a removal or a revocation cancels an unstarted one
 //! (`sender revoked`). Tasks awaiting their result or of unknown outcome
-//! are kept (`Store::settle_lost` reads v1 rows only). With `host.delegated`
-//! off (the hook removed after tasks were accepted, step 4's Decision 10),
-//! an unstarted task stays `blocked`, `host.delegated is off`, and expires at
-//! its deadline on the delegated clock; a started one follows its receipt.
+//! are kept (`Store::settle_lost` reads v1 rows only).
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
-use crate::runtime::delegated::start::{EXPIRED_BEFORE_SUBMISSION, Event, StartTask, may_start};
+use crate::runtime::delegated::start::{Event, StartTask, may_start};
 use crate::session_protocol::host::{
     DETAIL_SESSION_CLOSED, DETAIL_TRUST_CHANGED, Immutable, Provenance, Withdrawal,
 };
@@ -144,14 +141,6 @@ impl HostBridge {
     ) -> anyhow::Result<()> {
         let sid = r.task.target.session_id.clone();
         let order = (r.principal.clone(), sid.clone());
-        // Decision 10: accepted while `host.delegated` was on, never
-        // dispatched without it; its deadline still holds (on `D`).
-        if !self.features.delegated {
-            if now_d.is_some_and(|d| d >= r.task.expires_at) {
-                return self.settle_task(r, WorkState::Expired, EXPIRED_BEFORE_SUBMISSION);
-            }
-            return self.block(r, details::HOST_DELEGATED_IS_OFF);
-        }
         // No reading of the delegated clock: nothing is compared with a
         // deadline, so nothing starts; the task waits as it is.
         let Some(now_d) = now_d else {
@@ -432,9 +421,7 @@ impl HostBridge {
     /// receipt; one that couldn't be confirmed (the journal halted) leaves
     /// it as it is: nothing becomes `executing` until the restart, which
     /// withdraws it. The deadline is left to the start check (and the
-    /// deadline's interrupt intents), and with `host.delegated` off nothing
-    /// is withdrawn here (step 4's Decision 10: a started task follows its
-    /// receipt).
+    /// deadline's interrupt intents).
     fn withdraw_for_event(
         &mut self,
         r: &mut WorkRecord,
@@ -442,7 +429,7 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<bool> {
-        if !self.features.delegated || self.host.journal_halted() {
+        if self.host.journal_halted() {
             return Ok(false);
         }
         let Some(task) = StartTask::of(r) else {
@@ -481,9 +468,6 @@ impl HostBridge {
     /// it now if one does (a revocation while it waited cancels it, I.6.3),
     /// else back to `queued`.
     fn waiting_state(&self, r: &WorkRecord, now_d: Option<u64>) -> (WorkState, &'static str) {
-        if !self.features.delegated {
-            return (WorkState::Blocked, details::HOST_DELEGATED_IS_OFF);
-        }
         let checked = StartTask::of(r).map(|task| may_start(&self.start_view(), &task, now_d));
         match checked {
             Some(Err(event)) => event.outcome(),

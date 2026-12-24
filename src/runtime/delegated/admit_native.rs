@@ -1,9 +1,9 @@
 //! (`impl HostBridge`) Admission of natives' objects on the receiving host
 //! (designs/offline-tasks.md §3.3 to §3.5 and §3.8; host-work-v1 §11.5,
-//! "Admission of natives' objects"), with `host.native_mail` on (with
-//! `host.delegated`, in the on mode). What the native mailbox committed
-//! (`native_mail_store`: an opened `task`, `cancel`, `interrupt` or
-//! `complete`, or a refused task's `closed` row) becomes a decision here.
+//! "Admission of natives' objects"), on every paired host. What the native
+//! mailbox committed (`native_mail_store`: an opened `task`, `cancel`,
+//! `interrupt` or `complete`, or a refused task's `closed` row) becomes a
+//! decision here.
 //!
 //! - **When.** While hosting runs, gate open or not (an inbox row holds its
 //!   own sender's starts, so admission never waits for the gate): on the
@@ -274,11 +274,11 @@ fn served_while_paused(row: &NativeRow) -> bool {
 }
 
 impl HostBridge {
-    /// Each pass while hosting runs, with `host.native_mail` on (and the
-    /// store this identity's, the native mailbox's tables made): every
-    /// native inbox row decided (the module docs). The natives whose starts
-    /// the inbox holds follow it as it now stands. Debug builds: held while
-    /// a test says (`<pty faults>/hold_admission`).
+    /// Each pass while hosting runs, the store this identity's and the native
+    /// mailbox's tables made: every native inbox row decided (the module
+    /// docs). The natives whose starts the inbox holds follow it as it now
+    /// stands. Debug builds: held while a test says (`<pty
+    /// faults>/hold_admission`).
     pub(super) fn admit_native(&mut self, cx: &mut Cx) {
         self.admit_native_rows(cx, false);
     }
@@ -299,7 +299,7 @@ impl HostBridge {
     /// [`HostBridge::admit_native`], or while `paused` only the rows
     /// [`served_while_paused`].
     fn admit_native_rows(&mut self, cx: &mut Cx, paused: bool) {
-        if !self.mailbox_runs(MailboxKind::Native) || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(at) = self.native_at() else {
@@ -413,7 +413,7 @@ impl HostBridge {
     /// The native inbox's first rows, from this identity's store once its
     /// tables are made; none before.
     fn native_inbox(&self) -> anyhow::Result<Option<Vec<NativeRow>>> {
-        let Some((store, identity)) = self.mail_store_of(MailboxKind::Native) else {
+        let Some((store, identity)) = self.mail_store() else {
             return Ok(None);
         };
         if self.work.native_mail.prepared.as_ref() != Some(&identity.host) {
@@ -1091,7 +1091,7 @@ impl HostBridge {
             return Ok(true);
         };
         let device = device_id.clone();
-        if !self.mailbox_runs(MailboxKind::Native) || !inbox::stops_made(tx)? {
+        if !inbox::stops_made(tx)? {
             return Ok(true);
         }
         let Some(list) = self.send_list() else {
@@ -1114,7 +1114,7 @@ impl HostBridge {
 
     /// A channel `work_enqueue`'s new task `record` of `a` stored, its
     /// checks passed ([`HostBridge::store_new_task`]'s), with, for a
-    /// native's delegated task while the native mailbox runs, the early
+    /// native's delegated task, the early
     /// stops that native's mailbox kept for it taken first in the same
     /// transaction ([`HostBridge::take_native_stops`]; Atem's reading,
     /// agreed with Astation, #120 7689760742, item 7). `busy` when such
@@ -1128,7 +1128,7 @@ impl HostBridge {
             record.delegated.as_ref().map(|adm| &adm.sender),
             Some(DelegatedSender::Native { .. })
         );
-        if !native || !self.mailbox_runs(MailboxKind::Native) {
+        if !native {
             return self.store_new_task(record, a);
         }
         let store = self.work.store.as_ref().ok_or("busy")?;

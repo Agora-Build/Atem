@@ -1,6 +1,6 @@
 // Host senders' tasks and the device list's entries, in the bridge (design
-// II.2.2, II.3.1, II.8; host-work-v1 §11.6): the rig's host with
-// `host.delegated` and `host.senders` on, its list naming this host, host
+// II.2.2, II.3.1, II.8; host-work-v1 §11.6): the rig's host,
+// its list naming this host, host
 // B and the phone, and a project `build` listing this host and B with a
 // task's ops; route `rh` consents to `project:build`. These tests don't
 // go through the mailbox: a host sender's task is the phone's task
@@ -25,20 +25,8 @@ struct HostSenders {
 }
 
 fn host_senders_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> HostSenders {
-    let features = HostFeatures::parse("host.delegated,host.senders").unwrap();
-    host_senders_host_with(rig, root, os, features)
-}
-
-/// [`host_senders_host`] running `features` (its list opened under them).
-fn host_senders_host_with(
-    rig: &mut LocalRig,
-    root: &Path,
-    os: &ManualOs,
-    features: HostFeatures,
-) -> HostSenders {
     use crate::session_protocol::membership::r9log::secret;
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    rig.bridge.features = features;
     let mut log = TestLog::genesis("acct", &secret("delegated astation"));
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);
@@ -85,7 +73,7 @@ fn host_senders_host_with(
                 auto_report: Default::default(),
             });
     }
-    manual_clock(rig, os);
+    fresh_manual_clock(rig, os);
     rig.bridge.ensure_feeds();
     rig.bridge.start_view().gates.open_own_station(ORIGIN);
     let phone = resolve(
@@ -479,40 +467,6 @@ fn the_effects_and_the_applied_seq_commit_together() {
     });
 }
 
-/// Hook off = main: with `host.delegated` alone no pass of host senders'
-/// runs and its table is never made, whatever the device list carries.
-#[test]
-fn without_host_senders_no_effects_table_is_made() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        sign_and_carry(
-            &mut rig,
-            &mut s,
-            host_sender_revoke("host-b", true, 0).unwrap(),
-        );
-        passes(&mut rig, 3);
-        let made: bool = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='host_senders_applied')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!made);
-        assert_eq!(applied(&rig), 0);
-    });
-}
-
 // ── A native manager's later `interrupt_running` about a host sender ──
 
 /// A native manager's (the Mac's) `interrupt_running` record about host B,
@@ -687,10 +641,10 @@ fn an_interrupt_record_waits_for_its_revokes_effects() {
     });
 }
 
-/// Session-v1 R9.8, host-work-v1 §11.1 ("Carriage"): with `host.senders`
-/// on, a native member's `control_records` reaches the runtime over its
-/// channel and is answered there, `control_records_result` with one result
-/// per record, after the records applied (the intent written).
+/// Session-v1 R9.8, host-work-v1 §11.1 ("Carriage"): a native member's
+/// `control_records` reaches the runtime over its channel and is answered
+/// there, `control_records_result` with one result per record, after the
+/// records applied (the intent written).
 #[test]
 fn control_records_on_a_natives_channel_are_answered() {
     use atem_client::connect::Event as CEvent;
@@ -701,8 +655,6 @@ fn control_records_on_a_natives_channel_are_answered() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.r9.set_delegated_features(true, false);
-        rig.bridge.r9.set_senders_feature(true);
         rig.bridge.r9.enable_host_work(true);
         r9_link_up(&mut rig);
         let running = host_running(&mut rig, &s, "HS_CHANNEL_RUNNING", start).await;
@@ -747,18 +699,14 @@ fn control_records_on_a_natives_channel_are_answered() {
 
 /// Design I.1.3, II.2.1 (never v1): with no device list open (none pinned
 /// here; a frozen, held or faulted one isn't open either), a host sender is
-/// refused, not v1, whatever the hook says; every other principal is v1
-/// there, as on main.
+/// refused, not v1; every other principal is v1 there.
 #[test]
 fn a_host_sender_is_refused_without_an_open_list() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        for features in ["", "host.delegated", "host.delegated,host.senders"] {
-            rig.bridge.features = HostFeatures::parse(features).unwrap();
-            assert!(rig.bridge.open_list().is_none());
-            assert_eq!(rig.bridge.sender_class(HOST_B), SenderClass::Refused);
-            assert_eq!(rig.bridge.sender_class("member:dev-phone"), SenderClass::V1);
-        }
+        assert!(rig.bridge.open_list().is_none());
+        assert_eq!(rig.bridge.sender_class(HOST_B), SenderClass::Refused);
+        assert_eq!(rig.bridge.sender_class("member:dev-phone"), SenderClass::V1);
         let os = ManualOs::at(host_now().wall_ms);
         let _s = host_senders_host(&mut rig, root, &os);
         assert!(matches!(
@@ -1323,8 +1271,6 @@ fn a_carried_record_is_answered_while_hosting_is_paused() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.r9.set_delegated_features(true, false);
-        rig.bridge.r9.set_senders_feature(true);
         rig.bridge.r9.enable_host_work(true);
         r9_link_up(&mut rig);
         let running = host_running(&mut rig, &s, "HS_PAUSED_CARRIED", start).await;
@@ -1539,8 +1485,6 @@ fn a_carried_record_sent_during_the_pause_is_answered() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.r9.set_delegated_features(true, false);
-        rig.bridge.r9.set_senders_feature(true);
         rig.bridge.r9.enable_host_work(true);
         r9_link_up(&mut rig);
         let running = host_running(&mut rig, &s, "HS_DURING_PAUSE", start).await;
@@ -2175,46 +2119,6 @@ fn a_revokes_result_is_owed_while_the_control_state_doesnt_read() {
     });
 }
 
-/// Hook off = main: with `host.delegated` alone (no `host.senders`) host
-/// senders' effects aren't written, so no revoke entry's result is owed or
-/// sent; once `host.senders` is on, the entry's effects and result are.
-#[test]
-fn without_host_senders_no_revoke_result_is_owed() {
-    use atem_client::control::EffectKind;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = host_senders_host(&mut rig, root, &os);
-        let _ = feed_read(&mut rig, &s, 1);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        sign_and_carry(
-            &mut rig,
-            &mut s,
-            host_sender_revoke("host-b", false, 0).unwrap(),
-        );
-        let revoke = s.log.log.head().seq;
-        passes(&mut rig, 2);
-        let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![link_heads(&s)]);
-        assert!(entry_rows(&rig).is_empty());
-        assert!(entry_results(&sent.texts()).is_empty());
-        rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
-        passes(&mut rig, 1);
-        let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 100, vec![link_heads(&s)]);
-        assert_eq!(
-            entry_results(&sent.texts()),
-            [entry_result(
-                &s.log,
-                revoke,
-                revoke,
-                &[EffectKind::Revocation]
-            )]
-        );
-    });
-}
-
 /// Ruling R57, L3 (host-work-v1 §11.4, "A host sender's revoke entry"):
 /// this host's own revocation as a sender is no result it owes: nothing on
 /// this host applies it (no host sends to itself; its own sends stop by
@@ -2462,63 +2366,5 @@ fn a_new_identitys_store_reports_the_revokes_still_in_force() {
         let acks = acks_in(&texts);
         assert!(!acks.is_empty());
         assert!(acks.iter().all(|ack| ack.host_trust_gen == 2), "{acks:?}");
-    });
-}
-
-/// Ruling R57, L1: results an earlier run wrote with `host.senders` on wait
-/// while it is off (a runtime started with `host.delegated` alone): no
-/// entry result goes, the rows stay as they are, and records' acks (the
-/// cursor's here) go as before; with `host.senders` on again they go.
-#[test]
-fn stored_entry_results_wait_while_host_senders_is_off() {
-    use atem_client::control::EffectKind;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let mut s = host_senders_host(&mut rig, root, &os);
-        let _ = feed_read(&mut rig, &s, 1);
-        sign_and_carry(
-            &mut rig,
-            &mut s,
-            host_sender_revoke("host-b", false, 0).unwrap(),
-        );
-        let revoke = s.log.log.head().seq;
-        ticks(&mut rig, 1);
-        assert_eq!(entry_rows(&rig).len(), 1);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        restart(&mut rig, root, &os, false, true);
-        let mut sent = station_up(&mut rig, 2);
-        station_pass(&mut rig, 0, vec![link_heads(&s)]);
-        station_pass(&mut rig, 100, vec![]);
-        let texts = sent.texts();
-        assert!(!acks_in(&texts).is_empty(), "the cursor's ack goes");
-        assert!(entry_results(&texts).is_empty());
-        let sent_gen: Option<i64> = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT sent_gen FROM control_acks WHERE applied_seq IS NOT NULL",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(sent_gen, None, "untouched");
-        rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
-        let mut sent = station_up(&mut rig, 3);
-        station_pass(&mut rig, 200, vec![link_heads(&s)]);
-        assert_eq!(
-            entry_results(&sent.texts()),
-            [entry_result(
-                &s.log,
-                revoke,
-                revoke,
-                &[EffectKind::Revocation]
-            )]
-        );
     });
 }

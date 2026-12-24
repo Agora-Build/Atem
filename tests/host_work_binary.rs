@@ -33,6 +33,10 @@ struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
     log: TestLog,
+    /// Whether the host is verified, its device list pinned.
+    verified: bool,
+    /// The host's own Station, online from the first `start`.
+    station: Option<support::station::Online>,
     runtime: Option<Child>,
     fake: PathBuf,
     /// Debug-build context snapshots (`ATEM_TEST_CONTEXT_DIR`) for replies
@@ -47,9 +51,6 @@ struct Rig {
     /// Debug-build host clock (`ATEM_TEST_HOST_CLOCK`, `host_clock_at`);
     /// set before `start`.
     clock: Option<PathBuf>,
-    /// Debug-build delegated host-work features
-    /// (`ATEM_TEST_HOST_FEATURES`); set before `start`.
-    features: Option<&'static str>,
     /// More of the runtime's environment (debug hooks); set before `start`.
     extra_env: Vec<(String, String)>,
     /// The runtime's (and so its workers') soft `RLIMIT_MEMLOCK`, in
@@ -148,7 +149,8 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         );
         Self {
             sandbox,
-            astation: FakeAstation::start(),
+            astation: FakeAstation::start_with_relay(),
+            station: None,
             log,
             runtime: None,
             fake,
@@ -156,9 +158,9 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             faults_hook: false,
             projects: None,
             clock: None,
-            features: None,
             extra_env: Vec::new(),
             memlock: None,
+            verified,
         }
     }
 
@@ -173,7 +175,21 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         self.sandbox.dir.path().join("managed")
     }
 
+    /// The host's own Station, before a runtime connects.
+    fn station_online(&mut self) {
+        if self.verified && self.station.is_none() {
+            self.station = Some(support::station::Online::start(
+                &self.astation,
+                &self.sandbox.config(),
+                &self.log,
+                HOST,
+                1,
+            ));
+        }
+    }
+
     fn start(&mut self) {
+        self.station_online();
         let output = std::fs::File::create(self.sandbox.dir.path().join("runtime.log")).unwrap();
         let context = self.sandbox.dir.path().join("context");
         std::fs::create_dir_all(&context).unwrap();
@@ -191,9 +207,6 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         }
         if let Some(clock) = &self.clock {
             command.env("ATEM_TEST_HOST_CLOCK", clock);
-        }
-        if let Some(features) = self.features {
-            command.env("ATEM_TEST_HOST_FEATURES", features);
         }
         command.envs(self.extra_env.iter().map(|(k, v)| (k, v)));
         if let Some(bytes) = self.memlock {
@@ -2143,6 +2156,20 @@ fn a_settled_task_keeps_its_records_when_its_payloads_go() {
     let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
     assert_eq!(work(&mut dev, &mut r, &tid), completed);
     assert_eq!(message_status(&mut dev, &mut r, &message), receipt);
+    // A delegated task's reply is kept 30 days after it settled.
+    assert_eq!(
+        reply_query(&mut dev, &mut r, &tid)["result"]["reply"],
+        reply
+    );
+    host_clock_at(rig.clock.as_ref().unwrap(), expires_at + 32 * 86_400_000);
+    drop(r);
+    rig.restart();
+    let mut r = Router::new(&rig.astation);
+    let mut dev = Dev::new(&mut r, &rig.log, MAC, false);
+    within("the reply dropped", || {
+        reply_query(&mut dev, &mut r, &tid)["result"]["reply"]["dropped"] == true
+    });
+    assert_eq!(work(&mut dev, &mut r, &tid), completed);
     let dropped = reply_query(&mut dev, &mut r, &tid)["result"]["reply"].clone();
     for field in ["result_id", "state", "digest", "submitted_at"] {
         assert_eq!(dropped[field], reply[field], "{field}: {dropped}");
@@ -2501,16 +2528,8 @@ fn mark_screenshots_and_messages_share_the_durable_session_queue() {
     );
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut dev, &mut r, mark_id, "awaiting_result");
-    // The sender explicitly releases its normal session lease between turns.
-    let binding = json!({"target":task(&launch, "unused")["target"],
-        "attachment_gen":dev.a.welcome().attachment_gen});
-    let lease = dev.request(
-        &mut r,
-        json!({"op":"acquire","binding":binding,"takeover":false}),
-    );
-    assert_eq!(lease["op"], "lease", "{lease}");
-    let released = dev.request(&mut r, json!({"op":"release","binding":lease["binding"]}));
-    assert_eq!(released["op"], "lease_released");
+    // Host-work holds the session's lease only through its turn: the next
+    // task follows.
     within("ordinary message after mark turn", || {
         std::fs::read_to_string(rig.fake.join("input"))
             .unwrap_or_default()
@@ -2740,14 +2759,6 @@ fn runtime_start_initializes_once_and_check_does_not_start_a_runtime() {
         ),
         "{out}"
     );
-    // Neither opt-in (the owner's decision, 2026-12-13, adds the first line).
-    for line in [
-        "Delegated tasks after runtime restart: off (not opted in; nothing kept from an earlier opt-in)",
-        "Host senders after runtime restart: disabled",
-    ] {
-        assert!(out.contains(line), "missing {line}: {out}");
-    }
-
     let (out, err, ok) = sandbox.atem(&["runtime", "start"]);
     assert!(ok, "{out}{err}");
     let pid = sandbox.runtime_pid().unwrap();
@@ -2907,7 +2918,8 @@ fn runtime_start_reuses_an_existing_runtime_of_another_build() {
 
 #[test]
 fn runtime_start_supports_remote_launch_and_notifications_with_approved_exports() {
-    let rig = Rig::prepared("claude", |_| {});
+    let mut rig = Rig::prepared("claude", |_| {});
+    rig.station_online();
     let path = rig.sandbox.config().join("runtime.toml");
     let original = std::fs::read_to_string(&path).unwrap();
     let original = original.replace(
@@ -3390,10 +3402,11 @@ fn inline_message_fanout_dispatches_once_and_retains_independent_recipient_resul
             .unwrap_or_default()
             .contains("Review the backend contract")
     });
-    let receipt_id = statuses[0]["delivery"]["work"]["receipt_id"].clone();
     let task_id = message["recipients"][0]["recipient_id"].clone();
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut dev, &mut r, &task_id, "awaiting_result");
+    // Its one attempt's.
+    let receipt_id = work(&mut dev, &mut r, &task_id)["receipt_id"].clone();
     let result = json!({"kind":"vault","id":"review-result","version":1,"text":"reviewed","digest":atem_client::session::host_work::digest(b"reviewed")});
     dev.request(
         &mut r,
@@ -4747,18 +4760,17 @@ fn a_reply_is_redacted_before_it_is_stored_and_read() {
     );
 }
 
-/// The delegated clock in the real runtime (host-work-v1 §11.6), built
-/// because the debug hook turns `host.delegated` on, on the debug hook's
-/// readings (`ATEM_TEST_HOST_CLOCK` with its optional fields): a first
-/// reading the OS doesn't report synchronized carries the mark, a wall
-/// clock then set half an hour back holds deadlines back and `atem status`
-/// names the fix; the first synchronized reading lowers the record (one
-/// runtime.log line), and `atem status` then shows the lowering with its
-/// values instead of the fix.
+/// The delegated clock in the real runtime (host-work-v1 §11.6), on the debug
+/// hook's readings (`ATEM_TEST_HOST_CLOCK` with its optional fields): a first
+/// reading the OS doesn't report synchronized carries the mark, a wall clock
+/// then set half an hour back holds deadlines back and `atem status` names the
+/// fix; the first synchronized reading lowers the record (one runtime.log
+/// line), and `atem status` then shows the lowering with its values instead of
+/// the fix.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_HOST_FEATURES hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn atem_status_names_the_clock_fix_on_the_hooks_readings() {
     const FIX: &str = "Clock:          host clock ahead of its record; enable time synchronization (chrony with rtcsync, or systemd-timesyncd)";
@@ -4770,7 +4782,6 @@ fn atem_status_names_the_clock_fix_on_the_hooks_readings() {
         ..Delegated::defaults(0)
     }));
     rig.clock = Some(clock.path.clone());
-    rig.features = Some("host.delegated");
     rig.start();
     let db = rig.sandbox.config().join("runtime/host-work.sqlite");
     within("the clock's first reading, with the mark", || {

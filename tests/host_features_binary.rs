@@ -1,30 +1,20 @@
-//! `host_features` (#120 7428460136, agreed with Astation): with
-//! `host.senders` on (the `[host_senders] enabled = true` opt-in, or the
-//! debug hook's `host.senders`) or `host.native_mail` (which delegated
-//! host work brings, `[delegated]` alone included: designs/offline-tasks.md
-//! §3.1) a host announces each that runs, in one message, on a connection
-//! right after each route proof the Station verified there, and the Station
-//! takes it only on a link whose latest proof verified; a new challenge or
-//! proof, a refusal, a suspension and the link's end retire it, and the
-//! Station's `heads` carry the host's own mailbox only on a link that
-//! announced `host.senders` (host-work-v1 §11.5 rule 6), its native mailbox
-//! only on one that announced `host.native_mail` (designs/offline-tasks.md
-//! §2.4). Against the fake Station
+//! `host_features` (#120 7428460136, agreed with Astation): a paired host
+//! announces `host.senders` and `host.native_mail`, in one message, on a
+//! connection right after each route proof the Station verified there, and
+//! the Station takes it only on a link whose latest proof verified; a new
+//! challenge or proof, a refusal, a suspension and the link's end retire
+//! it, and the Station's `heads` carry the host's own mailbox only on a
+//! link that announced `host.senders` (host-work-v1 §11.5 rule 6), its
+//! native mailbox only on one that announced `host.native_mail`
+//! (designs/offline-tasks.md §2.4). Against the fake Station
 //! (tests/support/station.rs): first the fake itself, a raw client playing
 //! the host on a link Astation authenticated; then the real runtime on the
-//! relay with Astation in the room and on a routed relay link (these with
-//! the debug hook, so debug builds only), and in every build: the hook off and not opted in (the host
-//! never announces and no `heads` carries its mailbox), the opt-in through
-//! `runtime.toml` turned on and off across restarts (`host_senders_status`
-//! read each time), the `[delegated]` opt-in alone (`host.delegated` and
-//! `host.native_mail` without `host.senders`: `host.native_mail` announced,
-//! its native mailbox's `heads` read, the host encryption key made at start
-//! and handed to a manager, `atem status`'s `Host key:`; a native member's
-//! tasks run with its channel closed; opted out again, off or controls
-//! only), a host that never opted in (host work v1, no Station control
-//! call) and an opted-out host that keeps a revoke; and, behind the debug
-//! hook, `host.delegated` without `host.native_mail` (`-host.native_mail`:
-//! no announcement, no key, a native mailbox's `heads` refused).
+//! relay with Astation in the room and on a routed relay link (its debug
+//! state dump read, so debug builds only), and in every build: what a
+//! paired host runs from its start (the welcome's features,
+//! `host_senders_status`, the control feed and the native mailbox read, the
+//! host encryption key), across a restart and with hosting paused, and a
+//! native member's tasks run with its channel closed.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -63,11 +53,7 @@ const HOST_SEED: &str = "host features host";
 const NO_RELAY: &str = "http://127.0.0.1:1";
 /// The Station's text when it suspends the account (III.5).
 const TEXT: &str = "service suspended: account disabled at Agora.Build";
-/// The service the opt-out tests enroll (a Station's integration), and the
-/// host the clients name.
-const SVC: &str = "svc-features";
-/// A second service, revoked only once the host opted out.
-const LATER: &str = "svc-later";
+/// The host the clients name.
 const IDS: HostIds = HostIds {
     account: ACCOUNT,
     host: HOST,
@@ -83,8 +69,7 @@ fn listing(names: &[&str]) -> String {
     HostFeatures::new(names).unwrap().to_json()
 }
 
-/// The announcement a runtime with `host.senders` sends: `host.native_mail`
-/// with it, in one message (designs/offline-tasks.md §2.4, §3.1).
+/// The announcement a runtime sends: `host.senders` and `host.native_mail` in one message (designs/offline-tasks.md §2.4, §3.1).
 fn both() -> String {
     listing(&[HOST_SENDERS, HOST_NATIVE_MAIL])
 }
@@ -429,18 +414,6 @@ impl Via {
     }
 }
 
-/// The debug-only hook's features the runtime runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hook {
-    /// None (as every release build).
-    Off,
-    /// `host.delegated,host.senders` (`host.native_mail` with them).
-    Senders,
-    /// `host.delegated,-host.native_mail`: delegated host work as before
-    /// `host.native_mail` (designs/offline-tasks.md §3.1).
-    NoNativeMail,
-}
-
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
@@ -450,7 +423,6 @@ struct Rig {
     runtime: Option<Child>,
     link: u64,
     via: Via,
-    hook: Hook,
     relay_url: String,
     log: TestLog,
 }
@@ -467,40 +439,16 @@ impl HostRig for Rig {
 
 impl Rig {
     /// A verified host whose pinned list is the Mac and this host, agent
-    /// hosting on, the runtime running `hook`; the fake Station (its own
+    /// hosting on, the runtime running; the fake Station (its own
     /// `heads` silenced) holds the same list and requires no proof until
     /// the test says ([`Rig::require`]). On the relay its challenge at
     /// connect is the Station's: the fake Station answers the proof.
-    fn start(via: Via, hook: Hook) -> Rig {
-        Rig::with(via, hook, false, None)
-    }
-
-    /// [`Rig::start`]; with `service`, [`SVC`] and [`LATER`] enrolled on the
-    /// list (all ops, four hours), [`SVC`] a principal of the route beside
-    /// the Mac; with
-    /// `host_senders`, `runtime.toml` says `[host_senders] enabled` so.
-    fn with(via: Via, hook: Hook, service: bool, host_senders: Option<bool>) -> Rig {
-        Rig::opted(via, hook, service, &config_with("", host_senders))
-    }
-
-    /// [`Rig::with`], `runtime.toml` ending with `opt_in` (its opt-in
-    /// sections, if any).
-    fn opted(via: Via, hook: Hook, service: bool, opt_in: &str) -> Rig {
+    fn start(via: Via) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret(HOST_SEED);
         let mut log = TestLog::genesis(ACCOUNT, &secret("host features astation"));
         log.add_host(HOST, 1, &host_seed);
-        if service {
-            for id in [SVC, LATER] {
-                log.enroll_service(
-                    id,
-                    &atem_client::membership::ServiceScope::new([HOST])
-                        .ops(["launch", "message", "notify", "prompt", "view"]),
-                    support::r9log::host_now().wall_ms + 4 * 3_600_000,
-                );
-            }
-        }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
@@ -511,16 +459,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let mut principals = vec![format!("member:{MAC}")];
-        if service {
-            principals.push(format!("service:{SVC}"));
-        }
         private(
             &sandbox.config().join("runtime.toml"),
-            &format!(
-                "{}{opt_in}",
-                hosting_toml(&sandbox.home, &env_file, &principals)
-            ),
+            &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
         );
         let astation_in_the_room = via == Via::Relay;
         let (astation, relay_events) = FakeAstation::start_relay(move |_| Reply::Station {
@@ -540,7 +481,6 @@ impl Rig {
             runtime: None,
             link: 0,
             via,
-            hook,
             relay_url,
             log,
         };
@@ -549,7 +489,7 @@ impl Rig {
         rig
     }
 
-    /// `atem runtime` with the rig's hook, its output appended to
+    /// `atem runtime` with the debug hooks, its output appended to
     /// `runtime.log`.
     fn spawn(&self) -> Child {
         let output = std::fs::OpenOptions::new()
@@ -559,21 +499,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        // Only `Hook::Senders` and `Hook::NoNativeMail` set the debug
-        // hook's variable; their tests are ignored in release builds, which
-        // compile the hook out.
-        match self.hook {
-            Hook::Senders => {
-                command.env("ATEM_TEST_HOST_FEATURES", "host.delegated,host.senders");
-            }
-            Hook::NoNativeMail => {
-                command.env(
-                    "ATEM_TEST_HOST_FEATURES",
-                    "host.delegated,-host.native_mail",
-                );
-            }
-            Hook::Off => {}
-        }
         // A paired host never connects locally: no local Astation.
         let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
@@ -597,24 +522,12 @@ impl Rig {
             .unwrap()
     }
 
-    /// The runtime stopped (`SIGTERM`, a clean exit), `runtime.toml`'s
-    /// `[host_senders]` set to `host_senders`, and started again, on its
-    /// new link.
-    fn restart(&mut self, host_senders: bool) {
-        self.restart_opted(&config_with("", Some(host_senders)));
-    }
-
-    /// [`Rig::restart`], `runtime.toml`'s opt-in sections (`[host_senders]`,
-    /// `[delegated]`) replaced by `opt_in`.
-    fn restart_opted(&mut self, opt_in: &str) {
+    /// The runtime stopped (`SIGTERM`, a clean exit) and started again, on
+    /// its new link.
+    fn restart(&mut self) {
         let mut child = self.runtime.take().unwrap();
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
         assert!(child.wait().unwrap().success());
-        let path = self.sandbox.config().join("runtime.toml");
-        let text = std::fs::read_to_string(&path).unwrap();
-        let base = text.split("\n[host_senders]").next().unwrap();
-        let base = base.split("\n[delegated]").next().unwrap();
-        private(&path, &format!("{base}{opt_in}"));
         self.runtime = Some(self.spawn());
         self.link = self.next_link();
     }
@@ -814,87 +727,6 @@ impl Rig {
     }
 }
 
-#[test]
-fn ordinary_host_opt_in_retires_live_status_and_mailbox_on_restart() {
-    use atem_client::connect::{Event as ClientEvent, Identity};
-    use atem_client::session::host_senders_status::{FEATURE, State};
-    let mut rig = Rig::start(Via::Relay, Hook::Off);
-    rig.require();
-    let config = rig.sandbox.config().join("runtime.toml");
-    let base = std::fs::read_to_string(&config).unwrap();
-    // Preserve a valid host and project consent through both restarts.
-    let (profiles, routes) = base.split_once("[[routes]]").unwrap();
-    let routes = routes.replace(
-        &format!("principals = [\"member:{MAC}\"]"),
-        &format!("principals = [\"member:{MAC}\", \"project:acceptance\", \"host:peer\"]"),
-    );
-    let base = format!("{profiles}[[routes]]{routes}");
-    support::delegated::replace(&config, &base);
-    let mut last_runtime = None;
-    for (index, state) in [State::Disabled, State::Enabled, State::Disabled]
-        .into_iter()
-        .enumerate()
-    {
-        let enabled = state == State::Enabled;
-        if index != 0 {
-            let mut child = rig.runtime.take().unwrap();
-            // The normal shutdown boundary for this isolated runtime.
-            assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-            assert!(child.wait().unwrap().success());
-            private(
-                &config,
-                &format!("{base}\n[host_senders]\nenabled = {enabled}\n"),
-            );
-            rig.runtime = Some(rig.spawn());
-            rig.link = rig.next_link();
-        }
-        // Opted in, both names in one message (`host.native_mail` comes
-        // with delegated host work, designs/offline-tasks.md §3.1).
-        let announced: &[&str] = if enabled {
-            &[HOST_SENDERS, HOST_NATIVE_MAIL]
-        } else {
-            &[]
-        };
-        serve_until_verified(&rig.station, rig.link, announced);
-        rig.round_trip();
-        for name in [HOST_SENDERS, HOST_NATIVE_MAIL] {
-            assert_eq!(rig.station().announced(rig.link, name), enabled, "{name}");
-        }
-        let mut router = Router::on(&rig.astation, rig.link);
-        let mut manager = router
-            .connect("status", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
-            .unwrap();
-        let welcome = manager.welcome();
-        assert!(welcome.features.iter().any(|f| f == FEATURE));
-        assert_eq!(
-            welcome.features.iter().any(|f| f == "host.senders"),
-            enabled
-        );
-        // Opted out, `host.delegated` goes with it (#227 review I2), and
-        // `host.native_mail` beside it.
-        for feature in ["host.delegated", "host.native_mail"] {
-            assert_eq!(
-                welcome.features.iter().any(|f| f == feature),
-                enabled,
-                "{feature}"
-            );
-        }
-        assert_ne!(last_runtime.as_deref(), Some(welcome.runtime_gen.as_str()));
-        last_runtime = Some(welcome.runtime_gen.clone());
-        let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
-        let events = router.round("status", &mut manager, &frame).unwrap();
-        assert!(matches!(
-            &events[..],
-            [ClientEvent::HostSendersStatus(result)] if result.re == id && result.state == state
-        ));
-        router.close("status");
-    }
-}
-
-/// `runtime.toml`'s opt-in for delegated tasks alone (the owner's
-/// decision, 2026-12-13).
-const DELEGATED: &str = "\n[delegated]\nenabled = true\n";
-
 /// Whether the host-work store still marks its control state never read
 /// in full (`control_unread`; none before the table is made).
 fn never_read(rig: &Rig) -> Option<bool> {
@@ -905,39 +737,26 @@ fn never_read(rig: &Rig) -> Option<bool> {
         .ok()
 }
 
-/// The owner's decision, 2026-12-13, every build: `[delegated] enabled =
-/// true` alone turns on delegated host work without host senders, and
-/// `host.native_mail` with it (designs/offline-tasks.md §3.1, §8 row 4).
-/// The start's line names it; the host announces `host.native_mail` alone,
-/// once, after its verified proof (the exact bytes), and reads its
-/// Station's `heads`, which then carry its native mailbox: the feed read in
-/// full (a `control_sync`). Its welcome lists `host.delegated`,
-/// `host.native_mail` and `host.task_hints` (a native task's push hints to
-/// its sender, designs/offline-tasks.md §4.4, in every build) but not
-/// `host.senders`, and `host_senders_status` answers `disabled`. The host
+/// Every build, no setting: a paired host reads its Station's control feed
+/// in full (a `control_sync`) and its native mailbox once it announced both
+/// names (once, the exact bytes) after its verified proof. Its welcome lists
+/// `host.delegated`, `host.senders`, `host.native_mail` and
+/// `host.task_hints`, and `host_senders_status` answers `enabled`. The host
 /// encryption key, made at its start (pinned before the key existed), goes
 /// to a manager asking for it (its `enc_sig` verified with the host's
-/// `host_key`), and `atem status` shows it as `Host key:`. Started again
-/// opted out, its store keeping nothing (the feed read in full, no task),
-/// it runs host work v1 (`off`): no `host.delegated`, `host.native_mail` or
-/// `host.task_hints`, no announcement, no Station control call, the key's
-/// op not sent (the client core refuses it), no `Host key:` line, and the
-/// key file as it was.
+/// `host_key`), and `atem status` shows it as `Host key:`. A restart keeps
+/// all of it, the key too. Started with hosting paused, the host still
+/// announces both, `host_senders_status` answers `paused` and the welcome
+/// lists no host work.
 #[test]
-fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
-    use atem_client::connect::{ConnectError, Event as ClientEvent, Identity};
+fn a_paired_host_runs_delegated_work_and_host_messaging() {
+    use atem_client::connect::{Event as ClientEvent, Identity};
     use atem_client::control::ToStation;
+    use atem_client::host_mail::mailbox::MailboxToStation;
     use atem_client::session::host_senders_status::{FEATURE, State};
-    let mut rig = Rig::opted(Via::Relay, Hook::Off, false, DELEGATED);
+    let mut rig = Rig::start(Via::Relay);
     rig.require();
-    serve_until_verified(&rig.station, rig.link, &[HOST_NATIVE_MAIL]);
-    assert!(
-        rig.runtime_log().contains(
-            "atem runtime: delegated host work: on (opted in: runtime.toml [delegated] enabled = true)"
-        ),
-        "{}",
-        rig.runtime_log()
-    );
+    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
     rig.within("the feed read in full", || {
         {
             let mut station = rig.station();
@@ -953,67 +772,64 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
         "{:?}",
         rig.calls()
     );
-    // Its native mailbox read (§8 row 5): a sync naming the mailbox the
-    // Station announced.
+    // Its native mailbox read: a sync naming the mailbox the Station
+    // announced.
     let native = rig.station().native_mailbox_id();
     rig.within("its native mailbox read", || {
         rig.station().heads_now();
-        rig.native_calls().iter().any(|call| {
-            matches!(call,
-                atem_client::host_mail::mailbox::MailboxToStation::Sync(sync)
-                    if sync.mailbox_id == native)
-        })
+        rig.native_calls()
+            .iter()
+            .any(|call| matches!(call, MailboxToStation::Sync(sync) if sync.mailbox_id == native))
     });
     let key_file = rig.sandbox.config().join("pairing/host_enc_key");
     let made = std::fs::read(&key_file).expect("made at start");
-    let features = |rig: &Rig, delegated: bool| {
+    let mut last_runtime = String::new();
+    let mut runs = |rig: &Rig, hosting: bool| {
         rig.round_trip();
         {
-            let mut station = rig.station();
-            assert!(!station.announced(rig.link, HOST_SENDERS));
-            assert_eq!(station.announced(rig.link, HOST_NATIVE_MAIL), delegated);
+            let station = rig.station();
             let seen: Vec<FeaturesSeen> = station
                 .host_features()
                 .iter()
                 .filter(|seen| seen.link == rig.link)
                 .cloned()
                 .collect();
-            let expected = match delegated {
-                true => vec![recorded_as(rig.link, listing(&[HOST_NATIVE_MAIL]))],
-                false => Vec::new(),
-            };
-            assert_eq!(seen, expected, "once, native mail alone");
+            assert_eq!(seen, [recorded_as(rig.link, both())], "once, both");
         }
         let mut router = Router::on(&rig.astation, rig.link);
         pace();
         let mut manager = router
             .connect("status", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
             .unwrap();
-        let features = manager.welcome().features.clone();
-        for (feature, listed) in [
-            ("host.work", true),
-            (FEATURE, true),
-            ("host.delegated", delegated),
-            ("host.native_mail", delegated),
-            ("host.task_hints", delegated),
-            ("host.senders", false),
+        let welcome = manager.welcome();
+        assert_ne!(last_runtime, welcome.runtime_gen);
+        last_runtime = welcome.runtime_gen.clone();
+        let features = welcome.features.clone();
+        assert!(features.iter().any(|f| f == FEATURE), "{features:?}");
+        for feature in [
+            "host.work",
+            "host.delegated",
+            "host.senders",
+            "host.native_mail",
+            "host.task_hints",
         ] {
             assert_eq!(
                 features.iter().any(|f| f == feature),
-                listed,
+                hosting,
                 "{feature}: {features:?}"
             );
         }
         let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
         let events = router.round("status", &mut manager, &frame).unwrap();
+        let state = match hosting {
+            true => State::Enabled,
+            false => State::Paused,
+        };
         assert!(matches!(
             &events[..],
-            [ClientEvent::HostSendersStatus(result)]
-                if result.re == id && result.state == State::Disabled
+            [ClientEvent::HostSendersStatus(result)] if result.re == id && result.state == state
         ));
-        // The host encryption key: a manager's for the asking with native
-        // mail; else never sent.
-        if delegated {
+        if hosting {
             let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
             let events = router.round("status", &mut manager, &frame).unwrap();
             let [ClientEvent::Family(family)] = &events[..] else {
@@ -1039,84 +855,73 @@ fn the_delegated_opt_in_alone_runs_delegated_work_without_host_senders() {
                 file["current"]["pub"],
                 atem_client::encoding::b64u(answer.enc_key.as_bytes())
             );
-        } else {
-            assert_eq!(
-                manager.send_host_enc_key_get(client_ms()).err(),
-                Some(ConnectError::Request("host feature not available"))
-            );
         }
         router.close("status");
-        // `Host key:` while the runtime runs the key's machinery.
         let (status, _, _) = rig.sandbox.atem(&["status"]);
-        assert_eq!(
+        assert!(
             status.lines().any(|l| l.starts_with("Host key:")),
-            delegated,
             "{status}"
         );
+        assert_eq!(std::fs::read(&key_file).unwrap(), made, "the same key");
     };
-    features(&rig, true);
-
-    // The fake Station keeps its calls per link (`sent_on`): from here on
-    // `calls` reads only the restarted runtime's new link.
-    let before = rig.link;
-    rig.restart_opted("");
-    assert_ne!(rig.link, before, "a new link");
-    serve_until_verified(&rig.station, rig.link, &[]);
-    assert!(
-        rig.runtime_log().contains(
-            "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
-        ),
-        "{}",
-        rig.runtime_log()
-    );
-    rig.station().heads_now();
-    features(&rig, false);
-    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
-    assert!(rig.native_calls().is_empty(), "{:?}", rig.native_calls());
-    assert_eq!(std::fs::read(&key_file).unwrap(), made, "as it was");
+    runs(&rig, true);
+    rig.restart();
+    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
+    runs(&rig, true);
+    let config = rig.sandbox.config().join("runtime.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let paused = text.replacen("enabled = true", "enabled = false", 1);
+    assert_ne!(text, paused);
+    support::delegated::replace(&config, &paused);
+    rig.restart();
+    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
+    runs(&rig, false);
 }
 
-/// The owner's decision, 2026-12-13, every build, without the debug hook:
-/// on a host with `[delegated] enabled = true` alone, a native member's
-/// tasks are delegated and run while its channel is closed (VII.A test 1,
-/// which delegated_binary runs behind the hook): the Mac enqueues two and
-/// goes while the first runs; the second starts and ends with no channel
-/// of the Mac open, the Station online opening the gate. Each ran once, on
-/// one attempt, and completed at its turn's end (designs/task-results.md
-/// §1.4). Two more of its tasks are still open at the restart (the third
-/// running, the fourth queued behind it): started again opted out, they
-/// keep the control feeds only (controls only).
+/// Every build: a native member's tasks are delegated and run while its
+/// channel is closed (VII.A test 1, which delegated_binary runs with the
+/// debug hooks): the Mac enqueues four and goes while the first runs; the
+/// others start and end with no channel of the Mac open, the Station online
+/// opening the gate, the runtime restarted while the third runs. Each ran
+/// once, on one attempt, and completed at its turn's end
+/// (designs/task-results.md §1.4).
 #[test]
-fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host() {
-    let mut rig = Rig::opted(Via::Relay, Hook::Off, false, DELEGATED);
+fn a_native_members_tasks_run_with_its_channel_closed() {
+    let mut rig = Rig::start(Via::Relay);
     rig.require();
-    serve_until_verified(&rig.station, rig.link, &[HOST_NATIVE_MAIL]);
+    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
     rig.station().silence_heads(false);
-    let pump = Pump::start(rig.station.clone());
+    let _pump = Pump::start(rig.station.clone());
     let mut router = Router::on(&rig.astation, rig.link);
     pace();
     let mut mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
     let launch = mac.session(&mut router, &rig);
-    let first = task(IDS, &launch, "DELEGATED_ONLY_FIRST", 3_600_000);
-    let second = task(IDS, &launch, "DELEGATED_ONLY_SECOND", 3_600_000);
-    let third = task(IDS, &launch, "DELEGATED_ONLY_THIRD", 3_600_000);
-    let fourth = task(IDS, &launch, "DELEGATED_ONLY_FOURTH", 3_600_000);
-    for t in [&first, &second, &third, &fourth] {
+    let tasks = [
+        "FEATURES_FIRST",
+        "FEATURES_SECOND",
+        "FEATURES_THIRD",
+        "FEATURES_FOURTH",
+    ]
+    .map(|prompt| (prompt, task(IDS, &launch, prompt, 3_600_000)));
+    for (_, t) in &tasks {
         assert_eq!(enqueue(&mut mac, &mut router, t)["state"], "queued");
         assert!(
             record(&rig, &t["task_id"])["delegated"].is_object(),
             "a delegated task"
         );
     }
-    in_turn(&rig, &first["task_id"], "DELEGATED_ONLY_FIRST");
+    in_turn(&rig, &tasks[0].1["task_id"], tasks[0].0);
     // The Mac goes while the first task runs.
     mac.close(&mut router);
-    complete_turn(&rig, &first["task_id"]);
-    in_turn(&rig, &second["task_id"], "DELEGATED_ONLY_SECOND");
-    complete_turn(&rig, &second["task_id"]);
+    for (index, (prompt, t)) in tasks.iter().enumerate() {
+        in_turn(&rig, &t["task_id"], prompt);
+        if index == 2 {
+            rig.restart();
+        }
+        complete_turn(&rig, &t["task_id"]);
+    }
     let text = input(&rig);
-    for t in [&first, &second] {
-        let prompt = t["prompt"].as_str().unwrap();
+    for (prompt, t) in &tasks {
         assert_eq!(text.matches(prompt).count(), 1, "{prompt}");
         let ends: Vec<_> = attempts(&rig, &t["task_id"])
             .into_iter()
@@ -1125,17 +930,6 @@ fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host()
         assert_eq!(ends, [Some("started".to_string())]);
         assert_eq!(stored(&rig, &t["task_id"])["state"], "completed");
     }
-    // The third runs (its turn never ends here), the fourth waits behind it.
-    in_turn(&rig, &third["task_id"], "DELEGATED_ONLY_THIRD");
-    assert_ne!(stored(&rig, &fourth["task_id"])["state"], "completed");
-    drop(pump);
-
-    rig.restart_opted("");
-    within("the start's line", || {
-        rig.runtime_log().contains(
-            "atem runtime: delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 0 revoked/held services, 2 delegated tasks finishing)",
-        )
-    });
 }
 
 /// The host answers one channel `init` a second on a link (§R9.7
@@ -1143,323 +937,6 @@ fn a_native_members_task_runs_with_its_channel_closed_on_a_delegated_only_host()
 /// before a channel that must be admitted.
 fn pace() {
     std::thread::sleep(Duration::from_millis(1_100));
-}
-
-/// A service's `hello` on a fresh channel: its refusal (code, detail), or
-/// `None` when admitted (the channel closed again). One the init limit
-/// refuses (`busy`, no detail) is tried again by the callers' loops.
-fn service_hello(router: &mut Router, log: &TestLog, id: &str) -> Option<(String, Option<String>)> {
-    let handle = uuid::Uuid::new_v4().to_string();
-    let identity = atem_client::connect::Identity::service(id, auth(id));
-    match router.connect(&handle, log, HOST, &identity) {
-        Ok(_) => {
-            router.close(&handle);
-            None
-        }
-        Err(refused) => Some(refused),
-    }
-}
-
-/// `base` (`runtime.toml` without `[host_senders]`) and, with
-/// `host_senders`, the section saying it.
-fn config_with(base: &str, host_senders: Option<bool>) -> String {
-    match host_senders {
-        Some(enabled) => format!("{base}\n[host_senders]\nenabled = {enabled}\n"),
-        None => base.to_owned(),
-    }
-}
-
-/// #227 review I2, every build: a host that never opted in, its store
-/// keeping nothing of delegated work, runs host work v1. Its link makes no
-/// control feed call: no `control_sync` for a record its feed holds, no
-/// `control_ack`; only unlock custody's own (every pinned host since its
-/// cutover, the custody plan's row 13: a `membership_fetch` for a head
-/// beyond its list, custody's puts). Its welcome lists neither
-/// `host.delegated` nor `host.senders`, services are admitted, its store
-/// has no control table, and runtime.log says why.
-#[test]
-fn a_never_opted_in_host_runs_v1_and_makes_no_station_control_call() {
-    use atem_client::control::ControlAction;
-    let mut rig = Rig::with(Via::Relay, Hook::Off, true, None);
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[]);
-    rig.log.add_native("dev-tablet", &["view"]);
-    {
-        let mut station = rig.station();
-        station.set_log(&rig.log);
-        let record = station.record_for(SVC, ControlAction::Cover);
-        station.append(record);
-        station.heads_now();
-    }
-    // What the host sent after reading the heads reached the Station before
-    // the answer to a round trip after them; a second, a second later.
-    rig.round_trip();
-    std::thread::sleep(Duration::from_secs(1));
-    rig.station().heads_now();
-    rig.round_trip();
-    custody_calls_only(&rig.calls());
-    let mut router = Router::on(&rig.astation, rig.link);
-    pace();
-    let mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
-    let features = &mac.a.welcome().features;
-    assert!(
-        features.iter().any(|f| f == "host.work"),
-        "hosting is on: {features:?}"
-    );
-    for feature in ["host.delegated", "host.native_mail", "host.senders"] {
-        assert!(!features.iter().any(|f| f == feature), "{features:?}");
-    }
-    pace();
-    Dev::new(&mut router, IDS, &rig.log, SVC, true);
-    let tables: i64 = rig
-        .db()
-        .query_row(
-            "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(tables, 0, "no control table");
-    assert!(
-        rig.runtime_log().contains(
-            "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)"
-        ),
-        "{}",
-        rig.runtime_log()
-    );
-    custody_calls_only(&rig.calls());
-}
-
-/// Only unlock custody's Station calls (its device-list fetch and puts:
-/// every pinned host since the custody cutover), never a control feed's.
-fn custody_calls_only(calls: &[atem_client::control::ToStation]) {
-    use atem_client::control::ToStation;
-    assert!(
-        calls.iter().all(|call| matches!(
-            call,
-            ToStation::MembershipFetch(_) | ToStation::CustodyPut(_)
-        )),
-        "{calls:?}"
-    );
-}
-
-/// #227 review I2 (the owner's decision, 2026-12-06), every build: a host
-/// opted in through `runtime.toml` reads its Station's feed, which revokes
-/// a service; started again opted out, it keeps only the control feeds'
-/// enforcement for what its store keeps: the revoked service stays refused
-/// (`unauthorized`, `revoked`) and the host goes on reading its feed (a
-/// later revoke of another service, read with a `control_sync` on its new
-/// link, refuses that one too), while its welcome lists neither
-/// `host.delegated` nor `host.senders` and a native member's new task is
-/// v1 (no admission record). runtime.log names what is kept.
-#[test]
-fn an_opted_out_host_keeps_a_revoke_and_its_feed_and_admits_new_tasks_v1() {
-    use atem_client::control::{ControlAction, ToStation};
-    let mut rig = Rig::with(Via::Relay, Hook::Off, true, Some(true));
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    let revoked = |rig: &Rig| -> bool {
-        rig.db()
-            .query_row(
-                "SELECT part FROM control_principals WHERE principal=?1",
-                [format!("service:{SVC}")],
-                |r| r.get::<_, String>(0),
-            )
-            .is_ok_and(|part| part.contains("\"revoked_by\""))
-    };
-    {
-        let mut station = rig.station();
-        for action in [
-            ControlAction::Cover,
-            ControlAction::Revoke {
-                interrupt_running: false,
-            },
-        ] {
-            let record = station.record_for(SVC, action);
-            station.append(record);
-        }
-    }
-    rig.within("the revoke read", || {
-        {
-            let mut station = rig.station();
-            station.serve(rig.link);
-            station.heads_now();
-        }
-        revoked(&rig)
-    });
-    {
-        let mut router = Router::on(&rig.astation, rig.link);
-        pace();
-        let mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
-        let features = &mac.a.welcome().features;
-        assert!(
-            features.iter().any(|f| f == "host.delegated"),
-            "{features:?}"
-        );
-    }
-
-    rig.restart(false);
-    within("the start's line", || {
-        rig.runtime_log().contains(
-            "atem runtime: delegated host work: controls only (not opted in; kept from an earlier opt-in: control-feed enforcement for 1 revoked/held service, 0 delegated tasks finishing)",
-        )
-    });
-    serve_until_verified(&rig.station, rig.link, &[]);
-    let mut router = Router::on(&rig.astation, rig.link);
-    // Refused `busy` until the stored control state loads, then revoked.
-    let refused = (String::from("unauthorized"), Some(String::from("revoked")));
-    within("the revoke enforced", || {
-        let answer = service_hello(&mut router, &rig.log, SVC);
-        assert!(answer.is_some(), "a revoked service admitted");
-        answer == Some(refused.clone())
-    });
-    pace();
-    Dev::new(&mut router, IDS, &rig.log, LATER, true);
-    {
-        let mut station = rig.station();
-        let record = station.record_for(
-            LATER,
-            ControlAction::Revoke {
-                interrupt_running: false,
-            },
-        );
-        station.append(record);
-    }
-    rig.within("a control_sync on the new link", || {
-        rig.station().heads_now();
-        rig.calls()
-            .iter()
-            .any(|call| matches!(call, ToStation::ControlSync(_)))
-    });
-    within("the later revoke enforced", || {
-        rig.station().serve(rig.link);
-        service_hello(&mut router, &rig.log, LATER) == Some(refused.clone())
-    });
-    pace();
-    let mut mac = Dev::new(&mut router, IDS, &rig.log, MAC, false);
-    let features = mac.a.welcome().features.clone();
-    assert!(features.iter().any(|f| f == "host.work"), "{features:?}");
-    for feature in ["host.delegated", "host.native_mail", "host.senders"] {
-        assert!(!features.iter().any(|f| f == feature), "{features:?}");
-    }
-    let launch = mac.session(&mut router, &rig);
-    let new = task(IDS, &launch, "V1_AFTER_OPT_OUT", 60_000);
-    enqueue(&mut mac, &mut router, &new);
-    let record: String = rig
-        .db()
-        .query_row(
-            "SELECT record FROM work WHERE id=?1",
-            [new["task_id"].as_str().unwrap()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let record: Value = serde_json::from_str(&record).unwrap();
-    assert!(record["delegated"].is_null(), "a v1 task: {record}");
-    within("the revoke still enforced", || {
-        service_hello(&mut router, &rig.log, SVC) == Some(refused.clone())
-    });
-}
-
-/// Brief C (the removal: agreed with Astation, #120 7450924202; the
-/// acknowledgments: Atem's own condition, stricter than that answer), every
-/// build: a revoked service keeps an opted-out host reading its Station's feed
-/// only until a manager removes that service from the device list and the
-/// revoke's results are delivered. Opted in, the host reads the Station's
-/// revoke (a service's own, issued 26 hours ago: its resends end at once,
-/// §11.4) and its book holds nothing more for it; the list then removes the
-/// service (the host's own fetch, committed). Started again opted out, the host
-/// runs host work v1 (`off`), makes no Station control call, and keeps the
-/// revoke's part as it was.
-#[test]
-fn a_revoked_service_removed_from_the_device_list_lets_an_opted_out_host_run_v1() {
-    use atem_client::control::ControlAction;
-    let mut rig = Rig::with(Via::Relay, Hook::Off, true, Some(true));
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    let principal = format!("service:{SVC}");
-    let part = |rig: &Rig| -> Option<String> {
-        rig.db()
-            .query_row(
-                "SELECT part FROM control_principals WHERE principal=?1",
-                [&principal],
-                |r| r.get(0),
-            )
-            .ok()
-    };
-    let owed = |rig: &Rig| -> i64 {
-        rig.db()
-            .query_row(
-                "SELECT count(*) FROM control_acks WHERE principal=?1",
-                [&principal],
-                |r| r.get(0),
-            )
-            .unwrap_or(-1)
-    };
-    {
-        let mut station = rig.station();
-        let now = support::r9log::host_now().wall_ms;
-        station.station_time(now - 26 * 3_600_000);
-        let record = station.record_for(
-            SVC,
-            ControlAction::Revoke {
-                interrupt_running: false,
-            },
-        );
-        station.station_time(now);
-        station.append(record);
-    }
-    rig.within("the revoke read and its results delivered", || {
-        {
-            let mut station = rig.station();
-            station.serve(rig.link);
-            station.heads_now();
-        }
-        part(&rig).is_some_and(|p| p.contains("\"revoked_by\"")) && owed(&rig) == 0
-    });
-    let revoked = part(&rig).unwrap();
-    // A manager removes the service; the host fetches and commits it.
-    rig.log.remove(SVC);
-    rig.station().set_log(&rig.log);
-    let head = rig.log.log.head().seq;
-    let committed = |rig: &Rig| {
-        let path = rig.sandbox.config().join("pairing/membership.json");
-        std::fs::read(path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|v| v["head"]["seq"].as_u64())
-            == Some(head)
-    };
-    rig.within("the removal committed", || {
-        {
-            let mut station = rig.station();
-            station.serve(rig.link);
-            station.heads_now();
-        }
-        committed(&rig)
-    });
-
-    rig.restart(false);
-    within("the start's line", || {
-        rig.runtime_log()
-            .lines()
-            .rfind(|l| l.contains("atem runtime: delegated host work: "))
-            // A line starts with its UTC time.
-            .and_then(|l| l.split_once(' ').map(|(_, rest)| rest))
-            == Some(
-                "atem runtime: delegated host work: off (not opted in; nothing kept from an earlier opt-in)",
-            )
-    });
-    rig.station().heads_now();
-    rig.round_trip();
-    std::thread::sleep(Duration::from_secs(1));
-    rig.station().heads_now();
-    rig.round_trip();
-    assert!(rig.calls().is_empty(), "{:?}", rig.calls());
-    assert_eq!(
-        part(&rig).as_deref(),
-        Some(revoked.as_str()),
-        "kept as it was"
-    );
 }
 
 impl Drop for Rig {
@@ -1472,14 +949,14 @@ impl Drop for Rig {
     }
 }
 
-/// On `via`, with `host.senders`: the host announces it once, right after
+/// On `via`: the host announces `host.senders` once, right after
 /// the Station verified its proof on that link, with `host.native_mail` in
 /// the same message (the exact bytes, taken: never before the verdict,
 /// which it would be ignored for); the Station's `heads` then carry the
 /// host's own mailbox and its native mailbox, and the host reads them
 /// there.
 fn announces_after_its_verified_proof(via: Via) {
-    let rig = Rig::start(via, Hook::Senders);
+    let rig = Rig::start(via);
     rig.require();
     serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
     {
@@ -1509,7 +986,7 @@ fn announces_after_its_verified_proof(via: Via) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn on_the_relay_the_host_announces_host_senders_after_its_verified_proof() {
     announces_after_its_verified_proof(Via::Relay);
@@ -1518,83 +995,8 @@ fn on_the_relay_the_host_announces_host_senders_after_its_verified_proof() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof() {
     announces_after_its_verified_proof(Via::Routed);
-}
-
-/// Hook off and not opted in (nothing sets the hook's variable): on the
-/// relay the Station verifies the host's proof and the host sends no
-/// `host_features` after it. The Station records nothing and its `heads`
-/// never carry the host's mailbox. Observed through the link (a round trip
-/// after the verdict), so a release build runs it too.
-#[test]
-fn with_the_hook_off_the_host_never_announces_host_senders() {
-    let rig = Rig::start(Via::Relay, Hook::Off);
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[]);
-    rig.round_trip();
-    let mut station = rig.station();
-    station.serve(rig.link);
-    assert!(station.host_features().is_empty(), "nothing announced");
-    assert!(station.verified(rig.link) && !station.announced(rig.link, HOST_SENDERS));
-    assert!(!station.announced(rig.link, HOST_NATIVE_MAIL));
-}
-
-/// designs/offline-tasks.md §3.1, behind the debug hook: `host.delegated`
-/// without `host.native_mail` (`-host.native_mail`), the behaviour before
-/// it. After its verified proof the host announces nothing; its welcome
-/// lists `host.delegated` without `host.native_mail`, so the key's op is
-/// never sent (the client core refuses it); no host encryption key is
-/// made; and a `heads` naming its native mailbox anyway (a Station that
-/// sends it to every host) is one the link's reader refuses, unread.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn without_native_mail_the_host_announces_nothing_and_makes_no_key() {
-    use atem_client::connect::{ConnectError, Identity};
-    let rig = Rig::start(Via::Relay, Hook::NoNativeMail);
-    rig.require();
-    serve_until_verified(&rig.station, rig.link, &[]);
-    rig.round_trip();
-    {
-        let mut station = rig.station();
-        station.serve(rig.link);
-        assert!(station.host_features().is_empty(), "nothing announced");
-        assert!(station.verified(rig.link));
-    }
-    let mut router = Router::on(&rig.astation, rig.link);
-    pace();
-    let mut manager = router
-        .connect("manager", &rig.log, HOST, &Identity::native(MAC, auth(MAC)))
-        .unwrap();
-    let features = manager.welcome().features.clone();
-    assert!(
-        features.iter().any(|f| f == "host.delegated"),
-        "{features:?}"
-    );
-    for feature in ["host.native_mail", "host.senders"] {
-        assert!(!features.iter().any(|f| f == feature), "{features:?}");
-    }
-    assert_eq!(
-        manager.send_host_enc_key_get(client_ms()).err(),
-        Some(ConnectError::Request("host feature not available"))
-    );
-    router.close("manager");
-    assert!(!rig.sandbox.config().join("pairing/host_enc_key").exists());
-    let unread = |rig: &Rig| rig.dump()["station"]["unread"].as_u64().unwrap_or(0);
-    let before = unread(&rig);
-    {
-        let mut station = rig.station();
-        station.serve(rig.link);
-        station.heads_naming_the_native_mailbox();
-    }
-    rig.within("the heads refused", || unread(&rig) > before);
-    assert!(
-        rig.station().host_features().is_empty(),
-        "nothing announced"
-    );
 }
