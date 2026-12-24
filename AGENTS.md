@@ -352,7 +352,6 @@ scripts/
 ├── check-atem-client-bindings.sh, package-atem-client-bindings.sh, package-atem-client-apple.sh, check-atem-client-packages.sh, atem-client-source-pin.sh # atem-client bindings: conformance, packages (WASM, Kotlin/JVM, Android, SwiftPM), their check, the source pin
 ├── check-r9-vectors.py   # independent check of the r9 vectors (session-v1 R9.12), one checker per file; Python `cryptography` only
 ├── package-atem-r9-harness.sh # NON-PRODUCTION: the r9 harness prebuilt (Linux x86_64) with atem, the fake agent, a run script and a sample transcript
-├── dev-host/             # profiles/ (p2-genie, p2-truck): two host-senders runtime.toml profiles a unit test loads
 ├── update-convoai-toolkit.sh # Refresh vendored assets/convo/ (pinned upstream commit; deps from scripts/convoai-toolkit/package-lock.json, esbuild pinned; UPDATE_LOCK=1 re-resolves)
 └── test-create-agent.sh # ConvoAI agent creation (requires env vars)
 designs/                      # Design only: current design and planned work (README.md is the index); implementation plans and handoffs are in git history
@@ -636,8 +635,7 @@ reading that implements Astation's item 15, #120; agreed with Astation for
 a re-verify on the live link, 2026-11-15, #120 comment 6889906767, and
 while Astation authenticates the link again, 2026-11-16, #120 comment
 6929176743). `atem status` adds `Clock:`,
-`Control feeds:` and `Delegated:` lines. A dev host for joint checks is set up
-as `designs/agent-hosting.md` §14 says.
+`Control feeds:` and `Delegated:` lines.
 
 **Host senders** (stage 3: Atem's side of `designs/delegated-host-work.md`
 Part II; wire host-work-v1 §11.5 and §11.6 "Host senders on the receiving
@@ -720,8 +718,7 @@ on their shared Station. A host:
   the reply it sent back).
 
 Two real hosts run end to end in `tests/host_senders_binary.rs`, one real
-receiving host in `tests/host_mail_binary.rs`; a dev host sets it up as
-`designs/agent-hosting.md` §14 says ("Host senders on a dev host"). The
+receiving host in `tests/host_mail_binary.rs`. The
 readings still waiting for Astation are listed in host-work-v1 §11.5
 ("Readings waiting for Astation"). The host's side of the encryption key
 in the verification ceremony is built in every build, since the reveal
