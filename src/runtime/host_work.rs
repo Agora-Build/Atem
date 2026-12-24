@@ -6583,15 +6583,20 @@ profile_id = "backend-codex"
     }
 
     /// A route that names no principals is open to the paired Astation
-    /// (unpaired, to no one); a list of its own replaces that. A profile
-    /// names none: whoever the device list lets launch may use it.
+    /// (unpaired, it is skipped: it would be open to no one); a list of its
+    /// own replaces that. A profile names none: whoever the device list
+    /// lets launch may use it.
     #[test]
     fn a_routes_principals_default_to_the_paired_astation() {
         let dir = tempfile::tempdir().unwrap();
         write_config(dir.path(), PROFILE);
         let loaded = Config::load(dir.path());
-        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
-        assert!(loaded.config.routes[0].principals.is_empty());
+        assert_eq!(
+            loaded.problems,
+            ["[[routes]] entry 1 (`backend`) skipped: no principals: list them, or pair with \
+              Astation (`atem pair`) so the paired Astation is the default"]
+        );
+        assert!(loaded.config.routes.is_empty());
         crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
         let config = Config::load(dir.path()).config;
         assert_eq!(config.routes[0].principals, ["member:astation-X1"]);
@@ -6942,7 +6947,7 @@ profile_id = "backend-codex"
             ("[7]", "must be a path of 1 to 1024 bytes"),
             ("[\"\"]", "must be a path of 1 to 1024 bytes"),
         ] {
-            let (config, problems) = read(&format!("folders = [\"/srv\", {}]\n", &folders[1..]));
+            let (config, problems) = read(&format!("folders = [\"/srv\", {}\n", &folders[1..]));
             assert_eq!(config.folders, ["/srv"], "{folders}");
             assert_eq!(problems.len(), 1, "{problems:?}");
             assert!(
@@ -7079,7 +7084,8 @@ profile_id = "backend-codex"
         let base = dir.path().canonicalize().unwrap();
         let with_folders = |folders: &[&Path]| {
             let list: Vec<String> = folders.iter().map(|r| format!("{r:?}")).collect();
-            PROFILE.replace("folders = [\"~\"]", &format!("folders = [{}]", list.join(", ")))
+            format!("{PROFILE}principals = [\"member:owner\"]\n")
+                .replace("folders = [\"~\"]", &format!("folders = [{}]", list.join(", ")))
         };
         let (a, inner, missing) = (base.join("a"), base.join("a/inner"), base.join("missing"));
         std::fs::create_dir_all(&inner).unwrap();
@@ -7135,7 +7141,8 @@ profile_id = "backend-codex"
         let base = dir.path().canonicalize().unwrap();
         let folder = base.join("work");
         std::fs::create_dir(&folder).unwrap();
-        let good = PROFILE.replace("\"~\"", &format!("{folder:?}"));
+        let good = format!("{PROFILE}principals = [\"member:owner\"]\n")
+            .replace("\"~\"", &format!("{folder:?}"));
         let broken = format!("{good}\n[[routes]\nid = \"x\"\n");
         let line = good.matches('\n').count() + 2;
         // A start with it: the built-ins, no folder.

@@ -1422,7 +1422,7 @@ impl HostBridge {
     }
 
     /// Whether `authority` may see `profile` (with `launch`, launch it):
-    /// the profile's principals and `launch` op, and a scope covering this
+    /// the `launch` op, and a scope covering this
     /// host (a `sessions` scope covers no profile, nor an empty `projects`
     /// one). A profile names no project: a `projects` scope bounds the
     /// workspaces a launch may use (`resolve_workspace`), not the profiles.
@@ -6480,9 +6480,9 @@ principals = ["local"]
         });
     }
 
-    /// A host whose device list goes away runs no collaboration: `local`
-    /// loses its authority, so a queued local task fails and is never
-    /// dispatched, and a new send is refused with the fix.
+    /// A host whose device list goes away runs no collaboration: hosting
+    /// is off, so a queued local task waits and is never dispatched, and a
+    /// new send is refused with the fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
@@ -6495,13 +6495,21 @@ principals = ["local"]
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
             rig.bridge.list_pinned_in_test = false;
-            rig.until(|r| r.work(&second).status.state == WorkState::Failed)
-                .await;
-            assert_eq!(
-                rig.work(&second).status.detail,
-                "sender's authority changed"
-            );
             std::fs::write(rig.fake.join("complete"), "").unwrap();
+            let mut passes = 0;
+            rig.until(|_| {
+                passes += 1;
+                passes > 50
+            })
+            .await;
+            assert!(
+                matches!(
+                    rig.work(&second).status.state,
+                    WorkState::Queued | WorkState::Blocked
+                ),
+                "{:?}",
+                rig.work(&second).status
+            );
             let error = rig
                 .bridge
                 .collab_send(
@@ -7507,6 +7515,8 @@ principals = ["browser:b"]
             ));
             bridge.work.config = config;
             bridge.work.store = Some(Store::open(&state).unwrap());
+            // Hosting is on with a pinned device list.
+            bridge.list_pinned_in_test = true;
             // The session journal's recovery, which a tick runs.
             bridge.recovered = true;
             for _ in 0..3 {

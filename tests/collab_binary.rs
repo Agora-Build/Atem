@@ -36,11 +36,11 @@ struct Rig {
     log: Option<TestLog>,
 }
 
-/// `runtime.toml`'s `[workspaces]` with the sandbox's home (canonical) as
-/// its root.
+/// `runtime.toml`'s `folders` with the sandbox's home (canonical) as its
+/// one folder.
 fn home_root(sandbox: &Sandbox) -> String {
     format!(
-        "[workspaces]\nroots = [{:?}]\n",
+        "folders = [{:?}]\n",
         std::fs::canonicalize(&sandbox.home).unwrap()
     )
 }
@@ -72,10 +72,10 @@ impl Rig {
             write_encryption_mode(&sandbox.config(), &mut log, "on");
             log
         });
-        // The agents run in `home/<route>`: the workspaces under the root
-        // `home`, each route reaching its own (`paths`).
+        // The agents run in `home/<route>`: the workspaces under the
+        // folder `home`, each route reaching its own (`paths`).
         let mut config = format!(
-            "version = 2\nenabled = true\n{}[instance]\nlabels = [\"project:collab\"]\n[collab]\nsend = true\n",
+            "{}[instance]\nlabels = [\"project:collab\"]\n",
             home_root(&sandbox)
         );
         for route in ["a", "b", "c"] {
@@ -88,7 +88,6 @@ id = {route:?}
 revision = 1
 label = {route:?}
 provider = "claude"
-principals = ["member:astation"]
 [[routes]]
 id = {route:?}
 revision = 1
@@ -687,23 +686,6 @@ fn collaboration_needs_a_pinned_device_list() {
     assert!(
         reply["stderr"].as_str().unwrap().contains(NEEDS_LIST),
         "{reply}"
-    );
-}
-
-#[test]
-fn sending_is_off_by_default() {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace("send = true", "send = false");
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let output = rig.agent(&a, 1, &["message", "send", "--to", "tag:b", "work"]);
-    assert_ne!(output["code"], 0, "{output}");
-    assert!(
-        output["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("collaboration unavailable: set `[collab] send = true` in runtime.toml"),
-        "{output}"
     );
 }
 
@@ -2371,48 +2353,6 @@ fn a_reply_after_a_restart_in_the_tasks_turn_is_recorded_and_delivered() {
     assert_eq!(status["detail"], "reply submitted", "{status}");
 }
 
-/// A pause (here `runtime.toml` that stops loading) refuses new sends only:
-/// a reply is stored at once, and reaches the sender when the pause is over.
-#[test]
-fn a_reply_during_a_pause_is_kept_and_delivered_after_it() {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    let id = rig.send(&a, 1, "tag:b", "answer while paused");
-    let task = await_task(&rig, &id, &b);
-    rig.write_config("version = 2\nenabled = true\n[collab\n");
-    // A probe that reaches nobody: refused once the runtime saw the pause.
-    let mut n = 10;
-    within("the pause", || {
-        n += 1;
-        rig.agent(&a, n, &["message", "send", "--to", "tag:nobody", "probe"])["code"] != 0
-    });
-    let reply = rig.agent(
-        &b,
-        1,
-        &["message", "reply", "--task", &task, "kept during the pause"],
-    );
-    assert_eq!(reply["code"], 0, "{reply}");
-    assert_eq!(rig.status(&id)["tasks"][0]["result"]["state"], "submitted");
-    std::thread::sleep(Duration::from_millis(500));
-    assert!(
-        !std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("kept during the pause")
-    );
-    rig.write_config(&rig.config);
-    within("delivered after the pause", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("kept during the pause")
-    });
-}
-
 #[test]
 fn reply_needs_task_when_two_are_waiting() {
     let rig = Rig::new();
@@ -2734,8 +2674,10 @@ paths = ["d"]
     assert_eq!(task["session_id"], codex.as_str(), "{task}");
 }
 
+/// A Codex route that launches on message is skipped whole, and `atem
+/// status` says so; the other routes stay in use.
 #[test]
-fn runtime_check_refuses_launch_on_message_for_codex() {
+fn a_codex_route_that_launches_on_message_is_skipped_and_reported() {
     let mut rig = Rig::unstarted();
     rig.config = rig
         .config
@@ -2745,29 +2687,29 @@ fn runtime_check_refuses_launch_on_message_for_codex() {
         "labels = [\"tag:c\"]\nlaunch = \"on_message\"",
     );
     private(&rig.sandbox.config().join("runtime.toml"), &rig.config);
-    let (out, err, ok) = rig.sandbox.atem(&["runtime", "check"]);
-    assert!(!ok, "{out}{err}");
+    let (out, err, ok) = rig.sandbox.atem(&["status"]);
+    assert!(ok, "{out}{err}");
+    let problems: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("runtime.toml:"))
+        .collect();
+    assert_eq!(problems.len(), 1, "{out}");
     assert!(
-        format!("{out}{err}")
-            .contains("route `c`: launch on message supports Claude Code profiles only for now"),
-        "{out}{err}"
+        problems[0].ends_with(
+            "[[routes]] entry 3 (`c`) skipped: launch on message supports Claude Code \
+             profiles only for now"
+        ),
+        "{out}"
     );
 }
 
-/// A local task queued behind a busy agent, then `runtime.toml` changed by
-/// `pause` (its `reason` appears wherever the pause is explained): the task
-/// waits as `paused: <reason>`, new sends are refused with the reason, a
-/// reply from the busy agent's turn is stored (and delivered only after the
-/// pause), nothing is fenced (`local`'s control generation stays), and with
-/// the file valid again the task dispatches and its return grant still
-/// delivers the result.
-fn a_pause_waits_and_never_fences(pause: impl FnOnce(&str) -> String, reason: &str) {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
+/// `runtime.toml` that stops being TOML changes nothing for a running
+/// runtime: it keeps what it last loaded, so local work goes on (a queued
+/// task dispatches, a new send is accepted and delivered, nothing is
+/// fenced), and `atem status` reports the file with its line.
+#[test]
+fn a_runtime_toml_that_stops_being_toml_keeps_what_was_loaded() {
+    let rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "recipient");
     rig.send(&a, 1, "tag:b", "first task keeps the agent busy");
@@ -2782,168 +2724,34 @@ fn a_pause_waits_and_never_fences(pause: impl FnOnce(&str) -> String, reason: &s
     });
     let generation = rig.local_control_gen();
 
-    rig.write_config(&pause(&rig.config));
-    within("the pause is reported", || {
-        rig.status(&second)["tasks"][0]["detail"]
-            .as_str()
-            .is_some_and(|d| d.starts_with("paused: "))
+    rig.write_config("folders = [\n");
+    within("the problem is reported", || {
+        let (out, _, _) = rig.sandbox.atem(&["status"]);
+        out.lines()
+            .any(|line| line.starts_with("runtime.toml:") && line.contains("not TOML"))
     });
-    let task = rig.status(&second)["tasks"][0].clone();
-    let detail = task["detail"].as_str().unwrap();
-    assert!(detail.contains(reason), "{detail}");
-    assert!(!detail.contains('\n') && detail.len() < 400, "{detail}");
+    let (out, err, _) = rig.sandbox.atem(&["status"]);
+    let folders = out
+        .lines()
+        .find(|line| line.starts_with("Folders:"))
+        .unwrap_or_else(|| panic!("{out}{err}"));
     assert!(
-        matches!(task["state"].as_str(), Some("queued" | "blocked")),
-        "{task}"
+        folders.ends_with(std::fs::canonicalize(&rig.sandbox.home).unwrap().to_str().unwrap()),
+        "{out}"
     );
-    let refused = rig.agent(&a, 3, &["message", "send", "--to", "tag:b", "while paused"]);
-    assert_ne!(refused["code"], 0, "{refused}");
-    assert!(
-        refused["stderr"].as_str().unwrap().contains(reason),
-        "{refused}"
-    );
-    assert_eq!(
-        rig.local_control_gen(),
-        generation,
-        "a pause fences nothing"
-    );
-    // A pause refuses new sends only: the busy agent's reply from its turn
-    // (no `--task`: the one task in its turn) is stored, not yet delivered.
-    let early = rig.agent(&b, 2, &["message", "reply", "first answer, paused"]);
-    assert_eq!(early["code"], 0, "{early}");
-    assert!(
-        early["stdout"]
-            .as_str()
-            .unwrap()
-            .contains("reply submitted"),
-        "{early}"
-    );
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        !std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("first answer, paused")
-    );
-
-    // The file is valid again: the first turn ends and the queued task goes.
-    rig.write_config(&rig.config);
+    rig.send(&a, 3, "tag:b", "third task, sent meanwhile");
     private(&b.join("complete"), "");
-    within("the queued task after the pause", || {
+    within("the queued task goes on", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
             .contains("second task waits")
     });
-    assert_eq!(rig.local_control_gen(), generation, "nothing was fenced");
-    assert!(
-        !std::fs::read_to_string(b.join("input"))
-            .unwrap()
-            .contains("while paused")
-    );
     private(&b.join("complete"), "");
-    within("second task awaiting its result", || {
-        rig.status(&second)["tasks"][0]["state"] == "awaiting_result"
-    });
-    let task = rig.status(&second)["tasks"][0]["task_id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let reply = rig.agent(
-        &b,
-        1,
-        &[
-            "message",
-            "reply",
-            "--task",
-            &task,
-            "result after the pause",
-        ],
-    );
-    assert_eq!(reply["code"], 0, "{reply}");
-    within("both results under their old return grants", || {
-        if !a.join("complete").exists() {
-            private(&a.join("complete"), "");
-        }
-        let input = std::fs::read_to_string(a.join("input")).unwrap_or_default();
-        input.contains("first answer, paused") && input.contains("result after the pause")
-    });
-    assert_eq!(rig.status(&second)["tasks"][0]["state"], "awaiting_result");
-    assert_eq!(rig.status(&second)["tasks"][0]["detail"], "reply submitted");
-    assert_eq!(rig.local_control_gen(), generation);
-}
-
-#[test]
-fn a_runtime_toml_that_stops_loading_pauses_local_work() {
-    a_pause_waits_and_never_fences(
-        |_| "version = 2\nenabled = true\n[collab\n".to_string(),
-        "runtime.toml is not valid",
-    );
-}
-
-#[test]
-fn switching_hosting_off_pauses_local_work() {
-    a_pause_waits_and_never_fences(
-        |config| config.replacen("enabled = true", "enabled = false", 1),
-        "set `enabled = true` in runtime.toml",
-    );
-}
-
-/// `[collab] send = false` while hosting runs is the owner's setting, not a
-/// pause: new sends are refused, while the local tasks already accepted
-/// keep dispatching and replies keep reaching their senders.
-#[test]
-fn switching_send_off_refuses_new_sends_only() {
-    let mut rig = Rig::new();
-    rig.config = rig.config.replace(
-        "labels = [\"tag:a\"]",
-        "labels = [\"tag:a\"]\nresults = true",
-    );
-    rig.restart();
-    let (_, a) = rig.launch("a", "sender");
-    let (_, b) = rig.launch("b", "recipient");
-    rig.send(&a, 1, "tag:b", "first task keeps the agent busy");
-    within("first prompt", || {
+    within("the task sent meanwhile goes on", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
-            .contains("first task keeps the agent busy")
+            .contains("third task, sent meanwhile")
     });
-    let second = rig.send(&a, 2, "tag:b", "second task waits");
-    within("second task waits for the busy agent", || {
-        rig.status(&second)["tasks"][0]["state"] == "blocked"
-    });
-    let generation = rig.local_control_gen();
-    rig.write_config(&rig.config.replacen("send = true", "send = false", 1));
-    // A probe that reaches nobody: refused, with the reason, once the
-    // runtime saw the setting.
-    let mut n = 10;
-    within("sending switched off", || {
-        n += 1;
-        let probe = rig.agent(&a, n, &["message", "send", "--to", "tag:nobody", "probe"]);
-        probe["code"] != 0
-            && probe["stderr"]
-                .as_str()
-                .unwrap()
-                .contains("set `[collab] send = true` in runtime.toml")
-    });
-    // The busy agent's reply from its turn is stored and delivered.
-    let early = rig.agent(&b, 2, &["message", "reply", "first answer, sending off"]);
-    assert_eq!(early["code"], 0, "{early}");
-    within("the reply delivered while sending is off", || {
-        std::fs::read_to_string(a.join("input"))
-            .unwrap_or_default()
-            .contains("first answer, sending off")
-    });
-    // The queued task goes on once the agent is ready.
-    private(&b.join("complete"), "");
-    within("the queued task while sending is off", || {
-        std::fs::read_to_string(b.join("input"))
-            .unwrap_or_default()
-            .contains("second task waits")
-    });
-    let task = rig.status(&second)["tasks"][0].clone();
-    assert!(
-        !task["detail"].as_str().unwrap().starts_with("paused"),
-        "{task}"
-    );
     assert_eq!(rig.local_control_gen(), generation, "nothing was fenced");
 }
 

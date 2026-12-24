@@ -123,38 +123,37 @@ impl Rig {
     /// does the judging of kept results (`hold_results`): these tests see
     /// the mailbox's own rows, and admit by hand ([`Rig::admit_all`]).
     fn start(via: Via) -> Rig {
-        Rig::build(via, None)
+        Rig::build(via, false)
     }
 
     /// [`Rig::start`] on the relay with Astation in the room (a paired
     /// host's only link), for admission: the sending host has an encryption key in the list (so
     /// statuses go back to it) and shares project [`PROJECT`] with this
     /// host, granting a task's ops; the route `backend` consents to
-    /// `project:hm` too, and `collab` is `runtime.toml`'s `[collab]` table
-    /// (empty: the defaults). Admission runs.
-    fn admitting(collab: &str) -> Rig {
-        Rig::build(Via::Relay, Some(collab))
+    /// `project:hm` too. Admission runs.
+    fn admitting() -> Rig {
+        Rig::build(Via::Relay, true)
     }
 
-    /// [`Rig::admitting`], this host sending too: `[collab] send = true`,
-    /// and the route `backend` consents to `local` and takes results, so a
-    /// reply another host sends back is delivered into the session that
-    /// sent the message (design II.4.4).
+    /// [`Rig::admitting`], this host sending too: the route `backend`
+    /// consents to `local` and takes results, so a reply another host
+    /// sends back is delivered into the session that sent the message
+    /// (design II.4.4).
     fn sending() -> Rig {
-        Rig::build_with(Via::Relay, Some("[collab]\nsend = true"), true, false)
+        Rig::build_with(Via::Relay, true, true, false)
     }
 
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending
     /// host: project [`PROJECT`] lists it too.
     fn admitting_two() -> Rig {
-        Rig::build_with(Via::Relay, Some(""), false, true)
+        Rig::build_with(Via::Relay, true, false, true)
     }
 
-    fn build(via: Via, admitting: Option<&str>) -> Rig {
+    fn build(via: Via, admitting: bool) -> Rig {
         Rig::build_with(via, admitting, false, false)
     }
 
-    fn build_with(via: Via, admitting: Option<&str>, sending: bool, two: bool) -> Rig {
+    fn build_with(via: Via, admitting: bool, sending: bool, two: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("host mail host");
@@ -169,7 +168,7 @@ impl Rig {
         log.append(support::r9log::MAC, me.enc_key_action());
         SenderHost::write_enc_key(&sandbox.config(), 1, &secret(HOST_ENC_SEED));
         let mut sender = SenderHost::new(&log, SENDER, 1, &secret(SENDER_SEED));
-        if admitting.is_some() {
+        if admitting {
             sender = sender.with_enc(&secret("host mail sender enc"));
             log.append(support::r9log::MAC, sender.enc_key_action());
             let hosts: &[&str] = if two {
@@ -189,7 +188,7 @@ impl Rig {
             );
         }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-        // Agent hosting on: the host-work store opens only with it.
+        // The host's profile and route, its fake agent.
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -205,20 +204,17 @@ impl Rig {
         } else {
             ("", "")
         };
-        let toml = match admitting {
-            None => hosting_toml(&sandbox.home, &env_file, std::slice::from_ref(&mac)),
-            Some(collab) => format!(
+        let toml = if !admitting {
+            hosting_toml(&sandbox.home, &env_file, std::slice::from_ref(&mac))
+        } else {
+            format!(
                 r#"
-version = 2
-enabled = true
-{workspaces}
-{collab}
+{folders}
 [[profiles]]
 id = "backend"
 revision = 1
 label = "Backend"
 provider = "claude"
-principals = [{mac:?}]
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env:?}
 [[routes]]
@@ -228,14 +224,14 @@ profile_id = "backend"
 principals = [{mac:?}, "project:{PROJECT}"{local}]
 {results}
 "#,
-                workspaces = support::workspaces_toml(&sandbox.home),
+                folders = support::folders_toml(&sandbox.home),
                 env = env_file.to_str().unwrap()
-            ),
+            )
         };
         private(&sandbox.config().join("runtime.toml"), &toml);
         let faults = sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
-        if admitting.is_none() {
+        if !admitting {
             private(&faults.join("hold_admission"), "");
             private(&faults.join("hold_results"), "");
         }
@@ -2032,7 +2028,7 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
-    let rig = Rig::admitting("");
+    let rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2103,7 +2099,7 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2200,7 +2196,7 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
 )]
 fn a_kill_after_admission_applies_nothing_twice() {
     use std::os::unix::process::ExitStatusExt;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     let to = rig.receiver(1);
     rig.fault("crash_after_admission_commit");
     let message = rig.sender.message(&to, &["tag:nobody"], 1, "HM_ONCE");
@@ -2258,7 +2254,7 @@ fn a_kill_after_admission_applies_nothing_twice() {
 )]
 fn a_request_signed_before_a_readmit_is_refused() {
     use atem_client::membership::{host_sender_readmit, host_sender_revoke};
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
     let before = rig.log.log.head();
@@ -2311,7 +2307,7 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
     use atem_client::membership::host_sender_revoke;
     use support::delegated::{Dev, HostIds};
     use support::r9::Router;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2364,7 +2360,7 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
 fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
     use atem_client::control::{AckResult, ApplicationResult, EffectKind};
     use atem_client::membership::host_sender_revoke;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2462,7 +2458,7 @@ fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
 fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
     use support::delegated::{Dev, HostIds, HostRig, escs, in_turn, wait_stored};
     use support::r9::Router;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2601,7 +2597,7 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
 fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     use support::delegated::{Dev, HostIds, complete_turn, in_turn, stored};
     use support::r9::Router;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -2731,7 +2727,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
-    let rig = Rig::admitting("");
+    let rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
     let message = rig.sender.message(&to, &["tag:nobody"], 1, "HM_RESENT");
@@ -2770,8 +2766,8 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     assert!(!rig.has_message(&ahead.message_id));
 }
 
-/// VII.B 37: `per_workflow` on this host bounds a host sender's messages
-/// per workflow: with one allowed, the second message of a workflow is
+/// VII.B 37: the built-in limit of 8 messages per workflow bounds a host
+/// sender's messages on this host: the ninth message of a workflow is
 /// refused `busy`, recorded, and nothing of it is stored. Its resend (the
 /// same object, stored again once the first copy was done) gets `busy`
 /// again from the recorded refusal: the Station may have lost the first.
@@ -2781,14 +2777,22 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn per_workflow_bounds_a_host_senders_messages() {
-    let rig = Rig::admitting("[collab]\nper_workflow = 1\n");
+    let rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
     let first = rig.sender.message(&to, &["tag:nobody"], 1, "HM_FIRST");
-    let mut second = rig.sender.message(&to, &["tag:nobody"], 1, "HM_SECOND");
-    second.workflow_id = first.workflow_id.clone();
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &first));
     rig.within("the first admitted", || rig.has_message(&first.message_id));
+    for _ in 1..8 {
+        let mut next = rig.sender.message(&to, &["tag:nobody"], 1, "HM_NEXT");
+        next.workflow_id = first.workflow_id.clone();
+        rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &next));
+        rig.within("the workflow's next admitted", || {
+            rig.has_message(&next.message_id)
+        });
+    }
+    let mut second = rig.sender.message(&to, &["tag:nobody"], 1, "HM_NINTH");
+    second.workflow_id = first.workflow_id.clone();
     let request = rig.sender.request_of(&to, rig.log.log.head(), &second);
     rig.put(&request);
     let busy = ResultPlain::Refusal {
@@ -2940,7 +2944,7 @@ fn delivery_id(message: &str, task: &str) -> String {
 )]
 fn a_reply_goes_back_to_its_host_sender_once_stored() {
     use atem_client::host_mail::{ExpectedResult, HostRef, ResultVerdict};
-    let rig = Rig::admitting("");
+    let rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
@@ -3112,7 +3116,7 @@ fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
 )]
 fn a_narrowing_and_its_restore_read_together_fail_the_queued_task() {
     use atem_client::membership::project_set;
-    let mut rig = Rig::admitting("");
+    let mut rig = Rig::admitting();
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);

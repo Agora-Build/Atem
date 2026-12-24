@@ -114,7 +114,7 @@ fn wr_git(dir: &Path, args: &[&str]) {
 fn wr_stranger() -> Authority {
     let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
     log.add_host("host", 1, &secret("workspaces host"));
-    log.add_native("dev-other", &["control", "view"]);
+    log.add_native("dev-other", &["view"]);
     Authority::resolve(
         &log.log,
         &Principal::Native {

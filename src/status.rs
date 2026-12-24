@@ -1237,6 +1237,12 @@ pub fn verify_start(src: &Sources) -> Result<VerifyStart> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The `Folders:` line of a profile with no folder, which follows the
+    /// lines above it.
+    fn no_folders() -> String {
+        format!("Folders:        {NO_FOLDERS}\n")
+    }
     use crate::memory::cred_agent::{Reply, Request};
     use crate::memory::trust::AstationTrust;
     use crate::paths::ProfilePaths;
@@ -1577,7 +1583,9 @@ pub(crate) mod tests {
              Credentials:    locked\n\
              Authorization:  r9 only (each client's channel is authorized by the device list)\n\
              Relay:          connected locally\n\
-             Local agents:   2 running (claude ready, codex ready)\n"
+             Local agents:   2 running (claude ready, codex ready)\n\
+             Folders:        none (nothing can be launched from outside: set `folders` in \
+             runtime.toml)\n"
         );
     }
 
@@ -1764,14 +1772,18 @@ pub(crate) mod tests {
         let clock = "\nClock:          c\n";
         let feeds = "Control feeds:  revocations checked\n";
         let delegated = "Delegated:      1 unresolved outcome (atem task list --unknown)\n";
+        let folders = no_folders();
         let both = with(Some("revocations checked"), Some(1));
         assert!(
-            both.ends_with(&format!("{clock}{feeds}{delegated}")),
+            both.ends_with(&format!("{clock}{feeds}{delegated}{folders}")),
             "{both}"
         );
-        assert!(with(Some("revocations checked"), None).ends_with(&format!("{clock}{feeds}")));
-        assert!(with(None, Some(1)).ends_with(&format!("{clock}{delegated}")));
-        assert!(with(None, None).ends_with(clock));
+        assert!(
+            with(Some("revocations checked"), None)
+                .ends_with(&format!("{clock}{feeds}{folders}"))
+        );
+        assert!(with(None, Some(1)).ends_with(&format!("{clock}{delegated}{folders}")));
+        assert!(with(None, None).ends_with(&format!("{clock}{folders}")));
     }
 
     /// Host-work-v1 §11.6 "On the host" ("`atem status` shows the number of
@@ -1814,7 +1826,7 @@ pub(crate) mod tests {
             assert_eq!(report.delegated, Some(Line::new(text)));
             let rendered = render(&report);
             assert!(
-                rendered.ends_with(&format!("\nDelegated:      {text}\n")),
+                rendered.ends_with(&format!("\nDelegated:      {text}\n{}", no_folders())),
                 "{rendered}"
             );
             // Only the line is added.
@@ -1864,7 +1876,7 @@ pub(crate) mod tests {
             }));
             let rendered = render(&report);
             assert!(
-                rendered.ends_with(&format!("\nWorkspaces:     {text}\n")),
+                rendered.ends_with(&format!("\nWorkspaces:     {text}\n{}", no_folders())),
                 "{rendered}"
             );
             assert_eq!(
@@ -1920,7 +1932,7 @@ pub(crate) mod tests {
         let quiet = gather_full(&src, None, &running(RuntimeStatus::default()));
         let rendered = render(&got);
         assert!(
-            rendered.ends_with(&format!("\nHost key:       {text}\n")),
+            rendered.ends_with(&format!("\nHost key:       {text}\n{}", no_folders())),
             "{rendered}"
         );
         assert_eq!(
@@ -2502,7 +2514,8 @@ pub(crate) mod tests {
         let text = render(&report);
         assert!(
             text.ends_with(&format!(
-                "Local agents:   no runtime running\n{}\n",
+                "Local agents:   no runtime running\n{}{}\n",
+                no_folders(),
                 crate::memory::cred_agent::RESET
             )),
             "{text}"
