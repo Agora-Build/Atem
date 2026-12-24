@@ -1452,7 +1452,7 @@ impl EncryptionContext {
         };
         let (flag, where_) = if skill.scope == Scope::Project { (" --scope project", " in that project's checkout") } else { ("", "") };
         anyhow!(
-            "skill {} v{} ({}) can't be opened on this device ({reason}), so this can't finish. Remove that version with `atem skill purge {} --version {}{flag}`{where_}, then try again.",
+            "skill {} v{} ({}) can't be opened on this device ({reason}), so this can't finish. Remove that version with `atem skill rm {} --purge --version {}{flag}`{where_}, then try again.",
             skill.name, skill.version, skill.scope.as_str(), skill.name, skill.version
         )
     }

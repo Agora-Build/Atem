@@ -137,6 +137,10 @@ pub struct StatusReport {
     /// asked), else a passive look at the running cred agent, else
     /// `unknown`. Only for a paired host with a pinned list.
     pub memory_key: Option<Line>,
+    /// Atem Memory's local store (`Memory:`, then its further lines under
+    /// it): how much it holds, what waits to sync, and what in it needs
+    /// the owner's attention. Only on a paired profile.
+    pub memory: Vec<Line>,
     /// `Agent hosting:` only while `runtime.toml` exists and doesn't load:
     /// why, as the runtime says it when it turns hosting off
     /// (designs/agent-workspaces.md §8: a version 1 file, a profile's
@@ -570,9 +574,21 @@ fn gather_report(
         host_key: host_key_line(src, running),
         custody,
         memory_key,
+        memory: memory_lines(src),
         hosting: hosting_line(src),
         notes,
     }
+}
+
+/// `Memory:`: Atem Memory's local store, read only (`cmd::status_lines`).
+fn memory_lines(src: &Sources) -> Vec<Line> {
+    let Some(dir) = src.paths.config.parent().filter(|_| profile_paired(src)) else {
+        return Vec::new();
+    };
+    crate::memory::cmd::status_lines(&dir.join("knowledge.db"))
+        .into_iter()
+        .map(Line::new)
+        .collect()
 }
 
 /// `Memory key:` (K rotation v2): the running runtime's line, else what the
@@ -1116,6 +1132,10 @@ pub fn render(report: &StatusReport) -> String {
     if let Some(line) = &report.memory_key {
         out.push_str(&format!("{:<16}{}\n", "Memory key:", line.value));
     }
+    for (i, line) in report.memory.iter().enumerate() {
+        let label = if i == 0 { "Memory:" } else { "" };
+        out.push_str(&format!("{label:<16}{}\n", line.value));
+    }
     if let Some(line) = &report.clock {
         out.push_str(&format!("{:<16}{}\n", "Clock:", line.value));
     }
@@ -1364,6 +1384,7 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
+            memory: Vec::new(),
             hosting: None,
             notes: Vec::new(),
         };
@@ -1523,6 +1544,7 @@ pub(crate) mod tests {
             host_key: None,
             custody: None,
             memory_key: None,
+            memory: Vec::new(),
             hosting: None,
             notes: Vec::new(),
         };
@@ -2120,6 +2142,41 @@ pub(crate) mod tests {
         let text = text(&Sources::in_dir(dir.path()));
         assert_eq!(snapshot(dir.path()), before);
         assert!(text.contains("paired (astation-1, trust gen 1)"), "{text}");
+        assert!(
+            text.contains("\nMemory:         nothing stored yet; never synced\n"),
+            "{text}"
+        );
+    }
+
+    /// The local store's facts, further lines under the first; none for an
+    /// unpaired profile.
+    #[test]
+    fn the_memory_lines_read_the_local_store() {
+        use crate::memory::store::{PendingOp, Store};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("knowledge.db")).unwrap();
+        store
+            .enqueue(&PendingOp::DeleteMemory { id: "mem_x".into() })
+            .unwrap();
+        // A fact of no relay `seq` and no queued add: a second line.
+        store
+            .upsert_memory(&crate::memory::model::Memory {
+                id: "mem_a".into(),
+                content: "A".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(store);
+        let src = Sources::in_dir(dir.path());
+        assert!(!text(&src).contains("Memory:"));
+        write_paired(dir.path(), ASTATION);
+        let before = snapshot(dir.path());
+        let text = text(&src);
+        assert_eq!(snapshot(dir.path()), before);
+        assert!(
+            text.contains("\nMemory:         1 valid, 0 outdated (kept as history); 0 skill(s); 1 change(s) waiting to sync; never synced\n                local only: 1 "),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2460,7 +2517,7 @@ pub(crate) mod tests {
         let text = render(&report);
         assert!(
             text.ends_with(&format!(
-                "Local agents:   no runtime running\n{}\n",
+                "Local agents:   no runtime running\nMemory:         nothing stored yet; never synced\n{}\n",
                 crate::memory::cred_agent::RESET
             )),
             "{text}"

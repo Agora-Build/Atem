@@ -26,7 +26,11 @@
 //!   outcomes a resend gets again;
 //! - [`keys`]: K delivery's ops (`key_get`, `key_info`, `key_put`,
 //!   `key_put_result`; e2e-encryption.md "K rotation v2 (#234)",
-//!   `host.keys`) and who may call them.
+//!   `host.keys`) and who may call them;
+//! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
+//!   statuses, reasons, the status shape and the receipt, addresses, the
+//!   channel target, `work_resume`, `work_done` and the activity list. The
+//!   runtime doesn't use it yet.
 use rand_core::{OsRng, RngCore};
 
 pub mod agent_options;
@@ -37,6 +41,7 @@ pub mod client;
 pub mod framing;
 pub mod host_senders_status;
 pub mod host_work;
+pub mod items;
 pub mod keys;
 pub mod mark;
 pub mod messages;

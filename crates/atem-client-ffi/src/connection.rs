@@ -981,6 +981,59 @@ impl ClientConnection {
         self.request(|a| a.send_key_put(state.as_ref(), &grants, now_ms))
     }
 
+    /// `work_resume` (feature `host.work`; designs/messages-and-tasks.md
+    /// §9): a person's decision that the task `task_id`, Paused with its
+    /// turn over, is delivered to its agent again. `request_id` is a UUID
+    /// v4 the app keeps: the same request again returns the task's status
+    /// and does nothing more. Refused (`Request` "host feature not
+    /// available", nothing sealed) to a host that doesn't list `host.work`.
+    /// The answer, a `host_work_result` with this request's `id` as `re`
+    /// and the task's status, arrives as a `session` `Family` event
+    /// (`item_result_read`); one that doesn't answer it fails `on_frame`
+    /// `malformed` and closes the channel. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_work_resume(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_resume(&task_id, &request_id, now_ms))
+    }
+
+    /// `work_done` (feature `host.work`; §9): a person's decision that the
+    /// task `task_id`, Paused with its turn over, is done as it stands
+    /// (Completed, its answer what its turn left). Sent and answered as
+    /// `send_work_resume`.
+    pub fn send_work_done(
+        &self,
+        task_id: String,
+        request_id: String,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_done(&task_id, &request_id, now_ms))
+    }
+
+    /// `activity_list` (feature `host.activity`; §12): the host's activity
+    /// entries with `seq` above `after` (0 for the start), of one project
+    /// with `project_id`, at most 64 a page. Refused (`Request` "host
+    /// feature not available") to a host that doesn't list `host.activity`.
+    /// The answer, a `host_work_result` with this request's `id` as `re`,
+    /// arrives as a `session` `Family` event (`item_result_read`: the page,
+    /// its `next` the cursor to ask with again, while `more`); a page that
+    /// doesn't follow the cursor or the project asked for fails `on_frame`
+    /// `malformed` and closes the channel. Once one is answered, the host's
+    /// `activity_changed` messages arrive on this channel as `session`
+    /// `Family` events too (`activity_changed_read`).
+    pub fn send_activity_list(
+        &self,
+        project_id: Option<String>,
+        after: u64,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_activity_list(project_id.as_deref(), after, now_ms))
+    }
+
     /// `membership{entries}`: entries carried on the open channel (a new
     /// entry, a veto); the host answers `membership_head`.
     pub fn send_membership(&self, entries: Vec<String>, now_ms: u64) -> Result<Outgoing> {

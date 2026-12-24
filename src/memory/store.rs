@@ -369,6 +369,18 @@ impl Store {
         Self::init(conn)
     }
 
+    /// The store as it is, for a reader that must write nothing (`atem
+    /// status`): never made, migrated or repaired. `None` without a file.
+    pub fn open_read_only(path: &Path) -> Result<Option<Store>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_millis(500))?;
+        Ok(Some(Store { conn }))
+    }
+
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Store> {
         Self::init(Connection::open_in_memory()?)

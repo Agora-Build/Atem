@@ -143,6 +143,14 @@ pub struct Rig {
     relay_url: String,
 }
 
+/// The runtime.log lines of the reconnects of its relay link the runtime
+/// makes by itself so that the link proves its route (the App's
+/// `route_reconnect_due` and `identity_reconnect_due`).
+const RECONNECTS: [&str; 2] = [
+    "atem runtime: r9: relay link reconnecting to prove its route",
+    "atem runtime: this host's identity changed on its Astation link; reconnecting",
+];
+
 impl Rig {
     pub fn start(setup: Setup) -> Rig {
         let sandbox = Sandbox::new();
@@ -468,6 +476,55 @@ impl Rig {
         let atem_id = super::station::atem_id(&self.sandbox.config());
         self.station().require_relay_proof(ASTATION, &atem_id);
         super::station::serve_until_verified(&self.station, self.link, announced);
+    }
+
+    /// The Station serves the host's relay link until its route proof
+    /// verified (at most a minute): on the rig's link, or on a later one
+    /// the runtime reconnected to by itself, the rig's link from then on.
+    /// For a link the runtime brought up itself after a pairing. A pass
+    /// that reads the pin while the pairing still writes it (its key there,
+    /// the list not yet) takes the host as paired with a list that doesn't
+    /// open: the local link gives way at once, and the relay link that
+    /// follows can't answer its challenge. Once the list opens, the runtime
+    /// reconnects that link, once, to prove its route (session-v1 R9.7b),
+    /// and says so in runtime.log ([`RECONNECTS`], with the identity
+    /// reconnect of host-work-v1 §11.4). A proof on a later link with no
+    /// such line fails, with the log.
+    #[track_caller]
+    pub fn serve_until_proved(&mut self) {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let proved = {
+                let mut station = self.station();
+                station.serve(self.link);
+                let links: Vec<u64> = station.proofs().iter().map(|p| p.link).collect();
+                links
+                    .into_iter()
+                    .rev()
+                    .find(|link| *link >= self.link && station.verified(*link))
+            };
+            if let Some(link) = proved {
+                if link != self.link {
+                    let log = self.runtime_log();
+                    assert!(
+                        RECONNECTS.iter().any(|line| log.contains(line)),
+                        "the route was proved on connection {link}, not on {}, and the runtime reconnected for no reason of its own\n{}",
+                        self.link,
+                        self.log_tail()
+                    );
+                    self.link = link;
+                }
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no relay link from connection {} on proved its route: proofs {:?}\n{}",
+                self.link,
+                self.station().proofs(),
+                self.log_tail()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// The Station's `heads` on the host's link now (its feed's head and its

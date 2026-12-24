@@ -112,7 +112,13 @@ designs/agent-auth.md §3, §4): `host_launch`'s optional `auth` and `model`,
 `agent_options` and `launch_report` results, and their correlation; and
 whether a host listing a welcome's features takes each of its `gates`
 (each op's feature and each gated form's own, `work_interrupt`'s
-`rollback` among them). And
+`rollback` among them). And host-work/items-v1 (designs/messages-and-tasks.md,
+v0.20.0's items): the statuses' table, every reason beside its status, and
+every item, receipt, address, target, request, activity entry, result,
+correlation and `activity_changed`, each verdict and each refused case's
+`why` derived here from the document's rules; and r9-vectors-push-hint's
+`astation_message` entries (§4.3), every verdict derived here as for the
+task hints. And
 session/descriptors-v1 (session-v1 §4): each descriptor refused, or its
 optional fields as a client reads them (`model`, `models`, `sign_in`, and
 `last_message`, feature `session.last_message`), a value the reader doesn't
@@ -3495,6 +3501,7 @@ def check_push_hint(file, data, report, context):
     check_unlock_requested(file, data, report, context)
     check_task_status(file, data, report, context)
     check_key_needed(file, data, report, context)
+    check_astation_message(file, data, report, context)
 
 
 # The unlock_requested hints and the host.unlock ops (unlock custody,
@@ -4452,6 +4459,309 @@ def check_key_needed(file, data, report, context):
         for c in data["key_needed_invalid_acks"]:
             case.check(not key_ack_ok(c["ack"]), f"{c['name']}: refused")
         case.check(len(data["key_needed_invalid_acks"]) >= 11, "eleven refused forms")
+
+
+# The astation_message hints (designs/messages-and-tasks.md §4.3): an
+# agent's message to the people in Astation, one hint to each native member
+# holding `manage` at the host's committed head, read here from the
+# contract: a task hint's twelve fields with this kind, the host's
+# signature and binding against log L, its window (after created_at, by at
+# most 900 s), each verifier's skew rule, staleness, the book (one hint per
+# `hint_id` and device; no hint follows a message's first, so nothing
+# dominates one: the same bytes again are idempotent, any other hint for
+# that pair, another `created_at` included, a duplicate), its sealed part:
+# jcs of {from_session?, message_id, text}.
+ASTATION_MESSAGE_KIND = "astation_message"
+ASTATION_MESSAGE_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+
+
+def astation_message_pair(body):
+    """What a book keeps one hint for: the message's `hint_id` under its
+    host (account, genesis, host, generation) and the device. Not the
+    `created_at`: another hint for the pair is a duplicate, not a new hint."""
+    return (
+        body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"],
+        body["hint_id"], body["recipient"]["device_id"],
+    )
+
+
+def astation_message_hint_verdict(wire, now, verifier, log, held):
+    """What `verifier` ("client" or "relay") makes of an astation_message
+    hint at `now`, after the hints in `held` (`astation_message_pair` ->
+    the bytes taken):
+    a refusal's code, or accepted, or idempotent. `log` is (account, genesis
+    hex, {host_id: (newest generation, alg, public)})."""
+    account, genesis, hosts = log
+    body = wire.get("body")
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != ASTATION_MESSAGE_KIND:
+        return "malformed"
+    if set(body) != TASK_HINT_KEYS:
+        return "malformed"
+    r = body["recipient"]
+    if not (
+        type(body["v"]) is int and body["v"] == 1
+        and isinstance(body["account_id"], str) and body["account_id"]
+        and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
+        and isinstance(body["host_id"], str) and body["host_id"]
+        and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
+        and isinstance(body["hint_id"], str) and re.fullmatch(UUID_V4, body["hint_id"])
+        and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
+        and isinstance(r, dict) and sorted(r) == ["device_id", "enc_kid"] and isinstance(r["device_id"], str)
+        and isinstance(r["enc_kid"], str) and re.fullmatch(r"[0-9a-f]{16}", r["enc_kid"])
+        and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
+    ):
+        return "malformed"
+    # The host's newest key signs it; then the binding to the verifier's log.
+    if body["host_id"] not in hosts:
+        return "binding"
+    gen, alg, public = hosts[body["host_id"]]
+    if not verify(alg, public, b64u_decode(wire["sig"]), enc(["atem-push-hint-v1", jcs(body)])):
+        return "bad_signature"
+    if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
+        return "binding"
+    created, expires = body["created_at"], body["expires_at"]
+    if not (expires > created and expires - created <= 900_000):
+        return "invalid_times"
+    if verifier == "client" and created > now + 300_000:
+        return "skew"
+    if verifier == "relay" and abs(created - now) > 120_000:
+        return "skew"
+    if expires + 300_000 <= now:
+        return "stale"
+    pair = astation_message_pair(body)
+    if pair in held:
+        return "idempotent" if held[pair] == wire else "duplicate"
+    if "enc" not in wire or "ct" not in wire or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
+        return "bad_sealed"
+    held[pair] = wire
+    return "accepted"
+
+
+def relay_receive_astation_message(wire, now, log, held):
+    """The relay's verdict on a received astation_message hint: bytes it
+    holds are idempotent whenever they come, before any check; else the
+    relay's verification and its book."""
+    if any(taken == wire for taken in held.values()):
+        return "idempotent"
+    return astation_message_hint_verdict(wire, now, "relay", log, held)
+
+
+def astation_message_facts_ok(facts):
+    """An astation_message hint's sealed facts: exactly {message_id, text}
+    with an optional from_session; a lowercase UUID v4 message, a session id
+    (absent when no session sent it, never null), and the start of the
+    message's text under the task hint detail's rules: at most 256 bytes
+    with no control (Cc) or format (Cf) character, empty allowed."""
+    return (
+        isinstance(facts, dict)
+        and set(facts) in ({"message_id", "text"}, {"message_id", "text", "from_session"})
+        and all(isinstance(facts[k], str) for k in facts)
+        and re.fullmatch(UUID_V4, facts["message_id"]) is not None
+        and ("from_session" not in facts or re.fullmatch(SESSION_ID, facts["from_session"]) is not None)
+        and len(facts["text"].encode()) <= 256
+        and not any(is_control(c) or is_format(c) for c in facts["text"])
+    )
+
+
+def astation_message_ack_ok(a):
+    """An astation_message hint's push_ack entry, exactly: `kind`, the five
+    identity fields read as a hint's, the hint's `created_at` and
+    `device_id` (a task hint's ack with this kind)."""
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "hint_id", "created_at", "device_id"}
+    if not isinstance(a, dict) or a.get("kind") != ASTATION_MESSAGE_KIND or set(a) != keys:
+        return False
+    return (
+        isinstance(a["account_id"], str) and a["account_id"] != ""
+        and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
+        and isinstance(a["host_id"], str) and a["host_id"] != ""
+        and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
+        and _uuid4(a["hint_id"])
+        and _unlock_nat(a["created_at"])
+        and isinstance(a["device_id"], str)
+    )
+
+
+def managers_of(bodies):
+    """The native members holding `manage` once `bodies` (a chain from its
+    genesis, each entry in effect) applied: where a message's hints go."""
+    roles = {}
+    for body in bodies:
+        action = body["action"]
+        if action in ("genesis", "add", "recovery_add"):
+            member = body["member"]
+            roles[member["device_id"]] = member["roles"] if member["kind"] == "native" else []
+        elif action == "set_roles" and body["device_id"] in roles and roles[body["device_id"]] != []:
+            roles[body["device_id"]] = body["roles"]
+        elif action == "remove":
+            roles.pop(body["device_id"], None)
+    return sorted(device for device, held in roles.items() if "manage" in held)
+
+
+def check_astation_message(file, data, report, context):
+    """r9-vectors-push-hint's astation_message entries: every hint's signing
+    input and host signature, enc_kid, seal info from its fields, its sealed
+    part opened here and sealed again from ikmE, the facts exactly
+    {from_session?, message_id, text} and within their rules; a message's
+    hints one to each manager of log L; each hint's ack entry; every verdict
+    of the refused cases and sequences derived here; the refused facts; each
+    kind's verifier refusing the others; the acks that don't read."""
+    keys = context["keys"]
+    mlog = context["membership_log"]
+    entries = {v["label"]: v["entry"]["body"] for v in mlog["log"] + mlog["others"]}
+    chain = [entries[label] for label in LOG_L]
+    replay = Replay(chain)
+    gens = [g for (h, g) in replay.hosts if h == "host-a"]
+    host_key = replay.hosts[("host-a", max(gens))]
+    log = (mlog["account_id"], mlog["genesis_hash"], {"host-a": (max(gens), host_key["alg"], b64u_decode(host_key["pub"]))})
+    secrets = data["recipient_secrets"]
+    now = data["verifier_now"]
+
+    def seal_info(body, device):
+        return enc([
+            "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
+            u64(body["host_trust_gen"]), ASTATION_MESSAGE_KIND, body["hint_id"], u64(body["created_at"]),
+            u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
+        ])
+
+    hints = data["astation_message"]
+    details = data["astation_message_details"]
+    acks = data["astation_message_acks"]
+    with report.case(file, "astation_message: shape") as case:
+        case.equal((len(hints), len(details), len(acks)), (4, 4, 4), "four hints, each with its details and ack")
+        b = [h["body"] for h in hints]
+        f = [d["facts"] for d in details]
+        case.equal(f[0], f[1], "hints 0 and 1: one message")
+        case.equal(b[0]["hint_id"], b[1]["hint_id"], "one hint_id for the message, the same in every recipient's hint")
+        case.equal(sorted(x["recipient"]["device_id"] for x in b[:2]), managers_of(chain), "one hint to each native member holding manage at log L's head")
+        case.check(f[2]["message_id"] != f[0]["message_id"] and b[2]["hint_id"] != b[0]["hint_id"], "hint 2: another message")
+        case.check(not any(x["hint_id"] == y["message_id"] for x in b for y in f), "a hint_id is never a message's id")
+        case.check("from_session" in f[0] and "from_session" not in f[2], "a session's message, and one from the owner's terminal")
+        case.check(
+            astation_message_pair(b[3]) == astation_message_pair(b[0]) and b[3]["created_at"] != b[0]["created_at"] and f[3] == f[0],
+            "hint 3: hint 0's hint_id and device with another created_at",
+        )
+        case.check(all(x["expires_at"] - x["created_at"] == 900_000 for x in b), "a window of exactly 900000 ms")
+        case.equal(len(f[2]["text"].encode()), 256, "a text at the bound")
+    for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
+        with report.case(file, f"astation_message[{i}]") as case:
+            body = wire["body"]
+            signing_input = enc(["atem-push-hint-v1", jcs(body)])
+            case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
+            case.check(len(jcs(body).encode()) <= MAX_BODY_BYTES, "body within 4096 bytes")
+            for verifier in ("client", "relay"):
+                case.equal(astation_message_hint_verdict(wire, now, verifier, log, {}), "accepted", f"taken by a {verifier} at verifier_now")
+            case.check(not any(k in body for k in ("message_id", "from_session", "text", "task_id", "state", "detail")), "no sealed fact or other kind's field in the clear")
+            want = {"kind": ASTATION_MESSAGE_KIND, "created_at": body["created_at"], "device_id": body["recipient"]["device_id"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("hint_id",)})
+            case.equal(ack, want, "ack entry")
+            case.check(astation_message_ack_ok(ack), "the ack reads")
+            device = body["recipient"]["device_id"]
+            case.equal((device, body["recipient"]["enc_kid"], body["sealed_hash"]), (d["device_id"], d["enc_kid"], d["sealed_hash"]), "the recipient and the sealed hash")
+            case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
+            info = seal_info(body, device)
+            case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
+            enc_bytes, ct = b64u_decode(wire["enc"]), b64u_decode(wire["ct"])
+            case.equal((enc_bytes.hex(), ct.hex()), (d["enc_hex"], d["ct_hex"]), "enc and ct")
+            case.equal(sha256(enc([enc_bytes, ct])).hex(), body["sealed_hash"], "sealed_hash = SHA-256(enc([enc, ct]))")
+            plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
+            case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
+            parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
+            case.equal(parsed, d["facts"], "the facts")
+            case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
+            case.check(astation_message_facts_ok(parsed), "exactly {from_session?, message_id, text}, within their rules")
+            other = "dev-mac" if device == "dev-phone" else "dev-phone"
+            try:
+                hpke_open(unhex(secrets[other]), enc_bytes, ct, info)
+                case.fail(f"{other} opened it")
+            except Exception:
+                case.check(True, f"{other} can't open it")
+            case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
+            case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
+
+    invalid = data["astation_message_invalid"]
+    seen = set()
+    for c in invalid:
+        with report.case(file, f"astation_message_invalid {c['name']}") as case:
+            for verifier in ("client", "relay"):
+                held = {}
+                for i in c["book"]:
+                    case.equal(astation_message_hint_verdict(hints[i], c["now"], verifier, log, held), "accepted", f"book: astation_message[{i}]")
+                got = astation_message_hint_verdict(c["hint"], c["now"], verifier, log, held)
+                case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
+                seen.add(got)
+            if "enc" in c["hint"] and c["client"] not in ("bad_sealed", "duplicate") and c["hint"] not in hints:
+                case.check(c["hint"]["enc"] == hints[0]["enc"] and c["hint"]["ct"] == hints[0]["ct"], "astation_message[0]'s envelope")
+    with report.case(file, "astation_message_invalid: coverage") as case:
+        case.check(set(ASTATION_MESSAGE_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(ASTATION_MESSAGE_REFUSALS) - seen)}")
+        case.check("idempotent" in seen, "the same bytes again")
+        case.check("ignored_after_resolved" not in seen, "nothing dominates a message's hint")
+        case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
+
+    for c in data["astation_message_invalid_facts"]:
+        with report.case(file, f"astation_message_invalid_facts {c['name']}") as case:
+            wire = c["hint"]
+            body = wire["body"]
+            for verifier in ("client", "relay"):
+                case.equal(astation_message_hint_verdict(wire, now, verifier, log, {}), "accepted", f"taken by a {verifier}")
+            case.equal(c["code"], "malformed", "refused at open as malformed")
+            device = c["device_id"]
+            case.equal(body["recipient"]["device_id"], device, "the recipient")
+            info = seal_info(body, device)
+            case.equal(info.hex(), c["info_hex"], "seal info from the body's fields")
+            plain = hpke_open(unhex(secrets[device]), b64u_decode(wire["enc"]), b64u_decode(wire["ct"]), info)
+            # Read back, not built with jcs: one case's facts hold a null.
+            case.equal(json.loads(plain, object_pairs_hook=_no_duplicates), c["facts"], "opens to exactly the stated facts")
+            case.check(not astation_message_facts_ok(c["facts"]), "facts a reader refuses")
+    with report.case(file, "astation_message_invalid_facts: coverage") as case:
+        facts = [c["facts"] for c in data["astation_message_invalid_facts"]]
+        case.check(any(isinstance(f.get("text"), str) and len(f["text"].encode()) == 257 for f in facts), "a text one byte over")
+        case.check(any("from_session" in f and f["from_session"] is None for f in facts), "a null from_session")
+        case.check(any(task_facts_ok(f) for f in facts), "a task hint's facts")
+
+    for s in data["astation_message_sequences"]:
+        with report.case(file, f"astation_message_sequences {s['name']}") as case:
+            held = {}
+            got = [relay_receive_astation_message(hints[i], now, log, held) for i in s["hints"]]
+            case.equal(got, s["verdicts"], "the relay's verdicts in order")
+    with report.case(file, "astation_message_sequences: coverage") as case:
+        orders = [s["hints"] for s in data["astation_message_sequences"] if "duplicate" in s["verdicts"]]
+        case.check(
+            any(o.index(0) < o.index(3) for o in orders) and any(o.index(3) < o.index(0) for o in orders),
+            "another created_at for a hint_id and device is a duplicate, whichever came first",
+        )
+
+    verdicts = {
+        "approval": lambda w, v: "accepted" if approval_hint_shaped(w["body"]) else "malformed",
+        "alert": lambda w, v: "accepted" if alert_hint_shaped(w["body"]) else "malformed",
+        "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
+        "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
+        "key": lambda w, v: key_hint_verdict(w, now, v, log, UnlockBook()),
+        "astation_message": lambda w, v: astation_message_hint_verdict(w, now, v, log, {}),
+    }
+    own = {
+        "astation_message": "astation_message", "open": "approval", "resolved": "approval",
+        "outcome_unknown": "alert", "unlock_requested": "unlock", "task_status": "task", "key_needed": "key",
+    }
+    for c in data["astation_message_cross_kind"]:
+        with report.case(file, f"astation_message_cross_kind {c['name']}") as case:
+            source = data[c["from"]]
+            wire = source[c["index"]] if "index" in c else source
+            case.check(own[c["from"]] != c["verifier"], "another kind's verifier")
+            for verifier in ("client", "relay"):
+                case.equal(verdicts[own[c["from"]]](wire, verifier), "accepted", f"its own verifier takes it ({verifier})")
+                case.equal(verdicts[c["verifier"]](wire, verifier), c["code"], f"{c['verifier']} verifier ({verifier})")
+    with report.case(file, "astation_message_cross_kind: coverage") as case:
+        pairs = {(own[c["from"]], c["verifier"]) for c in data["astation_message_cross_kind"]}
+        others = set(verdicts) - {ASTATION_MESSAGE_KIND}
+        case.check(
+            {(ASTATION_MESSAGE_KIND, k) for k in others} | {(k, ASTATION_MESSAGE_KIND) for k in others} <= pairs,
+            "this kind to every other kind's verifier, and every other kind to this one's",
+        )
+
+    with report.case(file, "astation_message_invalid_acks") as case:
+        for c in data["astation_message_invalid_acks"]:
+            case.check(not astation_message_ack_ok(c["ack"]), f"{c['name']}: refused")
+        case.check(len(data["astation_message_invalid_acks"]) >= 9, "nine refused forms")
 
 
 # keys/keys-v1.json (K rotation v2): the host.keys ops' messages read again
@@ -11361,6 +11671,666 @@ def check_host_work_agent_options(file, data, report):
             case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
 
 
+# ------------------------------------------------------ host-work/items-v1
+
+# Items of v0.20.0 (designs/messages-and-tasks.md), read here from the
+# document: §5's statuses, §6's reasons, §7's receipt, §3's address, §4.2's
+# target and status shape, §9's decisions, §12's activity list. Each reader
+# below gives why it refuses a value (the member or rule), or None.
+
+# §5, in its order: (status, a receipt may carry it, a message can have it,
+# a task can have it).
+ITEM_STATUSES = (
+    ("sent", False, True, True),
+    ("relayed", False, True, True),
+    ("delivered", True, True, True),
+    ("consumed", True, True, True),
+    ("working", True, False, True),
+    ("paused", True, False, True),
+    ("completed", True, False, True),
+    ("cancelled", True, True, True),
+)
+ITEM_STATUS = {s[0]: {"receipt": s[1], "message": s[2], "task": s[3]} for s in ITEM_STATUSES}
+# §6's table: the texts with no varying part, by the status they stand
+# beside. A reason's name in code is its text with `_` for each space.
+ITEM_REASONS = {
+    "delivered": (
+        "no agent running", "agent not ready", "agent working", "host not ready",
+        "waiting for attachments", "sender on hold",
+    ),
+    "paused": (
+        "waiting for approval", "waiting for an answer",
+        "interrupted", "failed", "needs a decision", "answer not read",
+    ),
+    "cancelled": (
+        "by sender", "by owner", "expired", "no decision",
+        "sender left the project", "messaging off", "sender removed", "not accepted",
+    ),
+}
+# A Paused task's reasons while its turn is alive; with the others it is over.
+ITEM_TURN_ALIVE = ("waiting for approval", "waiting for an answer")
+ITEM_KINDS = ("message", "task")
+ITEM_FEATURES = {"work_resume": "host.work", "work_done": "host.work", "activity_list": "host.activity"}
+MAX_ITEM_SESSIONS = 32  # the agents one message reaches (host-work-v1 §5)
+MAX_ACTIVITY_ENTRIES = 64
+MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
+
+
+def item_finished(kind, status):
+    """§5: an item is finished when it is Completed or Cancelled, or, for a
+    message, Consumed. A status alone doesn't say."""
+    return status in ("completed", "cancelled") or (kind == "message" and status == "consumed")
+
+
+def _session_id(v):
+    return isinstance(v, str) and re.fullmatch(SESSION_ID, v) is not None
+
+
+def _opaque_id(v):
+    return isinstance(v, str) and re.fullmatch(OPAQUE_ID, v) is not None
+
+
+def _host_id(v):
+    """The host id rule (designs/atem-identity.md): 1 to 128 of
+    [A-Za-z0-9-]."""
+    return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", v) is not None
+
+
+def item_reason_known(text):
+    """The table's reason `text` is, with the status it stands beside:
+    (status, {name, its varying parts}), or None. `<host> is offline`: an
+    id of the host id rule. `taken by <k> of <n> agents`: decimals of
+    one or two digits with no leading zero, k < n <= 32. `several agents
+    match: <ids>`: two or more session ids joined by ", ", ascending."""
+    for status, texts in ITEM_REASONS.items():
+        if text in texts:
+            reason = {"name": text.replace(" ", "_")}
+            if status == "paused":
+                reason["turn_over"] = text not in ITEM_TURN_ALIVE
+            return status, reason
+    if text.endswith(" is offline"):
+        host = text[: -len(" is offline")]
+        return ("relayed", {"name": "host_offline", "host": host}) if _host_id(host) else None
+    if text.startswith("taken by ") and text[len("taken by "):].endswith(" agents"):
+        counts = text[len("taken by "): -len(" agents")].split(" of ", 1)
+        if len(counts) != 2 or not all(re.fullmatch(r"0|[1-9][0-9]?", c) for c in counts):
+            return None
+        k, n = int(counts[0]), int(counts[1])
+        return ("delivered", {"name": "taken_by", "k": k, "n": n}) if k < n <= MAX_ITEM_SESSIONS else None
+    if text.startswith("several agents match: "):
+        sessions = text[len("several agents match: "):].split(", ")
+        ok = len(sessions) >= 2 and all(_session_id(s) for s in sessions) and all(a < b for a, b in zip(sessions, sessions[1:]))
+        return ("cancelled", {"name": "several_agents_match", "sessions": sessions}) if ok else None
+    return None
+
+
+def item_reason(status, text):
+    """`text` as a reason beside `status` (§6): None when it is no reason
+    beside any status (empty, over 256 bytes, a control or format
+    character: the task hint detail's rules); the table's reason when it
+    is one beside that status; else an unknown reason, which keeps its
+    text and refuses nothing."""
+    if not isinstance(text, str) or text == "" or len(text.encode()) > 256 or any(is_control(c) or is_format(c) for c in text):
+        return None
+    known = item_reason_known(text)
+    return known[1] if known is not None and known[0] == status else {"name": "unknown"}
+
+
+def several_agents_match_text(matched):
+    """The reason for the agents `matched`: their ids ascending, each once,
+    as many as fit in 256 bytes; None for fewer than two."""
+    sessions = sorted(set(matched))
+    if len(sessions) < 2 or not all(_session_id(s) for s in sessions):
+        return None
+    head = "several agents match: "
+    return head + ", ".join(sessions[: (256 - len(head) + 2) // (16 + 2)])
+
+
+def _item_members(value, required, optional=()):
+    """A JSON object with every member of `required`, any of `optional`,
+    nothing else and no null."""
+    if not isinstance(value, dict):
+        return "not an object"
+    if not all(k in value for k in required) or any(k not in required and k not in optional for k in value) or any(v is None for v in value.values()):
+        return "members"
+    return None
+
+
+def item_state_read(o):
+    """`status`, `reason` and `n` as written: (status, reason or None, n),
+    or why not."""
+    status = o["status"]
+    if not isinstance(status, str) or status not in ITEM_STATUS:
+        return "status"
+    reason = None
+    if "reason" in o:
+        reason = item_reason(status, o["reason"])
+        if reason is None:
+            return "reason"
+    if not safe_int(o["n"]):
+        return "n"
+    return status, reason, o["n"]
+
+
+def item_state_why(kind, status, reason, n, listed):
+    """What holds of a status, its reason and its counter wherever they
+    stand: the status one the item's kind has; outside the activity list
+    (`listed`) one a receipt carries; Paused and Cancelled always with a
+    reason. `n` is 0 before the target's first receipt: always with Sent
+    and Relayed, a sender's own record, and in the list with a Cancelled
+    the sending host recorded itself; every other status has `n` from 1."""
+    if (kind is not None and not ITEM_STATUS[status][kind]) or (not listed and not ITEM_STATUS[status]["receipt"]):
+        return "status"
+    if reason is None and status in ("paused", "cancelled"):
+        return "reason"
+    if status in ("sent", "relayed"):
+        n_ok = n == 0
+    else:
+        n_ok = n >= 1 or (listed and status == "cancelled")
+    return None if n_ok else "n"
+
+
+def _snapshots_shaped(value):
+    """Context snapshots as they are written: a list of objects with
+    exactly a snapshot's members, each of its type."""
+    return isinstance(value, list) and all(
+        isinstance(s, dict) and sorted(s) == ["digest", "id", "kind", "text", "version"]
+        and s["kind"] in ("memory", "vault", "result")
+        and all(isinstance(s[k], str) for k in ("digest", "id", "text"))
+        and type(s["version"]) is int and 0 <= s["version"] < 2**64
+        for s in value
+    )
+
+
+def item_why(value):
+    """An `item` object (§4.2): exactly `id`, `kind`, `status`, `n`, `at`
+    and an optional `reason`; a message to astation that a member device
+    reads (§4.3) also `text` and `context` together, with an optional
+    `from_session`: a text of at most 16 KiB with no control character but
+    a line feed or a tab, 0 to 8 memory or vault snapshots, a session id;
+    text that isn't blank, or at least one snapshot (§1)."""
+    why = _item_members(value, ["id", "kind", "status", "n", "at"], ["reason", "text", "context", "from_session"])
+    if why:
+        return why
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    content = "text" in value and "context" in value
+    if content:
+        if not isinstance(value["text"], str):
+            return "text"
+        if not _snapshots_shaped(value["context"]):
+            return "context"
+        if "from_session" in value and not isinstance(value["from_session"], str):
+            return "from_session"
+    elif any(k in value for k in ("text", "context", "from_session")):
+        return "content"
+    if not isinstance(value["id"], str):
+        return "id"
+    if value["kind"] not in ITEM_KINDS:
+        return "kind"
+    if not safe_int(value["at"]):
+        return "at"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    why = item_state_why(value["kind"], status, reason, n, False)
+    if why:
+        return why
+    if content and not (
+        value["kind"] == "message"
+        and len(value["text"].encode()) <= 16 * 1024
+        and (any(c not in WHITE_SPACE for c in value["text"]) or len(value["context"]) >= 1)
+        and not any(is_control(c) and c not in "\n\t" for c in value["text"])
+        and len(value["context"]) <= 8
+        and all(task_snapshot_ok(s) for s in value["context"])
+        and ("from_session" not in value or _session_id(value["from_session"]))
+    ):
+        return "content"
+    return None
+
+
+def _safe_integer(text):
+    n = int(text)
+    if abs(n) > 2**53 - 1:
+        raise NotStrict(f"integer out of range: {text}")
+    return n
+
+
+def receipt_why(plain):
+    """A receipt's sealed plaintext (§7): strict JSON within a host
+    plaintext's bound, exactly `kind: "receipt"`, `id`, `status`, `at`, `n`
+    and an optional `reason` and `answer`, canonical. The status is one a
+    receipt carries and `n` counts from 1. `answer`, the reply object of
+    host-work-v1 §4 "Reply" with each of its members, comes only with
+    `completed`, in state `submitted` and not dropped, its `result_id` the
+    task's."""
+    if len(plain.encode()) > MAX_MESSAGE_BYTES:
+        return "not strict JSON"
+    try:
+        value = json.loads(plain, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant, parse_int=_safe_integer)
+    except ValueError:
+        return "not strict JSON"
+    why = _item_members(value, ["kind", "id", "status", "at", "n"], ["reason", "answer"])
+    if why:
+        return why
+    if value["kind"] != "receipt":
+        return "kind"
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    answer = value.get("answer")
+    reply_keys = ["context", "digest", "dropped", "result_id", "state", "submitted_at", "text"]
+    if "answer" in value and not (isinstance(answer, dict) and sorted(answer) == reply_keys and _snapshots_shaped(answer["context"])):
+        return "answer"
+    if not isinstance(value["id"], str):
+        return "id"
+    if not safe_int(value["at"]):
+        return "at"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    why = item_state_why(None, status, reason, n, False)
+    if why:
+        return why
+    if "answer" in value and not (
+        status == "completed"
+        and channel_reply_ok(answer)
+        and answer["state"] == "submitted"
+        and not answer["dropped"]
+        and answer["result_id"] == result_id_of(value["id"])
+    ):
+        return "answer"
+    if jcs(value) != plain:
+        return "not canonical"
+    return None
+
+
+def _repo_part(v):
+    """An address's repo part, also a target's `repo`: 1 to 256 bytes, no
+    empty part between its `/`, and no control or format character and no
+    white space, as a repo key holds none."""
+    return (
+        isinstance(v, str) and 1 <= len(v.encode()) <= 256 and all(v.split("/"))
+        and not any(is_control(c) or is_format(c) or c in WHITE_SPACE for c in v)
+    )
+
+
+def item_address(text):
+    """An address by §3's splitting rule: (why, None), or (None, parts):
+    `{"astation": True}` for the word in any case, else the project (1 to
+    32 of [A-Za-z0-9-], never that word), then the host (the device list's
+    id rule), then the repo (the parts left, joined again) and the session
+    (the last part when it is a session id)."""
+    if len(text.encode()) > MAX_ITEM_ADDRESS_BYTES:
+        return "too long", None
+    if text.isascii() and text.lower() == "astation":
+        return None, {"astation": True}
+    project, *rest = text.split("/")
+    if re.fullmatch(r"[A-Za-z0-9-]{1,32}", project) is None or project.lower() == "astation":
+        return "project", None
+    parts = {"project": project}
+    if rest:
+        host, *rest = rest
+        if not _opaque_id(host):
+            return "host", None
+        parts["host"] = host
+    session = rest.pop() if rest and _session_id(rest[-1]) else None
+    if rest:
+        if not _repo_part("/".join(rest)):
+            return "repo", None
+        parts["repo"] = "/".join(rest)
+    if session is not None:
+        parts["session"] = session
+    return None, parts
+
+
+def item_target_why(value):
+    """A channel request's `target` (§4.2): the host triple with exactly
+    `session_id` and `process_gen` (one session named directly), or with
+    `project_id` and an optional `repo` and `session`."""
+    triple = ["account_id", "atem_device_id", "host_trust_gen"]
+    direct = isinstance(value, dict) and "session_id" in value
+    names = ["session_id", "process_gen"] if direct else ["project_id", "repo", "session"]
+    why = _item_members(value, triple + names[: 2 if direct else 1], names[2 if direct else 1:])
+    if why:
+        return why
+    for key in triple[:2]:
+        if not isinstance(value[key], str):
+            return key
+    if not safe_int(value["host_trust_gen"]):
+        return "host_trust_gen"
+    for key in names:
+        if key in value and not isinstance(value[key], str):
+            return key
+    if not host_target_ok({k: value[k] for k in triple}):
+        return "host"
+    rules = {
+        "session_id": _session_id, "process_gen": lambda v: is_uuid(v, 4),
+        "project_id": lambda v: is_uuid(v, 4), "repo": _repo_part, "session": _session_id,
+    }
+    for key in names:
+        if key in value and not rules[key](value[key]):
+            return key
+    return None
+
+
+def item_request_why(message):
+    """A whole `work_resume`, `work_done` or `activity_list` request (§9,
+    §12), `{"type":"session","data":{...}}`: why its `data` is refused, or
+    None. Within a request's bound, one of the three ops, the op's exact
+    members (never null), v 1, a UUID v4 id, the host triple; a decision
+    names its task and its `request_id` (UUID v4s), a list optionally one
+    project and its cursor `after`."""
+    if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
+        return "not a session message"
+    d = message["data"]
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return "too large"
+    op = d.get("op") if isinstance(d, dict) else None
+    if op in ("work_resume", "work_done"):
+        why = _item_members(d, ["v", "op", "id", "host", "task_id", "request_id"])
+    elif op == "activity_list":
+        why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
+    else:
+        return "op" if isinstance(d, dict) else "not an object"
+    if why:
+        return why
+    if type(d["v"]) is not int or d["v"] != 1:
+        return "v"
+    if not is_uuid(d["id"], 4):
+        return "id"
+    if not host_target_ok(d["host"]):
+        return "host"
+    if op == "activity_list":
+        if "project_id" in d and not is_uuid(d["project_id"], 4):
+            return "project_id"
+        return None if safe_int(d["after"]) else "after"
+    for key in ("task_id", "request_id"):
+        if not is_uuid(d[key], 4):
+            return key
+    return None
+
+
+def activity_entry_why(value):
+    """An activity entry (§12): exactly `seq` (from 1), `id`, `kind`,
+    `from` (`{sender, session?}`: a principal, a session id), `to`
+    (`{astation: true}`, a message only, or `{host_id, sessions?}`: the
+    agents reached, each once, at most 32 for a message and one for a task,
+    left out while none was), `status`, `n`, `created_at`, `changed_at` and
+    an optional `project_id` and `reason`; no text, context or answer. A
+    `host:` sender follows the host id rule. Any of the eight statuses:
+    `n` 0 with Sent and Relayed, and with a Cancelled the host recorded
+    itself."""
+    why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["project_id", "reason"])
+    if why:
+        return why
+    sender, to = value["from"], value["to"]
+    if _item_members(sender, ["sender"], ["session"]) or not all(isinstance(v, str) for v in sender.values()):
+        return "from"
+    astation = isinstance(to, dict) and "astation" in to
+    if astation:
+        if _item_members(to, ["astation"]) or to["astation"] is not True:
+            return "to"
+    else:
+        sessions = to.get("sessions") if isinstance(to, dict) else None
+        if _item_members(to, ["host_id"], ["sessions"]) or not isinstance(to["host_id"], str):
+            return "to"
+        if "sessions" in to and not (isinstance(sessions, list) and 1 <= len(sessions) <= MAX_ITEM_SESSIONS and all(isinstance(s, str) for s in sessions)):
+            return "to"
+    state = item_state_read(value)
+    if isinstance(state, str):
+        return state
+    status, reason, n = state
+    if not safe_int(value["seq"]):
+        return "seq"
+    if not isinstance(value["id"], str):
+        return "id"
+    if value["kind"] not in ITEM_KINDS:
+        return "kind"
+    if "project_id" in value and not isinstance(value["project_id"], str):
+        return "project_id"
+    for key in ("created_at", "changed_at"):
+        if not safe_int(value[key]):
+            return key
+    if value["seq"] == 0:
+        return "seq"
+    if not is_uuid(value["id"], 4):
+        return "id"
+    if "project_id" in value and not is_uuid(value["project_id"], 4):
+        return "project_id"
+    form, _, name = sender["sender"].partition(":")
+    sender_ok = _host_id(name) if form == "host" else form in ("member", "service", "browser") and _opaque_id(name)
+    if not sender_ok or ("session" in sender and not _session_id(sender["session"])):
+        return "from"
+    if astation:
+        to_ok = value["kind"] == "message"
+    else:
+        reached = to.get("sessions", [])
+        to_ok = (
+            _opaque_id(to["host_id"])
+            and len(reached) <= (MAX_ITEM_SESSIONS if value["kind"] == "message" else 1)
+            and all(_session_id(s) for s in reached)
+            and len(set(reached)) == len(reached)
+        )
+    if not to_ok:
+        return "to"
+    return item_state_why(value["kind"], status, reason, n, True)
+
+
+def item_result_why(value):
+    """A result's body: `{kind: "item", item}`, or one page of the activity
+    list, `{kind: "activity", entries, next, more}`: at most 64 entries in
+    ascending `seq`, `next` (the cursor to ask with next) never behind the
+    last of them."""
+    kind = value.get("kind") if isinstance(value, dict) else None
+    if kind == "item":
+        return _item_members(value, ["kind", "item"]) or item_why(value["item"])
+    if kind != "activity":
+        return "kind"
+    why = _item_members(value, ["kind", "entries", "next", "more"])
+    if why:
+        return why
+    entries = value["entries"]
+    if not isinstance(entries, list) or len(entries) > MAX_ACTIVITY_ENTRIES:
+        return "entries"
+    for entry in entries:
+        why = activity_entry_why(entry)
+        if why:
+            return why
+    if not safe_int(value["next"]):
+        return "next"
+    if type(value["more"]) is not bool:
+        return "more"
+    if not all(a["seq"] < b["seq"] for a, b in zip(entries, entries[1:])):
+        return "entries"
+    if entries and value["next"] < entries[-1]["seq"]:
+        return "next"
+    return None
+
+
+def item_response_why(data):
+    """A `host_work_result` (its data) answering one of the three requests:
+    exactly `v` 1, `op`, `id`, `re`, `host`, `attachment_gen`, `channel_id`
+    and `result`."""
+    bad = "invalid host work result"
+    h = data.get("host") if isinstance(data, dict) else None
+    if (
+        _item_members(data, ["v", "op", "id", "re", "host", "attachment_gen", "channel_id", "result"])
+        or not (isinstance(h, dict) and sorted(h) == ["account_id", "atem_device_id", "host_trust_gen"])
+        or not (isinstance(h["account_id"], str) and isinstance(h["atem_device_id"], str) and type(h["host_trust_gen"]) is int and h["host_trust_gen"] >= 0)
+        or not all(isinstance(data[k], str) for k in ("id", "re", "attachment_gen", "channel_id"))
+    ):
+        return bad
+    why = item_result_why(data["result"])
+    if why:
+        return why
+    if not (
+        type(data["v"]) is int and data["v"] == 1 and data["op"] == "host_work_result"
+        and all(is_uuid(data[k], 4) for k in ("id", "re", "attachment_gen"))
+        and host_target_ok(h) and data["channel_id"] != ""
+    ):
+        return bad
+    return None
+
+
+def item_result_answers(request, result):
+    """Whether a result (its data, read) answers a request (the whole
+    message, read): its `re` and host triple; then the decided task's own
+    status, or a page that follows the cursor asked with: every entry after
+    it, `next` never behind it and ahead of it when `more`, and with a
+    project asked for only that project's entries."""
+    d, body = request["data"], result["result"]
+    if result["re"] != d["id"] or result["host"] != d["host"]:
+        return False
+    if body["kind"] == "item":
+        return d["op"] in ("work_resume", "work_done") and body["item"]["id"] == d["task_id"] and body["item"]["kind"] == "task"
+    if d["op"] != "activity_list":
+        return False
+    entries, after = body["entries"], d["after"]
+    return (
+        (not entries or entries[0]["seq"] > after)
+        and body["next"] >= after
+        and (not body["more"] or body["next"] > after)
+        and ("project_id" not in d or all(e.get("project_id") == d["project_id"] for e in entries))
+    )
+
+
+def activity_changed_why(message):
+    """The unsolicited `activity_changed` (§12), a whole `session` message:
+    exactly `v` 1, `op`, a UUID v4 `id` and one `entry`."""
+    bad = "invalid activity_changed"
+    if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
+        return bad
+    data = message["data"]
+    if _item_members(data, ["v", "op", "id", "entry"]):
+        return bad
+    if not (type(data["v"]) is int and data["v"] == 1 and data["op"] == "activity_changed" and is_uuid(data["id"], 4)):
+        return bad
+    return activity_entry_why(data["entry"])
+
+
+def check_items(file, data, report):
+    """host-work/items-v1 (designs/messages-and-tasks.md): the statuses'
+    table, every reason read beside its status (the table's, the unknown
+    ones, the refused ones), the `several agents match` text, and every
+    item, receipt, address, target, request, gate, activity entry, result,
+    correlation and `activity_changed`: each verdict, and each refused
+    case's `why`, recomputed here from the rules above."""
+    with report.case(file, "file") as case:
+        case.equal(data.get("name"), "items-v1", "name")
+        sections = (
+            "statuses", "reasons", "reasons_unknown", "reasons_refused", "several_agents_match",
+            "items", "items_refused", "receipts", "receipts_refused", "addresses", "addresses_refused",
+            "targets", "targets_refused", "requests", "requests_refused", "gates", "entries", "entries_refused",
+            "results", "results_refused", "answers", "activity_changed", "activity_changed_refused",
+        )
+        case.equal(sorted(data), sorted(sections + ("name", "note")), "exactly its sections")
+
+    with report.case(file, "statuses") as case:
+        want = [
+            {
+                "status": s[0], "finished_message": item_finished("message", s[0]), "finished_task": item_finished("task", s[0]),
+                "receipt": s[1], "message": s[2], "task": s[3],
+            }
+            for s in ITEM_STATUSES
+        ]
+        case.equal(data["statuses"], want, "the eight statuses in §5's order, with what holds of each")
+
+    with report.case(file, "reasons") as case:
+        for c in data["reasons"]:
+            case.equal(item_reason(c["status"], c["text"]), c["reason"], f"{c['text'][:48]!r} beside {c['status']}")
+            for other in ITEM_STATUS:
+                if other != c["status"]:
+                    case.equal(item_reason(other, c["text"]), {"name": "unknown"}, f"{c['text'][:48]!r} beside {other}: unknown")
+        held = {(c["status"], c["text"]) for c in data["reasons"]}
+        table = {(status, text) for status, texts in ITEM_REASONS.items() for text in texts}
+        case.check(table <= held, "every reason of §6's table without a varying part", f"missing {sorted(table - held)}")
+        names = {c["reason"]["name"] for c in data["reasons"]}
+        case.check({"host_offline", "taken_by", "several_agents_match"} <= names, "each reason with a varying part")
+    with report.case(file, "reasons_unknown") as case:
+        for c in data["reasons_unknown"]:
+            case.equal(item_reason(c["status"], c["text"]), {"name": "unknown"}, f"{c['text'][:48]!r} beside {c['status']}")
+        case.check(
+            any(item_reason_known(c["text"]) is not None for c in data["reasons_unknown"]),
+            "another status's reason among them",
+        )
+    with report.case(file, "reasons_refused") as case:
+        for c in data["reasons_refused"]:
+            for status in ITEM_STATUS:
+                case.check(item_reason(status, c["text"]) is None, f"{c['name']} beside {status}: no reason")
+    with report.case(file, "several_agents_match") as case:
+        c = data["several_agents_match"]
+        case.equal(several_agents_match_text(c["matched"]), c["text"], "the ids ascending, each once, as many as fit")
+        case.check(len(set(c["matched"])) < len(c["matched"]) and len(c["text"].encode()) <= 256, "an agent matched twice; a text within 256 bytes")
+        case.check(len(c["text"].split(", ")) < len(set(c["matched"])), "more agents than fit")
+        case.equal(item_reason_known(c["text"]), ("cancelled", {"name": "several_agents_match", "sessions": c["text"].split(": ")[1].split(", ")}), "the text reads back")
+
+    def group(name, why_of, value_of):
+        """A section and its refused twin: each case reads, or is refused
+        with exactly its `why`."""
+        with report.case(file, name) as case:
+            for c in data[name]:
+                case.equal(why_of(value_of(c)), None, f"{c.get('name', c.get('text'))}: read")
+        with report.case(file, f"{name}_refused") as case:
+            for c in data[f"{name}_refused"]:
+                case.equal(why_of(value_of(c)), c["why"], f"{c.get('name', c.get('text'))!r}")
+
+    group("items", item_result_why, lambda c: c["result"])
+    with report.case(file, "items: coverage") as case:
+        read = [c["result"]["item"] for c in data["items"]]
+        for kind in ITEM_KINDS:
+            want = {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"] and ITEM_STATUS[s][kind]}
+            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status a receipt carries")
+        case.check(any("text" in i and "from_session" in i for i in read) and any("text" in i and "from_session" not in i for i in read), "a message to astation read, from a session and from the owner's terminal")
+    group("receipts", receipt_why, lambda c: c["plain"])
+    with report.case(file, "receipts: coverage") as case:
+        read = [json.loads(c["plain"]) for c in data["receipts"]]
+        case.equal({r["status"] for r in read}, {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"]}, "each status a receipt carries")
+        case.check(any("answer" in r for r in read) and any(r["status"] == "completed" and "answer" not in r for r in read), "completed with its answer, and with none")
+    group("addresses", lambda text: item_address(text)[0], lambda c: c["text"])
+    with report.case(file, "addresses: parts") as case:
+        for c in data["addresses"]:
+            parts = {k: v for k, v in c.items() if k != "text"}
+            case.equal(item_address(c["text"])[1], parts, f"{c['text'][:48]!r}: its parts")
+            back = "astation" if parts.get("astation") else "/".join(parts[k] for k in ("project", "host", "repo", "session") if k in parts)
+            case.equal(back, c["text"], f"{c['text'][:48]!r}: formats back")
+    group("targets", item_target_why, lambda c: c["target"])
+    with report.case(file, "requests") as case:
+        for c in data["requests"]:
+            case.equal(item_request_why(c["message"]), None, f"{c['name']}: read")
+            case.equal(ITEM_FEATURES[c["message"]["data"]["op"]], c["feature"], f"{c['name']}: its feature")
+        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the three requests")
+    with report.case(file, "requests_refused") as case:
+        for c in data["requests_refused"]:
+            case.equal(item_request_why(c["message"]), c["why"], f"{c['name']!r}")
+    with report.case(file, "gates") as case:
+        for g in data["gates"]:
+            case.check(sorted(g) == ["available", "features", "request"], f"{g.get('request')}: exactly its fields")
+            case.equal(ITEM_FEATURES[g["request"]] in g["features"], g["available"], f"{g['request']} with {g['features']}")
+        for op in ITEM_FEATURES:
+            case.equal({g["available"] for g in data["gates"] if g["request"] == op}, {True, False}, f"{op}: both verdicts")
+    group("entries", activity_entry_why, lambda c: c["entry"])
+    with report.case(file, "entries: coverage") as case:
+        read = [c["entry"] for c in data["entries"]]
+        case.check(all(not ({"text", "context", "answer"} & set(e)) for e in read), "no text, context or answer")
+        case.check(
+            all((e["n"] == 0) == (e["status"] in ("sent", "relayed")) for e in read if e["status"] != "cancelled"),
+            "n 0 exactly with sent and relayed, a cancelled aside",
+        )
+        case.check({"sent", "relayed"} <= {e["status"] for e in read}, "a sender's own sent and relayed")
+        case.equal({e["n"] == 0 for e in read if e["status"] == "cancelled"}, {True, False}, "a cancelled the host recorded itself (n 0), and one a receipt told")
+        case.check(any("astation" in e["to"] for e in read) and any("sessions" not in e["to"] and "astation" not in e["to"] for e in read), "one to the people in Astation; one that reached no agent yet")
+        case.equal({e["from"]["sender"].split(":")[0] for e in read}, {"host", "member", "service", "browser"}, "each form of sender")
+    group("results", item_response_why, lambda c: c["result"])
+    with report.case(file, "answers") as case:
+        for c in data["answers"]:
+            case.check(item_request_why(c["request"]) is None and item_response_why(c["result"]) is None, f"{c['name']}: a request and a result that read")
+            case.equal(item_result_answers(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+        case.equal({c["answers"] for c in data["answers"]}, {True, False}, "both verdicts")
+    group("activity_changed", activity_changed_why, lambda c: c["message"])
+
+
 # ------------------------------------------------- session/descriptors-v1
 
 # SESSION_ID, OPAQUE_ID, WHITE_SPACE and safe_int are the ones above.
@@ -12121,6 +13091,8 @@ def main(argv):
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)
     check_host_work_gates(requests, requests_data, report)
+    items = "host-work/items-v1"
+    check_items(items, load_strict(fixtures / f"{items}.json"), report)
     descriptors = "session/descriptors-v1"
     check_session_descriptors(descriptors, load_strict(fixtures / f"{descriptors}.json"), report)
     submits = "session/submit-v1"

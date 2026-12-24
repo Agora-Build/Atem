@@ -1,4 +1,4 @@
-//! `atem config convo` — interactive wizard for ConvoAI agent configuration.
+//! `atem serv convo --setup` — interactive wizard for ConvoAI agent configuration.
 //!
 //! Walks the user through ASR / LLM / TTS / Avatar provider selection,
 //! collects API keys and vendor-specific params, and writes
