@@ -1,6 +1,991 @@
 {
+  "addresses": [
+    {
+      "astation": true,
+      "text": "astation"
+    },
+    {
+      "project": "atem",
+      "text": "atem"
+    },
+    {
+      "project": "Atem-2",
+      "text": "Atem-2"
+    },
+    {
+      "project": "pppppppppppppppppppppppppppppppp",
+      "text": "pppppppppppppppppppppppppppppppp"
+    },
+    {
+      "host": "Genie-dc1649f-956631ec",
+      "project": "atem",
+      "text": "atem/Genie-dc1649f-956631ec"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "text": "atem/Genie"
+    },
+    {
+      "host": "ses-aaaaaaaaaaaa",
+      "project": "atem",
+      "text": "atem/ses-aaaaaaaaaaaa"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "atem",
+      "text": "atem/Genie/atem"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "github.com/agora-build/atem",
+      "text": "atem/Genie/github.com/agora-build/atem"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "atem",
+      "session": "ses-aaaaaaaaaaaa",
+      "text": "atem/Genie/atem/ses-aaaaaaaaaaaa"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "github.com/agora-build/atem",
+      "session": "ses-aaaaaaaaaaaa",
+      "text": "atem/Genie/github.com/agora-build/atem/ses-aaaaaaaaaaaa"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "session": "ses-aaaaaaaaaaaa",
+      "text": "atem/Genie/ses-aaaaaaaaaaaa"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "ses-aaaaaaaaaaaa",
+      "session": "ses-bbbbbbbbbbbb",
+      "text": "atem/Genie/ses-aaaaaaaaaaaa/ses-bbbbbbbbbbbb"
+    },
+    {
+      "host": "Genie",
+      "project": "atem",
+      "repo": "ses-ABCDEFGHIJKL",
+      "text": "atem/Genie/ses-ABCDEFGHIJKL"
+    },
+    {
+      "host": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "project": "pppppppppppppppppppppppppppppppp",
+      "repo": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "session": "ses-aaaaaaaaaaaa",
+      "text": "pppppppppppppppppppppppppppppppp/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr/ses-aaaaaaaaaaaa"
+    }
+  ],
+  "addresses_refused": [
+    {
+      "text": "",
+      "why": "project"
+    },
+    {
+      "text": "/",
+      "why": "project"
+    },
+    {
+      "text": "/Genie",
+      "why": "project"
+    },
+    {
+      "text": "my project",
+      "why": "project"
+    },
+    {
+      "text": "atem_2",
+      "why": "project"
+    },
+    {
+      "text": "atém",
+      "why": "project"
+    },
+    {
+      "text": "ppppppppppppppppppppppppppppppppp",
+      "why": "project"
+    },
+    {
+      "text": "astation/Genie",
+      "why": "project"
+    },
+    {
+      "text": "Astation/Genie/atem",
+      "why": "project"
+    },
+    {
+      "text": "atem/",
+      "why": "host"
+    },
+    {
+      "text": "atem//atem",
+      "why": "host"
+    },
+    {
+      "text": "atem/Genie host",
+      "why": "host"
+    },
+    {
+      "text": "atem/hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+      "why": "host"
+    },
+    {
+      "text": "atem/Genie/",
+      "why": "repo"
+    },
+    {
+      "text": "atem/Genie//atem",
+      "why": "repo"
+    },
+    {
+      "text": "atem/Genie/atem/",
+      "why": "repo"
+    },
+    {
+      "text": "atem/Genie/atem//ses-aaaaaaaaaaaa",
+      "why": "repo"
+    },
+    {
+      "text": "atem/Genie/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr",
+      "why": "repo"
+    },
+    {
+      "text": "atem/Genie/rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr/ses-aaaaaaaaaaaa",
+      "why": "repo"
+    },
+    {
+      "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "why": "too long"
+    }
+  ],
+  "items": [
+    {
+      "name": "an accepted request: delivered, n 1",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task waiting for its agent",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 2,
+          "reason": "agent working",
+          "status": "delivered"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task consumed",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 3,
+          "status": "consumed"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task working",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 4,
+          "status": "working"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task paused, its turn alive",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 5,
+          "reason": "waiting for approval",
+          "status": "paused"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task paused, its turn over",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 6,
+          "reason": "interrupted",
+          "status": "paused"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task completed",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 7,
+          "status": "completed"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task cancelled",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 2,
+          "reason": "by sender",
+          "status": "cancelled"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a task cancelled: several agents match",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 2,
+          "reason": "several agents match: ses-aaaaaaaaaaaa, ses-bbbbbbbbbbbb",
+          "status": "cancelled"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message delivered",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message some agents took",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 2,
+          "reason": "taken by 1 of 3 agents",
+          "status": "delivered"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message consumed",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 4,
+          "status": "consumed"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message cancelled",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 2,
+          "reason": "expired",
+          "status": "cancelled"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message to astation, read",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [
+            {
+              "digest": "4d3aefc44e660717e7ad78910ffb41e84304af93503bd8fbe37bc78e1b029279",
+              "id": "mem_release",
+              "kind": "memory",
+              "text": "Tag only after the smoke test.",
+              "version": 3
+            }
+          ],
+          "from_session": "ses-aaaaaaaaaaaa",
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "The build is green; say when to tag."
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a message to astation from the owner's terminal, read",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [
+            {
+              "digest": "4d3aefc44e660717e7ad78910ffb41e84304af93503bd8fbe37bc78e1b029279",
+              "id": "mem_release",
+              "kind": "memory",
+              "text": "Tag only after the smoke test.",
+              "version": 3
+            }
+          ],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "The build is green; say when to tag."
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "the largest counter and time",
+      "result": {
+        "item": {
+          "at": 9007199254740991,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 9007199254740991,
+          "status": "working"
+        },
+        "kind": "item"
+      }
+    },
+    {
+      "name": "a reason the table doesn't hold",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 2,
+          "reason": "queued behind a backup",
+          "status": "delivered"
+        },
+        "kind": "item"
+      }
+    }
+  ],
+  "items_refused": [
+    {
+      "name": "not an object",
+      "result": {
+        "item": [
+          {
+            "at": 1793264005000,
+            "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+            "kind": "task",
+            "n": 1,
+            "status": "delivered"
+          }
+        ],
+        "kind": "item"
+      },
+      "why": "not an object"
+    },
+    {
+      "name": "no n",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "members"
+    },
+    {
+      "name": "no at",
+      "result": {
+        "item": {
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "members"
+    },
+    {
+      "name": "no kind",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "members"
+    },
+    {
+      "name": "an unknown member",
+      "result": {
+        "item": {
+          "answer": "done",
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "members"
+    },
+    {
+      "name": "a null reason",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "reason": null,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "members"
+    },
+    {
+      "name": "an empty reason",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "reason": "",
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "a reason with a line feed",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "reason": "agent\nworking",
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "a reason of 257 bytes",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "reason": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "a reason that is no text",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "reason": 7,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "sent: only a sender records it",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "sent"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "relayed: only a sender records it",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "relayed"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "no such status",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "failed"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "a status in another case",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "Delivered"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "a message working",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 2,
+          "status": "working"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "a message completed",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 2,
+          "status": "completed"
+        },
+        "kind": "item"
+      },
+      "why": "status"
+    },
+    {
+      "name": "paused with no reason",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "paused"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "cancelled with no reason",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "cancelled"
+        },
+        "kind": "item"
+      },
+      "why": "reason"
+    },
+    {
+      "name": "n 0",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 0,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "n"
+    },
+    {
+      "name": "n as text",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": "1",
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "n"
+    },
+    {
+      "name": "n negative",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": -1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "n"
+    },
+    {
+      "name": "an id in upper case",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7D1C2B3A-4F5E-4D6C-8B7A-9F8E7D6C5B4A",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "id"
+    },
+    {
+      "name": "an id that is no UUID v4",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "da848872-a4a0-57f5-a4f9-a2e9b6f1f9af",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "id"
+    },
+    {
+      "name": "no such kind",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "note",
+          "n": 1,
+          "status": "delivered"
+        },
+        "kind": "item"
+      },
+      "why": "kind"
+    },
+    {
+      "name": "text with no context",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "context with no text",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "from_session with no text",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "from_session": "ses-aaaaaaaaaaaa",
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "a task with content",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [],
+          "id": "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a",
+          "kind": "task",
+          "n": 1,
+          "status": "delivered",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "nine context snapshots",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_0",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_1",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_2",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_3",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_4",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_5",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_6",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_7",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            },
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_8",
+              "kind": "memory",
+              "text": "x",
+              "version": 3
+            }
+          ],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "a snapshot whose digest isn't its text's",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [
+            {
+              "digest": "d9298a10d1b0735837dc4bd85dac641b0f3cef27a47e5d53a54f2f3f5b2fcffa",
+              "id": "mem_1",
+              "kind": "memory",
+              "text": "x",
+              "version": 1
+            }
+          ],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "a snapshot with an unknown member",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [
+            {
+              "digest": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881",
+              "id": "mem_1",
+              "kind": "memory",
+              "note": 1,
+              "text": "x",
+              "version": 1
+            }
+          ],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "context"
+    },
+    {
+      "name": "a from_session that is no session id",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [],
+          "from_session": "ses-A",
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hello"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    },
+    {
+      "name": "a text with a control character",
+      "result": {
+        "item": {
+          "at": 1793264005000,
+          "context": [],
+          "id": "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6",
+          "kind": "message",
+          "n": 1,
+          "status": "consumed",
+          "text": "hel\u0007lo"
+        },
+        "kind": "item"
+      },
+      "why": "content"
+    }
+  ],
   "name": "items-v1",
-  "note": "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `final` (nothing follows), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes.",
+  "note": "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `final` (nothing follows), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7); receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`.",
   "reasons": [
     {
       "reason": {
@@ -393,6 +1378,142 @@
       "text": "several agents match"
     }
   ],
+  "receipts": [
+    {
+      "name": "the first receipt: delivered",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"delivered\"}"
+    },
+    {
+      "name": "delivered, no agent running",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":2,\"reason\":\"no agent running\",\"status\":\"delivered\"}"
+    },
+    {
+      "name": "consumed",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":3,\"status\":\"consumed\"}"
+    },
+    {
+      "name": "working",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":4,\"status\":\"working\"}"
+    },
+    {
+      "name": "paused",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":5,\"reason\":\"needs a decision\",\"status\":\"paused\"}"
+    },
+    {
+      "name": "completed with its answer",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"af21c51e0774fb53e791d69cd172ff9d843ff01167e28762e084923e5e309909\",\"dropped\":false,\"result_id\":\"da848872-a4a0-57f5-a4f9-a2e9b6f1f9af\",\"state\":\"submitted\",\"submitted_at\":1793264004000,\"text\":\"Tagged v0.20.0; the smoke test passed.\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":6,\"status\":\"completed\"}"
+    },
+    {
+      "name": "completed with no answer",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":6,\"status\":\"completed\"}"
+    },
+    {
+      "name": "cancelled",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":3,\"reason\":\"sender left the project\",\"status\":\"cancelled\"}"
+    }
+  ],
+  "receipts_refused": [
+    {
+      "name": "members in another order",
+      "plain": "{\"kind\":\"receipt\",\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"status\":\"delivered\",\"at\":1793264005000,\"n\":1}",
+      "why": "not canonical"
+    },
+    {
+      "name": "white space",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1, \"status\":\"delivered\"}",
+      "why": "not canonical"
+    },
+    {
+      "name": "a member twice",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"n\":1,\"status\":\"delivered\"}",
+      "why": "not strict JSON"
+    },
+    {
+      "name": "not JSON",
+      "plain": "receipt",
+      "why": "not strict JSON"
+    },
+    {
+      "name": "an array",
+      "plain": "[{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"delivered\"}]",
+      "why": "not an object"
+    },
+    {
+      "name": "another kind",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"status\",\"n\":1,\"status\":\"delivered\"}",
+      "why": "kind"
+    },
+    {
+      "name": "no kind",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"n\":1,\"status\":\"delivered\"}",
+      "why": "members"
+    },
+    {
+      "name": "the item's kind beside it",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"item\":\"task\",\"kind\":\"receipt\",\"n\":1,\"status\":\"delivered\"}",
+      "why": "members"
+    },
+    {
+      "name": "a null reason",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"reason\":null,\"status\":\"delivered\"}",
+      "why": "members"
+    },
+    {
+      "name": "an empty reason",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"reason\":\"\",\"status\":\"delivered\"}",
+      "why": "reason"
+    },
+    {
+      "name": "sent",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"sent\"}",
+      "why": "status"
+    },
+    {
+      "name": "relayed",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"relayed\"}",
+      "why": "status"
+    },
+    {
+      "name": "paused with no reason",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"paused\"}",
+      "why": "reason"
+    },
+    {
+      "name": "n 0",
+      "plain": "{\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":0,\"status\":\"delivered\"}",
+      "why": "n"
+    },
+    {
+      "name": "an id that is no UUID v4",
+      "plain": "{\"at\":1793264005000,\"id\":\"task-1\",\"kind\":\"receipt\",\"n\":1,\"status\":\"delivered\"}",
+      "why": "id"
+    },
+    {
+      "name": "an answer beside delivered",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211\",\"dropped\":false,\"result_id\":\"da848872-a4a0-57f5-a4f9-a2e9b6f1f9af\",\"state\":\"submitted\",\"submitted_at\":1793264004000,\"text\":\"done\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"delivered\"}",
+      "why": "answer"
+    },
+    {
+      "name": "another task's answer",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211\",\"dropped\":false,\"result_id\":\"7326b6a5-2c59-506e-8d71-268f55cdecc5\",\"state\":\"submitted\",\"submitted_at\":1793264004000,\"text\":\"done\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"completed\"}",
+      "why": "answer"
+    },
+    {
+      "name": "an answer that isn't a valid reply",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"abc\",\"dropped\":false,\"result_id\":\"da848872-a4a0-57f5-a4f9-a2e9b6f1f9af\",\"state\":\"submitted\",\"submitted_at\":1793264004000,\"text\":\"done\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"completed\"}",
+      "why": "answer"
+    },
+    {
+      "name": "a reply still publishing with a submitted time",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211\",\"dropped\":false,\"result_id\":\"da848872-a4a0-57f5-a4f9-a2e9b6f1f9af\",\"state\":\"publishing\",\"submitted_at\":1793264004000,\"text\":\"done\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"completed\"}",
+      "why": "answer"
+    },
+    {
+      "name": "an answer with an unknown member",
+      "plain": "{\"answer\":{\"context\":[],\"digest\":\"a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211\",\"dropped\":false,\"note\":1,\"result_id\":\"da848872-a4a0-57f5-a4f9-a2e9b6f1f9af\",\"state\":\"submitted\",\"submitted_at\":1793264004000,\"text\":\"done\"},\"at\":1793264005000,\"id\":\"7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a\",\"kind\":\"receipt\",\"n\":1,\"status\":\"completed\"}",
+      "why": "answer"
+    }
+  ],
   "several_agents_match": {
     "matched": [
       "ses-oooooooooooo",
@@ -470,6 +1591,235 @@
       "receipt": true,
       "status": "cancelled",
       "task": true
+    }
+  ],
+  "targets": [
+    {
+      "name": "one session, named directly",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e",
+        "session_id": "ses-aaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "a project",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+      }
+    },
+    {
+      "name": "a project and a repo",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": "atem"
+      }
+    },
+    {
+      "name": "a project and a full repo key",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": "github.com/agora-build/atem"
+      }
+    },
+    {
+      "name": "a project and a session",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "session": "ses-aaaaaaaaaaaa"
+      }
+    },
+    {
+      "name": "a project, a repo and a session",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": "atem",
+        "session": "ses-aaaaaaaaaaaa"
+      }
+    }
+  ],
+  "targets_refused": [
+    {
+      "name": "not an object",
+      "target": "atem",
+      "why": "not an object"
+    },
+    {
+      "name": "both forms",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e",
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "session_id": "ses-aaaaaaaaaaaa"
+      },
+      "why": "members"
+    },
+    {
+      "name": "neither form",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1
+      },
+      "why": "members"
+    },
+    {
+      "name": "a session with no process_gen",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "session_id": "ses-aaaaaaaaaaaa"
+      },
+      "why": "members"
+    },
+    {
+      "name": "a repo beside a session named directly",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e",
+        "repo": "atem",
+        "session_id": "ses-aaaaaaaaaaaa"
+      },
+      "why": "members"
+    },
+    {
+      "name": "no host_trust_gen",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+      },
+      "why": "members"
+    },
+    {
+      "name": "an unknown member",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host": "Genie",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+      },
+      "why": "members"
+    },
+    {
+      "name": "a null repo",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": null
+      },
+      "why": "members"
+    },
+    {
+      "name": "an empty account_id",
+      "target": {
+        "account_id": "",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8"
+      },
+      "why": "host"
+    },
+    {
+      "name": "a session_id that is no session id",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "9b2e4c6d-8f0a-4b1c-9d3e-5f7a9b1c3d5e",
+        "session_id": "ses-A"
+      },
+      "why": "session_id"
+    },
+    {
+      "name": "a process_gen that is no UUID v4",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "process_gen": "gen-1",
+        "session_id": "ses-aaaaaaaaaaaa"
+      },
+      "why": "process_gen"
+    },
+    {
+      "name": "a project_id that is no UUID v4",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "atem"
+      },
+      "why": "project_id"
+    },
+    {
+      "name": "an empty repo",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": ""
+      },
+      "why": "repo"
+    },
+    {
+      "name": "a repo over 256 bytes",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": "rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr"
+      },
+      "why": "repo"
+    },
+    {
+      "name": "a repo that is no text",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "repo": 7
+      },
+      "why": "repo"
+    },
+    {
+      "name": "a session that is no session id",
+      "target": {
+        "account_id": "acct-test-1",
+        "atem_device_id": "host-a",
+        "host_trust_gen": 1,
+        "project_id": "4e5f6a7b-8c9d-4e0f-a1b2-c3d4e5f6a7b8",
+        "session": "atem"
+      },
+      "why": "session"
     }
   ]
 }
