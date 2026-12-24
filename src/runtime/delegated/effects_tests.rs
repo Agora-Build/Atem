@@ -1128,11 +1128,12 @@ fn a_receipt_database_fault_leaves_every_service_unchecked() {
     });
 }
 
-/// Re-review of the M3 fix: with hosting on, a `host-work.sqlite` that can't
-/// be opened marks the control state unreadable and also faults the receipt
-/// database (`Store::open` fails, `work_fail`). `atem status` then names the
-/// store and the way out (restore it from a backup), not the receipt
-/// database's restart alone, which fails the same way.
+/// Re-review of the M3 fix: on a host with a pinned list, a
+/// `host-work.sqlite` that can't be opened marks the control state
+/// unreadable and is tried again every minute, with no receipt-database
+/// fault (`Store::open` failed: nothing was written). `atem status` then
+/// names the store and the way out (restore it from a backup; no restart),
+/// not the receipt database's restart.
 #[test]
 fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
     use std::os::unix::fs::PermissionsExt;
@@ -1142,8 +1143,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         let os = ManualOs::at(start);
         let _s = fed_bot(&mut rig, root, &os, start);
         r9_link_up(&mut rig);
-        // The store closed and replaced by a file that isn't a database,
-        // hosting enabled on disk.
+        // The store closed and replaced by a file that isn't a database.
         rig.bridge.work.store = None;
         let store = root.join("runtime").join("host-work.sqlite");
         for name in [
@@ -1163,7 +1163,9 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
-        assert!(rig.bridge.work.error, "the receipt database faulted");
+        assert!(!rig.bridge.work.error, "tried again, never a fault");
+        assert!(rig.bridge.work.store_retry.is_some(), "held back a minute");
+        assert!(!rig.bridge.hosting_enabled(), "hosting waits for the store");
         assert!(
             matches!(rig.bridge.work.kept, Some(super::KeptControls::Unreadable)),
             "the control state is unreadable"
@@ -1172,7 +1174,7 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
         let line = rig.bridge.feeds_status().unwrap_or_default();
         assert!(
             line.ends_with(&format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup; Atem tries again every minute; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )),
             "{line}"
@@ -1412,7 +1414,7 @@ fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
         let _s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         rig.bridge.work.controls = None;
         rig.bridge.start_view().standings.clear();
-        // A first pairing's store: none yet, hosting enabled on disk.
+        // A first pairing's store: none yet.
         rig.bridge.work.store = None;
         for name in [
             "host-work.sqlite",

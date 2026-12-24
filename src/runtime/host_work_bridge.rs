@@ -27,9 +27,9 @@ const CLOCK_EVERY: Duration = Duration::from_secs(1);
 /// scheduling pass (`take_reading`).
 const READ_EVERY: Duration = Duration::from_millis(100);
 
-/// How long a host without a pinned device list waits before it tries
-/// again to open a host-work store that couldn't be opened (`work_config`;
-/// row 7's review, M3).
+/// How long a host waits before it tries again to open a host-work store
+/// that couldn't be opened, with or without a pinned device list
+/// (`work_config`; row 7's review, M3).
 pub(super) const STORE_RETRY: Duration = Duration::from_secs(60);
 
 /// How often the payloads of host-work records settled a day past their
@@ -324,9 +324,10 @@ pub(super) struct State {
     workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
     /// Why they last couldn't be opened, as `runtime.log` said.
     workspaces_error: Option<String>,
-    /// Without a pinned device list: when a host-work store that couldn't
-    /// be opened is tried again ([`STORE_RETRY`]).
-    store_retry: Option<Instant>,
+    /// A host-work store that couldn't be opened: why, as `runtime.log`
+    /// said (once per reason), and when it is tried again
+    /// ([`STORE_RETRY`]). None once it opened.
+    store_retry: Option<(String, Instant)>,
     /// Each session's workspace as recorded (by id): its root as
     /// configured and its path under it, what routes match on
     /// (`session_in_route`). A record moves (its root re-spelled, a created
@@ -703,10 +704,11 @@ impl HostBridge {
     }
 
     /// Hosting is on whenever the host has a pinned device list: no
-    /// setting turns it off. Only a receipt database fault stops it, until
-    /// a restart (`work_fail`).
+    /// setting turns it off. A receipt database fault stops it until a
+    /// restart (`work_fail`); a store that couldn't be opened holds it
+    /// until an open succeeds (tried again every minute, `work_config`).
     pub fn hosting_enabled(&self) -> bool {
-        self.list_pinned() && !self.work.error
+        self.list_pinned() && !self.work.error && self.work.store_retry.is_none()
     }
 
     /// The launches to start now. A host without a pinned list and a
@@ -885,10 +887,19 @@ impl HostBridge {
         if !self.work.available {
             return;
         }
+        // A store that couldn't be opened is tried again only after a
+        // minute, with or without a list (row 7's review, M3), so a store
+        // another process holds locked never stalls every pass.
+        let held_back = self
+            .work
+            .store_retry
+            .as_ref()
+            .is_some_and(|(_, retry)| Instant::now() < *retry);
         // A list pinned since the last read (`atem pair` on a running
         // runtime): the host hosts from this pass on, so its store opens
         // now, not at the next second's read.
-        let opens = self.work.store.is_none() && !self.work.error && self.list_pinned();
+        let opens =
+            self.work.store.is_none() && !self.work.error && !held_back && self.list_pinned();
         if !opens && Instant::now() < self.work.refresh {
             return;
         }
@@ -928,18 +939,12 @@ impl HostBridge {
         let exists = state.join("host-work.sqlite").exists();
         let pinned = self.list_pinned();
         let wanted = pinned || exists;
-        // No pinned list: a store that couldn't be opened is tried again
-        // only after a minute (row 7's review, M3), so a store another
-        // process holds locked never stalls every pass.
-        let held_back = !pinned
-            && self
-                .work
-                .store_retry
-                .is_some_and(|retry| Instant::now() < retry);
         if wanted && !held_back && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
-                    self.work.store_retry = None;
+                    if self.work.store_retry.take().is_some() {
+                        eprintln!("atem runtime: the host-work store opened");
+                    }
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
@@ -950,16 +955,32 @@ impl HostBridge {
                     self.work.kept = None;
                     self.read_kept();
                 }
-                Err(_) => {
+                Err(error) => {
                     if exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
-                    if pinned {
-                        self.work_fail();
-                    } else {
-                        // Tried again after a minute.
-                        self.work.store_retry = Some(Instant::now() + STORE_RETRY);
+                    // Nothing was written, so it is tried again after a
+                    // minute, and said once per reason. With a pinned list,
+                    // hosting and the delegated clock (which unlock custody
+                    // dates its copies on) wait for it.
+                    let why = format!("{error:#}");
+                    if self
+                        .work
+                        .store_retry
+                        .as_ref()
+                        .is_none_or(|(said, _)| *said != why)
+                    {
+                        eprintln!(
+                            "atem runtime: the host-work store ({}) can't be opened ({why}); {}tried again every minute",
+                            state.join("host-work.sqlite").display(),
+                            if pinned {
+                                "agent hosting and the delegated clock wait for it, "
+                            } else {
+                                ""
+                            }
+                        );
                     }
+                    self.work.store_retry = Some((why, Instant::now() + STORE_RETRY));
                 }
             }
         }
@@ -1780,11 +1801,11 @@ impl HostBridge {
                     .collect(),
             })
             .collect();
-        // `runtime.toml` holds only what a reader takes (`Config::validate`:
-        // ids, revisions up to 2^53 − 1, labels by the readers' own rule, at
-        // most 64 routes) and the registry at most 16 live sessions; a
-        // result a reader would refuse is never sent: `busy`, and why in
-        // runtime.log.
+        // `runtime.toml` holds only what a reader takes (`Config::load`
+        // skips any other entry: ids, revisions up to 2^53 − 1, labels by
+        // the readers' own rule, at most 64 routes) and the registry at
+        // most 16 live sessions; a result a reader would refuse is never
+        // sent: `busy`, and why in runtime.log.
         let listed = routes.clone();
         hw::routes_result(routes).map_err(|_| {
             self.routes_unlisted(&listed);
@@ -1989,7 +2010,8 @@ impl HostBridge {
         // Hosting is on whenever a device list is pinned. Without one (an
         // unpaired or unverified host, a list that doesn't open) no channel
         // is open and the r9 engine answers every host-work request `busy`;
-        // so it does after a receipt database fault, until a restart.
+        // so it does while the store can't be opened (tried again every
+        // minute) and after a receipt database fault, until a restart.
         if !self.hosting_enabled() || identity.account_id == UNPAIRED {
             for request in self.r9.take_host_work() {
                 self.r9.host_work_reply(
@@ -2030,6 +2052,7 @@ impl HostBridge {
                 // dispatches nothing.
                 if identity.account_id != UNPAIRED {
                     self.stops_without_a_list(cx);
+                    self.fail_lost_without_a_list();
                 }
                 // Host senders' statuses owed (the device list's effects
                 // change their tasks here too).
@@ -4044,6 +4067,43 @@ impl HostBridge {
         Ok(())
     }
 
+    /// The host's device list stopped being pinned while it ran: nothing
+    /// is dispatched, but a v1 task that hasn't started and never can
+    /// fails at once, as it does with hosting on, rather than wait with no
+    /// reason until the list opens again: its sender's authority gone
+    /// (`sync_local` fenced `local`), its authorization expired or its
+    /// route changed (`work_lost`). A started one is left to its turn's
+    /// end, read once hosting runs again; a delegated one has its own stops
+    /// (`stops_without_a_list`). Only once the store was recovered, with
+    /// no receipt-database fault, on the scheduling pass's cadence.
+    fn fail_lost_without_a_list(&mut self) {
+        if self.work.error
+            || !self.work.recovered
+            // Debug builds: held by the test (`hold_host_work`).
+            || crate::runtime::test_hooks::host_work_held()
+        {
+            return;
+        }
+        let now = host_now().wall_ms;
+        let failed = (|| -> anyhow::Result<()> {
+            let Some(store) = self.work.store.as_ref() else {
+                return Ok(());
+            };
+            for mut r in store.active_tasks()? {
+                if r.delegated.is_none()
+                    && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
+                    && let Some(lost) = self.work_lost(&r.accepted(), now)
+                {
+                    self.work_fail_lost(&mut r, lost)?;
+                }
+            }
+            Ok(())
+        })();
+        if failed.is_err() {
+            self.work_fail();
+        }
+    }
+
     /// The route or profile approval a task was accepted under is no
     /// longer the one in `runtime.toml`: the route is gone or has another
     /// revision or profile, no longer names the task's principal, or its
@@ -4530,6 +4590,15 @@ mod local_tests {
             self.bridge.membership_error = Some("the rig's device list doesn't open".into());
             self.parked_list = self.bridge.start_view().list.take();
             assert!(!self.bridge.hosting_enabled());
+        }
+
+        /// From here on the bridge's monotonic clock keeps its reading and
+        /// moves only with `skip` (`Clock::manual`), so a "not yet"
+        /// assertion needs no margin against real time.
+        fn manual_clock(&mut self) {
+            let now = self.bridge.clock.now();
+            self.bridge.clock = Clock::manual();
+            self.bridge.clock.skip(now);
         }
 
         /// The rig's device list opens again: hosting is on.
@@ -6740,9 +6809,9 @@ principals = ["local"]
         });
     }
 
-    /// A host whose device list goes away runs no collaboration: hosting
-    /// is off, so a queued local task waits and is never dispatched, and a
-    /// new send is refused with the fix.
+    /// A host whose device list goes away runs no collaboration: `local`
+    /// loses its authority, so a queued local task fails and is never
+    /// dispatched, and a new send is refused with the fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
@@ -6755,21 +6824,13 @@ principals = ["local"]
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
             rig.bridge.list_pinned_in_test = false;
-            std::fs::write(rig.fake.join("complete"), "").unwrap();
-            let mut passes = 0;
-            rig.until(|_| {
-                passes += 1;
-                passes > 50
-            })
-            .await;
-            assert!(
-                matches!(
-                    rig.work(&second).status.state,
-                    WorkState::Queued | WorkState::Blocked
-                ),
-                "{:?}",
-                rig.work(&second).status
+            rig.until(|r| r.work(&second).status.state == WorkState::Failed)
+                .await;
+            assert_eq!(
+                rig.work(&second).status.detail,
+                "sender's authority changed"
             );
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
             let error = rig
                 .bridge
                 .collab_send(

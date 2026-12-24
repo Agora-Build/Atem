@@ -1872,6 +1872,9 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
                 keep_until, at_ms) VALUES('ad-evidence', 'expired', 'host-b',
                 'b06daa5d-9f48-4512-8a98-c6d98b159d8e', 1, NULL, 9999999999999, 0)",
         );
+        // The minute since the first failure is the test's to move: the
+        // passes below take real time, which must not count toward it.
+        rig.manual_clock();
         // Neither the failing row nor the failing report holds the next row.
         let next = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
         ad_inbox_request(&rig, &next);

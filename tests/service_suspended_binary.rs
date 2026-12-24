@@ -613,10 +613,13 @@ fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
         dropped >= Duration::from_secs(9) && dropped < Duration::from_secs(25),
         "dropped after {dropped:?}"
     );
-    assert!(
+    // The runtime prints the line, then closes the socket; the line reaches
+    // runtime.log through the log's time-prefix process, so it may land
+    // after the relay saw the close.
+    rig.within("the drop's runtime.log line", || {
         rig.runtime_log()
             .contains("didn't close this host's link within 10 s of its service_suspended")
-    );
+    });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
     // The next connect: 30 s after the drop, refused at its proof.
     let refused = rig.next_link(old);

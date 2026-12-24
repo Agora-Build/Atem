@@ -1133,11 +1133,20 @@ impl HostBridge {
         // out.
         let services = if !self.controls_unchecked() {
             String::new()
-        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
-            // First: a store that can't be opened faults the receipt
-            // database too, and a restart alone fails the same way.
+        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable))
+            && self.work.store_retry.is_some()
+        {
+            // A store that can't be opened is tried again every minute
+            // (`work_config`): restoring it is the way out, no restart.
             format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup; Atem tries again every minute; moving it aside loses its records and the evidence they hold)",
+                store.display()
+            )
+        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
+            // First: a store whose control state doesn't read fails the
+            // same way after a restart alone.
+            format!(
+                "; services are refused (busy) until the control state loads: {} can't be read (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )
         } else if self.work.error {

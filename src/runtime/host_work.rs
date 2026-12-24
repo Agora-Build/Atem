@@ -1086,8 +1086,8 @@ impl Config {
     }
 
     /// The route a `work_enqueue` task names ([`TaskRoute`]): `direct`
-    /// whatever the file holds (no route of it takes the id,
-    /// [`Config::validate`]); else the route `id` with its profile; none
+    /// whatever the file holds (no route of it takes the id: the loader
+    /// skips one that does); else the route `id` with its profile; none
     /// when there is no such route, or its profile is gone.
     pub fn task_route(&self, id: &str) -> Option<TaskRoute<'_>> {
         if id == DIRECT_ROUTE {

@@ -1127,13 +1127,18 @@ impl HostBridge {
     }
 
     /// What pauses local collaboration, in the owner's words: the receipt
-    /// database failed, until a restart. A pause only waits (spec section
+    /// database failed, until a restart, or couldn't be opened yet (tried
+    /// again every minute, `work_config`). A pause only waits (spec section
     /// 9): queued local tasks, replies and their deliveries wait, nothing
     /// is fenced. Empty exactly when the pause is over (`local_healthy`
     /// adds the authority checks).
     pub(super) fn collab_paused(&self) -> Vec<String> {
         if self.work.error {
             vec!["agent hosting records are unavailable; run `atem runtime restart`".into()]
+        } else if let Some((why, _)) = &self.work.store_retry {
+            vec![format!(
+                "agent hosting records can't be opened ({why}); Atem tries again every minute"
+            )]
         } else {
             Vec::new()
         }

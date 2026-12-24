@@ -364,12 +364,14 @@ fn an_answer_read_in_its_puts_deadline_pass_counts() {
     });
 }
 
-/// On a host with a pinned device list (hosting on, custody running) a
-/// host-work store that can't be opened (here: not private) stops hosting
-/// until `atem runtime restart`: it isn't tried again in this run, and the
-/// delegated clock, which custody reads, isn't built.
+/// Row 7's review, M3, on every host with a pinned device list (hosting
+/// on, custody running): a host-work store that can't be opened (here: not
+/// private) is said once with why (`store_retry`, runtime.log), not tried
+/// every pass but after [`STORE_RETRY`], and hosting and the delegated
+/// clock wait for it, with no fault recorded; once it opens, hosting is on,
+/// the clock is built and the reason clears. No restart is needed.
 #[test]
-fn a_store_that_cant_open_on_a_pinned_host_stops_hosting_until_a_restart() {
+fn a_store_that_cant_open_on_a_pinned_host_is_said_and_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -382,21 +384,39 @@ fn a_store_that_cant_open_on_a_pinned_host_stops_hosting_until_a_restart() {
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_none());
-        assert!(rig.bridge.work.error, "hosting stopped");
-        assert!(!rig.bridge.hosting_enabled());
-        // Readable again: not opened before a restart.
+        assert!(!rig.bridge.work.error, "tried again, never a fault");
+        assert!(!rig.bridge.hosting_enabled(), "hosting waits for the store");
+        let (why, retry) = rig.bridge.work.store_retry.clone().expect("said");
+        assert!(why.contains("not private"), "{why}");
+        assert!(retry >= Instant::now() + STORE_RETRY - Duration::from_secs(5));
+        // Fixed, but not tried again before the minute is out: the pin
+        // doesn't open it at every pass either.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
-        assert!(rig.bridge.work.store.is_none());
+        assert!(rig.bridge.work.store.is_none(), "held back");
         rig.bridge.ensure_clock();
-        assert!(rig.bridge.work.clock.is_none(), "no store, no clock");
+        assert!(
+            rig.bridge.work.clock.is_none(),
+            "the clock waits for the store"
+        );
+        // The minute out: opened, the reason cleared, hosting on, the
+        // clock built.
+        rig.bridge.work.store_retry.as_mut().unwrap().1 = Instant::now();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_some(), "opened after the minute");
+        assert!(rig.bridge.work.store_retry.is_none());
+        assert!(!rig.bridge.work.error);
+        assert!(rig.bridge.hosting_enabled());
+        rig.bridge.ensure_clock();
+        assert!(rig.bridge.work.clock.is_some());
     });
 }
 
 /// Without a pinned device list, a store that exists and can't be opened
-/// is held back a minute (never tried every pass: a locked store would
-/// stall each one), and opens at the first look after it.
+/// is held back a minute the same way (never tried every pass: a locked
+/// store would stall each one), and opens at the first look after it.
 #[test]
 fn a_store_that_cant_open_without_a_list_is_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
@@ -413,14 +433,14 @@ fn a_store_that_cant_open_without_a_list_is_retried_after_a_minute() {
         assert!(!rig.bridge.hosting_enabled());
         assert!(rig.bridge.work.store.is_none());
         assert!(!rig.bridge.work.error, "tried again, never a fault");
-        let retry = rig.bridge.work.store_retry.expect("held back");
+        let (_, retry) = rig.bridge.work.store_retry.clone().expect("held back");
         assert!(retry > Instant::now() + STORE_RETRY - Duration::from_secs(10));
         // Readable again, but not looked at before the minute passed.
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_none(), "held back");
-        rig.bridge.work.store_retry = Some(Instant::now());
+        rig.bridge.work.store_retry.as_mut().unwrap().1 = Instant::now();
         rig.bridge.work.refresh = Instant::now();
         rig.bridge.work_config();
         assert!(rig.bridge.work.store.is_some(), "opened after the minute");

@@ -322,7 +322,8 @@ fn holds_key(env: &LaunchEnv) -> bool {
 }
 
 /// What is wrong with a profile's `auth`, `model` and `models`, if
-/// anything (`Config::validate` names the profile).
+/// anything (the loader, `host_work::Config::load`, names the profile and
+/// skips it).
 pub(super) fn profile_problem(p: &Profile) -> Option<String> {
     if let Some(auth) = &p.auth {
         if auth.is_empty() || auth.len() > 4 {

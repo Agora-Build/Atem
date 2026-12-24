@@ -246,10 +246,13 @@ Labels never authorize:
 `labels = ["project:astation"]` addresses agents, `principals =
 ["project:astation"]` consents to the signed project's hosts.
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
-A `runtime/host-work.sqlite` that can't be opened or recovered (damaged or not
-private) stops host work until `atem runtime restart`: services are refused
-(`busy`, `revocations not yet checked`), and nothing delegated is admitted or
-advertised. Restore it from a backup, then `atem runtime restart`; moving it
+A `runtime/host-work.sqlite` that can't be opened (damaged, not private,
+held locked) holds host work until it opens: services are refused (`busy`,
+`revocations not yet checked`), nothing delegated is admitted or advertised,
+`runtime.log` says why once per reason, and the runtime tries again every
+minute, so host work resumes by itself once the file is repaired. One that
+opened and then can't be recovered, or whose write failed, stops host work
+until `atem runtime restart`. Restore a damaged one from a backup; moving it
 aside instead loses its records and the evidence they hold. A store a crash
 left mid-write is rolled back and read as usual.
 An authenticated native manager can read the running host's state
@@ -311,11 +314,13 @@ what their launch had (their `models` too). A mistake in the file turns nothing 
 skipped entry reads as a removed one (so a skipped profile fences its
 launches that haven't started), and with a file that isn't TOML the runtime
 keeps what it last loaded; within a second of the file being fixed the
-runtime follows it again, no restart needed. A host-work
-database fault (it can't be opened or recovered, or a write failed) turns
-hosting off until `atem runtime restart`, since a failed write leaves that
-step's outcome unknown (`runtime.log` names the database), and fences launches
-that haven't started.
+runtime follows it again, no restart needed. A host-work database that
+can't be opened holds hosting until it opens: nothing was written, so the
+runtime says why in `runtime.log`, once per reason, and tries again every
+minute. A fault of an open one (it can't be recovered, or a write failed)
+turns hosting off until `atem runtime restart`, since a failed write leaves
+that step's outcome unknown (`runtime.log` names the database), and fences
+launches that haven't started.
 
 ## 3. Commands
 
@@ -951,9 +956,10 @@ and Station delivery are not exercised.
 cargo test --test host_work_binary -- --test-threads=1
 ```
 
-Delegated work (debug builds; release builds ignore these tests) runs the
-same way, with `ATEM_TEST_HOST_FEATURES` and a fake Station
-(`tests/support/station.rs`) that speaks only the shared builders:
+Delegated work (debug builds: these tests need debug-only hooks, the host
+clock, the state dump and the fault markers, so release builds ignore them)
+runs the same way, with a fake Station (`tests/support/station.rs`) that
+speaks only the shared builders:
 `tests/delegated_binary.rs` covers the lifecycle (VII.A tests 1, 2, 5 to 7,
 9, 11 to 15, 17 and 19 to 21 of the delegated host-work design, and the
 owner's `atem task` commands), `tests/control_feed_binary.rs` the Station
@@ -965,12 +971,12 @@ real Station and Astation are not exercised: that is the joint check.
 cargo test --test delegated_binary --test control_feed_binary -- --test-threads=1
 ```
 
-Host senders run the same way, with `host.senders` in the hook:
+Host senders run the same way:
 `tests/host_mail_binary.rs` covers one real receiving host's mailbox and
 admission against the fake Station's mailbox (the sending host played by the
 test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
 replies delivered as data, cancel, launch on message, lost
-answers, a kill, a revoke, the limits, hook off). The delegated design's
+answers, a kill, a revoke, the limits). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
 tests. In every build `tests/host_features_binary.rs` covers what a paired
 host runs from its start and across a restart, and
@@ -981,64 +987,29 @@ across a runtime restart.
 cargo test --test host_mail_binary --test host_senders_binary -- --test-threads=1
 ```
 
-## 14. Delegated work on a dev host (debug builds only)
+## 14. Delegated work on a dev host
 
 For the joint dev check of delegated work (the delegated host-work design's
-VII.A, its V.2 step 7). A release build ignores the hook: it compiles it
-out, whatever its environment holds.
+VII.A, its V.2 step 7). Every paired host runs delegated work, in every
+build: nothing turns it on.
 
-1. **A debug build.** Build with `cargo build` (no `--release`), and use
-   that one binary for every `atem` command on the dev host's profile (put
-   it first on `PATH` in `env.sh`). A client of another build replaces the
-   running runtime with its own build ([agent-runtime.md](agent-runtime.md)),
-   which starts without the hook.
-2. **The hook, in `env.sh`.** `env.sh` exports
-   `ATEM_TEST_HOST_FEATURES=host.delegated,host.alerts` and runs `atem
-   runtime` directly, in the foreground (for example in a tmux window). The
-   runtime reads the variable once, from its own environment, when it
-   starts. No client passes `ATEM_TEST_*` on, so a runtime started by
-   `atem runtime restart`, `atem agent launch` or bare `atem`
-   has no hook:
-   - start and restart the runtime only through `env.sh`, never with `atem
-     runtime restart`, even where `atem status` suggests it;
-   - a runtime already serving the profile without the hook keeps `atem
-     runtime` from starting: stop it first (SIGTERM to the pid in
-     `runtime.lock`); its workers are adopted by the next one.
-3. **What else it needs.**
+1. **What it needs.**
    - A verified pairing with a pinned device list (`atem pair`, then `atem
      pair verify` if it isn't verified).
-   - Hosting enabled in `runtime.toml`, with the profiles and routes the
+   - `runtime.toml` with the folders, and any profiles and routes, the
      check uses (sections 2 and 4).
    - The selected Station ([astation-connection.md](astation-connection.md)).
      It must announce this host's own feed in `heads`, even an empty one,
      and answer its `control_sync`. Until it does, every service is `busy`
      and a native member's task waits (`revocations not yet checked`) unless
      its own channel brought the host up to its head.
-4. **What to check.**
-   - At start the runtime prints `ATEM_TEST_HOST_FEATURES (debug build):
-     host.delegated on, host.alerts on` (a value it refuses: `… refused (…);
-     nothing turned on`). Its output goes to the terminal it runs in, not to
-     `runtime.log`, unless `env.sh` redirects it there.
-   - Its `welcome` lists `host.delegated`, `host.interrupt_rollback` and
-     `host.alerts`.
+2. **What to check.**
+   - Its `welcome` lists `host.delegated` and `host.interrupt_rollback`.
    - `atem status` shows `Control feeds:` (`revocations checked (<origin>)`
      once the gate opens, else why it is closed), `Delegated:` (the
      unresolved outcomes) and, while the delegated clock holds deadlines
      back, `Clock:`.
-5. **Turning it off.** Remove the variable and start the runtime again
-   through `env.sh`. The runtime then works as if the hook had never been
-   set, except for what its store already holds:
-   - delegated tasks already accepted aren't dispatched: unstarted ones
-     stay `blocked` (`host.delegated is off`) and expire at their deadlines;
-     started ones follow their receipts, and a turn still running at its
-     deadline is still interrupted;
-   - `atem task list --unknown` and `atem task resolve` still work;
-   - while the store keeps a service revoked or held, a control state not
-     yet settled or a delegated task open, the runtime keeps only the
-     control-feed enforcement for services: it reads its Station's feed, and revoked
-     or held services stay refused; once nothing is kept, the next start
-     makes no Station call.
-6. **Known limits for the check.**
+3. **Known limits for the check.**
    - **A re-verify during the check** (`atem pair verify` on the dev host)
      moves the host's records aside and starts a fresh store for the new
      identity. The live link is never carried over to the new identity
@@ -1071,8 +1042,8 @@ out, whatever its environment holds.
          against its applied device list;
        - the same over Astation's `:8080`;
        - the relay's handling of a host connection's route binding once
-         the device list grows with the host's new `add_host`, hook or
-         no hook. Astation confirmed what is deployed (#120 comment
+         the device list grows with the host's new `add_host`. Astation
+         confirmed what is deployed (#120 comment
          6889906767): the dev Station checks a route proof again at each
          delivery and closes a bound socket whose proof no longer verifies
          (`host route changed`), and the native app appends the new
@@ -1087,18 +1058,13 @@ VII.B, after VII.A): agents on two dev hosts of the same account sending
 each other work through the Station mailbox (the design's Part II;
 host-work-v1 §11.5). Each host is set up as above, plus:
 
-1. **The hook** in each host's `env.sh`:
-   `ATEM_TEST_HOST_FEATURES=host.delegated,host.senders` (add `host.alerts`
-   for the alerts' checks; `host.senders` without `host.delegated` is
-   ignored). The runtime's start line then ends `host.senders on`, and its
-   `welcome` lists `host.senders` while hosting is on; after each verified
-   route proof the host also announces it to the Station on that connection
-   (`host_features`, host-work-v1 §11.5 rule 6). Its host encryption key
-   (`pairing/host_enc_key`, its id recorded in
+1. **What each host runs.** Its `welcome` lists `host.senders`; after
+   each verified route proof the host also announces it to the Station on
+   that connection (`host_features`, host-work-v1 §11.5 rule 6). Its host
+   encryption key (`pairing/host_enc_key`, its id recorded in
    `pairing/host_enc_generated`) is the one it revealed in the
-   verification ceremony and kept with the pin, in every build; at its
-   start a pinned host that holds none for its trust generation makes
-   one.
+   verification ceremony and kept with the pin; at its start a pinned host
+   that holds none for its trust generation makes one.
 2. **`runtime.toml`.** A route takes work from other hosts only when its
    `principals` consent: `project:<name>` (every host of that signed
    project) or `host:<host_id>` (that host; a host's `host_id` is its
@@ -1167,8 +1133,3 @@ host-work-v1 §11.5). Each host is set up as above, plus:
      `host:<sending host>`: its prompt names that host, and an unknown
      outcome raises an owner alert like any delegated task's (`atem task
      list --unknown`).
-6. **Turning `host.senders` off** (the variable without it, started
-   again through `env.sh`): nothing is put, synced or admitted; a host
-   sender's tasks wait (`revocations not yet checked`) and a reply waiting
-   for delivery waits too (`host senders are off on this host`), until
-   their deadlines. The store keeps its tables.
