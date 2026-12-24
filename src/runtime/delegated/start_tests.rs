@@ -5,7 +5,6 @@ use crate::runtime::delegated::fetch::{
     HEADS_PACE_MS as HEADS_PACE, STALL_PAUSE_MS as STALL_PAUSE,
 };
 use crate::runtime::delegated::{FeedRef, SenderClass, classify};
-use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::fake_runtime::{AUTHORIZATION_MS, FakeRuntime};
 use crate::session_protocol::host::{DETAIL_WITHDRAWN_BY_HOST, DispatchReport, Effect, HostConfig};
 use crate::session_protocol::journal::Provenance;
@@ -137,8 +136,7 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
     let mut now = host_now();
     now.wall_ms = 0;
     let authority = Authority::resolve(&log.log, &who, None, HOST, 1, &now, &|_| false).unwrap();
-    let on = HostFeatures::parse("host.delegated").unwrap();
-    let SenderClass::Delegated(sender) = classify(principal, &log.log, &controls, on) else {
+    let SenderClass::Delegated(sender) = classify(principal, &log.log, &controls) else {
         panic!("{principal} is delegated");
     };
     let admission = Admission::freeze(&authority, sender, "rm", 1, log.log.head().seq);
@@ -377,7 +375,7 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
             .set_native_mail(part, undecided.iter().map(|s| s.to_string()).collect());
         v
     };
-    for part in [NativeMail::Off, NativeMail::NotAnnounced, NativeMail::Open] {
+    for part in [NativeMail::NotAnnounced, NativeMail::Open] {
         assert_eq!(
             may_start(&with(part, &[]), &phone, Some(0)),
             Ok(()),
@@ -1349,9 +1347,8 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
         results: false,
         auto_report: Default::default(),
     };
-    let on = HostFeatures::parse("host.delegated,host.senders").unwrap();
     assert!(matches!(
-        classify("host:host-b", &log.log, &super::super::NoFeeds, on),
+        classify("host:host-b", &log.log, &super::super::NoFeeds),
         SenderClass::Delegated(DelegatedSender::Host { .. })
     ));
     let sender = HostSender {
@@ -1386,11 +1383,10 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
     }
 }
 
-/// [`view`], with `host.senders` on, host-work's device-list effects
+/// [`view`], host-work's device-list effects
 /// written up to `log`'s head, and route `rh` naming `principals`.
 fn host_view(log: &TestLog, principals: &[&str]) -> StartView {
     let mut v = view(log);
-    v.senders = true;
     v.host_applied = Some((log.log.genesis_hash(), log.log.head().seq));
     let mut route = v.config.routes[0].clone();
     route.id = "rh".into();
@@ -1497,7 +1493,7 @@ fn the_start_check_refuses_a_revoked_narrowed_or_removed_host_sender() {
 /// entry that would admit it doesn't count), at its revision; a frozen list
 /// fails it first; then the deadline; it waits for the journal, a deferred
 /// entry, and the host's own Station's gate (which a caught-up native's
-/// channel doesn't open); with `host.senders` off it waits too. A host
+/// channel doesn't open). A host
 /// sender is never held: a `hold` standing for its principal is ignored.
 #[test]
 fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
@@ -1547,10 +1543,6 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
     let mut v = host_view(&log, &["project:build"]);
     v.gates = Gates::default();
     v.gates.set_caught_up(BTreeSet::from([PHONE.to_string()]));
-    assert_eq!(ok(&v), Err(Event::GateClosed));
-    // `host.senders` off: it waits (its stops aren't read).
-    let mut v = host_view(&log, &["project:build"]);
-    v.senders = false;
     assert_eq!(ok(&v), Err(Event::GateClosed));
     // Never held.
     let mut v = host_view(&log, &["project:build"]);

@@ -926,7 +926,7 @@ fn admission(rig: &Rig, tid: &Value) -> Value {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn fetch_applies_entries_as_a_carriage() {
     let mut rig = Rig::start(Via::Astation, true, true);
@@ -970,7 +970,7 @@ fn fetch_applies_entries_as_a_carriage() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn fetch_again_while_behind_the_announced_head() {
     let mut rig = Rig::start(Via::Astation, true, true);
@@ -998,7 +998,7 @@ fn fetch_again_while_behind_the_announced_head() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn fetch_refused_advances_nothing_and_retries() {
     let mut rig = Rig::start(Via::Astation, true, true);
@@ -1067,7 +1067,7 @@ fn fetch_refused_advances_nothing_and_retries() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn fetch_runs_on_relay_and_routed_links() {
     for via in [Via::Astation, Via::Relay, Via::Routed] {
@@ -1089,7 +1089,7 @@ fn fetch_runs_on_relay_and_routed_links() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_fetch_result_over_256_kib_is_dropped_unread() {
     let mut rig = Rig::start(Via::Astation, true, true);
@@ -1237,7 +1237,7 @@ fn no_control_feed_call_without_host_delegated() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn the_hosts_station_calls_match_the_goldens() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1370,7 +1370,7 @@ fn the_hosts_station_calls_match_the_goldens() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     let rig = Rig::full(Via::Astation);
@@ -1477,7 +1477,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn another_accounts_records_apply_nothing() {
     let rig = Rig::full(Via::Astation);
@@ -1568,7 +1568,7 @@ fn another_accounts_records_apply_nothing() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn each_refusal_keeps_the_gate_closed_and_advances_nothing() {
     for call in [
@@ -1690,7 +1690,7 @@ fn each_refusal_keeps_the_gate_closed_and_advances_nothing() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_refusal_of_another_call_leaves_the_sync_live_and_its_page_ends_nothing() {
     for call in [RefusedCall::MembershipFetch, RefusedCall::ControlAck] {
@@ -1753,7 +1753,7 @@ fn a_refusal_of_another_call_leaves_the_sync_live_and_its_page_ends_nothing() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_reference_ledger_counts_each_effect_once() {
     let rig = Rig::full(Via::Astation);
@@ -1865,7 +1865,7 @@ fn the_reference_ledger_counts_each_effect_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_routed_host_syncs_the_feed_and_opens_the_gate() {
     let rig = Rig::full(Via::Routed);
@@ -1951,7 +1951,7 @@ fn takeover_revoked(phone: &mut Dev, r: &mut Router) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_routed_hosts_revoke_with_interrupt_running_interrupts_the_turn_after_a_takeover() {
     let rig = Rig::full(Via::Routed);
@@ -2011,7 +2011,7 @@ fn a_routed_hosts_revoke_with_interrupt_running_interrupts_the_turn_after_a_take
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeover() {
     let rig = Rig::full(Via::Routed);
@@ -2057,7 +2057,7 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_unchecked() {
     let mut rig = Rig::full(Via::Astation);
@@ -2136,7 +2136,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_host_that_keeps_no_control_state_refuses_no_service() {
     let mut rig = Rig::full(Via::Astation);
@@ -2179,7 +2179,7 @@ fn a_host_that_keeps_no_control_state_refuses_no_service() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing() {
     let rig = Rig::full(Via::Astation);
@@ -2256,7 +2256,7 @@ fn a_station_clock_a_year_ahead_closes_the_gate_alerts_once_and_expires_nothing(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_station_restored_from_backup_resyncs_from_its_snapshot() {
     for mode in [StaleFeed::Refuse, StaleFeed::ServeCurrent] {
@@ -2458,7 +2458,7 @@ fn rolled_back_across_a_crash() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
     let mut rig = Rig::full(Via::Astation);
@@ -2517,7 +2517,7 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
     let rig = Rig::full(Via::Astation);
@@ -2591,7 +2591,7 @@ fn a_reset_read_in_a_pause_after_the_link_dropped_lowers_the_cursor_first() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn same_cursor_retries_apply_only_the_live_ids_page() {
     let rig = Rig::full(Via::Astation);
@@ -2661,7 +2661,7 @@ fn same_cursor_retries_apply_only_the_live_ids_page() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
     // F: 64-record pages, the revoke on the third.
@@ -2800,7 +2800,7 @@ fn a_reauthentication_mid_read_never_reads_past_a_revoke() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_routed_upgrade_retires_the_call_and_asks_afresh() {
     let rig = Rig::full(Via::Routed);
@@ -2850,7 +2850,7 @@ fn a_routed_upgrade_retires_the_call_and_asks_afresh() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reset_between_call_and_result_is_read_from_0() {
     let rig = Rig::full(Via::Astation);
@@ -2905,7 +2905,7 @@ fn a_reset_between_call_and_result_is_read_from_0() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
     let rig = Rig::full(Via::Astation);
@@ -3044,7 +3044,7 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
     let rig = Rig::full(Via::Astation);
@@ -3120,7 +3120,7 @@ fn a_page_that_doesnt_read_applies_nothing_and_retires_the_call() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_late_refusal_retires_the_live_call_and_costs_liveness_only() {
     let rig = Rig::full(Via::Astation);
@@ -3317,7 +3317,7 @@ fn resume_host_work(rig: &Rig) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_without_interrupt_lets_the_running_turn_finish() {
     let rig = Rig::full(Via::Astation);
@@ -3437,7 +3437,7 @@ fn revoke_without_interrupt_lets_the_running_turn_finish() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_with_interrupt_after_a_native_takeover() {
     let mut rig = Rig::full(Via::Astation);
@@ -3541,7 +3541,7 @@ fn revoke_with_interrupt_after_a_native_takeover() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_while_offline_then_reconnect_never_starts() {
     let rig = Rig::full(Via::Astation);
@@ -3636,7 +3636,7 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn kill_during_the_sync_and_repeat() {
     let mut rig = Rig::full(Via::Astation);
@@ -3841,7 +3841,7 @@ fn paused() -> (String, Option<String>) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_hold_fences_the_services_session_v1_until_its_release_and_across_a_crash() {
     let mut rig = Rig::full_ops(
@@ -4066,7 +4066,7 @@ fn stored_tasks_none(rig: &Rig) -> bool {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn relay_switch_waits_for_the_new_feed() {
     let mut rig = Rig::full(Via::Astation);
@@ -4371,7 +4371,7 @@ fn finish_reverify(rig: &mut Rig) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reverify_on_a_live_link_starts_a_fresh_authenticated_link_generation() {
     use atem_client::control::AckRefusal;
@@ -4616,7 +4616,7 @@ fn sleep_until(at: Instant) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gate_opens() {
     let rig = Rig::full(Via::Relay);
@@ -4709,7 +4709,7 @@ fn a_relay_proof_whose_verdict_is_lost_recovers_on_a_fresh_challenge_and_the_gat
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_trust_generation_moving_while_astation_reauthenticates_the_relay_link_reconnects_it() {
     let mut rig = Rig::full(Via::Relay);

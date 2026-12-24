@@ -188,7 +188,7 @@ fn custody_puts_go_on_a_routed_link() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_puts_go_beside_delegated_work() {
     let mut setup = Setup::custody(Via::Astation);

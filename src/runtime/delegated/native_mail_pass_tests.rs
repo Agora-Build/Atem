@@ -1,26 +1,15 @@
 // The native mailbox in the bridge (designs/offline-tasks.md §3.2; the
 // rules of host-work-v1 §11.5's mailbox calls, as host senders' mailbox
-// keeps them): the rig's host with `host.native_mail` on (alone, as a
-// `[delegated]` host runs it, or beside `host.senders`), its encryption key
+// keeps them): the rig's host, its encryption key
 // set by a manager's entry, its Station link up by hand, the Station's
 // messages read by the link's reader and routed to their client, and the
 // phone's (`dev-phone`, a native holding `control`) objects sealed with the
 // shared core. Included beside host senders' mailbox tests, whose rig
-// (`mb_host_with`) and helpers it shares; every name here starts with
+// (`mb_host`) and helpers it shares; every name here starts with
 // `nm_`.
 
 const NM_MAILBOX: &str = "4c1b8a2e-7d3f-4e6a-9b5c-1d2e3f4a5b6c";
 const NM_MAILBOX_2: &str = "6a1e9c3d-2b4f-4a8e-9d7c-5b3a1f2e4d6c";
-
-/// The rig as a `[delegated]` host: native mail alone.
-fn nm_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
-    mb_host_with(rig, root, os, "host.delegated", (false, true))
-}
-
-/// The rig with both mailboxes on one link.
-fn nm_both(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
-    mb_host_with(rig, root, os, "host.delegated,host.senders", (true, true))
-}
 
 /// `heads` announcing host senders' mailbox (`mailbox`) and the native
 /// mailbox (`native`), each `(mailbox_id, head)`.
@@ -142,10 +131,16 @@ fn nm_positions(dones: &[atem_client::host_mail::mailbox::MailboxDone]) -> Vec<u
 
 /// The native mailbox's part of natives' gate now.
 fn nm_part(rig: &LocalRig) -> delegated_mail_pass::NativePart {
-    rig.bridge
-        .native_mail_gate()
-        .expect("native mail runs")
-        .part
+    rig.bridge.native_mail_gate().part
+}
+
+/// The native mailbox's part of `atem status`'s `Control feeds:` line
+/// (after host senders' mailbox's), if it has one.
+fn nm_status(rig: &LocalRig) -> Option<String> {
+    let status = rig.bridge.mail_status().unwrap();
+    status
+        .split_once("; the native mailbox ")
+        .map(|(_, native)| format!("the native mailbox {native}"))
 }
 
 /// Whether the native part is closed (announced and not open).
@@ -154,27 +149,25 @@ fn nm_closed(rig: &LocalRig) -> bool {
 }
 
 /// The native gate's inputs: its part open, these natives undecided.
-fn nm_open_with(devices: &[&str]) -> Option<delegated_mail_pass::NativeMailGate> {
-    Some(delegated_mail_pass::NativeMailGate {
+fn nm_open_with(devices: &[&str]) -> delegated_mail_pass::NativeMailGate {
+    delegated_mail_pass::NativeMailGate {
         part: delegated_mail_pass::NativePart::Open,
         undecided: devices.iter().map(|d| d.to_string()).collect(),
-    })
+    }
 }
 
-/// designs/offline-tasks.md §3.2 on a `[delegated]` host (native mail
-/// alone): `heads.native_mailbox` asks a sync of that mailbox; the page's
+/// designs/offline-tasks.md §3.2 `heads.native_mailbox` asks a sync of that mailbox; the page's
 /// verdicts, rows, owed dones and cursor commit before any done goes (at
 /// the crash point the store owes the done and none is live); the phone's
 /// opened cancel is an inbox row holding its own starts; the done goes
-/// after, its answer clears it. Only the native mailbox's tables are made.
+/// after, its answer clears it.
 #[test]
 fn a_native_mailbox_page_commits_before_its_done_goes() {
-    use crate::runtime::delegated::mailbox_store;
     use crate::runtime::delegated::native_mail_store;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
         let (syncs, dones) = mb_out(&mut rig);
         assert_eq!((syncs.len(), dones.len()), (1, 0));
@@ -204,77 +197,13 @@ fn a_native_mailbox_page_commits_before_its_done_goes() {
         assert_eq!(mb_out(&mut rig), (vec![], vec![]), "nothing again");
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(native_mail_store::made_in(store));
-        assert!(!mailbox_store::made_in(store), "no host senders' table");
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some(
                 "the native mailbox read to its head; 1 mailbox object(s) wait for \
                 admission, holding the tasks of member:dev-phone only"
             )
         );
-    });
-}
-
-/// The feature off (`-host.native_mail`, a host before it): no native
-/// table, no native call and no status part; a `heads` naming the native
-/// mailbox is refused by the link's reader (the Station sends it only on a
-/// link that announced `host.native_mail`), never acted on.
-#[test]
-fn without_native_mail_the_native_mailbox_is_never_read() {
-    use crate::runtime::delegated::native_mail_store;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = mb_host_with(
-            &mut rig,
-            root,
-            &os,
-            "host.delegated,-host.native_mail",
-            (false, false),
-        );
-        let membership = rig.bridge.membership.as_ref().unwrap().head();
-        let text = atem_client::control::HeadsWithMailbox {
-            heads: atem_client::control::Heads {
-                feeds: Vec::new(),
-                membership,
-            },
-            mailbox: None,
-            native_mailbox: Some(atem_client::control::MailboxHead {
-                mailbox_id: NM_MAILBOX.into(),
-                head: 1,
-            }),
-        }
-        .to_json()
-        .unwrap()
-        .to_string();
-        let inbound = rig
-            .bridge
-            .station
-            .as_mut()
-            .unwrap()
-            .receive(&text, Some(membership), None);
-        assert_eq!(
-            inbound,
-            crate::runtime::delegated::station::Inbound::Nothing
-        );
-        rig.bridge.mail_observe();
-        rig.bridge.mail_step();
-        mb_tick(&mut rig, &mut host, 2_000);
-        assert!(rig.bridge.mail_outgoing().is_empty());
-        assert_eq!(rig.bridge.mail_status(), None);
-        assert_eq!(rig.bridge.native_mail_gate(), None);
-        assert!(
-            rig.bridge
-                .station
-                .as_ref()
-                .unwrap()
-                .native
-                .announced()
-                .is_none()
-        );
-        assert!(!native_mail_store::made_in(
-            rig.bridge.work.store.as_ref().unwrap()
-        ));
     });
 }
 
@@ -286,7 +215,7 @@ fn a_native_mailbox_reset_is_marked_before_anything_is_asked() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[json!("junk")]));
@@ -350,7 +279,7 @@ fn lost_and_late_native_mailbox_answers() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[json!("junk")]));
@@ -386,7 +315,7 @@ fn a_full_native_inbox_is_read_again_once_room_frees() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         rig.bridge.work.mail_limits.inbox_per_sender = 1;
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         let (syncs, _) = mb_out(&mut rig);
@@ -435,7 +364,7 @@ fn an_identity_change_retires_the_native_mailbox_calls() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
         let (syncs, _) = mb_out(&mut rig);
         mb_receive(&mut rig, &mb_page(&syncs[0], 2, &[json!("junk")]));
@@ -464,7 +393,7 @@ fn an_identity_change_retires_the_native_mailbox_calls() {
             delegated_mail_pass::NativePart::Closed("this host's identity changed".into())
         );
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some("the native mailbox not checked (this host's identity changed)")
         );
         assert_eq!(
@@ -488,7 +417,7 @@ fn both_mailboxes_run_apart_on_one_link() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_both(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, Some((MB_MAILBOX, 2)), Some((NM_MAILBOX, 2)));
         let out = mb_out(&mut rig);
         let (host_syncs, _) = nm_out_of(&out, MB_MAILBOX);
@@ -581,7 +510,7 @@ fn both_mailboxes_share_the_links_dones_and_its_sync() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_both(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, Some((MB_MAILBOX, 6)), Some((NM_MAILBOX, 6)));
         let (syncs, _) = mb_out(&mut rig);
         assert_eq!(syncs.len(), 1);
@@ -635,7 +564,7 @@ fn a_mailbox_owing_dones_alone_keeps_all_eight() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_both(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         let live = |rig: &LocalRig, native: bool| {
             let station = rig.bridge.station.as_ref().unwrap();
             let client = if native {
@@ -711,7 +640,7 @@ fn a_native_page_over_256_kib_commits_with_native_mail_alone() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
         let (syncs, _) = mb_out(&mut rig);
         let big = json!("A".repeat(300 * 1024));
@@ -734,7 +663,7 @@ fn the_status_counts_the_native_mailboxs_alerts() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         // No `heads` yet on the routed link: not known, so closed, with why
         // (designs/offline-tasks.md §3.7).
         let status = rig.bridge.feeds_status().unwrap();
@@ -798,7 +727,7 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
         let (syncs, _) = mb_out(&mut rig);
         let cancel = nm_cancel(&rig, &host);
@@ -902,47 +831,6 @@ fn nm_retired_of(
     name
 }
 
-/// Review I2: a host that doesn't run the native mailbox (host senders'
-/// alone) sends no retired store's done: its links don't announce
-/// `host.native_mail`, the only links where Astation's Station echoes a
-/// refusal; those objects expire on the Station. Nothing is read.
-#[test]
-fn a_host_without_native_mail_sends_no_retired_done() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = mb_host(&mut rig, root, &os);
-        nm_retired_of(
-            &rig,
-            root,
-            crate::runtime::delegated::mailbox::MailboxKind::Host,
-            &[4],
-        );
-        rig.bridge.work.retired = Default::default();
-        mb_heads(&mut rig, MB_MAILBOX, 0);
-        let (syncs, _) = mb_out(&mut rig);
-        mb_receive(&mut rig, &mb_page(&syncs[0], 0, &[]));
-        mb_tick(&mut rig, &mut host, 1_000);
-        assert!(mb_out(&mut rig).1.is_empty(), "no done goes");
-        let host_client = rig.bridge.station.as_ref().unwrap().mailbox.dump();
-        assert_eq!(host_client["retired_owed"], json!([]));
-        assert_eq!(host_client["refusals_echoed"], false);
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(
-            store
-                .db
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name='retired_stores_done'",
-                    [],
-                    |r| r.get::<_, i64>(0)
-                )
-                .unwrap()
-                == 0,
-            "never read"
-        );
-    });
-}
-
 /// Review I2, on a link carrying both mailboxes (it announced
 /// `host.native_mail`, so refusals are echoed): host senders' retired
 /// store's dones go there; a refusal with no echo while they are live and
@@ -953,7 +841,7 @@ fn an_unechoed_refusal_holds_only_the_retired_dones() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_both(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_retired_of(
             &rig,
             root,
@@ -1015,7 +903,7 @@ fn a_retired_stores_owed_native_dones_go_and_their_answers_are_recorded() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         let file = nm_retired(&rig, root, &[4, 7]);
         // As at a start: the retired store is there when this identity's
         // store loads (the rig's loaded before it was made).
@@ -1092,7 +980,7 @@ fn a_refusal_holds_only_the_mailbox_whose_call_it_answers() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let mut host = nm_both(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
         let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
         mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
@@ -1209,7 +1097,7 @@ fn an_echoed_refusal_holds_only_the_mailbox_it_names() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let os = ManualOs::at(host_now().wall_ms);
-            let mut host = nm_both(&mut rig, root, &os);
+            let mut host = mb_host(&mut rig, root, &os);
             nm_heads(&mut rig, Some((MB_MAILBOX, 1)), Some((NM_MAILBOX, 1)));
             let (host_syncs, _) = nm_out_of(&mb_out(&mut rig), MB_MAILBOX);
             mb_receive(&mut rig, &mb_page(&host_syncs[0], 1, &[json!("junk")]));
@@ -1248,7 +1136,7 @@ fn a_puts_answer_on_a_native_only_host_is_counted_unsolicited() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let stored = atem_client::host_mail::mailbox::MailboxStored {
             request_id: "55aa5bab-e253-4b6c-a83f-c86e6b028aa1".into(),
             id: uuid::Uuid::new_v4().to_string(),
@@ -1280,7 +1168,7 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let viewed = |rig: &LocalRig| rig.bridge.start_view().gates.native_mail();
         let native = |id: &str| crate::runtime::delegated::DelegatedSender::Native {
             device_id: id.into(),
@@ -1291,7 +1179,7 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
         assert_eq!(viewed(&rig), NativeMail::Closed);
         assert_eq!(wait(&rig, "dev-phone"), Some(GateWait::Mailbox));
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some("the native mailbox not checked (waiting for the Station's heads)")
         );
         // This host's announcement on the socket, then `heads` with none:
@@ -1310,12 +1198,12 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
         assert_eq!(nm_part(&rig), NativePart::NotAnnounced);
         assert_eq!(viewed(&rig), NativeMail::NotAnnounced);
         assert_eq!(wait(&rig, "dev-phone"), None);
-        assert_eq!(rig.bridge.mail_status(), None, "nothing waits on it");
+        assert_eq!(nm_status(&rig), None, "nothing waits on it");
         // Announced, not read yet.
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 1)));
         assert_eq!(viewed(&rig), NativeMail::Closed);
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some("the native mailbox not checked (reading the mailbox (0 of 1))")
         );
         // Read: the phone's cancel waits for admission, holding the phone's
@@ -1345,7 +1233,7 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let native = crate::runtime::delegated::DelegatedSender::Native {
             device_id: "dev-phone".into(),
         };
@@ -1380,7 +1268,7 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
             "its committed row"
         );
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some(
                 "the native mailbox not announced; 1 mailbox object(s) wait for admission, \
                 holding the tasks of member:dev-phone only"
@@ -1411,7 +1299,7 @@ fn a_suspension_leaves_the_native_part_closed_with_why() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         rig.bridge.station.as_mut().unwrap().on_route(RouteContact {
             proofs: 1,
             announced: 1,
@@ -1439,7 +1327,7 @@ fn a_suspension_leaves_the_native_part_closed_with_why() {
             crate::runtime::delegated::gate::NativeMail::Closed
         );
         assert_eq!(
-            rig.bridge.mail_status().as_deref(),
+            nm_status(&rig).as_deref(),
             Some("the native mailbox not checked (the Station suspended this host's service)")
         );
     });

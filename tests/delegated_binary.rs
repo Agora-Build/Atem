@@ -417,7 +417,7 @@ fn reply(rig: &Rig, n: u32, text: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn sender_disconnects_and_later_reads_both_replies() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -490,7 +490,7 @@ fn sender_disconnects_and_later_reads_both_replies() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_natives_task_needs_no_route() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -558,7 +558,7 @@ fn a_natives_task_needs_no_route() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     let mut rig = Rig::prepared(20 * MIN, false);
@@ -633,7 +633,7 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn browser_and_uncovered_service_keep_v1() {
     const EXPIRED: &str = "sender's authorization expired";
@@ -769,10 +769,6 @@ fn local_tasks(rig: &Rig) -> Vec<Value> {
 /// it and keeps stage 1's lifecycle: no admission record, `awaiting_result`
 /// after its turn, completed by its sender. The phone's never runs.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
-)]
 fn local_tasks_never_wait_for_a_gate() {
     let mut rig = Rig::prepared(4 * HOUR, true);
     // The state dump: where the host's channels show.
@@ -896,7 +892,7 @@ fn receipt_becomes(rig: &Rig, rid: &str, field: &str, value: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_freeze_at_the_start_fails_the_attempt() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1005,7 +1001,7 @@ fn a_freeze_at_the_start_fails_the_attempt() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn clock_set_back_never_runs_an_expired_task() {
     const EXPIRED: &str = "expired before submission";
@@ -1156,7 +1152,7 @@ fn alerted(rig: &Rig, tid: &Value) -> bool {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn sigkill_at_each_crash_point() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1649,7 +1645,7 @@ fn removal_by_the_pending(log: &TestLog) -> Value {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1726,7 +1722,7 @@ fn a_fetch_stopping_at_a_deferred_entry_marks_device_list_update_pending() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_deferral_ends_with_the_recovery_wait_and_tasks_are_checked_again() {
     let mut rig = Rig::prepared(48 * HOUR, false);
@@ -1867,7 +1863,7 @@ fn owner(rig: &Rig, args: &[&str]) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn task_resolve_refused_inside_an_agent_session() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -1937,7 +1933,7 @@ fn task_resolve_refused_inside_an_agent_session() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
 )]
 fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
     use sha2::{Digest, Sha256};
@@ -2055,7 +2051,7 @@ fn the_owner_lists_and_resolves_unknown_outcomes_from_the_terminal() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_CONTEXT_DIR hooks"
 )]
 fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
     use sha2::{Digest, Sha256};
@@ -2183,7 +2179,7 @@ fn work_passes(rig: &Rig, n: u64) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2266,7 +2262,7 @@ fn a_turn_running_at_its_deadline_is_interrupted_and_expires() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_paused_host_still_interrupts_a_turn_at_its_deadline() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2350,7 +2346,7 @@ fn interrupt(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_over_the_senders_channel() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2412,7 +2408,7 @@ fn work_interrupt_over_the_senders_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_with_rollback_over_the_senders_channel() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2514,7 +2510,7 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn work_interrupt_is_served_while_hosting_is_paused() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2686,7 +2682,7 @@ fn log_shows(rig: &Rig, line: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_held_senders_launch_waits_and_a_revoked_ones_fails() {
     let mut rig = Rig::prepared(4 * HOUR, false);
@@ -2853,7 +2849,7 @@ fn counted(rig: &Rig) -> Vec<(String, String, String)> {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn pause_holds_and_resume_releases() {
     let mut rig = Rig::prepared(4 * HOUR, true);
@@ -3048,7 +3044,7 @@ fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str, state: &str, detail:
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn revoke_at_dispatch_and_while_accepted_never_both() {
     #[derive(Clone, Copy, Debug)]
@@ -3249,7 +3245,7 @@ fn an_unknown_outcome(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn unresolved_limits_refuse_new_tasks() {
     const TOO_MANY: &str = "too many unresolved outcomes";
@@ -3512,7 +3508,7 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK, ATEM_TEST_MEMBERSHIP_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn launch_at_the_spawn_boundary_waits_for_hold_gap_and_deferral_and_fails_on_revoke() {
     use atem_client::membership::entry::Action;
@@ -3659,7 +3655,7 @@ fn carried_line(rig: &Rig) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_record_against_a_live_attempt() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3750,10 +3746,6 @@ fn a_record_against_a_live_attempt() {
 /// `manage`) is `forbidden`; a restart with `host.senders` too keeps the
 /// key.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
-)]
 fn host_senders_hand_a_manager_the_host_encryption_key() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let key_file = rig.sandbox.config().join("pairing").join("host_enc_key");
@@ -3837,10 +3829,6 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
 /// - `host_enc_key_get` still hands out the current key, and the phone (no
 ///   `manage`) is `forbidden`.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES hook"
-)]
 fn host_senders_keep_one_pending_key_across_a_restart() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.senders = true;
@@ -3980,7 +3968,7 @@ fn opened(rig: &Rig, hint: &atem_client::push::TaskHint) -> atem_client::push::T
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn a_natives_task_hints_its_sender_until_the_relay_acknowledges() {
     use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};

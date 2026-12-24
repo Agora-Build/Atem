@@ -834,7 +834,7 @@ fn the_fake_station_takes_a_done_for_an_earlier_generation_of_the_same_host() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -908,7 +908,7 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     use atem_client::push::{TASK_KIND, TaskHint, Verifier};
@@ -1002,7 +1002,7 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_cancel_put_before_its_task_is_admitted_stops_it() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -1072,7 +1072,7 @@ fn a_cancel_put_before_its_task_is_admitted_stops_it() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_to_an_ended_session_is_a_closed_record() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1123,7 +1123,7 @@ fn a_task_to_an_ended_session_is_a_closed_record() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_removed_or_demoted_native_between_signing_and_admission_gets_no_record() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -1183,7 +1183,7 @@ fn a_removed_or_demoted_native_between_signing_and_admission_gets_no_record() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_replayed_object_is_a_duplicate_and_runs_once() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1246,7 +1246,7 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1316,7 +1316,7 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1404,7 +1404,7 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1446,7 +1446,7 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next() {
     let rig = Rig::start(Some(DELEGATED));
@@ -1521,7 +1521,7 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -1663,7 +1663,7 @@ fn retired_stores(rig: &Rig) -> Vec<PathBuf> {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reverify_retires_an_object_committed_but_not_admitted() {
     let mut rig = Rig::start_with(Some(DELEGATED), "hold_admission");
@@ -1758,7 +1758,7 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
     let mut rig = Rig::start_with(Some(DELEGATED), "hold_admission");
@@ -1856,7 +1856,7 @@ fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -1923,7 +1923,7 @@ fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_a_native_admission_applies_nothing_twice() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -1971,7 +1971,7 @@ fn a_kill_after_a_native_admission_applies_nothing_twice() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
     let mut rig = Rig::start(Some(DELEGATED));
@@ -2030,7 +2030,7 @@ fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn without_native_mail_or_in_controls_only_mode_the_native_mailbox_is_never_read() {
     let mut rig = Rig::start(Some(NO_NATIVE_MAIL));
@@ -2115,7 +2115,7 @@ fn without_native_mail_or_in_controls_only_mode_the_native_mailbox_is_never_read
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn forged_misrouted_and_unauthorized_objects_get_no_record() {
     let rig = Rig::start(Some(DELEGATED));

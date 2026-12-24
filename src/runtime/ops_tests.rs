@@ -1990,9 +1990,8 @@ async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
     (dir, peer, keys)
 }
 
-/// `atem pair` on a host whose control feeds are on (opted in to delegated
-/// work, or controls only): the host counts as paired from the start
-/// (`app::paired_host_for`), so a broker pass drops a local link no
+/// `atem pair` on a host that counts as paired from the start
+/// (`App::paired_host`), so a broker pass drops a local link no
 /// operation runs on. The pairing's link is the operation's from its
 /// install (`OpCall::Install` hands it the link in the same step), so
 /// passes between the install and the ceremony (widened here) keep it, and
@@ -2000,14 +1999,14 @@ async fn unpaired_local_profile() -> (Rc<tempfile::TempDir>, Peer, CredPaths) {
 /// Before, a pass between the install and the operation's `Link` dropped
 /// it and the verification never began (#292's CI failure).
 #[test]
-fn a_first_pairing_keeps_its_local_link_with_the_control_feeds_on() {
+fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
     local(async {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let rt = Runtime::start_full(
             dir,
             None,
             Arc::new(test_agent(&keys)),
-            |app| app.host_features.controls = true,
+            |app| app.paired_host = true,
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;

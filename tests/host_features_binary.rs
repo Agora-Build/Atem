@@ -1508,7 +1508,7 @@ fn announces_after_its_verified_proof(via: Via) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn on_the_relay_the_host_announces_host_senders_after_its_verified_proof() {
     announces_after_its_verified_proof(Via::Relay);
@@ -1517,7 +1517,7 @@ fn on_the_relay_the_host_announces_host_senders_after_its_verified_proof() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn on_a_routed_relay_link_the_host_announces_host_senders_after_its_verified_proof() {
     announces_after_its_verified_proof(Via::Routed);
@@ -1551,7 +1551,7 @@ fn with_the_hook_off_the_host_never_announces_host_senders() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn without_native_mail_the_host_announces_nothing_and_makes_no_key() {
     use atem_client::connect::{ConnectError, Identity};

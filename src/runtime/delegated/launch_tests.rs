@@ -593,23 +593,30 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     });
 }
 
-/// Hook off = main, and v1 senders keep hosting §5's rules: with
-/// `host.delegated` off the phone's `host_launch` is v1's (no check, no
-/// delegated record), so its sender's absent channel fences it at once
-/// and it is handed out to fail at its guard, `outcome_unknown`, as
-/// before; its stored record has v1's fields only, and its workspace and
-/// sign-in report (designs/agent-auth.md §3). With
-/// the hook on, a
-/// `local` launch on message has no check either and its guard decides at
-/// the spawn boundary, as before.
+/// V1 senders keep hosting §5's rules: the `host_launch` of a service no
+/// feed covers is v1's (no check, no delegated record), so its sender's
+/// absent channel fences it at once and it is handed out to fail at its
+/// guard, `outcome_unknown`; its stored record has v1's fields only, and its
+/// workspace and sign-in report (designs/agent-auth.md §3). A `local`
+/// launch on message has no check either and its guard decides at the spawn
+/// boundary.
 #[test]
 fn v1_launches_unchanged() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (_, phone) = pin_phone(&mut rig, root);
-        configure(&mut rig, root, &phone_toml(root, 1));
-        assert!(!rig.bridge.features.delegated);
-        let id = phone_launch(&mut rig, &phone, 60_000);
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = delegated_host(
+            &mut rig,
+            root,
+            &os,
+            start + 3 * HOUR_MS,
+            BotScope::Host,
+            &["launch", "message", "notify", "prompt", "view"],
+        );
+        // The rig's profile `p`, which the bot may launch.
+        configure(&mut rig, root, &phone_toml(root, 1).replace(PHONE, BOT));
+        let id = uncovered(&mut rig, |rig| phone_launch(rig, &s.bot, 60_000));
         assert!(rig.bridge.work.pending[&id].delegated.is_none());
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "fenced: no channel of its sender");
@@ -654,9 +661,7 @@ fn v1_launches_unchanged() {
         // Its workspace (designs/agent-workspaces.md §5): the rig's
         // project directory, recorded, of its project.
         assert_eq!(stored["workspace"]["project"], "local:project");
-        // The hook on: a local launch on message keeps its guard alone.
-        rig.bridge.features =
-            crate::runtime::test_hooks::HostFeatures::parse("host.delegated").unwrap();
+        // A local launch on message keeps its guard alone.
         launch_route(&mut rig, root);
         send_q(&mut rig, true);
         let local = launch_records(&rig)

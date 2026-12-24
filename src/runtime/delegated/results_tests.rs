@@ -936,7 +936,7 @@ fn rb_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs) {
         .pairing;
     rig.bridge.pairing = Some(pairing);
     rig.bridge.start_view().now_d_ms = Some(host_now().wall_ms);
-    let mut station = Station::with_features(true, false);
+    let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
     rig.bridge.station = Some(station);
     rig.bridge.station_identity();
@@ -1034,7 +1034,6 @@ fn without_host_senders_no_result_is_judged() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
         rig.bridge.mail_observe();
         rb_pass(&mut rig);
         let made: bool = rig
@@ -1052,37 +1051,6 @@ fn without_host_senders_no_result_is_judged() {
             )
             .unwrap();
         assert!(!made);
-    });
-}
-
-/// The hook turned off over a store that has the tables (a debug runtime
-/// started again without it): no kept result is judged, and a delivery
-/// queued meanwhile is never dispatched (review L4): it waits, the
-/// sender's standing unchecked.
-#[test]
-fn with_the_hook_turned_off_nothing_is_judged_or_delivered() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, r, _) = rb_replied(&mut rig, &mut host, "RB_HOOK_OFF");
-        rig.bridge.remote_deliveries(&rig.sessions);
-        let newer = rb_from_b(
-            &rig,
-            &host,
-            host_now().wall_ms + 1_000,
-            &rb_resolved(&m, &r, WorkState::Expired),
-        );
-        ad_deliver(&mut rig, &mut host, &[newer]);
-        assert_eq!(rows(&rig, "mailbox_results"), 1);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        rb_pass(&mut rig);
-        assert_eq!(rows(&rig, "mailbox_results"), 1, "never judged");
-        let until = Instant::now() + Duration::from_secs(2);
-        rig.until(|_| Instant::now() >= until).await;
-        let input = std::fs::read_to_string(rig.fake.join("input")).unwrap_or_default();
-        assert!(!input.contains("RB_HOOK_OFF"), "never dispatched");
     });
 }
 
@@ -1174,7 +1142,6 @@ fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
                 .unwrap()
                 .is_empty()
         );
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
         assert_eq!(remote(&mut rig, None).len(), 1, "rows stay readable");
     });
 }
@@ -1768,60 +1735,6 @@ fn an_owed_result_that_keeps_failing_blocks_no_other() {
         rig.bridge.clock.skip(60_000);
         rig.bridge.mail_statuses();
         assert_eq!(rows(&rig, "mail_result_owed"), 0, "settled");
-    });
-}
-
-/// Review N5: with host senders turned off, a leftover remote delivery
-/// waits without holding its session (a local task for that session
-/// still runs) and expires at its deadline.
-#[test]
-fn with_the_hook_off_a_leftover_delivery_holds_no_session() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, _, task) = rb_replied(&mut rig, &mut host, "RB_LEFTOVER");
-        rig.bridge.remote_deliveries(&rig.sessions);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        let local = rig.message();
-        rig.publish(&local);
-        rig.until(|r| {
-            std::fs::read_to_string(r.fake.join("input"))
-                .is_ok_and(|i| i.contains("COLLAB_TEST_PROMPT"))
-        })
-        .await;
-        let delivery = rb_delivery(&m, &task);
-        let record = |rig: &LocalRig| {
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .work(&delivery)
-                .unwrap()
-                .unwrap()
-        };
-        assert_eq!(
-            (record(&rig).status.state, record(&rig).status.detail),
-            (
-                WorkState::Blocked,
-                "host senders are off on this host".into()
-            )
-        );
-        let mut past = record(&rig);
-        past.task.expires_at = host_now().wall_ms - 1;
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&past)
-            .unwrap();
-        rig.until(|r| record(r).status.state == WorkState::Expired)
-            .await;
-        let input = std::fs::read_to_string(rig.fake.join("input")).unwrap();
-        assert!(!input.contains("RB_LEFTOVER"));
     });
 }
 

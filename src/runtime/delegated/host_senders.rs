@@ -1196,13 +1196,12 @@ mod tests {
     /// host id at all.
     #[test]
     fn the_longest_host_id_classifies() {
-        let senders = HostFeatures::parse("host.delegated,host.senders").unwrap();
         let mut log = list();
         let longest = "h".repeat(128);
         log.add_host(&longest, 1, &secret("hs longest"));
         let principal = host_principal(&longest);
         assert!(matches!(
-            classify_host(&principal, &log.log, senders),
+            classify_host(&principal, &log.log),
             SenderClass::Delegated(DelegatedSender::Host { .. })
         ));
         assert_eq!(

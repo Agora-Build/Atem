@@ -314,7 +314,7 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let (plain, req) = an_task(&rig, "AN_RUNS", start + HOUR);
         let task = plain.task_id().to_owned();
@@ -379,7 +379,7 @@ fn an_admission_runs_on_the_pass_after_a_page_commits() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_E2E", start + HOUR);
         let object = an_sealed(&rig, &host, &plain, start - 1_000, start + HOUR);
         rig.bridge.work.admit_due = false;
@@ -409,7 +409,7 @@ fn an_the_senders_standing_comes_before_any_record() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         let signed = an_head(&rig);
         let (queued, _) = an_task(&rig, "AN_NO_CONTROL", start + HOUR);
         let (late, _) = an_task(&rig, "AN_NO_CONTROL_LATE", start + HOUR);
@@ -474,7 +474,7 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_EXPIRED", start + HOUR);
         let task = plain.task_id().to_owned();
         let row = an_row(
@@ -523,7 +523,7 @@ fn an_a_route_that_doesnt_admit_it_closes_the_task() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_ROUTE", start + HOUR);
         let routes = [("zz", 1), ("rm", 2), ("rh", 1), (hw::DIRECT_ROUTE, 2)];
         for (id, revision) in routes {
@@ -572,7 +572,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_TARGET", start + HOUR);
         let fresh = |edit: &dyn Fn(&mut hw::WorkTask)| {
             an_edit(&base, |_, _, task| {
@@ -633,7 +633,7 @@ fn an_the_limits_close_the_task_with_their_text() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (first, _) = an_task(&rig, "AN_FIRST", start + HOUR);
         an_inbox(&rig, &first, start + HOUR);
         an_admit(&mut rig);
@@ -684,7 +684,7 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let task = uuid::Uuid::new_v4().to_string();
         let row = an_closed(&rig, &task, start + HOUR, "invalid_task");
         an_admit(&mut rig);
@@ -767,7 +767,7 @@ fn an_one_task_whichever_transport_comes_first() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         // The channel first.
         let (plain, req) = an_task(&rig, "AN_CHANNEL_FIRST", start + HOUR);
         let task = plain.task_id().to_owned();
@@ -846,7 +846,7 @@ fn an_cancel_follows_work_cancels_delegated_rule() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let running = phone_task(&mut rig, &phone, "AN_C_RUN", start + 3 * HOUR);
@@ -908,7 +908,7 @@ fn an_complete_follows_work_completes_rule() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_COMPLETE", start + 3 * HOUR);
@@ -975,7 +975,7 @@ fn an_interrupt_stops_a_running_turn_once() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_I_RUN", start + 3 * HOUR);
@@ -1026,7 +1026,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_RUN", start + 3 * HOUR);
@@ -1090,7 +1090,7 @@ fn an_rollback_when_the_turn_isnt_shown_ended_or_never_started() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_SHOWN", start + 3 * HOUR);
@@ -1147,7 +1147,7 @@ fn an_a_plain_interrupt_of_a_turn_not_shown_keeps_a_durable_stop() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         // Shown later: one Esc.
@@ -1227,7 +1227,7 @@ fn an_early_stops_wait_for_their_task_whichever_transport_brings_it() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         // By mail.
         let (plain, _) = an_task(&rig, "AN_EARLY_MAIL", start + HOUR);
         let task = plain.task_id().to_owned();
@@ -1303,7 +1303,7 @@ fn an_an_early_stop_that_no_longer_holds_cancels_nothing() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         let (lapsed, _) = an_task(&rig, "AN_EARLY_LAPSED", start + HOUR);
         an_inbox(&rig, &an_cancel(lapsed.task_id()), start + HOUR);
         an_admit(&mut rig);
@@ -1357,7 +1357,7 @@ fn an_the_33rd_early_stop_stays_held_in_the_inbox() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (first, _) = an_task(&rig, "AN_33", start + HOUR);
         an_inbox(&rig, &an_cancel(first.task_id()), start + HOUR);
         for _ in 1..MAX_EARLY_STOPS {
@@ -1445,7 +1445,7 @@ fn an_a_row_that_keeps_failing_is_settled_after_eight_tries_and_a_minute() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         an_tablet(&mut rig, &mut host);
         let (stuck, _) = an_task(&rig, "AN_STUCK", start + HOUR);
         let row = an_inbox(&rig, &stuck, start + HOUR);
@@ -1493,7 +1493,7 @@ fn an_a_rows_admission_and_its_removal_commit_together() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_ATOMIC", start + HOUR);
         an_inbox(&rig, &plain, start + HOUR);
         let db = |rig: &LocalRig, sql: &str| {
@@ -1533,7 +1533,7 @@ fn an_rows_wait_while_hosting_is_paused() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_PAUSED", start + HOUR);
         an_inbox(&rig, &plain, start + HOUR);
         rig.bridge.work.config.enabled = false;
@@ -1563,7 +1563,7 @@ fn an_stops_are_decided_while_hosting_is_paused() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let running = phone_task(&mut rig, &phone, "AN_P_RUN", start + 3 * HOUR);
@@ -1653,7 +1653,7 @@ fn an_only_the_sending_phones_mail_stops_its_tasks() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         an_tablet(&mut rig, &mut host);
@@ -1726,7 +1726,7 @@ fn an_a_request_naming_an_older_generation_is_stale() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (_, mut req) = an_task(&rig, "AN_STALE", start + HOUR);
         let mut old = rig.bridge.work_host();
         old.host_trust_gen -= 1;
@@ -1761,7 +1761,7 @@ fn an_steps_three_to_six_come_in_their_order() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (base, _) = an_task(&rig, "AN_ORDER", start + HOUR);
         let bad_route = |route: &mut String, _: &mut u64, _: &mut hw::WorkTask| {
             *route = "zz".into();
@@ -1843,7 +1843,7 @@ fn an_dedup_comes_before_the_standing() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_DEDUP_FIRST", start + HOUR);
         an_inbox(&rig, &plain, start + HOUR);
         an_admit(&mut rig);
@@ -1880,7 +1880,7 @@ fn an_interrupt_and_complete_are_one_across_transports() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         // The channel's interrupt with rollback first.
@@ -1974,7 +1974,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_FAULT", start + 3 * HOUR);
@@ -2060,7 +2060,7 @@ fn an_halted_interrupt(gone: bool) {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_HALTED", start + 3 * HOUR);
@@ -2146,7 +2146,7 @@ fn an_reconciling_interrupt(expire: bool) {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RECONCILING", start + 3 * HOUR);
@@ -2212,7 +2212,7 @@ fn an_a_stop_reconciles_an_outcome_unknown_task_first() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RECONCILE", start + 3 * HOUR);
@@ -2258,7 +2258,7 @@ fn an_a_rollback_task_takes_a_cancel_kept_before_it() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_CANCEL", start + 3 * HOUR);
@@ -2318,7 +2318,7 @@ fn an_a_cancel_of_a_rollback_read_first_still_cancels_it() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_REORDER", start + 3 * HOUR);
@@ -2347,7 +2347,7 @@ fn an_a_channel_rollback_takes_the_mailboxs_early_cancel() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_RB_CHANNEL", start + 3 * HOUR);
@@ -2379,7 +2379,7 @@ fn an_a_paused_plain_interrupt_of_a_turn_not_shown_keeps_its_stop() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         r9_link_up(&mut rig);
         let phone = host.s.phone.clone();
         let task = phone_task(&mut rig, &phone, "AN_P_NOT_SHOWN", start + 3 * HOUR);
@@ -2419,7 +2419,7 @@ fn an_only_the_senders_early_stop_while_paused() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let mut host = nm_host(&mut rig, root, &os);
+        let mut host = mb_host(&mut rig, root, &os);
         an_tablet(&mut rig, &mut host);
         rig.bridge.work.config.enabled = false;
         passes(&mut rig, 1);
@@ -2462,7 +2462,7 @@ fn an_paused_stops_wait_before_recovery_and_after_a_fault() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let host = nm_host(&mut rig, root, &os);
+        let host = mb_host(&mut rig, root, &os);
         let phone = host.s.phone.clone();
         let queued = phone_task(&mut rig, &phone, "AN_P_WAIT", start + 3 * HOUR);
         rig.bridge.work.config.enabled = false;
@@ -2501,7 +2501,7 @@ fn an_the_paused_pass_keeps_what_it_skips() {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let _host = nm_host(&mut rig, root, &os);
+        let _host = mb_host(&mut rig, root, &os);
         let (plain, _) = an_task(&rig, "AN_P_KEEP", start + HOUR);
         let row = an_inbox(&rig, &plain, start + HOUR);
         let n: i64 = rig

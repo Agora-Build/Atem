@@ -897,7 +897,8 @@ fn welcome_names_the_display_name_to_native_members() {
 /// Step 3 teaches the host the new device-list entries (project grants,
 /// host-sender revocation, host encryption keys) and advertises nothing: a
 /// welcome after the host carried them lists the features it listed before,
-/// none of `host.delegated`, `host.alerts` or `host.senders`, and nobody is
+/// none of `host.delegated`, `host.alerts` or `host.senders` with hosting
+/// off, and nobody is
 /// fenced (a host principal has no attachments; the host-work effects come
 /// in step 4, design II.3.1 "Crash safety").
 #[test]
@@ -1535,7 +1536,7 @@ fn services_are_busy_while_the_control_state_is_unchecked() {
 fn the_device_lists_refusal_comes_before_the_unchecked_busy() {
     let mut rig = Rig::new();
     rig.link_up();
-    rig.engine.start_services_unchecked(true);
+    rig.engine.start_services_unchecked();
     rig.connect("bot-1", bot());
     assert_eq!(
         rig.refused("bot-1"),
@@ -1614,11 +1615,11 @@ fn a_hello_for_another_accounts_service_learns_no_revocation_or_hold() {
         rig.connect(handle, service(id));
         assert_eq!(rig.refused(handle), not_a_member, "{id}");
     }
-    rig.engine.start_services_unchecked(true);
+    rig.engine.start_services_unchecked();
     rig.advance(1000);
     rig.connect("t-unchecked", service("svc-other"));
     assert_eq!(rig.refused("t-unchecked"), not_a_member);
-    rig.engine.start_services_unchecked(false);
+    rig.run(|e, p| ((), e.set_services_unchecked(false, p)));
     // This list's own service, named in the same set.
     rig.advance(1000);
     rig.connect("t-bot", bot());
@@ -4372,42 +4373,10 @@ mod control_records {
         assert!(rig.relay.is_empty());
     }
 
-    /// Hosting on changes nothing: the host-work features are advertised,
-    /// the three delegated ones still are not, and the op is still refused
-    /// the same way.
-    #[test]
-    fn control_records_refused_until_advertised() {
-        let mut rig = Rig::new();
-        rig.engine.enable_host_work(true);
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        let features = welcome(&mut rig, "ch-phone").features;
-        assert!(
-            features.iter().any(|f| f == "host.work"),
-            "hosting is on: {features:?}"
-        );
-        for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
-            assert!(!features.iter().any(|f| f == feature), "{feature}");
-        }
-        assert_eq!(
-            refusal(&mut rig, "ch-phone"),
-            (
-                "unsupported_version".into(),
-                Some("host.senders is not advertised".into())
-            )
-        );
-        // Asked again, the same; never a host-work request.
-        assert_eq!(refusal(&mut rig, "ch-phone").0, "unsupported_version");
-        assert!(rig.engine.take_host_work().is_empty());
-    }
-
-    /// The rig with hosting on and the hook's `host.delegated` and
-    /// `host.senders`: the phone and the bot connected.
+    /// The rig with hosting on: the phone and the bot connected.
     fn senders_rig() -> Rig {
         let mut rig = Rig::new();
         rig.engine.enable_host_work(true);
-        rig.engine.set_delegated_features(true, false);
-        rig.engine.set_senders_feature(true);
         rig.link_up();
         rig.connect("ch-phone", phone());
         rig.advance(1000);
@@ -4527,8 +4496,7 @@ mod control_records {
     /// (`enable_host_work_stops`), and only from a channel whose welcome
     /// listed `host.senders` (one welcomed before the pause). A channel
     /// welcomed during the pause lists no more and is refused as before;
-    /// so is everyone with the stops off, or with the hook's `host.senders`
-    /// off.
+    /// so is everyone with the stops off.
     #[test]
     fn control_records_is_taken_while_hosting_is_paused() {
         let mut rig = senders_rig();
@@ -4569,13 +4537,6 @@ mod control_records {
             "{features:?}"
         );
         assert_eq!(Rig::last_error(&send(&mut rig, "ch-new")), not_advertised());
-        assert!(rig.engine.take_control_records().is_empty());
-        // The hook's `host.senders` off: nothing is taken.
-        rig.engine.set_senders_feature(false);
-        assert_eq!(
-            Rig::last_error(&send(&mut rig, "ch-phone")),
-            not_advertised()
-        );
         assert!(rig.engine.take_control_records().is_empty());
         assert!(rig.relay.is_empty());
     }
@@ -4740,63 +4701,14 @@ mod delegated_work_ops {
         assert!(rig.relay.is_empty());
     }
 
-    /// Hosting on changes nothing: the host-work features are advertised,
-    /// `host.delegated` still is not, and neither op is queued for the
-    /// runtime, however often it is asked.
-    #[test]
-    fn delegated_ops_refused_with_hosting_on_until_advertised() {
-        let mut rig = Rig::new();
-        rig.engine.enable_host_work(true);
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        let features = welcome(&mut rig, "ch-phone").features;
-        assert!(
-            features.iter().any(|f| f == "host.work"),
-            "hosting is on: {features:?}"
-        );
-        assert!(!features.iter().any(|f| f == DELEGATED_FEATURE));
-        for _ in 0..2 {
-            for op in OPS {
-                assert_eq!(
-                    refusal(&mut rig, "ch-phone", op),
-                    not_advertised(op),
-                    "{op}"
-                );
-            }
-        }
-        assert!(rig.engine.take_host_work().is_empty());
-        // A host-work op of an advertised feature is still queued, so the
-        // refusal is the feature's, not a change to the others.
-        let plain = {
-            let w = welcome(&mut rig, "ch-phone");
-            json!({"type": "session", "data": {
-                "v": 1, "id": ID, "op": "work_query", "task_id": TASK,
-                "host": {
-                    "account_id": w.account_id,
-                    "atem_device_id": w.atem_device_id,
-                    "host_trust_gen": w.host_trust_gen,
-                },
-            }})
-            .to_string()
-            .into_bytes()
-        };
-        let (att, authority) = match &rig.engine.chans["ch-phone"].phase {
-            Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-            _ => panic!("open"),
-        };
-        rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-        assert_eq!(rig.engine.take_host_work().len(), 1);
-    }
-
     /// Ruling T27a: `work_interrupt` is a stop, so while hosting is paused
     /// (host work off) the engine still takes it and queues it for the
     /// runtime, but only while the runtime says it can serve it
-    /// (`enable_host_work_stops`: the hook on, its store recovered, no
+    /// (`enable_host_work_stops`: its store recovered, no
     /// receipt-database fault). So is `work_cancel` (the ruling of
     /// 2026-12-18, Atem's reading for Astation's agreement). Nothing else
     /// is taken (`work_resolve`, `alert_list`, `work_complete`,
-    /// `work_query` stay `busy`), and no welcome lists more. With the hook
-    /// off, the stops change nothing.
+    /// `work_query` stay `busy`), and no welcome lists more.
     #[test]
     fn work_interrupt_is_taken_while_hosting_is_paused() {
         let take = |rig: &mut Rig, handle: &str, op: &str| {
@@ -4809,7 +4721,6 @@ mod delegated_work_ops {
             rig.pump();
         };
         let mut rig = Rig::new();
-        rig.engine.set_delegated_features(true, true);
         rig.engine.enable_host_work(true);
         rig.link_up();
         rig.connect("ch-phone", phone());
@@ -4893,269 +4804,77 @@ mod delegated_work_ops {
         assert!(rig.engine.take_host_work().is_empty());
         take(&mut rig, "ch-phone", "work_interrupt");
         assert_eq!(rig.engine.take_host_work().len(), 1);
-        // The hook off: nothing is taken, whatever the runtime says.
-        rig.engine.set_delegated_features(false, false);
-        assert_eq!(
-            refusal(&mut rig, "ch-phone", "work_interrupt"),
-            not_advertised("work_interrupt")
-        );
-        assert!(rig.engine.take_host_work().is_empty());
         assert!(rig.relay.is_empty());
     }
 
-    /// Step 4, Decision 10: the runtime hands the engine the hook's
-    /// features (`HostFeatures`, read once when it starts). `host.delegated`,
-    /// `host.alerts` and `host.senders` are listed only when the hook turns
-    /// them on (the last two only with `host.delegated`), and only while
-    /// hosting is on (they are host-work features: a host lists those only
-    /// then, §1). Listed, `host.delegated`'s and `host.alerts`' ops are
-    /// taken: decoded, queued for the runtime, and answered with what it
-    /// says (`host.delegated`'s `busy` until their handlers exist, with its
-    /// detail; `alert_list` here with `delegated::request`'s plain `busy`:
-    /// the bridge serves it, and its tests are the bridge's).
+    /// The welcome lists delegated host work's features while hosting is on
+    /// (they are host-work features: a host lists those only then, §1), and
+    /// never `host.alerts`. Listed, `host.delegated`'s ops are taken:
+    /// decoded, queued for the runtime and answered with what it says;
+    /// `alert_list` is refused, naming its feature, and never queued.
     #[test]
-    fn welcome_lists_delegated_and_alerts_only_with_the_hook() {
-        use crate::runtime::test_hooks::HostFeatures;
-        fn lists(rig: &mut Rig, handle: &str) -> [bool; 3] {
-            let features = welcome(rig, handle).features;
-            let listed = [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE]
-                .map(|feature| features.iter().any(|f| f == feature));
-            // `host.native_mail` beside `host.delegated`
-            // (designs/offline-tasks.md §3.1), whichever turned it on.
-            assert_eq!(
-                features
-                    .iter()
-                    .any(|f| f == atem_client::session::host_work::NATIVE_MAIL_FEATURE),
-                listed[0],
-                "{features:?}"
-            );
-            // `work_interrupt`'s `rollback` wherever `work_interrupt` is
-            // served (owner decision 2026-12-15).
-            assert_eq!(
-                features
-                    .iter()
-                    .any(|f| f == atem_client::session::host_work::INTERRUPT_ROLLBACK_FEATURE),
-                listed[0],
-                "{features:?}"
-            );
-            listed
-        }
-        let both = HostFeatures::parse("host.delegated,host.alerts").unwrap();
+    fn welcome_lists_the_delegated_features_with_hosting_on() {
+        use atem_client::session::host_work::{
+            INTERRUPT_ROLLBACK_FEATURE, NATIVE_MAIL_FEATURE, TASK_HINTS_FEATURE,
+        };
         let mut rig = Rig::new();
         rig.link_up();
-        let cases = [
-            (None, true, [false, false, false]),
-            (Some("host.delegated"), true, [true, false, false]),
-            (
-                Some("host.delegated,host.alerts"),
-                true,
-                [true, true, false],
-            ),
-            (
-                Some("host.delegated,host.alerts"),
-                false,
-                [false, false, false],
-            ),
-            (
-                Some("host.delegated,host.senders"),
-                true,
-                [true, false, true],
-            ),
-            (
-                Some("host.delegated,host.alerts,host.senders"),
-                true,
-                [true, true, true],
-            ),
-            (
-                Some("host.delegated,host.alerts,host.senders"),
-                false,
-                [false, false, false],
-            ),
-            // Ignored without `host.delegated` (the hook turns nothing on).
-            (Some("host.senders"), true, [false, false, false]),
-        ];
-        for (n, (hook, hosting, listed)) in cases.into_iter().enumerate() {
-            let features =
-                hook.map_or_else(HostFeatures::default, |v| HostFeatures::parse(v).unwrap());
-            rig.engine
-                .set_delegated_features(features.delegated, features.alerts);
-            rig.engine.set_senders_feature(features.senders);
-            rig.engine.set_native_mail_feature(features.native_mail);
+        for (n, hosting) in [true, false].into_iter().enumerate() {
             rig.engine.enable_host_work(hosting);
             let handle = format!("ch-{n}");
             rig.advance(1000);
             rig.connect(&handle, phone());
-            assert_eq!(
-                lists(&mut rig, &handle),
-                listed,
-                "hook {hook:?}, hosting {hosting}"
-            );
-            assert_eq!(
-                welcome(&mut rig, &handle)
-                    .features
-                    .iter()
-                    .any(|f| f == "host.work"),
-                hosting
-            );
+            let features = welcome(&mut rig, &handle).features;
+            for feature in [
+                "host.work",
+                DELEGATED_FEATURE,
+                NATIVE_MAIL_FEATURE,
+                INTERRUPT_ROLLBACK_FEATURE,
+                TASK_HINTS_FEATURE,
+                SENDERS_FEATURE,
+            ] {
+                assert_eq!(
+                    features.iter().any(|f| f == feature),
+                    hosting,
+                    "{feature}: {features:?}"
+                );
+            }
+            assert!(!features.iter().any(|f| f == ALERTS_FEATURE));
         }
-        // The hook on, hosting on: each op is queued for the runtime, and
-        // nothing is answered before it answers.
-        rig.engine
-            .set_delegated_features(both.delegated, both.alerts);
-        rig.engine.set_senders_feature(false);
         rig.engine.enable_host_work(true);
-        for op in OPS {
-            let plain = message(&mut rig, "ch-2", op);
-            let (att, authority) = match &rig.engine.chans["ch-2"].phase {
+        for op in ["work_interrupt", "work_resolve"] {
+            let plain = message(&mut rig, "ch-0", op);
+            let (att, authority) = match &rig.engine.chans["ch-0"].phase {
                 Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
                 _ => panic!("open"),
             };
             rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
         }
         rig.pump();
-        assert!(rig.events("ch-2").is_empty(), "queued, not answered");
+        assert!(rig.events("ch-0").is_empty(), "queued, not answered");
         let queued = rig.engine.take_host_work();
-        assert_eq!(
-            queued
-                .iter()
-                .map(|q| q.request.feature())
-                .collect::<Vec<_>>(),
-            [DELEGATED_FEATURE, DELEGATED_FEATURE, ALERTS_FEATURE]
-        );
+        assert_eq!(queued.len(), 2);
         for q in queued {
-            let reply = crate::runtime::delegated::request(both, &q.request);
+            assert_eq!(q.request.feature(), DELEGATED_FEATURE);
             let mono = rig.now.mono;
             rig.engine
-                .host_work_reply(&q.attachment, &q.request, reply, mono);
+                .host_work_reply(&q.attachment, &q.request, Err("busy".into()), mono);
             rig.pump();
-            let events = rig.events("ch-2");
-            let detail = (q.request.feature() == DELEGATED_FEATURE)
-                .then(|| format!("{} is not served yet", q.request.feature()));
+            let events = rig.events("ch-0");
             assert_eq!(
                 Rig::last_error(&events),
-                Some(("busy".into(), detail)),
+                Some(("busy".into(), None)),
                 "{events:?}"
             );
         }
-        assert!(rig.relay.is_empty());
-    }
-
-    /// designs/offline-tasks.md §3.1: the welcome lists `host.native_mail`
-    /// beside `host.delegated`, only with hosting on and only while the
-    /// runtime runs it (the debug hook's `-host.native_mail` turns it off;
-    /// an engine handed it without `host.delegated` lists nothing of it).
-    /// `host_senders_status` stays about host senders: `disabled` with
-    /// native mail alone.
-    #[test]
-    fn welcome_lists_native_mail_beside_delegated() {
-        use crate::runtime::test_hooks::HostFeatures;
-        use atem_client::session::host_work::NATIVE_MAIL_FEATURE;
-        let mut rig = Rig::new();
-        rig.link_up();
-        let cases = [
-            ("host.delegated", true, true),
-            ("host.delegated", false, false),
-            ("host.delegated,host.senders", true, true),
-            ("host.delegated,-host.native_mail", true, false),
-            ("host.delegated,host.senders,-host.native_mail", true, false),
-        ];
-        for (n, (hook, hosting, listed)) in cases.into_iter().enumerate() {
-            let features = HostFeatures::parse(hook).unwrap();
-            rig.engine
-                .set_delegated_features(features.delegated, features.alerts);
-            rig.engine.set_senders_feature(features.senders);
-            rig.engine.set_native_mail_feature(features.native_mail);
-            rig.engine.enable_host_work(hosting);
-            let handle = format!("ch-nm-{n}");
-            rig.advance(1000);
-            rig.connect(&handle, phone());
-            let features = welcome(&mut rig, &handle).features;
-            assert_eq!(
-                features.iter().any(|f| f == NATIVE_MAIL_FEATURE),
-                listed,
-                "{hook} hosting {hosting}: {features:?}"
-            );
-        }
-        // Native mail alone, hosting on: a manager's `host_senders_status`
-        // still reads `disabled`.
-        rig.engine.set_delegated_features(true, false);
-        rig.engine.set_senders_feature(false);
-        rig.engine.set_native_mail_feature(true);
-        rig.engine.enable_host_work(true);
-        rig.advance(1000);
-        rig.connect(
-            "ch-nm-mac",
-            Identity::native(r9log::MAC, r9log::auth(r9log::MAC)),
-        );
-        assert!(
-            welcome(&mut rig, "ch-nm-mac")
-                .features
-                .iter()
-                .any(|f| f == NATIVE_MAIL_FEATURE)
-        );
-        let mono = rig.now.host.mono_ms;
-        let (id, request) = rig.attached("ch-nm-mac").host_senders_status(mono).unwrap();
-        rig.send_frame("ch-nm-mac", &request);
-        assert!(matches!(
-            &rig.events("ch-nm-mac")[..],
-            [CEvent::HostSendersStatus(result)]
-                if result.re == id
-                    && result.state == atem_client::session::host_senders_status::State::Disabled
-        ));
-        // Handed native mail without `host.delegated`: not listed.
-        rig.engine.set_delegated_features(false, false);
-        rig.engine.set_senders_feature(false);
-        rig.engine.set_native_mail_feature(true);
-        rig.engine.enable_host_work(true);
-        rig.advance(1000);
-        rig.connect("ch-nm-alone", phone());
-        let features = welcome(&mut rig, "ch-nm-alone").features;
-        assert!(
-            !features.iter().any(|f| f == NATIVE_MAIL_FEATURE),
-            "{features:?}"
-        );
-        assert!(rig.relay.is_empty());
-    }
-
-    /// `host.alerts` or `host.senders` without `host.delegated` is ignored
-    /// (Decision 10): the hook's value turns nothing on, and an engine
-    /// handed them anyway lists none of the features and takes none of the
-    /// ops.
-    #[test]
-    fn host_alerts_without_host_delegated_is_ignored() {
-        use crate::runtime::test_hooks::HostFeatures;
         assert_eq!(
-            HostFeatures::parse("host.alerts"),
-            Ok(HostFeatures::default())
+            refusal(&mut rig, "ch-0", "alert_list"),
+            not_advertised("alert_list")
         );
-        assert_eq!(
-            HostFeatures::parse("host.alerts,host.senders"),
-            Ok(HostFeatures::default())
-        );
-        let mut rig = Rig::new();
-        rig.engine.enable_host_work(true);
-        rig.engine.set_delegated_features(false, true);
-        rig.engine.set_senders_feature(true);
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        let features = welcome(&mut rig, "ch-phone").features;
-        assert!(
-            features.iter().any(|f| f == "host.work"),
-            "hosting is on: {features:?}"
-        );
-        for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
-            assert!(!features.iter().any(|f| f == feature), "{feature}");
-        }
-        for op in OPS {
-            assert_eq!(
-                refusal(&mut rig, "ch-phone", op),
-                not_advertised(op),
-                "{op}"
-            );
-        }
         assert!(rig.engine.take_host_work().is_empty());
         assert!(rig.relay.is_empty());
     }
+
 }
 
 /// `host_enc_key_get` (delegated host-work design II.4.1, feature
@@ -5221,9 +4940,6 @@ mod host_enc_key_get {
         // A service or a browser has no right to it either way.
         assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
         assert_eq!(refusal(&mut rig, "ch-browser").0, "forbidden");
-        // With hosting on, the same: the feature is still not advertised.
-        rig.engine.enable_host_work(true);
-        assert_eq!(refusal(&mut rig, "ch-phone").0, "unsupported_version");
         // The channels are as they were, and nothing else came of it.
         assert_eq!(rig.engine.status().attachments, 3);
         assert_eq!(
@@ -5234,16 +4950,14 @@ mod host_enc_key_get {
         assert!(rig.relay.is_empty());
     }
 
-    /// `host.senders` on (with `host.delegated`, hosting on): listed, and
+    /// Hosting on: `host.senders` listed, and
     /// the op is the host's to answer (`host_enc_tests`): a native member
     /// without `manage` is `forbidden` there, a service already at the
     /// channel's authority check.
     #[test]
-    fn listed_with_host_senders_on() {
+    fn listed_with_hosting_on() {
         let mut rig = Rig::new();
         rig.engine.enable_host_work(true);
-        rig.engine.set_delegated_features(true, false);
-        rig.engine.set_senders_feature(true);
         rig.link_up();
         rig.connect("ch-phone", phone());
         rig.advance(1000);
@@ -5596,7 +5310,6 @@ fn a_stations_messages_go_to_the_station_link() {
 fn a_station_page_that_isnt_strict_still_reaches_the_station_link() {
     let mut rig = Rig::new();
     rig.link_up();
-    rig.engine.set_delegated_features(true, false);
     let pages = [
         r#"{"type":"relay","op":"control_sync_result","feed_id":"\ud800","records":[]}"#,
         r#"{"type":"relay","op":"control_sync_result","head":0.5}"#,
@@ -5620,15 +5333,12 @@ fn a_station_page_that_isnt_strict_still_reaches_the_station_link() {
 }
 
 /// host-work-v1 §11.5: the Station's mailbox messages to this host (a
-/// page that isn't strict JSON included) go to the Station link only while
-/// a mailbox of the host's own runs: `host.senders`, or `host.native_mail`
-/// alone (designs/offline-tasks.md §2.4), with `host.delegated`; with
-/// neither, they don't (as on main). The host's own calls never do.
+/// page that isn't strict JSON included) go to the Station link. The host's
+/// own calls never do.
 #[test]
-fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
+fn mailbox_messages_go_to_the_station_link() {
     let mut rig = Rig::new();
     rig.link_up();
-    rig.engine.set_delegated_features(true, false);
     let mailbox = [
         r#"{"type":"relay","op":"mailbox_sync_result","objects":[]}"#,
         r#"{"type":"relay","op":"mailbox_done_result"}"#,
@@ -5638,34 +5348,20 @@ fn mailbox_messages_go_to_the_station_link_only_with_a_mailbox() {
         r#"{"type":"relay","op":"mailbox_done_refused","code":"forbidden"}"#,
         r#"{"type":"relay","op":"mailbox_sync_result","mailbox_id":"\ud800"}"#,
     ];
-    for text in mailbox {
-        rig.engine.relay_message(text);
-    }
-    assert!(rig.engine.take_station_messages().is_empty());
     let calls = [
         r#"{"type":"relay","op":"mailbox_sync","after":0}"#,
         r#"{"type":"relay","op":"mailbox_done","position":1}"#,
         r#"{"type":"relay","op":"mailbox_put"}"#,
     ];
-    for (senders, native_mail) in [(true, false), (false, true), (true, true)] {
-        rig.engine.set_senders_feature(senders);
-        rig.engine.set_native_mail_feature(native_mail);
-        for text in mailbox.iter().chain(&calls) {
-            rig.engine.relay_message(text);
-        }
-        assert_eq!(
-            rig.engine.take_station_messages(),
-            mailbox,
-            "senders {senders}, native mail {native_mail}"
-        );
+    for text in mailbox.iter().chain(&calls) {
+        rig.engine.relay_message(text);
     }
+    assert_eq!(rig.engine.take_station_messages(), mailbox);
 }
 
-/// Unlock custody (#234, the custody plan's row 7 and its fix list; in
-/// every build since the cutover): the Station's answer to a custody put
+/// Unlock custody (#234, the custody plan's row 7 and its fix list): the Station's answer to a custody put
 /// (`custody_put_result`, a page that isn't strict JSON included) goes to
-/// the Station link, with or without the control feeds or
-/// `host.delegated`. The host's own put never does.
+/// the Station link. The host's own put never does.
 #[test]
 fn custody_answers_go_to_the_station_link() {
     let mut rig = Rig::new();
@@ -5675,23 +5371,15 @@ fn custody_answers_go_to_the_station_link() {
         r#"{"type":"relay","op":"custody_put_result","stored":{"a":1,"a":2}}"#,
     ];
     let put = r#"{"type":"relay","op":"custody_put","request_id":"r","object":{}}"#;
-    for (station, delegated) in [(false, false), (true, false), (true, true)] {
-        rig.engine.set_delegated_features(delegated, false);
-        rig.engine.set_station_feature(station);
-        for text in answers.iter().chain([&put]) {
-            rig.engine.relay_message(text);
-        }
-        assert_eq!(
-            rig.engine.take_station_messages(),
-            answers,
-            "station {station}, delegated {delegated}"
-        );
+    for text in answers.iter().chain([&put]) {
+        rig.engine.relay_message(text);
     }
+    assert_eq!(rig.engine.take_station_messages(), answers);
 }
 
 /// Ruling T33c, N1, since unlock custody's cutover (#234): the host's
 /// Station link runs in every build, so relay messages are always peeked
-/// by their `op`, the control feeds on or not: a Station page with a
+/// by their `op`: a Station page with a
 /// duplicate `op` whose first is the Station's, or that no parse takes (a
 /// lone surrogate), goes to the Station link.
 #[test]
@@ -5792,9 +5480,6 @@ mod host_routes {
         let features = welcome(&mut rig, "ch-phone").features;
         for feature in ["host.work", ROUTES_FEATURE] {
             assert!(features.iter().any(|f| f == feature), "{features:?}");
-        }
-        for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
-            assert!(!features.iter().any(|f| f == feature), "{feature}");
         }
         // A native holding `control`: both forms queued, as decoded.
         assert!(ask(&mut rig, "ch-phone", "host_routes", json!({})).is_empty());

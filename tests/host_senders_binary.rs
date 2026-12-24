@@ -723,7 +723,7 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
     let pair = Pair::start(Hook::On, "");
@@ -780,7 +780,7 @@ fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_queued_task_on_another_host_is_cancelled() {
     let pair = Pair::start(Hook::On, "");
@@ -822,7 +822,7 @@ fn a_queued_task_on_another_host_is_cancelled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_launch_on_message_starts_an_agent_on_the_other_host() {
     let pair = Pair::start(Hook::On, "");
@@ -853,7 +853,7 @@ fn a_launch_on_message_starts_an_agent_on_the_other_host() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
     let pair = Pair::start(Hook::On, "");
@@ -901,7 +901,7 @@ fn a_lost_stored_on_either_side_is_put_again_and_applied_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_kill_of_the_receiving_host_after_admission_applies_once() {
     use std::os::unix::process::ExitStatusExt;
@@ -979,7 +979,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
     let mut pair = Pair::start(Hook::On, "");
@@ -1020,7 +1020,7 @@ fn a_revoked_sender_is_refused_and_its_unstarted_tasks_cancelled() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn per_workflow_bounds_a_chain_across_hosts() {
     let pair = Pair::start(Hook::On, "per_workflow = 1");
@@ -1232,7 +1232,7 @@ fn publish_to_b(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
     let mut pair = Pair::start(Hook::On, "");
@@ -1314,7 +1314,7 @@ fn a_kill_after_the_list_commit_keeps_the_stamps_window() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
     let mut pair = Pair::start(Hook::On, "");
@@ -1350,7 +1350,7 @@ fn a_routine_rotation_still_opens_mail_in_flight_to_the_old_key() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn a_retire_previous_rotation_refuses_mail_in_flight_to_the_old_key() {
     let mut pair = Pair::start(Hook::On, "");

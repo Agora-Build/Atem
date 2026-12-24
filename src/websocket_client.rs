@@ -2924,10 +2924,10 @@ mod tests {
     /// raw for the runtime's r9 push; nothing else is taken for one.
     #[test]
     fn relay_messages_are_told_by_their_type() {
-        assert!(is_relay_message(r#"{"type":"relay","op":"push_ack","acks":[]}"#));
-        assert!(!is_relay_message(r#"{"type":"session","data":{"op":"relay"}}"#));
-        assert!(!is_relay_message(r#"{"op":"push_ack"}"#));
-        assert!(!is_relay_message("not json"));
+        assert!(is_relay_message(r#"{"type":"relay","op":"push_ack","acks":[]}"#, true));
+        assert!(!is_relay_message(r#"{"type":"session","data":{"op":"relay"}}"#, true));
+        assert!(!is_relay_message(r#"{"op":"push_ack"}"#, true));
+        assert!(!is_relay_message("not json", true));
         // Task 33 review m2: nesting past serde's depth is still a relay
         // message (its top-level `type` read with no recursion), so a
         // Station page nested that deep reaches the Station link's reader.

@@ -1616,35 +1616,6 @@ fn a_status_committed_before_a_crash_is_put_after_it() {
     });
 }
 
-/// Hook off = main: without `host.senders` nothing is admitted, no
-/// admission table is made and no status goes.
-#[test]
-fn without_host_senders_nothing_is_admitted() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        rig.bridge.mail_observe();
-        ad_admit(&mut rig);
-        rig.bridge.mail_statuses();
-        let made: bool = rig
-            .bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'mail_*')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(!made);
-    });
-}
-
 /// The delegated clock takes an unsynchronized forward step (two minutes
 /// past its last reading): a forward jump's anchor is pending (or, with
 /// `synced`, the OS syncs at that reading and the anchor goes).

@@ -116,7 +116,7 @@ pub use crate::session_protocol::host::DETAIL_WITHDRAWN_BY_HOST as WITHDRAWN_BY_
 
 /// Every text, in the table's order.
 #[cfg(test)]
-pub const ALL: [&str; 29] = [
+pub const ALL: [&str; 28] = [
     PAUSED,
     REVOCATIONS_NOT_YET_CHECKED,
     WAITING_FOR_THE_STATIONS_MAILBOX,

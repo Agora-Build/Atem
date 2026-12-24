@@ -95,7 +95,6 @@ fn delegated_outcome_unknown_never_expires() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let task = phone_task(&mut rig, &phone, "NEVER_EXPIRES", start + HOUR);
         rig.until(|r| input(r).contains("NEVER_EXPIRES")).await;
         std::fs::write(rig.fake.join("exit"), "").unwrap();
@@ -115,8 +114,7 @@ fn delegated_outcome_unknown_never_expires() {
         assert_eq!(settled(&rig, &task), unresolved);
         assert_eq!(stored_record(&rig, &task).status.resolved, None);
         // Its alert stays, with its reason.
-        let (alerts, more) = page_for(&mut rig, &phone, None);
-        assert!(!more);
+        let alerts = listed(&rig);
         assert_eq!(
             alerts
                 .iter()
@@ -148,7 +146,6 @@ fn at_its_deadline_it_stops_holding_with_its_detail() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let first = phone_task(&mut rig, &phone, "HOLDS_FIRST", start + HOUR);
         turn_journaled(&mut rig, &first, "HOLDS_FIRST").await;
         hold_host_work(&mut rig);
@@ -186,7 +183,7 @@ fn at_its_deadline_it_stops_holding_with_its_detail() {
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(!store.holds_unknown_outcome(rig.sid.as_str()).unwrap());
         assert_eq!(stored_record(&rig, &first).status.resolved, None);
-        let (alerts, _) = page_for(&mut rig, &phone, None);
+        let alerts = listed(&rig);
         assert_eq!(
             alerts
                 .iter()
@@ -234,7 +231,6 @@ fn a_reply_moves_a_message_task_to_awaiting_result() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let (publish, task) = phone_message(&rig, "MESSAGE_REPLY_MOVES", None);
         as_phone(&mut rig, &phone, &publish).unwrap();
         assert!(stored_record(&rig, &task).delegated.is_some());
@@ -242,14 +238,14 @@ fn a_reply_moves_a_message_task_to_awaiting_result() {
         turn_journaled(&mut rig, &task, "MESSAGE_REPLY_MOVES").await;
         hold_host_work(&mut rig);
         make_unknown(&rig, &task, details::WRITE_INTERRUPTED);
-        assert_eq!(page_for(&mut rig, &phone, None).0.len(), 1);
+        assert_eq!(listed(&rig).len(), 1);
         reply(&mut rig, &task, "MESSAGE_REPLY_TEXT", &[]).unwrap();
         assert_eq!(
             settled(&rig, &task),
             (WorkState::AwaitingResult, "reply submitted".into())
         );
         assert_eq!(stored_record(&rig, &task).status.result, None);
-        assert_eq!(page_for(&mut rig, &phone, None), (vec![], false));
+        assert!(listed(&rig).is_empty());
         for resolution in [failure("no"), done_with("no", 1)] {
             assert_eq!(
                 resolve_by(&mut rig, &phone, &task, &resolution).1,
@@ -279,12 +275,11 @@ fn a_reply_completes_it() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let task = phone_task(&mut rig, &phone, "REPLY_MOVES", start + HOUR);
         turn_journaled(&mut rig, &task, "REPLY_MOVES").await;
         hold_host_work(&mut rig);
         make_unknown(&rig, &task, details::WRITE_INTERRUPTED);
-        assert_eq!(page_for(&mut rig, &phone, None).0.len(), 1);
+        assert_eq!(listed(&rig).len(), 1);
         reply(&mut rig, &task, "REPLY_MOVES_TEXT", &[]).unwrap();
         assert_eq!(
             settled(&rig, &task),
@@ -305,7 +300,7 @@ fn a_reply_completes_it() {
             Some(hw::ContextSnapshot::naming_reply(&task, Some(&digest)))
         );
         assert_eq!(stored_record(&rig, &task).status.resolved, None);
-        assert_eq!(page_for(&mut rig, &phone, None), (vec![], false));
+        assert!(listed(&rig).is_empty());
         // No longer of unknown outcome: not resolvable.
         for resolution in [failure("no"), done_with("no", 1)] {
             assert_eq!(
@@ -336,7 +331,6 @@ fn a_reply_after_a_failed_resolution_is_stored_task_stays_failed() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let task = phone_task(&mut rig, &s.phone, "REPLY_AFTER", start + HOUR);
         turn_journaled(&mut rig, &task, "REPLY_AFTER").await;
         hold_host_work(&mut rig);
@@ -384,7 +378,6 @@ fn work_resolve_failed_and_done() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         for who in [&s.bot, &s.viewer] {
             assert_eq!(
@@ -449,7 +442,6 @@ fn an_identical_resolution_returns_the_recorded_status() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         let record_json = |rig: &LocalRig, task: &str| -> String {
             rig.bridge
@@ -499,7 +491,6 @@ fn another_resolution_is_request_id_reused() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         let reused = Err(HostWorkError {
             code: "request_id_reused",
@@ -534,8 +525,7 @@ fn another_resolution_is_request_id_reused() {
 }
 
 /// Host-work-v1 §11.2: `work_resolve` settles only a delegated sender's
-/// task of unknown outcome. A v1 task of unknown outcome (accepted with the
-/// hook off: no admission) is `forbidden` to its sender and to the owner,
+/// task of unknown outcome. A v1 task of unknown outcome (no admission) is `forbidden` to its sender and to the owner,
 /// and keeps v1: it expires at `expires_at` (the wall clock). A delegated
 /// task that isn't `outcome_unknown` (waiting, awaiting its result) is
 /// `forbidden`, as are a task the host doesn't have and `local`.
@@ -546,13 +536,10 @@ fn resolve_of_a_v1_task_is_forbidden() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         rig.bridge.start_view().gates = Gates::default();
-        // The phone's v1 task: accepted with the hook off.
-        rig.bridge.features = HostFeatures::default();
+        // The phone's v1 task.
         let v1 = phone_task(&mut rig, &s.phone, "V1_UNKNOWN", start + HOUR);
-        alerts_on(&mut rig);
-        assert_eq!(stored_record(&rig, &v1).delegated, None);
+        as_v1(&rig, &v1);
         make_unknown(&rig, &v1, "submission interrupted");
         // A delegated one, waiting; another awaiting its result.
         let waiting = phone_task(&mut rig, &s.phone, "DELEGATED_WAITING", start + HOUR);
@@ -624,7 +611,6 @@ fn failed_detail_kept_byte_for_byte() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         let long = format!(" {} ", "é".repeat(511));
         assert_eq!(long.len(), hw::MAX_DETAIL_BYTES);
@@ -665,70 +651,6 @@ fn failed_detail_kept_byte_for_byte() {
     });
 }
 
-/// Host-work-v1 §11.2 ("Compatibility"), ruling T17b: `resolved` is
-/// written only behind `host.delegated`. With the hook off, `work_resolve`
-/// is `busy` as before it existed, and nothing is resolved; with it on, a
-/// resolution's status carries `resolved`, and so does the task's
-/// `work_query`. Once the runtime runs without the hook again, the task's
-/// status reaches the wire without it (a reader that doesn't know the
-/// field drops the channel) while the store keeps it. `message_query`'s
-/// per-recipient progress never carries it.
-#[test]
-fn resolved_appears_only_behind_host_delegated() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
-        let tasks = phone_unknowns(&mut rig, &s, 1, start + HOUR);
-        let (publish, message_task) = phone_message(&rig, "RESOLVED_MESSAGE", None);
-        ask_req(&mut rig, &s.phone, &publish).unwrap();
-        make_unknown(&rig, &message_task, details::AGENT_EXITED);
-        let wire = |body: &ResultBody| serde_json::to_string(body).unwrap();
-        // The hook off: `busy`, nothing resolved.
-        rig.bridge.features = HostFeatures::default();
-        for task in [&tasks[0], &message_task] {
-            assert_eq!(
-                resolve_by(&mut rig, &s.phone, task, &failure("no")).1,
-                busy()
-            );
-            assert_eq!(settled(&rig, task).0, WorkState::OutcomeUnknown);
-        }
-        // On: resolved, and shown resolved.
-        alerts_on(&mut rig);
-        for task in [&tasks[0], &message_task] {
-            let (req, reply) = resolve_by(&mut rig, &s.phone, task, &failure("gave up"));
-            let resolved = resolved_status(&req, reply);
-            assert!(resolved.resolved.is_some());
-            let body = ask(&mut rig, &s.phone, Q::Query(task)).unwrap();
-            assert!(wire(&body).contains("\"resolved\":{"), "{}", wire(&body));
-        }
-        let progress = ask(&mut rig, &s.phone, Q::Message(&publish)).unwrap();
-        assert!(matches!(progress, ResultBody::Message { .. }));
-        assert!(!wire(&progress).contains("resolved"), "{}", wire(&progress));
-        // Off again (a restart without the hook): the store keeps it, the
-        // wire doesn't carry it.
-        rig.bridge.features = HostFeatures::default();
-        for task in [&tasks[0], &message_task] {
-            assert!(stored_record(&rig, task).status.resolved.is_some());
-            let body = ask(&mut rig, &s.phone, Q::Query(task)).unwrap();
-            assert!(!wire(&body).contains("resolved"), "{}", wire(&body));
-            let work = status(Ok(body));
-            assert_eq!(
-                (work.state, work.detail.as_str(), work.resolved),
-                (WorkState::Failed, "gave up", None)
-            );
-            assert_eq!(
-                resolve_by(&mut rig, &s.phone, task, &failure("gave up")).1,
-                busy()
-            );
-        }
-        let progress = ask(&mut rig, &s.phone, Q::Message(&publish)).unwrap();
-        assert!(!wire(&progress).contains("resolved"), "{}", wire(&progress));
-    });
-}
-
 /// Design I.4.6 ("Ending"), host-work-v1 §11.3: a resolution ends its
 /// task's alert in the transaction that resolves it: listed before, not
 /// after (its id an unknown cursor), the unresolved count down by one, its
@@ -744,9 +666,8 @@ fn resolving_ends_the_alert() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 64, start + HOUR);
-        let (alerts, _) = page_for(&mut rig, &s.phone, None);
+        let alerts = listed(&rig);
         let alert = alerts
             .iter()
             .find(|a| a.task_id == tasks[0])
@@ -770,8 +691,7 @@ fn resolving_ends_the_alert() {
         );
         assert_eq!(stored_record(&rig, &tasks[0]).status.resolved, None);
         assert!(
-            page_for(&mut rig, &s.phone, None)
-                .0
+            listed(&rig)
                 .iter()
                 .any(|a| a.alert_id == alert)
         );
@@ -787,14 +707,9 @@ fn resolving_ends_the_alert() {
             (63, BTreeMap::from([(PHONE.to_string(), 63)]))
         );
         assert!(
-            !page_for(&mut rig, &s.phone, None)
-                .0
+            !listed(&rig)
                 .iter()
                 .any(|a| a.alert_id == alert)
-        );
-        assert_eq!(
-            list_alerts(&mut rig, &s.phone, Some(&alert)).1,
-            unknown_alert()
         );
         let rows = alert_rows(&rig);
         let row = rows.iter().find(|r| r.2 == tasks[0]).unwrap();
@@ -891,7 +806,6 @@ fn a_reply_after_the_deadline_on_d_is_refused_and_the_task_stays_unresolved() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let task = unknown_in_its_turn(&mut rig, &phone, "LATE_REPLY", start + HOUR).await;
         let unresolved = (
             WorkState::OutcomeUnknown,
@@ -918,7 +832,7 @@ fn a_reply_after_the_deadline_on_d_is_refused_and_the_task_stays_unresolved() {
             serde_json::to_value(stored_record(&rig, &task)).unwrap(),
             before
         );
-        let (alerts, _) = page_for(&mut rig, &phone, None);
+        let alerts = listed(&rig);
         assert_eq!(
             alerts
                 .iter()
@@ -945,7 +859,6 @@ fn a_reply_after_the_deadline_on_d_is_refused_before_any_pass_marks_it() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let task = unknown_in_its_turn(&mut rig, &phone, "UNMARKED_REPLY", start + HOUR).await;
         os.pass(HOUR);
         assert!(!stored_record(&rig, &task).deadline_passed);
@@ -978,7 +891,6 @@ fn a_reply_publishing_past_the_deadline_on_d_is_refused_and_the_task_stays_unres
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        alerts_on(&mut rig);
         let task = unknown_in_its_turn(&mut rig, &phone, "PUBLISHING_REPLY", start + HOUR).await;
         // Stored before the deadline, publishing (as `atem message reply
         // --vault` stores one).
@@ -1041,7 +953,7 @@ fn a_reply_publishing_past_the_deadline_on_d_is_refused_and_the_task_stays_unres
         // the turn this rig still runs, a receipt no real unknown outcome
         // has; `reply_query` returns this row.)
         assert_eq!(stored.reply.text, "the reply");
-        let (alerts, _) = page_for(&mut rig, &phone, None);
+        let alerts = listed(&rig);
         assert_eq!(
             alerts
                 .iter()
@@ -1070,7 +982,6 @@ fn work_resolve_needs_current_authority_and_the_owner_resolves_a_revoked_senders
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         rig.bridge.start_view().gates = Gates::default();
         let template = bot_task(&mut rig, &s, "BOT_TEMPLATE", start + HOUR);
         let template = stored_record(&rig, &template);

@@ -8,7 +8,6 @@ use crate::runtime::delegated::SenderStanding;
 use crate::runtime::delegated::attempts::MAX_ATTEMPTS;
 use crate::runtime::delegated::start::Event;
 use crate::runtime::host_clock::os::{OsReading, Synced};
-use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::membership::r9log::{MAC, TestLog, auth};
 use crate::session_protocol::r9::envelope::{self, Event as Envelope9, Transport};
 use atem_client::connect::{Connector, Identity};
@@ -52,16 +51,24 @@ fn manual_clock(rig: &mut LocalRig, os: &ManualOs) {
     ));
 }
 
-/// The rig as a delegated host: `host.delegated` on, the phone pinned with
+/// [`manual_clock`] on a rig just made: the record its passes on the real
+/// clock wrote goes first.
+fn fresh_manual_clock(rig: &mut LocalRig, os: &ManualOs) {
+    let store = rig.bridge.work.store.as_ref().unwrap();
+    store.db.execute("DELETE FROM clock", []).unwrap();
+    rig.bridge.work.clock_due = Instant::now();
+    manual_clock(rig, os);
+}
+
+/// The rig as a delegated host: the phone pinned with
 /// route `rm`, the delegated clock on `os`, and with `gate` the host's own
 /// Station's gate open (as its feed sync and fetch make it, stood in for
 /// here; otherwise only the phone's own caught-up channel opens it). The
 /// phone's authority, and the list.
 fn delegated(rig: &mut LocalRig, root: &Path, os: &ManualOs, gate: bool) -> (Authority, TestLog) {
     // On before the list opens: its deferral is kept on disk then.
-    rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
     let (log, phone) = pin_phone_log(rig, root);
-    manual_clock(rig, os);
+    fresh_manual_clock(rig, os);
     // The control feeds load as at a runtime's first pass, before any
     // request: what a test sets in the view later stands for records
     // they committed.
@@ -360,8 +367,7 @@ fn one_senders_tasks_keep_their_order() {
 /// The rig's link up for r9 as a routed relay link would be (no Astation
 /// session on it), so the bridge's engine admits channels. Its Station
 /// tells no native mailbox ([`no_native_mailbox`]), as one that doesn't
-/// announce it does: natives' gate as before native mail (a native's
-/// caught-up channel opens it alone).
+/// announce it does: a native's caught-up channel opens its gate alone.
 fn r9_link_up(rig: &mut LocalRig) {
     rig.app.astation_routed = true;
     rig.app.astation_link_gen = 7;
@@ -378,10 +384,6 @@ fn r9_link_up(rig: &mut LocalRig) {
 /// none. Only the link's reader takes them (no feed is announced).
 fn station_tells_native(rig: &mut LocalRig, native: Option<(&str, u64)>) {
     use crate::session_protocol::r9::route::RouteContact;
-    // No Station link without the control feeds.
-    if rig.bridge.station.is_none() {
-        return;
-    }
     rig.app
         .astation_client
         .route_contact_for_test(RouteContact {
@@ -653,10 +655,7 @@ fn caught_up_on_astation(rig: &mut LocalRig, log: &TestLog) -> atem_client::conn
 
 /// The native mailbox's part as the bridge reads it now.
 fn native_part(rig: &LocalRig) -> super::delegated_mail_pass::NativePart {
-    rig.bridge
-        .native_mail_gate()
-        .expect("native mail runs")
-        .part
+    rig.bridge.native_mail_gate().part
 }
 
 /// The phone's task `task` waits `waiting for the Station's mailbox`,
@@ -850,16 +849,13 @@ fn a_store_heads_read_while_retired_never_counts_after_the_next_announcement() {
     });
 }
 
-/// The re-review's R4 (the review's M4): while `host.native_mail` runs the
-/// native part is never "off". The start view closes it until the bridge
-/// reads it (`refresh_start_view`), and the bridge reads it closed with no
-/// Station link object reading the native mailbox (before the first link
-/// sync, or one that doesn't read it): a native's task waits `waiting for
+/// The re-review's R4 (the review's M4): the start view closes the
+/// native part until the bridge reads it, and the bridge reads it closed
+/// with no Station link object (before the first link sync): a native's task waits `waiting for
 /// the Station's mailbox`, its Station's gate open, never attempted.
 #[test]
 fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
     use super::delegated_mail_pass::NativePart;
-    use crate::runtime::delegated::station::Station;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -894,17 +890,16 @@ fn before_any_link_sync_a_natives_task_waits_for_the_mailbox() {
             details::WAITING_FOR_THE_STATIONS_MAILBOX.to_string(),
         );
         // The start view's default.
+        rig.bridge
+            .start_view()
+            .gates
+            .set_native_mail(Default::default(), Default::default());
         assert_eq!(schedule(&mut rig), waiting, "closed by default");
-        // The bridge's reading with no Station link object, then with one
-        // that doesn't read the native mailbox.
+        // The bridge's reading with no Station link object.
         let closed = NativePart::Closed("the Station link isn't up yet".into());
         assert_eq!(native_part(&rig), closed);
         rig.bridge.publish_native_gate();
         assert_eq!(schedule(&mut rig), waiting, "no Station link object");
-        rig.bridge.station = Some(Station::new());
-        assert_eq!(native_part(&rig), closed);
-        rig.bridge.publish_native_gate();
-        assert_eq!(schedule(&mut rig), waiting, "a link reading none");
         assert!(attempts(&rig, &task).is_empty());
         assert!(!input(&rig).contains("BEFORE_ANY_LINK"));
     });
@@ -1030,107 +1025,6 @@ fn deadlines_use_the_delegated_clock() {
                 .now_d_ms
                 .is_some_and(|d| d >= expires_at)
         );
-    });
-}
-
-/// Step 4's Decision 10, ruling T18a: a task accepted while
-/// `host.delegated` was on, not started, after a restart without the hook
-/// stays `blocked`, `host.delegated is off`, never dispatched and not
-/// holding its session (a local task runs), and expires at its deadline on
-/// the delegated clock, which the bridge builds because the store holds a
-/// delegated task.
-#[test]
-fn hook_off_after_acceptance_blocks_and_expires_on_the_delegated_clock() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        // Accepted with the hook on, before any pass dispatched it.
-        let task = enqueue(&mut rig, &phone, "HOOK_OFF_PROMPT");
-        // The hook is gone (the runtime restarted without it): the store
-        // holds a delegated task, so the delegated clock is built anyway.
-        rig.bridge.features = HostFeatures::default();
-        rig.bridge.work.clock = None;
-        rig.bridge.work.clock_checked = false;
-        rig.bridge.ensure_clock();
-        assert!(
-            rig.bridge.work.clock.is_some(),
-            "built for the delegated task"
-        );
-        manual_clock(&mut rig, &os);
-        rig.until(|r| stored_record(r, &task).status.detail == details::HOST_DELEGATED_IS_OFF)
-            .await;
-        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Blocked);
-        local_task_runs(&mut rig, "LOCAL_WITH_THE_HOOK_OFF").await;
-        assert!(attempts(&rig, &task).is_empty());
-        assert!(!input(&rig).contains("HOOK_OFF_PROMPT"));
-        // Its deadline, on `D`.
-        let deadline = stored_record(&rig, &task).task.expires_at;
-        let wall = os.0.lock().unwrap().wall_ms;
-        os.pass(deadline - wall);
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Expired)
-            .await;
-        assert_eq!(
-            stored_record(&rig, &task).status.detail,
-            "expired before submission"
-        );
-        assert!(attempts(&rig, &task).is_empty());
-    });
-}
-
-/// #227 review I2 (the owner's decision, 2026-12-06): opted out with a
-/// control state kept, the host runs the control feeds only (`controls`
-/// without `delegated`). A task accepted while it was opted in, not
-/// started, follows the agreed rule for `host.delegated` turned off
-/// (host-work-v1 §11.6 "Details"): `blocked`, `host.delegated is off`,
-/// never dispatched, holding no session, expired at its deadline on `D`.
-/// A new task of the same native member is v1 (no admission record).
-#[test]
-fn opted_out_with_a_control_state_kept_old_tasks_expire_and_new_ones_are_v1() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let task = enqueue(&mut rig, &phone, "KEPT_PROMPT");
-        assert!(stored_record(&rig, &task).delegated.is_some());
-        assert_eq!(rig.bridge.host_senders_status(), None, "opted in");
-        // Started again opted out, the store keeping a control state.
-        rig.bridge.features = HostFeatures {
-            controls: true,
-            ..HostFeatures::default()
-        };
-        let kept = |rig: &LocalRig, tasks: &str| {
-            let line = rig.bridge.host_senders_status().unwrap();
-            let ends = if tasks.starts_with("0 ") {
-                ""
-            } else {
-                "; the delegated tasks finished, expired or resolved (`atem task list --unknown`, `atem task resolve`)"
-            };
-            assert_eq!(
-                line,
-                format!(
-                    "disabled; kept: control-feed enforcement for 0 revoked/held services (its stored control state still to be read in full), {tasks} finishing, until the stored control state read in full and its records applied{ends}; host work v1 from the first start that keeps nothing"
-                )
-            );
-        };
-        kept(&rig, "1 delegated task");
-        rig.until(|r| stored_record(r, &task).status.detail == details::HOST_DELEGATED_IS_OFF)
-            .await;
-        assert_eq!(stored_record(&rig, &task).status.state, WorkState::Blocked);
-        local_task_runs(&mut rig, "LOCAL_AFTER_OPT_OUT").await;
-        assert!(attempts(&rig, &task).is_empty());
-        assert!(!input(&rig).contains("KEPT_PROMPT"));
-        // (Its sender offline, a v1 task waits for it, holding the session:
-        // after the local task.)
-        let v1 = enqueue(&mut rig, &phone, "V1_AFTER_OPT_OUT");
-        assert_eq!(stored_record(&rig, &v1).delegated, None, "a v1 task");
-        let deadline = stored_record(&rig, &task).task.expires_at;
-        let wall = os.0.lock().unwrap().wall_ms;
-        os.pass(deadline - wall);
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::Expired)
-            .await;
-        assert!(attempts(&rig, &task).is_empty());
-        kept(&rig, "0 delegated tasks");
     });
 }
 
@@ -1347,23 +1241,6 @@ fn a_journal_halted_in_the_pass_makes_no_attempt() {
             (WorkState::Blocked, details::JOURNAL_HALTED)
         );
         assert!(attempts(&rig, &task).is_empty());
-    });
-}
-
-/// Task 19 review M1: with the hook off the start view is left alone (no
-/// publisher on the device list, no list, routes or gates copied into it),
-/// so the pass does no work main doesn't.
-#[test]
-fn the_start_view_is_left_alone_with_the_hook_off() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let (_, _phone) = pin_phone(&mut rig, root);
-        passes(&mut rig, 3);
-        assert!(!rig.bridge.membership.as_ref().unwrap().has_publisher());
-        let view = rig.bridge.start_view();
-        assert!(view.list.is_none());
-        assert!(view.config.routes.is_empty());
-        assert_eq!(view.now_d_ms, None);
     });
 }
 

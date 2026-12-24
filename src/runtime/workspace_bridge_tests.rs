@@ -50,6 +50,13 @@ fn ws_configure(rig: &mut LocalRig, extra: &[&str], routes: &str) {
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     rig.bridge.work.config = Config::load(&rig.root).unwrap();
+    // The control state read, no feed covering a service: its work is v1.
+    rig.bridge.work.controls = Some(Box::new(crate::runtime::delegated::NoFeeds));
+    // And the host's own Station's gate open: a native's launch spawns.
+    rig.bridge
+        .start_view()
+        .gates
+        .open_own_station("https://station-dev.agora.build");
 }
 
 /// `a`'s `host_launch` of profile `p` in `workspace`: its request id and
@@ -1448,6 +1455,8 @@ fn ws_a_project_that_cannot_be_read_is_never_guessed() {
         let phone = ws_phone();
         let (_, out) = ws_launch(&mut rig, &phone, ws_at(root, "broken"));
         assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        // The start view with the clock's `D`, as a pass reads it.
+        idle(&mut rig, 300).await;
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].workspace.project, None);

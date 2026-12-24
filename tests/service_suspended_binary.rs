@@ -507,7 +507,7 @@ fn names(ack: &ControlAck, record_id: &str) -> bool {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
     let rig = Rig::start(true);

@@ -1182,7 +1182,7 @@ fn the_fake_mailbox_charges_the_wire_bytes_and_limits_the_account() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn reads_its_mailbox_to_the_head_on_relay_and_routed_links() {
     for via in [Via::Relay, Via::Routed] {
@@ -1327,7 +1327,7 @@ impl Rig {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart() {
     use std::os::unix::process::ExitStatusExt;
@@ -1411,7 +1411,7 @@ fn a_kill_between_commit_and_done_sends_the_owed_done_once_after_restart() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads() {
     let rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1471,7 +1471,7 @@ fn a_reset_with_a_new_mailbox_id_rereads_from_0_and_marks_done_only_what_it_read
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_reads() {
     let rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1533,7 +1533,7 @@ fn a_reset_under_the_same_mailbox_id_rereads_from_0_and_marks_done_only_what_it_
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn lost_done_results_send_the_done_again_and_a_late_page_is_drained() {
     let rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1599,7 +1599,7 @@ fn lost_done_results_send_the_done_again_and_a_late_page_is_drained() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances() {
     let mut rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1657,7 +1657,7 @@ fn a_waiting_object_is_kept_not_done_and_decided_once_the_device_list_advances()
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn an_object_over_the_pending_limits_is_marked_done() {
     let mut rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1700,7 +1700,7 @@ fn an_object_over_the_pending_limits_is_marked_done() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
     let rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1757,7 +1757,7 @@ fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     const ROOM: &str = "a mailbox object waits on the Station for room in this host's inbox";
@@ -1823,7 +1823,7 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
     let rig = Rig::start(Via::Relay, Hook::Senders);
@@ -1971,7 +1971,7 @@ fn end_reverify(rig: &Rig, mut cli: support::Frontend, link: u64) {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_the_new_identity() {
     let mut rig = Rig::start(Via::Relay, Hook::Senders);
@@ -2068,7 +2068,7 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn without_host_senders_heads_mailbox_is_refused_and_no_mailbox_table_is_made() {
     use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
@@ -2182,7 +2182,7 @@ fn with_the_hook_off_the_host_reads_no_mailbox() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     let rig = Rig::admitting("");
@@ -2253,7 +2253,7 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
     let mut rig = Rig::admitting("");
@@ -2299,7 +2299,7 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
     let mut rig = Rig::admitting_two();
@@ -2349,7 +2349,7 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_admission_applies_nothing_twice() {
     use std::os::unix::process::ExitStatusExt;
@@ -2407,7 +2407,7 @@ fn a_kill_after_admission_applies_nothing_twice() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_request_signed_before_a_readmit_is_refused() {
     use atem_client::membership::{host_sender_readmit, host_sender_revoke};
@@ -2458,7 +2458,7 @@ fn a_request_signed_before_a_readmit_is_refused() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
     use atem_client::membership::host_sender_revoke;
@@ -2512,7 +2512,7 @@ fn a_withheld_revoke_carried_by_a_native_cancels_and_refuses() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
     use atem_client::control::{AckResult, ApplicationResult, EffectKind};
@@ -2599,7 +2599,7 @@ fn a_host_sender_revoke_reaches_the_station_as_an_entry_result() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn without_host_senders_a_revoke_entry_is_no_acknowledgment() {
     use atem_client::control::AckResult;
@@ -2649,7 +2649,7 @@ fn without_host_senders_a_revoke_entry_is_no_acknowledgment() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
     use support::delegated::{Dev, HostIds, HostRig, escs, in_turn, wait_stored};
@@ -2788,7 +2788,7 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     use support::delegated::{Dev, HostIds, complete_turn, in_turn, stored};
@@ -2920,7 +2920,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     let rig = Rig::admitting("");
@@ -2970,7 +2970,7 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn per_workflow_bounds_a_host_senders_messages() {
     let rig = Rig::admitting("[collab]\nper_workflow = 1\n");
@@ -3128,7 +3128,7 @@ fn delivery_id(message: &str, task: &str) -> String {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_goes_back_to_its_host_sender_once_stored() {
     use atem_client::host_mail::{ExpectedResult, HostRef, ResultVerdict};
@@ -3208,7 +3208,7 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_another_host_is_delivered_and_shown() {
     let rig = Rig::sending();
@@ -3249,7 +3249,7 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
     use atem_client::membership::host_sender_revoke;
@@ -3300,7 +3300,7 @@ fn a_reply_from_a_host_revoked_meanwhile_is_kept_as_data() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_narrowing_and_its_restore_read_together_fail_the_queued_task() {
     use atem_client::membership::project_set;

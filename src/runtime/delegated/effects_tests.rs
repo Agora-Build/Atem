@@ -961,43 +961,6 @@ fn a_new_identity_drops_what_the_old_stores_records_asked() {
     });
 }
 
-/// Hook off = main (step 4's Decision 10): with `host.delegated` off, no
-/// service request is refused for its control standing (one the start
-/// view says is revoked included: nothing reads it), and a pass carries
-/// out nothing of the records' (no feeds, no followups, no revoked
-/// services in the r9 engine).
-#[test]
-fn the_hook_off_refuses_and_carries_out_nothing() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.features = HostFeatures::default();
-        rig.bridge.start_view().standings.insert(
-            BOT.into(),
-            SenderStanding {
-                revoked: Some("rec-1".into()),
-                ..SenderStanding::default()
-            },
-        );
-        let bot = s.bot.clone();
-        let profiles = hw::Request::Profiles {
-            v: 1,
-            id: uuid::Uuid::new_v4().to_string(),
-            host: rig.bridge.work_host(),
-        };
-        let reply = ask_req(&mut rig, &bot, &profiles);
-        assert!(
-            matches!(reply, Ok(ResultBody::Profiles { .. })),
-            "{reply:?}"
-        );
-        passes(&mut rig, 2);
-        assert!(rig.bridge.work.followups.is_empty());
-        assert!(rig.bridge.r9.revoked_services().is_empty());
-    });
-}
-
 /// PR 11 setup review note 4 (design I.3.3's "awaiting_result,
 /// outcome_unknown" column): a revoke with `interrupt_running` leaves the
 /// bot's task awaiting its result (its reply's context still publishing
@@ -1163,11 +1126,11 @@ fn every_services_hello_is_busy_while_the_control_state_is_unchecked() {
 /// A receipt-database fault fails closed for services too (host-work-v1
 /// §11.1): with it, no control page applies until `atem runtime restart`,
 /// so the committed standings may be stale (a revoke stored at the Station
-/// meanwhile never reaches them). With the hook on, the control state is
+/// meanwhile never reaches them). The control state is
 /// unchecked then: the bot's live attachment is closed through the §H
 /// fence after `busy`, `revocations not yet checked`, and its `hello` is
 /// refused so, never kept on those standings. Natives are admitted
-/// throughout. With the hook off, nothing is refused for it (as on main).
+/// throughout.
 #[test]
 fn a_receipt_database_fault_leaves_every_service_unchecked() {
     local_test(async |root| {
@@ -1211,11 +1174,6 @@ fn a_receipt_database_fault_leaves_every_service_unchecked() {
             ),
             "{line}"
         );
-        // The hook off (as on main): nothing is refused for the fault.
-        rig.bridge.features = HostFeatures::default();
-        passes(&mut rig, 1);
-        assert!(!rig.bridge.r9.services_unchecked());
-        service_hello(&mut rig, &s.log, "bot-3", "svc-bot").unwrap();
     });
 }
 
@@ -1352,37 +1310,6 @@ fn a_revoke_fences_a_live_service_once() {
         passes(&mut rig, 3);
         assert!(!attached(&rig, BOT));
         assert_eq!(rig.bridge.host.control_gen(BOT), before + 1);
-    });
-}
-
-/// Review m2 (ruling T35c): with `host.delegated` off the r9 engine refuses
-/// no service's `hello` for the control state, delegated rows in the store
-/// or not (their feeds still load: hook off = main for session-v1): the
-/// revoked bot is admitted, and so is it while the state doesn't read.
-#[test]
-fn with_the_hook_off_no_services_hello_is_refused_for_the_control_state() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = fed_bot(&mut rig, root, &os, start);
-        let task = bot_task(&mut rig, &s, "HOOK_OFF_ROW", start + HOUR);
-        assert!(stored_record(&rig, &task).delegated.is_some());
-        feed(&mut rig, &s.log, &[&bot_record(&s.log, revoke(false), 2)]);
-        // The hook removed: a restart's fresh engine, the feeds loaded again
-        // for the delegated rows.
-        rig.bridge.features = HostFeatures::default();
-        rig.bridge
-            .r9
-            .set_revoked_services(std::collections::HashSet::new());
-        rig.bridge.work.feeds = Feeds::Unloaded;
-        r9_link_up(&mut rig);
-        passes(&mut rig, 2);
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        service_hello(&mut rig, &s.log, "bot-1", "svc-bot").unwrap();
-        damage(&mut rig);
-        passes(&mut rig, 2);
-        service_hello(&mut rig, &s.log, "bot-2", "svc-bot").unwrap();
     });
 }
 
@@ -2200,36 +2127,6 @@ fn a_revokes_ack_goes_after_its_fence() {
     });
 }
 
-/// Ruling T35d, B (hook off = main): with `host.delegated` off a store
-/// gets no control table and no unread mark, a pass and a new identity's
-/// store included.
-#[test]
-fn with_the_hook_off_a_store_gets_no_control_table() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let (_phone, _log) = pin_phone_log(&mut rig, root);
-        passes(&mut rig, 2);
-        let tables = |rig: &LocalRig| -> Vec<String> {
-            let db = &rig.bridge.work.store.as_ref().unwrap().db;
-            let mut q = db
-                .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'control%'")
-                .unwrap();
-            q.query_map([], |r| r.get(0))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        assert!(tables(&rig).is_empty(), "{:?}", tables(&rig));
-        let other = HostTarget {
-            account_id: "acct".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 9,
-        };
-        assert!(rig.bridge.work_store_ready(&other));
-        assert!(tables(&rig).is_empty(), "{:?}", tables(&rig));
-    });
-}
-
 /// Ruling T35d (re-review out-of-scope note 1): `atem status`'s `Control
 /// feeds:` line says why services are refused, with the way out: a store
 /// never read, a control state that doesn't read.
@@ -2271,160 +2168,14 @@ fn atem_status_says_why_services_are_refused() {
     });
 }
 
-/// Ruling T35f, m2 (hook off = main): with `host.delegated` off (the hook
-/// removed with delegated tasks left, so the feeds still load) a damaged
-/// control state's status line says nothing of services, which are refused
-/// nothing for it then; with it on, the line says they are.
+/// Re-review out-of-scope note 2: a bridge starts refusing every service's
+/// `hello`, before any pass (fail closed from the start).
 #[test]
-fn with_the_hook_off_the_damaged_line_says_nothing_of_services() {
+fn a_bridge_starts_refusing_services() {
     local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let _s = fed_bot(&mut rig, root, &os, start);
-        damage(&mut rig);
-        let line = rig.bridge.feeds_status().unwrap_or_default();
-        assert!(line.contains("services are refused"), "{line}");
-        rig.bridge.features = HostFeatures::default();
-        let line = rig.bridge.feeds_status().unwrap_or_default();
-        assert!(
-            line.starts_with("the stored control state doesn't read"),
-            "{line}"
-        );
-        assert!(!line.contains("services"), "{line}");
-    });
-}
-
-/// Re-review out-of-scope note 2: a bridge opened with `host.delegated` on
-/// starts refusing every service's `hello`, before any pass (fail closed
-/// from the start); with it off it doesn't.
-#[test]
-fn a_bridge_opened_with_the_hook_starts_refusing_services() {
-    local_test(async |root| {
-        let on = HostBridge::open_with_features(
-            &root.join("on/runtime/journal"),
-            None,
-            Clock::default(),
-            HostFeatures::parse("host.delegated").unwrap(),
-        )
-        .unwrap();
-        assert!(on.r9.services_unchecked());
-        let off = HostBridge::open_with_features(
-            &root.join("off/runtime/journal"),
-            None,
-            Clock::default(),
-            HostFeatures::default(),
-        )
-        .unwrap();
-        assert!(!off.r9.services_unchecked());
-    });
-}
-
-/// #227 review I1, in the bridge: a profile that never opted in, agent
-/// hosting on, whose store can't be read at the start: every service's
-/// `hello` is refused from the start (fail closed: the store may keep a
-/// revocation) and stays so while the store doesn't open, the store left as
-/// it was; nothing delegated is admitted or advertised (no
-/// `host.delegated`). The same profile with a hot journal in its store
-/// instead: rolled back at the start, nothing turned on, the store opened
-/// for hosting with no control table and no service refused.
-#[test]
-fn a_never_opted_in_profile_refuses_services_only_for_a_store_it_cant_read() {
-    use std::os::unix::fs::PermissionsExt;
-    local_test(async |root| {
-        let toml = root.join("runtime.toml");
-        std::fs::write(&toml, rig_toml_head(root)).unwrap();
-        std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let state = root.join("runtime");
-        crate::runtime::worker::private_dir(&state).unwrap();
-        let store = state.join("host-work.sqlite");
-        let garbage = vec![0xA5u8; 8192];
-        std::fs::write(&store, &garbage).unwrap();
-        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let open = |features| {
-            let mut bridge = HostBridge::open_with_features(
-                &state.join("journal"),
-                None,
-                Clock::default(),
-                features,
-            )
-            .unwrap();
-            bridge.work.available = true;
-            bridge.work.refresh = Instant::now();
-            bridge
-        };
-        let delegated = |bridge: &HostBridge| {
-            bridge
-                .r9
-                .advertised_features()
-                .iter()
-                .any(|f| f == hw::DELEGATED_FEATURE)
-        };
-        let (features, mode) = crate::runtime::host_work::startup(root);
-        assert!(features.controls && !features.delegated);
-        let crate::runtime::host_work::HostMode::ControlsOnly(Err(why)) = mode.clone() else {
-            panic!("{mode:?}");
-        };
-        let mut bridge = open(features);
-        bridge.set_start_mode(Some(mode));
-        assert!(bridge.r9.services_unchecked(), "refused from the start");
-        // Review M6: `Host senders:` keeps the start's reason, and tells a
-        // store not open yet from one that can't be opened.
-        assert_eq!(
-            bridge.host_senders_status().unwrap(),
-            format!(
-                "disabled; kept: control-feed enforcement; {} isn't open yet (it couldn't be read at the start: {why})",
-                store.display()
-            )
-        );
-        bridge.work_config();
-        assert!(matches!(
-            bridge.work.kept,
-            Some(super::KeptControls::Unreadable)
-        ));
-        assert!(bridge.controls_unchecked());
-        assert_eq!(
-            bridge.host_senders_status().unwrap(),
-            format!(
-                "disabled; kept: control-feed enforcement, services refused (busy) while {} can't be read ({why}); restore it from a backup, then run `atem runtime restart` (moving it aside loses its records and the evidence they hold)",
-                store.display()
-            )
-        );
-        assert!(!delegated(&bridge));
-        assert_eq!(std::fs::read(&store).unwrap(), garbage, "left as it was");
-        drop(bridge);
-
-        std::fs::remove_file(&store).unwrap();
-        crate::runtime::host_work::hot_journal_store(&state);
-        let (features, _) = crate::runtime::host_work::startup(root);
-        assert_eq!(features, HostFeatures::default());
-        let mut bridge = open(features);
-        assert!(!bridge.r9.services_unchecked());
-        bridge.work_config();
-        assert!(bridge.hosting_enabled());
-        assert!(
-            bridge
-                .r9
-                .advertised_features()
-                .iter()
-                .any(|f| f == hw::WORK_FEATURE),
-            "hosting runs"
-        );
-        assert!(!delegated(&bridge));
-        assert!(!bridge.controls_unchecked());
-        let tables: i64 = bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 0, "no control table");
+        let bridge =
+            HostBridge::open(&root.join("on/runtime/journal"), None, Clock::default()).unwrap();
+        assert!(bridge.r9.services_unchecked());
     });
 }
 

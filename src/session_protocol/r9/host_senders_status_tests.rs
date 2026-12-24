@@ -42,11 +42,9 @@ fn host_senders_status_is_a_correlated_native_manager_read() {
     rig.send_frame("ch-mac", &current);
     assert!(matches!(
         &rig.events("ch-mac")[..],
-        [CEvent::HostSendersStatus(result)] if result.re == id && result.state == State::Disabled
+        [CEvent::HostSendersStatus(result)] if result.re == id && result.state == State::Paused
     ));
 
-    rig.engine.set_delegated_features(true, false);
-    rig.engine.set_senders_feature(true);
     for (hosting, expected) in [(false, State::Paused), (true, State::Enabled)] {
         rig.engine.enable_host_work(hosting);
         let (id, request) = rig.attached("ch-mac").host_senders_status(mono).unwrap();

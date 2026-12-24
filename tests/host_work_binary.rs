@@ -4757,7 +4757,7 @@ fn a_reply_is_redacted_before_it_is_stored_and_read() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_HOST_FEATURES hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
 )]
 fn atem_status_names_the_clock_fix_on_the_hooks_readings() {
     const FIX: &str = "Clock:          host clock ahead of its record; enable time synchronization (chrony with rtcsync, or systemd-timesyncd)";

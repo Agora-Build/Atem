@@ -962,10 +962,9 @@ impl HostBridge {
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
         let wanted = self.work.config.enabled || exists || self.custody_runs();
-        // Wanted for custody alone: a store that couldn't be opened is
-        // tried again only after a minute (row 7's review, M3).
-        let custody_only = !self.work.config.enabled && !exists;
-        let held_back = custody_only
+        // With hosting off, a store that couldn't be opened is tried again
+        // only after a minute (row 7's review, M3).
+        let held_back = !self.work.config.enabled
             && self
                 .work
                 .custody_store
@@ -1000,7 +999,7 @@ impl HostBridge {
                     }
                     if self.work.config.enabled {
                         self.work_fail();
-                    } else if custody_only {
+                    } else {
                         // Said once per reason, then tried again after a
                         // minute: the delegated clock custody dates its
                         // copies on waits for it.
@@ -4970,26 +4969,6 @@ principals = ["local"]
         });
     }
 
-    /// Without `host.delegated` and without a delegated task in the store
-    /// the bridge builds no delegated clock (as main): the passes and an
-    /// orderly stop write no clock row, and the status reports none.
-    #[test]
-    fn a_bridge_without_a_host_clock_writes_no_clock_row_and_reports_no_status() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            assert!(rig.bridge.work.clock.is_none());
-            rig.bridge.work.clock_due = Instant::now();
-            one_pass(&mut rig);
-            std::thread::sleep(Duration::from_millis(5));
-            rig.bridge.work.clock_due = Instant::now();
-            one_pass(&mut rig);
-            rig.bridge.close_cleanly();
-            assert!(rig.bridge.work.clock.is_none());
-            assert_eq!(stored_clock(&rig), None);
-            assert_eq!(rig.bridge.clock_status(), None);
-        });
-    }
-
     #[test]
     fn a_local_task_dispatches_as_a_prompt_with_a_receipt() {
         local_test(async |root| {
@@ -5962,46 +5941,15 @@ principals = ["local"]
         ]
     }
 
-    /// The delegated ops of step 3 never reach the bridge (the channel
-    /// refuses an op of a feature the host doesn't advertise). One that did
-    /// is refused `busy`, never half-served: `work_interrupt`,
-    /// `work_resolve` and `alert_list`.
-    #[test]
-    fn delegated_ops_that_reach_the_bridge_are_busy() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let local = rig.bridge.local_attachment().to_string();
-            let host = rig.bridge.work_host();
-            for request in &delegated_requests(&host) {
-                assert_eq!(
-                    rig.bridge.work_request(
-                        &local,
-                        request,
-                        &mut Cx {
-                            client: &rig.app.astation_client,
-                            sessions: &mut rig.sessions,
-                        },
-                    ),
-                    Err("busy".into()),
-                    "{request:?}"
-                );
-            }
-        });
-    }
-
-    /// With the hook on (step 4, Decision 10) the bridge hands
-    /// `host.delegated`'s ops to their handlers, after the checks every
+    /// The bridge hands `host.delegated`'s ops to their handlers, after the checks every
     /// request has (the host triple, the caller's authority):
     /// `work_interrupt` (Task 27) and `work_resolve` answer a delegated
     /// task's sender or owner only, so `local` is `forbidden` (their own
     /// tests are in `delegated/work_interrupt_tests.rs` and
-    /// `delegated/resolve_tests.rs`). `alert_list` needs `host.alerts`, and
-    /// then answers native members holding `control` only: `local` is
-    /// `forbidden` (the alerts' own tests are in
-    /// `delegated/alerts_tests.rs`).
+    /// `delegated/resolve_tests.rs`). `alert_list`, of a feature no welcome
+    /// lists, is `busy`.
     #[test]
-    fn delegated_ops_with_the_hook_are_handed_to_delegated() {
-        use crate::runtime::test_hooks::HostFeatures;
+    fn delegated_ops_are_handed_to_delegated() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let local = rig.bridge.local_attachment().to_string();
@@ -6016,19 +5964,10 @@ principals = ["local"]
                     },
                 )
             };
-            let busy = |detail| {
-                Err(crate::session_protocol::r9::HostWorkError {
-                    code: "busy",
-                    detail,
-                })
-            };
             let [interrupt, resolve, alerts] = delegated_requests(&host);
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
             assert_eq!(ask(&mut rig, &interrupt), Err("forbidden".into()), "local");
             assert_eq!(ask(&mut rig, &resolve), Err("forbidden".into()), "local");
-            assert_eq!(ask(&mut rig, &alerts), busy(None), "host.alerts is off");
-            rig.bridge.features = HostFeatures::parse("host.delegated,host.alerts").unwrap();
-            assert_eq!(ask(&mut rig, &alerts), Err("forbidden".into()), "local");
+            assert_eq!(ask(&mut rig, &alerts), Err("busy".into()));
             // The checks every request has come first.
             let mut other = host.clone();
             other.host_trust_gen += 1;
@@ -6169,6 +6108,15 @@ principals = ["local"]
         )
     }
 
+    /// The task `id` as a v1 sender's record is (a browser grant's, say):
+    /// with no admission.
+    fn as_v1(rig: &LocalRig, id: &str) {
+        let mut record = stored_record(rig, id);
+        record.delegated = None;
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        store.save_work(&record).unwrap();
+    }
+
     fn enqueued(req: &hw::Request) -> String {
         match req {
             hw::Request::Enqueue { task, .. } => task.task_id.clone(),
@@ -6176,29 +6124,23 @@ principals = ["local"]
         }
     }
 
-    /// Design I.4.1, Decision 13: a native member's `work_enqueue` with
-    /// `host.delegated` on stores its admission record with the task,
+    /// Design I.4.1, Decision 13: a native member's `work_enqueue`
+    /// stores its admission record with the task,
     /// durable before the reply (another connection reads it then): the
     /// sender, its key, the route and revision, the target, the ops and
     /// scope it held, no grant expiry (a native's authority doesn't
     /// expire) and the device list's seq. The reply is `work`, `queued`.
-    /// Without the hook the same sender's task has none. With no gate open
+    /// With no gate open
     /// (no feeds, no channel of the phone's) the task waits `blocked`,
     /// `revocations not yet checked`, never sent on the v1 path, and its
     /// admission doesn't change.
     #[test]
     fn admission_record_freezes_route_target_grant_and_list_seq() {
         use crate::runtime::delegated::{Admission, DelegatedSender, details};
-        use crate::runtime::test_hooks::HostFeatures;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (seq, phone) = pin_phone(&mut rig, root);
 
-            let v1 = phone_enqueue(&rig, "V1_TASK_PROMPT");
-            as_phone(&mut rig, &phone, &v1).unwrap();
-            assert_eq!(stored_record(&rig, &enqueued(&v1)).delegated, None);
-
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
             let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
             let task_id = enqueued(&req);
             let reply = as_phone(&mut rig, &phone, &req).unwrap();
@@ -6265,20 +6207,19 @@ principals = ["local"]
         });
     }
 
-    /// Design I.6.4: behind `host.delegated` a task's `receipt_id` is its
+    /// Design I.6.4: a delegated task's `receipt_id` is its
     /// current attempt's id: the id fixed at enqueue until its first
     /// attempt, then the latest attempt's, ended or not. A v1 task has no
     /// attempts.
     #[test]
     fn work_query_shows_the_current_attempt_id() {
         use crate::runtime::delegated::attempts::AttemptEnd;
-        use crate::runtime::test_hooks::HostFeatures;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (_, phone) = pin_phone(&mut rig, root);
             let v1 = phone_enqueue(&rig, "V1_TASK_PROMPT");
             as_phone(&mut rig, &phone, &v1).unwrap();
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
+            as_v1(&rig, &enqueued(&v1));
             let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
             let task_id = enqueued(&req);
             let ResultBody::Work { work } = as_phone(&mut rig, &phone, &req).unwrap() else {
@@ -8506,6 +8447,8 @@ principals = ["browser:b"]
             .unwrap();
             bridge.work.config = config;
             bridge.work.store = Some(Store::open(&state).unwrap());
+            // The session journal's recovery, which a tick runs.
+            bridge.recovered = true;
             for _ in 0..3 {
                 bridge.work.scheduled = Instant::now();
                 bridge.work_pass(&mut cx);
