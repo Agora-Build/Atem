@@ -139,6 +139,17 @@ pub enum AtemError {
     /// reason. A new variant: an app that switches over `AtemError`
     /// exhaustively needs a source change.
     Keys { code: String, detail: String },
+    /// A field sealed under the account key doesn't seal or open
+    /// (`field_seal`): `code` the core's (`malformed`, `unavailable_kid`,
+    /// `invalid`, `too_short`, `auth_failed`; a seal's `bad_kid`,
+    /// `seal_failed`; `project_repos_open`'s `too_long`), or `bad_key` for a key that isn't 32 bytes. A new
+    /// variant: an exhaustive switch needs a source change.
+    Field { code: String, detail: String },
+    /// A project's repos document refused (`project_repos`): `code` the
+    /// step's (`digest_mismatch`, `malformed`, `unsupported_version`,
+    /// `wrong_project`), `detail` the reason in the vectors' words. A new
+    /// variant: an exhaustive switch needs a source change.
+    Repos { code: String, detail: String },
 }
 
 impl AtemError {
@@ -156,7 +167,9 @@ impl AtemError {
             | AtemError::Report { code, .. }
             | AtemError::Credential { code, .. }
             | AtemError::Custody { code, .. }
-            | AtemError::Keys { code, .. } => code.clone(),
+            | AtemError::Keys { code, .. }
+            | AtemError::Field { code, .. }
+            | AtemError::Repos { code, .. } => code.clone(),
             AtemError::BadWelcome { .. } => "bad_welcome".into(),
             AtemError::Request { .. } => "request".into(),
             AtemError::State { .. } => "state".into(),
@@ -210,7 +223,9 @@ impl std::fmt::Display for AtemError {
             | AtemError::Report { code, detail }
             | AtemError::Credential { code, detail }
             | AtemError::Custody { code, detail, .. }
-            | AtemError::Keys { code, detail } => write!(f, "{code}: {detail}"),
+            | AtemError::Keys { code, detail }
+            | AtemError::Field { code, detail }
+            | AtemError::Repos { code, detail } => write!(f, "{code}: {detail}"),
             AtemError::Membership { detail, index, .. } => match index {
                 Some(i) => write!(f, "membership_invalid at {i}: {detail}"),
                 None => write!(f, "membership_invalid: {detail}"),

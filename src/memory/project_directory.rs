@@ -104,7 +104,7 @@ fn plain_text(text: &str) -> bool {
 }
 
 /// A project key an entry may hold, in one of the two forms Atem makes
-/// (`atem_client::project`): a remote's `<host>/<path>`, lowercase, with no
+/// (`atem_client::project`): a remote's `<host>/<path>`, ASCII lowercase, with no
 /// white space and every segment non-empty plain text; or `local:<folder>`,
 /// the folder name plain text with no `/` or surrounding white space. At most
 /// [`MAX_NAME_BYTES`] bytes.
@@ -116,7 +116,7 @@ pub fn valid_name(name: &str) -> bool {
         return folder.trim() == folder && !folder.contains('/') && plain_text(folder);
     }
     name.contains('/')
-        && name == name.to_lowercase()
+        && !name.bytes().any(|b| b.is_ascii_uppercase())
         && !name.chars().any(char::is_whitespace)
         && name
             .split('/')
