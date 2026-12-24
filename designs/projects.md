@@ -33,6 +33,11 @@ credential keys, lookup and what a removed host deletes are
   format, encodings and limits (R9.1, R9.2), the other twelve actions (R9.2,
   R9.5), storage and carriage (R9.3), conflicts (R9.4), recovery and the
   Recovery Kit (R9.5, [account-trust.md](account-trust.md)).
+- One addition: an `add_host`'s `host` may carry `machine`, the machine proof the
+  host revealed at pairing: `{"kind": "secure_enclave" | "tpm2", "key": {"alg": "p256", "pub": …}}`
+  (the key encoded as a member's `auth_key`) or `{"kind": "fingerprint", "value": <64 lowercase hex>}`.
+  The verifier checks its form only (exactly those members for the kind). What it is
+  for and who checks it is `credentials.md`'s ("Unlock", "The machine proof").
 
 ## 2. The project entry
 
@@ -317,3 +322,5 @@ Each item is **Atem's proposal** where the agreed design is silent.
 10. Section 9: a `host_enc_key` of a project's batch is under the check; a
     newer answer that lists less takes a remembered one's place.
 11. Section 10: the 60 seconds of `membership_fetch` after `unknown_host`.
+12. Section 1: the machine proof is registered in `add_host`, as the
+    optional `host.machine`, checked for form only.
