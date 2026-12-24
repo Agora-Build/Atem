@@ -2385,8 +2385,7 @@ when a list opens already there.
 verifier of an account knows these actions, the signing gate; the five
 actions' rules below and the exhaustive enum additions are agreed with
 Astation, 2026-11-11, #120 comment 6810116314, and the gate stays closed). Delegated
-host work ([delegated-host-work.md](../delegated-host-work.md)
-II.2.2, II.3.1, II.4.1) adds the five actions `project_set`,
+host work adds the five actions `project_set`,
 `project_remove`, `host_sender_revoke`, `host_sender_readmit` and
 `host_enc_key`. The shared core's verifier (`atem_client::membership`)
 and Atem's host accept them today; Atem never signs one. A strict
@@ -5637,8 +5636,7 @@ sets versus sequences (R9.2). Still open:
 
 ### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new`; a release opt-in, default off)
 
-The delegated host-work design ([../delegated-host-work.md](../delegated-host-work.md),
-agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
+The delegated host-work design (agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
 sender's task itself, under a host-local principal, while the sender is
 offline. Host-work's side (the task lifecycle, its states and details, the
 clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **In this

@@ -1,10 +1,5 @@
-# runtime.toml of the dev host profile "p2-truck" (NON-PRODUCTION; README.md): the sending
-# host of the joint Part II run (host senders: designs/delegated-host-work.md Part II,
-# host-work-v1 §11.5). It is a template: `env.sh setup p2-truck` installs it as
-# $ROOT/home/.config/atem/runtime.toml (0600), each @ROOT@ replaced by this host's ROOT, and
-# never replaces it once there. Check it with `env.sh runtime check` once the host is paired
-# and verified: the check refuses an unpaired profile, and env.sh sets the hook for it.
-# Rules: designs/agent-hosting.md §2, and §14 "Host senders on a dev host".
+# runtime.toml of the profile "p2-truck": the sending host of a host-senders pair. A template, each
+# @ROOT@ replaced by the host's root. Rules: designs/agent-hosting.md §2.
 version = 2
 enabled = true
 

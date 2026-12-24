@@ -58,7 +58,6 @@ python3 -I scripts/gen-key-vectors.py --check designs/protocol/fixtures/keys/key
 cargo test --test runtime_fixtures_binary r9_fixtures -- --nocapture # r9 host scenarios against the real runtime (ATEM_FIXTURE=<name>[,…], ATEM_R9_PARALLEL)
 cargo test --test r9_harness -- --nocapture # headless multi-device harness: one real host, phones/bots/browsers through atem-client (ATEM_HARNESS_PHONES/BOTS/BROWSERS, ATEM_HARNESS_OUT)
 ./scripts/package-atem-r9-harness.sh <ver> <out> # the harness prebuilt for Astation (NON-PRODUCTION: test binary + atem + fake agent + run script, sample transcript, SHA256SUMS, SOURCE.json); CI artifact of `.github/workflows/r9-harness.yml`
-./scripts/package-dev-host.sh <ver> <out> # a dev host for the joint Part II run (NON-PRODUCTION: debug atem with the test hook, env.sh, fake agent, the p2-genie/p2-truck profiles; SHA256SUMS, SOURCE.json; scripts/dev-host/README.md); CI artifacts of `.github/workflows/dev-host.yml`, from main or a manual run (Linux x86_64, macOS arm64; no tag)
 cargo check                              # Type-check without building
 rustfmt --edition 2024 <file>            # Format the files you touch; not project-wide: app.rs, main.rs, cli.rs, websocket_client.rs and memory/{mod,crypto,secrets}.rs aren't rustfmt-clean
 cargo clippy --all-targets --all-features  # Lint
@@ -353,16 +352,13 @@ scripts/
 ├── check-atem-client-bindings.sh, package-atem-client-bindings.sh, package-atem-client-apple.sh, check-atem-client-packages.sh, atem-client-source-pin.sh # atem-client bindings: conformance, packages (WASM, Kotlin/JVM, Android, SwiftPM), their check, the source pin
 ├── check-r9-vectors.py   # independent check of the r9 vectors (session-v1 R9.12), one checker per file; Python `cryptography` only
 ├── package-atem-r9-harness.sh # NON-PRODUCTION: the r9 harness prebuilt (Linux x86_64) with atem, the fake agent, a run script and a sample transcript
-├── package-dev-host.sh   # NON-PRODUCTION: a dev host for the joint Part II run of host senders (debug build with the test hook; Linux x86_64, macOS arm64; no tag)
-├── dev-host/             # its env.sh (portable, bash 3.2+), README.md and profiles (p2-genie receives, p2-truck sends; relay-only to station-dev)
+├── dev-host/             # profiles/ (p2-genie, p2-truck): two host-senders runtime.toml profiles a unit test loads
 ├── update-convoai-toolkit.sh # Refresh vendored assets/convo/ (pinned upstream commit; deps from scripts/convoai-toolkit/package-lock.json, esbuild pinned; UPDATE_LOCK=1 re-resolves)
 └── test-create-agent.sh # ConvoAI agent creation (requires env vars)
 designs/                      # Design only: current design and planned work (README.md is the index); implementation plans and handoffs are in git history
 ├── README.md                 # Index: current design, planned work
 ├── protocol/                 # README.md (the protocols and how atem-session evolved, where the fixtures run), atem-session-v1.md (the wire contract, r9 appendix), atem-client-bindings.md (r9 binding/effect contract), atem-host-work-v1.md (remote launch, directed work, messages, attachments/mark), station-route-v1.md (the selected Station), fixtures/ (shared with Astation)
 ├── agent-runtime.md          # `atem runtime` broker + `atem worker`s: sessions, leases, receipts, the local protocol, operations through the runtime
-├── agent-collaboration.md    # local collaboration (stage 1); its cross-instance parts (host senders, a release opt-in) point to delegated-host-work.md
-├── delegated-host-work.md    # Agreed 2026-11-08 (amended 2026-11-15): delegated host work (Part I) and host senders (Part II; stage 2 isn't used between Atem hosts). Built: its prompt framing (III.2, with stage 1), the host's side of the key in the ceremony (every build), and, as release opt-ins (`[delegated] enabled = true` for Part I alone, owner decision 2026-12-13, and `[host_senders] enabled = true` for both, default off; the debug-only hook `ATEM_TEST_HOST_FEATURES` adds `host.alerts`), step 4, Part I's host side, and Atem's side of Part II; Astation's side built (its Station's mailbox on station-dev), its production activation planned; VII.B maps the joint tests onto Atem's; delegated-host-work-flows.html is its diagram
 ├── shared-terminal.md        # Shared terminal (terminal-v1): canonical-screen frames, credit, keys, limits
 ├── agent-chat-host.md        # Agent chat (chat-v1): adapters, Claude hooks + transcript, Codex, approvals, status
 ├── agent-chat-api.md         # Developer guide for chat clients
@@ -381,8 +377,7 @@ designs/                      # Design only: current design and planned work (RE
 ├── agora-account-grouping.md # Proposed: merge Astations under one Agora login (opt-in)
 └── fixtures/                 # Agent hook fixtures the tests read (codex-hooks, permission-hook)
 docs/
-├── credentials.md            # User guide: pairing, device keys, project suggestions
-└── credential-project-reporting.md # Astation credential picker: encrypted Git-project reports (wire format, labels)
+└── credentials.md            # User guide: pairing, device keys, project suggestions
 ```
 
 ### Core Components

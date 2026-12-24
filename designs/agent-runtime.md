@@ -273,8 +273,7 @@ does the same on request, without the 60 s guard.
 inside the runtime, so they only connect to the one that is running
 (`RuntimeClient::connect_existing`). They never start a runtime, never replace
 one of another build and fail with a message when none runs or its protocol
-differs, so an agent can't restart the runtime in the middle of its own task
-([agent-collaboration.md](agent-collaboration.md), section 9).
+differs, so an agent can't restart the runtime in the middle of its own task.
 
 ### Local protocol (v1)
 

@@ -514,8 +514,7 @@ its deadline only its text is dropped. A route can opt in to `launch =
 --launch --to atem:ATEM_ID/ROUTE_ID …` then starts its approved profile when no
 agent runs. Sending, result prompts and automatic launch are off by default.
 
-See the [collaboration design](designs/agent-collaboration.md) and
-[runtime sample](configs/runtime.example.toml). This stage is local and
+See the [runtime sample](configs/runtime.example.toml). This stage is local and
 released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
 account, as host senders) is a release opt-in, default off: `[host_senders]
 enabled = true` in `runtime.toml` on both hosts

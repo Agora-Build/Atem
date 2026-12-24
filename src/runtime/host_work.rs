@@ -8971,9 +8971,8 @@ enabled = true
         );
     }
 
-    /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
-    /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
-    /// `env.sh setup` installs them: their routes consent to the signed
+    /// The two profiles in `scripts/dev-host/profiles`, installed under a
+    /// ROOT: their routes consent to the signed
     /// project and reach their profile's sessions in `$ROOT/work/<name>`,
     /// the file loads with its root checked on disk, and each profile's
     /// environment passes the check `atem runtime check` runs (its env
@@ -9017,7 +9016,7 @@ enabled = true
             )));
             let route = config.route(name).unwrap();
             assert_eq!(route.profile_id, name);
-            // The workspace `env.sh agent launch` runs it in, and no other.
+            // Its own workspace, and no other.
             assert!(route.covers_path(name) && !route.covers_path("elsewhere"));
             if name == "p2-genie" {
                 assert_eq!(route.principals, ["project:atem-p2-dev"]);

@@ -118,7 +118,7 @@
 //! - the carrier: [`session::keys`]'s `host.keys` ops (`key_get`,
 //!   `key_put`) and [`push`]'s `key_needed` hint.
 //!
-//! Delegated host work (`designs/delegated-host-work.md`):
+//! Delegated host work:
 //!
 //! - [`control`]: control records (`atem-host-work-control`, I.5.3), the
 //!   signed stops of a principal: strict parse, build and sign; their
