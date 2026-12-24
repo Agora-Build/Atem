@@ -257,6 +257,66 @@ fn background_parent_prints_daemon_links_and_kill_reaps_tunnels() {
 }
 
 #[test]
+fn list_shows_one_server_and_kill_all_stops_every_one() {
+    let fixture = Fixture::new(&[]);
+    let serv = |args: &[&str]| {
+        let mut command = fixture.command();
+        let output = command.arg("serv").args(args).output().unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        (text, output.status.success())
+    };
+    let file = fixture.file();
+    let file = file.to_str().unwrap();
+    let ids: Vec<String> = (0..2)
+        .map(|_| {
+            let (out, ok) = serv(&["files", file, "--background", "--no-browser"]);
+            assert!(ok, "{out}");
+            link(&out, "ID:").to_owned()
+        })
+        .collect();
+    assert_ne!(ids[0], ids[1]);
+    let (all, ok) = serv(&["list"]);
+    assert!(
+        ok && all.contains(&ids[0]) && all.contains(&ids[1]),
+        "{all}"
+    );
+    // One server, by its id: its own entry only.
+    let (one, ok) = serv(&["list", &ids[1]]);
+    assert!(ok, "{one}");
+    assert_eq!(link(&one, "ID:"), ids[1]);
+    assert!(
+        one.contains("Kind:") && one.contains("?t=") && !one.contains(&ids[0]),
+        "{one}"
+    );
+    let (none, ok) = serv(&["list", "no-such-server"]);
+    assert!(!ok, "{none}");
+
+    // Each server's pid as `serv list ID` prints it (the registry's place
+    // differs by platform).
+    let pids: Vec<i32> = ids
+        .iter()
+        .map(|id| {
+            let (one, ok) = serv(&["list", id]);
+            assert!(ok, "{one}");
+            link(&one, "PID:").parse().unwrap()
+        })
+        .collect();
+    let runs = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    assert!(pids.iter().all(|pid| runs(*pid)));
+    let (out, ok) = serv(&["kill", "--all"]);
+    assert!(ok, "{out}");
+    let (left, ok) = serv(&["list"]);
+    assert!(
+        ok && ids.iter().all(|id| !left.contains(id.as_str())),
+        "{left}"
+    );
+    within("every server stopped", || {
+        pids.iter().all(|pid| !runs(*pid))
+    });
+}
+
+#[test]
 fn unavailable_provider_keeps_other_links_and_local_server_working() {
     let fixture = Fixture::new(&["ngrok", "cloudflared"]);
     let mut command = fixture.command();

@@ -4366,7 +4366,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
     }
     let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
     let client = client_with(&base, &device, device.agent.clone());
-    let want = "skill bad v2 (global) can't be opened on this device (encrypted field authentication failed), so this can't finish. Remove that version with `atem skill purge bad --version 2`, then try again.";
+    let want = "skill bad v2 (global) can't be opened on this device (encrypted field authentication failed), so this can't finish. Remove that version with `atem skill rm bad --purge --version 2`, then try again.";
     client
         .migrate_encryption(&[])
         .await
@@ -4378,7 +4378,7 @@ async fn a_migration_names_a_skill_row_that_cannot_open_and_how_to_remove_it() {
         .to_string();
     assert!(error.contains(want), "{error}");
 
-    // The purge (as `atem skill purge bad --version 2` queues it) blanks it.
+    // The purge (as `atem skill rm bad --purge --version 2` queues it) blanks it.
     let s = Store::open_in_memory().unwrap();
     s.enqueue(&PendingOp::PurgeSkill {
         scope: Scope::Global,

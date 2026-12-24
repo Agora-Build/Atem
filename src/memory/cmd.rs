@@ -173,13 +173,6 @@ async fn client() -> Result<KnowledgeClient, PairingProblem> {
     ))
 }
 
-/// `atem memory status`'s "Astation:" line. `status` only runs after
-/// `require_pairing()` succeeds, so the machine is paired with `astation_id`
-/// by construction — there's no unpaired case to render here.
-fn astation_status_line(astation_id: &str) -> String {
-    format!("{} (paired)", astation_id)
-}
-
 /// `problem`: why `client()` couldn't build a client, if it couldn't.
 /// `paired`: whether this profile is paired (`status::profile_paired`).
 fn sync_status_line(out: &SyncOutcome, problem: Option<&PairingProblem>, paired: bool) -> String {
@@ -506,6 +499,10 @@ fn credential_findings(ctx: &Ctx) -> Vec<String> {
     }
     let mut out = Vec::new();
     for f in files {
+        // Regular files only: a FIFO would block.
+        if !std::fs::metadata(&f).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&f) else { continue };
         let Ok(text) = std::str::from_utf8(&bytes) else { continue };
         for s in find_secrets(text) {
@@ -521,12 +518,46 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     let store = Store::open(&store_path())?;
     let c = client().await;
     if let Err(PairingProblem::NotVerified) = &c {
+        print_apply(&store, &ctx);
+        print_credential_findings(&ctx);
         bail!(crate::memory::crypto::NOT_VERIFIED);
     }
     let opts = SyncOptions { harvest: !no_harvest && harvest_enabled(), directory: true };
-    let out = sync::run_sync(&store, c.as_ref().ok(), &ctx, &opts).await?;
+    let out = match sync::run_sync(&store, c.as_ref().ok(), &ctx, &opts).await {
+        Ok(out) => out,
+        Err(error) => {
+            print_apply(&store, &ctx);
+            print_credential_findings(&ctx);
+            return Err(error);
+        }
+    };
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
+    print_credential_findings(&ctx);
     Ok(())
+}
+
+/// `atem sync`'s last lines: the credentials in the agents' files, if any.
+fn print_credential_findings(ctx: &Ctx) {
+    let findings = credential_findings(ctx);
+    if !findings.is_empty() {
+        println!("Credential findings (never uploaded — move them to the vault):");
+        for f in findings {
+            println!("  {}", f);
+        }
+    }
+}
+
+/// A sync that can't run still writes the managed blocks and skills from the
+/// local store, as every sync ends (`sync::apply_all`).
+fn print_apply(store: &Store, ctx: &Ctx) {
+    match sync::apply_all(store, ctx) {
+        Ok(report) => {
+            for line in report {
+                println!("{}", line.render());
+            }
+        }
+        Err(error) => eprintln!("note: {error:#}"),
+    }
 }
 
 /// `memory rm`: delete a memory named by a full id or a unique prefix / short
@@ -538,7 +569,7 @@ fn remove_memory(store: &Store, input: &str) -> Result<String> {
     Ok(id)
 }
 
-/// `memory purge`: like rm, and harvest never brings the text back. A memory
+/// `memory rm --purge`: like rm, and harvest never brings the text back. A memory
 /// removed earlier still matches by its full id. Returns the full id.
 fn purge_memory(store: &Store, input: &str) -> Result<String> {
     let id = match store.get_memory(input.trim())? {
@@ -628,7 +659,32 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             let repo = std::env::current_dir().ok().and_then(|d| detect_repo(&d));
             print_memories(&hits, repo.as_ref(), full);
         }
-        MemoryCommands::Rm { id } => {
+        MemoryCommands::Rm { id, purge: true, yes } => {
+            let ctx = build_ctx(false)?;
+            let store = Store::open(&store_path())?;
+            // The id and scope only: a purged memory may hold a credential.
+            let (full_id, scope) = match store.get_memory(id.trim())? {
+                Some(m) => (m.id, m.scope.as_str().to_string()),
+                None => {
+                    let full = store.resolve_memory_id(&id)?;
+                    let scope = store.get_memory(&full)?.map(|m| m.scope.as_str().to_string()).unwrap_or_default();
+                    (full, scope)
+                }
+            };
+            let what = if scope.is_empty() { full_id.clone() } else { format!("{full_id} ({scope})") };
+            if !crate::cli::confirm_destructive(
+                &format!("Purge memory {what} from the relay and every machine? This can't be undone."),
+                yes,
+            )? {
+                println!("Cancelled; nothing was purged.");
+                return Ok(());
+            }
+            let id = purge_memory(&store, &full_id)?;
+            println!("Purged {}. Its text is removed from the relay and from other machines at their next sync.", id);
+            println!("{}", ROTATE_WARNING);
+            best_effort_sync(&store, &ctx).await;
+        }
+        MemoryCommands::Rm { id, purge: false, .. } => {
             let ctx = build_ctx(false)?;
             let store = Store::open(&store_path())?;
             let id = remove_memory(&store, &id)?;
@@ -678,97 +734,6 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
                 println!("{} is already outdated; nothing changed.", id);
             }
         }
-        MemoryCommands::Purge { id, yes } => {
-            let ctx = build_ctx(false)?;
-            let store = Store::open(&store_path())?;
-            // The id and scope only: a purged memory may hold a credential.
-            let (full_id, scope) = match store.get_memory(id.trim())? {
-                Some(m) => (m.id, m.scope.as_str().to_string()),
-                None => {
-                    let full = store.resolve_memory_id(&id)?;
-                    let scope = store.get_memory(&full)?.map(|m| m.scope.as_str().to_string()).unwrap_or_default();
-                    (full, scope)
-                }
-            };
-            let what = if scope.is_empty() { full_id.clone() } else { format!("{full_id} ({scope})") };
-            if !crate::cli::confirm_destructive(
-                &format!("Purge memory {what} from the relay and every machine? This can't be undone."),
-                yes,
-            )? {
-                println!("Cancelled; nothing was purged.");
-                return Ok(());
-            }
-            let id = purge_memory(&store, &full_id)?;
-            println!("Purged {}. Its text is removed from the relay and from other machines at their next sync.", id);
-            println!("{}", ROTATE_WARNING);
-            best_effort_sync(&store, &ctx).await;
-        }
-        MemoryCommands::Apply { allow_tracked } => {
-            let ctx = build_ctx(allow_tracked)?;
-            let store = Store::open(&store_path())?;
-            for line in sync::apply_all(&store, &ctx)? {
-                println!("{}", line.render());
-            }
-        }
-        MemoryCommands::Status => {
-            let ctx = build_ctx(false)?;
-            let store = Store::open(&store_path())?;
-            let paths = crate::paths::ProfilePaths::default_paths();
-            let astation_id = crate::records::PairingRecord::load(&paths.pairing)
-                .ok()
-                .flatten()
-                .map(|record| record.astation_id)
-                .unwrap_or_default();
-            let last = store.get_state(LAST_SYNC_AT)?;
-            println!("Astation:   {}", astation_status_line(&astation_id));
-            println!("Machine:    {}", ctx.atem_id);
-            println!("Project:    {}", ctx.repo.as_ref().map(|r| r.label.as_str()).unwrap_or("(not in a git repo)"));
-            let live = store.live_memories()?;
-            let valid = live.len();
-            let outdated = store.history_memories()?.len() - valid;
-            let skills = store.live_skills()?;
-            println!("Memories:   {} valid, {} outdated (kept as history)", valid, outdated);
-            println!("Skills:     {} live", skills.len());
-            let unknown = (
-                live.iter().filter(|m| m.has_unresolved_project()).count(),
-                skills.iter().filter(|s| s.has_unresolved_project()).count(),
-            );
-            if unknown != (0, 0) {
-                println!(
-                    "Not known:  {} memories, {} skills of projects this machine doesn't know yet (kept, not applied; `atem sync` in a project's checkout applies its own)",
-                    unknown.0, unknown.1
-                );
-            }
-            if let Some(line) = held_skills_line(&store.held_skills()?) {
-                println!("{}", line);
-            }
-            println!("Pending:    {} change(s) waiting to sync", store.pending_count()?);
-            let local_only = store.local_only_count()?;
-            if local_only > 0 {
-                println!("Local only: {} memories never synced (refused by the relay, or added with --force); kept on this machine", local_only);
-            }
-            println!("Last sync:  {}", if last == 0 { "never".to_string() } else { format!("{}s ago", now_secs() - last) });
-            println!("Held back:  {} harvested memory file(s) (possible credentials)", store.held_back_count()?);
-            let forks = store.multi_successors()?;
-            if !forks.is_empty() {
-                println!("Replaced more than once (more than one valid successor — replace or invalidate all but one):");
-                for (old, news) in forks {
-                    println!("  {} → {}", old, news.join(", "));
-                }
-            }
-            for agent in Agent::all() {
-                println!("Agent:      {} {}", agent.name(), if agent.discover(&ctx) { "(found)" } else { "(not installed)" });
-            }
-            let findings = credential_findings(&ctx);
-            if findings.is_empty() {
-                println!("Credential findings: none");
-            } else {
-                println!("Credential findings (never uploaded — move them to the vault):");
-                for f in findings {
-                    println!("  {}", f);
-                }
-            }
-        }
     }
     Ok(())
 }
@@ -816,7 +781,36 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                 println!("{:<28} v{:<4} {:<24} {} file(s)", s.name, s.version, where_, s.files.len());
             }
         }
-        SkillCommands::Rm { name, scope } => {
+        SkillCommands::Rm { name, scope, purge: true, version, all_versions, yes } => {
+            let scope = Scope::parse(&scope)?;
+            let project = project_for_scope(scope, &ctx, None)?;
+            let versions = if all_versions {
+                None
+            } else {
+                Some(vec![version.ok_or_else(|| anyhow!("Pass --version <n> or --all-versions"))?])
+            };
+            // Who pushed the version and when, as `atem skill history` shows
+            // it (best effort: without the relay the question goes without;
+            // not asked with --yes).
+            let history = || async {
+                if yes {
+                    return None;
+                }
+                match client().await {
+                    Ok(c) => c.skill_versions(scope, &project, &name).await.ok(),
+                    Err(_) => None,
+                }
+            };
+            let confirm = |question: &str| crate::cli::confirm_destructive(question, yes);
+            if !purge_skill(&store, scope, &project, &name, versions, history, confirm).await? {
+                println!("Cancelled; nothing was purged.");
+                return Ok(());
+            }
+            println!("Purged skill {}. Other machines remove it at their next sync (locally edited copies are reported, not deleted).", name);
+            println!("{}", ROTATE_WARNING);
+            best_effort_sync(&store, &ctx).await;
+        }
+        SkillCommands::Rm { name, scope, purge: false, .. } => {
             let scope = Scope::parse(&scope)?;
             let project = project_for_scope(scope, &ctx, None)?;
             let cur = store.get_skill(scope, &project, &name)?.filter(|s| !s.deleted)
@@ -857,40 +851,11 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                 println!("{}", l);
             }
         }
-        SkillCommands::Purge { name, scope, version, all_versions, yes } => {
-            let scope = Scope::parse(&scope)?;
-            let project = project_for_scope(scope, &ctx, None)?;
-            let versions = if all_versions {
-                None
-            } else {
-                Some(vec![version.ok_or_else(|| anyhow!("Pass --version <n> or --all-versions"))?])
-            };
-            // Who pushed the version and when, as `atem skill history` shows
-            // it (best effort: without the relay the question goes without;
-            // not asked with --yes).
-            let history = || async {
-                if yes {
-                    return None;
-                }
-                match client().await {
-                    Ok(c) => c.skill_versions(scope, &project, &name).await.ok(),
-                    Err(_) => None,
-                }
-            };
-            let confirm = |question: &str| crate::cli::confirm_destructive(question, yes);
-            if !purge_skill(&store, scope, &project, &name, versions, history, confirm).await? {
-                println!("Cancelled; nothing was purged.");
-                return Ok(());
-            }
-            println!("Purged skill {}. Other machines remove it at their next sync (locally edited copies are reported, not deleted).", name);
-            println!("{}", ROTATE_WARNING);
-            best_effort_sync(&store, &ctx).await;
-        }
     }
     Ok(())
 }
 
-/// `atem skill purge`: a purge of named versions is refused while the skill
+/// `atem skill rm --purge`: a purge of named versions is refused while the skill
 /// has an edit here that hasn't synced (`sync::check_purge`), before the
 /// question and again in the transaction that queues it (an edit queued
 /// while the question waited counts too). `history` gives the relay's
@@ -935,7 +900,7 @@ where
     Ok(true)
 }
 
-/// `skill purge --version <n>`'s name for the version in its question: with
+/// `skill rm --purge --version <n>`'s name for the version in its question: with
 /// the machine that pushed it and when (UTC), as `atem skill history` shows
 /// them, when `history` (the relay's, if it could be read) lists it; an
 /// already purged version or a delete marker says so instead.
@@ -950,7 +915,56 @@ fn purged_version_label(version: i64, history: Option<&[crate::memory::api::Skil
     }
 }
 
-/// `atem memory status`'s line for skill versions held because they don't
+/// `atem status`'s `Memory:` lines: what the local store (`db`) holds and
+/// waits to sync, and what in it needs the owner's attention (only when there
+/// is any). Reads that one file and starts no process: a store that doesn't
+/// read says why, and is never made or migrated here.
+pub fn status_lines(db: &Path) -> Vec<String> {
+    match Store::open_read_only(db) {
+        Ok(Some(store)) => store_status(&store, now_secs()).unwrap_or_else(|e| vec![format!("unknown ({e:#})")]),
+        Ok(None) => vec!["nothing stored yet; never synced".into()],
+        Err(e) => vec![format!("unknown ({e:#})")],
+    }
+}
+
+fn store_status(store: &Store, now: i64) -> Result<Vec<String>> {
+    let live = store.live_memories()?;
+    let outdated = store.history_memories()?.len() - live.len();
+    let skills = store.live_skills()?;
+    let last = store.get_state(LAST_SYNC_AT)?;
+    let last = if last == 0 { "never synced".to_string() } else { format!("last sync {}s ago", now - last) };
+    let mut out = vec![format!(
+        "{} valid, {} outdated (kept as history); {} skill(s); {} change(s) waiting to sync; {}",
+        live.len(), outdated, skills.len(), store.pending_count()?, last
+    )];
+    let unknown = (
+        live.iter().filter(|m| m.has_unresolved_project()).count(),
+        skills.iter().filter(|s| s.has_unresolved_project()).count(),
+    );
+    if unknown != (0, 0) {
+        out.push(format!(
+            "not known: {} memories, {} skills of projects this machine doesn't know yet (kept, not applied; `atem sync` in a project's checkout applies its own)",
+            unknown.0, unknown.1
+        ));
+    }
+    out.extend(held_skills_line(&store.held_skills()?));
+    let local_only = store.local_only_count()?;
+    if local_only > 0 {
+        out.push(format!("local only: {local_only} memories never synced (refused by the relay, or added with --force); kept on this machine"));
+    }
+    let held_back = store.held_back_count()?;
+    if held_back > 0 {
+        out.push(format!("held back: {held_back} harvested memory file(s) (possible credentials)"));
+    }
+    let forks = store.multi_successors()?;
+    if !forks.is_empty() {
+        out.push("replaced more than once (more than one valid successor — replace or invalidate all but one):".into());
+        out.extend(forks.into_iter().map(|(old, news)| format!("  {} → {}", old, news.join(", "))));
+    }
+    Ok(out)
+}
+
+/// `atem status`'s line for skill versions held because they don't
 /// open here (`model::HeldSkill`): how many, and which.
 pub fn held_skills_line(held: &[HeldSkill]) -> Option<String> {
     if held.is_empty() {
@@ -958,7 +972,7 @@ pub fn held_skills_line(held: &[HeldSkill]) -> Option<String> {
     }
     let which: Vec<String> = held.iter().map(|h| format!("{} v{}", h.name, h.version)).collect();
     Some(format!(
-        "Unreadable: {} skill version(s) that don't open on this machine ({}); held, never installed, until a later version replaces them",
+        "unreadable: {} skill version(s) that don't open on this machine ({}); held, never installed, until a later version replaces them",
         held.len(), which.join(", ")
     ))
 }
@@ -976,8 +990,47 @@ mod tests {
         };
         assert_eq!(
             held_skills_line(&[held("deploy", 2), held("lint", 5)]).unwrap(),
-            "Unreadable: 2 skill version(s) that don't open on this machine (deploy v2, lint v5); held, never installed, until a later version replaces them"
+            "unreadable: 2 skill version(s) that don't open on this machine (deploy v2, lint v5); held, never installed, until a later version replaces them"
         );
+    }
+
+    #[test]
+    fn status_lines_read_the_store_and_write_nothing() {
+        let td = tempfile::tempdir().unwrap();
+        let db = td.path().join("knowledge.db");
+        // No store: nothing is made.
+        assert_eq!(status_lines(&db), vec!["nothing stored yet; never synced"]);
+        assert!(!db.exists());
+
+        let store = Store::open(&db).unwrap();
+        store.upsert_memory(&hist("mem_a", "A", 1, None, None)).unwrap();
+        store.upsert_memory(&hist("mem_b", "B", 1, Some(2), None)).unwrap();
+        store.put_skill(&global_skill("deploy", 2)).unwrap();
+        store.enqueue(&PendingOp::DeleteMemory { id: "mem_x".into() }).unwrap();
+        drop(store);
+        let before = crate::status::tests::snapshot(td.path());
+        let lines = status_lines(&db);
+        assert_eq!(crate::status::tests::snapshot(td.path()), before);
+        assert_eq!(lines[0], "1 valid, 1 outdated (kept as history); 1 skill(s); 1 change(s) waiting to sync; never synced");
+        assert!(lines[1].starts_with("local only: "), "{lines:?}");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+
+        // One that isn't a store is left as it is.
+        std::fs::write(&db, "not a database, just some text that is long enough").unwrap();
+        assert!(status_lines(&db)[0].starts_with("unknown ("));
+        assert!(std::fs::read_to_string(&db).unwrap().starts_with("not a database"));
+    }
+
+    /// What a sync that can't run does instead (`tests/memory_binary.rs`
+    /// runs such syncs).
+    #[test]
+    fn print_apply_writes_the_managed_blocks() {
+        let (_td, ctx) = skill_ctx();
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_memory(&hist("mem_a", "port 8765 is the relay", 1, None, None)).unwrap();
+        print_apply(&store, &ctx);
+        let block = std::fs::read_to_string(ctx.home.join(".claude/CLAUDE.md")).unwrap();
+        assert!(block.contains("port 8765 is the relay"), "{block}");
     }
 
     fn hist(id: &str, content: &str, created: i64, invalid_at: Option<i64>, superseded_by: Option<&str>) -> Memory {
@@ -1229,11 +1282,6 @@ mod tests {
         );
         let partial = SyncOutcome { pushed: 1, relay_error: true, ..Default::default() };
         assert!(sync_status_line(&partial, None, false).starts_with("Sync incomplete — pushed 1 change(s)"));
-    }
-
-    #[test]
-    fn astation_status_line_shows_paired_id() {
-        assert_eq!(astation_status_line("astation-abc123"), "astation-abc123 (paired)");
     }
 
     #[test]

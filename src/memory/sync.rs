@@ -1530,7 +1530,7 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome
 pub fn held_note(held: &[HeldSkill]) -> String {
     let which: Vec<String> = held.iter().map(|h| format!("{} v{} ({})", h.name, h.version, h.reason)).collect();
     format!(
-        "{} skill version(s) can't open on this machine and are held: {}. They are never installed; a later version replaces them. See `atem memory status`.",
+        "{} skill version(s) can't open on this machine and are held: {}. They are never installed; a later version replaces them. See `atem status`.",
         held.len(), which.join(", ")
     )
 }
@@ -1970,7 +1970,7 @@ pub fn skill_history_error(e: ApiError, name: &str, version: Option<i64>) -> any
     }
 }
 
-/// Whether `atem skill purge` of `versions` (`None`: every version) may go
+/// Whether `atem skill rm --purge` of `versions` (`None`: every version) may go
 /// now. A purge that names versions waits while the skill has a queued push:
 /// until it syncs, its version numbers can still move (a concurrent edit
 /// coalesces this machine's pushes past another machine's version, and an
@@ -2586,7 +2586,7 @@ mod tests {
         let sent = s.pending().unwrap();
         apply_push_results(&s, &sent, &[refused(error), landed(), landed()]).unwrap();
         assert_eq!(s.pending().unwrap(), sent[..2].to_vec());
-        // An add, then its delete (`memory purge`): both acked.
+        // An add, then its delete (`memory rm --purge`): both acked.
         let s = Store::open_in_memory().unwrap();
         s.upsert_memory(&valid("mem_a", "a leaked value")).unwrap();
         s.enqueue(&PendingOp::AddMemory { memory: valid("mem_a", "a leaked value") }).unwrap();
@@ -2705,7 +2705,7 @@ mod tests {
         }
     }
 
-    /// A fact purged here (`atem memory purge`: deleted, its delete queued)
+    /// A fact purged here (`atem memory rm --purge`: deleted, its delete queued)
     /// after its add was queued: when the relay refuses the add in any way
     /// (for good, for now past the retry limit, or for its own value) and
     /// the purge's delete lands in the same batch, the add is withdrawn: no
@@ -2735,7 +2735,7 @@ mod tests {
         for (label, answer) in cases {
             let s = if label == "past the retry limit" { given_up() } else { fresh() };
             let id = format!("mem_{secret}");
-            // `atem memory purge`, queued behind the add.
+            // `atem memory rm --purge`, queued behind the add.
             s.mark_memory_deleted(&id).unwrap();
             s.enqueue(&PendingOp::DeleteMemory { id: id.clone() }).unwrap();
             let sent = s.pending().unwrap();
@@ -4277,7 +4277,7 @@ END;
             local.files.clear();
             local.content_hash.clear();
             if purge {
-                // As `atem skill purge deploy --all-versions`.
+                // As `atem skill rm deploy --purge --all-versions`.
                 s.put_skill(&local).unwrap();
                 s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: None }).unwrap();
             } else {
@@ -4498,7 +4498,7 @@ END;
             .collect()
     }
 
-    /// `atem skill purge <name> --version N` waits while the skill has an
+    /// `atem skill rm <name> --purge --version N` waits while the skill has an
     /// edit that hasn't synced: a queued push, which is also what a conflict
     /// leaves (coalesced past another machine's version, or unsettled).
     /// Version numbers may still move then, so N could name another
