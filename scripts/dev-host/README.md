@@ -178,8 +178,7 @@ same ROOT (the host keeps its pairing), `env.sh setup`, then `env.sh`.
   key with `host_enc_key_get` over its channel (the key the host revealed in the ceremony and
   kept with the pin, with the same `enc_sig`) and signs the entry. A pinned host with no key
   for its trust generation makes one at its start; `env.sh status` shows it on `Host key:`.
-- a `project_set` of `atem-p2-dev` listing both hosts with `message`, `notify` and `prompt`
-  (and `launch` only for a launch on message).
+- a `project_set` of `atem-p2-dev` listing both hosts with `message`, `notify` and `prompt`.
 
 A sending host plans only hosts its own list gives a current key and a shared project
 covering the work; `atem message send` says which hosts it skipped, and why.
