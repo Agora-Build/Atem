@@ -148,7 +148,7 @@ fn applied(rig: &LocalRig) -> u64 {
 /// nothing else acts) cancels the queued one, `sender revoked`, in the
 /// transaction that moves its applied `seq` to the entry; the one waiting
 /// `accepted` is withdrawn after the commit and cancelled from that; the
-/// executing one runs on, with no intent, and is kept awaiting its result.
+/// executing one runs on, with no intent, and completes at its turn's end.
 #[test]
 fn a_host_sender_revoke_cancels_unstarted_tasks_and_running_turns_go_on() {
     local_test(async |root| {
@@ -193,7 +193,7 @@ fn a_host_sender_revoke_cancels_unstarted_tasks_and_running_turns_go_on() {
         rig.bridge.work.scheduled = Instant::now();
         complete(&mut rig, &running).await;
         passes(&mut rig, 3);
-        assert_eq!(settled(&rig, &running).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &running).0, WorkState::Completed);
         let text = input(&rig);
         assert!(!text.contains("HS_REVOKE_QUEUED") && !text.contains("HS_REVOKE_ACCEPTED"));
         assert_eq!(escs(&rig), 0);
@@ -245,7 +245,7 @@ fn a_revoke_with_interrupt_running_interrupts_started_tasks() {
         passes(&mut rig, 3);
         assert_eq!(escs(&rig), 1, "once per turn");
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::AwaitingResult)
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
             .await;
         assert_eq!(settled(&rig, &running).1, "turn interrupted");
     });
@@ -287,18 +287,18 @@ fn a_remove_host_cancels_unstarted_tasks() {
 }
 
 /// Design II.2.2, II.8 (VII.B test 25): narrowing `build` to `message`
-/// fails B's unstarted task (`sender's authorization narrowed`) and keeps
-/// its task awaiting a result; a widening changes nothing; a
-/// `project_remove` fails the next unstarted one the same way.
+/// fails B's unstarted task (`sender's authorization narrowed`) and leaves
+/// its completed task and its running turn alone; a widening changes
+/// nothing; a `project_remove` fails the next unstarted one the same way.
 #[test]
-fn a_narrowing_fails_unstarted_tasks_and_keeps_awaiting_ones() {
+fn a_narrowing_fails_unstarted_tasks_and_leaves_completed_ones() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = host_senders_host(&mut rig, root, &os);
-        let awaiting = host_running(&mut rig, &s, "HS_NARROW_AWAITING", start).await;
-        complete(&mut rig, &awaiting).await;
+        let done = host_running(&mut rig, &s, "HS_NARROW_DONE", start).await;
+        complete(&mut rig, &done).await;
         let running = host_running(&mut rig, &s, "HS_NARROW_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "HS_NARROW_QUEUED", start + HOUR);
         blocked(&mut rig, &queued, BEHIND).await;
@@ -310,7 +310,7 @@ fn a_narrowing_fails_unstarted_tasks_and_keeps_awaiting_ones() {
         );
         ticks(&mut rig, 1);
         assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
         assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
         // Widened again: what failed stays failed, a new task is covered.
         sign_and_carry(
@@ -325,7 +325,7 @@ fn a_narrowing_fails_unstarted_tasks_and_keeps_awaiting_ones() {
         sign_and_carry(&mut rig, &mut s, project_remove("build", 0).unwrap());
         ticks(&mut rig, 1);
         assert_eq!(settled(&rig, &next), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
         assert_eq!(applied(&rig), s.log.log.head().seq);
     });
 }
@@ -565,7 +565,7 @@ fn a_later_interrupt_record_interrupts_only_tasks_admitted_before_the_revoke() {
         escs_delivered(&mut rig, 1).await;
         settle(&mut rig).await;
         turn_interrupted(&mut rig, &running).await;
-        rig.until(|r| settled(r, &running).0 == WorkState::AwaitingResult)
+        rig.until(|r| settled(r, &running).0 == WorkState::Failed)
             .await;
         assert_eq!(settled(&rig, &running).1, "turn interrupted");
         let again = rig

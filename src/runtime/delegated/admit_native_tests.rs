@@ -930,13 +930,19 @@ fn an_a_complete_is_refused_as_a_plaintext_that_doesnt_read() {
             })
             .collect();
         nm_heads(&mut rig, None, Some((NM_MAILBOX, 2)));
-        let (syncs, _) = mb_out(&mut rig);
-        mb_receive(&mut rig, &mb_page(&syncs[0], 2, &objects));
+        for object in &objects {
+            let (syncs, _) = mb_out(&mut rig);
+            mb_receive(
+                &mut rig,
+                &mb_page(&syncs[0], 2, std::slice::from_ref(object)),
+            );
+        }
         assert_eq!(nm_store(&rig).inbox, 0, "no inbox row");
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
         for object in &objects {
             let evidence = atem_client::host_mail::object_hash(
-                &atem_client::host_mail::parse_object(object.to_string().as_bytes()).unwrap(),
+                &atem_client::host_mail::parse_native_object(object.to_string().as_bytes())
+                    .unwrap(),
             )
             .to_hex();
             assert_eq!(

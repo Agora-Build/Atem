@@ -9,7 +9,7 @@
 //! decided it, before any put.
 //!
 //! - **Two policies, differing only in when a put is repeated.**
-//!   [`Policy::Repeat`] (an envelope: a request, `cancel` or `complete`):
+//!   [`Policy::Repeat`] (an envelope: a request or a `cancel`):
 //!   the same bytes again every [`RESEND_MS`] until its owner settles it
 //!   ([`settle`]: accepted), it is refused, or it expires; a mailbox that
 //!   lost it (a reset, a done object's resend) gets it again and

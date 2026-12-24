@@ -24,8 +24,9 @@
 //!   them after the restart.
 //! - **The decisions** (the shared core's [`open_envelope`], with this
 //!   host's own identity, keys, committed device list and the delegated
-//!   clock): an opened `request`, `cancel` or `complete` is an inbox row
-//!   (`mailbox_inbox`, the seam to admission, which consumes it); a refusal
+//!   clock): an opened `request` or `cancel` is an inbox row
+//!   (`mailbox_inbox`, the seam to admission, which consumes it; an opened
+//!   `complete` is refused as a plaintext that doesn't read); a refusal
 //!   is a refusal row (`mailbox_refused`) with its evidence (the
 //!   `object_hash`, or for bytes that don't parse the SHA-256 of the bytes
 //!   as fetched), those bytes and the reason, `report` set for a refusal
@@ -73,8 +74,8 @@
 //!   ([`rejudge_in`]); decided, it owes a done only at a position of
 //!   the mailbox read now: a reset detaches it from its old one. One that
 //!   decides to open with no room for it keeps waiting, marked (`no_room`:
-//!   it holds the gate's mailbox part, as a request, cancel or complete
-//!   left on the Station does; ruling R39: only one waiting for a newer
+//!   it holds the gate's mailbox part, as an envelope left on the
+//!   Station does; ruling R39: only one waiting for a newer
 //!   sender generation holds none), and is judged again once room frees
 //!   ([`freed_in`] moves).
 //! - **A reset** ([`mark_reset_in`], rule 7): marked durably before anything
@@ -148,8 +149,8 @@ pub struct Limits {
     /// Unauthenticated refusal rows kept, at most (the oldest go first:
     /// the same bytes again are refused again, unreported).
     pub unauthenticated: u64,
-    /// Opened requests, cancels and completes waiting for admission, per
-    /// sender host and in all.
+    /// Opened requests and cancels waiting for admission, per sender host
+    /// and in all.
     pub inbox_per_sender: u64,
     pub inbox: u64,
     /// Results kept for the sending host's own check, per (claimed) sender
@@ -262,8 +263,8 @@ pub(crate) trait Judge {
         seen_to: u64,
     ) -> Result<Option<Decision>>;
     /// An object left on the Station for want of room: its expiry (none:
-    /// unknown), and whether it holds the gate's mailbox part (a request,
-    /// cancel or complete; a native's every object; never a result).
+    /// unknown), and whether it holds the gate's mailbox part (a host
+    /// sender's envelope; a native's every object; never a result).
     fn skipped(&self, entry: &MailboxEntry) -> (Option<u64>, bool);
     /// A waiting object's bytes judged again at `position` of
     /// `mailbox_id`: none to keep it waiting (as it is); `Skipped` to keep
@@ -604,7 +605,7 @@ pub fn rewind_if_room_in(
     let t = Tables::of(kind);
     let tx = store.immediate()?;
     own_cursor(&tx, t, identity)?;
-    // The requests, cancels and completes this read left there now await
+    // The envelopes this read left there now await
     // the re-read (review finding 1): folded into those awaiting it.
     let rewound = tx.execute(
         &t.sql(
@@ -891,8 +892,8 @@ pub(crate) fn commit_in(
     };
     let mut decided = Vec::new();
     // The lowest position left on the Station, and when the last of them
-    // expires; the highest of them that is a request, cancel or complete
-    // (ruling R35: only those hold the gate).
+    // expires; the highest of them that is an envelope (ruling R35: only
+    // those hold the gate).
     let mut skipped: Option<(u64, u64)> = None;
     let mut skipped_inbox: Option<u64> = None;
     for entry in &page.objects {
@@ -922,7 +923,7 @@ pub(crate) fn commit_in(
         decided.push(decision);
     }
     set_cursor(&tx, t, identity, &page.mailbox_id, page.through)?;
-    // Ruling R35: a request, cancel or complete left on the Station holds
+    // Ruling R35: an envelope left on the Station holds
     // the gate until a read after a rewind covers its position again. Two
     // kinds (review finding 1): those an earlier read left there, awaiting
     // this re-read (`skip_inbox`, the highest of them: a page covering it
@@ -1010,7 +1011,7 @@ pub(crate) fn rejudge_in(
         let decision = match judge.rejudge(&tx, &bytes, &mailbox_id, position)? {
             None => continue,
             // No room for it: it keeps waiting (never done), and holds the
-            // gate's mailbox part as a request, cancel or complete left on
+            // gate's mailbox part as an envelope left on
             // the Station does (review finding 2, ruling R39; only waiting
             // for a newer sender generation holds none).
             Some(Decision::Skipped) => {
