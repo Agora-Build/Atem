@@ -4244,7 +4244,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val managers = credManagers()
         val cases = cred["commits"]["cases"].arr()
-        eq(cases.size, 14)
+        eq(cases.size, 19)
         val routine = ArrayList<String>()
         for (c in cases) {
             val name = c["name"].s()
@@ -4321,19 +4321,24 @@ fun main(args: Array<String>) {
             }
         }
         eq(routine, listOf("a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
-            "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked"))
+            "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+            "only_the_secret_changed"))
     }
     check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
         val log = credLog()
         val refused = cred["commits"]["refused"].arr()
-        eq(refused.size, 31)
+        eq(refused.size, 38)
+        // A manifest that isn't the directory's pin, or isn't its scope's,
+        // is refused by the binding's own check of the state, in the
+        // reader's words.
+        val bindingsWords = mapOf(
+            "a_stale_manifest" to "the manifest counter isn't the directory's pin",
+            "a_manifest_of_another_scope" to "the manifest's scope_hmac isn't the scope asked for (not in the directory)")
         for (c in refused) {
             val name = c["name"].s()
             val (code, detail) = credCode { CredCommit(log, credCommitInput(c), credChangesOf(c), c["signer"].s()) }
             eq(code, c["class"].s(), name)
-            // A manifest that isn't the directory's pin is refused by the
-            // binding's own check of the state, in the reader's words.
-            eq(detail, if (name == "a_stale_manifest") "the manifest counter isn't the directory's pin" else c["reason"].s(), name)
+            eq(detail, bindingsWords[name] ?: c["reason"].s(), name)
         }
         // What the binding checks itself before the core builds: the
         // directory against the app's floor, each manifest as the
@@ -4358,7 +4363,7 @@ fun main(args: Array<String>) {
         val log = credLog()
         val managers = credManagers()
         val grants = cred["commits"]["grants"].arr()
-        eq(grants.size, 3)
+        eq(grants.size, 4)
         for (g in grants) {
             eq(g["device_id"].s(), credDevice.deviceId)
             val toGrant = credKeyToGrantOf(g["grant"])
@@ -4383,7 +4388,7 @@ fun main(args: Array<String>) {
             verifyCredStatement(log, CredStatementKind.GRANT, fresh.statement, signature, credDevice, null)
         }
         val refused = cred["commits"]["grants_refused"].arr()
-        eq(refused.size, 3)
+        eq(refused.size, 4)
         for (g in refused) {
             val to = CredDevice(g["device_id"].s(), unhex(g["device_pub"].s()))
             eq(credCode { credGrantRequest(log, "mgr-1", credKeyToGrantOf(g["grant"]), credKeyOf(g), to) },

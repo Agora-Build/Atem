@@ -1747,7 +1747,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
     let log = log();
     let keys = Keys::new(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 14);
+    assert_eq!(cases.len(), 19);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -1938,7 +1938,8 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
             "a_new_key_with_its_sessions_row",
             "the_last_session_ended",
             "a_connection_ticked_as_a_whole",
-            "another_connection_ticked"
+            "another_connection_ticked",
+            "only_the_secret_changed"
         ]
     );
     // The provider was asked the routine purpose for those commits'
@@ -1969,17 +1970,21 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
 fn a_commit_that_breaks_a_rule_is_refused() {
     let v = file();
     let refusals = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refusals.len(), 31);
+    assert_eq!(refusals.len(), 38);
     for case in refusals {
         let name = s(&case["name"]);
         let (code, detail) = refused(build_case(&v, case), &name);
         assert_eq!(code, s(&case["class"]), "{name}");
-        // A manifest that isn't the directory's pin is refused here by the
-        // binding's own check of the state, in the reader's words.
-        let reason = if name == "a_stale_manifest" {
-            "the manifest counter isn't the directory's pin".to_owned()
-        } else {
-            s(&case["reason"])
+        // A manifest that isn't the directory's pin, or isn't its scope's,
+        // is refused here by the binding's own check of the state, in the
+        // reader's words.
+        let reason = match name.as_str() {
+            "a_stale_manifest" => "the manifest counter isn't the directory's pin".to_owned(),
+            "a_manifest_of_another_scope" => {
+                "the manifest's scope_hmac isn't the scope asked for (not in the directory)"
+                    .to_owned()
+            }
+            _ => s(&case["reason"]),
         };
         assert_eq!(detail, reason, "{name}");
     }
@@ -2148,6 +2153,114 @@ fn a_secret_never_prints() {
     assert_eq!(format!("{value:?}"), "CredContent::Value");
 }
 
+/// A record that carries a secret in wipes it: what a function holds in
+/// `Zeroizing` from its first line, so a refusal leaves no secret behind.
+#[test]
+fn a_record_that_carries_a_secret_wipes_it() {
+    use zeroize::Zeroize;
+    let field = |name: &str, value: &str| CredField {
+        name: name.into(),
+        value: value.into(),
+    };
+    let key = || CredKey {
+        kid: "0a1b2c3d".into(),
+        key: vec![7; 32],
+    };
+    let scope = || CredScope {
+        kind: CredScopeKind::Global,
+        id: None,
+    };
+    let mut value = CredContent::Value {
+        value: "v-1".into(),
+        sessions: vec![],
+    };
+    value.zeroize();
+    assert!(
+        value
+            == CredContent::Value {
+                value: String::new(),
+                sessions: vec![]
+            }
+    );
+    let connection = || CredContent::Connection {
+        public_fields: vec![field("base_url", "https://example.com")],
+        secret_fields: vec![field("api_key", "sk-1")],
+        sessions: vec![],
+    };
+    let mut wiped = connection();
+    wiped.zeroize();
+    // The secret field's value is gone; the public one is as it was.
+    assert!(
+        wiped
+            == CredContent::Connection {
+                public_fields: vec![field("base_url", "https://example.com")],
+                secret_fields: vec![field("api_key", "")],
+                sessions: vec![],
+            }
+    );
+    for mut change in [
+        CredChange::Put {
+            scope: scope(),
+            reference: "Svc:one".into(),
+            content: connection(),
+        },
+        CredChange::AddScope {
+            scope: scope(),
+            key: key(),
+        },
+        CredChange::NewKey {
+            scope: scope(),
+            key: key(),
+        },
+    ] {
+        change.zeroize();
+        match change {
+            CredChange::Put { content, .. } => assert!(content == wiped),
+            CredChange::AddScope { key, .. } | CredChange::NewKey { key, .. } => {
+                assert!(key.key.is_empty())
+            }
+            _ => unreachable!(),
+        }
+    }
+    let v = file();
+    let case = v["commits"]["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "a_new_key_with_its_sessions_row")
+        .unwrap();
+    let mut input = commit_input(&v, case);
+    assert_eq!(input.scopes.len(), 3);
+    input.zeroize();
+    assert!(input.index.key.is_empty());
+    assert!(input.scopes.iter().all(|state| state.key.key.is_empty()));
+
+    // A refusal that comes before the secrets are read is the same refusal
+    // as before: a binding outside its rule, a directory below the floor.
+    let binding = CredTextBinding {
+        account: "acct-1".into(),
+        scope_hmac: "not hex".into(),
+        kid: "0a1b2c3d".into(),
+        name_hmac: "00".repeat(32),
+        version: 1,
+    };
+    let e = cred_seal_value(
+        vec![7; 32],
+        binding,
+        "Svc:one".into(),
+        scope(),
+        connection(),
+    );
+    assert_eq!(refused(e, &"a binding outside its rule").0, "malformed");
+    let mut below = commit_input(&v, case);
+    below.floor = CredFloor {
+        counter: 1 << 40,
+        hash: None,
+    };
+    let e = CredCommit::new(log(), below, changes_from(case), "mgr-1".into());
+    assert_eq!(refused(e, &"below the floor").0, "mismatch");
+}
+
 // ------------------------------------------------- a commit's keys granted
 
 #[test]
@@ -2157,7 +2270,7 @@ fn a_commits_keys_are_granted_to_current_hosts() {
     let keys = Keys::new(&v);
     let dev = device(&v);
     let grants = v["commits"]["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 3);
+    assert_eq!(grants.len(), 4);
     for g in grants {
         assert_eq!(s(&g["device_id"]), dev.device_id);
         let to_grant = key_to_grant_from(&g["grant"]);
@@ -2217,7 +2330,12 @@ fn a_commits_keys_are_granted_to_current_hosts() {
         .unwrap();
     }
     let refusals = v["commits"]["grants_refused"].as_array().unwrap();
-    assert_eq!(refusals.len(), 3);
+    assert_eq!(refusals.len(), 4);
+    // The last: a host scope's key, for another host than its own.
+    assert_eq!(
+        s(&refusals[3]["reason"]),
+        "a host scope's key is granted only to that host"
+    );
     for g in refusals {
         let to = CredDevice {
             device_id: s(&g["device_id"]),

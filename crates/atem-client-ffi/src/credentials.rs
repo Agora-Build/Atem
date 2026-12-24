@@ -34,8 +34,9 @@
 //!   the keys to grant, and **which confirmation it asks**, decided by the
 //!   core from the changes: `sign_requests()` carry purpose
 //!   `CredentialsRoutine` (no confirmation) only for a commit that gives a
-//!   connection its new version, takes ended sessions away or only adds
-//!   connections' entries with no scope to the list of names, else
+//!   connection a new secret (its public fields and its sessions as
+//!   committed), takes ended sessions away or only adds connections'
+//!   entries with no scope to the list of names, else
 //!   `Credentials` (a fresh confirmation); `finish(signatures)`, and the
 //!   synchronous `sign_cred_commit`. `cred_grant_request` seals a key to
 //!   one host and gives its grant to sign; `cred_key_to_grant_index` and
@@ -61,8 +62,11 @@
 //! counter goes to 2^62).
 //!
 //! A key argument is wiped once used, and so is a secret a record carries
-//! in (`CredKey.key`, a `CredContent`'s value and secret fields); such a
-//! record never prints its secret. What comes back out (an opened
+//! in (`CredKey.key`, a `CredContent`'s value and secret fields): a
+//! function holds every such argument in wiped memory from its first line,
+//! before any check that can refuse, so a refusal leaves none behind (the
+//! core works on its own copies, wiped too). Such a record never prints
+//! its secret. What comes back out (an opened
 //! `CredContent`) is the platform's own strings, which no one can wipe:
 //! open a value only where it is shown or used.
 use std::sync::Arc;
@@ -91,7 +95,7 @@ use atem_client::credentials::{
 };
 use atem_client::encoding::Hash32;
 use atem_client::provider::KeyProvider;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{AtemError, Result};
 use crate::log::MembershipLog;
@@ -360,7 +364,8 @@ cred_record! {
     /// commit needs: every row of a scope that gets a new key; the row of
     /// the list of names (in `global`) for a commit that puts or deletes a
     /// row, deletes a scope or changes the list; a row whose sessions it
-    /// changes.
+    /// changes; a connection's committed row, for its new version to be
+    /// routine.
     pub struct CredScopeState {
         pub scope: CredScope,
         pub key: CredKey,
@@ -415,10 +420,10 @@ cred_data_enum! {
 
 cred_unit_enum! {
     /// What the signer's key is asked for a commit's statements: `Routine`
-    /// (no confirmation: the commit only gives a connection its new
-    /// version, takes ended sessions away, or adds connections' entries
-    /// with no scope to the list of names) or `Fresh` (the owner's fresh
-    /// confirmation).
+    /// (no confirmation: the commit only gives a connection a new secret,
+    /// its public fields and its sessions as committed, takes ended
+    /// sessions away, or adds connections' entries with no scope to the
+    /// list of names) or `Fresh` (the owner's fresh confirmation).
     pub enum CredConfirmation {
         Routine,
         Fresh,
@@ -708,10 +713,64 @@ fn hash(text: &str, what: &str) -> Result<Hash32> {
 }
 
 /// A secret key argument: the caller's `Vec` is wiped when this returns,
-/// whatever it returns, and the key is held in a wiped array.
+/// whatever it returns, and the key is held in a wiped array. For a
+/// function's only secret argument, on its first line; one with several
+/// holds each in `Zeroizing` first and reads them with [`held32`].
 fn secret32(bytes: Vec<u8>, what: &str) -> Result<Zeroizing<[u8; 32]>> {
-    let bytes = Zeroizing::new(bytes);
-    Ok(Zeroizing::new(key32(&bytes, what)?))
+    held32(&Zeroizing::new(bytes), what)
+}
+
+/// The 32-byte key of an argument already held wiped, in a wiped array.
+fn held32(bytes: &Zeroizing<Vec<u8>>, what: &str) -> Result<Zeroizing<[u8; 32]>> {
+    Ok(Zeroizing::new(key32(bytes, what)?))
+}
+
+// The records that carry a secret in. A function that takes one holds it
+// in `Zeroizing` from its first line, so whatever it returns the record's
+// secret bytes are wiped; the core is given its own copy.
+
+impl Zeroize for CredField {
+    fn zeroize(&mut self) {
+        self.value.zeroize();
+    }
+}
+
+impl Zeroize for CredContent {
+    fn zeroize(&mut self) {
+        match self {
+            CredContent::Value { value, .. } => value.zeroize(),
+            CredContent::Connection { secret_fields, .. } => {
+                secret_fields.iter_mut().for_each(Zeroize::zeroize);
+            }
+            CredContent::Names { .. } => {}
+        }
+    }
+}
+
+impl Zeroize for CredKey {
+    fn zeroize(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Zeroize for CredCommitInput {
+    fn zeroize(&mut self) {
+        self.index.zeroize();
+        self.scopes.iter_mut().for_each(|state| state.key.zeroize());
+    }
+}
+
+impl Zeroize for CredChange {
+    fn zeroize(&mut self) {
+        match self {
+            CredChange::Put { content, .. } => content.zeroize(),
+            CredChange::AddScope { key, .. } | CredChange::NewKey { key, .. } => key.zeroize(),
+            CredChange::Delete { .. }
+            | CredChange::DeleteScope { .. }
+            | CredChange::Names { .. }
+            | CredChange::RemoveSessions { .. } => {}
+        }
+    }
 }
 
 fn key32(bytes: &[u8], what: &str) -> Result<[u8; 32]> {
@@ -1040,14 +1099,13 @@ fn list_info(list: &NamesList) -> CredNamesList {
     }
 }
 
-/// The core's content of a record. The record's secrets move into wiped
-/// strings (no copy is left behind).
-fn content_of(content: CredContent) -> Result<Content> {
+/// The core's content of a record its caller holds wiped: the secrets are
+/// copied into the core's own wiped strings.
+fn content_of(content: &CredContent) -> Result<Content> {
     let (content, sessions) = match content {
-        CredContent::Value { value, sessions } => (
-            Content::value(Secret::new(Zeroizing::new(value)))?,
-            sessions,
-        ),
+        CredContent::Value { value, sessions } => {
+            (Content::value(Secret::copy_of(value))?, sessions)
+        }
         CredContent::Connection {
             public_fields,
             secret_fields,
@@ -1055,22 +1113,22 @@ fn content_of(content: CredContent) -> Result<Content> {
         } => (
             Content::connection(
                 public_fields
-                    .into_iter()
-                    .map(|f| (f.name, f.value))
+                    .iter()
+                    .map(|f| (f.name.clone(), f.value.clone()))
                     .collect(),
                 secret_fields
-                    .into_iter()
-                    .map(|f| (f.name, Secret::new(Zeroizing::new(f.value))))
+                    .iter()
+                    .map(|f| (f.name.clone(), Secret::copy_of(&f.value)))
                     .collect(),
             )?,
             sessions,
         ),
-        CredContent::Names { list } => (Content::names(list_of(&list)?), Vec::new()),
+        CredContent::Names { list } => return Ok(Content::names(list_of(list)?)),
     };
     if sessions.is_empty() {
         Ok(content)
     } else {
-        Ok(content.with_sessions(sessions)?)
+        Ok(content.with_sessions(sessions.clone())?)
     }
 }
 
@@ -1106,9 +1164,13 @@ fn content_info(content: &Content) -> CredContent {
     }
 }
 
-/// The core's key of a record; the record's bytes are wiped.
-fn key_of(key: CredKey, what: &str) -> Result<CoreKey> {
-    Ok(CoreKey::new(&key.kid, &*secret32(key.key, what)?)?)
+/// The core's key of a record its caller holds wiped: a copy in the
+/// core's own wiped array.
+fn key_of(key: &CredKey, what: &str) -> Result<CoreKey> {
+    Ok(CoreKey::new(
+        &key.kid,
+        &*Zeroizing::new(key32(&key.key, what)?),
+    )?)
 }
 
 fn stored_of(row: &CredStoredRow) -> StoredRow {
@@ -1119,41 +1181,42 @@ fn stored_of(row: &CredStoredRow) -> StoredRow {
     }
 }
 
-fn change_of(change: CredChange) -> Result<Change> {
+/// The core's change of a record its caller holds wiped.
+fn change_of(change: &CredChange) -> Result<Change> {
     Ok(match change {
         CredChange::Put {
             scope,
             reference,
             content,
         } => Change::Put {
-            scope: scope_of(&scope)?,
-            reference: Reference::parse(&reference)?,
+            scope: scope_of(scope)?,
+            reference: Reference::parse(reference)?,
             content: content_of(content)?,
         },
         CredChange::Delete { scope, reference } => Change::Delete {
-            scope: scope_of(&scope)?,
-            reference: Reference::parse(&reference)?,
+            scope: scope_of(scope)?,
+            reference: Reference::parse(reference)?,
         },
         CredChange::AddScope { scope, key } => Change::AddScope {
-            scope: scope_of(&scope)?,
+            scope: scope_of(scope)?,
             key: key_of(key, "a scope key")?,
         },
         CredChange::DeleteScope { scope } => Change::DeleteScope {
-            scope: scope_of(&scope)?,
+            scope: scope_of(scope)?,
         },
         CredChange::NewKey { scope, key } => Change::NewKey {
-            scope: scope_of(&scope)?,
+            scope: scope_of(scope)?,
             key: key_of(key, "a scope key")?,
         },
-        CredChange::Names { list } => Change::Names(list_of(&list)?),
+        CredChange::Names { list } => Change::Names(list_of(list)?),
         CredChange::RemoveSessions {
             scope,
             reference,
             sessions,
         } => Change::RemoveSessions {
-            scope: scope_of(&scope)?,
-            reference: Reference::parse(&reference)?,
-            sessions,
+            scope: scope_of(scope)?,
+            reference: Reference::parse(reference)?,
+            sessions: sessions.clone(),
         },
     })
 }
@@ -1287,7 +1350,8 @@ pub fn cred_content_json(
     scope: CredScope,
     content: CredContent,
 ) -> Result<String> {
-    let content = content_of(content)?;
+    let content = Zeroizing::new(content);
+    let content = content_of(&content)?;
     content.check(&Reference::parse(&reference)?, &scope_of(&scope)?)?;
     Ok(content.to_json()?.as_str().to_owned())
 }
@@ -1311,13 +1375,16 @@ pub fn cred_seal_value(
     scope: CredScope,
     content: CredContent,
 ) -> Result<String> {
-    let key = secret32(scope_key, "a scope key")?;
+    // Both secrets are held wiped before any check can refuse.
+    let scope_key = Zeroizing::new(scope_key);
+    let content = Zeroizing::new(content);
+    let key = held32(&scope_key, "a scope key")?;
     Ok(sealed::seal_value(
         &key,
         &binding_of(&binding)?,
         &Reference::parse(&reference)?,
         &scope_of(&scope)?,
-        &content_of(content)?,
+        &content_of(&content)?,
     )?)
 }
 
@@ -1333,13 +1400,16 @@ pub fn cred_seal_value_with_nonce(
     content: CredContent,
     nonce: Vec<u8>,
 ) -> Result<String> {
-    let key = secret32(scope_key, "a scope key")?;
+    // Both secrets are held wiped before any check can refuse.
+    let scope_key = Zeroizing::new(scope_key);
+    let content = Zeroizing::new(content);
+    let key = held32(&scope_key, "a scope key")?;
     Ok(sealed::seal_value_with_nonce(
         &key,
         &binding_of(&binding)?,
         &Reference::parse(&reference)?,
         &scope_of(&scope)?,
-        &content_of(content)?,
+        &content_of(&content)?,
         &nonce24(&nonce)?,
     )?)
 }
@@ -1625,8 +1695,10 @@ pub fn cred_seal_grant_with_ikm(
     key: Vec<u8>,
     ikm_e: Vec<u8>,
 ) -> Result<CredSealedGrant> {
-    let key = secret32(key, "a granted key")?;
-    let ikm_e = secret32(ikm_e, "ikm_e")?;
+    // Both secrets are held wiped before any check can refuse.
+    let (key, ikm_e) = (Zeroizing::new(key), Zeroizing::new(ikm_e));
+    let key = held32(&key, "a granted key")?;
+    let ikm_e = held32(&ikm_e, "ikm_e")?;
     let g = grant_for(account, grant_type, &device, kid, scope_hmac)?;
     Ok(sealed_info(grant::seal_grant_with_ikm(&g, &key, &ikm_e)?))
 }
@@ -1974,8 +2046,9 @@ pub fn sign_cred_statement(
 ///
 /// - `Routine` when every change is a connection's new version (the
 ///   same reference, in every scope its entries name, the list of names
-///   unchanged; a row with `sessions` only when the committed row carries
-///   exactly those sessions) or `RemoveSessions`;
+///   unchanged; each row over its committed row, given in the scope's
+///   `rows`, with the same public fields and the same `sessions`, none in
+///   both included, so only the secret changes) or `RemoveSessions`;
 /// - `Routine` when the one change is `Names` and the new list is the
 ///   committed one with entries added, each a connection's with no scope
 ///   (a connection ticked as a whole: the entries it held, in their
@@ -2015,8 +2088,13 @@ impl CredCommit {
         key_id: String,
         nonces: Option<Vec<Vec<u8>>>,
     ) -> Result<Self> {
+        // Every secret handed in (the index key, each scope's key, each
+        // change's content and key) is held wiped before any check can
+        // refuse.
+        let input = Zeroizing::new(input);
+        let changes = Zeroizing::new(changes);
         let list = log.lock();
-        let index = key_of(input.index, "an index key")?;
+        let index = key_of(&input.index, "an index key")?;
         let directory = match &input.directory {
             Some(directory) => Some(verified_directory(&list, &input.floor, directory)?),
             None => {
@@ -2028,7 +2106,7 @@ impl CredCommit {
         };
         let hmacs = IndexKeys::derive(index.key());
         let mut scopes = Vec::with_capacity(input.scopes.len());
-        for state in input.scopes {
+        for state in &input.scopes {
             let not_pinned = || {
                 Refusal::new(
                     RefusalClass::Mismatch,
@@ -2048,15 +2126,12 @@ impl CredCommit {
             };
             scopes.push(ScopeState {
                 scope,
-                key: key_of(state.key, "a scope key")?,
+                key: key_of(&state.key, "a scope key")?,
                 manifest,
                 rows: state.rows.iter().map(stored_of).collect(),
             });
         }
-        let changes = changes
-            .into_iter()
-            .map(change_of)
-            .collect::<Result<Vec<_>>>()?;
+        let changes = changes.iter().map(change_of).collect::<Result<Vec<_>>>()?;
         let input = CommitInput {
             list: &list,
             signer: &input.signer,
@@ -2326,7 +2401,8 @@ pub fn cred_key_to_grant_scope(
     index: CredKey,
     scope: CredScope,
 ) -> Result<CredKeyToGrant> {
-    let index = key_of(index, "an index key")?;
+    let index = Zeroizing::new(index);
+    let index = key_of(&index, "an index key")?;
     let directory = verified_directory(&log.lock(), &floor, &directory)?;
     Ok(key_to_grant_info(&KeyToGrant::scope(
         &directory,
@@ -2346,7 +2422,9 @@ fn grant_to_sign(sealed: grant::SealedGrant, request: &CoreRequest) -> CredGrant
 /// kid) to one host and gives the grant's statement, checked against `log`
 /// as `signer`: sign it with a `CredStatementRequest` of kind `Grant`
 /// (purpose `Credentials`). `device` is a current host of `log`
-/// (`Credential{mismatch}` for one the list doesn't hold or removed).
+/// (`Credential{mismatch}` for one the list doesn't hold or removed), and
+/// a `host` scope's key goes to that host only (`Credential{mismatch}`
+/// for any other device).
 /// **Authenticate the host's device key first** (e2e-encryption "Before a
 /// manager seals a grant to a host"), never take it from the Station's
 /// row.
@@ -2358,7 +2436,8 @@ pub fn cred_grant_request(
     key: CredKey,
     device: CredDevice,
 ) -> Result<CredGrantToSign> {
-    let key = key_of(key, "a granted key")?;
+    let key = Zeroizing::new(key);
+    let key = key_of(&key, "a granted key")?;
     let (sealed, request) = commit::grant_request(
         &log.lock(),
         &signer,
@@ -2381,8 +2460,10 @@ pub fn cred_grant_request_with_ikm(
     device: CredDevice,
     ikm_e: Vec<u8>,
 ) -> Result<CredGrantToSign> {
-    let key = key_of(key, "a granted key")?;
-    let ikm_e = secret32(ikm_e, "ikm_e")?;
+    // Both secrets are held wiped before any check can refuse.
+    let (key, ikm_e) = (Zeroizing::new(key), Zeroizing::new(ikm_e));
+    let key = key_of(&key, "a granted key")?;
+    let ikm_e = held32(&ikm_e, "ikm_e")?;
     let (sealed, request) = commit::grant_request_with_ikm(
         &log.lock(),
         &signer,
@@ -2417,12 +2498,18 @@ pub fn cred_keys_called_for(
         .collect())
 }
 
-/// What a change of the device list, from `before` to `after`, calls for
-/// among `scopes` (the scopes the directory holds): the scopes that get a
-/// new key because a host that held it no longer does (it left a project,
-/// the project or a repo left it, or it left the list), the scopes deleted
-/// (a removed project's, a removed host's own), and whether the index key
-/// is rotated (a host left the list).
+/// What one entry of the device list calls for among `scopes` (the scopes
+/// the directory holds): the scopes that get a new key because a host that
+/// held it no longer does (it left a project, the project or a repo left
+/// it, or it left the list), the scopes deleted (a removed project's, a
+/// removed host's own), and whether the index key is rotated (a host left
+/// the list).
+///
+/// Call it once per device-list entry: `before` is the list before that
+/// entry and `after` the list after it. A view carries host ids only, so
+/// across several entries a host removed and added again (the same id, new
+/// device keys) is in both views, and the rotation its removal calls for
+/// would be missed.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_change_calls_for(
     before: CredListView,

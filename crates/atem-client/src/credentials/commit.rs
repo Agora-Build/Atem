@@ -33,9 +33,12 @@
 //! the changes alone. A commit is routine, signed with no confirmation,
 //! only when every change in it is one of:
 //! - a connection's new version, in every scope its entries name, with the
-//!   list unchanged ("A new key from the service"); a row of it with
-//!   `sessions` counts only when the committed row carries exactly those
-//!   sessions;
+//!   list unchanged ("A new key from the service"): each row put is over a
+//!   committed row the commit was given, with the same public fields and
+//!   the same sessions (none in both included), so only the secret
+//!   changes. A row the manifest doesn't list, a committed row the commit
+//!   lacks, a changed public field (`base_url`, `app_id`) or other
+//!   sessions ask the fresh confirmation;
 //! - [`Change::RemoveSessions`]: session ids taken from a `sessions` row,
 //!   or that row deleted when none is left ("For one session"), built from
 //!   the committed row, nothing else changed;
@@ -117,7 +120,9 @@ pub struct StoredRow {
 /// its manifest as the verified directory pins it, and the stored rows the
 /// commit needs: every row of a scope that gets a new key; the row of the
 /// list of names (in `global`) for a commit that puts or deletes a row,
-/// deletes a scope or changes the list; a row whose sessions it changes.
+/// deletes a scope or changes the list; a row whose sessions it changes;
+/// a connection's row it puts a new version of (without it the commit asks
+/// the fresh confirmation).
 #[derive(Debug, Clone)]
 pub struct ScopeState {
     pub scope: Scope,
@@ -175,8 +180,9 @@ pub enum Change {
 /// What the signer's key provider is asked for a commit's statements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Confirmation {
-    /// No confirmation: the commit only gives a connection its new
-    /// version, takes sessions away, or lists connections with no scope.
+    /// No confirmation: the commit only gives a connection a new secret
+    /// (its public fields and its sessions as committed), takes sessions
+    /// away, or lists connections with no scope.
     Routine,
     /// The owner's fresh confirmation, never a cached approval.
     Fresh,
@@ -411,6 +417,18 @@ fn not_listed() -> Refusal {
 
 fn same_sessions(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|id| b.contains(id))
+}
+
+/// Whether a connection's new content is its committed row's with nothing
+/// but the secret changed: the same public fields and the same sessions
+/// (none in both included).
+fn only_secret_differs(committed: &Content, content: &Content) -> bool {
+    match (committed, content) {
+        (Content::Connection(old), Content::Connection(new)) => {
+            old.public() == new.public() && same_sessions(committed.sessions(), content.sessions())
+        }
+        _ => false,
+    }
 }
 
 fn build(
@@ -650,29 +668,25 @@ fn build(
     // Which confirmation.
     let mut confirmation = Confirmation::Routine;
     for change in changes {
-        let routine =
-            match change {
-                Change::RemoveSessions { .. } => true,
-                Change::Names(_) => ticked,
-                Change::Put {
-                    scope,
-                    reference,
-                    content,
-                } if reference.kind() == RefKind::Connection => {
-                    let scope_hmac = hmac_of(scope);
-                    let scoped = &work[&scope_hmac.0];
-                    match scoped.entry(&name_of(scope, reference)?) {
-                        None => false,
-                        Some(_) if content.sessions().is_empty() => true,
-                        Some(entry) => scoped.open(account, &scope_hmac, entry)?.is_some_and(
-                            |(_, committed)| {
-                                same_sessions(committed.sessions(), content.sessions())
-                            },
-                        ),
-                    }
+        let routine = match change {
+            Change::RemoveSessions { .. } => true,
+            Change::Names(_) => ticked,
+            Change::Put {
+                scope,
+                reference,
+                content,
+            } if reference.kind() == RefKind::Connection => {
+                let scope_hmac = hmac_of(scope);
+                let scoped = &work[&scope_hmac.0];
+                match scoped.entry(&name_of(scope, reference)?) {
+                    None => false,
+                    Some(entry) => scoped
+                        .open(account, &scope_hmac, entry)?
+                        .is_some_and(|(_, committed)| only_secret_differs(&committed, content)),
                 }
-                _ => false,
-            };
+            }
+            _ => false,
+        };
         if !routine {
             confirmation = Confirmation::Fresh;
         }
@@ -1054,9 +1068,12 @@ fn check_list(
 /// `(sealed, request)`. `key` is the key `grant` names (`mismatch` at
 /// another kid) and `device` a current host of `list` with its
 /// authenticated device key (`mismatch` for a host the list doesn't hold
-/// or removed: a removed host gets no grant). Before this, the manager
-/// authenticates the host's device key (e2e-encryption.md "Before a manager
-/// seals a grant to a host"): that check is the app's.
+/// or removed: a removed host gets no grant). A `host` scope's key goes
+/// only to that host (`mismatch` for any other device); which hosts get a
+/// project's or a repo's key is [`super::holders`]'s to say, the app's to
+/// follow. Before this, the manager authenticates the host's device key
+/// (e2e-encryption.md "Before a manager seals a grant to a host"): that
+/// check is the app's.
 pub fn grant_request(
     list: &Membership,
     signer: &str,
@@ -1100,6 +1117,13 @@ fn granted(
         return Err(Refusal::mismatch(
             "the device isn't a current host of the device list",
         ));
+    }
+    if let Some(Scope::Host(host_id)) = &grant.scope {
+        if *host_id != device.device_id {
+            return Err(Refusal::mismatch(
+                "a host scope's key is granted only to that host",
+            ));
+        }
     }
     Ok(GrantFor {
         account: list.account_id().to_owned(),

@@ -3628,7 +3628,7 @@ const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
 check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
   const log = credLog();
   const store = credStore();
-  eq(cred.commits.cases.length, 14);
+  eq(cred.commits.cases.length, 19);
   const routine = [];
   for (const c of cred.commits.cases) {
     const e = c.expect;
@@ -3697,17 +3697,22 @@ check("credentials: a commit, byte for byte, says which confirmation it asks", (
   eq(routine, [
     "a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
     "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+    "only_the_secret_changed",
   ]);
 });
 check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused", () => {
   const log = credLog();
-  eq(cred.commits.refused.length, 31);
+  eq(cred.commits.refused.length, 38);
+  // A manifest that isn't the directory's pin, or isn't its scope's, is
+  // refused by the binding's own check of the state, in the reader's words.
+  const bindingsWords = {
+    a_stale_manifest: "the manifest counter isn't the directory's pin",
+    a_manifest_of_another_scope: "the manifest's scope_hmac isn't the scope asked for (not in the directory)",
+  };
   for (const c of cred.commits.refused) {
     const [code, detail] = credRefusal(() => new m.CredCommit(log, credCommitInput(c), credChangesOf(c), c.signer));
     eq(code, c.class, c.name);
-    // A manifest that isn't the directory's pin is refused by the binding's
-    // own check of the state, in the reader's words.
-    eq(detail, c.name === "a_stale_manifest" ? "the manifest counter isn't the directory's pin" : c.reason, c.name);
+    eq(detail, bindingsWords[c.name] ?? c.reason, c.name);
   }
   // What the binding checks itself before the core builds: the directory
   // against the app's floor, each manifest as the directory's pin, and a
@@ -3731,7 +3736,7 @@ check("credentials: a commit that breaks a rule, or isn't on a verified state, i
 check("credentials: a commit's keys, granted to current hosts", () => {
   const log = credLog();
   const store = credStore();
-  eq(cred.commits.grants.length, 3);
+  eq(cred.commits.grants.length, 4);
   for (const g of cred.commits.grants) {
     eq(g.device_id, credDevice.deviceId);
     const toGrant = credKeyToGrantOf(g.grant);
@@ -3752,7 +3757,7 @@ check("credentials: a commit's keys, granted to current hosts", () => {
     const signature = m.signCredStatement(store, log, "grant", fresh.statement, "mgr-1", "mgr-1");
     m.verifyCredStatement(log, "grant", fresh.statement, signature, credDevice, null);
   }
-  eq(cred.commits.grants_refused.length, 3);
+  eq(cred.commits.grants_refused.length, 4);
   for (const g of cred.commits.grants_refused) {
     const to = { deviceId: g.device_id, devicePub: unhex(g.device_pub) };
     eq(credRefusal(() => m.credGrantRequest(log, "mgr-1", credKeyToGrantOf(g.grant), credKeyOf(g), to)), [g.class, g.reason], g.about);

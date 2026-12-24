@@ -5021,7 +5021,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let managers = try credManagers()
             let cases = a(o(cred["commits"])["cases"]).map(o)
-            try eq(cases.count, 14)
+            try eq(cases.count, 19)
             var routine: [String] = []
             for c in cases {
                 let name = s(c["name"])
@@ -5122,24 +5122,29 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             try eq(routine, ["a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
-                "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked"])
+                "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+                "only_the_secret_changed"])
             #endif
         }
         check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused") {
             let log = try credLog()
             let commits = o(cred["commits"])
             let refused = a(commits["refused"]).map(o)
-            try eq(refused.count, 31)
+            try eq(refused.count, 38)
+            // A manifest that isn't the directory's pin, or isn't its
+            // scope's, is refused by the binding's own check of the state,
+            // in the reader's words.
+            let bindingsWords: [String: String] = [
+                "a_stale_manifest": "the manifest counter isn't the directory's pin",
+                "a_manifest_of_another_scope": "the manifest's scope_hmac isn't the scope asked for (not in the directory)",
+            ]
             for c in refused {
                 let name = s(c["name"])
                 let (code, detail) = try credRefusal {
                     _ = try CredCommit(log: log, input: credCommitInput(c), changes: credChangesOf(c), keyId: s(c["signer"]))
                 }
                 try eq(code, s(c["class"]), name)
-                // A manifest that isn't the directory's pin is refused by
-                // the binding's own check of the state, in the reader's
-                // words.
-                try eq(detail, name == "a_stale_manifest" ? "the manifest counter isn't the directory's pin" : s(c["reason"]), name)
+                try eq(detail, bindingsWords[name] ?? s(c["reason"]), name)
             }
             // What the binding checks itself before the core builds: the
             // directory against the app's floor, each manifest as the
@@ -5170,7 +5175,7 @@ final class ConformanceTests: XCTestCase {
             let managers = try credManagers()
             let commits = o(cred["commits"])
             let grants = a(commits["grants"]).map(o)
-            try eq(grants.count, 3)
+            try eq(grants.count, 4)
             for g in grants {
                 try eq(s(g["device_id"]), credDevice.deviceId)
                 let toGrant = credKeyToGrantOf(g["grant"])
@@ -5205,7 +5210,7 @@ final class ConformanceTests: XCTestCase {
                 _ = try verifyCredStatement(log: log, kind: .grant, statement: fresh.statement, signature: signature, device: credDevice, valueC1: nil)
             }
             let refused = a(commits["grants_refused"]).map(o)
-            try eq(refused.count, 3)
+            try eq(refused.count, 4)
             for g in refused {
                 let to = CredDevice(deviceId: s(g["device_id"]), devicePub: unhex(s(g["device_pub"])))
                 let got = try credRefusal {

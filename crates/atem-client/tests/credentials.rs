@@ -1886,12 +1886,14 @@ fn verified_directory(list: &Membership, json: &Value) -> VerifiedDirectory {
 }
 
 /// A scope's state as a commit case gives it: its manifest pinned by the
-/// case's directory, or by the earlier one the case names.
+/// case's directory, or by the earlier one the case names. A state given
+/// under another scope's name says whose manifest it is (`manifest_of`).
 fn scope_state(list: &Membership, index: &CredKey, case: &Value, json: &Value) -> ScopeState {
     let scope = scope_from(&json["scope"]);
     let pinned_by = json.get("pinned_by").unwrap_or(&case["directory"]);
     let directory = verified_directory(list, pinned_by);
-    let scope_hmac = IndexKeys::derive(index.key()).scope_hmac(&scope);
+    let manifest_of = json.get("manifest_of").map_or(scope.clone(), scope_from);
+    let scope_hmac = IndexKeys::derive(index.key()).scope_hmac(&manifest_of);
     let ManifestPin::Pinned(manifest) =
         check_manifest(list, &directory, &scope_hmac, &signed(&json["manifest"])).unwrap()
     else {
@@ -2004,7 +2006,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
     let list = device_list();
     let keys = signer_keys(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 14);
+    assert_eq!(cases.len(), 19);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -2126,7 +2128,8 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
             "a_new_key_with_its_sessions_row",
             "the_last_session_ended",
             "a_connection_ticked_as_a_whole",
-            "another_connection_ticked"
+            "another_connection_ticked",
+            "only_the_secret_changed"
         ]
     );
 }
@@ -2136,7 +2139,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
     let v = vectors();
     let list = device_list();
     let refused = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 31);
+    assert_eq!(refused.len(), 38);
     let mut reasons = BTreeSet::new();
     for case in refused {
         let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
@@ -2144,7 +2147,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
         assert_eq!(refusal.reason, s(&case["reason"]), "{}", case["name"]);
         reasons.insert(refusal.reason);
     }
-    assert_eq!(reasons.len(), 28);
+    assert_eq!(reasons.len(), 35);
 }
 
 /// The first commit of an account, by the core, with fresh nonces.
@@ -2293,8 +2296,37 @@ fn only_three_kinds_of_commit_are_routine() {
     with_list["nonces"] = with_value["nonces"].clone();
     with_list.as_object_mut().unwrap().remove("expect");
     assert_eq!(confirmation(&with_list), Ok(Confirmation::Fresh));
-    // A sessions row's new version without the committed row at hand: the
-    // builder can't see the sessions are the same, so it asks.
+    // A public field changed with the secret asks the owner: the app the
+    // key belongs to is another.
+    let mut another_app = routine.clone();
+    another_app["changes"][0]["content"]["public"]["app_id"] = json!("f".repeat(32));
+    another_app.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&another_app), Ok(Confirmation::Fresh));
+    // So does a public field added, or one taken away.
+    let keyed = case("only_the_secret_changed");
+    assert_eq!(confirmation(&keyed), Ok(Confirmation::Routine));
+    let mut added = keyed.clone();
+    added["changes"][0]["content"]["public"]["region"] = json!("eu");
+    added.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&added), Ok(Confirmation::Fresh));
+    let mut taken = keyed.clone();
+    taken["changes"][0]["content"]["public"] = json!({});
+    taken.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&taken), Ok(Confirmation::Fresh));
+    // Without the committed row at hand the builder can't see that only
+    // the secret changes, so it asks: a row for every session,
+    let mut unseen = routine.clone();
+    let project = unseen["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|scope| scope["scope"]["scope"] == "project")
+        .unwrap();
+    assert_eq!(project["rows"].as_array().unwrap().len(), 1);
+    project["rows"] = json!([]);
+    unseen.as_object_mut().unwrap().remove("expect");
+    assert_eq!(confirmation(&unseen), Ok(Confirmation::Fresh));
+    // and a sessions row, whose sessions it can't see are the same.
     let mut unseen = case("a_new_key_with_its_sessions_row");
     assert_eq!(confirmation(&unseen), Ok(Confirmation::Routine));
     let host = unseen["scopes"]
@@ -2401,7 +2433,12 @@ fn a_commits_keys_are_granted_to_current_hosts() {
     let dev = device(&v);
     let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
     let grants = v["commits"]["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 3);
+    assert_eq!(grants.len(), 4);
+    // The host scope's key, to that host.
+    assert_eq!(
+        key_to_grant(&grants[3]["grant"]).scope,
+        Some(Scope::host(&dev.device_id).unwrap())
+    );
     for g in grants {
         let grant = key_to_grant(&g["grant"]);
         let key = CredKey::new(s(&g["kid"]), &unhex32(s(&g["key"]))).unwrap();
@@ -2423,7 +2460,7 @@ fn a_commits_keys_are_granted_to_current_hosts() {
         assert_ne!(fresh.encapped_key, sealed.encapped_key);
     }
     let refused = v["commits"]["grants_refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 3);
+    assert_eq!(refused.len(), 4);
     for g in refused {
         let to = Device {
             device_id: s(&g["device_id"]).into(),
@@ -2440,6 +2477,22 @@ fn a_commits_keys_are_granted_to_current_hosts() {
     let key = CredKey::new(s(&grants[0]["kid"]), &unhex32(s(&grants[0]["key"]))).unwrap();
     let refusal = grant_request(&list, "viewer-1", &grant, &key, &dev).unwrap_err();
     assert_eq!(refusal.class, RefusalClass::SignerNotManager);
+    // A host scope's key goes to that host only: the same grant naming
+    // another host's scope is refused for this device, with the vectors'
+    // ephemeral too, and a project's or the index key's isn't.
+    let host_key = CredKey::new(s(&grants[3]["kid"]), &unhex32(s(&grants[3]["key"]))).unwrap();
+    let mut another = key_to_grant(&grants[3]["grant"]);
+    another.scope = Some(Scope::host("dev-2").unwrap());
+    for refusal in [
+        grant_request(&list, "mgr-1", &another, &host_key, &dev).unwrap_err(),
+        grant_request_with_ikm(&list, "mgr-1", &another, &host_key, &dev, &[7; 32]).unwrap_err(),
+    ] {
+        assert_eq!(refusal.class, RefusalClass::Mismatch);
+        assert_eq!(
+            refusal.reason,
+            "a host scope's key is granted only to that host"
+        );
+    }
 
     // The keys a committed directory pins.
     let held = &v["commits"]["held"];

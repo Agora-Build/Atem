@@ -10,9 +10,10 @@
 //!
 //! Every current host also holds the index grant. [`keys_called_for`]
 //! gives, host by host, the scopes whose key a list calls for;
-//! [`change_calls_for`] what a change of the list calls for: the scopes
-//! that get a new key because a host that held it no longer does (it left
-//! a project, the project or the repo left it, or it left the list), the
+//! [`change_calls_for`] what one entry of the list calls for (it is called
+//! once per entry, with the list before and after it): the scopes that get
+//! a new key because a host that held it no longer does (it left a
+//! project, the project or the repo left it, or it left the list), the
 //! scopes deleted (a removed project's, a removed host's) and whether the
 //! index key is rotated (a host left the list).
 //!
@@ -151,8 +152,15 @@ pub struct KeyChanges {
     pub deleted: Vec<Scope>,
 }
 
-/// What the change of the list from `before` to `after` calls for, among
-/// `scopes` (those the directory holds).
+/// What one entry of the device list calls for, among `scopes` (those the
+/// directory holds): `before` is the list before that entry, `after` the
+/// list after it.
+///
+/// **Called once per device-list entry.** A view carries host ids only,
+/// so across several entries a host removed and added again (a revoked
+/// host paired anew: the same id, new device keys) is in both views, and
+/// what its `remove_host` calls for (its scope deleted, the index key and
+/// every key it held rotated) would be missed.
 pub fn change_calls_for(before: &ListView, after: &ListView, scopes: &[Scope]) -> KeyChanges {
     let held: BTreeSet<&Scope> = scopes.iter().collect();
     let deleted: BTreeSet<&Scope> = held
@@ -301,6 +309,63 @@ mod tests {
         assert!(!calls.index_key);
         assert_eq!(calls.new_keys, vec![Scope::repo(OTHER).unwrap()]);
         assert_eq!(calls.deleted, vec![Scope::project(P2).unwrap()]);
+    }
+
+    #[test]
+    fn a_removed_host_rotates_what_it_held_one_entry_at_a_time() {
+        let with_b = view(
+            &["host-a", "host-b"],
+            &[
+                project(P1, &["host-a", "host-b"], &[REPO]),
+                project(P2, &["host-a"], &[OTHER]),
+            ],
+        );
+        // One entry, `remove_host(host-b)`: its scope is deleted, the index
+        // key is rotated and so is every key it held (global, P1's and the
+        // repo P1 holds), not the ones it never held.
+        let without_b = view(
+            &["host-a"],
+            &[
+                project(P1, &["host-a"], &[REPO]),
+                project(P2, &["host-a"], &[OTHER]),
+            ],
+        );
+        let removed = change_calls_for(&with_b, &without_b, &all_scopes());
+        assert!(removed.index_key);
+        assert_eq!(
+            removed.new_keys,
+            vec![
+                Scope::Global,
+                Scope::project(P1).unwrap(),
+                Scope::repo(REPO).unwrap(),
+            ]
+        );
+        assert_eq!(removed.deleted, vec![Scope::host("host-b").unwrap()]);
+        // The next entry, `add_host(host-b)` (the host paired again, in no
+        // project yet), calls for no rotation.
+        let again = view(
+            &["host-a", "host-b"],
+            &[
+                project(P1, &["host-a"], &[REPO]),
+                project(P2, &["host-a"], &[OTHER]),
+            ],
+        );
+        let added = change_calls_for(&without_b, &again, &all_scopes());
+        assert_eq!(
+            added,
+            KeyChanges {
+                index_key: false,
+                new_keys: vec![],
+                deleted: vec![],
+            }
+        );
+        // Why it is called once per entry: across both entries the host is
+        // in both views, and the removal's rotation of the index key and of
+        // global is not seen.
+        let across = change_calls_for(&with_b, &again, &all_scopes());
+        assert!(!across.index_key);
+        assert!(!across.new_keys.contains(&Scope::Global));
+        assert!(across.deleted.is_empty());
     }
 
     #[test]
