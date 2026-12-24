@@ -340,7 +340,7 @@ mod tests {
     /// detail, which a sender reads with `work_query`, is §11.6 "On the
     /// host"'s, byte for byte (not a row of the Details table: a
     /// resolution's detail is the resolver's own, §11.2); so are the kept
-    /// replies' 30 days and 64 MiB (design I.4.7, which names them too).
+    /// replies' 30 days and 64 MiB.
     #[test]
     fn owner_texts_match_section_11_6_on_the_host() {
         use crate::runtime::host_work::{KEPT_REPLY_BUDGET, KEPT_REPLY_MS, PAYLOAD_RETENTION_MS};
@@ -363,12 +363,6 @@ mod tests {
         let budget = format!("{mib} MiB per host");
         for text in [&kept, &budget] {
             assert!(section.contains(text.as_str()), "§11.6: {text}");
-        }
-        let design = words(include_str!("../../../designs/delegated-host-work.md"));
-        let (_, replies) = design.split_once("### I.4.7 Replies").expect("I.4.7");
-        let replies = replies.split("## I.5").next().unwrap();
-        for text in [&format!("kept for **{days} days**"), &budget] {
-            assert!(replies.contains(text.as_str()), "I.4.7: {text}");
         }
     }
 }

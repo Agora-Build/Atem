@@ -200,5 +200,4 @@ add, update, copy or delete values, approving on your Astation device. Memory an
 contain credential names only; the shared-notes vault is separate from this
 credential store.
 
-See the [Astation credentials guide](https://github.com/Agora-Build/Astation/blob/main/docs/credentials.md)
-and [encrypted reporting protocol](credential-project-reporting.md).
+See the [Astation credentials guide](https://github.com/Agora-Build/Astation/blob/main/docs/credentials.md).

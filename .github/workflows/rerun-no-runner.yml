@@ -37,7 +37,7 @@ name: rerun-no-runner
 
 on:
   workflow_run:
-    workflows: [Test, atem-client-bindings, atem-core, dev-host, r9-harness]
+    workflows: [Test, atem-client-bindings, atem-core, r9-harness]
     types: [completed]
 
 permissions:

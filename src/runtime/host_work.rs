@@ -8971,64 +8971,6 @@ enabled = true
         );
     }
 
-    /// The dev-host artifact's two profiles (`scripts/dev-host/profiles`,
-    /// packaged by `scripts/package-dev-host.sh`), installed under a ROOT as
-    /// `env.sh setup` installs them: their routes consent to the signed
-    /// project and reach their profile's sessions in `$ROOT/work/<name>`,
-    /// the file loads with its root checked on disk, and each profile's
-    /// environment passes the check `atem runtime check` runs (its env
-    /// file).
-    #[test]
-    fn dev_host_profiles_load_with_host_senders() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let profiles = [
-            (
-                "p2-genie",
-                include_str!("../../scripts/dev-host/profiles/p2-genie/runtime.toml"),
-                include_str!("../../scripts/dev-host/profiles/p2-genie/p2-genie.env"),
-            ),
-            (
-                "p2-truck",
-                include_str!("../../scripts/dev-host/profiles/p2-truck/runtime.toml"),
-                include_str!("../../scripts/dev-host/profiles/p2-truck/p2-truck.env"),
-            ),
-        ];
-        for (name, runtime_toml, env) in profiles {
-            let installed = |text: &str| text.replace("@ROOT@", root.to_str().unwrap());
-            std::fs::create_dir_all(root.join("work").join(name)).unwrap();
-            let env_file = root.join(format!("{name}.env"));
-            std::fs::write(&env_file, installed(env)).unwrap();
-            std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-            let mut config: Config = toml::from_str(&installed(runtime_toml)).unwrap();
-            config.inherit(Some("member:owner".into()));
-            config.validate().unwrap();
-            assert!(config.enabled);
-            let roots = config.roots().unwrap();
-            assert_eq!(roots.configured(), [root.join("work").to_str().unwrap()]);
-            let profile = config.profile(name).unwrap();
-            assert_eq!(profile.provider, "claude");
-            assert_eq!(profile.principals, ["member:owner"]);
-            let launch_env = profile.env().unwrap();
-            let fake_dir = root.join("fake").join(name);
-            assert!(launch_env.0.contains(&(
-                "FAKE_DIR".to_string(),
-                fake_dir.to_str().unwrap().to_string()
-            )));
-            let route = config.route(name).unwrap();
-            assert_eq!(route.profile_id, name);
-            // The workspace `env.sh agent launch` runs it in, and no other.
-            assert!(route.covers_path(name) && !route.covers_path("elsewhere"));
-            if name == "p2-genie" {
-                assert_eq!(route.principals, ["project:atem-p2-dev"]);
-                assert!(!config.collab.send && !route.results);
-            } else {
-                assert_eq!(route.principals, ["local", "project:atem-p2-dev"]);
-                assert!(config.collab.send && route.results);
-            }
-        }
-    }
-
     /// `atem runtime check` (design II.2.3): a route's principals (who may
     /// send: consent) and its labels (how agents address it) on lines of
     /// their own, as before; a host-sender principal says what it accepts,
