@@ -709,8 +709,8 @@ impl HostBridge {
         self.work.config.enabled && !self.work.error
     }
 
-    /// The launches to start now. A launch that has not started, local or
-    /// remote, waits out a `runtime.toml` that doesn't load and starts when
+    /// The launches to start now. A launch that has not started waits out a
+    /// `runtime.toml` that doesn't load and starts when
     /// it loads again (spec section 9); hosting switched off (`enabled =
     /// false`, a deliberate stop) and a receipt database fault, which lasts
     /// until a restart (`work_fail`), fence it instead. Fences are evaluated

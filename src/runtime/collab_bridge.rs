@@ -1330,8 +1330,7 @@ impl HostBridge {
     /// What pauses local collaboration, in the owner's words: `runtime.toml`
     /// not loading, hosting switched off, the receipt database failed. A
     /// pause only waits (spec section 9): queued local tasks, replies and
-    /// their deliveries wait, nothing is fenced (but a launch not yet started
-    /// when the database fails, `work_fail`: that lasts until a restart), and
+    /// their deliveries wait, nothing is fenced, and
     /// everything resumes once these are gone. Empty exactly when the pause is over (`local_healthy`
     /// adds the authority checks). `[collab] send = false` is no pause: the
     /// owner's setting refuses new sends only (`collab_unavailable`).
