@@ -1596,6 +1596,48 @@ another device refused and the channel closed), as do
 confirmation, while another thread reads the same log) and `KeyHint.open`
 (while another thread reads the log and offers the hint to a book).
 
+### The field seal and a project's repos document
+
+`atem_client::field_seal` and `atem_client::project_repos` ([projects.md](../projects.md)
+§3; the seal is e2e-encryption.md "What gets encrypted"). The host's cred
+agent uses the same field seal: there is one definition.
+
+- `field_seal(kid, account_key, record, field, plain)` → the `e1.` text
+  (XChaCha20-Poly1305, a fresh random nonce, associated data
+  `<record>\n<field>`; `""` for empty plain text) and `field_open(kid,
+  account_key, record, field, text)` → the plain bytes. `field_kid(text)`
+  says which key a text needs; nothing is authenticated until it opens.
+- `project_repos_build(project_id, repos)` → `ProjectReposData{project_id,
+  repos, document, repos_hash}`: a new document with a fresh random salt, the
+  repos (canonical repo keys, any order, 1 to 256, each once) sorted by bytes.
+  Build one whenever a project's repos change. `document` is its exact bytes:
+  never encode it again.
+- `project_repos_read(document)` reads bytes strictly;
+  `project_repos_hash(document)` is the entry's `repos_hash` (lowercase hex
+  SHA-256 of the exact bytes).
+- `project_repos_seal(kid, account_key, document)` → the `e1.` text the
+  Station keeps: the bytes as they are, after a strict read, sealed as the
+  project the document names (record its id, field `atem-project-repos-v1`).
+  When the account key changes, seal the same bytes under the new key: the
+  digest stays, no entry is signed. `project_repos_open(kid, account_key,
+  project_id, text)` → the bytes.
+- `project_repos_accept(document, repos_hash, project_id)` checks an opened
+  document against its signed entry, in order: the digest, strict JSON within
+  the bounds, `v`, the project. Use nothing of a document before it.
+
+The account key crosses as bytes, as in `key_grant_request`: the `Vec` it (or
+a field's plain text) arrives in is wiped before the call returns; the app
+wipes its own copy and what an open gives it. A refused seal or open is
+`Field{code, detail}`, a refused document `Repos{code, detail}` (§4). JS has
+the same functions in camelCase (`fieldSeal`, `projectReposAccept`, …). The
+known-answer `field_seal_with_nonce`, `project_repos_seal_with_nonce` and
+`project_repos_build_with_salt` exist only with `test-vectors`, never in a
+shipped package.
+
+Tests: `projects/project-repos-v1.json` (written by
+`scripts/gen-repos-vectors.py`) runs in the core's and the FFI's
+`tests/project_repos.rs` and in five checks of each conformance suite.
+
 ### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
@@ -1949,6 +1991,8 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
+| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes) (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
+| `Repos{code, detail}` | a project's repos document refused (the same section), in the acceptance's order: `digest_mismatch`, `malformed` (the builder's only code), `unsupported_version`, `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
 `detail` is for logs and may change; branch on the variant and `code`.
@@ -2108,7 +2152,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (205 checks in JS, 207 in Kotlin and in Swift: the same 205
+- **Conformance** (210 checks in JS, 212 in Kotlin and in Swift: the same 210
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2132,7 +2176,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 205 and 207 above): `custody/custody-v1.json`'s
+  language, of the 210 and 212 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2147,7 +2191,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 205 and 207 above):
+  conformance checks per language, of the 210 and 212 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2159,8 +2203,14 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   the `host.keys` messages read or refused; the migration reports; and
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
+- **The field seal and repos documents** (`tests/project_repos.rs` in the
+  core and the FFI; five conformance checks per language, of the 210 and 212
+  above): `projects/project-repos-v1.json`'s field seals both ways, the
+  fields that don't open, the documents built, read, hashed, sealed and
+  opened, the ones the builder and the reader refuse, and the acceptance in
+  its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  seven conformance checks per language, of the 205 and 207 above):
+  seven conformance checks per language, of the 210 and 212 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the rows' `c1.`
   texts, associated data and statements; the manifests, the directory and

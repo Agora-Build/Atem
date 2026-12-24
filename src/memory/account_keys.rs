@@ -8,13 +8,11 @@
 //! order. See designs/e2e-encryption.md "Keys on disk (atem)".
 use anyhow::{Context, Result, anyhow, bail};
 use atem_client::account_key::{Installed, KeyStatus};
+use atem_client::field_seal::{self, FieldRefusal};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chacha20poly1305::{
-    XChaCha20Poly1305, XNonce,
-    aead::{Aead, AeadCore, KeyInit, Payload},
-};
+#[cfg(test)]
+use chacha20poly1305::XNonce;
 use hmac::{Hmac, Mac};
-use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
@@ -543,27 +541,20 @@ impl CryptOut {
     }
 }
 
-fn field_aad(record: &str, field: &str) -> Vec<u8> {
-    format!("{record}\n{field}").into_bytes()
-}
-
-/// `e1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305, AAD
-/// `"{record}\n{field}"`; empty plain text stays empty.
+/// The shared core's field seal ([`atem_client::field_seal`], the one
+/// definition) under `key`: `e1.<kid>.<base64(nonce ‖ ciphertext)>`; empty
+/// plain text stays empty.
 pub(crate) fn seal_field(
     key: &AccountKey,
     record: &str,
     field: &str,
     plain: &[u8],
 ) -> Result<String> {
-    seal_field_with_nonce(
-        key,
-        record,
-        field,
-        plain,
-        &XChaCha20Poly1305::generate_nonce(&mut OsRng),
-    )
+    field_seal::seal_field(&key.kid, &key.key, record, field, plain).map_err(seal_refused)
 }
 
+/// [`seal_field`] with a given nonce (known answers).
+#[cfg(test)]
 fn seal_field_with_nonce(
     key: &AccountKey,
     record: &str,
@@ -571,55 +562,34 @@ fn seal_field_with_nonce(
     plain: &[u8],
     nonce: &XNonce,
 ) -> Result<String> {
-    if plain.is_empty() {
-        return Ok(String::new());
-    }
-    let cipher = XChaCha20Poly1305::new((&*key.key).into());
-    let ciphertext = cipher
-        .encrypt(
-            nonce,
-            Payload {
-                msg: plain,
-                aad: &field_aad(record, field),
-            },
-        )
-        .map_err(|_| anyhow!("field encryption failed"))?;
-    let mut payload = nonce.to_vec();
-    payload.extend_from_slice(&ciphertext);
-    Ok(format!("e1.{}.{}", key.kid, STANDARD.encode(payload)))
+    field_seal::seal_field_with_nonce(&key.kid, &key.key, record, field, plain, nonce.as_ref())
+        .map_err(seal_refused)
 }
 
+fn seal_refused(why: FieldRefusal) -> anyhow::Error {
+    anyhow!("field encryption failed: {why}")
+}
+
+/// The shared core's open, its refusals in the agent's own words (`FIELD_*`,
+/// which callers match).
 fn open_field<'a>(
     key_of: impl FnOnce(&str) -> Option<&'a AccountKey>,
     record: &str,
     field: &str,
     value: &str,
 ) -> Result<SecretBytes> {
-    if value.is_empty() {
-        return Ok(SecretBytes::default());
+    let key_of = |kid: &str| key_of(kid).map(|key| &*key.key);
+    match field_seal::open_field(key_of, record, field, value) {
+        // The core's own buffer, moved: wiped when this one drops.
+        Ok(mut plain) => Ok(SecretBytes::from_vec(std::mem::take(&mut *plain))),
+        Err(FieldRefusal::Invalid(why)) => Err(why).context(FIELD_INVALID),
+        Err(FieldRefusal::Malformed) => bail!(FIELD_MALFORMED),
+        Err(FieldRefusal::UnavailableKid) => bail!(FIELD_UNAVAILABLE_KID),
+        Err(FieldRefusal::TooShort) => bail!(FIELD_TOO_SHORT),
+        Err(FieldRefusal::AuthFailed) => bail!(FIELD_AUTH_FAILED),
+        // A seal's refusals; an open gives neither.
+        Err(why @ (FieldRefusal::BadKid | FieldRefusal::SealFailed)) => Err(why.into()),
     }
-    let rest = value
-        .strip_prefix("e1.")
-        .ok_or_else(|| anyhow!(FIELD_MALFORMED))?;
-    let (kid, encoded) = rest
-        .split_once('.')
-        .ok_or_else(|| anyhow!(FIELD_MALFORMED))?;
-    let key = key_of(kid).ok_or_else(|| anyhow!(FIELD_UNAVAILABLE_KID))?;
-    let payload = STANDARD.decode(encoded).context(FIELD_INVALID)?;
-    if payload.len() < 40 {
-        bail!(FIELD_TOO_SHORT);
-    }
-    let cipher = XChaCha20Poly1305::new((&*key.key).into());
-    cipher
-        .decrypt(
-            XNonce::from_slice(&payload[..24]),
-            Payload {
-                msg: &payload[24..],
-                aad: &field_aad(record, field),
-            },
-        )
-        .map(SecretBytes::from_vec)
-        .map_err(|_| anyhow!(FIELD_AUTH_FAILED))
 }
 
 /// `h1.<kid>.<hex HMAC-SHA256(K, value)>`.
