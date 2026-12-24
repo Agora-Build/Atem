@@ -132,7 +132,6 @@ fn activity_name(activity: Activity) -> &'static str {
 }
 
 pub struct BrokerSession {
-    self_tags: std::collections::BTreeSet<String>,
     pub id: SessionId,
     pub process_gen: String,
     pub provider: String,
@@ -290,7 +289,6 @@ impl BrokerSession {
         let Place { cwd, workspace_id } = place;
         let chat = ChatSession::new(process_gen.clone(), now_ms());
         Self {
-            self_tags: Default::default(),
             id,
             process_gen,
             provider,
@@ -629,29 +627,6 @@ impl BrokerSession {
         (self.is_live() && info.agent_start_time.is_none())
             .then_some(info.agent_pid)
             .flatten()
-    }
-
-    pub fn self_tags(&self) -> &std::collections::BTreeSet<String> {
-        &self.self_tags
-    }
-
-    pub fn add_tag(&mut self, label: String) -> anyhow::Result<()> {
-        if let Some(problem) = super::host_work::label_problem(&label, false) {
-            anyhow::bail!(problem);
-        }
-        if self.self_tags.len() >= 16 && !self.self_tags.contains(&label) {
-            anyhow::bail!("at most 16 self: tags");
-        }
-        self.self_tags.insert(label);
-        Ok(())
-    }
-
-    pub fn remove_tag(&mut self, label: &str) -> anyhow::Result<()> {
-        if let Some(problem) = super::host_work::label_problem(label, false) {
-            anyhow::bail!(problem);
-        }
-        self.self_tags.remove(label);
-        Ok(())
     }
 
     /// A screen to attach to (running, or exited with its final screen).
@@ -1005,7 +980,6 @@ impl BrokerSession {
             cols,
             generation: self.process_gen.clone(),
             worker_build: self.worker.as_ref().and_then(|w| w.info.build.clone()),
-            self_tags: self.self_tags.iter().cloned().collect(),
         }
     }
 

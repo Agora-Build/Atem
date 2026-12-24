@@ -141,7 +141,7 @@ impl RemotePart {
                     destination: Destination::Select {
                         selectors: t.selectors.clone(),
                         budget: t.budget,
-                        launch: t.launch,
+                        launch: false,
                     },
                 })
                 .collect(),

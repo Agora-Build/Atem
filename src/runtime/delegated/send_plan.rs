@@ -14,8 +14,8 @@
 //!   and the selector stays a local one. `tag:` and `self:` terms ride
 //!   along for each receiver to expand against its own labels.
 //! - **Who can be a target:** a current host with a current `host_enc_key`
-//!   whose shared projects grant `message`, `notify` and `prompt` (and
-//!   `launch` for a launch on message, II.2.3). A host an `atem:` selector
+//!   whose shared projects grant `message`, `notify` and `prompt`. A host
+//!   an `atem:` selector
 //!   names that isn't one refuses the send with the reason; a `project:`
 //!   fan-out skips one, the reason kept for the send's output and its
 //!   message's record (ruling R40; §11.5: "in each case only hosts with a
@@ -59,8 +59,6 @@ pub struct Target {
     pub selectors: Vec<String>,
     /// Its share of the message's 32 agents.
     pub budget: u32,
-    /// The send's `--launch`, where a selector names this host and a route.
-    pub launch: bool,
 }
 
 /// A host a `project:` fan-out planned but can't send to (ruling R40),
@@ -82,16 +80,12 @@ pub struct Plan {
     pub skipped: Vec<Skipped>,
 }
 
-/// The stage-1 refusal of `--launch` without a route to start one on.
-pub const LAUNCH_NEEDS_ROUTE: &str =
-    "use --launch with atem:<atem_id>/<route_id>; the route must allow launch = on_message";
-
 /// The ops a message task needs from a host sender's project (II.2.3).
 const TASK_OPS: [ProjectOp; 3] = [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt];
 
-/// The plan of `to` (already valid selectors) from `me` on `list`, with
-/// the send's `launch`; why it can't be sent otherwise.
-pub fn plan(list: &Membership, me: Me<'_>, to: &[String], launch: bool) -> Result<Plan, String> {
+/// The plan of `to` (already valid selectors) from `me` on `list`; why it
+/// can't be sent otherwise.
+pub fn plan(list: &Membership, me: Me<'_>, to: &[String]) -> Result<Plan, String> {
     let selectors: Vec<Selector> = to
         .iter()
         .map(|s| s.parse::<Selector>())
@@ -122,14 +116,6 @@ pub fn plan(list: &Membership, me: Me<'_>, to: &[String], launch: bool) -> Resul
             }
         }
     }
-    let route_named = |host: &str| {
-        selectors.iter().any(
-            |s| matches!(s, Selector::Instance { atem_id, route_id: Some(_) } if atem_id == host),
-        )
-    };
-    if launch && !route_named(me.atem_id) && !hosts.keys().any(|h| route_named(h)) {
-        return Err(LAUNCH_NEEDS_ROUTE.into());
-    }
     if hosts.is_empty() {
         return Ok(Plan {
             local: Some(MAX_AGENTS),
@@ -143,8 +129,7 @@ pub fn plan(list: &Membership, me: Me<'_>, to: &[String], launch: bool) -> Resul
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     for (host_id, picked) in hosts {
-        let launch = launch && route_named(&host_id);
-        match target(list, me, &host_id, launch) {
+        match target(list, me, &host_id) {
             Ok(t) => targets.push(t.with(picked.iter().map(|&i| to[i].clone()).collect(), 0)),
             Err(reason) if !named.contains(&host_id) => skipped.push(Skipped {
                 host_trust_gen: list.host(&host_id).map_or(0, |h| h.host_trust_gen),
@@ -227,8 +212,8 @@ pub fn signs(list: &Membership, me: Me<'_>) -> Result<(), String> {
 }
 
 /// `host_id` as a target: a current host with a current key whose shared
-/// projects grant a task's ops (and `launch` with `launch`).
-fn target(list: &Membership, me: Me<'_>, host_id: &str, launch: bool) -> Result<Target, String> {
+/// projects grant a task's ops.
+fn target(list: &Membership, me: Me<'_>, host_id: &str) -> Result<Target, String> {
     let host = list.host(host_id).ok_or_else(|| {
         format!("{host_id}: no current host of this account's device list has that id")
     })?;
@@ -245,17 +230,11 @@ fn target(list: &Membership, me: Me<'_>, host_id: &str, launch: bool) -> Result<
             "no signed project of this host and {host_id} grants message, notify and prompt"
         ));
     }
-    if launch && !ops.contains(&ProjectOp::Launch) {
-        return Err(format!(
-            "no signed project of this host and {host_id} grants launch"
-        ));
-    }
     Ok(Target {
         host_id: host_id.to_owned(),
         host_trust_gen: host.host_trust_gen,
         selectors: Vec::new(),
         budget: 0,
-        launch,
     })
 }
 

@@ -525,6 +525,62 @@ fn select_resolves_to_no_match_or_forbidden() {
     });
 }
 
+/// A message starts no agent: one carrying `launch` on the wire, to a
+/// route with no agent that consents to B, with a project granting `launch`
+/// and `launch = "on_message"` still in its file, is handled as one without
+/// it: `no_match`, nothing launched, nothing queued.
+#[test]
+fn a_message_carrying_launch_to_a_route_with_no_agent_starts_nothing() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        sign_and_carry(
+            &mut rig,
+            &mut host.s,
+            project_set(
+                "build",
+                ["host", "host-b"],
+                [
+                    ProjectOp::Launch,
+                    ProjectOp::Message,
+                    ProjectOp::Notify,
+                    ProjectOp::Prompt,
+                ],
+                0,
+            )
+            .unwrap(),
+        );
+        rig.bridge.sync_list_view();
+        mb_tick(&mut rig, &mut host, 0);
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        let mut route = rig.bridge.work.config.route("rh").unwrap().clone();
+        route.id = "empty".into();
+        route.paths = vec!["empty".into()];
+        route.launch = crate::runtime::host_work::RouteLaunch::OnMessage;
+        rig.bridge.work.config.routes.push(route);
+        let message = ad_message(
+            &rig,
+            vec![Destination::Select {
+                selectors: vec!["atem:host/empty".into()],
+                budget: 4,
+                launch: true,
+            }],
+        );
+        ad_inbox_request(&rig, &message);
+        ad_admit(&mut rig);
+        assert_eq!(
+            ad_receipts(&rig, &message)[0].delivery,
+            Delivery::NoMatch {}
+        );
+        assert!(ad_tasks(&rig, &message).is_empty());
+        assert_eq!(rows(&rig, "launches"), 0);
+        assert!(rig.bridge.work.pending.is_empty());
+        assert!(rig.bridge.work.launches.is_empty());
+        assert_eq!(ad_inbox_rows(&rig), 0);
+    });
+}
+
 /// A session of route `rh`'s profile besides the rig's: its id (not
 /// waited for: a candidate once added).
 async fn ad_second_session(rig: &mut LocalRig, root: &Path) -> SessionId {

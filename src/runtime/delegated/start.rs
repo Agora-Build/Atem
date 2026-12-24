@@ -47,7 +47,7 @@ use atem_client::membership::entry::MemberKind;
 use atem_client::membership::{MemberState, MemberStatus, Membership};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::host_work::WorkState;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// An unstarted task past its deadline: host-work v1's text (§4), the one
@@ -274,14 +274,6 @@ pub struct StartView {
     live: HashMap<String, StartTask>,
     /// The event a start refused each attempt for.
     refused: HashMap<String, Event>,
-    /// Host senders' launches on message a device-list entry stopped while
-    /// the launcher had them (ruling R51), by request id: their spawn check
-    /// refuses them with the detail ([`Self::stop_launch`]).
-    launches_stopped: HashMap<String, &'static str>,
-    /// Host senders' launches whose spawn check let them go, by request id
-    /// (ruling R51): they started then, so no later entry stops them
-    /// ([`Self::launch_went`]).
-    launches_gone: HashSet<String>,
 }
 
 impl StartView {
@@ -302,8 +294,6 @@ impl StartView {
             clock: None,
             live: HashMap::new(),
             refused: HashMap::new(),
-            launches_stopped: HashMap::new(),
-            launches_gone: HashSet::new(),
         }
     }
 
@@ -374,39 +364,6 @@ impl StartView {
         if let Some(task) = self.live.get_mut(attempt_id) {
             task.list_stop.get_or_insert(event);
         }
-    }
-
-    /// Host senders' launch `request_id`, which the launcher holds, was
-    /// stopped by a device-list entry before its spawn (ruling R51), in the
-    /// transaction that just committed: its spawn check refuses it with
-    /// `detail` from now on. Marked before host-work's applied `seq` that
-    /// covers the entry reaches the view, so the check, which waits until
-    /// then ([`launch_check`]), never lets it go.
-    pub fn stop_launch(&mut self, request_id: &str, detail: &'static str) {
-        self.launches_stopped.insert(request_id.to_string(), detail);
-    }
-
-    /// Why a device-list entry stopped launch `request_id`, if one did.
-    pub fn launch_stopped(&self, request_id: &str) -> Option<&'static str> {
-        self.launches_stopped.get(request_id).copied()
-    }
-
-    /// Launch `request_id`'s spawn check let it go (under the view's lock,
-    /// so no entry's effects can be written between the check and this).
-    pub fn launch_went(&mut self, request_id: &str) {
-        self.launches_gone.insert(request_id.to_string());
-    }
-
-    /// Whether launch `request_id`'s spawn check let it go: a device-list
-    /// entry after that doesn't reach it (it started before the entry).
-    pub fn launch_gone(&self, request_id: &str) -> bool {
-        self.launches_gone.contains(request_id)
-    }
-
-    /// Launch `request_id` left the launcher: forgotten.
-    pub fn forget_launch(&mut self, request_id: &str) {
-        self.launches_stopped.remove(request_id);
-        self.launches_gone.remove(request_id);
     }
 
     /// `attempt_id` ended: forgotten, and the event a start refused it
@@ -798,11 +755,6 @@ pub fn launch_check(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> La
 /// [`launch_check`]'s event, as [`may_start`] gives a task's.
 fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result<(), Event> {
     let adm = &launch.admission;
-    // A host never opens a channel (session-v1 R9.6), so no `host_launch`
-    // is a host sender's; its launch on message comes with the mailbox.
-    if matches!(adm.sender, DelegatedSender::Host { .. }) {
-        return host_launch_event(view, launch, now_d_ms);
-    }
     let sender = in_effect(view, adm)?;
     if view.config.profile(&launch.profile.id) != Some(&launch.profile) {
         return Err(Event::RouteChanged);
@@ -834,63 +786,6 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
         scope_pending,
         true,
     )
-}
-
-/// [`launch_check`]'s event for a host sender's launch on message (design
-/// II.6; host-work-v1 §11.5, "`select` from host senders"): what
-/// [`host_may_start`] checks of its tasks, with the project's `launch` op
-/// too (`HostOp::LaunchOnMessage`), on the route that consented at
-/// admission, still launching on message for the profile approved then,
-/// and last, as a task's ([`host_may_start`]), host-work's effects of the
-/// device list's entries written up to its head (ruling R51: a spawn is a
-/// start; an entry that stopped the launch is then in the start view,
-/// `StartView::launch_stopped`). A record that names a host sender without
-/// its grant fails closed (`Narrowed`).
-fn host_launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result<(), Event> {
-    let adm = &launch.admission;
-    let list = usable(view)?;
-    let Some((host_id, admitted)) = adm.host_admitted() else {
-        return Err(Event::Narrowed);
-    };
-    host_standing(
-        &list.membership,
-        host_id,
-        Some((admitted.generation, admitted.epoch)),
-    )?;
-    let route = view
-        .config
-        .route(&adm.route_id)
-        .filter(|route| {
-            route.revision == adm.route_revision
-                && route.launch == crate::runtime::host_work::RouteLaunch::OnMessage
-                && route.profile_id == launch.profile.id
-                && route.principals.iter().any(|p| p == admitted.consent)
-        })
-        .ok_or(Event::RouteChanged)?;
-    if view.config.profile(&launch.profile.id) != Some(&launch.profile) {
-        return Err(Event::RouteChanged);
-    }
-    let sender = HostSender {
-        host_id,
-        admitted: Some(admitted),
-    };
-    host_sender_permits(
-        &list.membership,
-        &view.host_id,
-        &sender,
-        route,
-        HostOp::LaunchOnMessage,
-    )?;
-    if now_d_ms >= launch.expires_at {
-        return Err(Event::Expired);
-    }
-    waits(view, list, &SenderStanding::default(), adm, false, true)?;
-    // A spawn is a start (ruling R51): as a task, it waits for host-work's
-    // effects of the device list's entries up to its head.
-    if !view.host_effects_at(&list.membership) {
-        return Err(Event::EffectsPending);
-    }
-    Ok(())
 }
 
 /// Host-work's start check in the session host (session-v1 R9.14 item 3):

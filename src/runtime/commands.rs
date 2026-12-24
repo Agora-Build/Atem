@@ -57,49 +57,6 @@ pub async fn sessions(client: &mut RuntimeClient) -> Result<Vec<SessionSummary>>
     .await
 }
 
-pub async fn tag(action: super::protocol::TagOp, name: Option<String>) -> Result<()> {
-    crate::auth::require_pairing("agent collaboration")?;
-    let mut client = RuntimeClient::connect_existing().await?;
-    client.send(&ClientMsg::Tag { action, name }).await?;
-    let (session_id, tags) = reply(&mut client, "tag", |m| match m {
-        RuntimeMsg::Tags { session_id, tags } => Some((session_id, tags)),
-        _ => None,
-    })
-    .await?;
-    println!("{session_id}: {}", tags.join(", "));
-    Ok(())
-}
-
-/// The workspace `atem message send --launch` names
-/// (designs/agent-workspaces.md §6): one of `--workspace`, `--path` (made
-/// absolute against the current directory) and `--create` (with its
-/// `--repo`, `--ref` and `--branch`), or none.
-fn send_workspace(
-    workspace: Option<String>,
-    path: Option<std::path::PathBuf>,
-    create: bool,
-    repo: Option<String>,
-    git_ref: Option<String>,
-    branch: Option<String>,
-) -> Result<Option<super::collab::SendWorkspace>> {
-    use super::collab::SendWorkspace;
-    Ok(match (workspace, path, create) {
-        (Some(id), None, false) => Some(SendWorkspace::Id(id)),
-        (None, Some(path), false) => Some(SendWorkspace::Path(if path.is_absolute() {
-            path
-        } else {
-            std::env::current_dir()?.join(path)
-        })),
-        (None, None, true) => Some(SendWorkspace::Create {
-            repo,
-            git_ref,
-            branch,
-        }),
-        (None, None, false) => None,
-        _ => anyhow::bail!("name one of --workspace, --path and --create"),
-    })
-}
-
 pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;
@@ -110,24 +67,15 @@ pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
             text,
             memory,
             vault,
-            launch,
             expires,
-            workspace,
-            path,
-            create,
-            repo,
-            ref_,
-            branch,
         } => ClientMsg::MessageSend {
             request: super::collab::SendRequest {
                 to,
                 text,
                 memory,
                 vault,
-                launch,
                 expires_ms: super::host_work::duration_ms(&expires)
                     .ok_or_else(|| anyhow!("expiry must be 1s to 24h"))?,
-                workspace: send_workspace(workspace, path, create, repo, ref_, branch)?,
             },
         },
         MessageCommands::Reply {
@@ -557,12 +505,6 @@ pub fn format_list(client: &super::client::Welcome, sessions: &[SessionSummary])
             s.cwd.display()
         ));
         // Why a session isn't running, on its own line.
-        if !s.self_tags.is_empty() {
-            text.push_str(&format!(
-                "                  tags: {}\n",
-                s.self_tags.join(", ")
-            ));
-        }
         if let Some(status) = s.exited.as_ref().filter(|_| s.state != "running") {
             text.push_str(&format!("{:<16}  ({status})\n", ""));
         }
@@ -863,7 +805,6 @@ mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            self_tags: vec![],
             worker_build: None,
         }
     }

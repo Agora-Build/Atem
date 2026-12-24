@@ -8,7 +8,6 @@
 // `local_tests` (the rig); every name here starts with `ws_`.
 
 use crate::runtime::adopt::SpawnWorkspace;
-use crate::runtime::collab::SendWorkspace;
 use crate::session_protocol::membership::r9log::{TestLog, host_now as now, secret};
 use atem_client::channel::Principal;
 use atem_client::session::workspace::{CreateSpec, RootPath, WorkspaceSpec};
@@ -49,7 +48,11 @@ fn ws_configure(rig: &mut LocalRig, extra: &[&str], routes: &str) {
     let path = rig.root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    rig.bridge.work.config = Config::load(&rig.root).unwrap();
+    let config = Config::load(&rig.root).unwrap();
+    // The start view gets it at once too, as `work_config` gives it: a
+    // launch's check may run before the next scheduling pass.
+    rig.bridge.start_view().config = config.clone();
+    rig.bridge.work.config = config;
     // The control state read, no feed covering a service: its work is v1.
     rig.bridge.work.controls = Some(Box::new(crate::runtime::delegated::NoFeeds));
     // And the host's own Station's gate open: a native's launch spawns.
@@ -668,177 +671,6 @@ fn ws_a_local_launch_belongs_to_the_workspace_it_is_in() {
     });
 }
 
-/// Spec §6, launch on message: a send's `--launch` runs in the workspace it
-/// names (`--workspace ws-…`, or `--path <root>/<path>`), which must be one
-/// the route reaches; with neither, a route with one `paths` entry uses it,
-/// any other refuses the send (`--launch needs --workspace, --path or
-/// --create`); `--create` waits for created workspaces.
-#[test]
-fn ws_a_launch_on_message_needs_a_workspace() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        for name in ["launch-a", "launch-b"] {
-            std::fs::create_dir_all(root.join(name)).unwrap();
-        }
-        ws_configure(
-            &mut rig,
-            &[],
-            "[[profiles]]\nid = \"q\"\nrevision = 1\nlabel = \"q\"\nprovider = \"claude\"\n\
-             principals = [\"member:owner\"]\n[[routes]]\nid = \"q\"\nrevision = 1\n\
-             profile_id = \"q\"\nprincipals = [\"local\"]\npaths = [\"launch-a\", \"launch-b\"]\n\
-             launch = \"on_message\"\n",
-        );
-        let send = |rig: &mut LocalRig, workspace: Option<SendWorkspace>| {
-            let message = select_message(rig, "atem:atem-host/q");
-            let origin = origin_of(rig);
-            rig.bridge
-                .collab_accept(
-                    "atem-host",
-                    &message,
-                    &origin,
-                    collab_launch_bridge::LaunchAsk {
-                        launch: true,
-                        workspace: workspace.as_ref(),
-                    },
-                    &rig.sessions,
-                    None,
-                )
-                .map(|()| message)
-        };
-        // Each refusal stands, by kind (never told by its text): its
-        // context publication isn't tried again.
-        let refused = |error: &anyhow::Error| {
-            assert!(
-                matches!(
-                    error.downcast_ref::<workspace_bridge::LaunchWorkspaceError>(),
-                    Some(workspace_bridge::LaunchWorkspaceError::Refused(_))
-                ),
-                "{error}"
-            );
-        };
-        // Neither: two `paths` entries name no one workspace.
-        let error = send(&mut rig, None).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "--launch needs --workspace, --path or --create"
-        );
-        refused(&error);
-        assert_eq!(rows(&rig, "launches"), 0);
-        // `--path`: the directory under the root.
-        send(&mut rig, Some(SendWorkspace::Path(root.join("launch-a")))).unwrap();
-        assert_eq!(rows(&rig, "launches"), 1);
-        let launched = rig.bridge.work.launches.back().unwrap().workspace.clone();
-        assert_eq!(launched.dir, root.join("launch-a"));
-        // `--workspace`: a recorded one (another route's launch would
-        // share the pending one: a new message after it started).
-        rig.bridge.work.launches.clear();
-        rig.bridge.work.pending.clear();
-        let id = crate::runtime::workspace_launch::local_workspace(
-            root,
-            &root.join("runtime"),
-            &root.join("launch-b"),
-        )
-        .unwrap()
-        .id;
-        send(&mut rig, Some(SendWorkspace::Id(id.clone()))).unwrap();
-        assert_eq!(rig.bridge.work.launches.back().unwrap().workspace.id, id);
-        rig.bridge.work.launches.clear();
-        rig.bridge.work.pending.clear();
-        // Refused: a workspace the route doesn't reach, a path under no
-        // root, `--create`.
-        let error = send(&mut rig, Some(SendWorkspace::Path(root.join("project")))).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .starts_with("the launch's workspace: not a workspace route `q` reaches"),
-            "{error}"
-        );
-        refused(&error);
-        let outside = tempfile::tempdir().unwrap();
-        let error = send(&mut rig, Some(SendWorkspace::Path(outside.path().into()))).unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("names no directory under a workspace root"),
-            "{error}"
-        );
-        refused(&error);
-        let error = send(
-            &mut rig,
-            Some(SendWorkspace::Create {
-                repo: None,
-                git_ref: None,
-                branch: None,
-            }),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "--create isn't available for a launch on message yet"
-        );
-        refused(&error);
-        // One `paths` entry that is no directory: refused, naming it.
-        let config = std::fs::read_to_string(root.join("runtime.toml")).unwrap();
-        let with_paths = |paths: &str| {
-            std::fs::write(
-                root.join("runtime.toml"),
-                config.replace("paths = [\"launch-a\", \"launch-b\"]", paths),
-            )
-            .unwrap();
-            Config::load(root).unwrap()
-        };
-        rig.bridge.work.config = with_paths("paths = [\"launch-gone\"]");
-        let error = send(&mut rig, None).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "route `q`'s path \"launch-gone\" names no directory under a workspace root"
-        );
-        refused(&error);
-        // One `paths` entry: the send names none and launches there.
-        rig.bridge.work.config = with_paths("paths = [\"launch-b\"]");
-        send(&mut rig, None).unwrap();
-        assert_eq!(
-            rig.bridge.work.launches.back().unwrap().workspace.dir,
-            root.join("launch-b")
-        );
-    });
-}
-
-/// `atem message send`'s workspace flags go with `--launch` only and are
-/// read for their form before anything resolves.
-#[test]
-fn ws_a_send_checks_its_workspace_flags() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let mut request = send_request(&["atem:atem-host/r"]);
-        request.workspace = Some(SendWorkspace::Id("ws-x".into()));
-        let send = |rig: &mut LocalRig, request: crate::runtime::collab::SendRequest| {
-            let sid = rig.sid.clone();
-            rig.bridge
-                .collab_send("atem-host", &sid, request, &rig.sessions)
-                .unwrap_err()
-                .to_string()
-        };
-        assert_eq!(
-            send(&mut rig, request.clone()),
-            "--workspace, --path and --create go with --launch"
-        );
-        request.launch = true;
-        assert!(send(&mut rig, request.clone()).starts_with("--workspace takes a workspace id"));
-        request.workspace = Some(SendWorkspace::Path("relative".into()));
-        assert!(send(&mut rig, request.clone()).starts_with("--path takes an absolute"));
-        request.workspace = Some(SendWorkspace::Create {
-            repo: None,
-            git_ref: None,
-            branch: None,
-        });
-        assert_eq!(
-            send(&mut rig, request),
-            "--create isn't available for a launch on message yet"
-        );
-    });
-}
-
 /// Passes (with a short sleep each) until `done`; the deadline only bounds
 /// a failure.
 async fn ws_until(rig: &mut LocalRig, mut done: impl FnMut(&mut LocalRig) -> bool) {
@@ -856,9 +688,7 @@ async fn ws_until(rig: &mut LocalRig, mut done: impl FnMut(&mut LocalRig) -> boo
 /// Ruling R7: no Git on the bridge's pass. A launch into a directory whose
 /// project isn't read yet answers `busy`, "reading the workspace's
 /// project", nothing reserved, while a job reads it off the pass; asked
-/// again once the pass collected it, it launches. A local send with
-/// `--launch` waits meanwhile (a publication with nothing to publish, its
-/// own status text), never failed back for it, and launches once read.
+/// again once the pass collected it, it launches.
 #[test]
 fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
     local_test(async |root| {
@@ -904,41 +734,6 @@ fn ws_a_launch_waits_while_its_workspaces_project_is_read() {
         assert_eq!(
             launched[0].workspace.project.as_deref(),
             Some("local:proj-r")
-        );
-
-        // A local send whose launch waits for its workspace's project.
-        std::fs::create_dir_all(root.join("launch-q")).unwrap();
-        let mut request = send_request(&["atem:atem-host/q"]);
-        request.launch = true;
-        let sid = rig.sid.clone();
-        let message_id = rig
-            .bridge
-            .collab_send("atem-host", &sid, request, &rig.sessions)
-            .unwrap();
-        let detail = |rig: &LocalRig| {
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT detail FROM outbox WHERE message_id=?1",
-                    [&message_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .unwrap()
-        };
-        assert_eq!(
-            detail(&rig),
-            "reading the launch's workspace; the send waits"
-        );
-        assert_eq!(rows(&rig, "launches"), 1, "only the first launch's");
-        ws_until(&mut rig, |rig| rows(rig, "launches") == 2).await;
-        assert_eq!(detail(&rig), "delivered to local queue");
-        assert_eq!(
-            rig.bridge.work.launches.back().unwrap().workspace.dir,
-            root.join("launch-q")
         );
     });
 }
@@ -1973,8 +1768,7 @@ fn ws_messages_dont_take_direct() {
 
 /// Review M5: a root itself is never a workspace. A local launch in a root
 /// runs as one outside every root does: no workspace (nothing recorded),
-/// and no route reaches it; `--path <root>` is refused for a launch on
-/// message, saying so.
+/// and no route reaches it.
 #[test]
 fn ws_a_root_itself_is_never_a_workspace() {
     local_test(async |root| {
@@ -1984,7 +1778,7 @@ fn ws_a_root_itself_is_never_a_workspace() {
             &mut rig,
             &[],
             "[[routes]]\nid = \"q\"\nrevision = 1\nprofile_id = \"p\"\n\
-             principals = [\"local\"]\nlaunch = \"on_message\"\n",
+             principals = [\"local\"]\n",
         );
         let state = root.join("runtime");
         assert!(crate::runtime::workspace_launch::local_workspace(root, &state, root).is_none());
@@ -2007,22 +1801,6 @@ fn ws_a_root_itself_is_never_a_workspace() {
         assert!(
             rows.iter().all(|row| !row.path.is_empty()),
             "nothing recorded at the root"
-        );
-        // `--path <root>`: refused, saying why.
-        let route = config.route("q").unwrap().clone();
-        let error = rig
-            .bridge
-            .local_launch_workspace(Some(&SendWorkspace::Path(root.to_path_buf())), &route)
-            .unwrap_err();
-        assert!(
-            matches!(error, workspace_bridge::LaunchWorkspaceError::Refused(_)),
-            "{error}"
-        );
-        assert!(
-            error
-                .to_string()
-                .contains("is a workspace root itself, which is no workspace"),
-            "{error}"
         );
     });
 }
@@ -2693,7 +2471,6 @@ fn ws_codex_is_refused_in_a_clone_whose_configuration_is_off() {
         assert!(!crate::runtime::workspace_launch::still_approved(
             root,
             &profile,
-            None,
             &handed[0].workspace
         ));
         // Opted in: Codex goes ahead.
