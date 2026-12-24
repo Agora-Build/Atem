@@ -583,6 +583,7 @@ impl Rig {
             .env("ATEM_TEST_PTY_FAULTS", faults)
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)

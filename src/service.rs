@@ -1,0 +1,626 @@
+//! `atem runtime` started with the machine: one per-user service for the
+//! user's default profile (a systemd user unit on Linux, a LaunchAgent on
+//! macOS), installed by `atem pair` and removed by `atem unpair`. Commands
+//! are data run through a [`Runner`], which tests replace with a recorder.
+//!
+//! `ATEM_SERVICE=off` installs, removes and calls nothing. A process whose
+//! `HOME` isn't its account's home runs another profile, which the service
+//! doesn't serve: nothing happens there either.
+use std::ffi::OsString;
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+pub const UNIT: &str = "atem-runtime.service";
+pub const LABEL: &str = "build.agora.atem.runtime";
+const LINGER_DIR: &str = "/var/lib/systemd/linger";
+
+/// One command: a program and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cmd {
+    pub program: &'static str,
+    pub args: Vec<String>,
+    /// A failure doesn't stop the action.
+    pub may_fail: bool,
+}
+
+impl Cmd {
+    fn new(program: &'static str, args: &[&str]) -> Self {
+        Self {
+            program,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            may_fail: false,
+        }
+    }
+
+    fn may_fail(mut self) -> Self {
+        self.may_fail = true;
+        self
+    }
+
+    fn text(&self) -> String {
+        format!("{} {}", self.program, self.args.join(" "))
+    }
+}
+
+pub trait Runner {
+    /// Runs `cmd`; the error is one line.
+    fn run(&self, cmd: &Cmd) -> Result<(), String>;
+}
+
+/// Really runs commands.
+pub struct System;
+
+impl Runner for System {
+    fn run(&self, cmd: &Cmd) -> Result<(), String> {
+        let output = std::process::Command::new(cmd.program)
+            .args(&cmd.args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("`{}`: {error}", cmd.text()))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let why = stderr.lines().find(|line| !line.trim().is_empty());
+        Err(match why {
+            Some(why) => format!("`{}`: {}", cmd.text(), why.trim()),
+            None => format!("`{}`: {}", cmd.text(), output.status),
+        })
+    }
+}
+
+fn run_all(runner: &impl Runner, commands: &[Cmd]) -> Result<(), String> {
+    for cmd in commands {
+        if let Err(error) = runner.run(cmd)
+            && !cmd.may_fail
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Linux,
+    Macos,
+}
+
+/// The service of this user's default profile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Service {
+    platform: Platform,
+    /// The unit or plist.
+    file: PathBuf,
+    /// This build's executable.
+    exe: PathBuf,
+    home: PathBuf,
+    path_env: String,
+    user: String,
+    uid: u32,
+    linger_dir: PathBuf,
+}
+
+/// What this process may do about the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Lookup {
+    /// `ATEM_SERVICE=off`.
+    Off,
+    Here(Service),
+}
+
+/// The account this process runs as, from the password database.
+struct Account {
+    name: String,
+    home: PathBuf,
+    uid: u32,
+}
+
+fn account() -> Option<Account> {
+    use std::os::unix::ffi::OsStrExt;
+    let uid = unsafe { libc::getuid() };
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // SAFETY: every pointer is valid for the call, and the strings read
+    // below point into `buffer`, which outlives them.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid,
+            &mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &mut found,
+        )
+    };
+    if status != 0 || found.is_null() {
+        return None;
+    }
+    let (name, home) = unsafe {
+        (
+            std::ffi::CStr::from_ptr(entry.pw_name),
+            std::ffi::CStr::from_ptr(entry.pw_dir),
+        )
+    };
+    Some(Account {
+        name: name.to_str().ok()?.to_string(),
+        home: PathBuf::from(std::ffi::OsStr::from_bytes(home.to_bytes())),
+        uid,
+    })
+}
+
+/// This process's [`Lookup`]; `None` where there is no service (another
+/// profile, another system).
+pub fn find() -> Option<Lookup> {
+    // Unit tests never reach the real service.
+    if cfg!(test) {
+        return None;
+    }
+    let platform = if cfg!(target_os = "linux") {
+        Platform::Linux
+    } else if cfg!(target_os = "macos") {
+        Platform::Macos
+    } else {
+        return None;
+    };
+    let exe = std::env::current_exe().ok()?;
+    locate(platform, |name| std::env::var_os(name), account(), exe)
+}
+
+fn locate(
+    platform: Platform,
+    var: impl Fn(&str) -> Option<OsString>,
+    account: Option<Account>,
+    exe: PathBuf,
+) -> Option<Lookup> {
+    if var("ATEM_SERVICE").is_some_and(|value| value == "off") {
+        return Some(Lookup::Off);
+    }
+    let account = account?;
+    let home = PathBuf::from(var("HOME")?);
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !home.is_absolute() || real(&home) != real(&account.home) {
+        return None;
+    }
+    let file = match platform {
+        Platform::Linux => var("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| home.join(".config"))
+            .join("systemd/user")
+            .join(UNIT),
+        Platform::Macos => home
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist")),
+    };
+    // Linux names a replaced executable "<path> (deleted)".
+    let exe = match exe.to_str().and_then(|exe| exe.strip_suffix(" (deleted)")) {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    };
+    Some(Lookup::Here(Service {
+        platform,
+        file,
+        exe,
+        home,
+        path_env: var("PATH")
+            .and_then(|path| path.into_string().ok())
+            .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into()),
+        user: account.name,
+        uid: account.uid,
+        linger_dir: PathBuf::from(LINGER_DIR),
+    }))
+}
+
+/// `atem pair`: installs the service; the line to print, `None` when there
+/// is none to install.
+pub fn after_pair(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<String> {
+    match lookup? {
+        Lookup::Off => None,
+        Lookup::Here(service) => Some(service.install(runner)),
+    }
+}
+
+/// `atem pair` on an already paired host: installs a missing service.
+pub fn install_if_missing(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<String> {
+    match lookup? {
+        Lookup::Here(service) if !service.installed() => Some(service.install(runner)),
+        _ => None,
+    }
+}
+
+/// `atem unpair`: removes the service; the line to print, `None` when none
+/// was installed.
+pub fn after_unpair(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<String> {
+    match lookup? {
+        Lookup::Off => None,
+        Lookup::Here(service) => service.uninstall(runner),
+    }
+}
+
+/// Starts the runtime through an installed service (`restart`: after one
+/// was stopped to be replaced, rewriting the unit for this build). `None`:
+/// no service, so the caller starts the runtime itself.
+pub fn start(
+    lookup: Option<&Lookup>,
+    runner: &impl Runner,
+    restart: bool,
+) -> Option<Result<(), String>> {
+    match lookup? {
+        Lookup::Here(service) if service.installed() => Some(service.start(runner, restart)),
+        _ => None,
+    }
+}
+
+/// `atem status`'s `Service:` value.
+pub fn status_line(lookup: Option<&Lookup>) -> Option<String> {
+    Some(match lookup? {
+        Lookup::Off => "off (ATEM_SERVICE=off)".into(),
+        Lookup::Here(service) if !service.installed() => {
+            "not installed: run atem pair again".into()
+        }
+        Lookup::Here(service) if service.platform == Platform::Linux && service.lingering() => {
+            "installed (starts at boot)".into()
+        }
+        Lookup::Here(_) => "installed (starts at login)".into(),
+    })
+}
+
+impl Service {
+    fn installed(&self) -> bool {
+        self.file.symlink_metadata().is_ok()
+    }
+
+    fn lingering(&self) -> bool {
+        self.linger_dir.join(&self.user).exists()
+    }
+
+    /// `<home>/.config/atem/runtime.log`, where a detached runtime logs too.
+    fn log(&self) -> PathBuf {
+        self.home.join(".config/atem/runtime.log")
+    }
+
+    /// The unit or plist that runs `self.exe`.
+    fn definition(&self) -> Result<String, String> {
+        let text = |value: &Path| -> Result<String, String> {
+            value
+                .to_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("{} isn't UTF-8", value.display()))
+        };
+        let (exe, home, log) = (text(&self.exe)?, text(&self.home)?, text(&self.log())?);
+        if [&exe, &home, &log, &self.path_env]
+            .iter()
+            .any(|value| value.chars().any(char::is_control))
+        {
+            return Err("a path or PATH holds a control character".into());
+        }
+        Ok(match self.platform {
+            Platform::Linux => unit(&exe, &home, &self.path_env, &log),
+            Platform::Macos => plist(&exe, &home, &self.path_env, &log),
+        })
+    }
+
+    pub fn install_commands(&self) -> Vec<Cmd> {
+        match self.platform {
+            Platform::Linux => vec![systemctl(&["daemon-reload"]), systemctl(&["enable", UNIT])],
+            // Not loaded, normally: the bootout then fails.
+            Platform::Macos => vec![self.bootout().may_fail(), self.bootstrap()],
+        }
+    }
+
+    /// Linux only: makes the user's services start at boot.
+    pub fn linger_command(&self) -> Cmd {
+        Cmd::new(
+            "loginctl",
+            &["--no-ask-password", "enable-linger", &self.user],
+        )
+    }
+
+    /// Run before the file is removed.
+    pub fn uninstall_commands(&self) -> Vec<Cmd> {
+        match self.platform {
+            Platform::Linux => vec![systemctl(&["disable", "--now", UNIT])],
+            Platform::Macos => vec![self.bootout()],
+        }
+    }
+
+    pub fn start_commands(&self) -> Vec<Cmd> {
+        match self.platform {
+            Platform::Linux => vec![systemctl(&["start", UNIT])],
+            Platform::Macos => vec![Cmd::new("launchctl", &["kickstart", &self.target()])],
+        }
+    }
+
+    /// `rewritten`: the file changed, so the service manager reads it again.
+    pub fn restart_commands(&self, rewritten: bool) -> Vec<Cmd> {
+        match self.platform {
+            Platform::Linux => {
+                let mut commands = Vec::new();
+                if rewritten {
+                    commands.push(systemctl(&["daemon-reload"]));
+                }
+                // Also right while systemd still counts the old one active.
+                commands.push(systemctl(&["restart", UNIT]));
+                commands
+            }
+            Platform::Macos if rewritten => vec![
+                self.bootout().may_fail(),
+                self.bootstrap(),
+                Cmd::new("launchctl", &["kickstart", &self.target()]),
+            ],
+            Platform::Macos => vec![Cmd::new("launchctl", &["kickstart", "-k", &self.target()])],
+        }
+    }
+
+    fn target(&self) -> String {
+        format!("gui/{}/{LABEL}", self.uid)
+    }
+
+    fn bootout(&self) -> Cmd {
+        Cmd::new("launchctl", &["bootout", &self.target()])
+    }
+
+    fn bootstrap(&self) -> Cmd {
+        let domain = format!("gui/{}", self.uid);
+        Cmd::new(
+            "launchctl",
+            &["bootstrap", &domain, &self.file.display().to_string()],
+        )
+    }
+
+    fn write(&self, content: &str) -> io::Result<()> {
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        crate::daemon::write_private(&self.file, content.as_bytes())
+    }
+
+    /// The service manager would create the log readable by others.
+    fn create_log(&self) {
+        let log = self.log();
+        if let Some(dir) = log.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(log);
+    }
+
+    fn install(&self, runner: &impl Runner) -> String {
+        let installed = self.definition().and_then(|content| {
+            self.create_log();
+            self.write(&content)
+                .map_err(|error| format!("{}: {error}", self.file.display()))?;
+            run_all(runner, &self.install_commands()).inspect_err(|_| {
+                // Nothing half installed: `atem status` goes by the file.
+                let _ = std::fs::remove_file(&self.file);
+                if self.platform == Platform::Linux {
+                    let _ = runner.run(&systemctl(&["daemon-reload"]));
+                }
+            })
+        });
+        if let Err(error) = installed {
+            return format!(
+                "Warning: couldn't install the Atem service ({error}); the runtime is started when a command needs it, as before."
+            );
+        }
+        match self.platform {
+            Platform::Macos => {
+                "Installed the Atem service: the runtime starts when you log in.".into()
+            }
+            Platform::Linux => {
+                if runner.run(&self.linger_command()).is_ok() || self.lingering() {
+                    "Installed the Atem service: the runtime starts when this machine boots.".into()
+                } else {
+                    format!(
+                        "Installed the Atem service: the runtime starts when you log in. To start it at boot, run `sudo loginctl enable-linger {}`.",
+                        self.user
+                    )
+                }
+            }
+        }
+    }
+
+    fn uninstall(&self, runner: &impl Runner) -> Option<String> {
+        if !self.installed() {
+            return None;
+        }
+        let stopped = run_all(runner, &self.uninstall_commands());
+        if let Err(error) = std::fs::remove_file(&self.file) {
+            return Some(format!(
+                "Warning: couldn't remove the Atem service ({}: {error}).",
+                self.file.display()
+            ));
+        }
+        if self.platform == Platform::Linux {
+            let _ = runner.run(&systemctl(&["daemon-reload"]));
+        }
+        Some(match stopped {
+            Ok(()) => "Removed the Atem service.".into(),
+            Err(error) => format!("Removed the Atem service's file, but {error}."),
+        })
+    }
+
+    fn start(&self, runner: &impl Runner, restart: bool) -> Result<(), String> {
+        self.create_log();
+        let current = std::fs::read_to_string(&self.file)
+            .map_err(|error| format!("{}: {error}", self.file.display()))?;
+        let program = program_of(self.platform, &current);
+        // A restart moves the service to this build; a start only when the
+        // program it names is gone.
+        let stale = program
+            .as_ref()
+            .is_some_and(|program| *program != self.exe && (restart || !program.exists()));
+        if stale {
+            // Only the program changes: PATH and HOME stay as installed.
+            let content = with_program(self.platform, &current, &self.definition()?);
+            self.write(&content)
+                .map_err(|error| format!("{}: {error}", self.file.display()))?;
+        }
+        let commands = if restart || stale {
+            self.restart_commands(stale)
+        } else {
+            self.start_commands()
+        };
+        run_all(runner, &commands)
+    }
+}
+
+fn systemctl(args: &[&str]) -> Cmd {
+    let mut cmd = Cmd::new("systemctl", &["--user"]);
+    cmd.args.extend(args.iter().map(|arg| arg.to_string()));
+    cmd
+}
+
+/// A value inside systemd's double quotes; `%` starts a specifier.
+fn quoted(value: &str) -> String {
+    let value = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{value}\"")
+}
+
+/// The systemd user unit. `KillMode=process`: stopping the runtime leaves
+/// the agents' workers and the cred agent running.
+fn unit(exe: &str, home: &str, path: &str, log: &str) -> String {
+    // `:` keeps systemd from reading `$` in the path as a variable.
+    let verbatim = if exe.contains('$') { ":" } else { "" };
+    let exe = quoted(exe);
+    let home = quoted(&format!("HOME={home}"));
+    let path = quoted(&format!("PATH={path}"));
+    let log = log.replace('%', "%%");
+    format!(
+        "# Written by `atem pair`; `atem unpair` removes it.\n\
+         [Unit]\n\
+         Description=Atem runtime\n\
+         \n\
+         [Service]\n\
+         ExecStart={verbatim}{exe} runtime\n\
+         Environment={home}\n\
+         Environment={path}\n\
+         StandardOutput=append:{log}\n\
+         StandardError=append:{log}\n\
+         Restart=on-failure\n\
+         KillMode=process\n\
+         \n\
+         [Install]\n\
+         WantedBy=default.target\n"
+    )
+}
+
+fn xml(value: &str) -> String {
+    value
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The LaunchAgent. `AbandonProcessGroup`: as `KillMode=process`.
+fn plist(exe: &str, home: &str, path: &str, log: &str) -> String {
+    let (exe, home, path, log) = (xml(exe), xml(home), xml(path), xml(log));
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>{LABEL}</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe}</string>
+        <string>runtime</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>{home}</string>
+        <key>PATH</key>
+        <string>{path}</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>AbandonProcessGroup</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{log}</string>
+    <key>StandardErrorPath</key>
+    <string>{log}</string>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The index of the line naming the program.
+fn program_line(platform: Platform, lines: &[&str]) -> Option<usize> {
+    match platform {
+        Platform::Linux => lines.iter().position(|line| line.starts_with("ExecStart=")),
+        Platform::Macos => lines
+            .iter()
+            .position(|line| line.trim() == "<array>")
+            .map(|at| at + 1)
+            .filter(|at| *at < lines.len()),
+    }
+}
+
+/// The program a unit or plist of ours runs.
+fn program_of(platform: Platform, content: &str) -> Option<PathBuf> {
+    let lines: Vec<&str> = content.lines().collect();
+    let line = lines[program_line(platform, &lines)?];
+    match platform {
+        Platform::Linux => {
+            let quoted = line
+                .strip_prefix("ExecStart=")?
+                .trim_start_matches(':')
+                .strip_prefix('"')?
+                .strip_suffix("\" runtime")?;
+            let mut path = String::new();
+            let mut chars = quoted.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => path.push(chars.next()?),
+                    '%' => path.push(chars.next()?),
+                    c => path.push(c),
+                }
+            }
+            Some(path.into())
+        }
+        Platform::Macos => {
+            let value = line
+                .trim()
+                .strip_prefix("<string>")?
+                .strip_suffix("</string>")?;
+            Some(
+                value
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&")
+                    .into(),
+            )
+        }
+    }
+}
+
+/// `current` with the program line of `fresh`.
+fn with_program(platform: Platform, current: &str, fresh: &str) -> String {
+    let mut lines: Vec<&str> = current.lines().collect();
+    let new: Vec<&str> = fresh.lines().collect();
+    if let (Some(at), Some(from)) = (program_line(platform, &lines), program_line(platform, &new)) {
+        lines[at] = new[from];
+    }
+    lines.join("\n") + "\n"
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

@@ -136,6 +136,23 @@ fn start_runtime(log: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Starts the runtime through its installed service (`restart`: after one
+/// was stopped to be replaced), else detached, as when the service manager
+/// refuses.
+fn start_by_service(log: &Path, restart: bool) -> Result<()> {
+    let service = crate::service::find();
+    match crate::service::start(service.as_ref(), &crate::service::System, restart) {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) => {
+            crate::diagnostics::warn(format!(
+                "Couldn't start the runtime through its service ({error}); starting it directly."
+            ));
+            start_runtime(log)
+        }
+        None => start_runtime(log),
+    }
+}
+
 /// Why connecting failed.
 enum Failure {
     /// Nothing answers: start one. Also a runtime that went away while we
@@ -153,10 +170,11 @@ impl RuntimeClient {
     pub async fn connect_or_start() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        let start = move || start_runtime(&log);
-        let client = Self::connect_or_start_with(&locator, &start, START_WAIT).await?;
+        let start = || start_by_service(&log, false);
+        let client = Self::connect_or_start_with(&locator, start, START_WAIT).await?;
         let own = crate::memory::cred_agent::build_id();
-        replace_other_build(client, &locator, own, &start, START_WAIT, |line| {
+        let restart = || start_by_service(&log, true);
+        replace_other_build(client, &locator, own, &restart, START_WAIT, |line| {
             crate::diagnostics::warn(line)
         })
         .await
@@ -203,7 +221,8 @@ impl RuntimeClient {
     pub async fn reconnect() -> Result<Self> {
         let locator = Locator::default_paths();
         let log = locator.log.clone();
-        Self::connect_or_start_with(&locator, &move || start_runtime(&log), START_WAIT).await
+        Self::connect_or_start_with(&locator, &move || start_by_service(&log, false), START_WAIT)
+            .await
     }
 
     /// The runtime at `locator`, if one answers; `passive`: a client that
@@ -856,7 +875,7 @@ pub async fn start() -> Result<()> {
 pub async fn restart() -> Result<()> {
     let locator = Locator::default_paths();
     let log = locator.log.clone();
-    let start = move || start_runtime(&log);
+    let start = move || start_by_service(&log, true);
     let own = crate::memory::cred_agent::build_id();
     println!(
         "{}",
