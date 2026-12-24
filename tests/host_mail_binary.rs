@@ -866,7 +866,7 @@ impl Drop for Rig {
 /// The row an object's decision leaves in the store.
 #[derive(Debug)]
 enum Row {
-    /// An opened request, cancel or complete: its body's `id`.
+    /// An opened request or cancel: its body's `id`.
     Inbox(String),
     /// A kept result: its body's `id`.
     Result(String),
@@ -2018,10 +2018,13 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
 /// matched against its own `host_id`): admitted into a task delegated as
 /// the sending host's, it starts once host senders' gate opens (the
 /// mailbox read to its head, its request decided), runs on the fake agent and
-/// awaits its result; the statuses come back to the sending host's mailbox
-/// (opened with the shared core): the resolution first, then the task's
-/// later states. The sending host's `complete` then completes it with its
-/// result, and that status comes back too.
+/// completes at its turn's end; the statuses come back to the sending
+/// host's mailbox (opened with the shared core): the resolution first, then
+/// the task's later states, and its answer, the turn's last text, as the
+/// task's one result. Nobody completes a task from the sender's side: the
+/// sending host's `complete` is then refused as a plaintext this host
+/// doesn't read (no inbox row; `invalid_request` by its own id), the task
+/// as it was.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2053,9 +2056,18 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     );
     support::delegated::in_turn(&rig, &task, "HM_RUNS");
     support::delegated::complete_turn(&rig, &task);
-    rig.until_status("awaiting its result", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::AwaitingResult)
+    rig.until_status("completed", |s| {
+        resolved_state(s, &message.message_id) == Some(WorkState::Completed)
     });
+    let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
+    let ResultPlain::Result { task_id, reply } = &result else {
+        unreachable!()
+    };
+    assert_eq!(
+        (task_id.as_str(), reply.text.as_str()),
+        (task.as_str().unwrap(), "done"),
+        "the turn's last text"
+    );
     let record = support::delegated::record(&rig, &task);
     assert_eq!(record["principal"], format!("host:{SENDER}"));
     assert_eq!(
@@ -2065,7 +2077,12 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
         ),
         (&json!("host"), &json!(SENDER))
     );
-    // The sending host completes it.
+    let done = support::delegated::stored(&rig, &task);
+    assert_eq!(
+        done["detail"], "turn done; its final answer is the reply",
+        "{done}"
+    );
+    // The sending host's `complete`: a plaintext this host doesn't read.
     let result = atem_client::session::host_work::ContextSnapshot {
         kind: atem_client::session::host_work::ContextKind::Memory,
         id: "mem_hm".into(),
@@ -2080,15 +2097,20 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
         Some(result),
     );
     rig.put(&complete);
-    support::delegated::wait_stored(
-        &rig,
-        &task,
-        "completed",
-        "explicit correlated result published",
-    );
-    rig.until_status("completed", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Completed)
+    rig.until_status("the complete refused", |s| {
+        *s == ResultPlain::Refusal {
+            object_id: id_of(&complete),
+            refused: "invalid_request".into(),
+        }
     });
+    assert_eq!(
+        rig.refused(),
+        vec![("plaintext_malformed".to_owned(), false)],
+        "its one refusal row, its report sent (none owed)"
+    );
+    assert!(rig.inbox().is_empty(), "no inbox row");
+    assert_eq!(rig.count("mail_stops"), 0, "no early stop");
+    assert_eq!(support::delegated::stored(&rig, &task), done);
 }
 
 /// VII.B 31: a `cancel` from the sending host sits in this host's mailbox
@@ -2548,13 +2570,13 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
         json!({"kind": "reply", "reply": null}),
         "{none}"
     );
-    complete_turn(&rig, &task);
-    rig.until_status("awaiting its result", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::AwaitingResult)
-    });
     let tid = task.as_str().unwrap();
     let out = rig.agent(1, &["message", "reply", "--task", tid, "HM_OWNER_READ"]);
     assert_eq!(out["code"], 0, "{out}");
+    complete_turn(&rig, &task);
+    rig.until_status("completed", |s| {
+        resolved_state(s, &message.message_id) == Some(WorkState::Completed)
+    });
     let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
     let ResultPlain::Result { reply: sent, .. } = &result else {
         unreachable!()
@@ -2593,7 +2615,7 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     assert_eq!(ask(&mut mac, &mut r, &task)["result"], read["result"]);
     rig.two_passes();
     assert_eq!(at_rest(&rig), before, "a read: nothing put or owed again");
-    assert_eq!(stored(&rig, &task)["state"], "awaiting_result");
+    assert_eq!(stored(&rig, &task)["state"], "completed");
 
     // The same answer as a missing task's: the code, and no field but the
     // exchange's own ids differs.
@@ -2787,11 +2809,14 @@ impl Rig {
     }
 
     /// The test host's status of message `id` (its recipient's task
-    /// awaiting its result) and its reply `text` to the task, put into this
-    /// host's mailbox.
+    /// completed at its turn's end) and its reply `text` to the task, put
+    /// into this host's mailbox.
     fn answer_back(&self, id: &str, recipient: &str, task: &str, text: &str) {
-        use atem_client::session::host_work::{ReplyState, ResultReply, digest, result_id};
-        use atem_client::session::messages::{RecipientReceipt, WorkProgress};
+        use atem_client::session::host_work::{
+            ContextSnapshot, ReplyState, ResultReply, digest, result_id,
+        };
+        use atem_client::session::messages::{ContextReference, RecipientReceipt, WorkProgress};
+        let named = ContextSnapshot::naming_reply(task, Some(&digest(text.as_bytes())));
         let me = self.receiver(1);
         let status = ResultPlain::Status {
             message_id: id.into(),
@@ -2801,9 +2826,14 @@ impl Rig {
                     tasks: vec![WorkProgress {
                         task_id: task.into(),
                         receipt_id: uuid::Uuid::new_v4().to_string(),
-                        state: WorkState::AwaitingResult,
-                        detail: "reply submitted".into(),
-                        result: None,
+                        state: WorkState::Completed,
+                        detail: "turn done; its final answer is the reply".into(),
+                        result: Some(ContextReference {
+                            kind: named.kind,
+                            id: named.id,
+                            version: named.version,
+                            digest: named.digest,
+                        }),
                     }],
                 },
             }],
@@ -2860,9 +2890,8 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
     let task = task_of(&message, &sid);
     support::delegated::in_turn(&rig, &task, "HM_REPLIED");
-    support::delegated::complete_turn(&rig, &task);
-    rig.until_status("awaiting its result", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::AwaitingResult)
+    rig.until_status("in its turn", |s| {
+        resolved_state(s, &message.message_id) == Some(WorkState::Submitted)
     });
     rig.station().drop_stored(1);
     let tid = task.as_str().unwrap();
@@ -2954,7 +2983,7 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
         &id,
         &[
             format!("  host {SENDER}  accepted  accepted by the host"),
-            format!("    {task}  awaiting_result  reply submitted"),
+            format!("    {task}  completed  turn done; its final answer is the reply"),
             format!("      reply {result_id}: HM_FROM_OTHER"),
             "      delivered".into(),
         ],
@@ -2986,7 +3015,7 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
     rig.message_status(
         &id,
         &[
-            format!("    {task}  awaiting_result  reply submitted"),
+            format!("    {task}  completed  turn done; its final answer is the reply"),
             format!("      reply {result_id}: HM_KEPT"),
             "      result not delivered: no project with messaging holds both hosts".into(),
         ],

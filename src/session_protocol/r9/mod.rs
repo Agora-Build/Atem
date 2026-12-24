@@ -2556,7 +2556,13 @@ impl R9Host {
                 {
                     refuse(self, code::BUSY, Some("agent hosting is disabled or busy"));
                 } else {
-                    match atem_client::session::host_work::Request::decode(plain) {
+                    use atem_client::session::host_work::Request;
+                    match Request::decode(plain) {
+                        // Nobody completes a task from the sender's side
+                        // (designs/messages-and-tasks.md §8): `work_complete`
+                        // gets what a host-work request the core can't read
+                        // gets, nothing queued or recorded.
+                        Ok(Request::Complete { .. }) => refuse(self, code::INVALID_REQUEST, None),
                         Ok(request) => self.host_work_requests.push_back(HostWorkRequest {
                             attachment: att.to_owned(),
                             request,

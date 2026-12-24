@@ -208,25 +208,18 @@ fn ad_inbox_request(rig: &LocalRig, message: &Message) {
     );
 }
 
-/// B's `cancel` (or with `result` its `complete`) of `task_id`, written
-/// into the inbox: its object id.
-fn ad_inbox_stop(rig: &LocalRig, task_id: &str, complete: bool, expires_at: u64) -> String {
+/// B's `cancel` of `task_id`, written into the inbox: its object id.
+fn ad_inbox_cancel(rig: &LocalRig, task_id: &str, expires_at: u64) -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    let plain = if complete {
-        EnvelopePlain::Complete {
-            task_id: task_id.into(),
-            result: ad_snapshot(),
-        }
-    } else {
-        EnvelopePlain::Cancel {
-            task_id: task_id.into(),
-        }
+    let plain = EnvelopePlain::Cancel {
+        task_id: task_id.into(),
     };
     ad_inbox(rig, &id, expires_at, None, &plain);
     id
 }
 
-/// A result snapshot, as `work_complete` takes one.
+/// A result snapshot, as a resolution or a `complete` plaintext carries
+/// one.
 fn ad_snapshot() -> hw::ContextSnapshot {
     hw::ContextSnapshot {
         kind: hw::ContextKind::Memory,
@@ -345,7 +338,7 @@ fn ad_tasks(rig: &LocalRig, message: &Message) -> Vec<WorkRecord> {
 fn ad_set_state(rig: &LocalRig, task: &WorkRecord, state: WorkState) {
     let mut r = task.clone();
     r.status.state = state;
-    // A completed task carries its result (`work_complete`'s).
+    // A completed task carries its result.
     r.status.result = (state == WorkState::Completed).then(ad_snapshot);
     rig.bridge
         .work
@@ -882,18 +875,16 @@ fn the_limits_refuse_a_request_busy() {
 }
 
 /// Design II.7, II.8: B's `cancel` cancels its own queued or blocked task
-/// (`cancelled before submission`) and its `complete` completes its own
-/// task awaiting its result, with the snapshot; each enqueues the
-/// message's current status. One that isn't reached is also answered by
-/// its own object id (ruling R48), so the sending host stops resending it:
-/// `busy` when its task's state doesn't allow it (running, or a complete
-/// of a task not awaiting its result), `forbidden` when B has no authority
-/// over the task now (a complete once the project's messaging is off, or
-/// the task admitted before B's removal and re-add: the owner's alone). A
-/// removed B's stop reaches nothing and gets no answer (it has no key).
-/// Another sender's stop changes nothing and gets no status.
+/// (`cancelled before submission`) and enqueues the message's current
+/// status. One that isn't reached is also answered by its own object id
+/// (ruling R48), so the sending host stops resending it: `busy` when its
+/// task's state doesn't allow it (running), `forbidden` when B has no
+/// authority over the task now (the task admitted before B's removal and
+/// re-add: the owner's alone). A removed B's stop reaches nothing and gets
+/// no answer (it has no key). Another sender's stop changes nothing and
+/// gets no status.
 #[test]
-fn cancel_and_complete_reach_only_the_senders_current_tasks() {
+fn a_cancel_reaches_only_the_senders_current_tasks() {
     use crate::session_protocol::membership::r9log::secret;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -920,13 +911,13 @@ fn cancel_and_complete_reach_only_the_senders_current_tasks() {
         let (message, task) = admitted(&mut rig);
         // Running: the cancel isn't reached, `busy`.
         ad_set_state(&rig, &task, WorkState::Submitted);
-        let stop = ad_inbox_stop(&rig, &task.task.task_id, false, expires);
+        let stop = ad_inbox_cancel(&rig, &task.task.task_id, expires);
         ad_admit(&mut rig);
         assert_eq!(ad_one_state(&rig, &message).0, WorkState::Submitted);
         refused(&rig, &stop, "busy");
         // Blocked: cancelled.
         ad_set_state(&rig, &task, WorkState::Blocked);
-        ad_inbox_stop(&rig, &task.task.task_id, false, expires);
+        ad_inbox_cancel(&rig, &task.task.task_id, expires);
         ad_admit(&mut rig);
         assert_eq!(
             ad_one_state(&rig, &message),
@@ -950,29 +941,6 @@ fn cancel_and_complete_reach_only_the_senders_current_tasks() {
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(ad_statuses(&rig).len(), statuses);
         assert_eq!(ad_tasks(&rig, &message)[0].status.state, WorkState::Queued);
-        // A complete of a queued task isn't reached, `busy`; awaiting, it
-        // completes.
-        let stop = ad_inbox_stop(&rig, &task.task.task_id, true, expires);
-        ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &message).0, WorkState::Queued);
-        refused(&rig, &stop, "busy");
-        ad_set_state(&rig, &task, WorkState::AwaitingResult);
-        ad_inbox_stop(&rig, &task.task.task_id, true, expires);
-        ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &message).0, WorkState::Completed);
-        let done = ad_tasks(&rig, &message).remove(0);
-        assert_eq!(done.status.result, Some(ad_snapshot()));
-        // The project's messaging off since: a complete is `forbidden`.
-        let (muted, awaiting) = admitted(&mut rig);
-        ad_set_state(&rig, &awaiting, WorkState::AwaitingResult);
-        sign_and_carry(&mut rig, &mut host.s, hs_muted());
-        rig.bridge.sync_list_view();
-        let stop = ad_inbox_stop(&rig, &awaiting.task.task_id, true, expires);
-        ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &muted).0, WorkState::AwaitingResult);
-        refused(&rig, &stop, "forbidden");
-        sign_and_carry(&mut rig, &mut host.s, hs_joined());
-        rig.bridge.sync_list_view();
         // B removed: its cancel reaches nothing, and nothing is answered
         // (the device list's own effects, which would cancel the queued
         // task, don't run here).
@@ -980,7 +948,7 @@ fn cancel_and_complete_reach_only_the_senders_current_tasks() {
         sign_and_carry(&mut rig, &mut host.s, hs_remove_host());
         rig.bridge.sync_list_view();
         let statuses = ad_statuses(&rig).len();
-        ad_inbox_stop(&rig, &queued_task.task.task_id, false, expires);
+        ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
@@ -993,17 +961,138 @@ fn cancel_and_complete_reach_only_the_senders_current_tasks() {
         sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 0);
-        let complete = ad_inbox_stop(&rig, &awaiting.task.task_id, true, expires);
-        let cancel = ad_inbox_stop(&rig, &queued_task.task.task_id, false, expires);
+        let cancel = ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
-        assert_eq!(
-            ad_tasks(&rig, &muted)[0].status.state,
-            WorkState::AwaitingResult
-        );
         assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
-        refused(&rig, &complete, "forbidden");
         refused(&rig, &cancel, "forbidden");
         assert_eq!(ad_inbox_rows(&rig), 0);
+    });
+}
+
+/// B's `complete` of `task_id` to this host, sealed with the shared core
+/// and signed at the list's head: the object and its id.
+fn ad_complete_from_b(rig: &LocalRig, host: &MbHost, task_id: &str) -> (Value, String) {
+    let list = rig.bridge.membership.as_ref().unwrap().membership();
+    let now = host_now().wall_ms;
+    let id = uuid::Uuid::new_v4().to_string();
+    let fields = atem_client::host_mail::MailFields {
+        account_id: "acct".into(),
+        genesis_hash: list.genesis_hash(),
+        sender: atem_client::host_mail::HostRef {
+            host_id: AD_B.into(),
+            host_trust_gen: 1,
+        },
+        recipient: atem_client::host_mail::HostRef {
+            host_id: "host".into(),
+            host_trust_gen: 1,
+        },
+        enc_kid: atem_client::keys::enc_kid(&host.enc_pub).unwrap(),
+        id: id.clone(),
+        created_at: now - 1_000,
+        expires_at: now + HOUR,
+        signed_at_head: list.head(),
+    };
+    let object = atem_client::host_mail::seal_envelope(
+        &host.sender,
+        &atem_client::KeyId::new("host-b"),
+        &fields,
+        &EnvelopePlain::Complete {
+            task_id: task_id.into(),
+            result: ad_snapshot(),
+        },
+        &host.enc_pub,
+    )
+    .unwrap()
+    .to_json();
+    (object, id)
+}
+
+/// Nobody completes a task from the sender's side
+/// (designs/messages-and-tasks.md §8): B's `complete`, sealed with the
+/// shared core and read through the mailbox, is refused as a plaintext
+/// that doesn't read (`plaintext_malformed`: claimed, a refusal row,
+/// reported to B as `invalid_request` by its own object id): no inbox row,
+/// no early stop, its task as it was, whether the task is here or not. A
+/// `complete` row an earlier build left in the inbox is refused at
+/// admission as a row that no longer reads (`malformed`), reported the
+/// same way, the task as it was.
+#[test]
+fn a_host_senders_complete_is_refused_as_a_plaintext_that_doesnt_read() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let expires = host_now().wall_ms + HOUR;
+        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        ad_inbox_request(&rig, &message);
+        ad_admit(&mut rig);
+        let task = ad_tasks(&rig, &message).remove(0);
+        ad_set_state(&rig, &task, WorkState::AwaitingResult);
+        let before = stored_record(&rig, &task.task.task_id);
+        let reason = |rig: &LocalRig, id: &str| -> Option<String> {
+            use rusqlite::OptionalExtension;
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .db
+                .query_row(
+                    "SELECT reason FROM mailbox_refused WHERE object_id=?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap()
+        };
+        let refused = |rig: &LocalRig, id: &str| {
+            assert!(
+                ad_statuses(rig).iter().any(|(_, s)| *s
+                    == ResultPlain::Refusal {
+                        object_id: id.into(),
+                        refused: "invalid_request".into()
+                    }),
+                "{id}"
+            );
+        };
+        let absent = uuid::Uuid::new_v4().to_string();
+        for task_id in [task.task.task_id.as_str(), absent.as_str()] {
+            let (object, id) = ad_complete_from_b(&rig, &host, task_id);
+            ad_deliver(&mut rig, &mut host, &[object]);
+            assert_eq!(ad_inbox_rows(&rig), 0, "no inbox row");
+            assert_eq!(reason(&rig, &id).as_deref(), Some("plaintext_malformed"));
+            ad_admit(&mut rig);
+            refused(&rig, &id);
+        }
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        assert!(admit::stops(db).unwrap().is_empty(), "no early stop");
+        assert_eq!(
+            serde_json::to_value(stored_record(&rig, &task.task.task_id)).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
+        // A row an earlier build wrote.
+        let old = uuid::Uuid::new_v4().to_string();
+        ad_inbox(
+            &rig,
+            &old,
+            expires,
+            None,
+            &EnvelopePlain::Complete {
+                task_id: task.task.task_id.clone(),
+                result: ad_snapshot(),
+            },
+        );
+        ad_admit(&mut rig);
+        assert_eq!(ad_inbox_rows(&rig), 0);
+        assert_eq!(reason(&rig, &old).as_deref(), Some("malformed"));
+        ad_admit(&mut rig);
+        refused(&rig, &old);
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        assert!(admit::stops(db).unwrap().is_empty());
+        assert_eq!(
+            serde_json::to_value(stored_record(&rig, &task.task.task_id)).unwrap(),
+            serde_json::to_value(&before).unwrap()
+        );
     });
 }
 
@@ -1038,7 +1127,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         assert!(mb_gate(&rig));
         let early = ad_message(&rig, vec![agent(&rig)]);
         let task_id = early.recipients[0].recipient_id.clone();
-        ad_inbox_stop(&rig, &task_id, false, now + HOUR);
+        ad_inbox_cancel(&rig, &task_id, now + HOUR);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(
@@ -1060,7 +1149,7 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         // Past its expiry on `D`: dropped by the minute prune, the
         // request's task queues.
         let late = ad_message(&rig, vec![agent(&rig)]);
-        ad_inbox_stop(&rig, &late.recipients[0].recipient_id, false, now + 60_000);
+        ad_inbox_cancel(&rig, &late.recipients[0].recipient_id, now + 60_000);
         ad_admit(&mut rig);
         sp_d(&rig, now + 60_000);
         rig.bridge.work.mail.pruned_at = None;
@@ -1078,10 +1167,10 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         // inbox.
         for i in 0..32 {
             let expires = if i == 0 { now + 60_000 } else { now + HOUR };
-            ad_inbox_stop(&rig, &uuid::Uuid::new_v4().to_string(), false, expires);
+            ad_inbox_cancel(&rig, &uuid::Uuid::new_v4().to_string(), expires);
         }
         let last = ad_message(&rig, vec![agent(&rig)]);
-        ad_inbox_stop(&rig, &last.recipients[0].recipient_id, false, now + HOUR);
+        ad_inbox_cancel(&rig, &last.recipients[0].recipient_id, now + HOUR);
         ad_admit(&mut rig);
         assert_eq!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
@@ -1670,14 +1759,14 @@ fn early_stops_are_never_pruned_under_a_clock_anchor() {
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
         let db = |rig: &LocalRig| admit::stops(&rig.bridge.work.store.as_ref().unwrap().db);
-        ad_inbox_stop(&rig, &uuid::Uuid::new_v4().to_string(), false, now + 60_000);
+        ad_inbox_cancel(&rig, &uuid::Uuid::new_v4().to_string(), now + 60_000);
         ad_admit(&mut rig);
         assert_eq!(db(&rig).unwrap().len(), 1);
         // `D` past the stop's expiry under an anchor: nothing pruned, and a
         // stop arriving past its expiry is kept.
         ad_anchor(&mut rig, &os, false);
         sp_d(&rig, now + 3 * 60_000);
-        ad_inbox_stop(&rig, &uuid::Uuid::new_v4().to_string(), false, now + 60_000);
+        ad_inbox_cancel(&rig, &uuid::Uuid::new_v4().to_string(), now + 60_000);
         ad_admit(&mut rig);
         rig.bridge.work.mail.pruned_at = None;
         mb_tick(&mut rig, &mut host, 1_000);
@@ -1729,7 +1818,7 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
                 task.task.task_id
             ),
         );
-        let cancel = ad_inbox_stop(&rig, &task.task.task_id, false, host_now().wall_ms + HOUR);
+        let cancel = ad_inbox_cancel(&rig, &task.task.task_id, host_now().wall_ms + HOUR);
         // A report whose mark can't be cleared (its update fails).
         db(
             &rig,
@@ -1812,8 +1901,8 @@ fn a_cancel_withdraws_an_attempt_waiting_accepted() {
         blocked(&mut rig, &accepted, BEHIND).await;
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "AD_ACCEPTED");
         hold_host_work(&mut rig);
-        ad_inbox_stop(&rig, &accepted, false, start + HOUR);
-        let busy = ad_inbox_stop(&rig, &running, false, start + HOUR);
+        ad_inbox_cancel(&rig, &accepted, start + HOUR);
+        let busy = ad_inbox_cancel(&rig, &running, start + HOUR);
         ad_admit(&mut rig);
         assert_eq!(
             settled(&rig, &accepted),
@@ -1862,7 +1951,7 @@ fn a_cancel_survives_a_crash_before_its_withdrawal() {
         // The withdrawal waits (as before a recovery), and goes with the
         // process.
         rig.bridge.work.recovered = false;
-        ad_inbox_stop(&rig, &accepted, false, start + HOUR);
+        ad_inbox_cancel(&rig, &accepted, start + HOUR);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0, "the cancel committed");
         assert_eq!(settled(&rig, &accepted).0, WorkState::Submitting);
@@ -1896,7 +1985,7 @@ fn a_cancel_whose_withdrawal_is_lost_is_refused_at_the_start() {
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "AD_N1_LOST");
         hold_host_work(&mut rig);
         rig.bridge.work.recovered = false;
-        ad_inbox_stop(&rig, &accepted, false, start + HOUR);
+        ad_inbox_cancel(&rig, &accepted, start + HOUR);
         ad_admit(&mut rig);
         rig.bridge.work.followups.clear();
         rig.bridge.work.recovered = true;
@@ -1985,26 +2074,23 @@ fn a_cancel_whose_attempt_started_is_answered_busy() {
 }
 
 /// B's `task` of `prompt` runs: its agent replies and its turn ends, so it
-/// awaits its result (a message's task).
-async fn ad_run_awaiting(rig: &mut LocalRig, task: &str, prompt: &str) {
+/// completes with that reply.
+async fn ad_run_done(rig: &mut LocalRig, task: &str, prompt: &str) {
     rig.until(|r| input(r).contains(prompt)).await;
     rig.until(|r| stored_record(r, task).turn_id.is_some())
         .await;
     reply(rig, task, "the answer", &[]).unwrap();
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| stored_record(r, task).status.state == WorkState::AwaitingResult)
+    rig.until(|r| stored_record(r, task).status.state == WorkState::Completed)
         .await;
 }
 
-/// Row 6 re-review, Minor 3: B's `complete` and `cancel` find an
-/// `outcome_unknown` task as the channel's `work_complete` and
-/// `work_cancel` would, reconciled from its receipt first (row 6 review
-/// M5: `mailbox_reconcile`, the rule natives' admission shares). Each task
-/// ran to its turn's end, awaiting its result (a message's task), and is
-/// recorded `outcome_unknown`: the `complete`
-/// completes the first with B's result, no refusal going back; the
-/// `cancel` of the second reconciles it, saved as awaiting its result, and
-/// isn't reached (`busy` by its own id).
+/// Row 6 re-review, Minor 3: B's `cancel` finds an `outcome_unknown` task
+/// as the channel's `work_cancel` would, reconciled from its receipt first
+/// (row 6 review M5: `mailbox_reconcile`, the rule natives' admission
+/// shares). The task ran to its turn's end, completed with its agent's
+/// reply, and is recorded `outcome_unknown`: the `cancel` reconciles it,
+/// saved as completed, and isn't reached (`busy` by its own id).
 #[test]
 fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
     local_test(async |root| {
@@ -2013,18 +2099,6 @@ fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
         let os = ManualOs::at(start);
         let mut host = sp_host(&mut rig, root, &os);
         ad_deliver(&mut rig, &mut host, &[]);
-        let unknown = |rig: &LocalRig, task: &str| {
-            let mut r = stored_record(rig, task);
-            r.status.state = WorkState::OutcomeUnknown;
-            r.status.detail = details::AGENT_EXITED.into();
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .save_work(&r)
-                .unwrap();
-        };
         let refusals = |rig: &LocalRig, id: &str| -> Vec<String> {
             ad_statuses(rig)
                 .into_iter()
@@ -2034,32 +2108,27 @@ fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
                 })
                 .collect()
         };
-
-        let first = host_task(&mut rig, &host.s, "AD_RECONCILE_COMPLETE", start + HOUR);
-        ad_run_awaiting(&mut rig, &first, "AD_RECONCILE_COMPLETE").await;
-        unknown(&rig, &first);
-        let complete = ad_inbox_stop(&rig, &first, true, start + HOUR);
-        ad_admit(&mut rig);
-        assert_eq!(ad_inbox_rows(&rig), 0);
-        let done = stored_record(&rig, &first).status;
-        assert_eq!(
-            (done.state, done.result),
-            (WorkState::Completed, Some(ad_snapshot()))
-        );
-        assert_eq!(refusals(&rig, &complete), Vec::<String>::new());
-
-        let second = host_task(&mut rig, &host.s, "AD_RECONCILE_CANCEL", start + HOUR);
+        let task = host_task(&mut rig, &host.s, "AD_RECONCILE_CANCEL", start + HOUR);
         // Host senders' gate open for the start (this rig's passes keep no
         // Station link).
         rig.bridge.start_view().gates.set_mailbox(true);
-        ad_run_awaiting(&mut rig, &second, "AD_RECONCILE_CANCEL").await;
-        unknown(&rig, &second);
-        let cancel = ad_inbox_stop(&rig, &second, false, start + HOUR);
+        ad_run_done(&mut rig, &task, "AD_RECONCILE_CANCEL").await;
+        let mut r = stored_record(&rig, &task);
+        r.status.state = WorkState::OutcomeUnknown;
+        r.status.detail = details::AGENT_EXITED.into();
+        rig.bridge
+            .work
+            .store
+            .as_ref()
+            .unwrap()
+            .save_work(&r)
+            .unwrap();
+        let cancel = ad_inbox_cancel(&rig, &task, start + HOUR);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(
-            stored_record(&rig, &second).status.state,
-            WorkState::AwaitingResult,
+            stored_record(&rig, &task).status.state,
+            WorkState::Completed,
             "reconciled, saved"
         );
         assert_eq!(refusals(&rig, &cancel), ["busy"]);
@@ -2209,7 +2278,7 @@ fn an_early_stop_kept_before_a_removal_and_a_re_add_no_longer_applies() {
             }],
         );
         let task_id = message.recipients[0].recipient_id.clone();
-        let stop = ad_inbox_stop(&rig, &task_id, false, host_now().wall_ms + HOUR);
+        let stop = ad_inbox_cancel(&rig, &task_id, host_now().wall_ms + HOUR);
         ad_admit(&mut rig);
         assert_eq!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
@@ -2237,64 +2306,6 @@ fn an_early_stop_kept_before_a_removal_and_a_re_add_no_longer_applies() {
                 object_id: stop.clone(),
                 refused: "forbidden".into()
             }));
-    });
-}
-
-/// Review N3: a `complete` opened before its request is kept as an early
-/// stop and taken at the request's admission, where its task is queued,
-/// not awaiting its result: not reached, it is answered `busy` by its own
-/// id; an early cancel of the same task is applied.
-#[test]
-fn an_early_complete_is_answered_by_its_own_id() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let host_target = ad_here(&rig);
-        let message = ad_message(
-            &rig,
-            vec![Destination::Agent {
-                route_id: "rh".into(),
-                route_revision: 1,
-                target: wire::Target {
-                    account_id: host_target.account_id.clone(),
-                    atem_device_id: host_target.atem_device_id.clone(),
-                    host_trust_gen: host_target.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-            }],
-        );
-        let task_id = message.recipients[0].recipient_id.clone();
-        let expires = host_now().wall_ms + HOUR;
-        let complete = ad_inbox_stop(&rig, &task_id, true, expires);
-        let cancel = ad_inbox_stop(&rig, &task_id, false, expires);
-        ad_admit(&mut rig);
-        assert_eq!(
-            admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
-                .unwrap()
-                .len(),
-            2
-        );
-        ad_inbox_request(&rig, &message);
-        ad_admit(&mut rig);
-        assert_eq!(
-            ad_tasks(&rig, &message)[0].status.state,
-            WorkState::Cancelled
-        );
-        let refusals: Vec<ResultPlain> = ad_statuses(&rig)
-            .into_iter()
-            .map(|(_, s)| s)
-            .filter(|s| matches!(s, ResultPlain::Refusal { .. }))
-            .collect();
-        assert_eq!(
-            refusals,
-            [ResultPlain::Refusal {
-                object_id: complete,
-                refused: "busy".into()
-            }],
-            "the cancel applied: no refusal of {cancel}"
-        );
     });
 }
 

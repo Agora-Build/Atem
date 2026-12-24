@@ -27,8 +27,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use atem_client::credentials::grant::{SealedGrant, open_grant_with_secret};
+use atem_client::credentials::names::Reference;
+use atem_client::credentials::sealed::{Content, open_value};
 use atem_client::credentials::statements::GrantType;
-use atem_client::credentials::value::{self, C1, CredText, TextBinding, ct_hash};
+use atem_client::credentials::value::{C1, TextBinding, ct_hash, open_name};
 use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
 use atem_client::credentials::{IndexKeys, Refusal, RefusalClass, Scope};
 use atem_client::encoding::Hash32;
@@ -96,31 +98,28 @@ impl Coded {
     }
 }
 
-/// A scope `cred_hmacs` computes: global, or a project's lowercase
-/// canonical key (a `local:` key, an empty one or one that isn't its own
-/// lowercase is refused `malformed`, as the shared core's `Scope::project`
-/// refuses it).
+/// A scope as an op names it: its kind (`global`, `host`, `project` or
+/// `repo`) and, for all but global, its id. One the shared core's
+/// `Scope::of` refuses is refused `malformed` (a repo key that is a
+/// `local:` key, empty or not its own lowercase among them).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum CredScope {
-    Global,
-    Project { key: String },
+pub struct CredScope {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 impl CredScope {
     fn scope(&self) -> Result<Scope> {
-        match self {
-            CredScope::Global => Ok(Scope::Global),
-            CredScope::Project { key } => Scope::project(key).map_err(Coded::refusal),
-        }
+        Scope::of(&self.kind, self.id.as_deref()).map_err(Coded::refusal)
     }
 }
 
 impl From<&Scope> for CredScope {
     fn from(scope: &Scope) -> Self {
-        match scope {
-            Scope::Global => CredScope::Global,
-            Scope::Project(key) => CredScope::Project { key: key.clone() },
+        CredScope {
+            kind: scope.kind().into(),
+            id: scope.id().map(str::to_owned),
         }
     }
 }
@@ -358,17 +357,30 @@ impl CredKeyring {
         Ok((key, binding, row.name_ct_hash))
     }
 
-    /// `cred_open`: the value of `row`, whose value's `c1.` text is
-    /// `value_c1`, under the scope grant `grant`.
+    /// `cred_open`: the value of `row`, the named value `name` in `scope`
+    /// whose value's `c1.` text is `value_c1`, under the scope grant
+    /// `grant`. The row's sealed JSON is read by the shared core's
+    /// `open_value`; a row of another kind holds no value to hand over
+    /// (`mismatch` when the name is a named value's, else `malformed`).
     pub(crate) fn open_value(
         &mut self,
         holder: &Holder,
         grant: &GrantWire,
         row: &SignedWire,
         value_c1: &str,
+        name: &str,
+        scope: &CredScope,
     ) -> Result<Zeroizing<String>> {
         let (key, binding, _) = self.row_under(holder, grant, row, Some(value_c1))?;
-        value::open(CredText::Value, &key, &binding, value_c1).map_err(Coded::refusal)
+        let reference = Reference::parse(name).map_err(Coded::refusal)?;
+        let scope = scope.scope()?;
+        match open_value(&key, &binding, &reference, &scope, value_c1).map_err(Coded::refusal)? {
+            Content::Value(named) => Ok(Zeroizing::new(named.value().expose().to_owned())),
+            Content::Connection(_) | Content::Names(_) => Err(Coded::error(
+                RefusalClass::Malformed.code(),
+                "only a named value's row holds a value to read",
+            )),
+        }
     }
 
     /// `cred_names`: the display name of each row, under the scope grant
@@ -395,8 +407,8 @@ impl CredKeyring {
                         "name_ct_hash isn't the SHA-256 of the display name's c1. text",
                     ));
                 }
-                value::open(CredText::DisplayName, &key, &binding, &r.name)
-                    .map(|name| name.to_string())
+                open_name(&key, &binding, &r.name)
+                    .map(|name| name.as_str().to_owned())
                     .map_err(Coded::refusal)
             })
             .collect()

@@ -8,14 +8,14 @@
 use atem_client::session::host_work::ResultReply;
 
 /// B's request to this host's agent admitted: its one task, in the state
-/// a dispatch leaves it once its turn ended (awaiting its result, its turn
-/// known), so the agent may reply.
+/// a dispatch leaves it while its turn runs (submitted, its turn known),
+/// so the agent may reply.
 fn rb_task(rig: &mut LocalRig) -> (Message, WorkRecord) {
     let message = ad_message(rig, vec![ad_select(&["atem:host"], 1)]);
     ad_inbox_request(rig, &message);
     ad_admit(rig);
     let mut task = ad_tasks(rig, &message).remove(0);
-    task.status.state = WorkState::AwaitingResult;
+    task.status.state = WorkState::Submitted;
     task.turn_id = Some("turn-1".into());
     rig.bridge
         .work
@@ -318,7 +318,6 @@ fn rb_reply_with(task_id: &str, text: &str, context: Vec<hw::ContextSnapshot>) -
 /// replies delivered.
 fn rb_pass(rig: &mut LocalRig) {
     rig.bridge.results_drain();
-    rig.bridge.remote_stops_pass();
     rig.bridge.remote_deliveries(&rig.sessions);
 }
 
@@ -464,12 +463,7 @@ fn statuses_apply_newest_first_and_a_resolution_never_changes() {
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
         let (m, r) = rb_send(&mut rig);
-        let newer = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_resolved(&m, &r, WorkState::AwaitingResult),
-        );
+        let newer = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
         let older = rb_from_b(
             &rig,
             &host,
@@ -490,7 +484,7 @@ fn statuses_apply_newest_first_and_a_resolution_never_changes() {
                 .collect()
         };
         let task = rb_task_id(&m, &r);
-        assert_eq!(state(&rig), [(task.clone(), "awaiting_result".into())]);
+        assert_eq!(state(&rig), [(task.clone(), "submitted".into())]);
         let mut later = rb_progress(&m, &r, RB_SESSION, WorkState::Expired, "expired");
         later.task_id = task.clone();
         let added = rb_progress(&m, &r, "ses-cccccccccccc", WorkState::Queued, "new");
@@ -561,12 +555,7 @@ fn a_result_waits_for_the_status_naming_its_task() {
         rb_receive(&mut rig, &mut host, &[result]);
         assert_eq!(rows(&rig, "mailbox_results"), 1, "waiting");
         assert!(rb_remote(&rig, &m).is_empty());
-        let status = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_resolved(&m, &r, WorkState::AwaitingResult),
-        );
+        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
         rb_receive(&mut rig, &mut host, &[status]);
         rb_pass(&mut rig);
         assert_eq!(rows(&rig, "mailbox_results"), 0);
@@ -608,12 +597,7 @@ fn a_delivered_result_is_the_shared_vectors_prompt() {
                 serde_json::from_value(input["context"].clone()).unwrap();
             let (m, r) = rb_send(&mut rig);
             let task = rb_task_id(&m, &r);
-            let status = rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            );
+            let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
             let result = rb_from_b(&rig, &host, now, &rb_reply_with(&task, text, context));
             rb_receive(&mut rig, &mut host, &[status, result]);
             let record = rig
@@ -663,12 +647,7 @@ fn a_result_is_delivered_once_as_data_on_a_route_that_takes_results() {
         let now = host_now().wall_ms;
         let (m, r) = rb_send(&mut rig);
         let task = rb_task_id(&m, &r);
-        let status = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_resolved(&m, &r, WorkState::AwaitingResult),
-        );
+        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
         let result = rb_from_b(&rig, &host, now, &rb_reply(&task, "RB_REPLY"));
         rb_receive(&mut rig, &mut host, &[status, result.clone()]);
         let delivery = rb_delivery(&m, &task);
@@ -766,12 +745,7 @@ fn a_result_on_a_route_without_results_is_kept() {
         let (m, r) = rb_send(&mut rig);
         let task = rb_task_id(&m, &r);
         let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            ),
+            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
             rb_from_b(&rig, &host, now, &rb_reply(&task, "kept")),
         ];
         rb_receive(&mut rig, &mut host, &objects);
@@ -837,18 +811,13 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
             sign_and_carry(&mut rig, &mut host.s, action);
             mb_tick(&mut rig, &mut host, 0);
             let objects = [
-                rb_from_b(
-                    &rig,
-                    &host,
-                    now,
-                    &rb_resolved(&m, &r, WorkState::AwaitingResult),
-                ),
+                rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
                 rb_from_b(&rig, &host, now, &rb_reply(&task, "kept as data")),
             ];
             rb_receive(&mut rig, &mut host, &objects);
             assert!(rb_deliveries(&rig).is_empty());
             let row = rb_remote(&rig, &m).remove(0);
-            assert_eq!(row.2, "awaiting_result", "its status recorded");
+            assert_eq!(row.2, "submitted", "its status recorded");
             assert_eq!(row.5.as_deref(), Some(why));
         });
     }
@@ -863,12 +832,7 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
         let (m, r) = rb_send(&mut rig);
         let task = rb_task_id(&m, &r);
         let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            ),
+            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
             rb_from_b(&rig, &host, now, &rb_reply(&task, "queued first")),
         ];
         rb_receive(&mut rig, &mut host, &objects);
@@ -917,7 +881,7 @@ fn rb_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs) {
     rig.bridge.mail_observe();
 }
 
-/// A send to B whose status (B's task awaiting its result) and reply
+/// A send to B whose status (B's task in its turn) and reply
 /// `text` came back and were judged (none delivered yet): the message, its
 /// recipient and B's task.
 fn rb_replied(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> (String, String, String) {
@@ -925,12 +889,7 @@ fn rb_replied(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> (String, Str
     let (m, r) = rb_send(rig);
     let task = rb_task_id(&m, &r);
     let objects = [
-        rb_from_b(
-            rig,
-            host,
-            now,
-            &rb_resolved(&m, &r, WorkState::AwaitingResult),
-        ),
+        rb_from_b(rig, host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
         rb_from_b(rig, host, now, &rb_reply(&task, text)),
     ];
     ad_deliver(rig, host, &objects);
@@ -1045,12 +1004,7 @@ fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
         mb_heads(&mut rig, MB_MAILBOX, 0);
         let task = rb_task_id(&m, &r);
         let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            ),
+            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
             rb_from_b(&rig, &host, now, &rb_reply(&task, "seen there")),
         ];
         rb_receive(&mut rig, &mut host, &objects);
@@ -1064,7 +1018,7 @@ fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
             let t = &row.tasks[0];
             assert_eq!(
                 (t.task_id.as_str(), t.state.as_str(), t.detail.as_str()),
-                (task.as_str(), "awaiting_result", "on B")
+                (task.as_str(), "submitted", "on B")
             );
             let reply = t.reply.as_ref().unwrap();
             assert_eq!(
@@ -1289,7 +1243,7 @@ fn waiting_results_leave_room_for_their_status() {
         ];
         let tasks: Vec<WorkProgress> = sessions
             .iter()
-            .map(|sid| rb_progress(&m, &r, sid, WorkState::AwaitingResult, "on B"))
+            .map(|sid| rb_progress(&m, &r, sid, WorkState::Submitted, "on B"))
             .collect();
         let results: Vec<Value> = tasks
             .iter()
@@ -1347,7 +1301,7 @@ fn a_task_id_reused_across_messages_is_caught() {
         let (m1, r1) = rb_send(&mut rig);
         let (m2, r2) = rb_send(&mut rig);
         let task = rb_task_id(&m1, &r1);
-        let reused = rb_progress(&m1, &r1, RB_SESSION, WorkState::AwaitingResult, "on B");
+        let reused = rb_progress(&m1, &r1, RB_SESSION, WorkState::Submitted, "on B");
         let objects = [
             rb_from_b(
                 &rig,
@@ -1483,7 +1437,7 @@ fn rb_four(m: &str, r: &str) -> Vec<WorkProgress> {
         "ses-eeeeeeeeeeee",
     ]
     .iter()
-    .map(|sid| rb_progress(m, r, sid, WorkState::AwaitingResult, "on B"))
+    .map(|sid| rb_progress(m, r, sid, WorkState::Submitted, "on B"))
     .collect()
 }
 

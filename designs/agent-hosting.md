@@ -487,7 +487,7 @@ owner's local consent in `runtime.toml`.
 - **Who may act on a delegated task.** Its sender, with its current
   authority (still a member under the same key, no revoke, a grant that is
   unexpired, holds `notify` and `prompt` and still covers the target), may
-  query, cancel and complete it, read its reply, resolve its unknown
+  query and cancel it, read its reply, resolve its unknown
   outcome (`work_resolve`) and, holding `interrupt`, interrupt its turn
   (`work_interrupt`). A native member holding `control`, the owner, may
   query any delegated task, read its reply, resolve it and interrupt its
@@ -721,9 +721,8 @@ fixed receipt id, then submits a session-v1 `prompt` with `acquire: true` on the
 sender's channel. It is remote input under the sender's principal: no takeover,
 no local-input exception, no typing into a running tool or approval dialog. The
 scheduler never renews or takes over a lease. The prompt receipt decides the
-task's state: `submitted`, then, for a message's task, `awaiting_result` when
-the turn ends (detail `turn interrupted` when it ended interrupted; a
-`work_enqueue` task follows "Results" below), `failed` when rejected (with the
+task's state: `submitted`, then what "Results" below says when
+the turn ends, `failed` when rejected (with the
 receipt's own detail, for example `control revoked`, `host trust changed` or
 `session closed`), `outcome_unknown` when uncertain. A submitted task whose
 receipt the session host no longer has becomes `outcome_unknown` (detail
@@ -731,8 +730,10 @@ receipt the session host no longer has becomes `outcome_unknown` (detail
 becomes `outcome_unknown` and is reconciled from its receipt; it is never sent
 again.
 
-**Results.** A `work_enqueue` task completes at its turn's end, with the
-turn's final answer as its result (feature `host.turn_results`, listed with
+**Results.** Every task completes at its turn's end, whoever sent it (a
+`work_enqueue` task, a message's agent recipient, another host's task, a
+local one; owner decision 2026-12-24, designs/messages-and-tasks.md §8),
+with the turn's final answer as its result (feature `host.turn_results`, listed with
 hosting on; designs/task-results.md §1, agreed with Astation, #120
 7689758065; [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)
 §4, "Results at the turn's end"): the agent's explicit reply when it made
@@ -741,29 +742,26 @@ session's chat history, redacted and cut to 16 KiB, stored as the task's
 reply; its `result` is the snapshot naming that reply, read with
 `reply_query`. An interrupted turn fails the task (`turn interrupted`), the
 deadline's interrupt expires it (`interrupted at deadline`); the details
-are exact texts clients match. For a message's task a finished turn is not
-a finished task: the sender calls `work_complete` with an immutable result
-snapshot (e.g. the vault entry the work produced); the task becomes
-`completed`. A task awaiting its result no longer holds the session.
+are exact texts clients match. Nobody completes a task from the sender's
+side: `work_complete` is answered `invalid_request`, nothing recorded. A
+task whose explicit reply's context still publishes when its turn ends is
+`awaiting_result` until that reply is submitted, which completes it; it no
+longer holds the session.
 
 **Replies.** The agent working on a task can answer it with `atem message
 reply`, for a task of any sender. The reply is durable, bound to the task, its
-session, process and turn; it never completes a message's task, and is a
-`work_enqueue` task's result at its turn's end. The sender reads it
+session, process and turn, and is the task's result at its turn's end. The sender reads it
 with `reply_query{task_id}` (feature `host.reply`, ops `notify` and `prompt`):
 the same authorization as `work_query`, answered `{kind:"reply", reply}` with
 `reply` `null` until one exists, else `{result_id, state, digest, text,
 context, submitted_at, dropped}` and a state of `publishing`, `submitted` or
 `refused`
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#reply)). The
-reply isn't pushed: poll it, and complete a message's task with
-`work_complete` (a `work_enqueue` task completed at its turn's end takes none:
-`request_id_reused`).
+reply isn't pushed: poll it.
 
 **Cancel and expiry.** `work_cancel` works only while a task is `queued` or
 `blocked`; it never interrupts a turn (use session-v1 `interrupt`, which ends
-the turn and leaves a message's task awaiting its result, and fails a
-`work_enqueue` task, `turn interrupted`). A task not submitted by its
+the turn and fails the task, `turn interrupted`). A task not submitted by its
 `expires_at`, or still awaiting its result or of unknown outcome at it,
 becomes `expired`; nothing is resubmitted. A task whose sender's authority or
 whose route approval changed fails before its deadline (section 4, section 2).
@@ -806,7 +804,7 @@ itself, not on its sender's channel:
 
 Chisel/mark is a message with an `agent` recipient and a `mark` payload: page
 URL and title, up to 128 annotations, and one PNG screenshot descriptor. It
-uses the same route, authority, queue, receipts and explicit result as other
+uses the same route, authority, queue, receipts and turn-end result as other
 work. There is no separate mark queue, no model triage and no background
 `claude -p`.
 
@@ -852,7 +850,8 @@ a minute) drops its payloads only: a task's prompt and context text, a
 message's inline text and context text, a reply's text, and the bytes of an
 upload (with its cached PNG) that no open task names. Ids, principals,
 revisions, session ids, states, details, digests, sizes, timestamps and a
-task's attachment descriptors stay, and so do a `work_complete` result and a
+task's attachment descriptors stay, and so do a completed task's result (the
+snapshot naming its reply, or a resolution's) and a
 message's `mark`. The queries keep answering (`reply_query` says `dropped:
 true`), and a retry is deduplicated by the digest stored at acceptance: the
 identical request returns the recorded receipt, other content is
@@ -950,8 +949,8 @@ Delegated work adds these (on a host that opted in, section 2):
   Local collaboration expands selectors once and persists that resolution, and
   so, with host senders on, does a host sender's receiving host.
 - **Not implemented:** cross-instance result routing and workflow limits.
-  A remote sender reads an agent's reply with `reply_query` (feature
-  `host.reply`) and completes the task with `work_complete`; progress goes back
+  A remote sender reads a task's answer with `reply_query` (feature
+  `host.reply`); progress goes back
   through `work_query`/`message_query`. Local collaboration has durable workflow
   limits counted in messages and one correlated reply per task for every
   sender, delivered into a local sender's agent only with origin-route
@@ -962,8 +961,7 @@ Delegated work adds these (on a host that opted in, section 2):
 - **Not implemented:** resolving an `outcome_unknown` task by hand. It holds
   its session's queue until it expires at its deadline ("expired with its
   outcome unknown"; nothing is resubmitted), unless its agent submits a reply
-  first (the task becomes `awaiting_result`) or, for a local task, its sender
-  completes it. On a host that opted in, a delegated sender's unknown
+  first (the reply completes it). On a host that opted in, a delegated sender's unknown
   outcome is resolved by hand (`work_resolve`; `atem task resolve`, which
   also works once the host opted out; section 7).
 - **Not implemented:** deleting, archiving or compacting records in
@@ -979,18 +977,19 @@ Delegated work adds these (on a host that opted in, section 2):
 
 Agent collaboration stage 1 is released in
 v0.8.5: agents in this runtime can address work by project, tag or
-`atem_id`, with a durable outbox, publish-before-notify, status reports and
-explicit correlated results. It uses this receiver and its approved routes.
-The agent answers any task, whoever sent it, with `atem message reply`; the
-sending agent completes its own task with `atem message complete`, a remote
-sender with `work_complete`. `atem message` and `atem agent tag` connect only
+`atem_id`, with a durable outbox, publish-before-notify and one correlated
+answer per task. It uses this receiver and its approved routes.
+The agent may answer any task, whoever sent it, with `atem message reply`; a
+task completes when its turn ends, its answer that reply or else the turn's
+last text, delivered once, as data, into a local sender's session when its
+origin route takes results. `atem message` and `atem agent tag` connect only
 to the running runtime (they never start or replace one). An agent's sends are
 `local` whoever prompted it, so a route that lists `local` takes work from
 every principal that may reach the agents that send (agent collaboration,
 section 6). A `runtime.toml` that doesn't load, hosting off or a database
 fault pauses local work without fencing it (sends are refused, queued tasks
-wait, replies are stored, except that a database fault refuses a reply, a
-completion and a cancel until `atem runtime restart`), though hosting off
+wait, replies are stored, except that a database fault refuses a reply
+and a cancel until `atem runtime restart`), though hosting off
 fences launches not yet started; a halted session journal holds local tasks
 the same way until that restart; `[collab] send = false` only refuses new
 sends. A session is launched only for `atem message send --launch` on a route
@@ -1059,7 +1058,7 @@ Host senders run the same way, with `host.senders` in the hook:
 `tests/host_mail_binary.rs` covers one real receiving host's mailbox and
 admission against the fake Station's mailbox (the sending host played by the
 test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
-replies delivered as data, cancel, complete, launch on message, lost
+replies delivered as data, cancel, launch on message, lost
 answers, a kill, a project whose messaging stops, the limits, hook off). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
 tests. The `runtime.toml` opt-in itself (section 2) runs in every build:
@@ -1270,7 +1269,7 @@ host-work-v1 §11.5). Each host is set up as above, plus:
      while it hasn't), `sent`, `accepted` or `refused (<code>)`; `status
      pending` until the first status; then that host's tasks, each with its
      state and detail, its reply with whether it was delivered (or why
-     not), and the `cancel` and `complete` sent for it.
+     not), and the `cancel` sent for it.
    - On the receiving host the task runs as a delegated task of
      `host:<sending host>`: its prompt names that host, and an unknown
      outcome raises an owner alert like any delegated task's (`atem task

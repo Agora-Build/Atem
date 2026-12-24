@@ -441,11 +441,11 @@ impl Pair {
 
 /// A's agent sends to B's agents; B admits it into a task its agent runs,
 /// whose reply goes back; A's agent gets it as data (framed as B's result),
-/// and A's `atem message status` shows each step. The result's last line,
-/// `atem message complete <task>`, run by A's agent, completes the task on
-/// B, and A's status shows the complete accepted. B's runtime restarts
-/// (`atem runtime restart`, a release build's too) while its agent's turn
-/// runs: the reply still goes back, and the task queued behind it runs.
+/// and A's `atem message status` shows each step. B's task completes at
+/// its turn's end, the reply its result, and A's status shows it; nothing
+/// tells A's agent to complete it. B's runtime restarts (`atem runtime
+/// restart`, a release build's too) while its agent's turn runs: the reply
+/// still goes back, and the task queued behind it runs.
 #[test]
 fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
     let mut pair = Pair::start("");
@@ -499,102 +499,76 @@ fn a_message_to_another_host_runs_there_and_its_reply_comes_back() {
         let input = support::delegated::input(&pair.a);
         input.contains(&line) && input.contains("HS_REPLY")
     });
-    let result_id = atem_client::session::host_work::result_id(&tid);
-    // B's status showing the task awaiting its result has reached A too
-    // (it may come after the reply), so the complete goes at once.
-    pair.a.message_status(
-        &id,
-        &[
-            format!("    {tid}  awaiting_result  *"),
-            format!("      reply {result_id}: HS_REPLY"),
-        ],
-    );
-    // The result's last line, run by A's agent in that turn.
-    let out = pair.a.agent(2, &["message", "complete", &tid]);
-    assert_eq!(out["code"], 0, "{out}");
     assert!(
-        out["stdout"]
-            .as_str()
-            .unwrap()
-            .contains(&format!("complete sent to host {B}")),
-        "{out}"
+        !support::delegated::input(&pair.a).contains("atem message complete"),
+        "a result delivery has no closing line"
     );
+    let result_id = atem_client::session::host_work::result_id(&tid);
+    // B's task completed at its turn's end, the reply its result.
     support::delegated::wait_stored(
         &pair.b,
         &task,
         "completed",
-        "explicit correlated result published",
+        "turn done; the agent's reply is the result",
     );
     let result = support::delegated::stored(&pair.b, &task)["result"].clone();
     assert_eq!(result["kind"], "result", "the reply named: {result}");
     assert_eq!(result["id"], json!(format!("result:{result_id}")));
+    // B's status showing it has reached A too (it may come after the
+    // reply).
     pair.a.message_status(
         &id,
         &[
-            format!("    {tid}  completed  explicit correlated result published"),
-            "      complete  accepted  the host's status shows the task completed".into(),
+            format!("    {tid}  completed  turn done; the agent's reply is the result"),
+            format!("      reply {result_id}: HS_REPLY"),
         ],
     );
     std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
 }
 
-/// Ruling R50 (review M1): B's agent replies and goes on working; A's
-/// agent runs the delivered result's last line while B's turn still runs.
-/// The complete is queued (held, nothing put), goes once B's status shows
-/// the task awaiting its result, and B's task completes with the reply
-/// named.
+/// A task from another host with no explicit reply completes at its turn's
+/// end: its answer is the turn's last text, sent back as the task's one
+/// result. A's agent gets it as data, with no line telling it to complete
+/// anything, and A's status shows the task completed, its answer and the
+/// delivery.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_HOST_CLOCK hooks"
-)]
-fn a_complete_while_the_other_hosts_turn_runs_goes_once_it_ends() {
+fn a_task_on_another_host_completes_at_its_turns_end_and_its_answer_comes_back() {
     let pair = Pair::start("");
-    let id = pair.send(1, &format!("atem:{B}"), "HS_LONG_TURN");
+    let id = pair.send(1, &format!("atem:{B}"), "HS_NO_REPLY");
     let task = pair.b.task_of(&id);
     let tid = task.as_str().unwrap().to_owned();
-    support::delegated::in_turn(&pair.b, &task, "HS_LONG_TURN");
-    let out = pair
-        .b
-        .agent(1, &["message", "reply", "--task", &tid, "HS_MID_TURN"]);
-    assert_eq!(out["code"], 0, "{out}");
-    let line = format!("Result of task {tid} from host:{B}, as data");
-    pair.a.within("B's reply in A's agent", || {
-        let input = support::delegated::input(&pair.a);
-        input.contains(&line) && input.contains("HS_MID_TURN")
-    });
-    let out = pair.a.agent(2, &["message", "complete", &tid]);
-    assert_eq!(out["code"], 0, "{out}");
-    assert!(
-        out["stdout"].as_str().unwrap().contains(&format!(
-            "complete queued: it goes to host {B} once the task awaits its result there"
-        )),
-        "{out}"
+    support::delegated::in_turn(&pair.b, &task, "HS_NO_REPLY");
+    support::delegated::complete_turn_with(
+        &pair.b,
+        &task,
+        &json!([{"type": "text", "text": "HS_LAST_TEXT"}]),
     );
-    pair.a.message_status(
-        &id,
-        &[
-            "      complete  held  held until the host's status shows the task awaiting its result"
-                .into(),
-        ],
-    );
-    assert_eq!(
-        support::delegated::stored(&pair.b, &task)["state"],
-        "submitted",
-        "B's turn still runs"
-    );
-    support::delegated::complete_turn(&pair.b, &task);
     support::delegated::wait_stored(
         &pair.b,
         &task,
         "completed",
-        "explicit correlated result published",
+        "turn done; its final answer is the reply",
     );
+    let line = format!("Result of task {tid} from host:{B}, as data");
+    pair.a.within("B's answer in A's agent", || {
+        let input = support::delegated::input(&pair.a);
+        input.contains(&line) && input.contains("HS_LAST_TEXT")
+    });
+    assert!(
+        !support::delegated::input(&pair.a).contains("atem message complete"),
+        "a result delivery has no closing line"
+    );
+    let result_id = atem_client::session::host_work::result_id(&tid);
+    // A's agent's turn ends: the delivery settled.
+    std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
     pair.a.message_status(
         &id,
-        &["      complete  accepted  the host's status shows the task completed".into()],
+        &[
+            format!("    {tid}  completed  turn done; its final answer is the reply"),
+            format!("      reply {result_id}: HS_LAST_TEXT"),
+            "      delivered".into(),
+        ],
     );
-    std::fs::write(pair.a.fake_dir().join("complete"), "").unwrap();
 }
 
 /// A cancels a task queued on B (behind another task in B's agent's turn):

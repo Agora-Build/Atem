@@ -1427,13 +1427,13 @@ fn an_expired_result_is_done_as_expired_never_skipped() {
 
 /// Ruling R35: a result left on the Station for want of room holds no gate
 /// (a result starts no work: host senders' tasks never wait for one); a
-/// request, cancel or complete left there does, until a read after the
+/// request or cancel left there does, until a read after the
 /// rewind passes its position (a later page of the first read doesn't: it
 /// only moves on). Through the rewind's re-read the mailbox stays read to
 /// the furthest position reached (`read_to`), so a re-read never closes the
 /// gate on its own; a reset forgets both.
 #[test]
-fn only_a_skipped_request_cancel_or_complete_holds_the_gate() {
+fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let mail = Mail::new();
     let mut b = Box::new();
     let cx = DecideCx {
@@ -1525,7 +1525,7 @@ fn only_a_skipped_request_cancel_or_complete_holds_the_gate() {
     );
 }
 
-/// Review finding 1 (ruling R35): a request, cancel or complete left on the
+/// Review finding 1 (ruling R35): a request or cancel left on the
 /// Station keeps holding the gate through a re-read of several pages. A's
 /// cancel (position 3) and B's (7) are left there, each sender's share full;
 /// room frees for B only, and the re-read leaves A's again (position 3) and
@@ -1611,7 +1611,7 @@ fn a_skip_left_again_on_a_reread_still_holds_the_gate() {
 
 /// Review finding 2 (ruling R39): a waiting object that decides to open
 /// with no room in the inbox keeps waiting, never done, and holds the gate's
-/// mailbox part as a request, cancel or complete left on the Station does;
+/// mailbox part as a request or cancel left on the Station does;
 /// one waiting for a newer list holds none. Opened once room frees, it no
 /// longer waits.
 #[test]

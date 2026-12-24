@@ -4369,6 +4369,76 @@ mod delegated_work_ops {
         assert!(rig.relay.is_empty());
     }
 
+    /// Nobody completes a task from the sender's side
+    /// (designs/messages-and-tasks.md §8): a well-formed `work_complete`
+    /// (the shared core still reads it) on a channel gets what a host-work
+    /// request the core can't read gets: `invalid_request` with hosting on,
+    /// and `busy`, undecoded, as every host-work request, with hosting
+    /// paused (the stops served or not). Nothing is queued for the runtime.
+    #[test]
+    fn work_complete_is_answered_as_a_request_the_core_cant_read() {
+        let mut rig = Rig::new();
+        rig.engine.enable_host_work(true);
+        rig.link_up();
+        rig.connect("ch-phone", phone());
+        let w = welcome(&mut rig, "ch-phone");
+        let text = "done";
+        let plain = json!({"type": "session", "data": {
+            "v": 1, "id": ID, "op": "work_complete",
+            "host": {
+                "account_id": w.account_id,
+                "atem_device_id": w.atem_device_id,
+                "host_trust_gen": w.host_trust_gen,
+            },
+            "task_id": TASK,
+            "result": {"kind": "memory", "id": "mem_done", "version": 1,
+                "digest": atem_client::session::host_work::digest(text.as_bytes()),
+                "text": text},
+        }})
+        .to_string()
+        .into_bytes();
+        assert!(matches!(
+            atem_client::session::host_work::Request::decode(&plain),
+            Ok(atem_client::session::host_work::Request::Complete { .. })
+        ));
+        // The same answer as a host-work request that doesn't read.
+        let unread = json!({"type": "session", "data": {
+            "v": 1, "id": ID, "op": "work_complete", "task_id": TASK,
+        }})
+        .to_string()
+        .into_bytes();
+        assert_eq!(
+            atem_client::session::host_work::Request::decode(&unread).err(),
+            Some("invalid_request")
+        );
+        for (hosting, stops, code) in [
+            (true, false, "invalid_request"),
+            (false, true, "busy"),
+            (false, false, "busy"),
+        ] {
+            rig.engine.enable_host_work(hosting);
+            rig.engine.enable_host_work_stops(stops);
+            let (att, authority) = match &rig.engine.chans["ch-phone"].phase {
+                Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
+                _ => panic!("open"),
+            };
+            for request in [&plain, &unread] {
+                rig.run(|e, p| ((), e.on_record(&att, &authority, request, p)));
+                rig.pump();
+                let events = rig.events("ch-phone");
+                assert_eq!(events.len(), 1, "{events:?}");
+                let CEvent::Error(e) = &events[0] else {
+                    panic!("an error: {events:?}");
+                };
+                assert_eq!(e.code, code, "hosting {hosting}, stops {stops}");
+                assert!(
+                    rig.engine.take_host_work().is_empty(),
+                    "nothing queued for the runtime"
+                );
+            }
+        }
+    }
+
     /// The welcome lists delegated host work's features while hosting is on
     /// (they are host-work features: a host lists those only then, §1), and
     /// never `host.alerts`. Listed, `host.delegated`'s ops are taken:

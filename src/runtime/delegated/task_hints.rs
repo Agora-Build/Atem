@@ -68,10 +68,10 @@ pub fn settles(state: WorkState) -> bool {
 }
 
 /// The sender device of a delegated native task: a native member's
-/// (`member:<id>`) delegated `work_enqueue` task ([`WorkRecord::is_task`];
-/// a message's task, which a phone reads with `message_query`, has none).
+/// (`member:<id>`) delegated `work_enqueue` task (no message frame; a
+/// message's task, which a phone reads with `message_query`, has none).
 pub fn native_sender(record: &WorkRecord) -> Option<&str> {
-    if record.delegated.is_none() || !record.is_task() {
+    if record.delegated.is_none() || record.message.is_some() {
         return None;
     }
     record.principal.strip_prefix("member:")

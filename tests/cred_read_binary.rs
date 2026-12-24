@@ -60,10 +60,10 @@ fn the_vectors_cred_get_cases_through_the_binary() {
         // refuse (as it should). Start each case at (0, none).
         write_trust(&sandbox.config(), None);
         let doc = scenario::case_doc(&account, &v, case);
-        let project = s(&case["project"]);
+        let repo = s(&case["repo"]);
         let (ran, fetched) = run(
             &sandbox,
-            &["cred", "get", s(&case["name"]), "--project", project],
+            &["cred", "get", s(&case["name"]), "--project", repo],
             &sandbox.home,
             Some(&doc),
         );
@@ -94,14 +94,14 @@ fn the_vectors_cred_get_cases_through_the_binary() {
     }
 }
 
-/// The current repository's `origin` names the project (no `--project`),
+/// The current repository's `origin` names the repo (no `--project`),
 /// in any spelling of the remote; outside a repository only global is read.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
 )]
-fn the_current_repository_names_the_project() {
+fn the_current_repository_names_the_repo() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
     let v = scenario::vectors();
@@ -126,7 +126,7 @@ fn the_current_repository_names_the_project() {
             .success();
         assert!(ok, "git {args:?}");
     }
-    // "not in the project's manifest: global": the project scope read first.
+    // "not in the repo's manifest: global": the repo scope read first.
     let case = &v["cred_get"][1];
     let doc = scenario::case_doc(&account, &v, case);
     let (ran, fetched) = run(
@@ -136,14 +136,12 @@ fn the_current_repository_names_the_project() {
         Some(&doc),
     );
     assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
-    let project = account
+    let scope = account
         .index
-        .scope_hmac(
-            &atem_client::credentials::Scope::project("github.com/agora-build/dialf").unwrap(),
-        )
+        .scope_hmac(&atem_client::credentials::Scope::repo("github.com/agora-build/dialf").unwrap())
         .to_hex();
     assert!(
-        fetched[1].starts_with(&format!("manifests {project},")),
+        fetched[1].starts_with(&format!("manifests {scope},")),
         "{fetched:?}"
     );
     // Outside a repository: global only, the same value.
@@ -154,7 +152,7 @@ fn the_current_repository_names_the_project() {
         Some(&doc),
     );
     assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
-    assert!(!fetched[1].contains(&project), "{fetched:?}");
+    assert!(!fetched[1].contains(&scope), "{fetched:?}");
     // `--global` too; `--project` and `--global` together are refused.
     let (ran, _) = run(
         &sandbox,
@@ -182,7 +180,7 @@ fn the_current_repository_names_the_project() {
     assert_eq!(ran.code, 2, "{ran:?}");
     assert_eq!(
         ran.stderr,
-        "atem cred: NOWHERE not found in this project or global\n"
+        "atem cred: NOWHERE not found in this repo or global\n"
     );
 }
 
@@ -452,6 +450,7 @@ fn a_value_goes_out_exactly() {
     let account = scenario::Account::new();
     let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\"q\"\n-----END PRIVATE KEY-----\n";
     let scope = scenario::ScenarioScope {
+        scope: atem_client::credentials::Scope::Global,
         scope_hmac: account
             .index
             .scope_hmac(&atem_client::credentials::Scope::Global),
@@ -726,7 +725,7 @@ fn the_exit_codes_through_http() {
     assert_eq!(ran.code, 2, "{ran:?}");
     assert_eq!(
         ran.stderr,
-        "atem cred: NOWHERE not found in this project or global\n"
+        "atem cred: NOWHERE not found in this repo or global\n"
     );
     // 1: the Station refusing, plainly; nothing on stdout.
     for (answer, words) in [
@@ -828,7 +827,7 @@ fn the_vectors_through_http() {
                 "get",
                 s(&case["name"]),
                 "--project",
-                s(&case["project"]),
+                s(&case["repo"]),
             ],
             &sandbox.home,
             &doc,

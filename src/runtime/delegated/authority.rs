@@ -1,5 +1,5 @@
 //! Interaction authority (design I.3.1, I.4.5; host-work-v1 §11.2
-//! "Authority"; step 4's Decision 15): who may query, cancel or complete a
+//! "Authority"; step 4's Decision 15): who may query or cancel a
 //! delegated sender's task once it was admitted, and read its reply.
 //!
 //! - **The sender** ([`Caller::Sender`]): the principal and key that

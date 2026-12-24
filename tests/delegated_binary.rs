@@ -738,8 +738,8 @@ fn local_tasks(rig: &Rig) -> Vec<Value> {
 /// task never waits for a gate. The phone's task waits `revocations not
 /// yet checked` (the phone gone, its Station silent: its gate closed) without
 /// holding its session, and a local agent's task to that session runs past
-/// it and keeps stage 1's lifecycle: no admission record, `awaiting_result`
-/// after its turn, completed by its sender. The phone's never runs.
+/// it and keeps stage 1's lifecycle: no admission record, completed at
+/// its turn's end. The phone's never runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -796,11 +796,7 @@ fn local_tasks_never_wait_for_a_gate() {
         "stage 1's task: no admission record"
     );
     complete_turn(&rig, &tid);
-    let done = agent_run(&other, 2, &["message", "complete", tid.as_str().unwrap()]);
-    assert_eq!(done["code"], 0, "{done}");
-    within("the local task completed", || {
-        stored(&rig, &tid)["state"] == "completed"
-    });
+    assert_eq!(stored(&rig, &tid)["state"], "completed");
     assert_eq!(
         stored(&rig, &gated["task_id"])["detail"],
         GATE_CLOSED,
@@ -2861,8 +2857,6 @@ fn pause_holds_and_resume_releases() {
     assert_eq!(local.len(), 1, "{local:?}");
     let tid = local[0]["task"]["task_id"].clone();
     complete_turn(&rig, &tid);
-    let done = agent_run(&other, 2, &["message", "complete", tid.as_str().unwrap()]);
-    assert_eq!(done["code"], 0, "{done}");
     assert_eq!(stored(&rig, &held["task_id"])["detail"], PAUSED);
     never_ran(&rig, &held["task_id"], "PAUSE_HELD");
     // The release: it runs.

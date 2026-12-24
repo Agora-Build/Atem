@@ -116,20 +116,11 @@ fn attempts(rig: &LocalRig, task_id: &str) -> Vec<(String, Option<String>, bool)
 }
 
 /// The turn the fake agent runs ends: its task completes with its answer
-/// (a `work_enqueue` task, designs/task-results.md §1.4), or awaits its
-/// result (a message's).
+/// (designs/messages-and-tasks.md §8).
 async fn complete(rig: &mut LocalRig, task: &str) {
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| {
-        let state = stored_record(r, task).status.state;
-        let ended = if stored_record(r, task).is_task() {
-            WorkState::Completed
-        } else {
-            WorkState::AwaitingResult
-        };
-        state == ended
-    })
-    .await;
+    rig.until(|r| stored_record(r, task).status.state == WorkState::Completed)
+        .await;
 }
 
 /// A local task (stage 1) on the rig's session, run to its turn's end, and
@@ -141,7 +132,7 @@ async fn local_task_runs(rig: &mut LocalRig, text: &str) {
     rig.publish(&message);
     rig.until(|r| input(r).contains(text)).await;
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    rig.until(|r| r.work(&message).status.state == WorkState::AwaitingResult)
+    rig.until(|r| r.work(&message).status.state == WorkState::Completed)
         .await;
     rig.bridge
         .local_input(

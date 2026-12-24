@@ -1045,26 +1045,60 @@ fn cred_grant_type(name: &str) -> JsResult<crate::credentials::CredGrantType> {
     })
 }
 
-/// The name rule (`credentials::cred_name_valid`).
+/// A named value's name rule (`credentials::cred_name_valid`).
 #[wasm_bindgen(js_name = credNameValid)]
 pub fn cred_name_valid(name: String) -> bool {
     crate::credentials::cred_name_valid(name)
 }
 
-/// `scope_hmac` (hex) under the 32-byte index key: global when
-/// `projectKey` is null or undefined, else the project's lowercase
-/// canonical key (`kind: "credential"`, `code: "malformed"` for a `local:`
-/// key, an empty one or a label).
-#[wasm_bindgen(js_name = credScopeHmac)]
-pub fn cred_scope_hmac(index_key: Vec<u8>, project_key: Option<String>) -> JsResult<String> {
-    err(crate::credentials::cred_scope_hmac(index_key, project_key))
+/// A service's rule (`credentials::cred_service_valid`).
+#[wasm_bindgen(js_name = credServiceValid)]
+pub fn cred_service_valid(service: String) -> bool {
+    crate::credentials::cred_service_valid(service)
 }
 
-/// `name_hmac` (hex) of a name in a scope, under the 32-byte index key.
+/// A reference read by its rule: `{kind: "value" | "connection" | "names",
+/// service, key}` (`credentials::cred_reference`).
+#[wasm_bindgen(js_name = credReference)]
+pub fn cred_reference(reference: String) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_reference(reference))
+}
+
+/// The scopes a lookup takes, in order: `[{kind, id}]`, the repo's, the
+/// project's, the host's, then `{kind: "global"}`
+/// (`credentials::cred_read_order`).
+#[wasm_bindgen(js_name = credReadOrder)]
+pub fn cred_read_order(
+    repo_key: Option<String>,
+    project_id: Option<String>,
+    host_id: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_read_order(
+        repo_key, project_id, host_id,
+    ))
+}
+
+/// `scope_hmac` (hex) of `scope` under the 32-byte index key; `scope` is
+/// `{kind: "global"}` or `{kind: "host" | "project" | "repo", id}`
+/// (`kind: "credential"`, `code: "malformed"` for one outside its rule).
+#[wasm_bindgen(js_name = credScopeHmac)]
+pub fn cred_scope_hmac(index_key: Vec<u8>, scope: JsValue) -> JsResult<String> {
+    err(crate::credentials::cred_scope_hmac(
+        index_key,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// `name_hmac` (hex) of a reference in a scope, under the 32-byte index
+/// key.
 #[wasm_bindgen(js_name = credNameHmac)]
-pub fn cred_name_hmac(index_key: Vec<u8>, scope_hmac: String, name: String) -> JsResult<String> {
+pub fn cred_name_hmac(
+    index_key: Vec<u8>,
+    scope_hmac: String,
+    reference: String,
+) -> JsResult<String> {
     err(crate::credentials::cred_name_hmac(
-        index_key, scope_hmac, name,
+        index_key, scope_hmac, reference,
     ))
 }
 
@@ -1078,54 +1112,161 @@ pub fn cred_associated_data(kind: String, binding: JsValue) -> JsResult<Vec<u8>>
     ))
 }
 
-/// Seals a value or a display name under the scope key: the `c1.` text.
-#[wasm_bindgen(js_name = credSeal)]
-pub fn cred_seal(
-    kind: String,
-    scope_key: Vec<u8>,
-    binding: JsValue,
-    plaintext: String,
-) -> JsResult<String> {
-    err(crate::credentials::cred_seal(
-        cred_text(&kind)?,
-        scope_key,
-        from_js(binding, "binding")?,
-        plaintext,
+/// The sealed JSON of what the row named `reference` in `scope` holds
+/// (`credentials::cred_content_json`). `content` is `{type: "value",
+/// value, sessions}`, `{type: "connection", publicFields, secretFields,
+/// sessions}` (fields `[{name, value}]`) or `{type: "names", list}` (`list`
+/// `{entries: [{reference, service, description, scopes}], defaults:
+/// [{service, reference, projectId}]}`); `sessions` is `[]` for a row for
+/// every session.
+#[wasm_bindgen(js_name = credContentJson)]
+pub fn cred_content_json(reference: String, scope: JsValue, content: JsValue) -> JsResult<String> {
+    err(crate::credentials::cred_content_json(
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
     ))
 }
 
-/// `credSeal` with a given nonce (known-answer vectors only).
-#[cfg(feature = "test-vectors")]
-#[wasm_bindgen(js_name = credSealWithNonce)]
-pub fn cred_seal_with_nonce(
-    kind: String,
+/// A sealed value's JSON read strictly: the content
+/// (`credentials::cred_content_parse`).
+#[wasm_bindgen(js_name = credContentParse)]
+pub fn cred_content_parse(json: String) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_content_parse(json))
+}
+
+/// Seals what the row named `reference` in `scope` holds, under the scope
+/// key: the `c1.` text.
+#[wasm_bindgen(js_name = credSealValue)]
+pub fn cred_seal_value(
     scope_key: Vec<u8>,
     binding: JsValue,
-    plaintext: String,
-    nonce: Vec<u8>,
+    reference: String,
+    scope: JsValue,
+    content: JsValue,
 ) -> JsResult<String> {
-    err(crate::credentials::cred_seal_with_nonce(
-        cred_text(&kind)?,
+    err(crate::credentials::cred_seal_value(
         scope_key,
         from_js(binding, "binding")?,
-        plaintext,
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
+    ))
+}
+
+/// `credSealValue` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealValueWithNonce)]
+pub fn cred_seal_value_with_nonce(
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    reference: String,
+    scope: JsValue,
+    content: JsValue,
+    nonce: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::credentials::cred_seal_value_with_nonce(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        from_js(scope, "scope")?,
+        from_js(content, "content")?,
         nonce,
     ))
 }
 
-/// Opens a `c1.` text under the scope key.
-#[wasm_bindgen(js_name = credOpen)]
-pub fn cred_open(
-    kind: String,
+/// Opens the value of the row named `reference` in `scope` under the scope
+/// key: its content.
+#[wasm_bindgen(js_name = credOpenValue)]
+pub fn cred_open_value(
     scope_key: Vec<u8>,
     binding: JsValue,
+    reference: String,
+    scope: JsValue,
     text: String,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_open_value(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        from_js(scope, "scope")?,
+        text,
+    ))
+}
+
+/// Seals a row's display name (its reference in its own spelling) under
+/// the scope key: the `c1.` text.
+#[wasm_bindgen(js_name = credSealName)]
+pub fn cred_seal_name(scope_key: Vec<u8>, binding: JsValue, reference: String) -> JsResult<String> {
+    err(crate::credentials::cred_seal_name(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+    ))
+}
+
+/// `credSealName` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credSealNameWithNonce)]
+pub fn cred_seal_name_with_nonce(
+    scope_key: Vec<u8>,
+    binding: JsValue,
+    reference: String,
+    nonce: Vec<u8>,
 ) -> JsResult<String> {
-    err(crate::credentials::cred_open(
-        cred_text(&kind)?,
+    err(crate::credentials::cred_seal_name_with_nonce(
+        scope_key,
+        from_js(binding, "binding")?,
+        reference,
+        nonce,
+    ))
+}
+
+/// Opens a row's display name under the scope key: the reference as it
+/// was written.
+#[wasm_bindgen(js_name = credOpenName)]
+pub fn cred_open_name(scope_key: Vec<u8>, binding: JsValue, text: String) -> JsResult<String> {
+    err(crate::credentials::cred_open_name(
         scope_key,
         from_js(binding, "binding")?,
         text,
+    ))
+}
+
+/// The entry of `list` that holds `reference` in `scope`, or undefined
+/// (`credentials::cred_names_entry`).
+#[wasm_bindgen(js_name = credNamesEntry)]
+pub fn cred_names_entry(list: JsValue, reference: String, scope: JsValue) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_names_entry(
+        from_js(list, "list")?,
+        reference,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// Whether `word` is a named value of `list`
+/// (`credentials::cred_names_has_name`).
+#[wasm_bindgen(js_name = credNamesHasName)]
+pub fn cred_names_has_name(list: JsValue, word: String) -> JsResult<bool> {
+    err(crate::credentials::cred_names_has_name(
+        from_js(list, "list")?,
+        word,
+    ))
+}
+
+/// What `service` alone means by `list` for a session of `projectId`:
+/// `{projectDefault, defaultEverywhere, credentials, only}`
+/// (`credentials::cred_names_service_alone`).
+#[wasm_bindgen(js_name = credNamesServiceAlone)]
+pub fn cred_names_service_alone(
+    list: JsValue,
+    service: String,
+    project_id: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_names_service_alone(
+        from_js(list, "list")?,
+        service,
+        project_id,
     ))
 }
 
@@ -1489,6 +1630,243 @@ pub fn sign_cred_statement(
         &statement,
         &signer,
         key_id,
+    ))
+}
+
+fn byte_arrays(arrays: Vec<js_sys::Uint8Array>) -> Vec<Vec<u8>> {
+    arrays.iter().map(js_sys::Uint8Array::to_vec).collect()
+}
+
+fn js_byte_arrays(arrays: Vec<Vec<u8>>) -> js_sys::Array {
+    arrays
+        .iter()
+        .map(|bytes| JsValue::from(js_sys::Uint8Array::from(bytes.as_slice())))
+        .collect()
+}
+
+/// One commit of credential writes (`credentials::CredCommit`): an
+/// immutable handle on the rows the core sealed and the statements it
+/// built from the state the app holds and a list of changes. The core
+/// says which confirmation the commit asks: `signRequests()` carry purpose
+/// `"credentials_routine"` (no confirmation) only for a commit that gives a
+/// connection a new secret (its committed row given, its public fields and
+/// its sessions unchanged), takes ended sessions away or only adds
+/// connections' entries with no scope to the list of names, else
+/// `"credentials"` (a fresh confirmation).
+#[wasm_bindgen]
+pub struct CredCommit(crate::credentials::CredCommit);
+
+#[wasm_bindgen]
+impl CredCommit {
+    /// `input` is `{signer, index: {kid, key}, floor, directory, scopes:
+    /// [{scope, key: {kid, key}, manifest, rows: [{row, valueC1,
+    /// nameC1}]}]}` (`directory` undefined for an account with none yet);
+    /// `changes` is a list of `{type: "put", scope, reference, content}`,
+    /// `{type: "delete", scope, reference}`, `{type: "add_scope", scope,
+    /// key}`, `{type: "delete_scope", scope}`, `{type: "new_key", scope,
+    /// key}`, `{type: "names", list}` and `{type: "remove_sessions", scope,
+    /// reference, sessions}`.
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        log: &MembershipLog,
+        input: JsValue,
+        changes: JsValue,
+        key_id: String,
+    ) -> JsResult<CredCommit> {
+        Ok(CredCommit(err(crate::credentials::CredCommit::build(
+            &log.0,
+            from_js(input, "input")?,
+            from_js(changes, "changes")?,
+            key_id,
+            None,
+        ))?))
+    }
+
+    /// `new` with given nonces (known-answer vectors only).
+    #[cfg(feature = "test-vectors")]
+    #[wasm_bindgen(js_name = withNonces)]
+    pub fn with_nonces(
+        log: &MembershipLog,
+        input: JsValue,
+        changes: JsValue,
+        key_id: String,
+        nonces: Vec<js_sys::Uint8Array>,
+    ) -> JsResult<CredCommit> {
+        Ok(CredCommit(err(crate::credentials::CredCommit::build(
+            &log.0,
+            from_js(input, "input")?,
+            from_js(changes, "changes")?,
+            key_id,
+            Some(byte_arrays(nonces)),
+        ))?))
+    }
+
+    /// `"routine"` or `"fresh"`.
+    pub fn confirmation(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmation())
+    }
+
+    /// The rows written: `[{scope, scopeHmac, nameHmac, valueC1, nameC1,
+    /// statement}]`.
+    pub fn rows(&self) -> JsResult<JsValue> {
+        to_js(&self.0.rows())
+    }
+
+    /// The rows deleted: `[{scopeHmac, nameHmac}]`.
+    #[wasm_bindgen(js_name = deletedRows)]
+    pub fn deleted_rows(&self) -> JsResult<JsValue> {
+        to_js(&self.0.deleted_rows())
+    }
+
+    /// The touched scopes' next manifests (`Uint8Array`s).
+    pub fn manifests(&self) -> js_sys::Array {
+        js_byte_arrays(self.0.manifests())
+    }
+
+    /// The `scope_hmac`s of the scopes deleted with their rows.
+    #[wasm_bindgen(js_name = deletedScopes)]
+    pub fn deleted_scopes(&self) -> Vec<String> {
+        self.0.deleted_scopes()
+    }
+
+    /// The next directory.
+    pub fn directory(&self) -> Vec<u8> {
+        self.0.directory()
+    }
+
+    /// The keys this commit made: `[{grantType, scope, scopeHmac, kid,
+    /// dirCounter}]`.
+    pub fn grants(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.grants())
+    }
+
+    /// Every statement to sign (`Uint8Array`s), in order: the rows, the
+    /// manifests, the directory.
+    pub fn statements(&self) -> js_sys::Array {
+        js_byte_arrays(self.0.statements())
+    }
+
+    /// One `{keyId, purpose, freshConfirmation, label, input, bodyJson:
+    /// null}` per statement of `statements()`.
+    #[wasm_bindgen(js_name = signRequests)]
+    pub fn sign_requests(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_requests())
+    }
+
+    /// The signed statements `[{statement, signature}]`, in the order of
+    /// `statements()`, once every signature verifies.
+    pub fn finish(&self, signatures: Vec<js_sys::Uint8Array>) -> JsResult<JsValue> {
+        ok(self.0.finish(byte_arrays(signatures)))
+    }
+}
+
+/// A commit signed at once with a key of a software store (tests and
+/// tools: a manager's key is never a software key): `[{statement,
+/// signature}]`.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signCredCommit)]
+pub fn sign_cred_commit(store: &SoftwareKeyStore, commit: &CredCommit) -> JsResult<JsValue> {
+    ok(commit.0.sign_through(&*store.0))
+}
+
+/// The index key of a committed directory, as a key to grant
+/// (`credentials::cred_key_to_grant_index`).
+#[wasm_bindgen(js_name = credKeyToGrantIndex)]
+pub fn cred_key_to_grant_index(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_key_to_grant_index(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+    ))
+}
+
+/// The key of `scope` at the kid a committed directory pins, as a key to
+/// grant (`credentials::cred_key_to_grant_scope`).
+#[wasm_bindgen(js_name = credKeyToGrantScope)]
+pub fn cred_key_to_grant_scope(
+    log: &MembershipLog,
+    floor: JsValue,
+    directory: JsValue,
+    index: JsValue,
+    scope: JsValue,
+) -> JsResult<JsValue> {
+    ok_big(crate::credentials::cred_key_to_grant_scope(
+        log.0.clone(),
+        from_js(floor, "floor")?,
+        from_js(directory, "directory")?,
+        from_js(index, "index")?,
+        from_js(scope, "scope")?,
+    ))
+}
+
+/// Seals a key to one host and gives its grant's statement to sign:
+/// `{sealed: {encappedKey, ciphertext, sealedHash}, statement}`
+/// (`credentials::cred_grant_request`).
+#[wasm_bindgen(js_name = credGrantRequest)]
+pub fn cred_grant_request(
+    log: &MembershipLog,
+    signer: String,
+    grant: JsValue,
+    key: JsValue,
+    device: JsValue,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_grant_request(
+        log.0.clone(),
+        signer,
+        from_js(grant, "grant")?,
+        from_js(key, "key")?,
+        from_js(device, "device")?,
+    ))
+}
+
+/// `credGrantRequest` with a given ephemeral (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credGrantRequestWithIkm)]
+pub fn cred_grant_request_with_ikm(
+    log: &MembershipLog,
+    signer: String,
+    grant: JsValue,
+    key: JsValue,
+    device: JsValue,
+    ikm_e: Vec<u8>,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_grant_request_with_ikm(
+        log.0.clone(),
+        signer,
+        from_js(grant, "grant")?,
+        from_js(key, "key")?,
+        from_js(device, "device")?,
+        ikm_e,
+    ))
+}
+
+/// The grants a device list calls for: `[{hostId, scopes}]`; `view` is
+/// `{hosts, projects: [{projectId, hosts, repos}]}`
+/// (`credentials::cred_keys_called_for`).
+#[wasm_bindgen(js_name = credKeysCalledFor)]
+pub fn cred_keys_called_for(view: JsValue, scopes: JsValue) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_keys_called_for(
+        from_js(view, "view")?,
+        from_js(scopes, "scopes")?,
+    ))
+}
+
+/// What a change of the device list calls for: `{indexKey, newKeys,
+/// deleted}` (`credentials::cred_change_calls_for`).
+#[wasm_bindgen(js_name = credChangeCallsFor)]
+pub fn cred_change_calls_for(
+    before: JsValue,
+    after: JsValue,
+    scopes: JsValue,
+) -> JsResult<JsValue> {
+    ok(crate::credentials::cred_change_calls_for(
+        from_js(before, "before")?,
+        from_js(after, "after")?,
+        from_js(scopes, "scopes")?,
     ))
 }
 

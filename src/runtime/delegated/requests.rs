@@ -1,6 +1,6 @@
 //! The requests about a delegated sender's task, in the bridge (design
 //! I.4.5, I.4.6, I.5.5, I.5.6; host-work-v1 §11.2 "Authority"; step 4's
-//! Decision 15): who may query, cancel, complete or resolve it and read its
+//! Decision 15): who may query, cancel or resolve it and read its
 //! reply (the interaction rule, [`interaction`]), a cancel that withdraws a
 //! live attempt in the session host before the task is cancelled, and
 //! `work_resolve` ([`resolve`]).
@@ -39,9 +39,9 @@ impl HostBridge {
     /// UUID v4 passes untouched, its rules today's. Then the op's own path
     /// (the owner rule of `delegated_caller`, the op's effect) runs as for
     /// any delegated task: `reply_query`'s a read of the reply as stored,
-    /// nothing completed, cancelled or sent again. (`work_cancel` and
-    /// `work_complete` never name a v5: the core's reader refuses one, and
-    /// the owner may do neither; their arm calls this all the same.)
+    /// nothing completed, cancelled or sent again. (`work_cancel` never
+    /// names a v5: the core's reader refuses one, and the owner may not
+    /// cancel one; its arm calls this all the same.)
     pub(super) fn selector_task_named(
         &self,
         a: &Sender,

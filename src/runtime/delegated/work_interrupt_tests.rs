@@ -625,8 +625,10 @@ fn replies_on(
 /// served: `work_interrupt`, and `work_cancel` (the coordinator's ruling of
 /// 2026-12-18, Atem's reading for Astation's agreement: a stop that starts
 /// nothing, as the native mailbox's `cancel` is served then; its checks
-/// unchanged). Every other host-work request is `busy`, as before,
-/// `work_complete` included. Through the phone's real r9 channel: a
+/// unchanged). Every other host-work request is `busy`, as before; a
+/// `work_complete` completes nothing any more (answered as a request the
+/// core can't read, `invalid_request` at the channel, nothing recorded:
+/// designs/messages-and-tasks.md §8). Through the phone's real r9 channel: a
 /// `work_query`, a `work_complete`, a `work_interrupt` and `work_cancel`s
 /// of a queued task, of one whose attempt waits `accepted` and of a v1 task
 /// queued, `runtime.toml` stops loading, one pass; then a `work_cancel`
@@ -723,7 +725,12 @@ fn the_paused_pass_serves_only_the_stops() {
         passes(&mut rig, 1);
         let replies = replies_on(&mut rig, &mut client, "ph-paused");
         assert_eq!(replies[&query]["code"], "busy", "{replies:?}");
-        assert_eq!(replies[&complete]["code"], "busy", "{replies:?}");
+        assert_eq!(replies[&complete]["code"], "invalid_request", "{replies:?}");
+        assert_eq!(
+            stored_record(&rig, &task).status.state,
+            WorkState::Submitted,
+            "nothing recorded"
+        );
         assert_eq!(
             replies[&interrupt]["result"]["work"]["state"], "submitted",
             "{replies:?}"

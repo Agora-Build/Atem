@@ -1,17 +1,27 @@
-//! Account Credentials' formats, the one definition (e2e-encryption.md
-//! "Credentials formats (build step 5)", agreed with Astation on Atem #236,
-//! comment 7671136081; the owner's decisions of 2026-12-13 and 2026-12-14).
-//! The host's read path, the managers' write path (Mac and phones, through
-//! the bindings) and the Station's structural checks all call it, so no two
-//! of them can drift. Sans-I/O: no Station, no cred agent, no clock.
+//! Account Credentials' formats, the one definition (designs/credentials.md
+//! for what a credential is: its scopes, references, sealed value, list of
+//! names and writes; e2e-encryption.md "Credentials formats (build step 5)"
+//! for the statements, the seal and the checks, agreed with Astation on Atem
+//! #236, comment 7671136081). The host's read path, the managers' write
+//! path (Mac and phones, through the bindings) and the Station's structural
+//! checks all call it, so no two of them can drift. Sans-I/O: no Station,
+//! no cred agent, no clock.
 //!
-//! - [`names`]: a credential name (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`,
-//!   matched case-insensitively through `ascii_lowercase`) and a value (1 to
-//!   65,536 bytes of UTF-8, no NUL);
+//! - [`names`]: a reference, what a credential is asked for by: a named
+//!   value (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`), a connection
+//!   (`<Service>:<name>`) or the list of names (`atem.names`), matched
+//!   through `ascii_lowercase`;
 //! - [`index`]: the index subkeys `I_name` and `I_scope` (HKDF-SHA256 of
-//!   the index key), a scope (`global`, or a project's lowercase canonical
-//!   key, never a `local:` one) and the `scope_hmac` and `name_hmac`;
-//! - [`value`]: the `c1.` seal of a value or a display name
+//!   the index key), the four scopes (`global`, a host, a project, a repo)
+//!   with the order a read looks them up in, and the `scope_hmac` and
+//!   `name_hmac`;
+//! - [`sealed`]: a row's sealed value, JSON of the kind its reference says
+//!   (a named value, a connection with its public and secret members, the
+//!   list of names; `sessions` in a host scope), sealed and opened strictly;
+//! - [`list`]: the list of names, global's `atem.names` row: every row of
+//!   the account that isn't for sessions, with its scopes, and the default
+//!   connection of a service per project;
+//! - [`value`]: the `c1.` seal of a sealed value or a display name
 //!   (XChaCha20-Poly1305 under the scope key, its associated data binding
 //!   the account, scope, kid, name and version) and `ct_hash`;
 //! - [`statements`]: `atem-cred-row-v1`, `atem-cred-manifest-v1`,
@@ -19,9 +29,8 @@
 //!   strictly (the parse refusals of "What a reader refuses", item 1);
 //! - [`verify`]: a statement against the reader's committed device list, in
 //!   the order the design fixes: the parse, the signer's class (any current
-//!   manager by the device list whose `auth_key` is P-256: owner decision
-//!   2026-12-13, #236 question 2), the signature, then the account or
-//!   device;
+//!   manager by the device list whose `auth_key` is P-256), the signature,
+//!   then the account or device;
 //! - [`grant`]: an index or scope grant's HPKE `info`, its seal to a host's
 //!   device key and its opening;
 //! - [`floor`]: a host's (or a manager's) floor, `(counter, hash or none)`;
@@ -32,9 +41,14 @@
 //!   (Anthropic's, or Codex's OpenAI key) and its scope's base URL
 //!   (`ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL`: an `https` DNS name, exactly
 //!   WHATWG's host classification on the last label);
-//! - [`sign`]: a manager's builder and signer of a statement (purpose
-//!   credentials, a fresh confirmation every time), and the counter rules a
-//!   writer keeps.
+//! - [`sign`]: a manager's builder and signer of one statement, and the
+//!   counter rules a writer keeps;
+//! - [`commit`]: a manager's write, whole: from the verified directory and
+//!   manifests and a list of changes, the sealed rows and every statement
+//!   to sign, the keys to grant, and which confirmation the commit asks
+//!   (routine, or the owner's fresh one), decided from the changes;
+//! - [`holders`]: which host holds which scope's key by the device list,
+//!   and what a change of the list calls for (new keys, deleted scopes).
 //!
 //! Every refusal is a [`Refusal`]: its [`RefusalClass`] (what decides the
 //! outcome: `atem cred get`'s exit code, or a grant ignored) and the reason
@@ -43,28 +57,41 @@
 //! Vectors: `designs/protocol/fixtures/credentials/credentials-v1.json`.
 
 pub mod base_url;
+pub mod commit;
 pub mod floor;
 pub mod grant;
+pub mod holders;
 pub mod index;
+mod json;
+pub mod list;
 pub mod names;
 pub mod read;
+pub mod sealed;
 pub mod sign;
 pub mod statements;
 pub mod value;
 pub mod verify;
 
+pub use commit::{
+    Change, Commit, CommitInput, Confirmation, CredKey, KeyToGrant, ScopeState, StoredRow,
+    build_commit, grant_request,
+};
 pub use floor::Floor;
 pub use grant::{SealedGrant, grant_info};
+pub use holders::{HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for};
 pub use index::{IndexKeys, Scope};
+pub use list::NamesList;
+pub use names::{RefKind, Reference};
 pub use read::{
     ManifestPin, PinnedManifest, ReadGrants, ReadInput, ReadOutcome, VerifiedDirectory, check_read,
 };
+pub use sealed::{Content, Secret, open_value, seal_value};
 pub use sign::{CredStatementRequest, cred_statement_request, sign_cred_statement};
 pub use statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
-pub use value::{CredText, ct_hash};
+pub use value::{CredText, ct_hash, open_name, seal_name};
 pub use verify::{Device, VerifiedGrant, verify_statement};
 
 /// Every counter (a directory's, a manifest's, a pin's manifest counter, a

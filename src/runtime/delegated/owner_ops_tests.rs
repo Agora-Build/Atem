@@ -253,15 +253,16 @@ fn the_owner_queries_and_resolves_a_host_senders_selector_task() {
     });
 }
 
-/// A host sender's task its host completed with the reply it got back (a
-/// `complete` naming the reply, host-work-v1 §11.5) is stored with that
-/// naming result, and the owner's `work_query` of it reads and answers, by
-/// the client core's strict reader: for B's selector task (its UUID v5)
+/// A host sender's task completed at its turn's end is stored with the
+/// result that names its reply (the reply's digest; none when the turn
+/// wrote nothing), and the owner's `work_query` of it reads and answers,
+/// by the client core's strict reader: for B's selector task (its UUID v5)
 /// and for B's agent recipient's task (the recipient's UUID v4). Readers
 /// before the reader change of designs/task-results.md §1.2 refused such
 /// a status and dropped the owner's channel.
 #[test]
 fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
+    use crate::runtime::turn_results::{REPLY_IS_THE_RESULT, WITHOUT_AN_ANSWER};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -289,21 +290,23 @@ fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
         assert!(atem_client::session::wire::is_uuid_v4(&recipient));
         let owner = host.s.phone.clone();
         let reply = hw::digest(b"Done: /v2/orders is live");
-        for (task, named) in [(&selector, Some(reply.as_str())), (&recipient, None)] {
-            ad_set_state(&rig, &stored_record(&rig, task), WorkState::AwaitingResult);
+        for (task, named, detail) in [
+            (&selector, Some(reply.as_str()), REPLY_IS_THE_RESULT),
+            (&recipient, None, WITHOUT_AN_ANSWER),
+        ] {
             let result = hw::ContextSnapshot::naming_reply(task, named);
             assert!(!result.valid(), "no memory or vault snapshot");
-            ad_inbox(
-                &rig,
-                &uuid::Uuid::new_v4().to_string(),
-                host_now().wall_ms + HOUR,
-                None,
-                &EnvelopePlain::Complete {
-                    task_id: task.clone(),
-                    result: result.clone(),
-                },
-            );
-            ad_admit(&mut rig);
+            let mut record = stored_record(&rig, task);
+            record.status.state = WorkState::Completed;
+            record.status.detail = detail.into();
+            record.status.result = Some(result.clone());
+            rig.bridge
+                .work
+                .store
+                .as_ref()
+                .unwrap()
+                .complete_task(&record, None)
+                .unwrap();
             let stored = stored_record(&rig, task).status;
             assert_eq!(
                 (stored.state, stored.result.as_ref()),
@@ -323,7 +326,7 @@ fn the_owner_reads_a_host_senders_task_completed_with_the_reply_named() {
 /// status with `not running` (nothing written or stored); in its turn the
 /// answer is the status as it stood, one Esc is written at once on the
 /// host's authority (no intent), and the turn ends interrupted, the task
-/// awaiting its result (`turn interrupted`).
+/// `failed` (`turn interrupted`).
 #[test]
 fn the_owner_interrupts_a_host_senders_selector_task() {
     local_test(async |root| {
@@ -350,11 +353,11 @@ fn the_owner_interrupts_a_host_senders_selector_task() {
         rig.until(|r| escs(r) == 1).await;
         assert!(intents(&rig, &task).is_empty(), "no intent");
         turn_interrupted(&mut rig, &task).await;
-        rig.until(|r| stored_record(r, &task).status.state == WorkState::AwaitingResult)
+        rig.until(|r| stored_record(r, &task).status.state == WorkState::Failed)
             .await;
         assert_eq!(
             settled(&rig, &task),
-            (WorkState::AwaitingResult, TURN_INTERRUPTED.into())
+            (WorkState::Failed, TURN_INTERRUPTED.into())
         );
         assert_eq!(escs(&rig), 1);
     });
@@ -730,9 +733,9 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let (message, task) = oo_admitted(&mut rig, &mut host, "OO_REPLY");
-        // Its turn ended, its turn known: the agent may reply.
+        // Its turn runs, its turn known: the agent may reply.
         let mut record = stored_record(&rig, &task);
-        record.status.state = WorkState::AwaitingResult;
+        record.status.state = WorkState::Submitted;
         record.turn_id = Some("turn-1".into());
         rig.bridge
             .work

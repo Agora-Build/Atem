@@ -97,7 +97,6 @@ fn host_task(rig: &mut LocalRig, s: &HostSenders, prompt: &str, expires_at: u64)
         message_id: uuid::Uuid::new_v4().to_string(),
         mark: None,
     });
-    assert!(!r.is_task());
     store.save_work(&r).unwrap();
     id
 }
@@ -294,7 +293,7 @@ fn a_remove_host_cancels_unstarted_tasks_and_interrupts_running_turns() {
 
 /// designs/projects.md §6: B leaving `build` fails B's unstarted task
 /// (`sender's authorization narrowed`), interrupts its running turn (an
-/// intent for the entry's `seq`) and keeps its task awaiting a result; B
+/// intent for the entry's `seq`) and leaves its completed task alone; B
 /// back in the project changes nothing for what failed, and a task
 /// admitted then is covered; `messaging` turned off fails that one the
 /// same way, and the project's removal the one after it.
@@ -305,8 +304,8 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let mut s = host_senders_host(&mut rig, root, &os);
-        let awaiting = host_running(&mut rig, &s, "HS_LEFT_AWAITING", start).await;
-        complete(&mut rig, &awaiting).await;
+        let done = host_running(&mut rig, &s, "HS_LEFT_DONE", start).await;
+        complete(&mut rig, &done).await;
         let running = host_running(&mut rig, &s, "HS_LEFT_RUNNING", start).await;
         let queued = host_task(&mut rig, &s, "HS_LEFT_QUEUED", start + HOUR);
         blocked(&mut rig, &queued, BEHIND).await;
@@ -315,8 +314,8 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         let left = s.log.log.head().seq;
         ticks(&mut rig, 1);
         assert_eq!(settled(&rig, &queued), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
-        assert!(intents(&rig, &awaiting).is_empty());
+        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
+        assert!(intents(&rig, &done).is_empty());
         intent_of_entry(&rig, &running, left);
         // Back in the project: what failed stays failed, a new task is
         // covered.
@@ -333,7 +332,7 @@ fn leaving_the_project_fails_unstarted_tasks_and_interrupts_running_turns() {
         sign_and_carry(&mut rig, &mut s, hs_removed());
         ticks(&mut rig, 1);
         assert_eq!(settled(&rig, &last), outcome(Event::Narrowed));
-        assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
+        assert_eq!(settled(&rig, &done).0, WorkState::Completed);
         assert_eq!(applied(&rig), s.log.log.head().seq);
         // The running turn is interrupted once.
         rig.bridge.work.scheduled = Instant::now();

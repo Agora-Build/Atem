@@ -197,8 +197,6 @@ enum Q<'a> {
     Query(&'a str),
     Reply(&'a str),
     Cancel(&'a str),
-    /// `work_complete` with a result of this text.
-    Complete(&'a str, &'a str),
     /// `message_query` of a `message_publish` request's message.
     Message(&'a hw::Request),
     /// `work_interrupt` (`host.delegated`, host-work-v1 §11.2).
@@ -229,19 +227,6 @@ impl Q<'_> {
                 id,
                 host,
                 task_id: task.into(),
-            },
-            Q::Complete(task, text) => hw::Request::Complete {
-                v: 1,
-                id,
-                host,
-                task_id: task.into(),
-                result: hw::ContextSnapshot {
-                    kind: hw::ContextKind::Vault,
-                    id: "v-result:1".into(),
-                    version: 1,
-                    digest: hw::digest(text.as_bytes()),
-                    text: text.into(),
-                },
             },
             Q::Interrupt(task) => hw::Request::WorkInterrupt {
                 v: 1,
@@ -383,8 +368,7 @@ fn carry(rig: &mut LocalRig, log: &TestLog, entry: Value) {
     );
 }
 
-/// The task's prompt is written and its turn ends: `completed` (a
-/// message's task: `awaiting_result`).
+/// The task's prompt is written and its turn ends: `completed`.
 async fn run(rig: &mut LocalRig, task: &str, prompt: &str) {
     rig.until(|r| input(r).contains(prompt)).await;
     complete(rig, task).await;
@@ -393,9 +377,8 @@ async fn run(rig: &mut LocalRig, task: &str, prompt: &str) {
 /// The task's prompt is written, its agent replies `text` in its turn, that
 /// reply's context still publishing (its next try far off), and the turn
 /// ends: `awaiting_result`, `reply received; publishing its context`, the
-/// one way a `work_enqueue` task awaits its result (designs/task-results.md
-/// §1.5). Its reply reads with `reply_query`, and `work_complete` completes
-/// it.
+/// one way a task awaits its result (designs/task-results.md §1.5). Its
+/// reply reads with `reply_query`; published, it completes the task.
 async fn run_awaiting(rig: &mut LocalRig, task: &str, prompt: &str, text: &str) {
     rig.until(|r| input(r).contains(prompt)).await;
     end_awaiting(rig, task, text).await;
@@ -556,11 +539,10 @@ fn expiry_neither_fails_nor_stops_accepted_tasks() {
 }
 
 /// VII.A test 2 (its queries), design I.4.5: once the bot's grant expired
-/// on the delegated clock, its `work_query`, `reply_query`, `work_cancel`
-/// and `work_complete` are `forbidden`; the owner still reads. A renewal
-/// (the same key, a later expiry), which moves its control generation,
-/// makes the task and its reply readable again, and completable; the
-/// prompt ran once.
+/// on the delegated clock, its `work_query`, `reply_query` and
+/// `work_cancel` are `forbidden`; the owner still reads. A renewal (the
+/// same key, a later expiry), which moves its control generation, makes
+/// the task and its reply readable again; the prompt ran once.
 #[test]
 fn queries_refused_after_expiry_readable_after_renewal() {
     local_test(async |root| {
@@ -581,12 +563,7 @@ fn queries_refused_after_expiry_readable_after_renewal() {
         );
         os.pass(HOUR + 1_000);
         passes(&mut rig, 2);
-        for q in [
-            Q::Query(&task),
-            Q::Reply(&task),
-            Q::Cancel(&task),
-            Q::Complete(&task, "too late"),
-        ] {
+        for q in [Q::Query(&task), Q::Reply(&task), Q::Cancel(&task)] {
             assert_eq!(ask(&mut rig, &bot, q), forbidden());
         }
         let mac = s.mac.clone();
@@ -610,10 +587,6 @@ fn queries_refused_after_expiry_readable_after_renewal() {
         assert_eq!(
             reply_text(ask(&mut rig, &bot, Q::Reply(&task))),
             "RENEWAL_REPLY"
-        );
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Complete(&task, "done"))).state,
-            WorkState::Completed
         );
         assert_eq!(input(&rig).matches("RENEWAL_PROMPT").count(), 1);
     });
@@ -880,10 +853,6 @@ fn route_change_fails_unstarted_keeps_awaiting_and_unknown() {
             reply_text(ask(&mut rig, &phone, Q::Reply(&first))),
             "ROUTE_REPLY"
         );
-        assert_eq!(
-            status(ask(&mut rig, &phone, Q::Complete(&first, "done"))).state,
-            WorkState::Completed
-        );
         assert!(!input(&rig).contains("ROUTE_SECOND"));
     });
 }
@@ -1043,7 +1012,7 @@ fn attempts_waiting_accepted_settle_from_their_withdrawal() {
 
 /// Step 4's Decision 15, design I.4.5 ("The owner"): a native member
 /// holding `control` at the head reads any delegated task, another
-/// sender's included, and its reply, but neither cancels nor completes it;
+/// sender's included, and its reply, but doesn't cancel it;
 /// it reads no v1 task, whose rule is v1's. A native without `control`
 /// reads nothing of another sender's.
 #[test]
@@ -1086,7 +1055,6 @@ fn owner_reads_any_delegated_task_not_v1_ones() {
                 "OWNER_REPLY"
             );
             assert_eq!(ask(&mut rig, owner, Q::Cancel(&task)), forbidden());
-            assert_eq!(ask(&mut rig, owner, Q::Complete(&task, "x")), forbidden());
             assert_eq!(ask(&mut rig, owner, Q::Query(&v1)), forbidden());
             assert_eq!(ask(&mut rig, owner, Q::Reply(&v1)), forbidden());
         }
@@ -1099,10 +1067,6 @@ fn owner_reads_any_delegated_task_not_v1_ones() {
                 Ok(ResultBody::Message { .. })
             ));
         }
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Complete(&task, "done"))).state,
-            WorkState::Completed
-        );
     });
 }
 
@@ -1133,12 +1097,7 @@ fn revoked_senders_reply_readable_by_the_owner_not_the_sender() {
         assert_eq!(settled(&rig, &second), outcome(Event::Revoked));
         assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
         let (bot, phone) = (s.bot.clone(), s.phone.clone());
-        for q in [
-            Q::Query(&first),
-            Q::Reply(&first),
-            Q::Complete(&first, "x"),
-            Q::Query(&second),
-        ] {
+        for q in [Q::Query(&first), Q::Reply(&first), Q::Query(&second)] {
             assert_eq!(ask(&mut rig, &bot, q), forbidden());
         }
         assert_eq!(
@@ -1547,7 +1506,7 @@ fn a_grant_narrowed_to_projects_is_forbidden() {
         assert_eq!(settled(&rig, &second), outcome(Event::Narrowed));
         assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
         let (bot, mac) = (s.bot.clone(), s.mac.clone());
-        for q in [Q::Query(&first), Q::Reply(&first), Q::Complete(&first, "x")] {
+        for q in [Q::Query(&first), Q::Reply(&first)] {
             assert_eq!(ask(&mut rig, &bot, q), forbidden());
         }
         assert_eq!(

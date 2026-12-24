@@ -23,9 +23,8 @@ use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use atem_client::credentials::names::name_ok;
 use atem_client::credentials::verify::Device;
-use atem_client::credentials::{RefusalClass, Scope};
+use atem_client::credentials::{RefKind, Reference, RefusalClass, Scope};
 use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
@@ -121,7 +120,7 @@ fn usage(detail: impl Into<String>) -> Failure {
     Failure::new(1, "usage", detail)
 }
 
-/// The project key `--project` names: a `local:` key (no project scope),
+/// The project key `--project` names: a `local:` key (no repo scope),
 /// a remote (`git@…`, `https://…`), a key (`host/owner/repo`, matched
 /// case-insensitively: only its lowercase canonical form is ever hashed),
 /// or a short name (`dialf`) that exactly one project this host knows ends
@@ -173,7 +172,7 @@ pub fn order(choice: &Choice, local: &Local, cwd: Option<&Path>) -> Result<Vec<S
             .map(|repo| repo.key),
         Choice::Project(raw) => Some(project_key(raw, local, cwd)?),
     };
-    Scope::read_order(project.as_deref()).map_err(|r| usage(r.reason))
+    Scope::read_order(project.as_deref(), None, None).map_err(|r| usage(r.reason))
 }
 
 /// This user's running cred agent (none is started: a locked or absent one
@@ -370,7 +369,7 @@ pub fn message(failure: &Failure, name: Option<&str>) -> String {
         .unwrap_or_default();
     match failure.exit {
         2 => format!(
-            "{} not found in this project or global",
+            "{} not found in this repo or global",
             name.unwrap_or("the credential")
         ),
         3 => format!("no grant: {at}{}", failure.detail),
@@ -437,7 +436,9 @@ async fn prepare(choice: Choice, ask_unlock: bool) -> Result<Prepared, Failure> 
 /// `atem cred get NAME [--project …|--global]`: the value on stdout, or
 /// the design's exit code with the reason on stderr.
 pub async fn get(name: String, choice: Choice) -> anyhow::Result<()> {
-    if !name_ok(&name) {
+    // A named value's name only: a connection and the list of names hold
+    // no value to print.
+    if !Reference::parse(&name).is_ok_and(|r| r.kind() == RefKind::Value) {
         return Err(exit(
             usage(format!(
                 "{name:?} isn't a credential name ([A-Za-z0-9][A-Za-z0-9._-]{{0,63}})"
@@ -506,8 +507,8 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
                 crate::memory::project_names::ProjectNames::load_from(&local.cred.project_names)
                     .map(|n| n.projects(local.list.account_id()))
                     .unwrap_or_default();
-            for key in order.iter().filter_map(project_of).chain(names) {
-                if let Ok(scope) = Scope::project(&key)
+            for key in order.iter().filter_map(repo_of).chain(names) {
+                if let Ok(scope) = Scope::repo(&key)
                     && !known.contains(&scope)
                 {
                     known.push(scope);
@@ -521,10 +522,9 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
     let mut rows = Vec::new();
     for listed in &scopes {
         let scope = match &listed.scope {
-            Some(Scope::Global) => "global".to_string(),
-            Some(Scope::Project(key)) => key.clone(),
+            Some(scope) => scope.id().unwrap_or("global").to_string(),
             None => format!(
-                "(a project not known here: {}…)",
+                "(a scope not known here: {}…)",
                 &listed.scope_hmac.to_hex()[..8]
             ),
         };
@@ -550,10 +550,10 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn project_of(scope: &Scope) -> Option<String> {
+fn repo_of(scope: &Scope) -> Option<String> {
     match scope {
-        Scope::Project(key) => Some(key.clone()),
-        Scope::Global => None,
+        Scope::Repo(key) => Some(key.clone()),
+        _ => None,
     }
 }
 
@@ -568,7 +568,7 @@ fn launch_reader<T>(
     read: impl FnOnce(&Reader<'_>, &[Scope]) -> Result<T, LaunchRefusal>,
 ) -> Result<T, LaunchRefusal> {
     let local = local(src)?;
-    let order = Scope::read_order(project_key).map_err(|r| {
+    let order = Scope::read_order(project_key, None, None).map_err(|r| {
         LaunchRefusal::from(Failure::new(
             1,
             RefusalClass::Malformed.code(),
@@ -623,7 +623,7 @@ pub fn refresh_key_at(
     kept: &mut KeptRows,
     cache: &StationCache,
 ) -> Result<Resolved, LaunchRefusal> {
-    let order = Scope::read_order(project_key).map_err(|r| {
+    let order = Scope::read_order(project_key, None, None).map_err(|r| {
         LaunchRefusal::from(Failure::new(
             1,
             RefusalClass::Malformed.code(),

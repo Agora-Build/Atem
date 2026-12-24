@@ -867,7 +867,6 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         // Its own work: `busy`; the owner reads it.
         assert_eq!(ask(&mut rig, &s.bot, Q::Query(&task)), busy());
         assert_eq!(ask(&mut rig, &s.bot, Q::Reply(&task)), busy());
-        assert_eq!(ask(&mut rig, &s.bot, Q::Complete(&task, "done")), busy());
         assert_eq!(ask(&mut rig, &s.bot, Q::Message(&earlier)), busy());
         assert_eq!(settled(&rig, &task).0, WorkState::AwaitingResult);
         assert_eq!(

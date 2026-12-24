@@ -1211,6 +1211,63 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
     assert_eq!(stored(&rig, tid)["state"], "completed");
 }
 
+/// Nobody completes a task from the sender's side
+/// (designs/messages-and-tasks.md §8): the phone's `complete` of its
+/// running task, put through the native mailbox, is refused as a plaintext
+/// this host doesn't read: one refusal row, no inbox row, no early stop,
+/// marked done. The task is as it was, and completes at its turn's end
+/// with its answer.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
+)]
+fn a_complete_by_mail_is_refused_and_the_task_completes_at_its_turns_end() {
+    use atem_client::session::host_work::{ContextKind, ContextSnapshot, digest};
+    let rig = Rig::start();
+    rig.online();
+    let launch = {
+        let mut r = rig.router();
+        let mut phone = rig.dev(&mut r, PHONE);
+        phone.session(&mut r, &rig)
+    };
+    let t = task(IDS, &launch, "NATIVE_NOT_COMPLETED", HOUR);
+    let tid = &t["task_id"];
+    rig.put(&rig.task_object(PHONE, &t));
+    in_turn(&rig, tid, "NATIVE_NOT_COMPLETED");
+    rig.within("its done", || rig.station().native_positions().is_empty());
+    let before = stored(&rig, tid);
+    let complete = Phone::new(PHONE).complete(
+        &rig.log.log,
+        HOST,
+        tid.as_str().unwrap(),
+        ContextSnapshot {
+            kind: ContextKind::Memory,
+            id: "mem_done".into(),
+            version: 1,
+            digest: digest(b"done by the phone"),
+            text: "done by the phone".into(),
+        },
+    );
+    assert_eq!(rig.put(&complete), 2);
+    rig.within("the complete refused", || !rig.refused().is_empty());
+    assert_eq!(
+        rig.refused(),
+        vec![(
+            "plaintext_malformed".to_owned(),
+            Some(PHONE.to_owned()),
+            Some(object_id(&complete))
+        )]
+    );
+    rig.within("its done", || rig.station().native_positions().is_empty());
+    rig.two_passes();
+    assert!(rig.inbox().is_empty(), "no inbox row");
+    assert_eq!(rig.count("native_stops"), 0, "no early stop");
+    assert_eq!(stored(&rig, tid), before, "the task as it was");
+    complete_turn(&rig, tid);
+    wait_stored(&rig, tid, "completed", TURN_DONE);
+}
+
 /// §1.6, §3.8 (Atem's reading, agreed with Astation, #120 7689760742, item
 /// 2): one task whichever transport brings it first. The phone enqueues a
 /// task over its channel, then the mailbox brings the same task (the same
