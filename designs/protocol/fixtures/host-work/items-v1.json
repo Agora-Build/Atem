@@ -1,0 +1,475 @@
+{
+  "name": "items-v1",
+  "note": "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `final` (nothing follows), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes.",
+  "reasons": [
+    {
+      "reason": {
+        "host": "Genie-dc1649f-956631ec",
+        "name": "host_offline"
+      },
+      "status": "relayed",
+      "text": "Genie-dc1649f-956631ec is offline"
+    },
+    {
+      "reason": {
+        "name": "no_agent_running"
+      },
+      "status": "delivered",
+      "text": "no agent running"
+    },
+    {
+      "reason": {
+        "name": "agent_not_ready"
+      },
+      "status": "delivered",
+      "text": "agent not ready"
+    },
+    {
+      "reason": {
+        "name": "agent_working"
+      },
+      "status": "delivered",
+      "text": "agent working"
+    },
+    {
+      "reason": {
+        "name": "host_not_ready"
+      },
+      "status": "delivered",
+      "text": "host not ready"
+    },
+    {
+      "reason": {
+        "name": "waiting_for_attachments"
+      },
+      "status": "delivered",
+      "text": "waiting for attachments"
+    },
+    {
+      "reason": {
+        "name": "sender_on_hold"
+      },
+      "status": "delivered",
+      "text": "sender on hold"
+    },
+    {
+      "reason": {
+        "k": 1,
+        "n": 3,
+        "name": "taken_by"
+      },
+      "status": "delivered",
+      "text": "taken by 1 of 3 agents"
+    },
+    {
+      "reason": {
+        "name": "waiting_for_approval",
+        "turn_over": false
+      },
+      "status": "paused",
+      "text": "waiting for approval"
+    },
+    {
+      "reason": {
+        "name": "waiting_for_an_answer",
+        "turn_over": false
+      },
+      "status": "paused",
+      "text": "waiting for an answer"
+    },
+    {
+      "reason": {
+        "name": "interrupted",
+        "turn_over": true
+      },
+      "status": "paused",
+      "text": "interrupted"
+    },
+    {
+      "reason": {
+        "name": "failed",
+        "turn_over": true
+      },
+      "status": "paused",
+      "text": "failed"
+    },
+    {
+      "reason": {
+        "name": "needs_a_decision",
+        "turn_over": true
+      },
+      "status": "paused",
+      "text": "needs a decision"
+    },
+    {
+      "reason": {
+        "name": "answer_not_read",
+        "turn_over": true
+      },
+      "status": "paused",
+      "text": "answer not read"
+    },
+    {
+      "reason": {
+        "name": "by_sender"
+      },
+      "status": "cancelled",
+      "text": "by sender"
+    },
+    {
+      "reason": {
+        "name": "by_owner"
+      },
+      "status": "cancelled",
+      "text": "by owner"
+    },
+    {
+      "reason": {
+        "name": "expired"
+      },
+      "status": "cancelled",
+      "text": "expired"
+    },
+    {
+      "reason": {
+        "name": "no_decision"
+      },
+      "status": "cancelled",
+      "text": "no decision"
+    },
+    {
+      "reason": {
+        "name": "several_agents_match",
+        "sessions": [
+          "ses-aaaaaaaaaaaa",
+          "ses-bbbbbbbbbbbb"
+        ]
+      },
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa, ses-bbbbbbbbbbbb"
+    },
+    {
+      "reason": {
+        "name": "sender_left_the_project"
+      },
+      "status": "cancelled",
+      "text": "sender left the project"
+    },
+    {
+      "reason": {
+        "name": "messaging_off"
+      },
+      "status": "cancelled",
+      "text": "messaging off"
+    },
+    {
+      "reason": {
+        "name": "sender_removed"
+      },
+      "status": "cancelled",
+      "text": "sender removed"
+    },
+    {
+      "reason": {
+        "name": "not_accepted"
+      },
+      "status": "cancelled",
+      "text": "not accepted"
+    },
+    {
+      "reason": {
+        "host": "host.b:1-x",
+        "name": "host_offline"
+      },
+      "status": "relayed",
+      "text": "host.b:1-x is offline"
+    },
+    {
+      "reason": {
+        "host": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
+        "name": "host_offline"
+      },
+      "status": "relayed",
+      "text": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh is offline"
+    },
+    {
+      "reason": {
+        "k": 0,
+        "n": 1,
+        "name": "taken_by"
+      },
+      "status": "delivered",
+      "text": "taken by 0 of 1 agents"
+    },
+    {
+      "reason": {
+        "k": 31,
+        "n": 32,
+        "name": "taken_by"
+      },
+      "status": "delivered",
+      "text": "taken by 31 of 32 agents"
+    },
+    {
+      "reason": {
+        "name": "several_agents_match",
+        "sessions": [
+          "ses-aaaaaaaaaaaa",
+          "ses-bbbbbbbbbbbb",
+          "ses-cccccccccccc",
+          "ses-dddddddddddd",
+          "ses-eeeeeeeeeeee",
+          "ses-ffffffffffff",
+          "ses-gggggggggggg",
+          "ses-hhhhhhhhhhhh",
+          "ses-iiiiiiiiiiii",
+          "ses-jjjjjjjjjjjj",
+          "ses-kkkkkkkkkkkk",
+          "ses-llllllllllll",
+          "ses-mmmmmmmmmmmm"
+        ]
+      },
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa, ses-bbbbbbbbbbbb, ses-cccccccccccc, ses-dddddddddddd, ses-eeeeeeeeeeee, ses-ffffffffffff, ses-gggggggggggg, ses-hhhhhhhhhhhh, ses-iiiiiiiiiiii, ses-jjjjjjjjjjjj, ses-kkkkkkkkkkkk, ses-llllllllllll, ses-mmmmmmmmmmmm"
+    }
+  ],
+  "reasons_refused": [
+    {
+      "name": "empty",
+      "text": ""
+    },
+    {
+      "name": "over 256 bytes",
+      "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    },
+    {
+      "name": "over 256 bytes, a table text's start",
+      "text": "expired                                                                                                                                                                                                                                                                "
+    },
+    {
+      "name": "a line feed",
+      "text": "by\nsender"
+    },
+    {
+      "name": "a tab",
+      "text": "by\tsender"
+    },
+    {
+      "name": "a NUL",
+      "text": "expired\u0000"
+    },
+    {
+      "name": "a C1 control",
+      "text": "expired"
+    },
+    {
+      "name": "a zero width space (Cf)",
+      "text": "ex​pired"
+    },
+    {
+      "name": "a right-to-left override (Cf)",
+      "text": "‮expired"
+    },
+    {
+      "name": "a soft hyphen (Cf)",
+      "text": "ex­pired"
+    }
+  ],
+  "reasons_unknown": [
+    {
+      "status": "delivered",
+      "text": "queued behind a backup"
+    },
+    {
+      "status": "delivered",
+      "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxé"
+    },
+    {
+      "status": "delivered",
+      "text": "expired"
+    },
+    {
+      "status": "cancelled",
+      "text": "interrupted"
+    },
+    {
+      "status": "delivered",
+      "text": "host-b is offline"
+    },
+    {
+      "status": "relayed",
+      "text": "no agent running"
+    },
+    {
+      "status": "sent",
+      "text": "by sender"
+    },
+    {
+      "status": "consumed",
+      "text": "agent working"
+    },
+    {
+      "status": "working",
+      "text": "waiting for approval"
+    },
+    {
+      "status": "completed",
+      "text": "answer not read"
+    },
+    {
+      "status": "delivered",
+      "text": "No agent running"
+    },
+    {
+      "status": "delivered",
+      "text": "no agent running "
+    },
+    {
+      "status": "cancelled",
+      "text": "by  sender"
+    },
+    {
+      "status": "relayed",
+      "text": "host b is offline"
+    },
+    {
+      "status": "relayed",
+      "text": " is offline"
+    },
+    {
+      "status": "relayed",
+      "text": "hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh is offline"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by 2 of 2 agents"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by 3 of 2 agents"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by 01 of 3 agents"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by 1 of 33 agents"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by 1 of 3 agent"
+    },
+    {
+      "status": "delivered",
+      "text": "taken by -1 of 3 agents"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: ses-bbbbbbbbbbbb, ses-aaaaaaaaaaaa"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa, ses-aaaaaaaaaaaa"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa,ses-bbbbbbbbbbbb"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: ses-aaaaaaaaaaaa, ses-B"
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match: "
+    },
+    {
+      "status": "cancelled",
+      "text": "several agents match"
+    }
+  ],
+  "several_agents_match": {
+    "matched": [
+      "ses-oooooooooooo",
+      "ses-nnnnnnnnnnnn",
+      "ses-mmmmmmmmmmmm",
+      "ses-llllllllllll",
+      "ses-kkkkkkkkkkkk",
+      "ses-jjjjjjjjjjjj",
+      "ses-iiiiiiiiiiii",
+      "ses-hhhhhhhhhhhh",
+      "ses-gggggggggggg",
+      "ses-ffffffffffff",
+      "ses-eeeeeeeeeeee",
+      "ses-dddddddddddd",
+      "ses-cccccccccccc",
+      "ses-bbbbbbbbbbbb",
+      "ses-aaaaaaaaaaaa",
+      "ses-cccccccccccc"
+    ],
+    "text": "several agents match: ses-aaaaaaaaaaaa, ses-bbbbbbbbbbbb, ses-cccccccccccc, ses-dddddddddddd, ses-eeeeeeeeeeee, ses-ffffffffffff, ses-gggggggggggg, ses-hhhhhhhhhhhh, ses-iiiiiiiiiiii, ses-jjjjjjjjjjjj, ses-kkkkkkkkkkkk, ses-llllllllllll, ses-mmmmmmmmmmmm"
+  },
+  "statuses": [
+    {
+      "final": false,
+      "message": true,
+      "receipt": false,
+      "status": "sent",
+      "task": true
+    },
+    {
+      "final": false,
+      "message": true,
+      "receipt": false,
+      "status": "relayed",
+      "task": true
+    },
+    {
+      "final": false,
+      "message": true,
+      "receipt": true,
+      "status": "delivered",
+      "task": true
+    },
+    {
+      "final": false,
+      "message": true,
+      "receipt": true,
+      "status": "consumed",
+      "task": true
+    },
+    {
+      "final": false,
+      "message": false,
+      "receipt": true,
+      "status": "working",
+      "task": true
+    },
+    {
+      "final": false,
+      "message": false,
+      "receipt": true,
+      "status": "paused",
+      "task": true
+    },
+    {
+      "final": true,
+      "message": false,
+      "receipt": true,
+      "status": "completed",
+      "task": true
+    },
+    {
+      "final": true,
+      "message": true,
+      "receipt": true,
+      "status": "cancelled",
+      "task": true
+    }
+  ]
+}

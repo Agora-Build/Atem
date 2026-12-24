@@ -2406,6 +2406,17 @@ pub fn task_hint_detail(detail: &str) -> String {
     out
 }
 
+/// The rule a `task_status` hint's `detail` reads under: at most
+/// [`MAX_TASK_DETAIL_BYTES`] with no control (Cc) or format (Cf) character,
+/// empty allowed. An item's reason (designs/messages-and-tasks.md §6) and an
+/// `astation_message` hint's `text` read under it too.
+pub fn task_detail_ok(detail: &str) -> bool {
+    detail.len() <= MAX_TASK_DETAIL_BYTES
+        && !detail
+            .chars()
+            .any(|c| c.is_control() || crate::session::framing::is_format(c))
+}
+
 impl TaskPlain {
     fn check(&self) -> Result<()> {
         if !is_uuid_v4(&self.task_id) {
@@ -2414,12 +2425,7 @@ impl TaskPlain {
         if self.state == crate::session::host_work::WorkState::OutcomeUnknown {
             return Err(Error::Malformed("state"));
         }
-        if self.detail.len() > MAX_TASK_DETAIL_BYTES
-            || self
-                .detail
-                .chars()
-                .any(|c| c.is_control() || crate::session::framing::is_format(c))
-        {
+        if !task_detail_ok(&self.detail) {
             return Err(Error::Malformed("detail"));
         }
         Ok(())
