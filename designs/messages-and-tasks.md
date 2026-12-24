@@ -314,6 +314,12 @@ A task is Paused in one of two ways; its reason says which (section 6).
   owner's terminal or the sending session; for a task on another host the
   decision travels as its own envelope (4.1). A member device sends Resume
   and Done over a channel: the native mailbox carries neither.
+- **A member device, for a task between two hosts,** asks the target host
+  when it is online: the request acts at once, and a cancel's reason is `by
+  owner`. When the target is offline it asks the sending host, which does
+  what its owner's terminal would: it sends the decision as an envelope
+  (4.1) and answers the status it has, unchanged until the target's next
+  receipt. A cancel's reason is then `by sender`.
 - A task Paused with its turn over frees its agent at once. Its expiry
   doesn't end it; it is Cancelled, `no decision`, 7 days after its last
   change.
@@ -413,6 +419,10 @@ member device, a service or a browser grant.
 | `atem message cancel ID` | Cancels an item |
 | `atem message resume ID`, `atem message done ID` | Decide a task that is Paused with its turn over |
 | `atem message directory` | The hosts and repos of the sender's projects (from the device list and the repos documents) and the agents on this host; no other host's agents |
+
+`ID` is an item's id, or its first 8 or more characters when they match
+exactly one item this host knows. Several matches are listed; none is "not
+found". A request on the wire always carries the whole id.
 
 ## 15. Kept, changed, removed, new
 

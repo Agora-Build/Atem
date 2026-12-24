@@ -159,9 +159,8 @@ if want android; then
       || { echo "android $ABI: not $MACHINE" >&2; echo "$HDR" >&2; exit 1; }
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     # Never in an Android build, as check-atem-client-packages.sh checks too:
-    # test-only exports and the `host` role's (sign_seen, admit_carrier, the
-    # host-mail functions and their MailFieldsData record).
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data' <<<"$SYMS"; then
+    # test-only exports and the `host` role's. The same list as there.
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|with_ikm' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi
