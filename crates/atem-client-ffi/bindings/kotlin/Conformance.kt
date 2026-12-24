@@ -4577,6 +4577,8 @@ fun main(args: Array<String>) {
         eq(custodyStanding(custLogs.getValue(13), "dev-desk"), CustodyStanding.NOT_P256)
         eq(custodyStanding(custLogs.getValue(13), "dev-newmac"), CustodyStanding.CUSTODIAN)
         eq(custodyReadLabel(), "astation-custody-read-v1")
+        eq(rowsRequestLabel(), "astation-rows-request-v1")
+        eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
     }
     check("custody: every object reads with its derived values") {
         var read = 0

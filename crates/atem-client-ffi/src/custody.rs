@@ -23,7 +23,11 @@
 //!   deletions at a head); the frames are `station.rs`'s
 //!   (`relay_decode_to_station`'s `CustodyPut`, `relay_custody_put_result`).
 //!   The per-device read's challenge is Astation's own format: only its
-//!   label, `custody_read_label()`, is the core's.
+//!   label, `custody_read_label()`, is the core's. Two more of Astation's
+//!   own labels are reserved the same way, nothing built or read under
+//!   them: `rows_request_label()` (an app's request to its Station for
+//!   memory, skill and vault rows) and `host_unlocked_label()` (a
+//!   custodian's report that a host was unlocked).
 //! - **Unlock, for a custodian**: `unlock_request_parse`,
 //!   `unlock_request_hash`, `unlock_info` (the HPKE `info` of a key released
 //!   to a request's `e_pub`); its checks, 1 to 7 in the design's order
@@ -788,6 +792,24 @@ pub fn custody_station_keeps(slot: CustodySlot, copy: Vec<u8>, log: Arc<Membersh
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn custody_read_label() -> String {
     atem_client::domain::ASTATION_CUSTODY_READ.into()
+}
+
+/// The label an app signs its request to its Station for memory, skill and
+/// vault rows under (`astation-rows-request-v1`;
+/// designs/memory-and-vault-scopes.md). The request's format is Astation's
+/// and the apps build it; the core reserves the label only.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn rows_request_label() -> String {
+    atem_client::domain::ASTATION_ROWS_REQUEST.into()
+}
+
+/// The label a custodian signs its report to its Station that a host was
+/// unlocked under (`astation-host-unlocked-v1`; designs/credentials.md
+/// "Unlock"). The report's format is Astation's; the core reserves the
+/// label only.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn host_unlocked_label() -> String {
+    atem_client::domain::ASTATION_HOST_UNLOCKED.into()
 }
 
 // ------------------------------------------------- the host's builders

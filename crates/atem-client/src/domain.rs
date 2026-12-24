@@ -279,6 +279,16 @@ pub const CUSTODY_KEY_CHECK: &str = "atem-custody-key-check-v1";
 /// confirmation. The challenge's format is Astation's, so nothing signs
 /// under it yet: no [`SignLabel`] until Astation gives it.
 pub const ASTATION_CUSTODY_READ: &str = "astation-custody-read-v1";
+/// Reserved (designs/memory-and-vault-scopes.md): an app's signature, by
+/// its device's `auth_key`, of its request to its Station for memory, skill
+/// and vault rows. The request's format is Astation's and the apps build
+/// it: the core neither signs nor reads under it, so no [`SignLabel`].
+pub const ASTATION_ROWS_REQUEST: &str = "astation-rows-request-v1";
+/// Reserved (designs/credentials.md "Unlock"): a custodian's report to its
+/// Station that a host accepted its grant and was unlocked. The report's
+/// format is Astation's: the core neither signs nor reads under it, so no
+/// [`SignLabel`].
+pub const ASTATION_HOST_UNLOCKED: &str = "astation-host-unlocked-v1";
 /// The HPKE `info` label of a storage key released to an unlock request's
 /// `e_pub` (`custody::unlock::unlock_info`; step 2a's, unchanged): `enc([this,
 /// account, device_id, storage_kid, SHA-256(request statement bytes)])`.
@@ -523,6 +533,22 @@ mod tests {
         assert!(LABELS.iter().all(|l| l.as_str() != ASTATION_CUSTODY_READ));
     }
 
+    /// Astation's own labels the core reserves (an app's request for
+    /// memory, skill and vault rows, designs/memory-and-vault-scopes.md; a
+    /// custodian's report that a host was unlocked, designs/credentials.md
+    /// "Unlock"): the strings exactly, no Atem label equal to either, no
+    /// body type and no signing label, each distinct from every other
+    /// domain string (`every_domain_string_is_distinct`).
+    #[test]
+    fn astations_own_labels_are_reserved() {
+        assert_eq!(ASTATION_ROWS_REQUEST, "astation-rows-request-v1");
+        assert_eq!(ASTATION_HOST_UNLOCKED, "astation-host-unlocked-v1");
+        for reserved in [ASTATION_ROWS_REQUEST, ASTATION_HOST_UNLOCKED] {
+            assert_eq!(SignLabel::of_body_type(reserved), None, "{reserved}");
+            assert!(LABELS.iter().all(|l| l.as_str() != reserved), "{reserved}");
+        }
+    }
+
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody
     /// (#234)": "A custodian's checks of an unlock request", "The grant
     /// back"; "Wire messages (build step 2a)"): the host's unlock request,
@@ -611,6 +637,8 @@ mod tests {
             CUSTODY_SEAL,
             CUSTODY_KEY_CHECK,
             ASTATION_CUSTODY_READ,
+            ASTATION_ROWS_REQUEST,
+            ASTATION_HOST_UNLOCKED,
             UNLOCK_INFO,
             GRANT_INFO_V2,
             MIGRATION_COMPLETE_V2,

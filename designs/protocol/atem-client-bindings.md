@@ -1454,6 +1454,15 @@ and `relay_custody_put_result_answers(put, result)` (§9 "Custody puts"). The
 per-device read's challenge is Astation's format; the core reserves only
 its label, `custody_read_label()` (`astation-custody-read-v1`).
 
+**Astation's own labels, reserved.** Two more labels are Astation's, as
+the read challenge's is: the core gives each as a string and builds, signs
+and reads nothing under it, and no Atem label equals either.
+
+| Function (WASM) | Label | What Astation signs under it |
+|---|---|---|
+| `rows_request_label()` (`rowsRequestLabel`) | `astation-rows-request-v1` | an app's request to its Station for memory, skill and vault rows, by its device's `auth_key` (designs/memory-and-vault-scopes.md) |
+| `host_unlocked_label()` (`hostUnlockedLabel`) | `astation-host-unlocked-v1` | a custodian's report to its Station that a host accepted its grant and was unlocked (designs/credentials.md "Unlock") |
+
 **Unlock, for a custodian:**
 
 | call | what it does |

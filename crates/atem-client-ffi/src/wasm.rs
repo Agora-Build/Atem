@@ -5659,6 +5659,20 @@ pub fn custody_read_label() -> String {
     crate::custody::custody_read_label()
 }
 
+/// The label of an app's request to its Station for memory, skill and
+/// vault rows (reserved: the request is Astation's format).
+#[wasm_bindgen(js_name = rowsRequestLabel)]
+pub fn rows_request_label() -> String {
+    crate::custody::rows_request_label()
+}
+
+/// The label of a custodian's report to its Station that a host was
+/// unlocked (reserved: the report is Astation's format).
+#[wasm_bindgen(js_name = hostUnlockedLabel)]
+pub fn host_unlocked_label() -> String {
+    crate::custody::host_unlocked_label()
+}
+
 /// `atem-unlock-request-v1`'s one reader: its fields, `time` a `bigint`.
 #[wasm_bindgen(js_name = unlockRequestParse)]
 pub fn unlock_request_parse(statement: Vec<u8>) -> JsResult<JsValue> {

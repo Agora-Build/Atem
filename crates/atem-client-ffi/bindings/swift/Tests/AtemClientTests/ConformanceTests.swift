@@ -5467,6 +5467,8 @@ final class ConformanceTests: XCTestCase {
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-desk"), .notP256)
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-newmac"), .custodian)
             try eq(custodyReadLabel(), "astation-custody-read-v1")
+            try eq(rowsRequestLabel(), "astation-rows-request-v1")
+            try eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
         }
         check("custody: every object reads with its derived values") {
             var read = 0

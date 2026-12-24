@@ -3929,6 +3929,8 @@ check("custody: the custodians and standings at every head", () => {
   eq(m.custodyStanding(custLogs[13], "dev-desk"), "not_p256");
   eq(m.custodyStanding(custLogs[13], "dev-newmac"), "custodian");
   eq(m.custodyReadLabel(), "astation-custody-read-v1");
+  eq(m.rowsRequestLabel(), "astation-rows-request-v1");
+  eq(m.hostUnlockedLabel(), "astation-host-unlocked-v1");
 });
 check("custody: every object reads with its derived values", () => {
   let read = 0;
