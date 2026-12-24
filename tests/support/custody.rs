@@ -481,14 +481,15 @@ impl Rig {
     /// The Station serves the host's relay link until its route proof
     /// verified (at most a minute): on the rig's link, or on a later one
     /// the runtime reconnected to by itself, the rig's link from then on.
-    /// For a link the runtime brought up itself after a pairing: seen in
-    /// CI, the first relay link after the pairing's answered no challenge
-    /// and the proof came on the next one. The runtime reconnects a relay
-    /// link once so that it proves its route, when the link came up before
-    /// the host could answer a challenge (session-v1 R9.7b) or under the
-    /// identity from before the pin (host-work-v1 §11.4), and says so in
-    /// runtime.log ([`RECONNECTS`]). A proof on a later link with no such
-    /// line fails, with the log.
+    /// For a link the runtime brought up itself after a pairing. A pass
+    /// that reads the pin while the pairing still writes it (its key there,
+    /// the list not yet) takes the host as paired with a list that doesn't
+    /// open: the local link gives way at once, and the relay link that
+    /// follows can't answer its challenge. Once the list opens, the runtime
+    /// reconnects that link, once, to prove its route (session-v1 R9.7b),
+    /// and says so in runtime.log ([`RECONNECTS`], with the identity
+    /// reconnect of host-work-v1 §11.4). A proof on a later link with no
+    /// such line fails, with the log.
     #[track_caller]
     pub fn serve_until_proved(&mut self) {
         let deadline = Instant::now() + WAIT;
