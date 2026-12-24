@@ -1649,7 +1649,8 @@ fn js_byte_arrays(arrays: Vec<Vec<u8>>) -> js_sys::Array {
 /// built from the state the app holds and a list of changes. The core
 /// says which confirmation the commit asks: `signRequests()` carry purpose
 /// `"credentials_routine"` (no confirmation) only for a commit that gives a
-/// connection its new version, takes ended sessions away or only adds
+/// connection a new secret (its committed row given, its public fields and
+/// its sessions unchanged), takes ended sessions away or only adds
 /// connections' entries with no scope to the list of names, else
 /// `"credentials"` (a fresh confirmation).
 #[wasm_bindgen]
