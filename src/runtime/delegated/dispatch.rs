@@ -35,13 +35,10 @@
 //! an unstarted task the grant no longer covers, a route change only an
 //! unstarted one; a removal or a revocation cancels an unstarted one
 //! (`sender revoked`). Tasks awaiting their result or of unknown outcome
-//! are kept (`Store::settle_lost` reads v1 rows only). With `host.delegated`
-//! off (the hook removed after tasks were accepted, step 4's Decision 10),
-//! an unstarted task stays `blocked`, `host.delegated is off`, and expires at
-//! its deadline on the delegated clock; a started one follows its receipt.
+//! are kept (`Store::settle_lost` reads v1 rows only).
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
-use crate::runtime::delegated::start::{EXPIRED_BEFORE_SUBMISSION, Event, StartTask, may_start};
+use crate::runtime::delegated::start::{Event, StartTask, may_start};
 use crate::session_protocol::host::{
     DETAIL_SESSION_CLOSED, DETAIL_TRUST_CHANGED, Immutable, Provenance, Withdrawal,
 };
@@ -50,8 +47,6 @@ use crate::session_protocol::host::{
 pub(super) use crate::runtime::delegated::start::WAITING_FOR_A_READY_AGENT;
 /// The dispatch intent is durable (host-work v1's text).
 const DISPATCH_INTENT: &str = "dispatch intent persisted";
-/// A task waits for the session its message launched (stage 1's text).
-const LAUNCHING: &str = "launching the approved route";
 
 /// What a scheduling pass's delegated tasks share with each other.
 #[derive(Default)]
@@ -146,14 +141,6 @@ impl HostBridge {
     ) -> anyhow::Result<()> {
         let sid = r.task.target.session_id.clone();
         let order = (r.principal.clone(), sid.clone());
-        // Decision 10: accepted while `host.delegated` was on, never
-        // dispatched without it; its deadline still holds (on `D`).
-        if !self.features.delegated {
-            if now_d.is_some_and(|d| d >= r.task.expires_at) {
-                return self.settle_task(r, WorkState::Expired, EXPIRED_BEFORE_SUBMISSION);
-            }
-            return self.block(r, details::HOST_DELEGATED_IS_OFF);
-        }
         // No reading of the delegated clock: nothing is compared with a
         // deadline, so nothing starts; the task waits as it is.
         let Some(now_d) = now_d else {
@@ -162,13 +149,6 @@ impl HostBridge {
         let Some(task) = StartTask::of(r) else {
             return Ok(());
         };
-        // A host sender's task waiting for the session its request launched
-        // (design II.6): a launch that failed, or whose outcome is unknown,
-        // fails it (it never started, so its own outcome is known).
-        let launch = self.launch_waited(r)?;
-        if let Some(Err(detail)) = &launch {
-            return self.settle_task(r, WorkState::Failed, detail);
-        }
         // Conditions 1 (the deadline) and 2 to 5. The view's lock is let go
         // before anything calls into the session host.
         let checked = may_start(&self.start_view(), &task, Some(now_d));
@@ -183,12 +163,6 @@ impl HostBridge {
                 waits.by_sender.entry(order).or_insert(detail);
             }
             return self.block(r, detail);
-        }
-        // Its launch still starting: it waits, holding the launched
-        // session (stage 1's detail).
-        if let Some(Ok(false)) = launch {
-            occupied.insert(sid);
-            return self.block(r, LAUNCHING);
         }
         // One sender's tasks keep their order behind one that lets the
         // session go (what settles a task applies to it all the same).
@@ -447,9 +421,7 @@ impl HostBridge {
     /// receipt; one that couldn't be confirmed (the journal halted) leaves
     /// it as it is: nothing becomes `executing` until the restart, which
     /// withdraws it. The deadline is left to the start check (and the
-    /// deadline's interrupt intents), and with `host.delegated` off nothing
-    /// is withdrawn here (step 4's Decision 10: a started task follows its
-    /// receipt).
+    /// deadline's interrupt intents).
     fn withdraw_for_event(
         &mut self,
         r: &mut WorkRecord,
@@ -457,7 +429,7 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<bool> {
-        if !self.features.delegated || self.host.journal_halted() {
+        if self.host.journal_halted() {
             return Ok(false);
         }
         let Some(task) = StartTask::of(r) else {
@@ -496,9 +468,6 @@ impl HostBridge {
     /// it now if one does (a revocation while it waited cancels it, I.6.3),
     /// else back to `queued`.
     fn waiting_state(&self, r: &WorkRecord, now_d: Option<u64>) -> (WorkState, &'static str) {
-        if !self.features.delegated {
-            return (WorkState::Blocked, details::HOST_DELEGATED_IS_OFF);
-        }
         let checked = StartTask::of(r).map(|task| may_start(&self.start_view(), &task, now_d));
         match checked {
             Some(Err(event)) => event.outcome(),
@@ -562,40 +531,6 @@ impl HostBridge {
         r.status.state = state;
         r.status.detail = detail.into();
         self.work.store.as_ref().unwrap().save_work(r)
-    }
-
-    /// The launch on message host sender's task `r` waits for (design
-    /// II.6), if any: `Ok(true)` started, `Ok(false)` still starting,
-    /// `Err(detail)` failed or of unknown outcome (stage 1's details).
-    fn launch_waited(&self, r: &WorkRecord) -> anyhow::Result<Option<Result<bool, String>>> {
-        if !r.principal.starts_with("host:") {
-            return Ok(None);
-        }
-        let store = self.work.store.as_ref().unwrap();
-        let Some(id) = crate::runtime::delegated::admit::launch_of(&store.db, &r.task.task_id)?
-        else {
-            return Ok(None);
-        };
-        let Some(record) = store.launch(&id)? else {
-            return Ok(Some(Err("missing reserved launch".into())));
-        };
-        Ok(Some(match record.status.state {
-            LaunchState::Started => Ok(true),
-            LaunchState::Starting => Ok(false),
-            LaunchState::Failed => Err(
-                match crate::runtime::delegated::admit::launch_failure(&store.db, &id)?
-                    .or_else(|| self.work.refused.get(&id).cloned())
-                {
-                    Some(why) => crate::runtime::delegated::admit::launch_not_started(&why),
-                    None => {
-                        "approved route launch failed; check its workspace and environment".into()
-                    }
-                },
-            ),
-            LaunchState::OutcomeUnknown => {
-                Err("launch outcome unknown; the reserved launch will not be repeated".into())
-            }
-        }))
     }
 
     /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,

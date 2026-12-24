@@ -68,8 +68,8 @@ fn to(selectors: &[&str]) -> Vec<String> {
     selectors.iter().map(|s| s.to_string()).collect()
 }
 
-/// (host, selectors, budget, launch) of each planned host.
-fn remote(plan: &Plan) -> Vec<(&str, Vec<&str>, u32, bool)> {
+/// (host, selectors, budget) of each planned host.
+fn remote(plan: &Plan) -> Vec<(&str, Vec<&str>, u32)> {
     plan.remote
         .iter()
         .map(|t| {
@@ -77,7 +77,6 @@ fn remote(plan: &Plan) -> Vec<(&str, Vec<&str>, u32, bool)> {
                 t.host_id.as_str(),
                 t.selectors.iter().map(String::as_str).collect(),
                 t.budget,
-                t.launch,
             )
         })
         .collect()
@@ -89,10 +88,10 @@ fn remote(plan: &Plan) -> Vec<(&str, Vec<&str>, u32, bool)> {
 #[test]
 fn each_selector_form_plans_its_hosts() {
     let log = list();
-    let plan_of = |s: &[&str]| plan(&log.log, ME, &to(s), false).unwrap();
+    let plan_of = |s: &[&str]| plan(&log.log, ME, &to(s)).unwrap();
     let p = plan_of(&["atem:b/auth"]);
     assert_eq!(p.local, None);
-    assert_eq!(remote(&p), [("b", vec!["atem:b/auth"], 32, false)]);
+    assert_eq!(remote(&p), [("b", vec!["atem:b/auth"], 32)]);
     let target = &p.remote[0];
     assert_eq!(target.host_trust_gen, 1);
     let p = plan_of(&["project:build+tag:auth"]);
@@ -100,16 +99,13 @@ fn each_selector_form_plans_its_hosts() {
     assert_eq!(
         remote(&p),
         [
-            ("b", vec!["project:build+tag:auth"], 11, false),
-            ("c", vec!["project:build+tag:auth"], 10, false),
+            ("b", vec!["project:build+tag:auth"], 11),
+            ("c", vec!["project:build+tag:auth"], 10),
         ]
     );
     // Every named project's hosts: `build` and `notes` share only b.
     let p = plan_of(&["project:build+project:notes"]);
-    assert_eq!(
-        remote(&p),
-        [("b", vec!["project:build+project:notes"], 16, false)]
-    );
+    assert_eq!(remote(&p), [("b", vec!["project:build+project:notes"], 16)]);
     let p = plan_of(&["atem:a", "tag:auth", "self:tokens"]);
     assert_eq!(
         p,
@@ -127,8 +123,8 @@ fn each_selector_form_plans_its_hosts() {
     assert_eq!(
         remote(&p),
         [
-            ("b", vec!["atem:b", "project:build"], 11, false),
-            ("c", vec!["project:build", "atem:c/r"], 10, false),
+            ("b", vec!["atem:b", "project:build"], 11),
+            ("c", vec!["project:build", "atem:c/r"], 10),
         ]
     );
     assert_eq!(p.local, Some(11));
@@ -138,7 +134,7 @@ fn each_selector_form_plans_its_hosts() {
 fn an_unknown_host_is_refused() {
     let log = list();
     assert_eq!(
-        plan(&log.log, ME, &to(&["atem:z/auth"]), false),
+        plan(&log.log, ME, &to(&["atem:z/auth"])),
         Err("atem:z: no current host of this account's device list has that id".into())
     );
 }
@@ -150,11 +146,8 @@ fn an_unknown_host_is_refused() {
 fn a_host_without_a_key_is_refused_by_name_and_skipped_by_a_fan_out() {
     let mut log = list();
     const NO_KEY: &str = "host d has no encryption key in the device list yet; it can't receive messages from other hosts";
-    assert_eq!(
-        plan(&log.log, ME, &to(&["atem:d"]), false),
-        Err(NO_KEY.into())
-    );
-    let p = plan(&log.log, ME, &to(&["project:docs"]), false).unwrap();
+    assert_eq!(plan(&log.log, ME, &to(&["atem:d"])), Err(NO_KEY.into()));
+    let p = plan(&log.log, ME, &to(&["project:docs"])).unwrap();
     assert_eq!((p.local, p.remote.len()), (Some(32), 0));
     assert_eq!(
         p.skipped,
@@ -174,12 +167,12 @@ fn a_host_without_a_key_is_refused_by_name_and_skipped_by_a_fan_out() {
         )
         .unwrap(),
     );
-    let p = plan(&log.log, ME, &to(&["project:wide"]), false).unwrap();
-    assert_eq!(remote(&p), [("b", vec!["project:wide"], 16, false)]);
+    let p = plan(&log.log, ME, &to(&["project:wide"])).unwrap();
+    assert_eq!(remote(&p), [("b", vec!["project:wide"], 16)]);
     assert_eq!((p.local, p.skipped.len()), (Some(16), 1));
     // Named as well as fanned out to: the name refuses.
     assert_eq!(
-        plan(&log.log, ME, &to(&["project:wide", "atem:d"]), false),
+        plan(&log.log, ME, &to(&["project:wide", "atem:d"])),
         Err(NO_KEY.into())
     );
 }
@@ -203,12 +196,12 @@ fn a_host_no_project_covers_is_refused_by_name_and_skipped_by_a_fan_out() {
     };
     for (selector, host) in [("atem:e", "e"), ("atem:f/r", "f")] {
         assert_eq!(
-            plan(&log.log, ME, &to(&[selector]), false),
+            plan(&log.log, ME, &to(&[selector])),
             Err(why(host)),
             "{selector}"
         );
     }
-    let p = plan(&log.log, ME, &to(&["project:memo"]), false).unwrap();
+    let p = plan(&log.log, ME, &to(&["project:memo"])).unwrap();
     assert_eq!(p.remote.len(), 0);
     assert_eq!(
         p.skipped,
@@ -219,49 +212,8 @@ fn a_host_no_project_covers_is_refused_by_name_and_skipped_by_a_fan_out() {
         }]
     );
     // b's `notes` grants only `message`, but `build` grants a task.
-    let p = plan(&log.log, ME, &to(&["project:notes"]), false).unwrap();
+    let p = plan(&log.log, ME, &to(&["project:notes"])).unwrap();
     assert_eq!((p.remote.len(), p.skipped.len()), (1, 0));
-}
-
-/// `--launch` needs an `atem:<id>/<route>` naming this host or a planned
-/// one; a remote host's recipient carries it only when such a selector
-/// names it, and needs the project's `launch` op.
-#[test]
-fn launch_needs_an_atem_selector_with_a_route() {
-    let mut log = list();
-    for selectors in [&["project:build"][..], &["atem:b"], &["tag:auth"]] {
-        assert_eq!(
-            plan(&log.log, ME, &to(selectors), true),
-            Err(LAUNCH_NEEDS_ROUTE.into()),
-            "{selectors:?}"
-        );
-    }
-    let p = plan(&log.log, ME, &to(&["atem:b/auth", "project:build"]), true).unwrap();
-    assert_eq!(
-        remote(&p),
-        [
-            ("b", vec!["atem:b/auth", "project:build"], 11, true),
-            ("c", vec!["project:build"], 10, false),
-        ]
-    );
-    // This host's own route: a local launch, no remote one.
-    let p = plan(&log.log, ME, &to(&["atem:a/auth", "atem:b"]), true).unwrap();
-    assert_eq!(remote(&p), [("b", vec!["atem:b"], 16, false)]);
-    // A host whose projects grant no launch.
-    log.append(
-        MAC,
-        project_set(
-            "build",
-            ["a", "b", "c"],
-            [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-            0,
-        )
-        .unwrap(),
-    );
-    assert_eq!(
-        plan(&log.log, ME, &to(&["atem:b/auth"]), true),
-        Err("no signed project of this host and b grants launch".into())
-    );
 }
 
 /// A send that reaches this host's agents and others' at once: one budget
@@ -269,18 +221,15 @@ fn launch_needs_an_atem_selector_with_a_route() {
 #[test]
 fn a_mixed_send_splits_one_budget() {
     let log = list();
-    let p = plan(&log.log, ME, &to(&["tag:auth", "atem:b", "atem:c"]), false).unwrap();
+    let p = plan(&log.log, ME, &to(&["tag:auth", "atem:b", "atem:c"])).unwrap();
     assert_eq!(p.local, Some(11));
     assert_eq!(
         remote(&p),
-        [
-            ("b", vec!["atem:b"], 11, false),
-            ("c", vec!["atem:c"], 10, false),
-        ]
+        [("b", vec!["atem:b"], 11), ("c", vec!["atem:c"], 10),]
     );
     let total: u32 = p.local.unwrap() + p.remote.iter().map(|t| t.budget).sum::<u32>();
     assert_eq!(total, 32);
-    let p = plan(&log.log, ME, &to(&["atem:b", "atem:c"]), false).unwrap();
+    let p = plan(&log.log, ME, &to(&["atem:b", "atem:c"])).unwrap();
     assert_eq!(p.local, None);
     assert_eq!(p.remote.iter().map(|t| t.budget).sum::<u32>(), 32);
 }
@@ -307,11 +256,11 @@ fn more_than_32_parts_are_refused() {
         .unwrap(),
     );
     assert_eq!(
-        plan(&log.log, ME, &to(&["atem:h0", "atem:h1"]), false).map(|p| p.remote.len()),
+        plan(&log.log, ME, &to(&["atem:h0", "atem:h1"])).map(|p| p.remote.len()),
         Ok(2)
     );
     assert_eq!(
-        plan(&log.log, ME, &to(&["project:wide"]), false),
+        plan(&log.log, ME, &to(&["project:wide"])),
         Err("a message reaches the agents of at most 32 hosts; this one plans 33".into())
     );
 }
@@ -326,16 +275,16 @@ fn this_host_must_be_authorized_to_send_to_others() {
         ..ME
     };
     assert_eq!(
-        plan(&log.log, stale, &to(&["atem:b"]), false),
+        plan(&log.log, stale, &to(&["atem:b"])),
         Err("this host isn't a current host of its device list at trust generation 2; it can't send to other hosts".into())
     );
-    assert!(plan(&log.log, stale, &to(&["tag:auth"]), false).is_ok());
+    assert!(plan(&log.log, stale, &to(&["tag:auth"])).is_ok());
     log.append(
         MAC,
         atem_client::membership::host_sender_revoke("a", false, 0).unwrap(),
     );
     assert_eq!(
-        plan(&log.log, ME, &to(&["atem:b"]), false),
+        plan(&log.log, ME, &to(&["atem:b"])),
         Err("this host is revoked as a host sender (host_sender_revoke); a native manager readmits it".into())
     );
 }

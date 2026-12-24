@@ -573,15 +573,8 @@ struct OpenApproval {
 
 pub struct HostBridge {
     local: Option<(String, Identity)>,
-    /// The delegated host-work features this runtime runs, decided once at
-    /// its start (`host_work::startup_features`: the opt-in, the debug-only
-    /// hook, and the control state the store keeps).
-    features: super::test_hooks::HostFeatures,
-    /// The mode the start decided them by, with its reason (`None`: not
-    /// given, as in tests): `atem status`'s `Host senders:` line.
-    start_mode: Option<super::host_work::HostMode>,
     /// The `host-work` principal's internal attachment (session-v1 R9.14
-    /// item 1), only with `host.delegated`: new at every start.
+    /// item 1): new at every start.
     host_work: Option<String>,
     /// What host-work's start check reads (design I.4.3; step 4's
     /// Decision 16): the session host's `StartCheck` (`DelegatedStart`)
@@ -705,7 +698,7 @@ pub struct HostBridge {
     channel_link: Option<u64>,
     channel_socket: u64,
     /// The host's Station link (its calls and the Station's messages,
-    /// host-work-v1 §11.4): only with the control feeds on (Decision 11).
+    /// host-work-v1 §11.4): only on a host with a pinned device list.
     station: Option<Station>,
     /// The Station link is withheld because the host doesn't run under
     /// its opened list's pin (`runs_under_pin`), as the last pass said in
@@ -802,21 +795,10 @@ impl HostBridge {
     /// Opens the journal in `dir` (one broker per config dir: another
     /// process holding it is an error), takes the next runtime epoch and
     /// builds the host under `profile`'s current identity.
-    #[cfg(test)]
     pub fn open(
         dir: &Path,
         profile: Option<&crate::profile::Sources>,
         clock: Clock,
-    ) -> anyhow::Result<Self> {
-        Self::open_with_features(dir, profile, clock, super::test_hooks::host_features())
-    }
-
-    /// Open the journal using the runtime's startup feature settings.
-    pub(super) fn open_with_features(
-        dir: &Path,
-        profile: Option<&crate::profile::Sources>,
-        clock: Clock,
-        features: super::test_hooks::HostFeatures,
     ) -> anyhow::Result<Self> {
         let journal = FileJournal::open(dir).map_err(|e| anyhow::anyhow!(e.0))?;
         // r8 §H: the previous run ended cleanly only if the journal's
@@ -885,20 +867,18 @@ impl HostBridge {
         let (membership, membership_error, membership_effects) = match profile {
             Some(profile) => {
                 let mut fences = HostFences::new(&mut host);
-                // The host encryption key (`host.senders` or
-                // `host.native_mail`): a carriage record the open replays
+                // The host encryption key: a carriage record the open replays
                 // stamps a rotation's application with the clock's record
                 // (review L1).
-                let watch = features.host_key().then(|| {
-                    host_work_bridge::start_watch(dir.parent().unwrap_or(dir).to_path_buf())
-                });
+                let watch =
+                    host_work_bridge::start_watch(dir.parent().unwrap_or(dir).to_path_buf());
                 let opened = MembershipHost::open_watched(
                     &profile.paths.pairing,
                     dir,
                     epoch,
                     &host_now(),
                     &mut fences,
-                    watch,
+                    Some(watch),
                 );
                 let effects = fences.effects;
                 match opened {
@@ -945,14 +925,11 @@ impl HostBridge {
             }
             _ => (None, None),
         };
-        // The host encryption key (`host.senders` or `host.native_mail` on:
-        // the opt-ins, or the debug hook; designs/offline-tasks.md §3.1):
-        // every pin keeps its ceremony's encryption key (host-work-v1
+        // The host encryption key (designs/offline-tasks.md §3.1): every pin keeps its ceremony's encryption key (host-work-v1
         // §11.5), so a pinned host holds none for its generation only when
         // it was pinned before that change, or its key file was lost or
         // moved aside since: it makes one now.
-        if features.host_key()
-            && membership.is_some()
+        if membership.is_some()
             && let Some(pairing) = &pairing
         {
             host_enc_lines(crate::session_protocol::r9::host_enc::ensure(
@@ -961,21 +938,14 @@ impl HostBridge {
                 host.context().host_trust_gen,
             ));
         }
-        // With the control feeds on (opted in, or controls only: an opted-out
-        // host that keeps something of an earlier opt-in, or a store that
-        // can't be read at the start), the start view is told the list's state
-        // at every change (Decision 16) and its deferral is kept on disk.
+        // The start view is told the list's state at every change (Decision
+        // 16) and its deferral is kept on disk.
         let mut membership = membership;
-        if let Some(m) = membership.as_mut()
-            && features.controls
-        {
-            m.set_persist_deferred(true);
+        if let Some(m) = membership.as_mut() {
             m.set_publisher(list_publisher(&start_view));
             // The host encryption key: a commit that sets this host's
             // pending encryption key stamps its application first.
-            if features.host_key() {
-                m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
-            }
+            m.set_commit_watch(host_work_bridge::commit_watch(&start_view));
         }
         // The link's r8 `hello` is refused (session-v1 "No r8 admission"),
         // naming a device list (even one that failed to open) or the missing
@@ -1046,8 +1016,6 @@ impl HostBridge {
             custody: crate::runtime::custody::Custody::new(custody_agent),
             keys,
             local: None,
-            features,
-            start_mode: None,
             host_work: None,
             start_view,
             work: host_work_bridge::State::open(dir, profile.is_some()),
@@ -1059,15 +1027,9 @@ impl HostBridge {
             ),
             r9: {
                 let mut r9 = R9Host::with_pairing(r9host::Limits::default(), Some(dir), vouch);
-                r9.set_delegated_features(features.delegated, features.alerts);
-                r9.set_senders_feature(features.senders);
-                r9.set_native_mail_feature(features.native_mail);
-                r9.set_station_feature(features.controls);
-                // With the control feeds on (`host.delegated`, or an
-                // opted-out host that keeps a control state), no service
-                // holds session-v1 until the control state is loaded and
-                // read (ruling T35c).
-                r9.start_services_unchecked(features.controls);
+                // No service holds session-v1 until the control state is
+                // loaded and read (ruling T35c).
+                r9.start_services_unchecked();
                 if let Some(pairing) = &pairing {
                     r9.set_store_paths(pairing.clone(), dir.to_path_buf());
                 }
@@ -1483,9 +1445,6 @@ impl HostBridge {
     /// senders"): those holding an open channel whose `hello` carriage
     /// brought the host up to their own head (`R9Host::native_caught_up`).
     fn refresh_gates(&mut self) {
-        if !self.features.controls {
-            return;
-        }
         let natives = self
             .r9
             .caught_up_natives()
@@ -1507,21 +1466,12 @@ impl HostBridge {
     /// opened tells it its state at every change (a new one is given the
     /// publisher here), and none (unpaired, failed, being reopened) leaves
     /// it without one, so no delegated task starts.
-    /// Only with the control feeds on (`HostFeatures::controls`): with them
-    /// off nothing reads the view (Task 19 review M1).
     fn sync_list_view(&mut self) {
-        if !self.features.controls {
-            return;
-        }
-        let host_key = self.features.host_key();
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
             Some(m) => {
-                m.set_persist_deferred(true);
                 m.set_publisher(list_publisher(&self.start_view));
-                if host_key {
-                    m.set_commit_watch(host_work_bridge::commit_watch(&self.start_view));
-                }
+                m.set_commit_watch(host_work_bridge::commit_watch(&self.start_view));
             }
             None => self.start_view().list = None,
         }
@@ -1703,21 +1653,14 @@ impl HostBridge {
     }
 
     /// The host's Station link follows the r9 link (host-work-v1 §11.4):
-    /// only with the control feeds on (`HostFeatures::controls`:
-    /// `host.delegated`, or an opted-out host that keeps a control state;
-    /// Decision 11), or with unlock custody's plumbing running (#234,
-    /// [`HostBridge::custody_runs`]; the custody plan's row 7(c) and ruling
-    /// O8: its device-list part and custody's puts, no feed sync,
-    /// acknowledgment or mailbox); otherwise the bridge has none and the
+    /// only on a host with a pinned device list
+    /// ([`HostBridge::custody_runs`]); otherwise the bridge has none and the
     /// Station's messages are dropped, as before. A new generation starts
     /// afresh, its kind and the selected Station's origin taken then.
     fn sync_station_link(&mut self, app: &App) {
-        let custody = self.custody_runs();
-        if !custody {
+        if !self.custody_runs() {
             // The rotation driver starts afresh when custody runs again.
             self.custody.stop();
-        }
-        if !(self.features.controls || custody) {
             self.station = None;
             self.suspension = None;
             return;
@@ -1755,25 +1698,13 @@ impl HostBridge {
             });
         }
         let link_gen = self.r9_link.filter(|_| !local && mismatch.is_none());
-        // With `host.senders` (the hook's) its `heads` carry the host's
-        // own mailbox head (host-work-v1 §11.5 rule 6), and with
-        // `host.native_mail` its native mailbox head
-        // (designs/offline-tasks.md §2.4).
-        let (senders, native_mail) = (self.features.senders, self.features.native_mail);
-        self.station
-            .get_or_insert_with(|| Station::with_features(senders, native_mail));
+        self.station.get_or_insert_with(Station::new);
         // The identity first: a new socket is authenticated under the
         // host's identity now (§11.4 "An identity change").
         self.station_identity();
         let clocks = host_work_bridge::sync_clocks();
         let channels_up = self.channel_link.is_some();
-        let station = self
-            .station
-            .get_or_insert_with(|| Station::with_features(senders, native_mail));
-        // What runs on the link: the feeds with the control feeds on, the
-        // custody puts while custody runs (dropped when it stops).
-        station.set_feeds(self.features.controls);
-        station.set_custody(custody);
+        let station = self.station.get_or_insert_with(Station::new);
         // The pass's clocks first: a new link generation begins now.
         station.on_clocks(clocks);
         station.sync_link(
@@ -1789,11 +1720,6 @@ impl HostBridge {
         // (with no Station link, a caught-up channel can exist only then).
         station.on_route(app.astation_client.route_contact());
         station.on_channels(channels_up);
-        // Nothing of the feeds or their gate on a link that runs for
-        // custody alone.
-        if !self.features.controls {
-            return;
-        }
         // The native mailbox's rows as committed, before its gate part goes
         // to the start view with the feed's (designs/offline-tasks.md §3.7).
         self.mail_observe_of(crate::runtime::delegated::mailbox::MailboxKind::Native);
@@ -1808,9 +1734,6 @@ impl HostBridge {
     /// fetch changed. The list it is judged against is the view's own, as
     /// it commits.
     fn refresh_fetch_view(&self) {
-        if !self.features.controls {
-            return;
-        }
         let fetch = self.station.as_ref().and_then(Station::list_fetch);
         self.start_view().fetch = fetch;
     }
@@ -1826,9 +1749,9 @@ impl HostBridge {
 
     /// The Station's messages of this pass, as received, each with the route
     /// counts on its socket when it was read, and the host's calls
-    /// ([`Self::station_pass_at`], at the pass's clocks). Nothing while
-    /// `host.delegated` is off (no Station: the messages are dropped, and no
-    /// clock is read).
+    /// ([`Self::station_pass_at`], at the pass's clocks). Nothing on
+    /// a host with no Station link (no list pinned: the messages are
+    /// dropped, and no clock is read).
     fn station_pass(&mut self, messages: Vec<(String, Option<RouteContact>)>, cx: &mut Cx) {
         if self.station.is_none() {
             return;
@@ -1895,19 +1818,17 @@ impl HostBridge {
                 // Unlock custody's answers (#234): for the rotation driver.
                 StationInbound::Custody(answered) => self.custody_answered(answered),
                 // The fetch took the announced list head; the feed sync
-                // takes its feeds (§11.4), with the control feeds on.
+                // takes its feeds (§11.4).
                 StationInbound::Heads(heads, fetch) => {
                     // A fresh fetch's start, for custody (its retries after a
                     // `not_a_custodian`).
                     self.custody.driver.on_heads();
                     calls.extend(fetch.map(StationCall::Fetch));
-                    if self.features.controls {
-                        calls.extend(self.feed_heads(&heads));
-                        self.publish_feed_gates();
-                        // The mailbox head the link took (rule 6): a reset
-                        // marked.
-                        self.mail_step();
-                    }
+                    calls.extend(self.feed_heads(&heads));
+                    self.publish_feed_gates();
+                    // The mailbox head the link took (rule 6): a reset
+                    // marked.
+                    self.mail_step();
                 }
                 StationInbound::Page(page) => {
                     calls.extend(self.feed_page(page));
@@ -1955,29 +1876,21 @@ impl HostBridge {
         // The feed sync's tick after the pass's messages: a page that came
         // before its call's 35 s deadline answers it first, never drained
         // as a retired call's (Task 33 re-review 3, m1; ruling C1b-a).
-        // Nothing of the feeds on a link that runs for custody alone.
-        let feeds = self.features.controls;
-        if feeds {
-            calls.extend(self.feed_tick(now));
-            self.mail_tick(now.mono_ms);
-            // The device list may have moved (a carriage): pending control
-            // records are applied again.
-            self.feeds_reverify();
-            // What the records' effects asked once they committed (design
-            // I.5.5): withdrawals, fences, intents; then the services'
-            // admission as the committed standings have it (a hold's fence).
-            self.effects_pass(cx);
-        }
+        calls.extend(self.feed_tick(now));
+        self.mail_tick(now.mono_ms);
+        // The device list may have moved (a carriage): pending control
+        // records are applied again.
+        self.feeds_reverify();
+        // What the records' effects asked once they committed (design
+        // I.5.5): withdrawals, fences, intents; then the services'
+        // admission as the committed standings have it (a hold's fence).
+        self.effects_pass(cx);
         // The acknowledgments due (Task 36, §11.4): after the records'
         // commits and their followups (a revoke's or a hold's session-v1
         // fence), so a result goes once its effects are durable and its
         // fence ran.
-        let acks = if feeds { self.acks_due() } else { Vec::new() };
-        let mail = if feeds {
-            self.mail_outgoing()
-        } else {
-            Vec::new()
-        };
+        let acks = self.acks_due();
+        let mail = self.mail_outgoing();
         // Unlock custody's puts unanswered for 35 s retired, after the
         // pass's messages, so an answer read in its put's deadline pass
         // answers it (ruling C1b-a, as the feed sync and the mailboxes);
@@ -2011,15 +1924,13 @@ impl HostBridge {
                 .map(StationCall::Sync),
         );
         calls.extend(mail);
-        if station.custody_on() {
-            calls.extend(
-                station
-                    .custody
-                    .outgoing()
-                    .into_iter()
-                    .map(StationCall::CustodyPut),
-            );
-        }
+        calls.extend(
+            station
+                .custody
+                .outgoing()
+                .into_iter()
+                .map(StationCall::CustodyPut),
+        );
         // Only on the Station link (a relay link: a local one has none).
         let linked = station.link().is_some();
         let mut custody_put = false;
@@ -2170,17 +2081,14 @@ impl HostBridge {
             run_reopen_hook(&BEFORE_OPEN, &pairing);
             let epoch = self.host.context().runtime_epoch;
             let mut fences = HostFences::new(&mut self.host);
-            let watch = self
-                .features
-                .host_key()
-                .then(|| host_work_bridge::commit_watch(&self.start_view));
+            let watch = host_work_bridge::commit_watch(&self.start_view);
             let opened = MembershipHost::open_watched(
                 &pairing,
                 &self.dir,
                 epoch,
                 &host_now(),
                 &mut fences,
-                watch,
+                Some(watch),
             );
             #[cfg(test)]
             run_reopen_hook(&AFTER_REOPEN, &pairing);
@@ -2203,17 +2111,14 @@ impl HostBridge {
                         m.head().seq,
                         m.pin_of().host_id
                     );
-                    // The host encryption key (`host.senders` or
-                    // `host.native_mail`): a new pin brings its ceremony's
+                    // The host encryption key: a new pin brings its ceremony's
                     // encryption key (host-work-v1 §11.5); one is made here
                     // only if the key file was lost or moved aside since.
-                    if self.features.host_key() {
-                        host_enc_lines(crate::session_protocol::r9::host_enc::ensure(
-                            &pairing,
-                            &self.dir,
-                            self.host.context().host_trust_gen,
-                        ));
-                    }
+                    host_enc_lines(crate::session_protocol::r9::host_enc::ensure(
+                        &pairing,
+                        &self.dir,
+                        self.host.context().host_trust_gen,
+                    ));
                     self.membership = Some(m);
                     self.sync_list_view();
                 }
@@ -2424,6 +2329,9 @@ impl HostBridge {
             // the very next request, never after it: the next channel finds
             // the list, and an r8 hello's refusal names it.
             self.reopen_list_if_changed(&mut cx);
+            // The control state a pin just made asks for, before any
+            // service's `hello` under it.
+            self.sync_services(&mut cx);
         }
         if !adopting && let Some(hosted) = app.hosted.as_mut() {
             let inbox: Vec<(u64, String)> = hosted.inbox.drain(..).collect();
@@ -2502,11 +2410,8 @@ impl HostBridge {
         if !adopting {
             self.work_pass(&mut cx);
         }
-        // §R9.9: the alerts committed by now get their `outcome_unknown`
-        // hints before this pass's relay flush (`host.alerts` only), and the
-        // native tasks admitted or settled by now their `task_status` hints
-        // (`host.task_hints` only).
-        self.alert_hint_pass();
+        // §R9.9: the native tasks admitted or settled by now get their
+        // `task_status` hints before this pass's relay flush.
         self.task_hint_pass();
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.
@@ -2541,8 +2446,8 @@ impl HostBridge {
         if crate::session_protocol::r9::route::set(&app.host_route, self.route_state()) {
             app.route_reconnect = Some(std::time::Instant::now());
         }
-        // Paired (a list pinned, device-list files that don't open while a
-        // pairing record exists, or the control feeds on): relay only, so a
+        // Paired (a list pinned, or device-list files that don't open while a
+        // pairing record exists): relay only, so a
         // local link up now is dropped (the owner's decision of
         // 2026-12-20); the next connect reads it. With no profile, the
         // default profile's files (`App::link_pairing`).
@@ -2557,11 +2462,9 @@ impl HostBridge {
                 .as_ref()
                 .is_some_and(crate::app::device_list_files_pair),
         };
-        app.set_paired_host(crate::app::paired_host_for(self.features, device_list));
-        // §11.4 "An identity change" (with the control feeds on, or unlock
-        // custody's plumbing: the Station link is there only then): the
-        // host's identity moved while its link
-        // was up (a re-verify on the live link, this pass's re-pin
+        app.set_paired_host(device_list);
+        // §11.4 "An identity change" (on a pinned host: the Station link is
+        // there only then): the host's identity moved while its link was up (a re-verify on the live link, this pass's re-pin
         // included), or while Astation authenticated the link again (its
         // Station link down until Astation answers, on the same socket):
         // that socket is reconnected once, after the re-authentication, so
@@ -2570,8 +2473,7 @@ impl HostBridge {
         // nothing. Its route proof (a fresh challenge on the relay, §R9.7b)
         // answers nothing more on that socket meanwhile, and a relay link's
         // reader that found another identity on its socket at a fresh
-        // challenge is reconnected the same way, which is release behaviour
-        // (hook off too).
+        // challenge is reconnected the same way.
         self.station_identity();
         let socket = app.astation_client.socket_id();
         let moved = self
@@ -2656,7 +2558,7 @@ impl HostBridge {
                 // Natives' native mailbox part (designs/offline-tasks.md
                 // §3.7), as the gate reads it.
                 dump["native_part"] =
-                    json!(self.native_mail_gate().map(|gate| gate.part.dump()));
+                    json!(self.native_mail_gate().part.dump());
                 // The acknowledgments' book (Task 36), as committed.
                 if let super::delegated::feeds::Feeds::Loaded(feeds) = &self.work.feeds {
                     dump["acks"] = json!(feeds.acks_dump());
@@ -2844,8 +2746,8 @@ impl HostBridge {
             || (!attachment.is_empty() && attachment == self.local_attachment())
     }
 
-    /// The `host-work` principal's internal attachment, while the session
-    /// host has it (`host.delegated` on; session-v1 R9.14 item 1).
+    /// The `host-work` principal's internal attachment, while the session host
+    /// has it (session-v1 R9.14 item 1).
     pub fn host_work_attachment(&self) -> Option<&str> {
         self.host_work
             .as_deref()
@@ -2912,12 +2814,10 @@ impl HostBridge {
 
     /// Unlock custody's plumbing runs (#234, the custody plan's row 7; in
     /// every build since the cutover, row 13) on a host with a pinned
-    /// device list ([`HostBridge::custody_list`]), opted in to delegated
-    /// work or not: the Station link's device-list part and custody puts
-    /// (`sync_station_link`) and the delegated clock (`ensure_clock`); the
-    /// host is paired, so it connects only through the relay
-    /// (`app::paired_host_for`). None of it turns on the control feeds or
-    /// a delegated feature.
+    /// device list ([`HostBridge::custody_list`]), hosting on or off: the
+    /// Station link's device-list part and custody puts (`sync_station_link`)
+    /// and the delegated clock (`ensure_clock`); the host is paired, so it
+    /// connects only through the relay.
     pub(super) fn custody_runs(&self) -> bool {
         self.custody_list()
     }
@@ -3001,16 +2901,17 @@ impl HostBridge {
     }
 
     /// Keeps the `host-work` principal's internal attachment (session-v1
-    /// R9.14 item 1), only while `host.delegated` is on: made through the
+    /// R9.14 item 1): made through the
     /// session host's connect and welcome path as `local`'s is, with `view`
     /// and `control`, never over a link. It is new at every start (a new
     /// bridge) and after the session host dropped it (a new identity
     /// restarts the host). Unlike `local`'s it is never fenced: a frozen,
     /// faulted or held device list, or a halted journal, stops delegated
     /// tasks through the start check. A halted journal welcomes nobody, so a
-    /// missing one waits for the restart.
+    /// missing one waits for the restart. None is made on a host with no
+    /// pinned device list: nothing is delegated there.
     fn sync_host_work(&mut self, cx: &mut Cx) {
-        if !self.features.delegated || self.host_work_attachment().is_some() {
+        if self.host_work_attachment().is_some() || !self.list_pinned() {
             return;
         }
         self.host_work = None;

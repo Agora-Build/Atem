@@ -188,7 +188,6 @@ fn failed_with(rig: &LocalRig, id: &str, detail: &str) {
         rig.bridge.work.failed_before_spawn.get(id).copied(),
         Some(detail)
     );
-    assert!(!rig.bridge.work.refused.contains_key(id));
     assert!(!rig.bridge.work.pending.contains_key(id));
     assert!(
         !rig.bridge.work.launches.iter().any(|l| l.request_id == id),
@@ -593,23 +592,28 @@ fn hosting_off_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     });
 }
 
-/// Hook off = main, and v1 senders keep hosting §5's rules: with
-/// `host.delegated` off the phone's `host_launch` is v1's (no check, no
-/// delegated record), so its sender's absent channel fences it at once
-/// and it is handed out to fail at its guard, `outcome_unknown`, as
-/// before; its stored record has v1's fields only, and its workspace and
-/// sign-in report (designs/agent-auth.md §3). With
-/// the hook on, a
-/// `local` launch on message has no check either and its guard decides at
-/// the spawn boundary, as before.
+/// V1 senders keep hosting §5's rules: the `host_launch` of a service no
+/// feed covers is v1's (no check, no delegated record), so its sender's
+/// absent channel fences it at once and it is handed out to fail at its
+/// guard, `outcome_unknown`; its stored record has v1's fields only, and its
+/// workspace and sign-in report (designs/agent-auth.md §3).
 #[test]
 fn v1_launches_unchanged() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (_, phone) = pin_phone(&mut rig, root);
-        configure(&mut rig, root, &phone_toml(root, 1));
-        assert!(!rig.bridge.features.delegated);
-        let id = phone_launch(&mut rig, &phone, 60_000);
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = delegated_host(
+            &mut rig,
+            root,
+            &os,
+            start + 3 * HOUR_MS,
+            BotScope::Host,
+            &["launch", "message", "notify", "prompt", "view"],
+        );
+        // The rig's profile `p`, which the bot may launch.
+        configure(&mut rig, root, &phone_toml(root, 1).replace(PHONE, BOT));
+        let id = uncovered(&mut rig, |rig| phone_launch(rig, &s.bot, 60_000));
         assert!(rig.bridge.work.pending[&id].delegated.is_none());
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "fenced: no channel of its sender");
@@ -654,30 +658,6 @@ fn v1_launches_unchanged() {
         // Its workspace (designs/agent-workspaces.md §5): the rig's
         // project directory, recorded, of its project.
         assert_eq!(stored["workspace"]["project"], "local:project");
-        // The hook on: a local launch on message keeps its guard alone.
-        rig.bridge.features =
-            crate::runtime::test_hooks::HostFeatures::parse("host.delegated").unwrap();
-        launch_route(&mut rig, root);
-        send_q(&mut rig, true);
-        let local = launch_records(&rig)
-            .into_iter()
-            .find(|l| l.principal == "local")
-            .unwrap();
-        assert!(
-            rig.bridge.work.pending[&local.status.request_id]
-                .delegated
-                .is_none()
-        );
-        let launches = rig.bridge.take_remote_launches();
-        assert_eq!(launches.len(), 1);
-        assert!(launches[0].check.is_none());
-        // Its guard re-reads a file without its route: v1's fence.
-        assert!(!(launches[0].guard)());
-        assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
-        assert_eq!(
-            launch_state(&rig, &local.status.request_id),
-            LaunchState::OutcomeUnknown
-        );
     });
 }
 
@@ -752,41 +732,6 @@ fn the_expiry_fails_a_launch_waiting_out_an_invalid_file() {
         assert!(handed(&mut rig).is_empty());
         failed_with(&rig, &id, details::EXPIRED_BEFORE_THE_SPAWN);
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
-    });
-}
-
-/// Task 28 review m4: a delegated launch's failure is only logged (its
-/// query reads `failed`). It never goes into `work.refused`, the reasons of
-/// local launch-on-message tasks, so a burst of them can't evict one there
-/// (that map clears itself when full).
-#[test]
-fn delegated_launch_failures_leave_local_reasons_alone() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = launch_host(&mut rig, root, &os, true);
-        // One short of full: the next reason would clear the map.
-        for n in 0..255 {
-            rig.bridge.work.refused.insert(
-                format!("local-launch-{n}"),
-                "at most 16 sessions can run at once".into(),
-            );
-        }
-        let before = rig.bridge.work.refused.clone();
-        for _ in 0..3 {
-            let id = phone_launch(&mut rig, &phone, HOUR_MS);
-            rig.bridge.start_view().standings.insert(
-                PHONE.into(),
-                SenderStanding {
-                    revoked: Some("rec-revoke".into()),
-                    ..SenderStanding::default()
-                },
-            );
-            assert!(handed(&mut rig).is_empty());
-            failed_with(&rig, &id, details::SENDER_REVOKED);
-            rig.bridge.start_view().standings.remove(PHONE);
-        }
-        assert_eq!(rig.bridge.work.refused, before, "local reasons untouched");
     });
 }
 

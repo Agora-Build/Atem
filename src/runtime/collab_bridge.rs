@@ -1,13 +1,14 @@
 //! Same-runtime collaboration, using the host's ordinary receipt scheduler.
 use super::delegated_remote_stops::Stop;
 use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE};
-use super::workspace_bridge::LaunchWorkspaceError;
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, EarlyEnd, Origin, OriginRoute, Reply, ReplyState, ResultRow, ReturnGrant,
     Submission,
 };
-use crate::runtime::collab::{self, Candidate, DirectoryRow, MessageView, SendRequest};
+use crate::runtime::collab::{
+    self, Candidate, DirectoryRow, MessageView, ResolvedTask, SendRequest,
+};
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
 use crate::runtime::delegated::remote_send::RemotePart;
 use crate::runtime::host_work::MessageRecord;
@@ -140,19 +141,39 @@ fn publication_refused(detail: &str) -> bool {
             | collab_context::VAULT_CREDENTIAL
             | crate::memory::project_directory::NOT_CONTEXT
     ) || collab::TASK_PROBLEMS.contains(&detail)
-        || detail == super::delegated_send_pass::SENDERS_OFF
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
 }
 
-/// What a send waiting for its launch's workspace (its project being read
-/// off the pass, ruling R7) shows while it waits, as a publication with
-/// nothing to publish if it had none.
-pub(super) const WORKSPACE_WAIT: &str = "reading the launch's workspace; the send waits";
-/// How soon a send waiting for its launch's workspace is tried again.
-const WORKSPACE_RETRY_MS: u64 = 2_000;
-
 impl HostBridge {
+    /// `message`'s selectors resolved once, against the live sessions.
+    pub(super) fn collab_resolve(
+        &self,
+        atem_id: &str,
+        message: &Message,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> Result<Vec<ResolvedTask>> {
+        let Destination::Select {
+            selectors, budget, ..
+        } = &message.recipients[0].destination
+        else {
+            bail!("invalid local destination");
+        };
+        let selectors: Vec<Selector> = selectors
+            .iter()
+            .map(|s| s.parse().map_err(|e| anyhow!("{e}")))
+            .collect::<Result<_>>()?;
+        Ok(collab::resolve(
+            atem_id,
+            &self.collab_candidates(sessions),
+            &selectors,
+            (*budget).min(MAX_AGENTS),
+            message.from_session.as_deref().unwrap(),
+            &message.message_id,
+            &message.recipients[0].recipient_id,
+        ))
+    }
+
     fn collab_origin(
         &self,
         session: &BrokerSession,
@@ -848,8 +869,8 @@ impl HostBridge {
     /// Inside a session only the task's sending session may; from outside
     /// any session, the owner. A remote sender completes its tasks with
     /// `work_complete`. A task on another host this host's message reached
-    /// (host senders, with `host.senders` on) gets a sealed `complete`
-    /// ([`HostBridge::remote_stop`]): `Some(its host)`.
+    /// (host senders) gets a sealed `complete` ([`HostBridge::remote_stop`]):
+    /// `Some(its host)`.
     pub fn collab_complete(
         &mut self,
         caller: Option<&SessionId>,
@@ -1308,8 +1329,7 @@ impl HostBridge {
     /// What pauses local collaboration, in the owner's words: `runtime.toml`
     /// not loading, hosting switched off, the receipt database failed. A
     /// pause only waits (spec section 9): queued local tasks, replies and
-    /// their deliveries wait, nothing is fenced (but a launch not yet started
-    /// when the database fails, `work_fail`: that lasts until a restart), and
+    /// their deliveries wait, nothing is fenced, and
     /// everything resumes once these are gone. Empty exactly when the pause is over (`local_healthy`
     /// adds the authority checks). `[collab] send = false` is no pause: the
     /// owner's setting refuses new sends only (`collab_unavailable`).
@@ -1470,7 +1490,6 @@ impl HostBridge {
                     .labels
                     .iter()
                     .chain(&route.labels)
-                    .chain(session.self_tags())
                     .filter_map(|s| s.parse().ok())
                     .collect();
                 candidates.push(Candidate {
@@ -1521,7 +1540,6 @@ impl HostBridge {
                     .labels
                     .iter()
                     .chain(&route.labels)
-                    .chain(session.into_iter().flat_map(|s| s.self_tags()))
                     .filter_map(|s| s.parse().ok())
                     .collect();
                 if selector.as_ref().is_some_and(|s| {
@@ -1599,35 +1617,8 @@ impl HostBridge {
             &request.memory,
             &request.vault,
         )?;
-        // Where `--launch` starts its agent: only with `--launch`, and of
-        // its form; resolved when the message is accepted.
-        if let Some(workspace) = &request.workspace {
-            if !request.launch {
-                bail!("--workspace, --path and --create go with --launch");
-            }
-            if let Some(problem) = workspace.problem() {
-                bail!("{problem}");
-            }
-            if matches!(workspace, collab::SendWorkspace::Create { .. }) {
-                bail!("{}", super::workspace_bridge::LOCAL_CREATE_NOT_YET);
-            }
-        }
-        // Other hosts (host senders, with `host.senders` on): the plan
-        // checks `--launch` itself; without one, stage 1's rule.
-        let remote = self.remote_plan(atem_id, &request.to, request.launch)?;
-        if remote.is_none()
-            && request.launch
-            && !request.to.iter().any(|s| {
-                s.parse::<Selector>().is_ok_and(|s| {
-                    matches!(s,
-            Selector::Instance { atem_id: id, route_id: Some(_) } if id == atem_id)
-                })
-            })
-        {
-            bail!(
-                "use --launch with atem:<atem_id>/<route_id>; the route must allow launch = on_message"
-            );
-        }
+        // Other hosts (host senders).
+        let remote = self.remote_plan(atem_id, &request.to)?;
         // One budget of 32 across the local part and the other hosts'; a
         // send to other hosts only has no local part.
         let (budget, remote) = match remote {
@@ -1695,67 +1686,18 @@ impl HostBridge {
                 &collab::Publication {
                     atem_id: atem_id.into(),
                     origin: source.clone(),
-                    launch: request.launch,
-                    workspace: request.workspace,
                     context: specs,
                     remote,
                 },
             )?;
         } else {
-            let accepted = self.collab_accept(
-                atem_id,
-                &message,
-                &source,
-                collab_launch_bridge::LaunchAsk {
-                    launch: request.launch,
-                    workspace: request.workspace.as_ref(),
-                },
-                sessions,
-                remote.as_ref(),
-            );
-            match accepted {
-                // Its launch's workspace is being read off the pass: the
-                // send waits as a publication with nothing to publish,
-                // accepted on a later pass (never failed back for it).
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<LaunchWorkspaceError>(),
-                        Some(LaunchWorkspaceError::Reading)
-                    ) =>
-                {
-                    let store = self.work.store.as_ref().unwrap();
-                    collab::reserve_context(
-                        store,
-                        &self.work.config.collab,
-                        &message,
-                        &collab::Publication {
-                            atem_id: atem_id.into(),
-                            origin: source.clone(),
-                            launch: request.launch,
-                            workspace: request.workspace.clone(),
-                            context: Vec::new(),
-                            remote,
-                        },
-                    )?;
-                    collab::publication_state(
-                        store,
-                        &message.message_id,
-                        "publishing",
-                        WORKSPACE_WAIT,
-                        host_now().wall_ms.saturating_add(WORKSPACE_RETRY_MS),
-                    )?;
-                }
-                other => other?,
-            }
+            self.collab_accept(atem_id, &message, &source, sessions, remote.as_ref())?;
         }
         Ok(message.message_id)
     }
 
     /// Accepts `message`: resolves its selectors once, then writes the
-    /// message, its tasks, grants and reserved launches in one transaction.
-    /// `launch` is the sender's `--launch` and the workspace it names: only
-    /// then may a route with `launch = "on_message"` and no agent start one
-    /// (spec section 5), in that workspace or the route's own. A
+    /// message, its tasks and grants in one transaction. A
     /// send whose session ended while its context was published still makes
     /// its tasks, with their return grants ended from the start: their
     /// replies are kept, never delivered. `remote`: its part for other
@@ -1766,7 +1708,6 @@ impl HostBridge {
         atem_id: &str,
         message: &Message,
         origin: &Origin,
-        ask: collab_launch_bridge::LaunchAsk<'_>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         remote: Option<&RemotePart>,
     ) -> Result<()> {
@@ -1801,11 +1742,12 @@ impl HostBridge {
         }
         let from = message.from_session.as_deref().unwrap();
         let early = self.collab_origin_end(origin, sessions);
-        let plan = self.collab_resolve(atem_id, message, ask, sessions)?;
-        let resolved = &plan.tasks;
+        let resolved = &self.collab_resolve(atem_id, message, sessions)?;
         let mut work = Vec::new();
         for r in resolved {
-            let project = self.resolved_project(&plan, r)?;
+            // The session's own launch project (`""`: none, or its record
+            // isn't read yet: no route matches it then).
+            let project = self.session_task_project(&r.session_id);
             let route = self.work.config.route(&r.route_id).unwrap();
             let profile = self.work.config.profile(&route.profile_id).unwrap();
             let target = wire::Target {
@@ -1845,10 +1787,7 @@ impl HostBridge {
                 authorization_expires_at: None,
                 message: None,
             };
-            if !(self.work_allowed(&record, &Sender::Local, sessions)
-                || r.launch_request_id.is_some()
-                    && self.work_route_allowed(&record, &Sender::Local))
-            {
+            if !self.work_allowed(&record, &Sender::Local, sessions) {
                 bail!("route {} no longer permits local work", route.id);
             }
             work.push(record);
@@ -1915,7 +1854,6 @@ impl HostBridge {
                         )?;
                     }
                 }
-                self.collab_reserve_launches(tx, &plan)?;
                 if let Some(part) = remote {
                     self.remote_seal(tx, atem_id, message, part)?;
                 }
@@ -1930,7 +1868,6 @@ impl HostBridge {
                 "after a message's envelopes to other hosts were committed, before any put",
             );
         }
-        self.collab_start_launches(plan, message.expires_at);
         Ok(())
     }
 
@@ -2025,10 +1962,6 @@ impl HostBridge {
                         &publication.atem_id,
                         &message,
                         &publication.origin,
-                        collab_launch_bridge::LaunchAsk {
-                            launch: publication.launch,
-                            workspace: publication.workspace.as_ref(),
-                        },
                         cx.sessions,
                         publication.remote.as_ref(),
                     )
@@ -2036,22 +1969,7 @@ impl HostBridge {
                 if let Err(error) = result {
                     let detail = error.to_string();
                     let store = self.work.store.as_ref().unwrap();
-                    // Its launch's workspace, by kind: refused for good,
-                    // waiting for its project to be read (soon again, no
-                    // backoff counted), or unavailable for now (the usual
-                    // backoff, its own words).
-                    let workspace = error.downcast_ref::<LaunchWorkspaceError>();
-                    if let Some(LaunchWorkspaceError::Refused(why)) = workspace {
-                        collab::publication_state(store, &id, "refused", why, 0)?;
-                    } else if let Some(LaunchWorkspaceError::Reading) = workspace {
-                        collab::publication_state(
-                            store,
-                            &id,
-                            "publishing",
-                            WORKSPACE_WAIT,
-                            now.saturating_add(WORKSPACE_RETRY_MS),
-                        )?;
-                    } else if publication_refused(&detail) {
+                    if publication_refused(&detail) {
                         collab::publication_state(store, &id, "refused", &detail, 0)?;
                     } else {
                         let delay = 1_000u64
@@ -2061,12 +1979,9 @@ impl HostBridge {
                             "UPDATE publications SET attempts=attempts+1 WHERE message_id=?1",
                             [&id],
                         )?;
-                        // The outbox's own reason, the launch's
-                        // workspace's, or the relay's.
+                        // The outbox's own reason, or the relay's.
                         let retry = if detail == SEAL_UNAVAILABLE {
                             OUTBOX_UNAVAILABLE.to_string()
-                        } else if workspace.is_some() {
-                            format!("{detail}; the send will retry")
                         } else {
                             "relay unreachable; publication will retry".to_string()
                         };

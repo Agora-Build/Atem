@@ -82,18 +82,8 @@ impl HostBridge {
         }
     }
 
-    /// The store may hold a delegated task: the control feeds are on
-    /// (`host.delegated`, or an opted-out host that keeps a control state),
-    /// or the store held one when it opened (the delegated clock is built
-    /// for it then, `ensure_clock`; without `host.delegated` no new one is
-    /// admitted). Otherwise nothing looks for one, as on main.
-    pub(super) fn may_hold_delegated(&self) -> bool {
-        self.features.controls || self.work.clock.is_some()
-    }
-
     /// A service sender's requests while its control standing decides
-    /// them (design I.5.5 step 2, ruling T32b; only with the control feeds
-    /// on, `HostFeatures::controls`): `busy` while the control state can't
+    /// them (design I.5.5 step 2, ruling T32b): `busy` while the control state can't
     /// be read (its revocation and hold are unknown: I1's answer, before
     /// any other refusal), and
     /// `forbidden` once a control record revoked it: the host refuses all
@@ -102,9 +92,6 @@ impl HostBridge {
     /// from the standings committed (Decision 16). Natives, browser grants
     /// and `local` don't depend on control records: nothing.
     pub(super) fn service_refused(&self, a: &Sender) -> Result<(), HostWorkError> {
-        if !self.features.controls {
-            return Ok(());
-        }
         let Some(authority) = a.remote() else {
             return Ok(());
         };
@@ -307,10 +294,8 @@ impl HostBridge {
         Ok(r.status)
     }
 
-    /// `work_resolve` (feature `host.delegated`; design I.4.5, I.4.6,
-    /// host-work-v1 §11.2) of `task_id` as `resolution`, from `a`. Only
-    /// with `host.delegated` on (with it off, `busy` as before the hook:
-    /// [`crate::runtime::delegated::request`]). A delegated task its caller
+    /// `work_resolve` (design I.4.5, I.4.6, host-work-v1 §11.2) of `task_id`
+    /// as `resolution`, from `a`. A delegated task its caller
     /// may name, the task's sender with current authority or the owner (the
     /// interaction rule, `delegated_caller`), else `forbidden`: a v1 task,
     /// one the host doesn't have, `local` (the host's own command is not
@@ -325,13 +310,9 @@ impl HostBridge {
     pub(super) fn work_resolve(
         &mut self,
         a: &Sender,
-        req: &hw::Request,
         task_id: &str,
         resolution: &hw::Resolution,
     ) -> Result<ResultBody, HostWorkError> {
-        if !self.features.delegated {
-            return crate::runtime::delegated::request(self.features, req);
-        }
         // A UUID v5: a host sender's selector task, the owner's alone.
         self.selector_task_named(a, task_id)?;
         let r = self
@@ -363,49 +344,16 @@ impl HostBridge {
         Ok(ResultBody::Work { work })
     }
 
-    /// `alert_list` (feature `host.alerts`; design I.4.6, host-work-v1
-    /// §11.3) from `a`: the page of unresolved alerts after `after`. Only
-    /// with `host.alerts` on (with it off, `busy` as before the hook:
-    /// [`crate::runtime::delegated::request`]). It answers native members
-    /// holding `control` at the host's head, the members that get approval
-    /// hints: the channel refuses everyone else before decoding
-    /// (`Need::Alerts`), and so does this, `local` included (the owner's
-    /// own view is the host's command, not this op). An `after` the host has
-    /// no unresolved alert for is `stale_target`, `unknown alert`. Read
-    /// only: it records nothing.
-    pub(super) fn alert_list(
-        &self,
-        a: &Sender,
-        req: &hw::Request,
-        after: Option<&str>,
-    ) -> Result<ResultBody, HostWorkError> {
-        if !(self.features.delegated && self.features.alerts) {
-            return crate::runtime::delegated::request(self.features, req);
-        }
-        if !a.remote().is_some_and(|a| a.allows(Need::Alerts)) {
-            return Err("forbidden".into());
-        }
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let (alerts, more) = store
-            .alert_page(after, atem_client::session::alerts::MAX_PAGE)
-            .map_err(|refused| refused.error())?;
-        Ok(ResultBody::Alerts { alerts, more })
-    }
-
     /// The capacity limits on unresolved outcomes (design I.4.6,
     /// host-work-v1 §11.6 "Capacity"), for a request of `a` that would make
     /// a new task (`work_enqueue`, `message_publish` with an agent
     /// recipient): at 64 of its own unresolved, or 256 on the host, a remote
     /// sender is refused `busy`, `too many unresolved outcomes`, until the
-    /// owner resolves some. `local` never is. Only with `host.delegated`
-    /// on: with it off nothing is counted, as on main.
+    /// owner resolves some. `local` never is.
     pub(super) fn unresolved_capacity(&self, a: &Sender) -> Result<(), HostWorkError> {
         let Some(sender) = a.remote() else {
             return Ok(());
         };
-        if !self.features.delegated {
-            return Ok(());
-        }
         let store = self.work.store.as_ref().ok_or("busy")?;
         match store.over_capacity(&sender.name()) {
             Ok(false) => Ok(()),

@@ -1,6 +1,6 @@
 // Host senders' mailbox in the bridge (host-work-v1 §11.5, "The mailbox
 // calls"; design II.4.2 to II.5): the rig's host as a host-sender host
-// (`host_senders_host`: `host.delegated` and `host.senders` on, its list
+// (`host_senders_host`: its list
 // naming this host, host B and the phone), its encryption key made, its
 // Station link up by hand (the rig has no r9 link, so these tests drive the
 // bridge's mailbox steps as `station_pass_at` does, never a pass), the
@@ -22,34 +22,10 @@ struct MbHost {
 }
 
 fn mb_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> MbHost {
-    // Host senders' mailbox alone: the runtime's features as its Station
-    // link reads them (the native mailbox off, designs/offline-tasks.md
-    // §3.7: with it on, natives' gate would wait for a native mailbox this
-    // link never reads).
-    mb_host_with(
-        rig,
-        root,
-        os,
-        "host.delegated,host.senders,-host.native_mail",
-        (true, false),
-    )
-}
-
-/// [`mb_host`] running `features` (the debug hook's value), its Station
-/// link reading host senders' mailbox and the native mailbox as
-/// `(senders, native_mail)` say.
-fn mb_host_with(
-    rig: &mut LocalRig,
-    root: &Path,
-    os: &ManualOs,
-    features: &str,
-    (senders, native_mail): (bool, bool),
-) -> MbHost {
     use crate::runtime::delegated::station::{LinkKind, Station};
     use crate::session_protocol::membership::r9log::secret;
     use atem_client::KeyProvider;
-    let features = HostFeatures::parse(features).unwrap();
-    let mut s = host_senders_host_with(rig, root, os, features);
+    let mut s = host_senders_host(rig, root, os);
     let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
         .paths
         .pairing;
@@ -81,7 +57,7 @@ fn mb_host_with(
     rig.bridge.pairing = Some(pairing);
     // `D` and the clock as a pass reads them (the manual OS's).
     rig.bridge.take_reading();
-    let mut station = Station::with_features(senders, native_mail);
+    let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
     // A link whose route proved itself and announced what the host runs
     // (designs/offline-tasks.md §3.7: a native mailbox's `heads` tell only
@@ -621,61 +597,6 @@ fn the_status_names_the_mailbox_part() {
             "{status}"
         );
         assert!(!mb_gate(&rig));
-    });
-}
-
-/// Hook off = main: without `host.senders` no mailbox table is made and no
-/// mailbox call goes, whatever the Station sends.
-#[test]
-fn without_host_senders_no_mailbox_table_is_made() {
-    use crate::runtime::delegated::station::{LinkKind, Station};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _s = host_senders_host(&mut rig, root, &os);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        let mut station = Station::with_features(false, true);
-        station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.into()));
-        rig.bridge.station = Some(station);
-        let membership = rig.bridge.membership.as_ref().unwrap().head();
-        let text = atem_client::control::HeadsWithMailbox {
-            heads: atem_client::control::Heads {
-                feeds: Vec::new(),
-                membership,
-            },
-            mailbox: Some(atem_client::control::MailboxHead {
-                mailbox_id: MB_MAILBOX.into(),
-                head: 1,
-            }),
-            native_mailbox: None,
-        }
-        .to_json()
-        .unwrap()
-        .to_string();
-        rig.bridge.mail_observe();
-        let inbound = rig
-            .bridge
-            .station
-            .as_mut()
-            .unwrap()
-            .receive(&text, Some(membership), None);
-        assert_eq!(
-            inbound,
-            crate::runtime::delegated::station::Inbound::Nothing
-        );
-        rig.bridge.mail_step();
-        rig.bridge.mail_tick(1_000_000);
-        assert!(rig.bridge.mail_outgoing().is_empty());
-        // No host senders' part: their mailbox doesn't run. The native
-        // mailbox (`host.delegated` brings native mail) isn't known on the
-        // link yet: closed, saying why (designs/offline-tasks.md §3.7).
-        assert_eq!(
-            rig.bridge.mail_status().as_deref(),
-            Some("the native mailbox not checked (waiting for the Station's heads)")
-        );
-        assert!(!crate::runtime::delegated::mailbox_store::made_in(
-            rig.bridge.work.store.as_ref().unwrap()
-        ));
     });
 }
 

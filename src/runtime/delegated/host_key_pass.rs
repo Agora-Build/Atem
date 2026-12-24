@@ -1,7 +1,5 @@
 //! The host encryption key in the bridge (the routine rotation, agreed with
-//! Astation on 2026-11-23, #120 comment 7089435308; `r9::host_enc`): with
-//! `host.delegated` and `host.senders` or `host.native_mail` on
-//! (`HostFeatures::host_key`, designs/offline-tasks.md §3.1), the key file
+//! Astation on 2026-11-23, #120 comment 7089435308; `r9::host_enc`): the key file
 //! is brought to the committed device list on the pass where the list's
 //! head moved, when the previous key's window ends on the delegated clock's
 //! `D` or on its boot-time counter (its ceiling there, or another boot: the
@@ -14,7 +12,7 @@
 //! pass's reading and a fresh one, as every check of the key's window reads
 //! it) and the boot-time counter with its boot at that fresh reading.
 //!
-//! Nothing runs with neither on, or while the list doesn't serve.
+//! Nothing runs while the list doesn't serve.
 use super::*;
 use crate::session_protocol::r9::host_enc;
 
@@ -26,9 +24,6 @@ impl HostBridge {
     /// See the module doc. A failure is a runtime.log line; nothing is
     /// decided on the key state until a pass brings it to the list.
     pub(crate) fn host_key_pass(&mut self) {
-        if !self.features.host_key() {
-            return;
-        }
         let Some(pairing) = self.pairing.clone() else {
             return;
         };
@@ -123,11 +118,10 @@ pub(crate) fn view_now(view: &StartView) -> Option<host_enc::DNow> {
     })
 }
 
-/// The device list's commit watch (`MembershipHost::set_commit_watch`), with
-/// `host.senders` or `host.native_mail` on (`HostFeatures::host_key`): a
-/// commit that turns a key this host holds into the
-/// list's previous key stamps it, just before the list is written, with
-/// `D` and the clock's mark as `view_now` reads them then.
+/// The device list's commit watch (`MembershipHost::set_commit_watch`): a
+/// commit that turns a key this host holds into the list's previous key stamps
+/// it, just before the list is written, with `D` and the clock's mark as
+/// `view_now` reads them then.
 pub(crate) fn commit_watch(
     view: &Arc<std::sync::Mutex<StartView>>,
 ) -> crate::session_protocol::membership::CommitWatch {

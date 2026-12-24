@@ -1664,13 +1664,12 @@ fn an_invalid_configured_display_name_is_ignored_and_logged_once() {
     assert_eq!(bridge.display_name_line(&host), None);
 }
 
-/// The link rules' paired host on the broker's pass (`app::paired_host_for`,
-/// the owner's decision of 2026-12-20): a device list that fails to open
-/// pairs the host while a pairing record exists (fail closed: no local
-/// link), and doesn't without one (the local link is for pairing, whose
-/// ceremony replaces the files). With no profile (config.toml doesn't
-/// load), the default profile's files decide the same way
-/// (`App::link_pairing`).
+/// The link rules' paired host on the broker's pass (the owner's decision of
+/// 2026-12-20): a device list that fails to open pairs the host while a
+/// pairing record exists (fail closed: no local link), and doesn't without one
+/// (the local link is for pairing, whose ceremony replaces the files). With no
+/// profile (config.toml doesn't load), the default profile's files decide the
+/// same way (`App::link_pairing`).
 #[test]
 fn a_device_list_that_fails_to_open_pairs_the_host_only_with_a_record() {
     for record in [true, false] {
@@ -4672,7 +4671,7 @@ async fn status(client: &mut RuntimeClient) -> crate::runtime::protocol::Runtime
 #[test]
 fn the_status_reply_reports_the_pin_and_the_journal() {
     local(async {
-        let mut rt = Runtime::start(true).await;
+        let rt = Runtime::start(true).await;
         let mut client = rt.client().await;
         let s = status(&mut client).await;
         assert!(!s.list_pinned);
@@ -4680,7 +4679,7 @@ fn the_status_reply_reports_the_pin_and_the_journal() {
         assert!(s.host_error.is_none());
         rt.shutdown().await;
 
-        let mut rt = Runtime::start_prepared(true, |profile| {
+        let rt = Runtime::start_prepared(true, |profile| {
             let paths = crate::paths::ProfilePaths::in_dir(profile);
             test_r9::pin_list(&paths, ACCOUNT, DEVICE, TRUST_GEN);
         })
@@ -5495,21 +5494,17 @@ fn a_frozen_host_answers_no_host_challenge() {
 
 /// Task 17 review M4 (design I.1.3, Decision 13): at the call site a
 /// native member is delegated only while the host's device list is open
-/// and serving (pinned, not held, frozen or faulted), and only with
-/// `host.delegated` on; otherwise it is v1, whatever the list says of it.
+/// and serving (pinned, not held, frozen or faulted); otherwise it is v1, whatever the list says of it.
 #[test]
 fn a_native_member_is_v1_unless_the_device_list_is_open() {
     use crate::runtime::delegated::{DelegatedSender, SenderClass};
-    use crate::runtime::test_hooks::HostFeatures;
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    let on = HostFeatures::parse("host.delegated").unwrap();
     let native = SenderClass::Delegated(DelegatedSender::Native {
         device_id: "dev-phone".into(),
     });
-    let class = |sources: &crate::profile::Sources, journal: &Path, features| {
-        let mut bridge = super::HostBridge::open(journal, Some(sources), Clock::default()).unwrap();
-        bridge.features = features;
+    let class = |sources: &crate::profile::Sources, journal: &Path| {
+        let bridge = super::HostBridge::open(journal, Some(sources), Clock::default()).unwrap();
         bridge.sender_class("member:dev-phone")
     };
     // A profile with this host's list pinned, a native phone on it.
@@ -5538,37 +5533,33 @@ fn a_native_member_is_v1_unless_the_device_list_is_open() {
     let dir = short_dir();
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
     assert_eq!(
-        class(&sources, &dir.path().join("journal"), on),
+        class(&sources, &dir.path().join("journal")),
         SenderClass::V1
     );
 
-    // Pinned and serving: delegated with the hook, v1 without it.
+    // Pinned and serving: delegated.
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
-    assert_eq!(class(&sources, &journal, on), native);
-    assert_eq!(
-        class(&sources, &journal, HostFeatures::default()),
-        SenderClass::V1
-    );
+    assert_eq!(class(&sources, &journal), native);
 
     // Held (a fault record).
     crate::paths::write_test_file(
         &sources.paths.pairing.fault,
         json!({"v": 1, "runtime_epoch": 1}).to_string(),
     );
-    assert_eq!(class(&sources, &journal, on), SenderClass::V1);
+    assert_eq!(class(&sources, &journal), SenderClass::V1);
 
     // Frozen (a freeze file that can't be read: frozen, fail closed).
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
     crate::paths::write_test_file(&sources.paths.pairing.freeze, b"{damaged");
-    assert_eq!(class(&sources, &journal, on), SenderClass::V1);
+    assert_eq!(class(&sources, &journal), SenderClass::V1);
 
     // Damaged (fails to open).
     let dir = short_dir();
     let (sources, journal) = pinned(&dir);
     crate::paths::write_test_file(&sources.paths.pairing.membership, b"{damaged");
-    assert_eq!(class(&sources, &journal, on), SenderClass::V1);
+    assert_eq!(class(&sources, &journal), SenderClass::V1);
 }
 
 // ── The `host-work` principal (session-v1 R9.14 item 1) ──
@@ -5594,12 +5585,10 @@ fn principals_name(journal: &Path, principal: &str) -> bool {
         .is_ok_and(|text| text.contains(&format!("\"{principal}\"")))
 }
 
-/// Debug-only hook off (the default), nothing of the principal exists, as
-/// on main; a runtime started with it has the internal attachment; started
-/// again without it, none.
+/// The host-work principal has its internal attachment from the first pass,
+/// welcomed, and keeps it.
 #[test]
-fn host_work_attachment_exists_only_with_the_hook() {
-    use crate::runtime::test_hooks::HostFeatures;
+fn host_work_has_its_internal_attachment() {
     use crate::session_protocol::wire::{HOST_WORK_PRINCIPAL, Permission};
     let _profile = crate::test_profile::temp();
     let dir = short_dir();
@@ -5607,22 +5596,12 @@ fn host_work_attachment_exists_only_with_the_hook() {
     let mut app = idle_app();
 
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-    assert_eq!(bridge.features, HostFeatures::default());
-    for _ in 0..3 {
-        pass(&mut bridge, &mut app);
-    }
-    assert_eq!(bridge.host_work_attachment(), None);
-    assert_eq!(bridge.host().welcomed_attachments(), 0);
-    assert!(!principals_name(&journal, HOST_WORK_PRINCIPAL));
-    bridge.close_cleanly();
-    drop(bridge);
-
-    let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-    bridge.features = HostFeatures::parse("host.delegated").unwrap();
+    // A host with a pinned device list.
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let att = bridge
         .host_work_attachment()
-        .expect("made with the hook")
+        .expect("made at the first pass")
         .to_string();
     let host = bridge.host();
     assert_eq!(host.attachment_principal(&att), Some(HOST_WORK_PRINCIPAL));
@@ -5633,15 +5612,6 @@ fn host_work_attachment_exists_only_with_the_hook() {
     assert!(principals_name(&journal, HOST_WORK_PRINCIPAL));
     pass(&mut bridge, &mut app);
     assert_eq!(bridge.host_work_attachment(), Some(att.as_str()));
-    bridge.close_cleanly();
-    drop(bridge);
-
-    let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-    for _ in 0..3 {
-        pass(&mut bridge, &mut app);
-    }
-    assert_eq!(bridge.host_work_attachment(), None);
-    assert_eq!(bridge.host().welcomed_attachments(), 0);
 }
 
 /// A new attachment (and so a new `controller_session`) at every start,
@@ -5655,9 +5625,10 @@ fn host_work_attachment_is_new_at_each_start_and_never_welcomed_over_a_link() {
     let dir = short_dir();
     let journal = dir.path().join("journal");
     let mut app = idle_app();
+    // A host with a pinned device list.
     let open = || {
         let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-        bridge.features.delegated = true;
+        bridge.list_pinned_in_test = true;
         bridge
     };
 
@@ -5749,7 +5720,7 @@ fn host_work_renews_every_5s_while_its_turn_runs_and_releases_at_the_end() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, clock.clone()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let att = bridge.host_work_attachment().unwrap().to_string();
     // Sessions the host serves; the prompt's dispatch isn't performed here,
@@ -5894,7 +5865,7 @@ fn host_work_attempt(
     bridge.register(id, cx);
     let att = bridge
         .host_work_attachment()
-        .expect("with host.delegated")
+        .expect("on a pinned host")
         .to_string();
     let ctx = bridge.host().context().clone();
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -6076,7 +6047,7 @@ async fn a_consumed_write_is_reported_for_a_retry() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6153,7 +6124,7 @@ async fn an_error_after_queueing_is_reported_once() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6374,7 +6345,7 @@ async fn a_chat_refusal_leaves_another_holders_lease_and_the_workers_epoch() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6475,7 +6446,7 @@ async fn an_outstanding_write_is_never_written_twice() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let id = session.id.clone();
     let sid = id.to_string();
@@ -6581,7 +6552,7 @@ async fn a_natives_bytes_at_the_worker_are_dropped_after_the_interrupt() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let mut cx = super::Cx {
         client: &app.astation_client,
@@ -6759,7 +6730,7 @@ async fn executing_host_work_is_reconciled_or_outcome_unknown() {
     }
     let (running, ended, gone, unjournaled) = (0, 1, 2, 3);
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     let mut rids = Vec::new();
     let mut cx = super::Cx {
@@ -6810,7 +6781,7 @@ async fn executing_host_work_is_reconciled_or_outcome_unknown() {
     // The next broker: its first pass recovers; the adopted chats haven't
     // arrived.
     let mut bridge = super::HostBridge::open(&journal, None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass_with(&mut bridge, &mut app, &mut sessions);
     let receipt = |bridge: &super::HostBridge, i: usize| bridge.host().receipt(&rids[i]).unwrap();
     for i in [running, ended] {
@@ -6946,7 +6917,7 @@ async fn restarted(
 ) {
     let journal = dir.join("journal");
     let mut bridge = super::HostBridge::open(&journal, None, clock.clone()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, app);
     let mut rids = Vec::new();
     let mut cx = super::Cx {
@@ -6971,7 +6942,7 @@ async fn restarted(
         adopted(session);
     }
     let mut bridge = super::HostBridge::open(&journal, None, clock).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass_with(&mut bridge, app, sessions);
     (bridge, rids, snapshots)
 }
@@ -7159,7 +7130,7 @@ async fn the_drive_hook_plays_host_works_side_through_the_bridge() {
     let mut app = idle_app();
     let mut bridge =
         super::HostBridge::open(&dir.path().join("journal"), None, Clock::default()).unwrap();
-    bridge.features.delegated = true;
+    bridge.list_pinned_in_test = true;
     pass(&mut bridge, &mut app);
     bridge.install_drive_check();
     let id = session.id.clone();
@@ -7387,37 +7358,24 @@ fn host_enc_key(pairing: &crate::paths::PairingPaths) -> Option<(u64, Vec<u8>)> 
     Some((file["host_trust_gen"].as_u64().unwrap(), bytes))
 }
 
-/// A runtime start with the host encryption key's machinery on
-/// (`host.native_mail`, which `host.delegated` brings, as `[delegated]`
-/// alone does: designs/offline-tasks.md §3.1; or `host.senders`) on a
-/// pinned host that has no key (paired before it existed) makes one for
-/// its trust generation, and the next start keeps it. A re-pin read while
-/// it runs (`atem pair verify`: the next generation) gets a new key. With
-/// the hook off, as on main, or `host.delegated` without native mail
-/// (`-host.native_mail`), none is made; with no pinned list, none either;
-/// `host.senders` alone makes one too.
+/// A runtime start on a pinned host that has no host encryption key (its
+/// key file lost, or paired before it existed) makes one for its trust
+/// generation, and the next start keeps it. A re-pin read while it runs
+/// (`atem pair verify`: the next generation) gets a new key. With no pinned
+/// list, none is made.
 #[test]
-fn the_host_enc_key_is_made_at_start_with_host_senders_or_native_mail_on_a_pinned_host() {
-    use crate::runtime::test_hooks::HostFeatures;
+fn the_host_enc_key_is_made_at_start_on_a_pinned_host() {
     use crate::session_protocol::membership::r9log::{TestLog, secret};
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     let _profile = crate::test_profile::temp();
-    let senders = HostFeatures::parse("host.delegated,host.senders").unwrap();
-    let delegated = HostFeatures::parse("host.delegated").unwrap();
-    let no_native_mail = HostFeatures::parse("host.delegated,-host.native_mail").unwrap();
-    let senders_only =
-        HostFeatures::parse("host.delegated,host.senders,-host.native_mail").unwrap();
     let dir = short_dir();
     let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
     let pairing = sources.paths.pairing.clone();
     let journal = dir.path().join("journal");
-    let open = |features| {
-        super::HostBridge::open_with_features(&journal, Some(&sources), Clock::default(), features)
-            .unwrap()
-    };
+    let open = || super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
 
     // No pinned list: none.
-    drop(open(senders));
+    drop(open());
     assert_eq!(host_enc_key(&pairing), None);
     assert!(!pairing.host_enc_generated.exists());
 
@@ -7431,21 +7389,12 @@ fn the_host_enc_key_is_made_at_start_with_host_senders_or_native_mail_on_a_pinne
         MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret(seed)).unwrap();
     };
     pin(&log, TRUST_GEN, "bridge host");
-    // The hook off, or `host.delegated` without native mail: none, as on
-    // main.
-    for features in [HostFeatures::default(), no_native_mail] {
-        drop(open(features));
-        assert_eq!(host_enc_key(&pairing), None, "{features:?}");
-        assert!(!pairing.host_enc_generated.exists());
-    }
-    // `host.delegated` alone (native mail, as `[delegated]` alone): made
-    // at start for the host's generation, kept at the next start (with
-    // `host.senders` too).
-    drop(open(delegated));
+    // Made at start for the host's generation, kept at the next start.
+    drop(open());
     let (generation, made) = host_enc_key(&pairing).expect("made at start");
     assert_eq!(generation, TRUST_GEN);
     assert!(pairing.host_enc_generated.exists());
-    let mut bridge = open(senders);
+    let mut bridge = open();
     assert_eq!(
         host_enc_key(&pairing),
         Some((TRUST_GEN, made.clone())),
@@ -7465,10 +7414,9 @@ fn the_host_enc_key_is_made_at_start_with_host_senders_or_native_mail_on_a_pinne
     assert_ne!(remade, made);
     drop(bridge);
 
-    // `host.senders` alone (`-host.native_mail`): a key file lost since is
-    // made again at start.
+    // A key file lost since is made again at start.
     std::fs::remove_file(&pairing.host_enc_key).unwrap();
-    drop(open(senders_only));
+    drop(open());
     let (generation, again) = host_enc_key(&pairing).expect("made again at start");
     assert_eq!(generation, TRUST_GEN + 1);
     assert_ne!(again, remade);

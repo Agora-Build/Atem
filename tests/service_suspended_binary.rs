@@ -10,12 +10,9 @@
 //! (tests/support/station.rs), which close the host's channels (B-3), send
 //! the open link's notice (B-2) and refuse the next connections' proofs
 //! (B-1). The host reads it, shows it and retries at the normal pace;
-//! nothing of its trust or state moves. The host-side reading works in
-//! release builds; only its `Control feeds:` line, and what its Station link
-//! does, need `host.delegated` (the debug hook). The fake Station requires
+//! nothing of its trust or state moves. The fake Station requires
 //! the host's route proof on each link (the relay's at connect, its verdict
-//! the Station's), so a host with `host.senders` announces it there as a
-//! real host does
+//! the Station's), and the host announces what it runs there
 //! (`host_features`, #120 7428460136).
 #![cfg(target_os = "linux")]
 mod support;
@@ -71,9 +68,6 @@ struct Rig {
     clock: HostClock,
     runtime: Option<Child>,
     link: Cell<u64>,
-    delegated: bool,
-    /// `host.senders` too (with `delegated`).
-    senders: bool,
     relay_url: String,
     fake: PathBuf,
 }
@@ -90,15 +84,8 @@ impl HostRig for Rig {
 
 impl Rig {
     /// A verified host whose pinned list is the Mac, this host, the phone
-    /// and [`SVC`], routed on the relay (§R9.7b, no Astation); `delegated`:
-    /// the `host.delegated` hook on.
-    fn start(delegated: bool) -> Rig {
-        Rig::start_with(delegated, false)
-    }
-
-    /// [`Rig::start`]; `senders`: `host.senders` on too (announced after
-    /// the host's proof: the Station's heads carry the host's mailbox).
-    fn start_with(delegated: bool, senders: bool) -> Rig {
+    /// and [`SVC`], routed on the relay (§R9.7b, no Astation).
+    fn start() -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("suspended host");
@@ -148,8 +135,6 @@ impl Rig {
             clock,
             runtime: None,
             link: Cell::new(0),
-            delegated,
-            senders,
             relay_url,
             fake,
         };
@@ -165,16 +150,11 @@ impl Rig {
 
     /// The Station serves the host's link until the host proved itself
     /// there and announced what it runs (`host_features`, #120 7428460136:
-    /// `host.native_mail` with `host.delegated`, designs/offline-tasks.md
-    /// §3.1, and `host.senders` with it).
+    /// `host.senders` and `host.native_mail`).
     fn prove(&self) {
         use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
-        let announced: &[&str] = match (self.delegated, self.senders) {
-            (false, _) => &[],
-            (true, false) => &[HOST_NATIVE_MAIL],
-            (true, true) => &[HOST_SENDERS, HOST_NATIVE_MAIL],
-        };
-        support::station::serve_until_verified(&self.station, self.link(), announced);
+        let announced = [HOST_SENDERS, HOST_NATIVE_MAIL];
+        support::station::serve_until_verified(&self.station, self.link(), &announced);
     }
 
     fn spawn(&self) -> Child {
@@ -185,14 +165,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if self.delegated {
-            let features = if self.senders {
-                "host.delegated,host.senders"
-            } else {
-                "host.delegated"
-            };
-            command.env("ATEM_TEST_HOST_FEATURES", features);
-        }
         // A paired host never connects locally: no local Astation.
         let local = "ws://127.0.0.1:1/ws";
         let faults = self.sandbox.dir.path().join("faults");
@@ -202,6 +174,7 @@ impl Rig {
             .env("ATEM_TEST_PTY_FAULTS", faults)
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", local)
             .env("ASTATION_RELAY_URL", &self.relay_url)
@@ -362,13 +335,12 @@ impl Rig {
     /// files, the frozen genesis and the revoked grants' floor, the
     /// journal's device-list files, the host trust generation and its
     /// floor, the host's `host_channel_key`, the pairing record, the
-    /// session journal's principals; with the hook, the control parts, the
-    /// feeds' cursors and the reset marks; with `host.senders`, the host
-    /// encryption key and its record, the mailbox's cursor and owed dones
-    /// and the outbox rows (their tables checked to exist); the session
-    /// journal's refusal list, lease-epoch floors and runtime epoch. (The
-    /// acknowledgments' book is reset in memory by design: its rows go
-    /// again.)
+    /// session journal's principals; the control parts, the feeds' cursors and
+    /// the reset marks; the host encryption key and its record, the mailbox's
+    /// cursor and owed dones and the outbox rows (their tables checked to
+    /// exist); the session journal's refusal list, lease-epoch floors and
+    /// runtime epoch. (The acknowledgments' book is reset in memory by design:
+    /// its rows go again.)
     fn kept(&self) -> Value {
         let config = self.sandbox.config();
         let read = |path: &Path| std::fs::read(path).ok().map(hex);
@@ -397,27 +369,25 @@ impl Rig {
             .map(Result::unwrap)
             .collect()
         };
-        // With `host.senders` its tables and key exist: a typo in a table's
+        // Host senders' tables and key exist: a typo in a table's
         // name would compare nothing.
-        if self.senders {
-            let db = self.db();
-            for table in [
-                "mailbox_cursor",
-                "mailbox_dones",
-                "mail_outbox",
-                "remote_deliveries",
-            ] {
-                let found: i64 = db
-                    .query_row(
-                        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                        [table],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                assert_eq!(found, 1, "{table}");
-            }
-            assert!(config.join("pairing/host_enc_key").exists());
+        let db = self.db();
+        for table in [
+            "mailbox_cursor",
+            "mailbox_dones",
+            "mail_outbox",
+            "remote_deliveries",
+        ] {
+            let found: i64 = db
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(found, 1, "{table}");
         }
+        assert!(config.join("pairing/host_enc_key").exists());
         let dump = self.dump();
         let membership_files: Vec<Option<String>> = [
             "pairing/membership.carriage",
@@ -493,24 +463,24 @@ fn names(ack: &ControlAck, record_id: &str) -> bool {
         .any(|r| matches!(r, AckResult::Record { record_id: id, .. } if id == record_id))
 }
 
-/// III.5 on a routed host with `host.delegated` (B-1, B-2, B-3 and the
-/// re-enabling): the Station closes the service's channel, sends the open
-/// link's notice and closes the link (the channel is gone either way). The host's gate closes at once (the
+/// III.5 on a routed host (B-1, B-2, B-3 and the re-enabling): the Station
+/// closes the service's channel, sends the open link's notice and closes the
+/// link (the channel is gone either way). The host's gate closes at once (the
 /// running turn goes on, nothing is cancelled), the next connect waits the
-/// usual 30 s (never at once) and is refused at its proof, its status
-/// shows the text on both lines, one runtime.log line in all, and nothing
-/// of its trust or state moves. A task queued behind the turn then waits
-/// behind the closed gate. Restored, the next connect is routed, the feed
-/// is read on from its cursor (never from 0), the gate opens and the task
-/// runs, and the cover's acknowledgment, sent on the suspended connection,
-/// is sent again exactly once.
+/// usual 30 s (never at once) and is refused at its proof, its status shows
+/// the text on both lines, one runtime.log line in all, and nothing of its
+/// trust or state moves. A task queued behind the turn then waits behind the
+/// closed gate. Restored, the next connect is routed, the feed is read on from
+/// its cursor (never from 0), the gate opens and the task runs, and the
+/// cover's acknowledgment, sent on the suspended connection, is sent again
+/// exactly once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
-    let rig = Rig::start(true);
+    let rig = Rig::start();
     let mut r = Router::on(&rig.astation, rig.link());
     let cover = rig.append(SVC, ControlAction::Cover);
     rig.online();
@@ -614,18 +584,15 @@ fn a_suspended_routed_host_keeps_its_state_retries_and_resumes_once_restored() {
     complete_turn(&rig, &second["task_id"]);
 }
 
-/// III.5 with the hook off (a release build's reading; run by release
-/// builds too, where the state dump reads as nothing): a routed host's
-/// open link gets the notice and the Station leaves the link open. The
-/// host drops it 10 s later (not before), the next connect waits the usual
-/// 30 s and is refused at its proof; the Relay line shows the text, there
-/// is no Control feeds line, and the host makes no control feed call
-/// (unlock custody's own, its device-list fetch and custody puts, aside:
-/// every pinned host since its cutover, the custody plan's row 13).
-/// Restored, the next connect is routed and the text is gone.
+/// III.5 in every build (release builds too, where the state dump reads as
+/// nothing): a routed host's open link gets the notice and the Station
+/// leaves the link open. The host drops it 10 s later (not before), the next
+/// connect waits the usual 30 s and is refused at its proof; the Relay line
+/// shows the text and the Control feeds line a closed gate. Restored, the
+/// next connect is routed and the text is gone.
 #[test]
-fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
-    let rig = Rig::start(false);
+fn the_host_shows_the_text_drops_the_link_after_10_s_and_retries() {
+    let rig = Rig::start();
     rig.status_line("Relay:", "routed via relay");
     let kept = rig.kept();
     let old = rig.link();
@@ -662,27 +629,7 @@ fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retri
         matches!(rig.relay_event(Duration::from_millis(100)), Some(RelayEvent::Closed(n)) if n == refused)
     });
     rig.status_line("Relay:", &format!("not connected ({SHOWN}; retrying)"));
-    let status = rig.status();
-    assert!(!status.contains("Control feeds:"), "{status}");
-    let calls: Vec<ToStation> = rig
-        .station()
-        .sent()
-        .iter()
-        .filter_map(|b| ToStation::decode(b.as_bytes()).ok())
-        .collect();
-    assert!(
-        calls
-            .iter()
-            .all(|c| matches!(c, ToStation::MembershipFetch(_) | ToStation::CustodyPut(_))),
-        "no control feed call with the hook off: {calls:?}"
-    );
-    assert!(
-        rig.station()
-            .sent()
-            .iter()
-            .all(|b| !b.contains("\"control_")),
-        "no control feed call with the hook off"
-    );
+    rig.status_line("Control feeds:", GATE_CLOSED);
     assert_eq!(rig.kept(), kept, "no trust or state change");
     rig.station().restore();
     let link = rig.next_link(refused);
@@ -698,7 +645,7 @@ fn with_the_hook_off_the_host_shows_the_text_drops_the_link_after_10_s_and_retri
 /// host's state stay.
 #[test]
 fn a_router_close_for_a_suspended_service_fences_only_its_channel() {
-    let rig = Rig::start(false);
+    let rig = Rig::start();
     let mut r = Router::on(&rig.astation, rig.link());
     let phone = Identity::native(PHONE, auth(PHONE));
     let mut ph = r.connect("ph-1", &rig.log, HOST, &phone).unwrap();

@@ -73,8 +73,7 @@
 //! `provenance` (a host-work request's failed admission): its `Refusal` is
 //! `deny_unknown_fields`, so its start's resolution fails and remote
 //! sessions stay disabled (fail closed) until a newer build's start clears
-//! the list. Only a runtime that ran host-work requests (a debug build with
-//! `ATEM_TEST_HOST_FEATURES`) writes either: move `runtime/journal/` aside
+//! the list. A runtime that ran host-work requests writes either: move `runtime/journal/` aside
 //! before running an older build on such a profile. There is no shim (no
 //! legacy shims).
 //!

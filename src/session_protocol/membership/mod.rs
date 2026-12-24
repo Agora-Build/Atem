@@ -470,13 +470,6 @@ pub struct MembershipHost {
     /// Where the last carriage stopped at a deferred entry (see
     /// [`DeferredStop`]).
     deferred: Option<DeferredStop>,
-    /// The deferral is kept in `membership_deferred`, and its changes
-    /// logged (only with the runtime's control feeds on:
-    /// [`MembershipHost::set_persist_deferred`]).
-    persist_deferred: bool,
-    /// `membership_deferred` couldn't be read at the start (why): logged
-    /// once deferrals are kept.
-    deferred_unreadable: Option<String>,
     /// A pairing's held tail ([`RecoveryWait`]): the entries pinned behind
     /// the account's pending recovery, this host's own `add_host` among
     /// them, until every one is committed.
@@ -1188,8 +1181,6 @@ impl MembershipHost {
             previous_checkpoint,
             unpaired: false,
             deferred: None,
-            persist_deferred: false,
-            deferred_unreadable: None,
             held_tail,
             held_failed: false,
             publisher: None,
@@ -1489,24 +1480,6 @@ impl MembershipHost {
         self.deferred
     }
 
-    /// The deferral is kept in `membership_deferred`, beside
-    /// `membership_applied`, from now on (the runtime turns it on with
-    /// `host.delegated`; without it the deferral stays in memory, so a host
-    /// without the hook writes nothing main doesn't).
-    pub fn set_persist_deferred(&mut self, persist: bool) {
-        let turned_on = persist && !self.persist_deferred;
-        self.persist_deferred = persist;
-        if turned_on {
-            if let Some(why) = self.deferred_unreadable.take() {
-                log(&format!(
-                    "{} can't be read ({why}); delegated remote tasks wait until a pending entry's wait ends or a carriage commits past the head",
-                    self.store.path(DlFile::Deferred).display()
-                ));
-            }
-            self.write_deferred();
-        }
-    }
-
     /// Host-work's start view of the list (step 4, Decision 16): told the
     /// list's state now, and again at every change, before any fence the
     /// change brings reaches the session host.
@@ -1520,7 +1493,7 @@ impl MembershipHost {
     }
 
     /// Told each commit that moves the head, just before it is written
-    /// (host senders' encryption key, with `host.senders` on).
+    /// (the host encryption key).
     pub fn set_commit_watch(&mut self, watch: CommitWatch) {
         self.commit_watch = Some(watch);
     }
@@ -1559,9 +1532,10 @@ impl MembershipHost {
             },
             Err(e) => e.to_string(),
         };
-        // Logged once the hook keeps deferrals (`set_persist_deferred`): the
-        // file exists only if a run with it wrote one.
-        self.deferred_unreadable = Some(why);
+        log(&format!(
+            "{} can't be read ({why}); delegated remote tasks wait until a pending entry's wait ends or a carriage commits past the head",
+            self.store.path(DlFile::Deferred).display()
+        ));
         Some(DeferredStop {
             seq: self.m.head().seq.saturating_add(1),
             until_ms: 0,
@@ -1569,13 +1543,10 @@ impl MembershipHost {
         })
     }
 
-    /// `membership_deferred` as the deferral is, when it is kept (a failed
+    /// `membership_deferred` as the deferral is (a failed
     /// write is logged: the deferral holds in memory for this run, and the
     /// next carriage that stops there records it again).
     fn write_deferred(&mut self) {
-        if !self.persist_deferred {
-            return;
-        }
         let written = match self.deferred {
             Some(d) => self.store.replace(DlFile::Deferred, &deferred_bytes(&d)),
             None => self.store.remove(DlFile::Deferred),
@@ -1588,23 +1559,19 @@ impl MembershipHost {
     /// Where the deferral stands now. Only a change of where it stopped
     /// (`seq`, `on`) counts: the estimated end moves with every carriage's
     /// clocks (each read to the millisecond on its own) and is kept as first
-    /// estimated. A change is logged and kept on disk only with the
-    /// runtime's control feeds on (`persist_deferred`): without them the host logs
-    /// and writes nothing main doesn't (Task 19 review I1).
+    /// estimated. A change is logged and kept on disk (`membership_deferred`).
     fn set_deferred(&mut self, next: Option<DeferredStop>) {
         let at = |d: &Option<DeferredStop>| d.map(|d| (d.seq, d.on));
         if at(&next) == at(&self.deferred) {
             return;
         }
-        if self.persist_deferred {
-            match (&self.deferred, &next) {
-                (_, Some(d)) => log(&format!(
-                    "a carriage stopped at a deferred entry (seq {}); delegated remote tasks wait until its wait ends",
-                    d.seq
-                )),
-                (Some(_), None) => log("the deferral ended; delegated remote tasks go on"),
-                (None, None) => {}
-            }
+        match (&self.deferred, &next) {
+            (_, Some(d)) => log(&format!(
+                "a carriage stopped at a deferred entry (seq {}); delegated remote tasks wait until its wait ends",
+                d.seq
+            )),
+            (Some(_), None) => log("the deferral ended; delegated remote tasks go on"),
+            (None, None) => {}
         }
         self.deferred = next;
         self.write_deferred();
@@ -3113,43 +3080,6 @@ pub fn peek_pin_genesis(pairing: &PairingPaths) -> Option<(String, HostPin, Stri
         },
         pin.genesis_hash,
     ))
-}
-
-/// The pinned device list as this host committed and durably applied it,
-/// read only (a runtime's start and `atem runtime check`:
-/// `host_work::Store::kept_at_start`): `membership.json` verified, the head
-/// `membership_applied` (in `journal_dir`) names its own (every fence of
-/// what it holds durable), with no freeze, fault (or its mirror), intent or
-/// carriage record beside it. `None` otherwise: the caller then takes
-/// nothing from it (fail safe).
-pub fn passive_applied_list(pairing: &PairingPaths, journal_dir: &Path) -> Option<Membership> {
-    let unsettled = [
-        &pairing.freeze,
-        &pairing.fault,
-        &pairing.intent,
-        &pairing.carriage,
-        &journal_dir.join("membership_fault"),
-    ];
-    // Present, or not known to be absent (review M5: fail closed).
-    if unsettled
-        .iter()
-        .any(|path| match std::fs::symlink_metadata(path) {
-            Ok(_) => true,
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        })
-    {
-        return None;
-    }
-    let State { m, .. } = store::read_private(&pairing.membership)
-        .ok()
-        .flatten()
-        .and_then(|b| parse_json(&b))
-        .and_then(|v| parse_state(&v))?;
-    let applied = store::read_private(&journal_dir.join("membership_applied"))
-        .ok()
-        .flatten()
-        .and_then(|b| parse_applied(&b))?;
-    (applied.head == m.head() && !applied.frozen && m.frozen().is_none()).then_some(m)
 }
 
 /// The pinned device list's active members as launch principals, read

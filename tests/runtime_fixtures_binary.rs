@@ -341,6 +341,7 @@ impl Sandbox {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.run)
             .env("ASTATION_WS", astation)
             // A paired host connects only through the relay (the owner's

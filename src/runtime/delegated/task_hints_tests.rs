@@ -4,12 +4,8 @@
 // service a feed covers), the relay played by the test. Included beside the
 // alerts' tests, whose relay helpers it shares.
 
-/// `host.delegated` on, as an opt-in (or the hook) turns it on, and on the
-/// r9 side with hosting on: the welcome lists `host.task_hints`, which has
-/// no switch of its own (in every build).
+/// Hosting on, on the r9 side: the welcome lists `host.task_hints`.
 fn task_hints_on(rig: &mut LocalRig) {
-    rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-    rig.bridge.r9.set_delegated_features(true, false);
     rig.bridge.r9.enable_host_work(true);
     assert!(
         rig.bridge
@@ -350,15 +346,6 @@ fn the_store_owes_a_hint_from_committed_rows_only() {
         v1.status.state = WorkState::Queued;
         assert!(store.enqueue(&v1).unwrap());
         assert_eq!(store.task_hint_id(&v1_id).unwrap(), None);
-        assert!(store.task_hint_changes().unwrap().is_empty());
-        // Dropped when the feature is off: nothing waits.
-        let mut late = template.clone();
-        let late_id = uuid::Uuid::new_v4().to_string();
-        late.task.task_id = late_id.clone();
-        late.status.task_id = late_id;
-        late.status.state = WorkState::Queued;
-        assert!(store.enqueue(&late).unwrap());
-        store.drop_task_hints();
         assert!(store.task_hint_changes().unwrap().is_empty());
     });
 }

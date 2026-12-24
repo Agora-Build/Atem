@@ -24,6 +24,9 @@ fn private(path: &Path, text: &str) {
 struct Rig {
     sandbox: Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online from the first `start` (none with no
+    /// device list pinned).
+    station: Option<support::station::Online>,
     runtime: Option<Child>,
     config: String,
     context_hook: bool,
@@ -98,7 +101,8 @@ paths = ["{route}"]
         }
         Self {
             sandbox,
-            astation: FakeAstation::start(),
+            astation: FakeAstation::start_with_relay(),
+            station: None,
             runtime: None,
             config,
             context_hook: false,
@@ -114,6 +118,16 @@ paths = ["{route}"]
     }
 
     fn start(&mut self) {
+        // The host's own Station, before the runtime connects.
+        if let (None, Some(log)) = (&self.station, &self.log) {
+            self.station = Some(support::station::Online::start(
+                &self.astation,
+                &self.sandbox.config(),
+                log,
+                HOST,
+                1,
+            ));
+        }
         private(&self.sandbox.config().join("runtime.toml"), &self.config);
         let output = std::fs::File::create(self.sandbox.dir.path().join("runtime.log")).unwrap();
         let context = self.sandbox.dir.path().join("context");
@@ -229,45 +243,6 @@ paths = ["{route}"]
         output["stdout"].as_str().unwrap().trim().to_string()
     }
 
-    /// A send that asks for a launch (`--launch`); the route is named by its
-    /// instance address, which `--launch` requires.
-    fn send_launch(&self, fake: &Path, n: u32, route: &str, text: &str) -> String {
-        let output = self.agent(
-            fake,
-            n,
-            &[
-                "message",
-                "send",
-                "--to",
-                &self.address(route),
-                "--launch",
-                text,
-            ],
-        );
-        assert_eq!(output["code"], 0, "{output}");
-        output["stdout"].as_str().unwrap().trim().to_string()
-    }
-
-    /// `atem:<atem_id>/<route>`, as `atem message directory` prints it.
-    fn address(&self, route: &str) -> String {
-        let directory = self.request(
-            json!({"op":"message_directory","selector":format!("tag:{route}")}),
-            "message_directory",
-        );
-        format!(
-            "atem:{}/{route}",
-            directory["rows"][0]["atem_id"].as_str().unwrap()
-        )
-    }
-
-    /// How many sessions the runtime lists.
-    fn sessions(&self) -> usize {
-        self.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len()
-    }
-
     fn status(&self, id: &str) -> Value {
         let reply = self.request(
             json!({"op":"message_status","message_id":id}),
@@ -316,53 +291,6 @@ impl Drop for Rig {
             let _ = runtime.wait();
         }
     }
-}
-
-#[test]
-fn an_agent_tags_itself_through_its_own_child() {
-    let rig = Rig::new();
-    let (a, fake) = rig.launch("a", "a-agent");
-    let (b, _) = rig.launch("b", "b-agent");
-    let output = rig.agent(&fake, 1, &["agent", "tag", "add", "self:reviewer"]);
-    assert_eq!(output["code"], 0, "{output}");
-    assert!(output["stdout"].as_str().unwrap().contains(&a));
-    let sessions = rig.request(json!({"op":"list"}), "sessions");
-    let rows = sessions["sessions"].as_array().unwrap();
-    assert_eq!(
-        rows.iter().find(|s| s["id"] == a).unwrap()["self_tags"],
-        json!(["self:reviewer"])
-    );
-    assert!(
-        rows.iter()
-            .find(|s| s["id"] == b)
-            .unwrap()
-            .get("self_tags")
-            .is_none()
-    );
-    let (out, err, ok) = rig.sandbox.atem(&["agent", "list"]);
-    assert!(ok && out.contains("tags: self:reviewer"), "{out}{err}");
-    let forbidden = rig.agent(&fake, 2, &["agent", "tag", "add", "tag:auth"]);
-    assert_ne!(forbidden["code"], 0);
-    assert!(
-        forbidden["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("agent labels are self:")
-    );
-    let (_, err, ok) = rig.sandbox.atem(&["agent", "tag", "list"]);
-    assert!(!ok && err.contains("not inside an Atem session"), "{err}");
-    for n in 0..15 {
-        let tag = format!("self:t{n}");
-        let output = rig.agent(&fake, n + 3, &["agent", "tag", "add", &tag]);
-        assert_eq!(output["code"], 0, "{output}");
-    }
-    let output = rig.agent(&fake, 18, &["agent", "tag", "add", "self:overflow"]);
-    assert_ne!(output["code"], 0);
-    assert!(output["stderr"].as_str().unwrap().contains("at most 16"));
-    assert_eq!(
-        rig.agent(&fake, 19, &["agent", "tag", "remove", "self:reviewer"])["code"],
-        0
-    );
 }
 
 #[test]
@@ -784,12 +712,7 @@ fn a_retry_returns_the_recorded_resolution() {
     let mut rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (_, b) = rig.launch("b", "original");
-    let (_, c) = rig.launch("b", "new-match");
-    assert_eq!(
-        rig.agent(&b, 1, &["agent", "tag", "add", "self:chosen"])["code"],
-        0
-    );
-    let id = rig.send(&a, 1, "self:chosen", "only the original recipient");
+    let id = rig.send(&a, 1, "tag:b", "only the original recipient");
     within("original delivery", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()
@@ -797,10 +720,8 @@ fn a_retry_returns_the_recorded_resolution() {
     });
     let before = rig.status(&id);
     rig.restart();
-    assert_eq!(
-        rig.agent(&c, 1, &["agent", "tag", "add", "self:chosen"])["code"],
-        0
-    );
+    // A session that matches the selector only after the resolution.
+    let (_, c) = rig.launch("b", "new-match");
     let after = rig.status(&id);
     assert_eq!(before["tasks"][0]["task_id"], after["tasks"][0]["task_id"]);
     assert_eq!(after["tasks"].as_array().unwrap().len(), 1);
@@ -2724,275 +2645,6 @@ fn result_context_is_frozen_and_another_session_cannot_reply() {
     );
 }
 
-fn configure_launch(rig: &mut Rig) -> PathBuf {
-    let fake = rig.sandbox.dir.path().join("launched-agent");
-    std::fs::create_dir_all(&fake).unwrap();
-    let env = rig.sandbox.dir.path().join("approved-environment.json");
-    private(&env, &json!({"CLAUDE_CLI_BIN":PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py"),"FAKE_DIR":fake}).to_string());
-    rig.config = rig.config.replace(
-        "labels = [\"tag:c\"]",
-        "labels = [\"tag:c\"]\nlaunch = \"on_message\"",
-    );
-    rig.config = rig.config.replace(
-        "label = \"c\"",
-        &format!(
-            "label = \"c\"\nenv_names = [\"CLAUDE_CLI_BIN\", \"FAKE_DIR\"]\nenv_file = {env:?}"
-        ),
-    );
-    rig.restart();
-    fake
-}
-
-#[test]
-fn a_message_to_an_empty_route_launches_one_agent() {
-    let mut rig = Rig::new();
-    let fake = configure_launch(&mut rig);
-    let (_, a) = rig.launch("a", "sender");
-    let id = rig.send_launch(&a, 1, "c", "start the approved route");
-    within("launched agent prompt", || {
-        std::fs::read_to_string(fake.join("input"))
-            .unwrap_or_default()
-            .contains("start the approved route")
-    });
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    let task = rig.status(&id)["tasks"][0]["task_id"].clone();
-    rig.restart();
-    assert_eq!(rig.status(&id)["tasks"][0]["task_id"], task);
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-    assert_eq!(
-        std::fs::read_to_string(fake.join("events"))
-            .unwrap()
-            .lines()
-            .filter(|s| *s == "started")
-            .count(),
-        1
-    );
-}
-
-#[test]
-fn explicit_launch_uses_the_instance_address_and_keeps_route_consent() {
-    let mut rig = Rig::new();
-    let fake = configure_launch(&mut rig);
-    let (_, a) = rig.launch("a", "sender");
-    let directory = rig.request(
-        json!({"op":"message_directory","selector":"tag:c"}),
-        "message_directory",
-    );
-    let atem_id = directory["rows"][0]["atem_id"].as_str().unwrap();
-    let unapproved = format!("atem:{atem_id}/b");
-    let output = rig.agent(
-        &a,
-        1,
-        &[
-            "message",
-            "send",
-            "--to",
-            &unapproved,
-            "--launch",
-            "explicit flag cannot authorize this route",
-        ],
-    );
-    assert_eq!(output["code"], 0, "{output}");
-    let id = output["stdout"].as_str().unwrap().trim();
-    assert_eq!(rig.status(id)["detail"], "no_match");
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-    let approved = format!("atem:{atem_id}/c");
-    let output = rig.agent(
-        &a,
-        2,
-        &[
-            "message",
-            "send",
-            "--to",
-            &approved,
-            "--launch",
-            "explicit approved launch",
-        ],
-    );
-    assert_eq!(output["code"], 0, "{output}");
-    within("explicit launched prompt", || {
-        std::fs::read_to_string(fake.join("input"))
-            .unwrap_or_default()
-            .contains("explicit approved launch")
-    });
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        2
-    );
-}
-
-/// Spec section 5: a route that allows launching starts nothing for a send
-/// that doesn't ask, however it is addressed; the route has no match.
-#[test]
-fn a_route_that_allows_launch_still_needs_the_flag() {
-    let mut rig = Rig::new();
-    let fake = configure_launch(&mut rig);
-    let (_, a) = rig.launch("a", "sender");
-    let address = rig.address("c");
-    for (n, selector) in [(1, "tag:c"), (2, address.as_str())] {
-        let id = rig.send(&a, n, selector, "no flag, no launch");
-        let status = rig.status(&id);
-        assert_eq!(status["detail"], "no_match", "{selector}: {status}");
-        assert!(status["tasks"].as_array().unwrap().is_empty(), "{status}");
-    }
-    std::thread::sleep(Duration::from_millis(1000));
-    assert_eq!(rig.sessions(), 1);
-    assert!(!fake.join("events").exists(), "nothing was started");
-}
-
-/// designs/agent-workspaces.md §6: a launch on message runs in a
-/// workspace. A route with one `paths` entry launches there (above); one
-/// with several needs the send to name it: without `--workspace`, `--path`
-/// or `--create` the send is refused; with `--path <root>/<path>` (a
-/// workspace the route reaches) the agent starts there; one the route
-/// doesn't reach is refused; `--create` isn't built yet.
-#[test]
-fn a_launch_on_message_runs_in_the_workspace_the_send_names() {
-    let mut rig = Rig::new();
-    rig.config = rig
-        .config
-        .replace("paths = [\"c\"]", "paths = [\"c\", \"e\"]");
-    let fake = configure_launch(&mut rig);
-    let e = rig.sandbox.home.join("e");
-    std::fs::create_dir_all(&e).unwrap();
-    // As the root is configured (canonical: no symlinked component).
-    let e = std::fs::canonicalize(&e).unwrap();
-    let (_, a) = rig.launch("a", "sender");
-    let address = rig.address("c");
-    let send = |n: u32, extra: &[&str], text: &str| {
-        let mut args = vec!["message", "send", "--to", &address, "--launch"];
-        args.extend_from_slice(extra);
-        args.push(text);
-        rig.agent(&a, n, &args)
-    };
-    let refused = send(1, &[], "no workspace named");
-    assert_ne!(refused["code"], 0, "{refused}");
-    assert!(
-        refused["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("--launch needs --workspace, --path or --create"),
-        "{refused}"
-    );
-    let b = std::fs::canonicalize(rig.sandbox.home.join("b")).unwrap();
-    let elsewhere = send(
-        2,
-        &["--path", b.to_str().unwrap()],
-        "a workspace c doesn't reach",
-    );
-    assert_ne!(elsewhere["code"], 0, "{elsewhere}");
-    assert!(
-        elsewhere["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("not a workspace route `c` reaches"),
-        "{elsewhere}"
-    );
-    let create = send(3, &["--create"], "a new workspace");
-    assert_ne!(create["code"], 0, "{create}");
-    assert!(
-        create["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("--create isn't available for a launch on message yet"),
-        "{create}"
-    );
-    assert_eq!(rig.sessions(), 1, "nothing launched");
-    let named = send(
-        4,
-        &["--path", e.to_str().unwrap()],
-        "in the named workspace",
-    );
-    assert_eq!(named["code"], 0, "{named}");
-    within("the launched agent's prompt", || {
-        std::fs::read_to_string(fake.join("input"))
-            .unwrap_or_default()
-            .contains("in the named workspace")
-    });
-    let sessions = rig.request(json!({"op":"list"}), "sessions")["sessions"].clone();
-    assert!(
-        sessions
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["cwd"].as_str() == e.to_str()),
-        "{sessions}"
-    );
-}
-
-/// Two senders ask for the same empty route at the same moment: one
-/// session starts and both tasks go to it.
-#[test]
-fn sends_in_quick_succession_share_one_launch() {
-    let mut rig = Rig::new();
-    let fake = configure_launch(&mut rig);
-    let (_, a) = rig.launch("a", "first-sender");
-    let (_, b) = rig.launch("b", "second-sender");
-    let address = rig.address("c");
-    let send = |agent: &Path, text: &str| {
-        rig.agent_begin(
-            env!("CARGO_BIN_EXE_atem"),
-            agent,
-            1,
-            &["message", "send", "--to", &address, "--launch", text],
-        );
-    };
-    send(&a, "first shared launch");
-    send(&b, "second shared launch");
-    let ids: Vec<String> = [&a, &b]
-        .iter()
-        .map(|agent| {
-            let output = rig.agent_end(agent, 1);
-            assert_eq!(output["code"], 0, "{output}");
-            output["stdout"].as_str().unwrap().trim().to_string()
-        })
-        .collect();
-    // Tasks of one session go in order: the second waits for the first turn.
-    let input = || std::fs::read_to_string(fake.join("input")).unwrap_or_default();
-    within("the first prompt in the launched agent", || {
-        input().contains("shared launch")
-    });
-    std::fs::write(fake.join("complete"), "").unwrap();
-    within("both prompts in the one launched agent", || {
-        input().contains("first shared launch") && input().contains("second shared launch")
-    });
-    assert_eq!(rig.sessions(), 3);
-    assert_eq!(
-        std::fs::read_to_string(fake.join("events"))
-            .unwrap()
-            .lines()
-            .filter(|s| *s == "started")
-            .count(),
-        1
-    );
-    let sessions: Vec<_> = ids
-        .iter()
-        .map(|id| rig.status(id)["tasks"][0]["session_id"].clone())
-        .collect();
-    assert_eq!(sessions[0], sessions[1], "{sessions:?}");
-}
-
 /// Stage 1 launches no Codex session (Codex is not ready until a first
 /// prompt is typed, so a launched one never would be), and a route that
 /// asks for it is refused at load; a Codex session that already runs and is
@@ -3100,84 +2752,6 @@ fn runtime_check_refuses_launch_on_message_for_codex() {
             .contains("route `c`: launch on message supports Claude Code profiles only for now"),
         "{out}{err}"
     );
-}
-
-#[test]
-fn launch_stays_off_by_default() {
-    let rig = Rig::new();
-    let (_, a) = rig.launch("a", "sender");
-    let id = rig.send(&a, 1, "tag:c", "no owner launch consent");
-    let status = rig.status(&id);
-    assert_eq!(status["detail"], "no_match");
-    assert!(status["tasks"].as_array().unwrap().is_empty());
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-/// A launch that can't start (here its profile's environment file names a
-/// variable the profile doesn't approve) fails its task; nothing starts.
-#[test]
-fn a_failed_launch_fails_its_task() {
-    let mut rig = Rig::new();
-    let _ = configure_launch(&mut rig);
-    private(
-        &rig.sandbox.dir.path().join("approved-environment.json"),
-        &json!({"UNAPPROVED": "value"}).to_string(),
-    );
-    let (_, a) = rig.launch("a", "sender");
-    let id = rig.send_launch(&a, 1, "c", "an unapproved environment");
-    within("failed launch task", || {
-        rig.status(&id)["tasks"][0]["state"] == "failed"
-    });
-    assert!(
-        rig.status(&id)["tasks"][0]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("launch")
-    );
-    assert_eq!(
-        rig.request(json!({"op":"list"}), "sessions")["sessions"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
-}
-
-/// A launch whose workspace goes while it waits for its spawn (held there,
-/// `hold_launches`): the spawn's check finds the directory gone, the
-/// launch fails and so does its task; nothing starts.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
-)]
-fn a_launch_whose_workspace_went_before_its_spawn_fails_its_task() {
-    let mut rig = Rig::unstarted();
-    let faults = rig.sandbox.dir.path().join("faults");
-    std::fs::create_dir_all(&faults).unwrap();
-    rig.faults = Some(faults.clone());
-    rig.start();
-    let _ = configure_launch(&mut rig);
-    std::fs::write(faults.join("hold_launches"), "").unwrap();
-    let (_, a) = rig.launch("a", "sender");
-    let id = rig.send_launch(&a, 1, "c", "a workspace that goes");
-    within("the task waiting for its launch", || {
-        rig.status(&id)["tasks"][0]["state"] == "blocked"
-    });
-    std::fs::remove_dir_all(rig.sandbox.home.join("c")).unwrap();
-    std::fs::remove_file(faults.join("hold_launches")).unwrap();
-    within("failed launch task", || {
-        rig.status(&id)["tasks"][0]["state"] == "failed"
-    });
-    let detail = rig.status(&id)["tasks"][0]["detail"].clone();
-    assert!(detail.as_str().unwrap().contains("launch"), "{detail}");
-    assert_eq!(rig.sessions(), 1, "only the sender");
 }
 
 /// A local task queued behind a busy agent, then `runtime.toml` changed by
@@ -3379,7 +2953,7 @@ fn switching_send_off_refuses_new_sends_only() {
 #[test]
 fn agent_commands_never_replace_the_runtime_of_another_build() {
     let rig = Rig::new();
-    let (a, fake) = rig.launch("a", "caller");
+    let (_, fake) = rig.launch("a", "caller");
     let (_, other_fake) = rig.launch("b", "other");
     let runtime = rig.sandbox.runtime_pid().unwrap();
     // A copy has another mtime: another build as far as the runtime can tell.
@@ -3388,12 +2962,10 @@ fn agent_commands_never_replace_the_runtime_of_another_build() {
     let other = dir.join("atem");
     std::fs::copy(env!("CARGO_BIN_EXE_atem"), &other).unwrap();
     let other = other.to_str().unwrap();
-    let commands: [&[&str]; 5] = [
-        &["agent", "tag", "add", "self:reviewer"],
+    let commands: [&[&str]; 3] = [
         &["message", "directory"],
         &["message", "send", "--to", "tag:b", "from another build"],
         &["message", "status"],
-        &["agent", "tag", "list"],
     ];
     for (n, args) in commands.into_iter().enumerate() {
         let output = rig.agent_with(other, &fake, n as u32 + 1, args);
@@ -3407,14 +2979,6 @@ fn agent_commands_never_replace_the_runtime_of_another_build() {
             .unwrap_or_default()
             .contains("from another build")
     });
-    let sessions = rig.request(json!({"op":"list"}), "sessions");
-    assert!(
-        sessions["sessions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["id"] == a && s["self_tags"] == json!(["self:reviewer"]))
-    );
     assert_eq!(rig.sandbox.runtime_pid(), Some(runtime));
 }
 
@@ -3426,7 +2990,6 @@ fn agent_commands_start_no_runtime() {
         &["message", "directory"][..],
         &["message", "status"],
         &["message", "send", "--to", "tag:b", "nobody listens"],
-        &["agent", "tag", "list"],
     ] {
         let (out, err, ok) = rig.sandbox.atem(args);
         assert!(!ok, "{args:?}: {out}{err}");

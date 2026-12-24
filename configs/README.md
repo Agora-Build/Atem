@@ -44,23 +44,18 @@ atem message send --to tag:backend "Review the API contract"
 atem message status MESSAGE_ID
 atem message reply --task TASK_ID "Contract verified"
 atem message complete TASK_ID
-atem agent tag add self:reviewer
 ```
 
 The defaults are 30 sends per session per hour, 8 messages per workflow (a
 message counts once however many agents it reaches; results count against
-nothing), a 30-minute status-report timeout, `launch = "off"`,
-`results = false`, and `auto_report = "status"`. Set `results = true` on the
-originating route to queue replies back into its agent. Set
-`launch = "on_message"` on a receiving route (a Claude Code profile only) so
-that `atem message send --launch --to atem:<atem_id>/<route_id>` starts its
-approved profile when no matching session exists. `local` belongs only in route
-principals; profile principals continue to control remote launch.
+nothing), a 30-minute status-report timeout, `results = false`, and
+`auto_report = "status"`. Set `results = true` on the originating route to
+queue replies back into its agent. `local` belongs only in route principals;
+profile principals continue to control remote launch.
 
 `--memory ID` and `--vault ID[:ENTRY]@VERSION` publish or verify the exact
 context before delivery. A bare vault ID/version is accepted only when it
 identifies one entry; include `:ENTRY` when ambiguous (`atem message reply`
 always needs it). These commands reach agents in the same runtime, and agents
-on other Atem hosts of the account only as host senders: a release opt-in,
-default off, `[host_senders] enabled = true` in `runtime.toml` on both hosts
+on other Atem hosts of the account, once both hosts are paired with hosting on
 ([agent hosting](../designs/agent-hosting.md) section 2).

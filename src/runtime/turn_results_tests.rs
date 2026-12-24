@@ -51,9 +51,9 @@ async fn tr_v1_task(rig: &mut LocalRig, prompt: &str) -> String {
 }
 
 /// The phone's v1 `work_enqueue` task (the device list pinned with the
-/// phone and its route `rm`, `host.delegated` off), its prompt submitted
-/// on the phone's attachment as [`tr_v1_task`] does: its id and the
-/// phone's authority, as its channel resolves it (what its requests carry).
+/// phone and its route `rm`), its prompt submitted on the phone's attachment
+/// as [`tr_v1_task`] does: its id and the phone's authority, as its channel
+/// resolves it (what its requests carry).
 async fn tr_v1_phone_task(rig: &mut LocalRig, root: &Path, prompt: &str) -> (String, Authority) {
     let (_, phone) = pin_phone(rig, root);
     let att = uuid::Uuid::new_v4().to_string();

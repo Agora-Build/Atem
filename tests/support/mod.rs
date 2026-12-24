@@ -184,6 +184,8 @@ impl Sandbox {
             ("XDG_RUNTIME_DIR".into(), self.run.display().to_string()),
             ("PATH".into(), "/usr/bin:/bin".into()),
             ("TERM".into(), "xterm-256color".into()),
+            // Nothing installs or calls a real service (src/service.rs).
+            ("ATEM_SERVICE".into(), "off".into()),
             ("ASTATION_WS".into(), "ws://127.0.0.1:1/ws".into()),
             ("ASTATION_RELAY_URL".into(), "http://127.0.0.1:1".into()),
         ]

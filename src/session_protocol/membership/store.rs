@@ -350,16 +350,15 @@ impl Store {
 
     /// Whether the step fails now (an injected fault, else the debug hook).
     fn fails(&mut self, file: DlFile, step: Step) -> bool {
-        if self.injected.is_none()
-            && let Some(marker) = crate::runtime::test_hooks::membership_fault()
-        {
-            self.injected = Injected::parse(&marker);
-        }
-        if self.injected == Some(Injected { file, step }) {
+        let this = Some(Injected { file, step });
+        if self.injected == this {
             self.injected = None;
             return true;
         }
-        false
+        self.injected.is_none()
+            && crate::runtime::test_hooks::membership_fault(|marker| {
+                Injected::parse(marker) == this
+            })
     }
 
     fn failure(file: DlFile, step: Step, message: impl Into<String>) -> WriteError {

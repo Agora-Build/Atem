@@ -38,9 +38,9 @@
 //!   `outcome_unknown` (§3), the restart can't tell it never reached the
 //!   launcher.
 //!
-//! Only a delegated sender's (`host.delegated` on, the sender classified
-//! delegated, Decision 13): every other launch, local ones included, keeps
-//! its guard and hosting §5's rules, unchanged.
+//! Only a delegated sender's (the sender classified delegated, Decision 13):
+//! every other launch, local ones included, keeps its guard and hosting §5's
+//! rules, unchanged.
 use super::*;
 use crate::runtime::adopt::{NotSpawned, PreSpawn, PreSpawnCheck, SpawnGuard};
 use crate::runtime::delegated::start::{LaunchVerdict, StartLaunch, StartView, launch_check};
@@ -121,10 +121,6 @@ impl HostBridge {
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
-        // With the hook off nobody is delegated: every launch is v1's.
-        if !self.features.delegated {
-            return Ok(None);
-        }
         // A launch has no route: the profile stands for it, and its
         // `projects` entries are matched against its workspace's project
         // (kept hashed by `resolve_workspace`).
@@ -140,23 +136,17 @@ impl HostBridge {
             workspace: workspace.clone(),
             expires_at,
         };
-        let (guard, check) = self.delegated_spawn(&launch, None, permit);
+        let (guard, check) = self.delegated_spawn(&launch, permit);
         Ok(Some((launch, guard, check)))
     }
 
     /// The guard and the check at the spawn boundary of a delegated
     /// sender's `launch` (its permit `permit`): the guard fences it after
     /// the spawn, as every launch's, its expiry on the delegated clock; the
-    /// check runs [`launch_check`] against the start view first. A host
-    /// sender's launch on message has them too (`admit_pass.rs`), with its
-    /// request id (`host_launch`; ruling R51, a spawn is a start): a device-list
-    /// entry that stopped it fails the check (`StartView::launch_stopped`),
-    /// and a check that lets it go says so under the view's lock
-    /// (`StartView::launch_went`), so no entry after that reaches it.
+    /// check runs [`launch_check`] against the start view first.
     pub(super) fn delegated_spawn(
         &self,
         launch: &StartLaunch,
-        host_launch: Option<&str>,
         permit: &Arc<AtomicBool>,
     ) -> (SpawnGuard, PreSpawnCheck) {
         let (profile, expires_at) = (&launch.profile, launch.expires_at);
@@ -171,7 +161,7 @@ impl HostBridge {
         // guard, its expiry on the delegated clock.
         let guard: SpawnGuard = Arc::new(move || {
             flag.load(Ordering::SeqCst)
-                && crate::runtime::workspace_launch::still_approved(&dir, &approved, None, &at)
+                && crate::runtime::workspace_launch::still_approved(&dir, &approved, &at)
                 && view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -184,7 +174,6 @@ impl HostBridge {
             self.start_view.clone(),
             launch.clone(),
         );
-        let host_launch = host_launch.map(str::to_owned);
         let check: PreSpawnCheck = Arc::new(move || {
             // Hosting §5's fences first: a receipt-database fault, hosting
             // switched off or a halted journal (the pass's, `permit`), the
@@ -201,17 +190,9 @@ impl HostBridge {
                 return PreSpawn::Fence;
             }
             let verdict = {
-                let mut view = view
+                let view = view
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                // Stopped by a device-list entry before its spawn (ruling
-                // R51): its record says `failed` already; nothing spawns.
-                if let Some(detail) = host_launch
-                    .as_deref()
-                    .and_then(|id| view.launch_stopped(id))
-                {
-                    return PreSpawn::Fail(detail);
-                }
                 if view.halted && list_usable(&view) {
                     return PreSpawn::Fence;
                 }
@@ -220,11 +201,7 @@ impl HostBridge {
                 let Some(now_d) = view.now_d_ms else {
                     return PreSpawn::Wait;
                 };
-                let verdict = launch_check(&view, &start, now_d);
-                if let (LaunchVerdict::Go, Some(id)) = (verdict, &host_launch) {
-                    view.launch_went(id);
-                }
-                verdict
+                launch_check(&view, &start, now_d)
             };
             match verdict {
                 LaunchVerdict::Wait(_) => PreSpawn::Wait,
@@ -342,8 +319,6 @@ impl HostBridge {
         result: std::result::Result<(), &anyhow::Error>,
         no_start: bool,
     ) {
-        // Out of the launcher's hands: its spawn check's marks go.
-        self.start_view().forget_launch(request_id);
         match result {
             Ok(()) => self.remote_launched(request_id, LaunchState::Started),
             Err(error) => match error.downcast_ref::<NotSpawned>() {
@@ -377,23 +352,11 @@ impl HostBridge {
 
     /// A delegated launch failed before its spawn, nothing started
     /// (`detail`, §11.6): its record is `failed` (written before anything
-    /// says so), and the reason logged. It has no local task, so it never
-    /// goes into `work.refused`, whose eviction would wipe a local task's
-    /// reason (PR 8 review, T28 m4).
+    /// says so), and the reason logged.
     pub(super) fn launch_failed_before_spawn(&mut self, request_id: &str, detail: &'static str) {
         // Gone: fenced when the host's identity changed.
-        let Some(pending) = self.work.pending.get(request_id) else {
+        if !self.work.pending.contains_key(request_id) {
             return;
-        };
-        // A host sender's launch on message has tasks waiting for it: they
-        // fail with this reason (review L5), kept before the launch says
-        // `failed`.
-        if pending.principal.starts_with("host:")
-            && let Some(store) = self.work.store.as_ref()
-            && crate::runtime::delegated::admit::launch_failed(&store.db, request_id, detail)
-                .is_err()
-        {
-            self.work_fail();
         }
         self.remote_launched_with(request_id, LaunchState::Failed, Some(detail));
         if self.work.error {

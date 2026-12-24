@@ -76,8 +76,6 @@ mod agent_auth_bridge;
 pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 #[path = "collab_bridge.rs"]
 mod collab_bridge;
-#[path = "collab_launch_bridge.rs"]
-mod collab_launch_bridge;
 #[path = "custody/pass.rs"]
 mod custody_pass;
 #[path = "custody/unlock_pass.rs"]
@@ -252,7 +250,6 @@ struct PendingLaunch {
     workspace: ResolvedWorkspace,
     expires_at: u64,
     permit: Arc<AtomicBool>,
-    local_route: Option<crate::runtime::host_work::Route>,
     /// A delegated sender's launch: checked at the spawn boundary, never
     /// fenced by its sender's authority (`delegated_launches`).
     delegated: Option<delegated_launches::DelegatedLaunch>,
@@ -325,10 +322,10 @@ pub(super) struct State {
     workspaces: Option<crate::runtime::workspaces::WorkspaceDb>,
     /// Why they last couldn't be opened, as `runtime.log` said.
     workspaces_error: Option<String>,
-    /// On a custody-only host (#234, agent hosting off): why the host-work
-    /// store, which keeps the delegated clock, last couldn't be opened, as
-    /// `runtime.log` said (once per reason), and when it is tried again
-    /// ([`CUSTODY_STORE_RETRY`]). For the rotation driver's status (row 9).
+    /// With agent hosting off: why the host-work store last couldn't be
+    /// opened, and when it is tried again ([`CUSTODY_STORE_RETRY`]). Where
+    /// unlock custody runs (#234), whose delegated clock the store keeps,
+    /// `runtime.log` said it, once per reason.
     custody_store: Option<(String, Instant)>,
     /// Each session's workspace as recorded (by id): its root as
     /// configured and its path under it, what routes match on
@@ -394,25 +391,19 @@ pub(super) struct State {
     /// full check, and every task active since): their control states are
     /// kept (`SessionHost::keep_principals`).
     named: HashSet<String>,
-    /// Why the runtime refused to start a launch it was handed (the
-    /// live-session limit, a restart): the detail of its local tasks.
-    refused: HashMap<String, String>,
     /// The sign-ins launches wait on (designs/agent-auth.md §4).
     sign_ins: agent_auth_bridge::SignIns,
     /// What resolves a `credentials` launch's credential and its
     /// session's refreshes (`cred_launch`; tests set their own).
     pub(super) creds: crate::runtime::cred_launch::Resolver,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
-    /// `clock` table holds its record: built with the control feeds on
-    /// (`HostFeatures::controls`: opted in, or controls only), or while the
-    /// store holds a delegated task (step 4's Decision 10, ruling T18a).
-    /// `None` otherwise, as on main; then, as with a damaged record,
-    /// delegated work waits.
+    /// `clock` table holds its record: built once the store is open. While it
+    /// is `None`, as with a damaged record, delegated work waits.
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
-    /// The store was asked whether it holds a delegated task
-    /// (`ensure_clock`).
+    /// The store was asked whether it holds an open delegated task
+    /// (`ensure_clock`, no device list pinned).
     clock_checked: bool,
     /// When the next reading of `D` is due outside the scheduling pass
     /// (`take_reading`).
@@ -443,8 +434,7 @@ pub(super) struct State {
     /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
     /// while it is unknown).
     applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
-    /// Host senders' mailbox's pass state (with `host.senders` on), and
-    /// the native mailbox's (with `host.native_mail` on;
+    /// Host senders' mailbox's pass state, and the native mailbox's (
     /// designs/offline-tasks.md §3.2): the identity whose store has its
     /// tables, when its waiting objects were judged again and its records
     /// pruned (`delegated/mail_pass.rs`).
@@ -510,8 +500,9 @@ pub(super) struct State {
     /// `workspace_list` or `workspace_browse` answered `busy`), by op and
     /// reason, and when runtime.log last said so (`answer_unsent`).
     routes_unlisted: HashMap<String, Instant>,
-    /// Whether this host keeps a control state (ruling T35d, A), read once
-    /// when the store opens (`read_kept`; none: not read yet).
+    /// Whether this host keeps a control state (ruling T35d, A), read when
+    /// the store opens and again when a device list is pinned on a store
+    /// that kept none (`read_kept`; none: not read yet).
     kept: Option<KeptControls>,
     /// The run's control-alert tally the feed stores count into (it
     /// outlives a store loaded again: ruling T33c, N3).
@@ -555,7 +546,7 @@ pub(super) struct State {
 /// apply only where it does, for this host's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum KeptControls {
-    /// No store, or one without control tables: services as on main.
+    /// No store, or one without control tables.
     None,
     /// A store with control tables, bound to this identity.
     Of(HostTarget),
@@ -617,11 +608,9 @@ impl State {
             recheck_tasks: true,
             recheck_grants: true,
             named: HashSet::new(),
-            refused: HashMap::new(),
             sign_ins: Default::default(),
             creds: crate::runtime::cred_launch::host_resolver(),
-            // Constructed once the store is open (`ensure_clock`): with the
-            // control feeds on, or while the store holds a delegated task.
+            // Constructed once the store is open (`ensure_clock`).
             clock: None,
             clock_due: Instant::now(),
             clock_checked: false,
@@ -716,8 +705,8 @@ impl HostBridge {
         self.work.config.enabled && !self.work.error
     }
 
-    /// The launches to start now. A launch that has not started, local or
-    /// remote, waits out a `runtime.toml` that doesn't load and starts when
+    /// The launches to start now. A launch that has not started waits out a
+    /// `runtime.toml` that doesn't load and starts when
     /// it loads again (spec section 9); hosting switched off (`enabled =
     /// false`, a deliberate stop) and a receipt database fault, which lasts
     /// until a restart (`work_fail`), fence it instead. Fences are evaluated
@@ -800,9 +789,7 @@ impl HostBridge {
                 let guard: super::super::adopt::SpawnGuard = Arc::new(move || {
                     flag.load(Ordering::SeqCst)
                         && host_now().wall_ms < deadline
-                        && crate::runtime::workspace_launch::still_approved(
-                            &dir, &approved, None, &at,
-                        )
+                        && crate::runtime::workspace_launch::still_approved(&dir, &approved, &at)
                 });
                 (guard, None, None)
             }
@@ -832,7 +819,6 @@ impl HostBridge {
                 workspace: ws,
                 expires_at: order.expires_at,
                 permit,
-                local_route: None,
                 delegated: delegated.map(|d| Self::delegated_pending(d, &launch)),
                 signing_in: false,
             },
@@ -841,16 +827,8 @@ impl HostBridge {
     }
 
     /// The runtime refused to start launch `request_id` (`why`: the
-    /// live-session limit, a restart): it failed, nothing was started, and
-    /// its local tasks say why.
+    /// live-session limit, a restart): it failed, nothing was started.
     pub fn launch_refused(&mut self, request_id: &str, why: String) {
-        if self.work.refused.len() >= 256 {
-            self.work.refused.clear();
-        }
-        self.work
-            .refused
-            .insert(request_id.to_string(), why.clone());
-        self.start_view().forget_launch(request_id);
         self.remote_launched_with(request_id, LaunchState::Failed, Some(&why));
     }
 
@@ -937,9 +915,7 @@ impl HostBridge {
                     );
                 }
                 // What the start check reads, as it loaded (Decision 16).
-                if self.features.controls {
-                    self.start_view().config = config.clone();
-                }
+                self.start_view().config = config.clone();
                 config
             }
             Err(error) => {
@@ -960,20 +936,21 @@ impl HostBridge {
             self.work.spots.clear();
         }
         self.work.config = config;
-        // With the control feeds on, a store that exists opens whatever
-        // hosting's state, so a control state it keeps loads with hosting
-        // off too (ruling T35d, A); with unlock custody's plumbing running
-        // (#234), the store opens (made if need be) whatever hosting's
-        // state, for the delegated clock `D` it keeps (`ensure_clock`);
-        // otherwise only with hosting on, as on main.
+        // A store that exists opens whatever hosting's state, so a control
+        // state it keeps loads with hosting off too (ruling T35d, A); on a
+        // host with a pinned list the store opens (made if need be) whatever
+        // hosting's state, for the delegated clock `D` it keeps
+        // (`ensure_clock`).
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
-        let wanted =
-            self.work.config.enabled || (self.features.controls && exists) || self.custody_runs();
-        // Wanted for custody alone: a store that couldn't be opened is
-        // tried again only after a minute (row 7's review, M3).
-        let custody_only = !self.work.config.enabled && (!self.features.controls || !exists);
-        let held_back = custody_only
+        let wanted = self.work.config.enabled || exists || self.custody_runs();
+        // Hosting off: a store that couldn't be opened is tried again only
+        // after a minute (row 7's review, M3), so a store another process
+        // holds locked never stalls every pass. runtime.log says it only
+        // where unlock custody waits for the store.
+        let hosting_off = !self.work.config.enabled;
+        let custody_only = hosting_off && self.custody_runs();
+        let held_back = hosting_off
             && self
                 .work
                 .custody_store
@@ -982,18 +959,11 @@ impl HostBridge {
         if wanted && !held_back && self.work.store.is_none() && !self.work.error {
             match Store::open(&state) {
                 Ok(store) => {
-                    if self.work.custody_store.take().is_some() {
+                    if self.work.custody_store.take().is_some() && self.custody_runs() {
                         eprintln!(
                             "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
                         );
                     }
-                    // An opted-in host's store keeps a control state from
-                    // its open, never read if fresh (ruling T35d, B): this
-                    // pass's `hello`s come before its first load. Only an
-                    // opted-in host (`host.delegated`) makes control tables
-                    // here: without it a store keeps only what it has.
-                    let prepared = !(self.features.delegated && self.work.config.enabled)
-                        || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
@@ -1001,27 +971,26 @@ impl HostBridge {
                     self.work.native_admit_failures.clear();
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
-                    self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
-                    if self.features.controls {
-                        self.read_kept();
-                    }
+                    self.work.kept = None;
+                    self.read_kept();
                 }
                 Err(error) => {
-                    if self.features.controls && exists {
+                    if exists {
                         self.work.kept = Some(KeptControls::Unreadable);
                     }
                     if self.work.config.enabled {
                         self.work_fail();
-                    } else if custody_only {
-                        // Said once per reason, then tried again after a
-                        // minute: the delegated clock custody dates its
-                        // copies on waits for it.
+                    } else {
+                        // Tried again after a minute. Where custody runs,
+                        // said once per reason: the delegated clock custody
+                        // dates its copies on waits for the store.
                         let why = format!("{error:#}");
-                        if self
-                            .work
-                            .custody_store
-                            .as_ref()
-                            .is_none_or(|(said, _)| *said != why)
+                        if custody_only
+                            && self
+                                .work
+                                .custody_store
+                                .as_ref()
+                                .is_none_or(|(said, _)| *said != why)
                         {
                             eprintln!(
                                 "atem runtime: unlock custody: the host-work store ({}) can't be opened ({why}); the delegated clock waits for it, tried again every minute",
@@ -1033,11 +1002,6 @@ impl HostBridge {
                 }
             }
         }
-        self.r9
-            .set_delegated_features(self.features.delegated, self.features.alerts);
-        self.r9.set_senders_feature(self.features.senders);
-        self.r9.set_native_mail_feature(self.features.native_mail);
-        self.r9.set_station_feature(self.features.controls);
         self.r9
             .enable_host_work(self.hosting_enabled() && self.work.store.is_some());
     }
@@ -1060,8 +1024,8 @@ impl HostBridge {
     }
 
     /// Who `principal` is to this host's tasks (Decision 13): delegated
-    /// only on an open list ([`HostBridge::open_list`]) with
-    /// `host.delegated` on; a service only while the control feeds cover
+    /// only on an open list ([`HostBridge::open_list`]);
+    /// a service only while the control feeds cover
     /// it (their committed state). While the feeds aren't loaded or don't
     /// read, a service in effect on the list is `Unchecked` (its requests
     /// `busy`, never v1: ruling T32b); natives, browser grants and `local`
@@ -1078,18 +1042,17 @@ impl HostBridge {
         // Tests: a control view covering a service, in place of the feeds.
         #[cfg(test)]
         if let Some(controls) = &self.work.controls {
-            return classify(principal, list, controls.as_ref(), self.features);
+            return classify(principal, list, controls.as_ref());
         }
-        if self.features.controls
-            && self.controls_unchecked()
+        if self.controls_unchecked()
             && crate::runtime::delegated::active_service(principal, list).is_some()
         {
             return SenderClass::Unchecked;
         }
         if let Feeds::Loaded(feeds) = &self.work.feeds {
-            return classify(principal, list, feeds.as_ref(), self.features);
+            return classify(principal, list, feeds.as_ref());
         }
-        classify(principal, list, &NoFeeds, self.features)
+        classify(principal, list, &NoFeeds)
     }
 
     /// The host's control state can't be checked for services (ruling
@@ -1099,7 +1062,7 @@ impl HostBridge {
     /// the committed standings may be stale: damage loosens nothing)
     /// (tests: and no control view stands in for them). A service's
     /// revocation, hold and coverage are unknown then. A host that keeps
-    /// none refuses nothing for it: services as on main.
+    /// none refuses nothing for it.
     pub(super) fn controls_unchecked(&self) -> bool {
         if self.controls_stood_in() || !self.keeps_controls() {
             return false;
@@ -1120,8 +1083,8 @@ impl HostBridge {
 
     /// Whether this host keeps a control state (ruling T35d, A): a store
     /// with control tables, or a store that can't be read (fail closed). As
-    /// read when the store opened (`read_kept`), a load and a new identity's
-    /// store. A store bound to another identity counts at every hosting
+    /// read when the store opened (`read_kept`), a pin that came later, a
+    /// load and a new identity's store. A store bound to another identity counts at every hosting
     /// state (ruling T35e, revoke is final): this identity never read its
     /// feed, so its services wait for this identity's store and its first
     /// complete read ([`HostBridge::kept_elsewhere`]).
@@ -1145,14 +1108,24 @@ impl HostBridge {
 
     /// Whether the open store keeps a control state, and whose, read once
     /// (ruling T35d, A): nothing while it's read already or there is no
-    /// store.
+    /// store. With hosting on and a device list pinned, a store with none
+    /// gets one first, never read (ruling T35d, B): from its open, or from
+    /// the pin when that comes later, always before a service's `hello`
+    /// under the list ([`HostBridge::sync_services`]).
     pub(super) fn read_kept(&mut self) {
-        if self.work.kept.is_some() {
-            return;
+        let make = self.work.config.enabled && self.list_pinned();
+        match self.work.kept {
+            None => {}
+            Some(KeptControls::None) if make => {}
+            Some(_) => return,
         }
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
+        if make && FeedStore::prepare(store).is_err() {
+            self.work.kept = Some(KeptControls::Unreadable);
+            return;
+        }
         let kept = match (FeedStore::kept_in(store), store.bound()) {
             (Ok(true), Ok(Some(identity))) => KeptControls::Of(identity),
             // Not bound yet: bound to this identity at its first use.
@@ -1175,8 +1148,7 @@ impl HostBridge {
         false
     }
 
-    /// The host's control feeds (design I.5.5; Task 21 review m8), where
-    /// the store may hold delegated tasks ([`HostBridge::may_hold_delegated`]):
+    /// The host's control feeds (design I.5.5; Task 21 review m8):
     /// loaded from the bound store for the pinned device list before the
     /// start's recovery and any dispatch, their standings published into
     /// the start view then and at each commit (Decision 16); their own
@@ -1185,9 +1157,6 @@ impl HostBridge {
     /// delegated task starts (fail closed) until a start reads it. A new
     /// host identity moves the store aside, and the next store loads empty.
     fn ensure_feeds(&mut self) {
-        if !self.may_hold_delegated() {
-            return;
-        }
         let own = self
             .station
             .as_ref()
@@ -1201,30 +1170,12 @@ impl HostBridge {
             Feeds::Damaged => return,
             Feeds::Unloaded => {}
         }
-        // A load makes the control tables if missing; only an opted-in host
-        // (`host.delegated`), or a new identity's store replacing one that
-        // kept a control state (`work_store_ready`), makes them. Without
-        // the opt-in a store loads only once it has them: one without a
-        // control state never gets one here.
-        if !self.features.delegated {
-            self.read_kept();
-            if !matches!(self.work.kept, Some(KeptControls::Of(_))) {
-                return;
-            }
-        }
         let (Some(store), Some(m)) = (self.work.store.as_ref(), self.membership.as_ref()) else {
             return;
         };
-        // With the control feeds on, the results owed the Station too (Task
-        // 36): its table only then (off = main).
-        let acks = self.features.controls;
-        let loaded = FeedStore::load(store, m.membership()).and_then(|feeds| {
-            if acks {
-                feeds.with_acks(store)
-            } else {
-                Ok(feeds)
-            }
-        });
+        // The results owed the Station too (Task 36).
+        let loaded =
+            FeedStore::load(store, m.membership()).and_then(|feeds| feeds.with_acks(store));
         let stood_in = self.controls_stood_in();
         match loaded {
             Ok(mut feeds) => {
@@ -1553,22 +1504,6 @@ impl HostBridge {
                         && self.collab_origin_live(&grant.origin, sessions)
                 })
             })
-            && self.remote_delivery_allowed(record)
-    }
-
-    /// Another host's reply is delivered only with host senders on, where
-    /// its sender's standing and return grant are checked each pass
-    /// (`remote_deliveries`); with the hook turned off it waits (review
-    /// L4). Any other task: allowed.
-    fn remote_delivery_allowed(&self, record: &WorkRecord) -> bool {
-        if self.senders_on() || record.principal != "local" {
-            return true;
-        }
-        let Some(store) = self.work.store.as_ref() else {
-            return true;
-        };
-        crate::runtime::delegated::results_back::delivery_of(&store.db, &record.task.task_id)
-            .is_ok_and(|delivers| delivers.is_none())
     }
 
     fn work_route_allowed(&self, record: &WorkRecord, a: &Sender) -> bool {
@@ -1954,43 +1889,35 @@ impl HostBridge {
     }
 
     /// The delegated clock, built once the store is open (host-work-v1
-    /// §11.6): with the control feeds on (`host.delegated`, or an
-    /// opted-out host's controls-only mode: their acknowledgments and the
-    /// Station's time run on it), whenever unlock custody's plumbing runs
-    /// (#234: a copy's `created_at` and the 24 h keep-alive are readings of
-    /// `D`; e2e-encryption.md "A rotation", "Build change", the custody
-    /// plan's row 7(b)), or while the store holds a delegated task whatever
-    /// the opt-in says now (step 4's Decision 10, ruling T18a: such a task
-    /// still expires at its deadline on it). The store is asked once (an
-    /// open-record index read); a store that can't answer gets one. Once
-    /// built, it stays for the run.
+    /// §11.6): the delegated tasks' deadlines, the control feeds'
+    /// acknowledgments and the Station's time run on it, and unlock
+    /// custody's copies (#234: `created_at` and the 24 h keep-alive are
+    /// readings of `D`). Only on a host with a pinned device list, or whose
+    /// store holds an open delegated task (which still expires on it; a
+    /// store that can't say gets one). Once built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
         }
-        let custody = self.custody_runs();
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
-        let wanted = if self.features.controls || custody {
-            true
-        } else if self.work.clock_checked {
-            false
-        } else {
-            self.work.clock_checked = true;
-            store.has_delegated().unwrap_or(true)
-        };
-        if wanted {
-            self.work.clock = Some(HostClock::load(store));
-            self.work.clock_due = Instant::now();
+        // Asked once: only a host with a list admits a delegated task.
+        if !self.list_pinned()
+            && (std::mem::replace(&mut self.work.clock_checked, true)
+                || !store.has_delegated().unwrap_or(true))
+        {
+            return;
         }
+        self.work.clock = Some(HostClock::load(store));
+        self.work.clock_due = Instant::now();
     }
 
     /// The delegated clock's `D` now: none without a clock, with a damaged
     /// record, or with no reading at all (delegated work waits then). Taken
     /// once a scheduling pass, and every 100 ms whatever the pass does,
     /// hosting on or off (Task 19 review M3), into the start view with the
-    /// journal's halt while the control feeds are on.
+    /// journal's halt.
     fn take_reading(&mut self) -> Option<u64> {
         self.work.read_due = Instant::now() + READ_EVERY;
         let reading = self
@@ -2000,27 +1927,22 @@ impl HostBridge {
             .filter(|c| !c.damaged())
             .and_then(|c| c.reading_with_boot());
         let now_d = reading.map(|(n, _)| n.d_ms);
-        if self.features.controls {
-            let halted = self.host.journal_halted();
-            let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
-            let mut view = self.start_view();
-            view.now_d_ms = now_d;
-            view.now_boot = reading.and_then(|(_, boot)| boot);
-            view.clock = clock;
-            view.halted = halted;
-        }
+        let halted = self.host.journal_halted();
+        let clock = self.work.clock.as_ref().and_then(HostClock::snapshot);
+        let mut view = self.start_view();
+        view.now_d_ms = now_d;
+        view.now_boot = reading.and_then(|(_, boot)| boot);
+        view.clock = clock;
+        view.halted = halted;
+        drop(view);
         now_d
     }
 
-    /// The parts of the start view that follow the scheduling pass, while
-    /// the control feeds are on (with them off nothing reads the view, so
-    /// nothing is copied: Task 19 review M1): the device list and
+    /// The parts of the start view that follow the scheduling pass: the
+    /// device list and
     /// `runtime.toml` (which also tell it at commit), the host's id and the
     /// project-scope hashes.
     fn refresh_start_view(&mut self) {
-        if !self.features.controls {
-            return;
-        }
         self.sync_list_view();
         let host_id = self.host.context().atem_device_id.clone();
         let mut kids = self.r9.scope_project_kids();
@@ -2038,15 +1960,8 @@ impl HostBridge {
                 .collect(),
         };
         let config = self.work.config.clone();
-        let senders = self.features.senders;
-        let native_mail =
-            self.mailbox_runs(crate::runtime::delegated::mailbox::MailboxKind::Native);
         let mut view = self.start_view();
         view.host_id = host_id;
-        view.senders = senders;
-        // Natives' native mailbox part closed by default while it runs
-        // (designs/offline-tasks.md §3.7), never "as before".
-        view.gates.native_runs(native_mail);
         view.scopes = scopes;
         // As `work_config` gave it when it loaded (a pass runs only with a
         // file that loaded and hosting on).
@@ -2103,8 +2018,7 @@ impl HostBridge {
         if Instant::now() >= self.work.read_due {
             self.take_reading();
         }
-        // The host encryption key (`host.senders` or `host.native_mail`)
-        // brought to the committed list (a rotation's promotion, a
+        // The host encryption key brought to the committed list (a rotation's promotion, a
         // retirement at its deadline), hosting on or off, before anything
         // of the pass opens mail.
         self.host_key_pass();
@@ -2160,19 +2074,17 @@ impl HostBridge {
             // by this pass: another identity's store is replaced by hosting,
             // or by an owner's command that opens the store (ruling T35f,
             // m4), after which this identity's own loads here.
-            if self.features.controls {
-                self.read_kept();
-                if self.kept_here() {
-                    self.ensure_feeds();
-                    // Host senders' device-list effects first, so a record
-                    // waiting for them sees them.
-                    self.host_senders_pass();
-                    self.feeds_reverify();
-                }
-                // Host senders' later interrupts carried on channels: stops,
-                // served while paused (answered `busy` when they can't be).
-                self.control_records_pass();
+            self.read_kept();
+            if self.kept_here() {
+                self.ensure_feeds();
+                // Host senders' device-list effects first, so a record
+                // waiting for them sees them.
+                self.host_senders_pass();
+                self.feeds_reverify();
             }
+            // Host senders' later interrupts carried on channels: stops,
+            // served while paused (answered `busy` when they can't be).
+            self.control_records_pass();
             // A stop always wins: what control records' effects asked once
             // they committed is carried out while paused too.
             self.effects_pass(cx);
@@ -2192,7 +2104,7 @@ impl HostBridge {
                 }
                 // Host senders' statuses owed (the device list's effects
                 // change their tasks while paused too).
-                if self.features.delegated && self.kept_here() {
+                if self.kept_here() {
                     self.mail_statuses();
                 }
             }
@@ -2225,7 +2137,7 @@ impl HostBridge {
             // Delegated tasks are recovered after the session journal (design
             // I.6.2 step 2: `SessionHost::recover`, run in this pass before
             // this one), which withdrew host-work's `accepted` attempts.
-            if self.may_hold_delegated() && !self.recovered {
+            if !self.recovered {
                 return;
             }
             // A launch whose created workspace never got ready (its record
@@ -2274,25 +2186,22 @@ impl HostBridge {
                 self.work_fail();
                 return;
             }
-            // Delegated tasks, in design I.6.2's order (only where there may
-            // be any: with the hook off and none stored, as on main).
-            if self.may_hold_delegated() {
-                match self.work.store.as_ref().unwrap().delegated_projects() {
-                    Ok(projects) => self.keep_task_projects(projects),
-                    Err(_) => {
-                        self.work_fail();
-                        return;
-                    }
+            // Delegated tasks, in design I.6.2's order.
+            match self.work.store.as_ref().unwrap().delegated_projects() {
+                Ok(projects) => self.keep_task_projects(projects),
+                Err(_) => {
+                    self.work_fail();
+                    return;
                 }
-                match self.recover_delegated(cx) {
-                    #[cfg(test)]
-                    Ok(steps) => self.work.recovery = steps,
-                    #[cfg(not(test))]
-                    Ok(_) => {}
-                    Err(_) => {
-                        self.work_fail();
-                        return;
-                    }
+            }
+            match self.recover_delegated(cx) {
+                #[cfg(test)]
+                Ok(steps) => self.work.recovery = steps,
+                #[cfg(not(test))]
+                Ok(_) => {}
+                Err(_) => {
+                    self.work_fail();
+                    return;
                 }
             }
             self.work.recovered = true;
@@ -2313,10 +2222,10 @@ impl HostBridge {
             );
         }
         self.work_fence_launches();
-        // Host senders' mail the mailbox committed (with `host.senders`):
-        // every inbox row decided, gate open or not, before anything of
-        // this pass is dispatched; on the pass a page committed, else on
-        // the scheduling pass's cadence (review L1).
+        // Host senders' mail the mailbox committed: every inbox row decided,
+        // gate open or not, before anything of this pass is dispatched; on the
+        // pass a page committed, else on the scheduling pass's cadence (review
+        // L1).
         if self.work.admit_due || Instant::now() >= self.work.scheduled {
             self.work.admit_due = false;
             self.admit_mail(cx);
@@ -2453,39 +2362,20 @@ impl HostBridge {
         if !self.controls_stood_in() {
             self.start_view().standings.clear();
         }
-        let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
-        // An opted-in host's new store keeps a control state; so does an
-        // opted-out one's whose old store kept one (revoke is final, ruling
-        // T35e: the old identity's revokes are read again from its
-        // Station's feed). A host that kept none makes none.
-        let keeps = self.features.delegated
-            || (self.features.controls && matches!(self.work.kept, Some(KeptControls::Of(_))));
         let store = self.work.store.take().expect("checked above");
-        let next = if keeps {
-            // A new identity's store keeps a control state from its start,
-            // unread until its first complete read (ruling T35d, B), and
-            // replaces the old one in one step (ruling T35f, m1): a failure
-            // or a crash never leaves the host with no control state while
-            // the old identity's revokes matter.
-            store.replace(host_now().wall_ms, |next| {
-                crate::runtime::host_work::replace_step("bind")?;
-                next.bind(identity)?;
-                crate::runtime::host_work::replace_step("prepare")?;
-                FeedStore::prepare(next)
-            })
-        } else {
-            // No control state to keep: as main.
-            store.retire(host_now().wall_ms).and_then(|aside| {
-                let store = Store::open(&state)?;
-                store.bind(identity)?;
-                Ok((store, aside))
-            })
-        };
-        self.work.kept = Some(if keeps {
-            KeptControls::Of(identity.clone())
-        } else {
-            KeptControls::None
+        // The new identity's store keeps a control state from its start,
+        // unread until its first complete read (ruling T35d, B: the old
+        // identity's revokes are read again from its Station's feed, revoke
+        // is final), and replaces the old one in one step (ruling T35f, m1):
+        // a failure or a crash never leaves the host with no control state
+        // while the old identity's revokes matter.
+        let next = store.replace(host_now().wall_ms, |next| {
+            crate::runtime::host_work::replace_step("bind")?;
+            next.bind(identity)?;
+            crate::runtime::host_work::replace_step("prepare")?;
+            FeedStore::prepare(next)
         });
+        self.work.kept = Some(KeptControls::Of(identity.clone()));
         match next {
             Ok((store, aside)) => {
                 eprintln!(
@@ -2533,51 +2423,21 @@ impl HostBridge {
                 continue;
             }
             let attachment = self.work.pending[&id].attachment.clone();
-            let remote = self.work.pending[&id].local_route.is_none();
-            let authority = if remote {
-                self.work_authority(&attachment)
-            } else {
-                None
-            };
+            let authority = self.work_authority(&attachment);
             let p = &self.work.pending[&id];
+            // A launch waits out a file that doesn't load while its
+            // sender's authority holds (the same attachment and principal,
+            // the same control generation); its approval is compared again
+            // once it loads. Hosting switched off fences it, as v0.8.2 did.
             let allowed = host_now().wall_ms < p.expires_at
                 && self.host.control_gen(&p.principal) == p.control_gen
-                && match &p.local_route {
-                    // A change of authority fences a local launch: a new host
-                    // identity, a lost device list, a changed approval. So
-                    // does a plain session-journal halt (`local` is fenced in
-                    // memory): only a restart ends it, and the restart drops
-                    // a launch not started anyway. So does hosting switched
-                    // off. A file that doesn't load is waited out
-                    // (`take_remote_launches`); while it doesn't the
-                    // approval can't be compared, which is no change: it is
-                    // compared again once it loads. `[collab] send` never
-                    // matters.
-                    Some(route) => {
-                        !p.attachment.is_empty()
-                            && p.attachment == self.local_attachment()
-                            && self.local_authorized()
-                            && (paused
-                                || self.work.config.enabled
-                                    && self.work.config.profile(&p.profile.id) == Some(&p.profile)
-                                    && self.work.config.route(&route.id) == Some(route)
-                                    && route.principals.iter().any(|p| p == "local")
-                                    && route.launch
-                                        == crate::runtime::host_work::RouteLaunch::OnMessage)
-                    }
-                    // A remote launch waits out a file that doesn't load the
-                    // same way while its sender's authority holds (the same
-                    // attachment and principal, the control generation
-                    // checked above); its approval is compared again once it
-                    // loads. Hosting switched off fences it, as v0.8.2 did.
-                    None => authority.as_ref().is_some_and(|a| {
-                        a.name() == p.principal
-                            && (paused
-                                || self.hosting_enabled()
-                                    && self.work.config.profile(&p.profile.id) == Some(&p.profile)
-                                    && self.profile_allowed(&p.profile, a, true))
-                    }),
-                };
+                && authority.as_ref().is_some_and(|a| {
+                    a.name() == p.principal
+                        && (paused
+                            || self.hosting_enabled()
+                                && self.work.config.profile(&p.profile.id) == Some(&p.profile)
+                                && self.profile_allowed(&p.profile, a, true))
+                });
             if !allowed {
                 p.permit.store(false, Ordering::SeqCst);
             }
@@ -2598,30 +2458,8 @@ impl HostBridge {
     }
 
     /// [`HostBridge::work_request`] from `a`, the current authority of the
-    /// request's `attachment`, once the request names this host. A task's
-    /// `resolved` reaches the wire only behind `host.delegated`
-    /// (host-work-v1 §11.2, "Compatibility"; ruling T17b): a reader released
-    /// before it refuses a status that carries it and drops the channel, so
-    /// with the feature off (the hook gone after a task was resolved) a
-    /// `work` result leaves it out. The store keeps it.
+    /// request's `attachment`, once the request names this host.
     fn work_request_as(
-        &mut self,
-        attachment: &str,
-        req: &hw::Request,
-        a: Sender,
-        cx: &mut Cx,
-    ) -> Result<ResultBody, HostWorkError> {
-        let mut body = self.work_request_body(attachment, req, a, cx)?;
-        if !self.features.delegated
-            && let ResultBody::Work { work } = &mut body
-        {
-            work.resolved = None;
-        }
-        Ok(body)
-    }
-
-    /// [`HostBridge::work_request_as`]'s answer, as the store has it.
-    fn work_request_body(
         &mut self,
         attachment: &str,
         req: &hw::Request,
@@ -3019,20 +2857,21 @@ impl HostBridge {
             }
             // `host.alerts`' op (design I.4.6, §11.3): the unresolved
             // alerts, for native members holding `control`.
-            Request::AlertList { after, .. } => self.alert_list(&a, req, after.as_deref()),
+            // The welcome never lists `host.alerts`: the channel refused it.
+            Request::AlertList { .. } => Err("busy".into()),
             // `host.delegated`'s ops: the channel takes them only while the
-            // host advertises the feature (opted in, or the debug-only hook;
-            // step 4's Decision 10); one that got here otherwise is refused as
-            // before, never half-served. `work_resolve` (design I.4.6) and
-            // `work_interrupt` (I.4.5) are served.
+            // host advertises the feature (hosting on); one that got here
+            // otherwise is refused as before, never half-served.
+            // `work_resolve` (design I.4.6) and `work_interrupt` (I.4.5) are
+            // served.
             Request::WorkResolve {
                 task_id,
                 resolution,
                 ..
-            } => self.work_resolve(&a, req, task_id, resolution),
+            } => self.work_resolve(&a, task_id, resolution),
             Request::WorkInterrupt {
                 task_id, rollback, ..
-            } => self.work_interrupt(&a, req, task_id, rollback.as_ref(), wall, cx),
+            } => self.work_interrupt(&a, req.host(), task_id, rollback.as_ref(), wall, cx),
             // Agent workspaces (designs/agent-workspaces.md §4, `host.workspaces`):
             // reads under the `launch` op, nothing reserved or granted.
             Request::WorkspaceList { root, project, .. } => {
@@ -3208,26 +3047,22 @@ impl HostBridge {
         {
             // Its delegated tasks (a delegated sender's agent recipients):
             // their caller rule decides (design I.4.5, Decision 15), and the
-            // owner reads it but never publishes it again. None to look for
-            // on a host that can hold none (`may_hold_delegated`).
-            let delegated: Vec<WorkRecord> = if self.may_hold_delegated() {
-                old.receipt
-                    .recipients
-                    .iter()
-                    .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
-                    .map(|p| {
-                        store
-                            .work(&p.recipient_id)
-                            .map_err(crate::runtime::store_busy::store_busy("work"))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-                    .into_iter()
-                    .flatten()
-                    .filter(|t| t.delegated.is_some())
-                    .collect()
-            } else {
-                Vec::new()
-            };
+            // owner reads it but never publishes it again.
+            let delegated: Vec<WorkRecord> = old
+                .receipt
+                .recipients
+                .iter()
+                .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
+                .map(|p| {
+                    store
+                        .work(&p.recipient_id)
+                        .map_err(crate::runtime::store_busy::store_busy("work"))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .filter(|t| t.delegated.is_some())
+                .collect();
             // Their launch projects, kept hashed (ruling T20c), so a
             // comparison that is pending now (`busy`) can be made: a task
             // that closed before this run isn't registered by the start's
@@ -3305,9 +3140,9 @@ impl HostBridge {
             }
             let store = self.work.store.as_ref().ok_or("busy")?;
             return Ok(ResultBody::Message {
-                message: store.message_receipt(&old).map_err(
-                    crate::runtime::store_busy::store_busy("message receipt"),
-                )?,
+                message: store
+                    .message_receipt(&old)
+                    .map_err(crate::runtime::store_busy::store_busy("message receipt"))?,
             });
         }
         let hw::Request::Publish { message, .. } = req else {
@@ -3680,22 +3515,6 @@ impl HostBridge {
             // than hold the session's queue until it expires.
             if let Some(lost) = self.work_lost(&r.accepted(), now) {
                 self.work_fail_lost(&mut r, lost)?;
-                continue;
-            }
-            // Another host's reply left queued with host senders off (a
-            // debug runtime started again without the hook): it waits,
-            // holding no session, until the hook is back or its deadline
-            // (review N5), as a delegated task does with the hook off.
-            if !self.remote_delivery_allowed(&r) {
-                let detail = delegated_send_pass::SENDERS_OFF;
-                if r.status.state != WorkState::Blocked || r.status.detail != detail {
-                    r.status.state = WorkState::Blocked;
-                    r.status.detail = detail.into();
-                    self.work.store.as_ref().unwrap().save_work(&r)?;
-                }
-                continue;
-            }
-            if self.collab_wait_for_launch(&mut r)? {
                 continue;
             }
             let local = (r.principal == "local" && !self.local_attachment().is_empty())
@@ -4742,7 +4561,6 @@ mod local_tests {
         include!("delegated/owner_ops_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
-        include!("delegated/host_launch_tests.rs");
         // Results at the turn's end (designs/task-results.md §1.12), v1
         // and delegated, on the helpers above.
         include!("turn_results_tests.rs");
@@ -5116,26 +4934,6 @@ principals = ["local"]
             // An orderly stop takes one and writes it.
             rig.bridge.close_cleanly();
             assert_ne!(stored(&rig), Some(first));
-            assert_eq!(rig.bridge.clock_status(), None);
-        });
-    }
-
-    /// Without `host.delegated` and without a delegated task in the store
-    /// the bridge builds no delegated clock (as main): the passes and an
-    /// orderly stop write no clock row, and the status reports none.
-    #[test]
-    fn a_bridge_without_a_host_clock_writes_no_clock_row_and_reports_no_status() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            assert!(rig.bridge.work.clock.is_none());
-            rig.bridge.work.clock_due = Instant::now();
-            one_pass(&mut rig);
-            std::thread::sleep(Duration::from_millis(5));
-            rig.bridge.work.clock_due = Instant::now();
-            one_pass(&mut rig);
-            rig.bridge.close_cleanly();
-            assert!(rig.bridge.work.clock.is_none());
-            assert_eq!(stored_clock(&rig), None);
             assert_eq!(rig.bridge.clock_status(), None);
         });
     }
@@ -5846,8 +5644,6 @@ principals = ["local"]
                 &Publication {
                     atem_id: "atem-host".into(),
                     origin,
-                    launch: false,
-                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -5930,8 +5726,6 @@ principals = ["local"]
                 &Publication {
                     atem_id: "atem-host".into(),
                     origin,
-                    launch: false,
-                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -5967,8 +5761,6 @@ principals = ["local"]
                 &Publication {
                     atem_id: "atem-host".into(),
                     origin: origin_of(&rig),
-                    launch: false,
-                    workspace: None,
                     context: vec![ContextSpec::Vault {
                         reference: VaultRef::parse("v-context:1@1").unwrap(),
                     }],
@@ -6112,46 +5904,15 @@ principals = ["local"]
         ]
     }
 
-    /// The delegated ops of step 3 never reach the bridge (the channel
-    /// refuses an op of a feature the host doesn't advertise). One that did
-    /// is refused `busy`, never half-served: `work_interrupt`,
-    /// `work_resolve` and `alert_list`.
-    #[test]
-    fn delegated_ops_that_reach_the_bridge_are_busy() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let local = rig.bridge.local_attachment().to_string();
-            let host = rig.bridge.work_host();
-            for request in &delegated_requests(&host) {
-                assert_eq!(
-                    rig.bridge.work_request(
-                        &local,
-                        request,
-                        &mut Cx {
-                            client: &rig.app.astation_client,
-                            sessions: &mut rig.sessions,
-                        },
-                    ),
-                    Err("busy".into()),
-                    "{request:?}"
-                );
-            }
-        });
-    }
-
-    /// With the hook on (step 4, Decision 10) the bridge hands
-    /// `host.delegated`'s ops to their handlers, after the checks every
+    /// The bridge hands `host.delegated`'s ops to their handlers, after the checks every
     /// request has (the host triple, the caller's authority):
     /// `work_interrupt` (Task 27) and `work_resolve` answer a delegated
     /// task's sender or owner only, so `local` is `forbidden` (their own
     /// tests are in `delegated/work_interrupt_tests.rs` and
-    /// `delegated/resolve_tests.rs`). `alert_list` needs `host.alerts`, and
-    /// then answers native members holding `control` only: `local` is
-    /// `forbidden` (the alerts' own tests are in
-    /// `delegated/alerts_tests.rs`).
+    /// `delegated/resolve_tests.rs`). `alert_list`, of a feature no welcome
+    /// lists, is `busy`.
     #[test]
-    fn delegated_ops_with_the_hook_are_handed_to_delegated() {
-        use crate::runtime::test_hooks::HostFeatures;
+    fn delegated_ops_are_handed_to_delegated() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let local = rig.bridge.local_attachment().to_string();
@@ -6166,19 +5927,10 @@ principals = ["local"]
                     },
                 )
             };
-            let busy = |detail| {
-                Err(crate::session_protocol::r9::HostWorkError {
-                    code: "busy",
-                    detail,
-                })
-            };
             let [interrupt, resolve, alerts] = delegated_requests(&host);
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
             assert_eq!(ask(&mut rig, &interrupt), Err("forbidden".into()), "local");
             assert_eq!(ask(&mut rig, &resolve), Err("forbidden".into()), "local");
-            assert_eq!(ask(&mut rig, &alerts), busy(None), "host.alerts is off");
-            rig.bridge.features = HostFeatures::parse("host.delegated,host.alerts").unwrap();
-            assert_eq!(ask(&mut rig, &alerts), Err("forbidden".into()), "local");
+            assert_eq!(ask(&mut rig, &alerts), Err("busy".into()));
             // The checks every request has come first.
             let mut other = host.clone();
             other.host_trust_gen += 1;
@@ -6319,6 +6071,15 @@ principals = ["local"]
         )
     }
 
+    /// The task `id` as a v1 sender's record is (a browser grant's, say):
+    /// with no admission.
+    fn as_v1(rig: &LocalRig, id: &str) {
+        let mut record = stored_record(rig, id);
+        record.delegated = None;
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        store.save_work(&record).unwrap();
+    }
+
     fn enqueued(req: &hw::Request) -> String {
         match req {
             hw::Request::Enqueue { task, .. } => task.task_id.clone(),
@@ -6326,29 +6087,23 @@ principals = ["local"]
         }
     }
 
-    /// Design I.4.1, Decision 13: a native member's `work_enqueue` with
-    /// `host.delegated` on stores its admission record with the task,
+    /// Design I.4.1, Decision 13: a native member's `work_enqueue`
+    /// stores its admission record with the task,
     /// durable before the reply (another connection reads it then): the
     /// sender, its key, the route and revision, the target, the ops and
     /// scope it held, no grant expiry (a native's authority doesn't
     /// expire) and the device list's seq. The reply is `work`, `queued`.
-    /// Without the hook the same sender's task has none. With no gate open
+    /// With no gate open
     /// (no feeds, no channel of the phone's) the task waits `blocked`,
     /// `revocations not yet checked`, never sent on the v1 path, and its
     /// admission doesn't change.
     #[test]
     fn admission_record_freezes_route_target_grant_and_list_seq() {
         use crate::runtime::delegated::{Admission, DelegatedSender, details};
-        use crate::runtime::test_hooks::HostFeatures;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (seq, phone) = pin_phone(&mut rig, root);
 
-            let v1 = phone_enqueue(&rig, "V1_TASK_PROMPT");
-            as_phone(&mut rig, &phone, &v1).unwrap();
-            assert_eq!(stored_record(&rig, &enqueued(&v1)).delegated, None);
-
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
             let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
             let task_id = enqueued(&req);
             let reply = as_phone(&mut rig, &phone, &req).unwrap();
@@ -6415,20 +6170,19 @@ principals = ["local"]
         });
     }
 
-    /// Design I.6.4: behind `host.delegated` a task's `receipt_id` is its
+    /// Design I.6.4: a delegated task's `receipt_id` is its
     /// current attempt's id: the id fixed at enqueue until its first
     /// attempt, then the latest attempt's, ended or not. A v1 task has no
     /// attempts.
     #[test]
     fn work_query_shows_the_current_attempt_id() {
         use crate::runtime::delegated::attempts::AttemptEnd;
-        use crate::runtime::test_hooks::HostFeatures;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (_, phone) = pin_phone(&mut rig, root);
             let v1 = phone_enqueue(&rig, "V1_TASK_PROMPT");
             as_phone(&mut rig, &phone, &v1).unwrap();
-            rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
+            as_v1(&rig, &enqueued(&v1));
             let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
             let task_id = enqueued(&req);
             let ResultBody::Work { work } = as_phone(&mut rig, &phone, &req).unwrap() else {
@@ -6698,9 +6452,7 @@ principals = ["local"]
             text: "check".into(),
             memory: vec![],
             vault: vec![],
-            launch: false,
             expires_ms: 60_000,
-            workspace: None,
         }
     }
 
@@ -6778,14 +6530,7 @@ principals = ["local"]
                 assert!(message.valid_local(), "{problem}");
                 let error = rig
                     .bridge
-                    .collab_accept(
-                        "atem-host",
-                        &message,
-                        &origin,
-                        collab_launch_bridge::LaunchAsk::default(),
-                        &rig.sessions,
-                        None,
-                    )
+                    .collab_accept("atem-host", &message, &origin, &rig.sessions, None)
                     .unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
@@ -6794,14 +6539,7 @@ principals = ["local"]
             // The same message without the problem is accepted, and counts once.
             message.context = vec![snapshot("fits")];
             rig.bridge
-                .collab_accept(
-                    "atem-host",
-                    &message,
-                    &origin,
-                    collab_launch_bridge::LaunchAsk::default(),
-                    &rig.sessions,
-                    None,
-                )
+                .collab_accept("atem-host", &message, &origin, &rig.sessions, None)
                 .unwrap();
             assert_eq!(counted(&rig, &format!("send:{}", message.workflow_id)), 1);
             assert_eq!(
@@ -7010,57 +6748,6 @@ principals = ["local"]
         });
     }
 
-    /// `runtime.toml` text of a launch route `q` (Claude, `tag:q`,
-    /// `launch = "on_message"`) whose one workspace path, `cwd` (under the
-    /// rig's root, its only root), runs no session.
-    fn launch_toml(cwd: &Path, route_revision: u64) -> String {
-        format!(
-            r#"{head}
-[[profiles]]
-id = "q"
-revision = 1
-label = "q"
-provider = "claude"
-principals = ["member:owner"]
-[[routes]]
-id = "q"
-revision = {route_revision}
-profile_id = "q"
-labels = ["tag:q"]
-principals = ["local"]
-paths = [{path:?}]
-launch = "on_message"
-"#,
-            head = rig_toml_head(cwd.parent().unwrap()),
-            path = cwd.file_name().unwrap().to_str().unwrap()
-        )
-    }
-
-    /// The rig's configuration plus the launch route `q`.
-    fn launch_route(rig: &mut LocalRig, root: &Path) -> PathBuf {
-        let cwd = root.join("launch-project");
-        std::fs::create_dir_all(&cwd).unwrap();
-        let extra: Config = toml::from_str(&launch_toml(&cwd, 1)).unwrap();
-        let mut config = rig.bridge.work.config.clone();
-        config.profiles.extend(extra.profiles);
-        config.routes.extend(extra.routes);
-        config.validate().unwrap();
-        rig.bridge.work.config = config;
-        cwd
-    }
-
-    /// A message of the rig's own session to the agents `selector` names.
-    fn select_message(rig: &LocalRig, selector: &str) -> Message {
-        let mut message = rig.message();
-        message.from_session = Some(rig.sid.to_string());
-        message.recipients[0].destination = Destination::Select {
-            selectors: vec![selector.into()],
-            budget: 32,
-            launch: false,
-        };
-        message
-    }
-
     fn origin_of(rig: &LocalRig) -> crate::runtime::collab::results::Origin {
         let host = rig.bridge.work_host();
         crate::runtime::collab::results::Origin {
@@ -7074,31 +6761,6 @@ launch = "on_message"
             control_gen: rig.bridge.host.control_gen("local"),
             route: None,
         }
-    }
-
-    fn accept(rig: &mut LocalRig, message: &Message, launch: bool) {
-        let origin = origin_of(rig);
-        rig.bridge
-            .collab_accept(
-                "atem-host",
-                message,
-                &origin,
-                collab_launch_bridge::LaunchAsk {
-                    launch,
-                    workspace: None,
-                },
-                &rig.sessions,
-                None,
-            )
-            .unwrap();
-    }
-
-    /// Accepts a message to the launch route `q` by its instance address
-    /// (`--launch` needs one), with or without `--launch`.
-    fn send_q(rig: &mut LocalRig, launch: bool) -> Message {
-        let message = select_message(rig, "atem:atem-host/q");
-        accept(rig, &message, launch);
-        message
     }
 
     fn outbox_detail(rig: &LocalRig, message: &Message) -> String {
@@ -7116,51 +6778,16 @@ launch = "on_message"
             .unwrap()
     }
 
-    fn launch_records(rig: &LocalRig) -> Vec<LaunchRecord> {
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .open_launches()
-            .unwrap()
-    }
-
-    fn task_targets(rig: &LocalRig) -> Vec<(String, Option<String>)> {
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        store
-            .open_tasks()
-            .unwrap()
-            .into_iter()
-            .map(|t| {
-                let launch: Option<String> = store
-                    .db
-                    .query_row(
-                        "SELECT launch_request_id FROM resolutions WHERE task_id=?1",
-                        [&t.task.task_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                (t.task.target.session_id, launch)
-            })
-            .collect()
-    }
-
-    /// The worker the launcher would start for the launch `record` reserved.
-    async fn start_reserved(rig: &mut LocalRig, root: &Path, record: &LaunchRecord, cwd: &Path) {
+    /// Another Claude session in `cwd`, added to the rig's sessions as the
+    /// launcher would, its launch project not read yet.
+    async fn start_session(rig: &mut LocalRig, root: &Path, cwd: &Path) -> SessionId {
         let launcher = Launcher::InProcess(InProcess {
             state: root.join("runtime"),
             socket_dir: root.join("ws"),
             chat_root: root.join("chat"),
         });
-        let request = rig_request(
-            &rig.bridge.work.config,
-            root,
-            SessionId::parse(&record.status.session_id).unwrap(),
-            record.status.process_gen.clone(),
-            cwd,
-        );
-        let fake = root.join("fake-q");
+        let request = rig.request_in(cwd);
+        let fake = root.join("fake-added");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/approvals/fake-agent.py");
@@ -7176,132 +6803,12 @@ launch = "on_message"
             )
             .await
             .unwrap();
+        let sid = request.session_id.clone();
         rig.sessions.insert(
-            request.session_id.clone(),
+            sid.clone(),
             BrokerSession::launched(handle, &request, created),
         );
-    }
-
-    /// Spec section 5: only a send that asks (`--launch`) starts a session,
-    /// and only on a route whose owner allows it; without it the route has
-    /// no match.
-    #[test]
-    fn a_route_launches_only_for_a_message_that_asks() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            let quiet = select_message(&rig, "atem:atem-host/q");
-            accept(&mut rig, &quiet, false);
-            assert_eq!(rows(&rig, "launches"), 0);
-            assert_eq!(rows(&rig, "resolutions"), 0);
-            assert_eq!(rows(&rig, "work"), 0);
-            assert!(rig.bridge.work.launches.is_empty());
-            assert!(rig.bridge.work.pending.is_empty());
-            assert_eq!(outbox_detail(&rig, &quiet), "no_match");
-
-            let asked = select_message(&rig, "atem:atem-host/q");
-            accept(&mut rig, &asked, true);
-            assert_eq!(rows(&rig, "launches"), 1);
-            assert_eq!(rows(&rig, "work"), 1);
-            assert_eq!(rig.bridge.work.launches.len(), 1);
-            assert_eq!(rig.bridge.work.pending.len(), 1);
-            assert_eq!(outbox_detail(&rig, &asked), "delivered to local queue");
-        });
-    }
-
-    /// Spec section 5: `--launch` starts only a route that an
-    /// `atem:<atem_id>/<route_id>` selector of the same send names; a route
-    /// that another selector (a label, the bare instance) matches gets none.
-    #[test]
-    fn launch_starts_only_a_route_its_send_names() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            let mut message = select_message(&rig, "tag:q");
-            message.recipients[0].destination = Destination::Select {
-                selectors: vec![
-                    "atem:atem-host/r".into(),
-                    "tag:q".into(),
-                    "atem:atem-host".into(),
-                ],
-                budget: 32,
-                launch: false,
-            };
-            accept(&mut rig, &message, true);
-            assert_eq!(rows(&rig, "launches"), 0);
-            assert_eq!(outbox_detail(&rig, &message), "no_match");
-            let named = select_message(&rig, "atem:atem-host/q");
-            accept(&mut rig, &named, true);
-            assert_eq!(rows(&rig, "launches"), 1);
-            assert_eq!(outbox_detail(&rig, &named), "delivered to local queue");
-        });
-    }
-
-    /// A send with context is accepted once its context is published, after
-    /// any retries: with `--launch` that is when its route launches, and
-    /// without it no session is started (spec sections 5 and 8). The first
-    /// attempt finds no relay (no pairing here); the retry gets the
-    /// publication's result as the publisher's job would hand it over.
-    #[test]
-    fn a_context_send_launches_once_published_and_only_with_the_flag() {
-        use crate::runtime::collab::Publication;
-        use crate::runtime::collab_context::{ContextSpec, VaultRef};
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            encryption_on(root);
-            launch_route(&mut rig, root);
-            for launch in [false, true] {
-                let message = select_message(&rig, "atem:atem-host/q");
-                crate::runtime::collab::reserve_context(
-                    rig.bridge.work.store.as_ref().unwrap(),
-                    &rig.bridge.work.config.collab,
-                    &message,
-                    &Publication {
-                        atem_id: "atem-host".into(),
-                        origin: origin_of(&rig),
-                        launch,
-                        workspace: None,
-                        context: vec![ContextSpec::Vault {
-                            reference: VaultRef::parse("v-context:1@1").unwrap(),
-                        }],
-                        remote: None,
-                    },
-                )
-                .unwrap();
-                rig.until(|r| {
-                    outbox_detail(r, &message) == "relay unreachable; publication will retry"
-                })
-                .await;
-                assert_eq!(
-                    rows(&rig, "launches"),
-                    0,
-                    "{launch}: not before publication"
-                );
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                tx.send(Ok(vec![snapshot("the published context")]))
-                    .unwrap();
-                rig.bridge
-                    .work
-                    .context_jobs
-                    .insert(message.message_id.clone(), rx);
-                rig.until(|r| {
-                    outbox_detail(r, &message) != "relay unreachable; publication will retry"
-                })
-                .await;
-                assert_eq!(
-                    (
-                        outbox_detail(&rig, &message).as_str(),
-                        rows(&rig, "launches")
-                    ),
-                    if launch {
-                        ("delivered to local queue", 1)
-                    } else {
-                        ("no_match", 0)
-                    },
-                    "{launch}"
-                );
-            }
-        });
+        sid
     }
 
     /// A session the runtime adds (`Server::insert_session` calls
@@ -7312,33 +6819,7 @@ launch = "on_message"
     fn a_session_added_since_the_last_pass_is_a_candidate_at_once() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let launcher = Launcher::InProcess(InProcess {
-                state: root.join("runtime"),
-                socket_dir: root.join("ws"),
-                chat_root: root.join("chat"),
-            });
-            let request = rig.request_in(&root.join("project"));
-            let fake = root.join("fake-added");
-            std::fs::create_dir_all(&fake).unwrap();
-            let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/approvals/fake-agent.py");
-            let (handle, created) = launcher
-                .spawn(
-                    request.clone(),
-                    LaunchEnv(vec![
-                        ("PATH".into(), "/usr/bin:/bin".into()),
-                        ("HOME".into(), root.display().to_string()),
-                        ("CLAUDE_CLI_BIN".into(), bin.display().to_string()),
-                        ("FAKE_DIR".into(), fake.display().to_string()),
-                    ]),
-                )
-                .await
-                .unwrap();
-            let sid = request.session_id.clone();
-            rig.sessions.insert(
-                sid.clone(),
-                BrokerSession::launched(handle, &request, created),
-            );
+            let sid = start_session(&mut rig, root, &root.join("project")).await;
             let found = |rig: &LocalRig| {
                 rig.bridge
                     .collab_candidates(&rig.sessions)
@@ -7355,213 +6836,6 @@ launch = "on_message"
             assert!(found(&rig), "a session the runtime added is no candidate");
             rig.bridge.session_removed(&sid, None);
             assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
-        });
-    }
-
-    /// Spec section 5: messages share a pending launch, including one that
-    /// just started and whose project isn't known yet (no second session in
-    /// that window), and a later one reaches the session by its project.
-    #[test]
-    fn a_pending_launch_is_shared_until_its_project_is_known() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let cwd = launch_route(&mut rig, root);
-            let first = select_message(&rig, "atem:atem-host/q");
-            accept(&mut rig, &first, true);
-            let record = launch_records(&rig).remove(0);
-            let (session, request) = (
-                record.status.session_id.clone(),
-                record.status.request_id.clone(),
-            );
-            // Still starting: shared.
-            send_q(&mut rig, true);
-            assert_eq!(rows(&rig, "launches"), 1);
-            // The launcher has started the worker; no pass has read its
-            // launch project yet.
-            start_reserved(&mut rig, root, &record, &cwd).await;
-            rig.bridge.remote_launched(&request, LaunchState::Started);
-            assert!(rig.bridge.work.pending.is_empty());
-            assert!(rig.bridge.projects.key_of(&session).is_none());
-            send_q(&mut rig, true);
-            assert_eq!(rows(&rig, "launches"), 1, "no second launch in the window");
-            // Even a message that didn't ask reaches it: the agent is there.
-            send_q(&mut rig, false);
-            // The project becomes known: the session is found as any other.
-            rig.until(|r| r.bridge.projects.key_of(&session) == Some("local:launch-project"))
-                .await;
-            send_q(&mut rig, true);
-            assert_eq!(rows(&rig, "launches"), 1);
-            let targets = task_targets(&rig);
-            assert_eq!(targets.len(), 5);
-            assert!(targets.iter().all(|(s, _)| *s == session), "{targets:?}");
-            assert_eq!(
-                targets.iter().filter(|(_, l)| l.is_some()).count(),
-                4,
-                "{targets:?}"
-            );
-        });
-    }
-
-    /// Spec section 9, "Pauses, not fences": a local launch that has not
-    /// started when `runtime.toml` stops loading waits for it to load again,
-    /// then starts. Its task is not failed meanwhile. Hosting switched off
-    /// is a deliberate stop instead: it fences a launch not started (below).
-    #[test]
-    fn a_launch_that_has_not_started_waits_out_an_invalid_file() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            let message = select_message(&rig, "atem:atem-host/q");
-            accept(&mut rig, &message, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            let good = rig.bridge.work.config.clone();
-            {
-                rig.bridge.work.config = Config::default();
-                rig.bridge.work.config_problem = Some("expected a table".into());
-                idle(&mut rig, 350).await;
-                assert!(rig.bridge.take_remote_launches().is_empty(), "held");
-                assert!(
-                    rig.bridge.work.pending[&request]
-                        .permit
-                        .load(Ordering::SeqCst),
-                    "not fenced"
-                );
-                assert_eq!(launch_records(&rig)[0].status.state, LaunchState::Starting);
-                let task = rig
-                    .bridge
-                    .work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .open_tasks()
-                    .unwrap()
-                    .remove(0);
-                assert!(!task.status.state.terminal(), "{:?}", task.status);
-                rig.bridge.work.config = good.clone();
-                rig.bridge.work.config_problem = None;
-            }
-            idle(&mut rig, 350).await;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1);
-            assert_eq!(launches[0].request_id, request);
-            assert!(
-                rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-            let task = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .open_tasks()
-                .unwrap()
-                .remove(0);
-            assert_eq!(task.status.state, WorkState::Blocked);
-            assert_eq!(task.status.detail, "launching the approved route");
-        });
-    }
-
-    /// Hosting switched off (`enabled = false` in a file that loads) is a
-    /// deliberate stop: a local launch that has not started is fenced, as a
-    /// remote one is (handed out to fail at its guard, never held), and
-    /// switching hosting on again doesn't revive it. Its task waits, as
-    /// queued tasks do, and then takes the launch's outcome.
-    #[test]
-    fn hosting_switched_off_fences_a_local_launch_not_started() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            let good = rig.bridge.work.config.clone();
-            rig.bridge.work.config.enabled = false;
-            idle(&mut rig, 350).await;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1, "released to fail, never held");
-            assert_eq!(launches[0].request_id, request);
-            assert!(
-                !rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-            assert!(!(launches[0].guard)());
-            let task = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .open_tasks()
-                .unwrap()
-                .remove(0);
-            assert!(!task.status.state.terminal(), "{:?}", task.status);
-            rig.bridge.work.config = good;
-            idle(&mut rig, 350).await;
-            assert!(
-                !rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst),
-                "never revived"
-            );
-        });
-    }
-
-    /// A receipt database fault can't end without a restart, so a local
-    /// launch that has not started is fenced at once, like a remote one: it
-    /// is handed out to fail at its guard, never held.
-    #[test]
-    fn a_receipt_database_fault_fences_a_waiting_local_launch() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            rig.bridge.work_fail();
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1, "released to fail, never held");
-            assert_eq!(launches[0].request_id, request);
-            assert!(
-                !rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-            assert!(!(launches[0].guard)());
-        });
-    }
-
-    /// A plain session-journal halt fences a local launch that has not
-    /// started (only a restart ends the halt, and the restart drops the
-    /// launch anyway): it is handed out to be refused at its guard, like
-    /// every fenced launch.
-    #[test]
-    fn a_halted_journal_fences_a_local_launch_not_started() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            rig.bridge.host.journal_mut().fail_append_of(1, false);
-            let effects = rig.bridge.host.fence_principal("service:other", 0);
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
-            assert!(rig.bridge.host.journal_halted());
-            idle(&mut rig, 350).await;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1, "released to fail, never held");
-            assert_eq!(launches[0].request_id, request);
-            assert!(
-                !rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-            assert!(!(launches[0].guard)());
         });
     }
 
@@ -7583,7 +6857,6 @@ launch = "on_message"
     fn a_start_a_pass_a_send_and_a_reply_scan_no_kept_table() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let cwd = launch_route(&mut rig, root);
             TRACED.lock().unwrap().clear();
             rig.bridge
                 .work
@@ -7595,21 +6868,25 @@ launch = "on_message"
             rig.bridge.work.recovered = false;
             rig.bridge.work.cleanup = Instant::now();
             idle(&mut rig, 300).await;
-            let mut launching = send_request(&["atem:atem-host/q"]);
-            launching.launch = true;
+            // A second session, so a send has an agent to reach: one before
+            // its launch project is read, one after.
+            let cwd = root.join("project");
+            let other = start_session(&mut rig, root, &cwd).await;
             rig.bridge
-                .collab_send("atem-host", &rig.sid, launching, &rig.sessions)
+                .collab_send(
+                    "atem-host",
+                    &rig.sid,
+                    send_request(&["atem:atem-host/r"]),
+                    &rig.sessions,
+                )
                 .unwrap();
-            let record = launch_records(&rig).remove(0);
-            start_reserved(&mut rig, root, &record, &cwd).await;
-            rig.bridge
-                .remote_launched(&record.status.request_id, LaunchState::Started);
+            rig.bridge.session_added(&other);
             let sent = rig
                 .bridge
                 .collab_send(
                     "atem-host",
                     &rig.sid,
-                    send_request(&["atem:atem-host/q"]),
+                    send_request(&["atem:atem-host/r"]),
                     &rig.sessions,
                 )
                 .unwrap();
@@ -7669,7 +6946,6 @@ launch = "on_message"
                 "FROM work_waits WHERE session_id",
                 "route_id,route_revision,profile_id,profile_revision,project FROM work_waits",
                 "CROSS JOIN publications p",
-                "FROM resolutions WHERE session_id",
                 "FROM results WHERE digest",
                 "ORDER BY created_ms DESC,rowid DESC LIMIT 32",
                 "FROM outbox o\n    WHERE message_id=",
@@ -7910,6 +7186,12 @@ launch = "on_message"
             let mut rig = LocalRig::new(root).await;
             // The payload pass (once a minute) is not this pass.
             rig.bridge.work.cleanup = Instant::now() + Duration::from_secs(3600);
+            // The delegated clock ahead of the wall clock, as its sibling in
+            // dispatch_tests has it: level with it, a pass looks for delegated
+            // tasks due in between only when `D` reads a millisecond later.
+            let os = delegated_tests::ManualOs::at(host_now().wall_ms + 2 * 3_600_000);
+            delegated_tests::fresh_manual_clock(&mut rig, &os);
+            rig.bridge.work.clock_due = Instant::now() + Duration::from_secs(3600);
             count_store_steps(&rig);
             add_awaiting(&rig, 500, 4096);
             drain(&mut rig);
@@ -8031,88 +7313,6 @@ launch = "on_message"
         tx.commit().unwrap();
     }
 
-    /// The local launch-on-message cap counts open launches only: with
-    /// `MAX_RECORDS` launches settled a day past their deadline, a send
-    /// that would launch is refused until the pass closes them.
-    #[test]
-    fn a_local_launch_counts_only_open_launches() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tx = store.db.unchecked_transaction().unwrap();
-                for _ in 0..crate::runtime::host_work::MAX_RECORDS {
-                    let record = LaunchRecord {
-                        principal: "local".into(),
-                        profile_id: "q".into(),
-                        profile_revision: 1,
-                        expires_at: 1,
-                        digest: hw::digest(b"launch"),
-                        status: LaunchStatus {
-                            request_id: uuid::Uuid::new_v4().to_string(),
-                            session_id: SessionId::new().to_string(),
-                            process_gen: uuid::Uuid::new_v4().to_string(),
-                            state: LaunchState::Failed,
-                            detail: None,
-                        },
-                        workspace: None,
-                        report: None,
-                    };
-                    tx.execute(
-                        "INSERT INTO launches(id,record) VALUES(?1,?2)",
-                        rusqlite::params![
-                            record.status.request_id,
-                            serde_json::to_string(&record).unwrap()
-                        ],
-                    )
-                    .unwrap();
-                }
-                tx.commit().unwrap();
-            }
-            let message = select_message(&rig, "atem:atem-host/q");
-            let origin = origin_of(&rig);
-            let refused = rig
-                .bridge
-                .collab_accept(
-                    "atem-host",
-                    &message,
-                    &origin,
-                    collab_launch_bridge::LaunchAsk {
-                        launch: true,
-                        workspace: None,
-                    },
-                    &rig.sessions,
-                    None,
-                )
-                .unwrap_err();
-            assert!(
-                refused
-                    .to_string()
-                    .contains("launch receipt capacity reached"),
-                "{refused}"
-            );
-            assert_eq!(rows(&rig, "work"), 0);
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .drop_payloads(host_now().wall_ms)
-                .unwrap();
-            send_q(&mut rig, true);
-            assert_eq!(rows(&rig, "work"), 1);
-            assert_eq!(
-                crate::runtime::host_work::open_records(
-                    &rig.bridge.work.store.as_ref().unwrap().db,
-                    "launches"
-                )
-                .unwrap(),
-                1
-            );
-        });
-    }
-
     /// A return grant records why it ended only for an early end, its task
     /// going on: a grant whose task was cancelled records none, its sender
     /// gone or not; one whose sender left while its task waits records it.
@@ -8231,121 +7431,6 @@ launch = "on_message"
                     .any(|t| t.task.task_id == task)
             );
             assert_eq!(retries(&mut rig), before);
-        });
-    }
-
-    /// `[collab] send = false` is no pause: it refuses new sends and never
-    /// stops a launch already accepted.
-    #[test]
-    fn turning_sending_off_does_not_stop_an_accepted_launch() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            rig.bridge.work.config.collab.send = false;
-            idle(&mut rig, 350).await;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1);
-            assert!(
-                rig.bridge.work.pending[&launches[0].request_id]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-        });
-    }
-
-    /// A real change still fences: a route changed while paused fences the
-    /// launch the moment the pause ends, before it can start.
-    #[test]
-    fn a_route_changed_during_a_pause_fences_the_waiting_launch() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            let good = rig.bridge.work.config.clone();
-            rig.bridge.work.config = Config::default();
-            rig.bridge.work.config_problem = Some("expected a table".into());
-            idle(&mut rig, 350).await;
-            assert!(rig.bridge.take_remote_launches().is_empty());
-            // The owner fixes the file, and the route has a new revision.
-            let mut changed = good.clone();
-            changed
-                .routes
-                .iter_mut()
-                .find(|r| r.id == "q")
-                .unwrap()
-                .revision = 2;
-            rig.bridge.work.config = changed;
-            rig.bridge.work.config_problem = None;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1, "released to fail, never to start");
-            assert!(
-                !rig.bridge.work.pending[&request]
-                    .permit
-                    .load(Ordering::SeqCst)
-            );
-            assert!(!(launches[0].guard)());
-        });
-    }
-
-    /// A launch that waits out a pause does not wait past its message: once
-    /// that expired it is handed out to fail at its guard, not held for good.
-    #[test]
-    fn a_waiting_launch_whose_message_expired_is_released() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            rig.bridge.work.config = Config::default();
-            rig.bridge.work.config_problem = Some("expected a table".into());
-            idle(&mut rig, 350).await;
-            assert!(rig.bridge.take_remote_launches().is_empty());
-            rig.bridge
-                .work
-                .pending
-                .get_mut(&request)
-                .unwrap()
-                .expires_at = 0;
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1);
-            assert!(!(launches[0].guard)());
-        });
-    }
-
-    /// A launch handed to the spawner re-reads `runtime.toml` at the spawn
-    /// boundary, as a remote one does: a file that doesn't load, hosting
-    /// switched off or a changed approval stops it.
-    #[test]
-    fn a_launch_under_way_stops_on_an_invalid_file_hosting_off_or_a_change() {
-        use std::os::unix::fs::PermissionsExt;
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let cwd = launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let launches = rig.bridge.take_remote_launches();
-            assert_eq!(launches.len(), 1);
-            let guard = &launches[0].guard;
-            let write = |text: &str| {
-                let path = root.join("runtime.toml");
-                std::fs::write(&path, text).unwrap();
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-            };
-            write(&launch_toml(&cwd, 1));
-            assert!(guard(), "the approved file");
-            // At the spawn boundary the guard fails closed: a file that
-            // doesn't load may be the edit that removes the route.
-            write("not = [valid");
-            assert!(!guard(), "an invalid file fences it");
-            write(&launch_toml(&cwd, 1).replace("enabled = true", "enabled = false"));
-            assert!(!guard(), "hosting off fences it");
-            write(&launch_toml(&cwd, 1));
-            assert!(guard(), "the approved file again");
-            write(&launch_toml(&cwd, 2));
-            assert!(!guard(), "a changed route is a change");
-            write(&launch_toml(&cwd, 1).replace("launch = \"on_message\"", "launch = \"off\""));
-            assert!(!guard(), "a route that no longer launches");
         });
     }
 
@@ -8501,47 +7586,6 @@ launch = "on_message"
         });
     }
 
-    /// A local launch the runtime refused to start (the live-session limit,
-    /// a restart) fails its tasks with that cause, not with a hint at the
-    /// route's directory or environment.
-    #[test]
-    fn a_refused_launch_says_why_in_its_tasks() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            launch_route(&mut rig, root);
-            send_q(&mut rig, true);
-            let request = launch_records(&rig)[0].status.request_id.clone();
-            rig.bridge
-                .launch_refused(&request, "at most 16 sessions can run at once".into());
-            assert_eq!(launch_records(&rig)[0].status.state, LaunchState::Failed);
-            rig.until(|r| {
-                r.bridge
-                    .work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .open_tasks()
-                    .unwrap()
-                    .first()
-                    .is_some_and(|t| t.status.state == WorkState::Failed)
-            })
-            .await;
-            let task = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .open_tasks()
-                .unwrap()
-                .remove(0);
-            assert_eq!(
-                task.status.detail,
-                "approved route launch not started: at most 16 sessions can run at once"
-            );
-        });
-    }
-
     /// The principals a store's unfinished tasks name are kept from the
     /// bridge's open on (`HostBridge::open`), before any control write: a
     /// browser principal fenced before the restart keeps its control state
@@ -8656,6 +7700,8 @@ principals = ["browser:b"]
             .unwrap();
             bridge.work.config = config;
             bridge.work.store = Some(Store::open(&state).unwrap());
+            // The session journal's recovery, which a tick runs.
+            bridge.recovered = true;
             for _ in 0..3 {
                 bridge.work.scheduled = Instant::now();
                 bridge.work_pass(&mut cx);
@@ -8761,6 +7807,66 @@ principals = ["browser:b"]
             bridge.exec(effects, &mut cx);
             bridge.sync_local(&mut cx);
             assert!(bridge.local_attachment().is_empty());
+        });
+    }
+
+    /// A host with no pinned device list, agent hosting on, sets up nothing
+    /// of delegated host work at its first pass: no internal `host-work`
+    /// attachment, no `principals` entry, no control table and no clock row
+    /// in its store. The pin made later sets it all up in the very next
+    /// pass, services `busy` until the control feed is read.
+    #[test]
+    fn an_unpinned_host_sets_up_nothing_of_delegated_host_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(dir.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let toml = dir.path().join("runtime.toml");
+            let root = dir.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&toml, rig_toml_head(&root)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let journal = dir.path().join("runtime/journal");
+            let mut app = App::new();
+            app.hosted = Some(Default::default());
+            app.astation_reconnect = false;
+            let mut sessions = BTreeMap::new();
+            let mut bridge = HostBridge::open(&journal, None, Clock::default()).unwrap();
+            bridge.work.available = true;
+            let named = || {
+                std::fs::read_to_string(journal.join("principals"))
+                    .is_ok_and(|text| text.contains("\"host-work\""))
+            };
+            let count = |bridge: &HostBridge, sql: &str| -> i64 {
+                let store = bridge.work.store.as_ref().expect("hosting on: open");
+                store.db.query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            const CONTROL: &str =
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'control%'";
+            const MAIL: &str = "SELECT count(*) FROM sqlite_master WHERE type='table'
+                AND (name LIKE 'mailbox%' OR name LIKE 'native%')";
+
+            bridge.tick(&mut app, &mut sessions, false);
+            assert!(bridge.hosting_enabled(), "hosting is on");
+            assert!(!bridge.list_pinned());
+            assert_eq!(bridge.host_work_attachment(), None);
+            assert!(!named(), "no principals entry");
+            assert_eq!(count(&bridge, CONTROL), 0, "no control table");
+            assert_eq!(count(&bridge, MAIL), 0, "no mailbox table");
+            assert_eq!(count(&bridge, "SELECT count(*) FROM clock"), 0);
+            assert!(!bridge.controls_unchecked());
+
+            // The pin comes while the runtime runs.
+            bridge.list_pinned_in_test = true;
+            bridge.tick(&mut app, &mut sessions, false);
+            assert!(bridge.host_work_attachment().is_some());
+            assert!(named());
+            assert!(count(&bridge, CONTROL) > 0, "the control tables");
+            assert!(bridge.r9.services_unchecked(), "services wait for the feed");
         });
     }
 

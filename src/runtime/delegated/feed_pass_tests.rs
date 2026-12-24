@@ -20,6 +20,22 @@ fn clocks_after(ms: u64) -> crate::runtime::delegated::sync::Clocks {
 /// The feed of the host's own Station in these tests.
 const OWN_FEED: &str = "33333333-3333-4333-8333-333333333333";
 
+/// The Station on `station`'s link tells no native mailbox (designs/
+/// offline-tasks.md §3.7): two `heads` naming none after this host's
+/// announcement on the socket.
+fn tells_no_native(station: &mut crate::runtime::delegated::station::Station, s: &Senders) {
+    station.on_route(crate::session_protocol::r9::route::RouteContact {
+        proofs: 1,
+        retirements: 1,
+        announced: 1,
+        announced_proof: 1,
+        announced_retirements: 1,
+    });
+    for _ in 0..2 {
+        station.receive(&heads_text(&[], s.log.log.head()), None, None);
+    }
+}
+
 /// [`with_bot`] with the feeds alone deciding (no control view standing in,
 /// every gate closed, the standings the feeds'), and the host's Station
 /// link to [`ORIGIN`], up.
@@ -34,13 +50,12 @@ fn fed_host(rig: &mut LocalRig, root: &Path, os: &ManualOs) -> Senders {
     }
     let mut station = Station::new();
     station.sync_link(Some(1), 1, || LinkKind::Routed, || Some(ORIGIN.to_string()));
+    tells_no_native(&mut station, &s);
     rig.bridge.station = Some(station);
-    // Its Station link reads no native mailbox (`Station::new`), and the
-    // bridge runs none (designs/offline-tasks.md §3.2: the native
-    // mailbox's own tests are `mail_pass_tests.rs`'s).
-    rig.bridge.features.native_mail = false;
     rig.bridge.ensure_feeds();
     rig.bridge.sync_list_view();
+    rig.bridge.mail_observe();
+    rig.bridge.mail_step();
     // What a pass does first: the sync sees the link, the time, the feeds.
     rig.bridge.feed_advance(clocks_after(0));
     assert!(rig.bridge.start_view().list.is_some());
@@ -370,7 +385,7 @@ fn pending_records_are_reverified_at_load_and_when_the_list_moves() {
 }
 
 /// `atem status`'s `Control feeds:` line (host-work-v1 §11.4, Decisions 12
-/// and 20): none with the hook off; a damaged control state with the way
+/// and 20): none with no list pinned; a damaged control state with the way
 /// out; the host's own Station's gate in the start check's order, why it is
 /// closed (a refusal: Decision 20's text; a device list that differs from
 /// the Station's at the announced `seq`), with the evidence and pending
@@ -384,12 +399,18 @@ fn the_control_feeds_status_line() {
     use atem_client::encoding::Hash32;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        assert_eq!(rig.bridge.feeds_status(), None, "the hook off: as main");
+        assert_eq!(rig.bridge.feeds_status(), None, "no list pinned");
         let os = ManualOs::at(host_now().wall_ms);
         let mut s = fed_host(&mut rig, root, &os);
+        // Host senders' mailbox: the rig's Station announced none.
+        let mail = |rig: &LocalRig| format!("; {}", rig.bridge.mail_status().unwrap());
+        assert!(mail(&rig).starts_with("; host senders' mailbox not checked ("));
         assert_eq!(
             rig.bridge.feeds_status().unwrap(),
-            "revocations not yet checked (waiting for the Station's heads); 0 kept as evidence, 0 pending; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)"
+            format!(
+                "revocations not yet checked (waiting for the Station's heads); 0 kept as evidence, 0 pending{}; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)",
+                mail(&rig)
+            )
         );
         let head = s.log.log.head();
         bridge_heads(&mut rig, 1, head);
@@ -397,7 +418,10 @@ fn the_control_feeds_status_line() {
         bridge_page(&mut rig, 1, &[(1, &cover)]);
         assert_eq!(
             rig.bridge.feeds_status().unwrap(),
-            format!("revocations checked ({ORIGIN}); 0 kept as evidence, 0 pending")
+            format!(
+                "revocations checked ({ORIGIN}); 0 kept as evidence, 0 pending{}",
+                mail(&rig)
+            )
         );
         // A record that fails verification (Task 33 review m7: the feed
         // store's alerts are in the summary too).
@@ -419,7 +443,8 @@ fn the_control_feeds_status_line() {
         let line = rig.bridge.feeds_status().unwrap();
         assert!(
             line.starts_with(&format!(
-                "revocations checked ({ORIGIN}); 1 kept as evidence, 0 pending; 1 alert(s) since the start, the latest: a control record from the feed of {ORIGIN} kept as evidence (bad_signature"
+                "revocations checked ({ORIGIN}); 1 kept as evidence, 0 pending{}; 1 alert(s) since the start, the latest: a control record from the feed of {ORIGIN} kept as evidence (bad_signature",
+                mail(&rig)
             )),
             "{line}"
         );
@@ -457,7 +482,8 @@ fn the_control_feeds_status_line() {
         assert_eq!(
             rig.bridge.feeds_status().unwrap(),
             format!(
-                "revocations not yet checked ({REFUSED_STATUS}); 1 kept as evidence, 0 pending; 2 alert(s) since the start, the latest: {REFUSED_STATUS}"
+                "revocations not yet checked ({REFUSED_STATUS}); 1 kept as evidence, 0 pending{}; 2 alert(s) since the start, the latest: {REFUSED_STATUS}",
+                mail(&rig)
             )
         );
         // An alert of the sync's: counted, the latest named.
@@ -542,6 +568,7 @@ fn a_reset_read_during_a_pause_lowers_the_cursor_before_the_gate_opens() {
         rig.bridge.work.config_problem = Some("paused by the test".into());
         let station = rig.bridge.station.as_mut().unwrap();
         station.sync_link(Some(2), 2, || LinkKind::Routed, || Some(ORIGIN.to_string()));
+        tells_no_native(station, &s);
         rig.bridge.feed_advance(clocks_after(4_000));
         // The Station rolled its feed back to position 1.
         bridge_heads(&mut rig, 1, head);
@@ -595,38 +622,6 @@ fn feeds_of_another_list_than_the_committed_one_take_no_page() {
                 .gates
                 .open_for(&native, Some(ORIGIN))
         );
-    });
-}
-
-/// Ruling T33c: the durable reset mark comes with the feeds' tables, so a
-/// host with the hook off (as main) has no such table, and no row; nor any
-/// Station link, sync or status line, and the pass's Station step does
-/// nothing with a Station's messages (ruling T33e: hook off = main).
-#[test]
-fn the_reset_mark_is_no_table_with_the_hook_off() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        assert!(!rig.bridge.features.delegated);
-        passes(&mut rig, 3);
-        assert!(rig.bridge.station.is_none());
-        let page = page_text(&rig, 1, &[]);
-        let mut cx = Cx {
-            client: &rig.app.astation_client,
-            sessions: &mut rig.sessions,
-        };
-        rig.bridge.station_pass(vec![(page, None)], &mut cx);
-        assert!(rig.bridge.station.is_none());
-        assert_eq!(rig.bridge.feeds_status(), None);
-        let store = rig.bridge.work.store.as_ref().expect("hosting on");
-        let tables: u32 = store
-            .db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 0);
     });
 }
 
@@ -937,89 +932,6 @@ fn an_ack_goes_only_after_its_commit() {
     });
 }
 
-/// Task 36 (hook off = main): with `host.delegated` off (the hook removed
-/// with delegated tasks left: the feeds still load, and a pending record
-/// still applies when the device list moves) no acknowledgment table is
-/// made and no result is kept; a pass sends no ack (there is no Station
-/// link).
-#[test]
-fn with_the_hook_off_no_acknowledgment_is_kept_or_sent() {
-    use crate::runtime::delegated::feeds::Feeds;
-    use crate::session_protocol::membership::r9log::{auth, secret};
-    use atem_client::control::ControlAction;
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut s = fed_host(&mut rig, root, &os);
-        let head = s.log.log.head();
-        bridge_heads(&mut rig, 1, head);
-        // A service the list doesn't hold yet: its record waits.
-        s.log
-            .keys
-            .insert_ed25519(auth("svc-new"), &secret("svc-new auth"));
-        let new = own_record(&s.log, "svc-new", ControlAction::Cover, 1);
-        bridge_page(&mut rig, 1, &[(1, &new)]);
-        // The hook removed, as a runtime started without it finds a store
-        // that never had it.
-        let db = |rig: &LocalRig| -> i64 {
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT count(*) FROM sqlite_master WHERE name='control_acks'",
-                    [],
-                    |r| r.get(0),
-                )
-                .unwrap()
-        };
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .db
-            .execute_batch("DROP TABLE control_acks;")
-            .unwrap();
-        rig.bridge.features = HostFeatures::default();
-        rig.bridge.station = None;
-        rig.bridge.work.feeds = Feeds::Unloaded;
-        rig.bridge.ensure_feeds();
-        assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        let pending = |rig: &LocalRig| match &rig.bridge.work.feeds {
-            Feeds::Loaded(feeds) => feeds.pending_len(),
-            _ => panic!("loaded"),
-        };
-        assert_eq!(pending(&rig), 1);
-        // The list moves: the record applies, and nothing is owed for it.
-        let entry = s.log.add_service(
-            "svc-new",
-            &["host"],
-            None,
-            &["notify", "prompt", "view"],
-            host_now().wall_ms + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, entry);
-        rig.bridge.feeds_reverify();
-        assert_eq!(pending(&rig), 0, "applied");
-        assert_eq!(db(&rig), 0, "no acknowledgment table");
-        let mut sent = rig.app.astation_client.capture_sent_for_test();
-        passes(&mut rig, 2);
-        assert!(acks_in(&sent.texts()).is_empty());
-        // Only unlock custody's Station link (a pinned list; every build
-        // since the cutover): no feed on it.
-        assert!(
-            rig.bridge
-                .station
-                .as_ref()
-                .is_none_or(|s| s.dump()["feeds"] == false)
-        );
-        assert_eq!(db(&rig), 0);
-    });
-}
-
 /// Review m5 (ruling T36a): when the acks' sent mark can't be written, the
 /// sends are kept in memory all the same: nothing goes again on that
 /// connection pass after pass (the Station gets no stream of duplicates);
@@ -1184,8 +1096,8 @@ fn a_heads_before_host_works_pass_finds_the_delegated_clock() {
 /// apart. A control record that fails verification is kept as evidence
 /// and raises a control alert (Decision 12: `runtime.log`, at most hourly;
 /// counted on the `Control feeds:` line); a delegated task of unknown
-/// outcome raises an owner's alert (I.4.6, §11.3: `alert_list`, the
-/// `Delegated:` count, its push hint). Neither shows where the other does.
+/// outcome raises an owner's alert (I.4.6, §11.3: the `Delegated:` count).
+/// Neither shows where the other does.
 #[test]
 fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
     use crate::runtime::protocol::DelegatedStatus;
@@ -1195,7 +1107,6 @@ fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut s = fed_host(&mut rig, root, &os);
-        alerts_on(&mut rig);
         // An unknown outcome of the phone's (its task never started: the
         // gate is closed until the Station's heads).
         let template = phone_task(
@@ -1236,8 +1147,7 @@ fn control_alerts_and_unknown_outcome_alerts_stay_apart() {
             "{line}"
         );
         // The owner's alerts: the unknown outcome only.
-        let (alerts, more) = page_for(&mut rig, &s.phone, None);
-        assert!(!more);
+        let alerts = listed(&rig);
         assert_eq!(
             alerts.iter().map(|a| a.task_id.clone()).collect::<Vec<_>>(),
             unknown
