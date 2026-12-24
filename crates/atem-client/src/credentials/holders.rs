@@ -32,7 +32,7 @@ pub struct LiveProject {
     pub project_id: String,
     /// Its hosts: current hosts of the list.
     pub hosts: Vec<String>,
-    /// The repo keys it holds, in their lowercase canonical form.
+    /// The repo keys it holds (`crate::project::is_repo_key`).
     pub repos: Vec<String>,
 }
 

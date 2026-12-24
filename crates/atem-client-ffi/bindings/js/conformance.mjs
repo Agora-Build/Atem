@@ -6,8 +6,9 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the unlock custody vectors
-// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) run through the WASM binding
+// (fixtures/custody/custody-v1.json), the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) and the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) run through the WASM binding
 // under Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
@@ -2990,13 +2991,13 @@ check("credentials: derivations, remotes and names", () => {
 check("credentials: the four scopes, the lookup's order and the references", () => {
   // A scope takes its own id. The two kinds a typed binding can't write
   // are refused here by the binding's own reader of the scope.
-  eq(cred.scopes.invalid.length, 15);
+  eq(cred.scopes.invalid.length, 20);
   let typed = 0;
   for (const c of cred.scopes.invalid) {
     if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
     eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
   }
-  eq(typed, 13);
+  eq(typed, 18);
   eq(cred.scopes.order.length, 6);
   for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
   eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
@@ -4065,6 +4066,89 @@ check("key_needed hints: verify, open, acks, refusals and the other kinds", () =
   eq(book.offerKey(m.verifyKeyHint(str(hints[3]), logL(), nowK, "client")), "accepted");
   eq(book.isKeyResolved(open.need()), true);
   eq(book.offerKey(m.verifyKeyHint(str(hints[1]), logL(), nowK, "client")), "ignored_after_resolved");
+});
+
+// ------------------------------- the field seal and a project's repos document
+const pr = JSON.parse(readFileSync(join(fixturesDir, "projects", "project-repos-v1.json"), "utf8"));
+const prK = (kid) => unhex(pr.inputs.k[kid].secret);
+function refusal(kind, f) {
+  try {
+    f();
+  } catch (e) {
+    eq(e.kind, kind, `${e.code}/${e.detail}`);
+    return [e.code, e.detail];
+  }
+  throw new Error(`expected a ${kind} refusal`);
+}
+check("project repos: the field seals, both ways", () => {
+  for (const c of pr.field_seals) {
+    const plain = unhex(c.plain);
+    eq(m.fieldSealWithNonce(c.kid, unhex(c.key), c.record, c.field, plain, unhex(c.nonce)), c.text, c.name);
+    const fresh = m.fieldSeal(c.kid, unhex(c.key), c.record, c.field, plain);
+    for (const text of [c.text, fresh]) {
+      eq(hex(m.fieldOpen(c.kid, unhex(c.key), c.record, c.field, text)), c.plain, c.name);
+      if (text !== "") eq(m.fieldKid(text), c.kid);
+    }
+  }
+});
+check("project repos: a field that doesn't open", () => {
+  for (const c of pr.field_open_refused) {
+    eq(refusal("field", () => m.fieldOpen(c.kid, prK(c.kid), c.record, c.field, c.text))[0], c.code, c.name);
+  }
+  eq(refusal("field", () => m.fieldSeal("0123abcd", new Uint8Array(31), "r", "f", utf8("x")))[0], "bad_key");
+  eq(refusal("field", () => m.fieldSeal("0123ABCD", new Uint8Array(32), "r", "f", utf8("x")))[0], "bad_kid");
+});
+check("project repos: documents built, read, hashed, sealed and opened", () => {
+  for (const c of pr.documents) {
+    const made = m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos);
+    eq(hex(made.document), hex(utf8(c.document)), c.name);
+    eq([made.projectId, made.repos, made.reposHash], [c.project_id, c.sorted, c.repos_hash]);
+    eq(m.projectReposHash(utf8(c.document)), c.repos_hash);
+    const built = m.projectReposBuild(c.project_id, c.repos);
+    eq(built.repos, c.sorted);
+    eq(built.reposHash !== c.repos_hash, true, "a fresh salt");
+    for (const [kid, sealed] of Object.entries(c.sealed)) {
+      eq(m.projectReposSealWithNonce(kid, prK(kid), made.document, unhex(sealed.nonce)), sealed.text, c.name);
+      for (const text of [sealed.text, m.projectReposSeal(kid, prK(kid), made.document)]) {
+        eq(hex(m.projectReposOpen(kid, prK(kid), c.project_id, text)), hex(made.document));
+      }
+    }
+  }
+  for (const c of pr.remotes) {
+    const key = m.projectKeyOfRemote(c.remote);
+    eq(key ?? null, c.key, c.remote);
+    if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
+  }
+  for (const c of pr.reads) {
+    const got = m.projectReposRead(utf8(c.document));
+    eq(hex(got.document), hex(utf8(c.document)), c.name);
+    eq([got.projectId, got.repos, got.reposHash], [c.project_id, c.repos, c.repos_hash]);
+  }
+});
+check("project repos: documents the builder and the reader refuse", () => {
+  for (const c of pr.build_refused) {
+    eq(refusal("repos", () => m.projectReposBuildWithSalt(c.project_id, unhex(c.salt), c.repos)), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.read_refused) {
+    eq(refusal("repos", () => m.projectReposRead(utf8(c.document))), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.read_refused_bytes) {
+    eq(refusal("repos", () => m.projectReposRead(unhex(c.document_hex))), [c.code, c.reason], c.name);
+  }
+  for (const c of pr.padded.cases) {
+    const bytes = utf8(pr.padded.document.padEnd(c.bytes, " "));
+    eq(m.projectReposHash(bytes), c.repos_hash);
+    if (c.code === null) eq(m.projectReposRead(bytes).reposHash, c.repos_hash);
+    else eq(refusal("repos", () => m.projectReposRead(bytes)), [c.code, c.reason]);
+  }
+});
+check("project repos: an opened document accepted for its entry, in order", () => {
+  for (const c of pr.acceptance) {
+    const accept = () => m.projectReposAccept(utf8(c.document), c.entry.repos_hash, c.entry.id);
+    if (c.code === null) eq(accept().reposHash, c.entry.repos_hash, c.name);
+    else eq(refusal("repos", accept), [c.code, c.reason], c.name);
+  }
+  eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

@@ -16,9 +16,9 @@
 //! An empty salt is 32 zero bytes (RFC 5869). `scope_hmac` is 32 raw bytes
 //! inside `name_hmac`'s input, as the HMAC gave it. The ids are those of
 //! projects.md: a host's device-list id, a project's id (a lowercase UUID
-//! v4) and a repo key, the lowercase canonical key
-//! `crate::project::project_key_of_remote` makes
-//! (`github.com/agora-build/dialf`): never empty, never a remote as typed
+//! v4) and a repo key (`crate::project::is_repo_key`: exactly what
+//! `crate::project::project_key_of_remote` makes of a remote,
+//! `github.com/agora-build/dialf`): never empty, never a remote as typed
 //! or its original-case label (`github.com/Agora-Build/DialF`, which would
 //! give another hmac), and never a `local:` key: a reader computes no
 //! `scope_hmac` for one, and a manager refuses to make one.
@@ -32,6 +32,7 @@ use super::statements::id_ok;
 use super::{CredResult, Refusal};
 use crate::domain::{IDX_NAME, IDX_SCOPE};
 use crate::encoding::{Hash32, enc};
+use crate::project::is_repo_key;
 use crate::session::wire::is_uuid_v4;
 
 /// A row's scope: its kind and, for all but `global`, its id (each checked
@@ -66,20 +67,15 @@ impl Scope {
         Ok(Scope::Project(project_id.to_owned()))
     }
 
-    /// A repo's scope, for its lowercase canonical key. Refused
-    /// (`malformed`): an empty key, a `local:` key (a checkout with no
-    /// usable remote has no repo scope) and a key that isn't its own
-    /// lowercase (a label or a remote as typed, never the key).
+    /// A repo's scope, for its repo key ([`is_repo_key`]: exactly what
+    /// `crate::project::project_key_of_remote` makes of some remote).
+    /// Refused (`malformed`): anything else, so an empty key, a `local:`
+    /// key (a checkout with no usable remote has no repo scope), a label
+    /// and a remote as typed.
     pub fn repo(repo_key: &str) -> CredResult<Scope> {
-        if repo_key.is_empty() {
-            return Err(Refusal::malformed("a repo key is never empty"));
-        }
-        if repo_key.starts_with("local:") {
-            return Err(Refusal::malformed("a local: key has no repo scope"));
-        }
-        if repo_key.to_lowercase() != repo_key {
+        if !is_repo_key(repo_key) {
             return Err(Refusal::malformed(
-                "a repo key is the lowercase canonical key, never a label",
+                "a repo key is the canonical key of a remote, never a label",
             ));
         }
         Ok(Scope::Repo(repo_key.to_owned()))
@@ -259,6 +255,11 @@ mod tests {
             "local:scratch",
             "local:DialF",
             "github.com/Agora-Build/DialF",
+            "github.com",
+            "github.com/agora-build/dialf.git",
+            "github.com/agora-build/dialf/",
+            "github.com:443/agora-build/dialf",
+            "github.com/agora-build/dial f",
         ] {
             assert_eq!(Scope::repo(bad).unwrap_err().code(), "malformed", "{bad}");
         }

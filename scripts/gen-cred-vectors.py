@@ -60,6 +60,7 @@ import hmac
 import json
 import re
 import sys
+import unicodedata
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, x25519
@@ -328,35 +329,46 @@ def ascii_lower(name):
     return name.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
 
 
+# Unicode's White_Space, the data `atem_client::project` reads a remote by.
+WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+
+
 def remote_label(url):
     """`atem_client::project::remote_label`, written again from its doc."""
-    u = url.strip()
-    if not u:
-        return None
+    u = url.strip(WHITE_SPACE)
     if "://" in u:
         rest = u[u.index("://") + 3 :]
         authority, _, path = rest.partition("/")
         host = authority.rsplit("@", 1)[-1]
-        if ":" in host:
-            h, port = host.rsplit(":", 1)
-            if re.fullmatch(r"[0-9]+", port):
-                host = h
+        host = re.sub(r"(:[0-9]+)+$", "", host, flags=re.ASCII)
     elif ":" in u:
         left, path = u.split(":", 1)
+        if "/" in left:
+            return None
         host = left.rsplit("@", 1)[-1]
     else:
         return None
-    path = path.strip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
+    before = None
+    while path != before:
+        before = path
+        path = path.strip("/")
+        path = path[:-4] if ascii_lower(path).endswith(".git") else path
     if not host or not path:
         return None
-    return f"{host}/{path}"
+    label = f"{host}/{path}"
+    hidden = any(c in WHITE_SPACE or unicodedata.category(c) in ("Cc", "Cf") for c in label)
+    return None if hidden or ascii_lower(label[:6]) == "local:" else label
 
 
 def project_key_of_remote(url):
     label = remote_label(url)
-    return label.lower() if label is not None else None
+    return ascii_lower(label) if label is not None else None
+
+
+def repo_key_ok(key):
+    """`atem_client::project::is_repo_key`: exactly what the normalizer makes
+    of some remote."""
+    return project_key_of_remote("https://" + key) == key
 
 
 def i_name(index_key):
@@ -381,7 +393,7 @@ def scope_ok(kind, ident=None):
     if kind == "project":
         return UUID4_RE.fullmatch(ident) is not None
     if kind == "repo":
-        return ident != "" and not ident.startswith("local:") and ident.lower() == ident
+        return repo_key_ok(ident)
     return False
 
 
@@ -2226,6 +2238,11 @@ def build_scopes():
         ("repo", ""),
         ("repo", "local:scratch"),
         ("repo", "github.com/Agora-Build/DialF"),
+        ("repo", "github.com"),
+        ("repo", "github.com/agora-build/dialf.git"),
+        ("repo", "github.com/agora-build/dialf/"),
+        ("repo", "github.com:443/agora-build/dialf"),
+        ("repo", "github.com/agora-build/dial f"),
         ("Global", None),
         ("account", "x"),
     ]

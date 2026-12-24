@@ -214,7 +214,8 @@ cred_unit_enum! {
 cred_record! {
     /// A scope: `global` (no `id`), a host's (`id` its `host_id`), a
     /// project's (`id` its `project_id`, a lowercase UUID v4) or a repo's
-    /// (`id` its lowercase canonical repo key, never a `local:` one).
+    /// (`id` its repo key by the core's `is_repo_key`, never a `local:`
+    /// one).
     pub struct CredScope {
         pub kind: CredScopeKind,
         pub id: Option<String>,
@@ -1245,8 +1246,7 @@ pub fn cred_read_order(
 /// `scope_hmac` of `scope` under the 32-byte index key
 /// (`Credential{malformed}` for a scope outside its rule: a `global` with
 /// an id, another without one, a host id outside the id rule, a project id
-/// that isn't a lowercase UUID v4, a repo key that isn't a lowercase
-/// canonical one).
+/// that isn't a lowercase UUID v4, a repo's id that isn't a repo key).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn cred_scope_hmac(index_key: Vec<u8>, scope: CredScope) -> Result<String> {
     let keys = IndexKeys::derive(&*secret32(index_key, "an index key")?);

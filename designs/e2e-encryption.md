@@ -6025,9 +6025,10 @@ Astation calls the shared core's rule, with no parser of its own.
 - A scope's id (`credentials.md` "Scopes and keys"): none for `global`; a
   host's device-list `host_id`; a project's id, a lowercase UUID v4; a
   repo's key.
-- Repo key: the lowercase canonical key
-  `atem_client::project::project_key_of_remote` makes
-  (`github.com/agora-build/dialf`), never empty, and only that: a
+- Repo key: the canonical key
+  `atem_client::project::project_key_of_remote` makes of a remote
+  (`github.com/agora-build/dialf`; `is_repo_key`, projects.md §3), never
+  empty, and only that: a
   `scope_hmac` is never computed over a remote as typed or its
   original-case label (`github.com/Agora-Build/DialF`), which the vectors'
   `remotes` cases show give another hmac (#236 review M15). Managers

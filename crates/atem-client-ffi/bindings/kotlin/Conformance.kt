@@ -6,8 +6,9 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the unlock custody vectors
-// (fixtures/custody/custody-v1.json) and the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) run through the Kotlin binding
+// (fixtures/custody/custody-v1.json), the K rotation v2 vectors
+// (fixtures/keys/keys-v1.json) and the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -49,6 +50,8 @@ fun AtemException.codeOf(): String = when (this) {
     is AtemException.Credential -> code
     is AtemException.Custody -> code
     is AtemException.Keys -> code
+    is AtemException.Field -> code
+    is AtemException.Repos -> code
     is AtemException.BadWelcome -> "bad_welcome"
     is AtemException.Request -> "request"
     is AtemException.State -> "state"
@@ -67,6 +70,8 @@ fun AtemException.detailOf(): String? = when (this) {
     is AtemException.Credential -> detail
     is AtemException.Custody -> detail
     is AtemException.Keys -> detail
+    is AtemException.Field -> detail
+    is AtemException.Repos -> detail
     is AtemException.BadWelcome -> check
     is AtemException.Request -> detail
     is AtemException.State -> detail
@@ -3505,14 +3510,14 @@ fun main(args: Array<String>) {
         // A scope takes its own id. The two kinds this typed binding can't
         // write are no scope at all.
         val invalid = cred["scopes"]["invalid"].arr()
-        eq(invalid.size, 15)
+        eq(invalid.size, 20)
         var typed = 0
         for (c in invalid) {
             val kind = credScopeKind(c["scope"].s()) ?: continue
             typed++
             eq(credCode { credScopeHmac(credIndex, CredScope(kind, c["id"] as String?)) }.first, "malformed", Json.write(c))
         }
-        eq(typed, 13)
+        eq(typed, 18)
         val order = cred["scopes"]["order"].arr()
         eq(order.size, 6)
         for (c in order) {
@@ -4679,6 +4684,103 @@ fun main(args: Array<String>) {
         eq(book.offerKey(verifyKeyHint(Json.write(hints[3]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.ACCEPTED)
         eq(book.isKeyResolved(open.need()), true)
         eq(book.offerKey(verifyKeyHint(Json.write(hints[1]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.IGNORED_AFTER_RESOLVED)
+    }
+
+    // --------------------------- the field seal and a project's repos document
+    val pr = Json.parse(File(File(dir, "projects"), "project-repos-v1.json").readText())
+    fun prK(kid: String) = unhex(pr["inputs"]["k"][kid]["secret"].s())
+    fun prStrings(v: Any?) = v.arr().map { it.s() }
+    fun fieldCode(f: () -> Unit): String {
+        try {
+            f()
+        } catch (e: AtemException.Field) {
+            return e.code
+        }
+        throw AssertionError("expected a field refusal")
+    }
+    fun reposRefusal(f: () -> Unit): Pair<String, String> {
+        try {
+            f()
+        } catch (e: AtemException.Repos) {
+            return e.code to e.detail
+        }
+        throw AssertionError("expected a repos refusal")
+    }
+    check("project repos: the field seals, both ways") {
+        for (c in pr["field_seals"].arr()) {
+            val (kid, record, field) = listOf(c["kid"].s(), c["record"].s(), c["field"].s())
+            val plain = unhex(c["plain"].s())
+            eq(fieldSealWithNonce(kid, unhex(c["key"].s()), record, field, plain, unhex(c["nonce"].s())), c["text"], c["name"].s())
+            val fresh = fieldSeal(kid, unhex(c["key"].s()), record, field, plain)
+            for (text in listOf(c["text"].s(), fresh)) {
+                eq(hex(fieldOpen(kid, unhex(c["key"].s()), record, field, text)), c["plain"], c["name"].s())
+                if (text.isNotEmpty()) eq(fieldKid(text), kid)
+            }
+        }
+    }
+    check("project repos: a field that doesn't open") {
+        for (c in pr["field_open_refused"].arr()) {
+            val kid = c["kid"].s()
+            eq(fieldCode { fieldOpen(kid, prK(kid), c["record"].s(), c["field"].s(), c["text"].s()) }, c["code"], c["name"].s())
+        }
+        eq(fieldCode { fieldSeal("0123abcd", ByteArray(31), "r", "f", utf8("x")) }, "bad_key")
+        eq(fieldCode { fieldSeal("0123ABCD", ByteArray(32), "r", "f", utf8("x")) }, "bad_kid")
+    }
+    check("project repos: documents built, read, hashed, sealed and opened") {
+        for (c in pr["documents"].arr()) {
+            val id = c["project_id"].s()
+            val bytes = utf8(c["document"].s())
+            val made = projectReposBuildWithSalt(id, unhex(c["salt"].s()), prStrings(c["repos"]))
+            eq(hex(made.document), hex(bytes), c["name"].s())
+            eq(Triple(made.projectId, made.repos, made.reposHash), Triple(id, prStrings(c["sorted"]), c["repos_hash"].s()))
+            eq(projectReposHash(bytes), c["repos_hash"])
+            val built = projectReposBuild(id, prStrings(c["repos"]))
+            eq(built.repos, prStrings(c["sorted"]))
+            eq(built.reposHash != c["repos_hash"].s(), true, "a fresh salt")
+            for ((kid, sealed) in c["sealed"].obj()) {
+                eq(projectReposSealWithNonce(kid, prK(kid), bytes, unhex(sealed["nonce"].s())), sealed["text"], c["name"].s())
+                for (text in listOf(sealed["text"].s(), projectReposSeal(kid, prK(kid), bytes))) {
+                    eq(hex(projectReposOpen(kid, prK(kid), id, text)), hex(bytes))
+                }
+            }
+        }
+        for (c in pr["remotes"].arr()) {
+            val key = projectKeyOfRemote(c["remote"].s())
+            eq(key, c["key"], c["remote"].s())
+            if (key != null) eq(projectReposBuild(pr["documents"][0]["project_id"].s(), listOf(key)).repos, listOf(key))
+        }
+        for (c in pr["reads"].arr()) {
+            val got = projectReposRead(utf8(c["document"].s()))
+            eq(hex(got.document), hex(utf8(c["document"].s())), c["name"].s())
+            eq(Triple(got.projectId, got.repos, got.reposHash), Triple(c["project_id"].s(), prStrings(c["repos"]), c["repos_hash"].s()))
+        }
+    }
+    check("project repos: documents the builder and the reader refuse") {
+        for (c in pr["build_refused"].arr()) {
+            val got = reposRefusal { projectReposBuildWithSalt(c["project_id"].s(), unhex(c["salt"].s()), prStrings(c["repos"])) }
+            eq(got, c["code"].s() to c["reason"].s(), c["name"].s())
+        }
+        for (c in pr["read_refused"].arr()) {
+            eq(reposRefusal { projectReposRead(utf8(c["document"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
+        }
+        for (c in pr["read_refused_bytes"].arr()) {
+            eq(reposRefusal { projectReposRead(unhex(c["document_hex"].s())) }, c["code"].s() to c["reason"].s(), c["name"].s())
+        }
+        for (c in pr["padded"]["cases"].arr()) {
+            val bytes = utf8(pr["padded"]["document"].s().padEnd(c["bytes"].l().toInt(), ' '))
+            eq(projectReposHash(bytes), c["repos_hash"])
+            if (c["code"] == null) eq(projectReposRead(bytes).reposHash, c["repos_hash"])
+            else eq(reposRefusal { projectReposRead(bytes) }, c["code"].s() to c["reason"].s())
+        }
+    }
+    check("project repos: an opened document accepted for its entry, in order") {
+        for (c in pr["acceptance"].arr()) {
+            val entry = c["entry"]
+            val accept = { projectReposAccept(utf8(c["document"].s()), entry["repos_hash"].s(), entry["id"].s()) }
+            if (c["code"] == null) eq(accept().reposHash, entry["repos_hash"], c["name"].s())
+            else eq(reposRefusal { accept() }, c["code"].s() to c["reason"].s(), c["name"].s())
+        }
+        throwsCode("malformed") { projectReposAccept(utf8("{}"), "AB", "") }
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")
