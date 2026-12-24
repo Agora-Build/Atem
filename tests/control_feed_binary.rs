@@ -482,14 +482,17 @@ impl Rig {
     /// serves until the host's own Station's gate is open: whatever the
     /// host still has to read again (a reset, the start's recovery). Only
     /// for a gate known closed before (a dump from before the `heads` would
-    /// show one open already).
+    /// show one open already). On a link that announced `host.native_mail`
+    /// the native mailbox is read too, as in `cover_and_open`: a sync the
+    /// host sends after this returns stays unanswered, and a native's task
+    /// then waits `waiting for the Station's mailbox`.
     #[track_caller]
     fn open_gate(&self) {
         let deadline = Instant::now() + WAIT;
         loop {
             for _ in 0..10 {
                 self.station().serve(self.link());
-                if self.gate_open() {
+                if self.gate_open() && self.native_mail_read() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
