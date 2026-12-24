@@ -529,6 +529,11 @@ mod imp {
         append_line(&dir.join("used"), name);
     }
 
+    /// `<dir>/<name>`'s content; the marker stays.
+    pub fn membership_marker(name: &str) -> Option<String> {
+        std::fs::read_to_string(membership_dir()?.join(name)).ok()
+    }
+
     /// Takes `<dir>/<name>`'s content (the marker is removed).
     pub fn take_membership(name: &str) -> Option<String> {
         let dir = membership_dir()?;
@@ -912,12 +917,15 @@ pub fn crash_point(_name: &str, _what: &str) {
     }
 }
 
-/// The next device-list write fault (`<file>:<step>`), once.
-pub fn membership_fault() -> Option<String> {
+/// The next device-list write fault (`<file>:<step>`), once: taken only by
+/// the write it `names`, since the runtime writes through more than one
+/// store (the host encryption key's at its start).
+pub fn membership_fault(_names: impl Fn(&str) -> bool) -> bool {
     #[cfg(debug_assertions)]
-    return imp::take_membership("fail_next");
+    return imp::membership_marker("fail_next").is_some_and(|m| _names(&m))
+        && imp::take_membership("fail_next").is_some();
     #[cfg(not(debug_assertions))]
-    None
+    false
 }
 
 /// The runtime kills itself right after the next durable `membership.json`.

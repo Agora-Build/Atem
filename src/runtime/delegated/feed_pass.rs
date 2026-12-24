@@ -718,8 +718,7 @@ impl HostBridge {
     ///   not, released since or not, so a hold's result goes only after its
     ///   fence; a hold of a service the same batch revokes (one page or pass,
     ///   either order) asks none: the revoke's fence wins and closes after
-    ///   `unauthorized`, `revoked`; with it off a record still reaches the
-    ///   tasks it holds, but nothing of session-v1 (hook off = main);
+    ///   `unauthorized`, `revoked`;
     /// - then the services' r9 admission as the control state stands
     ///   ([`HostBridge::sync_services`]: the held services' `hello`s
     ///   refused, `HostBridge::sync_held`);
