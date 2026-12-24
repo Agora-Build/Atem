@@ -1059,7 +1059,6 @@ mod tests {
         let config = Limits {
             per_hour: 3,
             per_workflow: 3,
-            ..LIMITS
         };
         let row = |id: &str, from: &str, workflow: &str, state: &str, kind: Option<&str>| {
             let mut envelope = serde_json::json!({"workflow_id": workflow, "from_session": from});
