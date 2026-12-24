@@ -372,9 +372,8 @@ struct Verifier {
     /// `verifyCommit.host_trust_gen` (§R9.2).
     advertised: u64,
     /// host-work-v1 §11.5: Astation appends the host's `host_enc_key`
-    /// right after its `add_host` (the account's signing gate open); false:
-    /// the `add_host` only (the gate closed, or the key entry's append
-    /// failed).
+    /// right after its `add_host`; false: the `add_host` only (the key
+    /// entry's append failed).
     key_entry: bool,
     /// The public half of the host encryption key the last reveal carried.
     revealed: std::cell::Cell<Option<[u8; 32]>>,
@@ -4651,8 +4650,8 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
 /// revealed as `pairing/host_enc_key` (its trust generation, its id
 /// recorded), whether `deviceVerified`'s entries end at the `host_enc_key`
 /// Astation appended for it (the pinned list then names it) or at the
-/// `add_host` (the signing gate closed, or the append failed: no key entry
-/// yet, and `host_enc_key_get` later hands out this same key).
+/// `add_host` (the append failed: no key entry yet, and `host_enc_key_get`
+/// later hands out this same key).
 #[test]
 fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
     for key_entry in [true, false] {

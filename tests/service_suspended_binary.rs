@@ -18,7 +18,7 @@
 mod support;
 
 use atem_client::connect::Identity;
-use atem_client::control::{AckResult, ControlAck, ControlAction, ToStation};
+use atem_client::control::{ControlAck, ControlAction, ToStation};
 use atem_client::membership::ServiceScope;
 use serde_json::{Value, json};
 use std::cell::Cell;

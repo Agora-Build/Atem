@@ -370,7 +370,7 @@ fn pending_records_are_reverified_at_load_and_when_the_list_moves() {
         carry(&mut rig, &s.log, entry);
         rig.bridge.feeds_reverify();
         let head = s.log.log.head();
-        rig.bridge.work.reverified = Some((head.seq, head.hash, 0));
+        rig.bridge.work.reverified = Some((head.seq, head.hash));
         rig.bridge.ensure_feeds();
         assert_eq!(pending(&rig), 1, "loaded, not yet re-verified");
         rig.bridge.feeds_reverify();
@@ -874,11 +874,11 @@ fn an_ack_goes_only_after_its_commit() {
         assert_eq!(
             ack.results,
             [
-                AckResult::Record {
+                AckResult {
                     record_id: cover.record_id().into(),
                     effects: vec![applied(EffectKind::Cover)],
                 },
-                AckResult::Record {
+                AckResult {
                     record_id: revoke.record_id().into(),
                     effects: vec![
                         applied(EffectKind::Revocation),
@@ -918,10 +918,7 @@ fn an_ack_goes_only_after_its_commit() {
         let ids: Vec<String> = acks
             .iter()
             .flat_map(|a| a.results.iter())
-            .map(|r| match r {
-                AckResult::Record { record_id, .. } => record_id.clone(),
-                AckResult::Entry { .. } => unreachable!(),
-            })
+            .map(|r| r.record_id.clone())
             .collect();
         assert_eq!(
             ids,
@@ -938,7 +935,7 @@ fn an_ack_goes_only_after_its_commit() {
 /// a kept result goes at the next connection as usual.
 #[test]
 fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
-    use atem_client::control::{AckResult, ControlAction};
+    use atem_client::control::ControlAction;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -1002,10 +999,10 @@ fn a_failed_sent_mark_sends_nothing_again_on_that_connection() {
         );
         let again = acks_in(&sent.texts());
         assert!(
-            again.iter().any(|ack| ack.results.iter().any(|r| matches!(
-                r,
-                AckResult::Record { record_id, .. } if record_id == revoke.record_id()
-            ))),
+            again.iter().any(|ack| ack
+                .results
+                .iter()
+                .any(|r| r.record_id == revoke.record_id())),
             "{again:?}"
         );
     });
@@ -1266,15 +1263,11 @@ fn bridge_heads_quiet(rig: &mut LocalRig, head: u64, membership: atem_client::me
 /// The acknowledgments due now, handed to the link and marked sent: the
 /// record ids they carry.
 fn send_acks(rig: &mut LocalRig) -> Vec<String> {
-    use atem_client::control::AckResult;
     let due = rig.bridge.acks_due();
     let ids = due
         .iter()
         .flat_map(|d| d.ack.results.iter())
-        .filter_map(|r| match r {
-            AckResult::Record { record_id, .. } => Some(record_id.clone()),
-            AckResult::Entry { .. } => None,
-        })
+        .map(|r| r.record_id.clone())
         .collect();
     rig.bridge.acks_sent(&due);
     ids
@@ -1469,11 +1462,10 @@ fn acks_wait_for_the_stations_heads_on_each_link() {
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         assert!(
-            acks[0].results.iter().any(|r| matches!(
-                r,
-                atem_client::control::AckResult::Record { record_id, .. }
-                    if record_id == revoke.record_id()
-            )),
+            acks[0]
+                .results
+                .iter()
+                .any(|r| r.record_id == revoke.record_id()),
             "{acks:?}"
         );
     });

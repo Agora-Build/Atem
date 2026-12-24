@@ -1830,6 +1830,47 @@ mod tests {
         assert_eq!(refused.contact(), contact((0, 1), (0, 0, 0)));
     }
 
+    /// Held at an action this build doesn't know (designs/projects.md §8):
+    /// the host still answers the relay's challenge, its proof at its
+    /// committed head, and its link is held routed on the `ok`; it
+    /// announces no `host_features`. The hold over (it ends only at a
+    /// start, so on a new link), that link's proof's `ok` is followed by
+    /// the announcement.
+    #[test]
+    fn a_held_list_still_proves_its_route_and_announces_nothing() {
+        let mut log = TestLog::genesis("acct-1", &secret("route astation"));
+        log.add_host("host-1", 1, &secret("route host"));
+        let head = log.log.head();
+        let t0 = Instant::now();
+        let at = |ms| after(t0, ms);
+        let RouteState::Ready { id, key, .. } = ready_with(&log, "route host") else {
+            unreachable!()
+        };
+        let state = |held| RouteState::Ready {
+            held,
+            id: id.clone(),
+            key: key.clone(),
+        };
+        let handle = new_handle();
+        set(&handle, state(true));
+        let mut relay = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(
+            relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some(),
+            "a held host answers the challenge"
+        );
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(matches!(verdict, Some(RouteResult::Routed { .. })));
+        assert_eq!(relay.announcement(verdict.as_ref()), None, "held");
+        // The hold over (a build that knows the action read on): the host
+        // could answer all along, so the change asks for no reconnect, and
+        // the next link's proof is announced.
+        assert!(!set(&handle, state(false)));
+        let mut relay = LinkRoute::new(handle.clone(), ROOM, "atem-x");
+        assert!(relay.answer_at(&challenge_for(ROOM).1, at(0)).is_some());
+        let verdict = relay.on_reply_at(&ok("host-1", head), at(1_000));
+        assert!(relay.announcement(verdict.as_ref()).is_some());
+    }
+
     /// #120 7428460136, designs/offline-tasks.md §2.4: one `host_features`
     /// listing `host.senders` and `host.native_mail` follows each `ok` the
     /// route counts for its latest proof: once per proof (a fresh proof's

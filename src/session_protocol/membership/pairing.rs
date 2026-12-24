@@ -221,7 +221,7 @@ fn held_refused(index: usize, refusal: &HeldRefusal) -> String {
 }
 
 /// host-work-v1 §11.5: the entries end at this host's `add_host` (seq `A`;
-/// the signing gate closed, or the key entry's append failed), or at its
+/// the key entry's append failed), or at its
 /// `host_enc_key` at `A` + 1 naming exactly the key this ceremony revealed
 /// at its trust generation, with its `enc_sig` (the chain already verified
 /// that `enc_sig` against the `add_host`'s key). Its `retire_previous` is

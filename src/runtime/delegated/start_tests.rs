@@ -12,6 +12,7 @@ use crate::session_protocol::membership::DeferredStop;
 use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
 use crate::session_protocol::wire::{self, Permission, ReceiptState};
 use serde_json::json;
+use std::collections::BTreeSet;
 
 const HOST: &str = "host-a";
 const S1: &str = "ses-aaaaaaaaaaaa";
@@ -21,16 +22,9 @@ const HW: &str = "abababab-abab-4bab-8bab-abababababab";
 const PHONE: &str = "member:dev-phone";
 const BOT: &str = "service:svc-bot";
 const ORIGIN: &str = "https://station-dev.agora.build";
-/// A project entry of the bot's scope (`h1.<kid>.<hash>`, R9.6).
-const PROJECT: &str =
-    "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-/// Its kid.
-const KID: &str = "0a0b0c0d";
-/// Another project under that kid.
-const OTHER: &str = "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
 
-/// The list: the Mac, this host, the phone (`control`) and a bot scoped to
-/// projects; `change` edits it after (a removal, a demotion).
+/// The list: the Mac, this host, the phone (`control`) and a bot; `change`
+/// edits it after (a removal, a demotion).
 fn log_with(change: impl FnOnce(&mut TestLog)) -> TestLog {
     log_of(&["notify", "prompt", "view"], change)
 }
@@ -40,10 +34,9 @@ fn log_of(bot_ops: &[&str], change: impl FnOnce(&mut TestLog)) -> TestLog {
     let mut log = TestLog::genesis("account-a", &secret("start astation"));
     log.add_host(HOST, 1, &secret("start host"));
     log.add_native("dev-phone", &["control", "view"]);
-    log.add_service_projects(
+    log.add_service(
         "svc-bot",
         &[HOST],
-        Some(&[PROJECT]),
         None,
         bot_ops,
         host_now().wall_ms + 3_600_000,
@@ -60,6 +53,7 @@ fn state(log: &TestLog) -> ListState {
         faulted: false,
         unpaired: false,
         deferred: None,
+        needs_update: false,
     }
 }
 
@@ -102,12 +96,6 @@ fn workspace() -> crate::runtime::workspace_launch::ResolvedWorkspace {
         },
         repos_dir: "/tmp/start-check/runtime/repos".into(),
     }
-}
-
-/// The key a launch's `projects` scope is compared on: its workspace's
-/// project's (`task_project_key`).
-fn launch_key() -> String {
-    crate::runtime::project_scope::task_project_key(workspace().project.as_deref().unwrap())
 }
 
 fn feed() -> FeedRef {
@@ -180,7 +168,7 @@ impl super::super::ControlView for Covers {
 
 /// A view where the phone's and the bot's tasks may start: the list as
 /// `log` is, the route at revision 1, the phone's channel caught up, the
-/// bot covered by an open Station gate and its project's hash known.
+/// bot covered by an open Station gate.
 fn view(log: &TestLog) -> StartView {
     let mut view = StartView::new(HOST);
     view.list = Some(state(log));
@@ -195,9 +183,6 @@ fn view(log: &TestLog) -> StartView {
             ..SenderStanding::default()
         },
     );
-    view.scopes
-        .hashes
-        .insert((S1.into(), KID.into()), PROJECT.into());
     view.now_d_ms = Some(0);
     view
 }
@@ -268,44 +253,35 @@ fn a_halted_journal_alone_blocks_in_the_check() {
     assert_eq!(may_start(&v, &phone, Some(0)), Err(Event::AuthorityChanged));
 }
 
-/// Design I.4.3, "Locked credentials": a service whose `projects` scope
-/// can't be compared (the cred agent locked: no hash under the kid, which
-/// `ProjectScopes::pending_for` reports) waits, `waiting for unlock`, and
-/// holds its session; it is never failed as narrowed. Once the hash is
-/// known it starts, or, when it doesn't match, is narrowed.
+/// designs/projects.md §4 and §7: a service whose scope has `projects`
+/// reaches a session only when that session belongs to a listed project,
+/// and a session belongs to none here ([`recorded_project`]): its task is
+/// narrowed, whatever repo key its record holds; the same service without
+/// `projects` starts.
 #[test]
-fn locked_credentials_block_waiting_for_unlock_never_narrowed() {
+fn a_service_scoped_to_projects_reaches_no_session() {
+    use crate::session_protocol::membership::r9log::project_id;
+    use atem_client::membership::ServiceScope;
     let log = log_with(|_| {});
-    let bot = task(&log, BOT, LATER);
-    let mut v = view(&log);
-    assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    v.scopes.hashes.clear();
-    v.scopes.pending.insert(KID.into());
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::ScopePending));
-    assert_eq!(
-        Event::ScopePending.outcome(),
-        (WorkState::Blocked, "waiting for unlock")
-    );
-    assert!(Event::ScopePending.holds_session());
-    // A removal or a deadline still settles it while it waits.
-    assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Event::Expired));
-    // A pending comparison never hides a narrowing of the rest: the bot's
-    // ops lose `prompt`.
-    let narrowed = log_of(&["notify", "view"], |_| {});
-    let mut n = view(&narrowed);
-    n.scopes.hashes.clear();
-    n.scopes.pending.insert(KID.into());
-    assert_eq!(may_start(&n, &bot, Some(0)), Err(Event::Narrowed));
-    // Known, and another project: narrowed.
-    v.scopes.pending.clear();
-    v.scopes
-        .hashes
-        .insert((S1.into(), KID.into()), OTHER.into());
+    let mut bot = task(&log, BOT, LATER);
+    assert_eq!(may_start(&view(&log), &bot, Some(0)), Ok(()));
+    let scoped = log_with(|log| {
+        let project = log.set_project("build", &[HOST], false);
+        assert_eq!(project, project_id("build"));
+        log.set_service(
+            "svc-bot",
+            &ServiceScope::new([HOST])
+                .projects(Some([project]))
+                .ops(["notify", "prompt", "view"]),
+            host_now().wall_ms + 3_600_000,
+        );
+    });
+    let v = view(&scoped);
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
-    // No launch project recorded for the session (nothing pending): never
-    // in a `projects` scope.
-    v.scopes.hashes.clear();
-    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    for key in ["", "github.com/agora-build/atem"] {
+        bot.accepted.project = key.into();
+        assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed), "{key}");
+    }
 }
 
 /// The deadline is compared with the delegated clock's `D` only (§11.6,
@@ -336,7 +312,6 @@ fn only_holds_gates_and_deferrals_let_the_session_go() {
         (Event::GateClosed, false),
         (Event::MailboxClosed, false),
         (Event::Deferred, false),
-        (Event::ScopePending, true),
         (Event::Halted, true),
     ] {
         assert_eq!(event.holds_session(), holds, "{event:?}");
@@ -453,8 +428,8 @@ fn a_native_held_only_by_the_native_mailbox_waits_for_the_stations_mailbox() {
     assert_eq!(may_start(&gone, &phone, Some(0)), Err(Event::Removed));
     // Host senders keep theirs.
     let host_log = host_log(|_| {});
-    let host = host_task(&host_log, &["project:build"], LATER);
-    let mut v = host_view(&host_log, &["project:build"]);
+    let host = host_task(&host_log, LATER);
+    let mut v = host_view(&host_log);
     v.gates
         .set_native_mail(NativeMail::Closed, BTreeSet::from(["host-b".to_string()]));
     assert_eq!(may_start(&v, &host, Some(0)), Ok(()));
@@ -498,8 +473,8 @@ fn the_wait_details_are_the_start_checks() {
         may_start(&v, &phone, Some(0)).unwrap_err()
     };
     let host_log = host_log(|_| {});
-    let host = host_task(&host_log, &["project:build"], LATER);
-    let mut v = host_view(&host_log, &["project:build"]);
+    let host = host_task(&host_log, LATER);
+    let mut v = host_view(&host_log);
     v.gates.set_mailbox(false);
     let host = may_start(&v, &host, Some(0)).unwrap_err();
     // Behind its own caught-up channel, the Station's parts closed (Atem's
@@ -661,54 +636,6 @@ fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
         ),
         Err(Event::RouteChanged)
     );
-}
-
-/// Task 20 review I1: a bot's task whose project matched an entry at
-/// admission (frozen there) is judged by that entry: no hash (the kid
-/// pending after its hashes went, or the session's project gone) starts
-/// it; a grant re-scoped to another project under that kid narrows it,
-/// never pending; under a kid the admission didn't see, the live comparison
-/// decides (pending waits, a known hash starts it).
-#[test]
-fn frozen_project_entries_decide_without_a_hash() {
-    use atem_client::membership::ServiceScope;
-    const THIRD: &str =
-        "h1.0b0b0b0b.3333333333333333333333333333333333333333333333333333333333333333";
-    let rescoped = |entry: &'static str| {
-        log_with(move |log| {
-            log.set_service(
-                "svc-bot",
-                &ServiceScope::new([HOST])
-                    .projects(Some([entry]))
-                    .ops(["notify", "prompt"]),
-                host_now().wall_ms + 3_600_000,
-            );
-        })
-    };
-    let log = log_with(|_| {});
-    let mut bot = task(&log, BOT, LATER);
-    bot.admission = bot.admission.clone().with_projects(vec![PROJECT.into()]);
-    let mut v = view(&log);
-    v.scopes.hashes.clear();
-    v.scopes.pending.insert(KID.into());
-    assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    v.scopes.pending.clear();
-    assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    let other = rescoped(OTHER);
-    let mut o = view(&other);
-    o.scopes.hashes.clear();
-    o.scopes.pending.insert(KID.into());
-    assert_eq!(may_start(&o, &bot, Some(0)), Err(Event::Narrowed));
-    let third = rescoped(THIRD);
-    let mut t = view(&third);
-    t.scopes.hashes.clear();
-    t.scopes.pending.insert("0b0b0b0b".into());
-    assert_eq!(may_start(&t, &bot, Some(0)), Err(Event::ScopePending));
-    t.scopes.pending.clear();
-    t.scopes
-        .hashes
-        .insert((S1.into(), "0b0b0b0b".into()), THIRD.into());
-    assert_eq!(may_start(&t, &bot, Some(0)), Ok(()));
 }
 
 /// Design I.5.8 ("the gate, per origin"), I.4.3: a Station's gate opens
@@ -1098,14 +1025,13 @@ fn the_start_check_withdraws_without_a_reading() {
 /// `prompt`, the profile for the route and the launch's expiry for the
 /// deadline: what settles a task fails the launch with the event's detail,
 /// what blocks one makes it wait, and an expiry passed is `expired before
-/// the spawn`. A service's `projects` scope is compared on its workspace's
-/// project's key: pending, it waits for unlock, never narrowed.
+/// the spawn`. A service whose scope has `projects` launches nowhere: its
+/// workspace belongs to no project (designs/projects.md §4).
 #[test]
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
@@ -1113,13 +1039,7 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         expires_at: 1_000,
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
-    let ready = || {
-        let mut v = view(&log);
-        v.scopes
-            .hashes
-            .insert((key.clone(), KID.into()), PROJECT.into());
-        v
-    };
+    let ready = || view(&log);
     let v = ready();
     assert_eq!(launch_check(&v, &phone, 0), LaunchVerdict::Go);
     assert_eq!(launch_check(&v, &bot, 999), LaunchVerdict::Go);
@@ -1127,28 +1047,24 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&v, &bot, 1_000),
         LaunchVerdict::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
     );
-    // The bot's project: pending, then another one.
-    let mut v = ready();
-    v.scopes.hashes.clear();
-    v.scopes.pending.insert(KID.into());
+    // A scope with `projects`: narrowed.
+    let scoped = log_of(&["launch", "notify", "prompt", "view"], |log| {
+        let project = log.set_project("build", &[HOST], false);
+        log.set_service(
+            "svc-bot",
+            &atem_client::membership::ServiceScope::new([HOST])
+                .projects(Some([project]))
+                .ops(["launch", "notify", "prompt", "view"]),
+            host_now().wall_ms + 3_600_000,
+        );
+    });
     assert_eq!(
-        launch_check(&v, &bot, 0),
-        LaunchVerdict::Wait(details::WAITING_FOR_UNLOCK)
-    );
-    v.scopes.pending.clear();
-    v.scopes
-        .hashes
-        .insert((key.clone(), KID.into()), OTHER.into());
-    assert_eq!(
-        launch_check(&v, &bot, 0),
+        launch_check(&view(&scoped), &bot, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
     // A grant without `launch` (the bot of `log_with`) is narrowed.
     let no_launch = log_with(|_| {});
-    let mut v = view(&no_launch);
-    v.scopes
-        .hashes
-        .insert((key.clone(), KID.into()), PROJECT.into());
+    let v = view(&no_launch);
     let bot_without = StartLaunch {
         admission: task(&no_launch, BOT, LATER).admission,
         profile: profile.clone(),
@@ -1233,7 +1149,6 @@ fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
@@ -1242,12 +1157,6 @@ fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
     let mut v = view(&log);
-    v.scopes
-        .hashes
-        .insert((key.clone(), KID.into()), PROJECT.into());
-    v.scopes
-        .hashes
-        .insert((S1.into(), KID.into()), PROJECT.into());
     assert_eq!(launch_check(&v, &phone, 0), LaunchVerdict::Go);
     assert_eq!(launch_check(&v, &bot, 0), LaunchVerdict::Go);
     v.controls_damaged = true;
@@ -1277,7 +1186,6 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     use crate::runtime::delegated::fetch::DeviceListFetch;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
-    let key = launch_key();
     let launch = |principal: &str| StartLaunch {
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
@@ -1286,9 +1194,6 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     };
     let (phone, bot) = (launch(PHONE), launch(BOT));
     let mut v = view(&log);
-    v.scopes
-        .hashes
-        .insert((key.clone(), KID.into()), PROJECT.into());
     // The feed part alone (the sync's), no device-list part, and no
     // caught-up channel: closed.
     v.gates = Gates::default();
@@ -1312,51 +1217,25 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     }
 }
 
-/// The list of [`log_with`], with host B and a project `build` listing this
-/// host and B with a task's ops; `change` edits it after.
+/// The list of [`log_with`], with host B and a project `build` holding this
+/// host and B with messaging on; `change` edits it after.
 fn host_log(change: impl FnOnce(&mut TestLog)) -> TestLog {
-    use atem_client::membership::{ProjectOp, project_set};
     log_with(|log| {
         log.add_host("host-b", 1, &secret("start host b"));
-        log.append(
-            crate::session_protocol::membership::r9log::MAC,
-            project_set(
-                "build",
-                [HOST, "host-b"],
-                [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-                0,
-            )
-            .unwrap(),
-        );
+        log.set_project("build", &[HOST, "host-b"], true);
         change(log);
     })
 }
 
-/// Host B's task, admitted on `log`'s head through route `rh`, whose
-/// principals are `principals` (its consent the first that admits).
-fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
-    use crate::runtime::delegated::host_senders::{HostOp, HostSender, host_sender_permits};
-    let route = crate::runtime::host_work::Route {
-        id: "rh".into(),
-        revision: 1,
-        profile_id: "p".into(),
-        principals: principals.iter().map(|p| p.to_string()).collect(),
-        labels: vec![],
-        paths: vec![],
-        launch: Default::default(),
-        results: false,
-        auto_report: Default::default(),
-    };
+/// Host B's task, admitted on `log`'s head through route `rh`.
+fn host_task(log: &TestLog, deadline: u64) -> StartTask {
+    use crate::runtime::delegated::host_senders::host_sender_permits;
     assert!(matches!(
         classify("host:host-b", &log.log, &super::super::NoFeeds),
         SenderClass::Delegated(DelegatedSender::Host { .. })
     ));
-    let sender = HostSender {
-        host_id: "host-b",
-        admitted: None,
-    };
-    let permit = host_sender_permits(&log.log, HOST, &sender, &route, HostOp::Task).unwrap();
-    let admission = Admission::for_host(&log.log, "host-b", &permit, "rh", 1).unwrap();
+    let epoch = host_sender_permits(&log.log, HOST, "host-b", None).unwrap();
+    let admission = Admission::for_host(&log.log, "host-b", epoch, "rh", 1).unwrap();
     StartTask {
         task_id: TASK.into(),
         admission,
@@ -1383,38 +1262,35 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
     }
 }
 
-/// [`view`], host-work's device-list effects
-/// written up to `log`'s head, and route `rh` naming `principals`.
-fn host_view(log: &TestLog, principals: &[&str]) -> StartView {
+/// [`view`], host-work's device-list effects written up to `log`'s head,
+/// and route `rh` (it names no host: a host sender needs no route
+/// principal, designs/projects.md §6).
+fn host_view(log: &TestLog) -> StartView {
     let mut v = view(log);
     v.host_applied = Some((log.log.genesis_hash(), log.log.head().seq));
     let mut route = v.config.routes[0].clone();
     route.id = "rh".into();
-    route.principals = principals.iter().map(|p| p.to_string()).collect();
     v.config.routes.push(route);
     v
 }
 
-/// Design I.4.3 for host senders (conditions 2 and 3, II.2.3, II.3.1,
-/// II.2.2): a host sender's task starts while its sender is a current host
-/// at the epoch its admission recorded, authorized at the recorded
-/// generation, and its consent's project still lists both hosts with a
-/// task's ops; a re-verification (a newer `add_host`) changes nothing. A
-/// revoke (and a readmit after it) is `cancelled`, `sender revoked`; so is
-/// a removal (and a re-add after it); a project narrowed or removed is
-/// `failed`, narrowed.
+/// designs/projects.md §6 in the start check (conditions 2 and 3): a host
+/// sender's task starts while its sender is a current host at the epoch
+/// its admission recorded and the two hosts are in one live project whose
+/// `messaging` is `true`; a re-verification (a newer `add_host`) changes
+/// nothing. A removal (and a re-add after it) is `cancelled`, `sender
+/// revoked`; the sender or this host leaving the project, `messaging`
+/// turned off and the project's removal are `failed`, narrowed; another
+/// messaging project holding both keeps it.
 #[test]
-fn the_start_check_refuses_a_revoked_narrowed_or_removed_host_sender() {
+fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
     use crate::session_protocol::membership::r9log::MAC;
     use atem_client::membership::entry::Action;
-    use atem_client::membership::{
-        ProjectOp, host_sender_readmit, host_sender_revoke, project_remove, project_set,
-    };
     let start = |change: &dyn Fn(&mut TestLog)| {
         let mut log = host_log(|_| {});
-        let task = host_task(&log, &["project:build"], LATER);
+        let task = host_task(&log, LATER);
         change(&mut log);
-        may_start(&host_view(&log, &["project:build"]), &task, Some(0))
+        may_start(&host_view(&log), &task, Some(0))
     };
     assert_eq!(start(&|_| {}), Ok(()));
     assert_eq!(
@@ -1423,18 +1299,6 @@ fn the_start_check_refuses_a_revoked_narrowed_or_removed_host_sender() {
         }),
         Ok(()),
         "a new key changes nothing"
-    );
-    let revoke = |log: &mut TestLog| {
-        log.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
-    };
-    assert_eq!(start(&revoke), Err(Event::Revoked));
-    assert_eq!(
-        start(&|log| {
-            revoke(log);
-            log.append(MAC, host_sender_readmit("host-b", 0).unwrap());
-        }),
-        Err(Event::Revoked),
-        "a readmit admits only work signed after it"
     );
     let remove = |log: &mut TestLog| {
         log.append(
@@ -1449,37 +1313,48 @@ fn the_start_check_refuses_a_revoked_narrowed_or_removed_host_sender() {
         start(&|log| {
             remove(log);
             log.add_host("host-b", 3, &secret("start host b 3"));
-            log.append(
-                MAC,
-                project_set(
-                    "build",
-                    [HOST, "host-b"],
-                    [ProjectOp::Message, ProjectOp::Notify, ProjectOp::Prompt],
-                    0,
-                )
-                .unwrap(),
-            );
+            log.set_project("build", &[HOST, "host-b"], true);
         }),
         Err(Event::Removed),
         "a new epoch: never started after a re-add"
     );
     assert_eq!(
         start(&|log| {
-            log.append(
-                MAC,
-                project_set("build", [HOST, "host-b"], [ProjectOp::Message], 0).unwrap(),
-            );
+            log.set_project("build", &[HOST], true);
+        }),
+        Err(Event::Narrowed),
+        "the sender left the project"
+    );
+    assert_eq!(
+        start(&|log| {
+            log.set_project("build", &["host-b"], true);
+        }),
+        Err(Event::Narrowed),
+        "this host left the project"
+    );
+    assert_eq!(
+        start(&|log| {
+            log.set_project("build", &[HOST, "host-b"], false);
+        }),
+        Err(Event::Narrowed),
+        "messaging turned off"
+    );
+    assert_eq!(
+        start(&|log| {
+            log.remove_project("build");
         }),
         Err(Event::Narrowed)
     );
     assert_eq!(
         start(&|log| {
-            log.append(MAC, project_remove("build", 0).unwrap());
+            log.set_project("docs", &[HOST, "host-b"], true);
+            log.remove_project("build");
         }),
-        Err(Event::Narrowed)
+        Ok(()),
+        "another messaging project holds both"
     );
     assert_eq!(
-        Event::Revoked.outcome(),
+        Event::Removed.outcome(),
         (WorkState::Cancelled, "sender revoked")
     );
     assert_eq!(
@@ -1489,63 +1364,60 @@ fn the_start_check_refuses_a_revoked_narrowed_or_removed_host_sender() {
 }
 
 /// Conditions 4, 2a and the waits for a host sender's task (design I.4.3,
-/// II.5): the route must still name the entry that consented (another
-/// entry that would admit it doesn't count), at its revision; a frozen list
-/// fails it first; then the deadline; it waits for the journal, a deferred
-/// entry, and the host's own Station's gate (which a caught-up native's
-/// channel doesn't open). A host
-/// sender is never held: a `hold` standing for its principal is ignored.
+/// II.5): no route principal is read (pairing is the host's consent,
+/// designs/projects.md §6), the route must still be at its revision; a
+/// frozen list fails it first; then the deadline; it waits for the
+/// journal, a deferred entry, a list held at an unknown action, and the
+/// host's own Station's gate (which a caught-up native's channel doesn't
+/// open). A host sender is never held: a `hold` standing for its principal
+/// is ignored.
 #[test]
 fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
     let log = host_log(|_| {});
-    assert_eq!(
-        host_task(&log, &["project:build", "host:host-b"], LATER)
-            .admission
-            .host
-            .unwrap()
-            .consent,
-        "host:host-b",
-        "`host:` first"
-    );
-    let task = host_task(&log, &["local", "project:build"], LATER);
-    assert_eq!(
-        task.admission.host.as_ref().unwrap().consent,
-        "project:build"
-    );
+    let task = host_task(&log, LATER);
     let ok = |v: &StartView| may_start(v, &task, Some(0));
-    assert_eq!(ok(&host_view(&log, &["project:build"])), Ok(()));
-    assert_eq!(
-        ok(&host_view(&log, &["host:host-b"])),
-        Err(Event::RouteChanged),
-        "its consent, not another entry"
+    let v = host_view(&log);
+    assert!(
+        !v.config.routes[1]
+            .principals
+            .iter()
+            .any(|p| p.starts_with("host:")),
+        "the route names no host"
     );
-    let mut v = host_view(&log, &["project:build"]);
+    assert_eq!(ok(&v), Ok(()));
+    let mut v = host_view(&log);
     v.config.routes[1].revision = 2;
     assert_eq!(ok(&v), Err(Event::RouteChanged));
-    let mut v = host_view(&log, &["project:build"]);
+    let mut v = host_view(&log);
+    v.config.routes.truncate(1);
+    assert_eq!(ok(&v), Err(Event::RouteChanged));
+    let mut v = host_view(&log);
     v.list.as_mut().unwrap().frozen = true;
     assert_eq!(ok(&v), Err(Event::AuthorityChanged));
-    let mut v = host_view(&log, &["project:build"]);
+    let mut v = host_view(&log);
     v.halted = true;
     assert_eq!(ok(&v), Err(Event::Halted));
     assert_eq!(
-        may_start(&host_view(&log, &["project:build"]), &task, Some(LATER)),
+        may_start(&host_view(&log), &task, Some(LATER)),
         Err(Event::Expired)
     );
-    let mut v = host_view(&log, &["project:build"]);
+    let mut v = host_view(&log);
     v.list.as_mut().unwrap().deferred = Some(DeferredStop {
         seq: log.log.head().seq + 1,
         until_ms: 0,
         on: None,
     });
     assert_eq!(ok(&v), Err(Event::Deferred));
+    let mut v = host_view(&log);
+    v.list.as_mut().unwrap().needs_update = true;
+    assert_eq!(ok(&v), Err(Event::Deferred));
     // The gate: closed, and a caught-up native's channel is no way in.
-    let mut v = host_view(&log, &["project:build"]);
+    let mut v = host_view(&log);
     v.gates = Gates::default();
     v.gates.set_caught_up(BTreeSet::from([PHONE.to_string()]));
     assert_eq!(ok(&v), Err(Event::GateClosed));
     // Never held.
-    let mut v = host_view(&log, &["project:build"]);
+    let mut v = host_view(&log);
     v.standings.insert(
         "host:host-b".into(),
         SenderStanding {
@@ -1554,12 +1426,16 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
         },
     );
     assert_eq!(ok(&v), Ok(()));
-    // A record without its grant can't be checked: fail closed.
+    // A record naming a host principal without a host sender's admission
+    // can't be checked: fail closed.
     let mut bare = task.clone();
-    bare.admission.host = None;
+    bare.admission.sender = DelegatedSender::Host {
+        host_id: "host-z".into(),
+        epoch: 0,
+    };
     assert_eq!(
-        may_start(&host_view(&log, &["project:build"]), &bare, Some(0)),
-        Err(Event::Narrowed)
+        may_start(&host_view(&log), &bare, Some(0)),
+        Err(Event::Removed)
     );
 }
 
@@ -1571,27 +1447,10 @@ fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
 /// closed does.
 #[test]
 fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
-    use atem_client::membership::{ProjectOp, project_set};
-    let log = host_log(|log| {
-        log.append(
-            crate::session_protocol::membership::r9log::MAC,
-            project_set(
-                "build",
-                [HOST, "host-b"],
-                [
-                    ProjectOp::Message,
-                    ProjectOp::Notify,
-                    ProjectOp::Prompt,
-                    ProjectOp::Launch,
-                ],
-                0,
-            )
-            .unwrap(),
-        );
-    });
-    let task = host_task(&log, &["project:build"], LATER);
+    let log = host_log(|_| {});
+    let task = host_task(&log, LATER);
     let with = |undecided: &[&str], part: bool| {
-        let mut v = host_view(&log, &["project:build"]);
+        let mut v = host_view(&log);
         v.gates
             .set_mailbox_undecided(undecided.iter().map(|s| s.to_string()).collect());
         v.gates.set_mailbox(part);
@@ -1619,18 +1478,18 @@ fn a_host_senders_task_waits_for_its_own_undecided_inbox_rows_only() {
 /// sender's task waits, `device list update pending` (it doesn't hold its
 /// session), even with the head covering it, as after a narrowing a later
 /// entry restored; written up to the head (or beyond, never lower), it
-/// starts. What settles a task comes first: a revoke at the head cancels
+/// starts. What settles a task comes first: a removal at the head cancels
 /// it however far the effects are.
 #[test]
 fn a_host_senders_task_waits_for_the_device_lists_effects() {
     use crate::session_protocol::membership::r9log::MAC;
-    use atem_client::membership::host_sender_revoke;
+    use atem_client::membership::entry::Action;
     let log = host_log(|_| {});
-    let task = host_task(&log, &["project:build"], LATER);
+    let task = host_task(&log, LATER);
     let head = log.log.head().seq;
     let genesis = log.log.genesis_hash();
     let with = |applied: Option<(atem_client::encoding::Hash32, u64)>| {
-        let mut v = host_view(&log, &["project:build"]);
+        let mut v = host_view(&log);
         v.host_applied = applied;
         may_start(&v, &task, Some(0))
     };
@@ -1649,22 +1508,26 @@ fn a_host_senders_task_waits_for_the_device_lists_effects() {
     assert!(!Event::EffectsPending.counts_withdrawal());
     assert!(!Event::Held.counts_withdrawal());
     assert!(Event::Deferred.counts_withdrawal() && Event::GateClosed.counts_withdrawal());
-    let mut revoked = host_log(|_| {});
-    revoked.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
-    let mut v = host_view(&revoked, &["project:build"]);
+    let mut removed = host_log(|_| {});
+    removed.append(
+        MAC,
+        Action::RemoveHost {
+            host_id: "host-b".into(),
+        },
+    );
+    let mut v = host_view(&removed);
     v.host_applied = Some((genesis, head));
-    assert_eq!(may_start(&v, &task, Some(0)), Err(Event::Revoked));
+    assert_eq!(may_start(&v, &task, Some(0)), Err(Event::Removed));
 }
 
-/// The admission record of a host sender's task (design I.4.1, "Changed for
-/// host senders"): its principal and principal key (the hex SHA-256 of the
-/// newest `add_host` key), its generation and epoch, the consent and the
-/// projects whose ops admitted it, those ops, no feed, scope or expiry;
-/// read back the same.
+/// The admission record of a host sender's task (design I.4.1): its
+/// principal and principal key (the hex SHA-256 of the newest `add_host`
+/// key), its membership epoch, no ops (a project's `messaging` is its whole
+/// grant), no feed, scope or expiry; read back the same.
 #[test]
-fn a_host_senders_admission_records_its_grant() {
+fn a_host_senders_admission_records_its_epoch() {
     let log = host_log(|_| {});
-    let task = host_task(&log, &["host:host-b"], LATER);
+    let task = host_task(&log, LATER);
     let a = &task.admission;
     let key = &log.log.host("host-b").unwrap().host_key;
     assert_eq!(a.principal, "host:host-b");
@@ -1677,18 +1540,11 @@ fn a_host_senders_admission_records_its_grant() {
         a.sender,
         DelegatedSender::Host {
             host_id: "host-b".into(),
-            generation: added,
             epoch: added,
         }
     );
-    assert_eq!(
-        a.host,
-        Some(super::super::HostGrant {
-            consent: "host:host-b".into(),
-            projects: vec!["build".into()],
-        })
-    );
-    assert_eq!(a.ops_at_admission, ["message", "notify", "prompt"]);
+    assert_eq!(a.host_admitted(), Some(("host-b", added)));
+    assert!(a.ops_at_admission.is_empty());
     assert_eq!(
         (a.feed.as_ref(), a.grant_expires_at, &a.scope_at_admission),
         (None, None, &serde_json::Value::Null)
@@ -1700,29 +1556,21 @@ fn a_host_senders_admission_records_its_grant() {
 
 /// Session-v1 R9.14 item 3 for a host sender's task (design I.4.3, "The
 /// same check runs at the start"): its attempt waiting `accepted` behind
-/// another turn is withdrawn at `executing` when its sender was revoked,
-/// removed or narrowed out while it waited (the device list as it
-/// committed), keeping the event; unchanged, it starts.
+/// another turn is withdrawn at `executing` when its sender was removed,
+/// left the project or lost `messaging` while it waited (the device list
+/// as it committed), keeping the event; unchanged, it starts.
 #[test]
 fn a_host_senders_attempt_is_withdrawn_at_executing() {
     use crate::session_protocol::membership::r9log::MAC;
     use atem_client::membership::entry::Action;
-    use atem_client::membership::{ProjectOp, host_sender_revoke, project_set};
     let log = host_log(|_| {});
-    let task = host_task(&log, &["project:build"], LATER);
+    let task = host_task(&log, LATER);
     let changed = |change: &dyn Fn(&mut TestLog)| {
         let mut log = host_log(|_| {});
         change(&mut log);
         state(&log)
     };
     let cases = [
-        (
-            "a host_sender_revoke",
-            changed(&|log| {
-                log.append(MAC, host_sender_revoke("host-b", true, 0).unwrap());
-            }),
-            Event::Revoked,
-        ),
         (
             "a remove_host",
             changed(&|log| {
@@ -1736,23 +1584,27 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
             Event::Removed,
         ),
         (
-            "a narrowing",
+            "the sender leaving the project",
             changed(&|log| {
-                log.append(
-                    MAC,
-                    project_set("build", [HOST, "host-b"], [ProjectOp::Message], 0).unwrap(),
-                );
+                log.set_project("build", &[HOST], true);
+            }),
+            Event::Narrowed,
+        ),
+        (
+            "messaging turned off",
+            changed(&|log| {
+                log.set_project("build", &[HOST, "host-b"], false);
             }),
             Event::Narrowed,
         ),
     ];
     let mut rt = setup();
-    let shared = Arc::new(Mutex::new(host_view(&log, &["project:build"])));
+    let shared = Arc::new(Mutex::new(host_view(&log)));
     rt.host
         .set_start_check(Box::new(DelegatedStart(shared.clone())));
     let mut n = 0;
     for (what, list, event) in cases {
-        *shared.lock().unwrap() = host_view(&log, &["project:build"]);
+        *shared.lock().unwrap() = host_view(&log);
         n += 1;
         let running = n;
         submit(&mut rt, &shared, &task, running);
@@ -1777,7 +1629,7 @@ fn a_host_senders_attempt_is_withdrawn_at_executing() {
             "{what}"
         );
     }
-    *shared.lock().unwrap() = host_view(&log, &["project:build"]);
+    *shared.lock().unwrap() = host_view(&log);
     n += 1;
     let running = n;
     submit(&mut rt, &shared, &task, running);

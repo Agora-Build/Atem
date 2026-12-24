@@ -917,10 +917,10 @@ fun main(args: Array<String>) {
         }
         for (a in builtActions) if (a !in ours.actions) throw AssertionError("$a isn't listed")
     }
-    // The signing gate's requirement of each unsigned body (session-v1 R9.2
-    // "How the signing gate uses it"; Atem's proposal, for Astation's
-    // agreement): r9-vectors-required-verifier's requirement, or its refusal
-    // as Membership(membership_invalid, the case's reason).
+    // The device check's requirement of each unsigned body (session-v1 R9.2
+    // "The device check's helper"; designs/projects.md §9):
+    // r9-vectors-required-verifier's requirement, or its refusal as
+    // Membership(membership_invalid, the case's reason).
     val requirements = load("r9-vectors-required-verifier")["cases"].arr()
     check("required verifier: the cases") { eq(requirements.size, 58) }
     for (value in requirements) {

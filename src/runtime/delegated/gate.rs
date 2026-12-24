@@ -354,7 +354,6 @@ mod tests {
     fn a_host_sender_waits_for_the_own_stations_gate() {
         let host = DelegatedSender::Host {
             host_id: "host-b".into(),
-            generation: 3,
             epoch: 3,
         };
         let mut gates = Gates::default();
@@ -379,7 +378,6 @@ mod tests {
     fn only_host_senders_wait_for_the_mailbox() {
         let host = DelegatedSender::Host {
             host_id: "host-b".into(),
-            generation: 1,
             epoch: 1,
         };
         let mut gates = Gates::default();
@@ -492,7 +490,6 @@ mod tests {
     fn only_natives_wait_for_the_native_mailbox() {
         let host = DelegatedSender::Host {
             host_id: "host-b".into(),
-            generation: 1,
             epoch: 1,
         };
         let mut gates = Gates::default();
@@ -533,7 +530,6 @@ mod tests {
     fn an_undecided_inbox_row_holds_only_its_own_sender() {
         let host = |id: &str| DelegatedSender::Host {
             host_id: id.into(),
-            generation: 1,
             epoch: 1,
         };
         let mut gates = Gates::default();

@@ -278,6 +278,20 @@ impl TestLog {
         )
     }
 
+    /// An entry by `signer` on the head whose action, `action`, no verifier
+    /// knows: a `project_remove`'s body under that name. Signed, never
+    /// appended to this log (a verifier holds at it, designs/projects.md
+    /// §8); its wire form.
+    pub fn unknown_action(&self, signer: &str, action: &str) -> Value {
+        let removal =
+            atem_client::membership::project_remove(&project_id("unknown"), now_wall()).unwrap();
+        let mut body = self.log.draft(signer, now_wall(), &removal);
+        body["action"] = action.into();
+        SignedObject::sign(&self.keys, &auth(signer), body)
+            .unwrap()
+            .to_json()
+    }
+
     pub fn add_host_pub(
         &mut self,
         host_id: &str,
@@ -697,7 +711,7 @@ impl TestLog {
 
     /// A service `svc-big-<n>` whose entry's body is as near the 4,096-byte
     /// bound as its scope gets: sixteen 128-character hosts, then project
-    /// hashes, then session ids, each added while the body stays within it
+    /// ids, then session ids, each added while the body stays within it
     /// (more than 4,000 bytes).
     pub fn near_max_service(&self, head: Head, n: usize) -> Value {
         use atem_client::membership::ServiceScope;
@@ -706,7 +720,7 @@ impl TestLog {
             .map(|j| format!("{:x<128}", format!("h{n}-{j}-")))
             .collect();
         let fits = |scope: &ServiceScope| self.service_body(head, &id, scope);
-        let project = |k: usize| format!("h1.0a0b0c0d.{:064x}", n * 100 + k);
+        let project = |k: usize| format!("0a0b0c0d-0000-4000-8000-{:012x}", n * 100 + k);
         let session = |k: usize| {
             let digits = format!("{:012}", n * 100 + k);
             let base32: String = digits

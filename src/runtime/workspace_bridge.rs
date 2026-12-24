@@ -71,7 +71,7 @@ const CONTROL_CHANGED: &str = "its sender's control changed while its workspace 
 /// A launch past its expiry, its workspace not ready.
 const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
 /// A launch past its expiry, its workspace ready, while it waited for its
-/// scope's comparison, its class or a removal's hold.
+/// class or a removal's hold.
 const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
@@ -151,8 +151,7 @@ impl From<&WorkspaceRow> for Spot {
 /// A launch whose workspace is being created ([`HostBridge::launch_create`]):
 /// its order, its workspace's id, and, once that is ready, the directory and
 /// its facts, while what can clear holds the launch (its sender connected,
-/// its caller's scope compared, its class decided:
-/// [`HostBridge::hand_create`]).
+/// its class decided: [`HostBridge::hand_create`]).
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
@@ -809,9 +808,9 @@ impl HostBridge {
     /// launch is ([`HostBridge::hand_launch`]), its record naming the
     /// project read from the workspace, once its class is decided (waits
     /// while it can't be: never a v1 launch in its place), its sender is
-    /// connected, and its caller's scope holds that project (a comparison
-    /// pending waits; one the scope doesn't hold, or a project that couldn't
-    /// be read for a caller scoped to `projects`, fails it). A delegated
+    /// connected, and its caller's scope holds that project (one the scope
+    /// doesn't hold, or a project that couldn't be read for a caller scoped
+    /// to `projects`, fails it). A delegated
     /// sender's launch goes as accepted (no channel of its sender needed:
     /// design I.4.3); any other is bound to its principal's current
     /// authority on a live channel ([`HostBridge::create_sender`]: the one
@@ -892,13 +891,11 @@ impl HostBridge {
         if facts.project.is_none() && projects_scoped(sender) {
             return self.fail_create(request, PROJECT_UNREAD);
         }
-        match self.workspace_in_scope(sender, facts.project.as_deref()) {
-            Ok(()) => {}
-            Err(refusal) if refusal.code == "forbidden" => {
-                return self.fail_create(request, OUT_OF_SCOPE);
-            }
-            // Compared once the hash is made.
-            Err(_) => return,
+        if self
+            .workspace_in_scope(sender, facts.project.as_deref())
+            .is_err()
+        {
+            return self.fail_create(request, OUT_OF_SCOPE);
         }
         let Some(store) = self.work.store.as_ref() else {
             return;
@@ -972,8 +969,7 @@ impl HostBridge {
 
     /// Whether a workspace's preparation job runs: a restart waits for it,
     /// as for a session starting (never for a ready workspace whose launch
-    /// waits for its scope's comparison or its sender's class, nor for one
-    /// waiting for its turn).
+    /// waits for its sender's class, nor for one waiting for its turn).
     pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
         self.work.preparing.busy()
     }

@@ -478,7 +478,6 @@ impl ListReads {
             began,
             rows: Vec::new(),
             cut: false,
-            keys: Default::default(),
         }));
     }
 
@@ -660,7 +659,7 @@ impl HostBridge {
     /// ([`HostBridge::list_reads_pass`]): `busy`, "reading the workspaces'
     /// projects", until it is done; then its answer, kept for retries. Its
     /// rows are checked again for `a`'s scope as it is now (one no longer
-    /// in it left out, `busy` while a comparison is pending), and its
+    /// in it left out), and its
     /// sessions are those live now that `a` may see.
     pub(in crate::runtime) fn workspace_list(
         &mut self,

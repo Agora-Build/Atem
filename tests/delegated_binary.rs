@@ -2782,17 +2782,12 @@ fn results_of(rig: &Rig, record_id: &str) -> Vec<Vec<(String, String)>> {
         .acks_sent()
         .iter()
         .flat_map(|ack| ack.results.iter())
-        .filter_map(|r| match r {
-            atem_client::control::AckResult::Record {
-                record_id: id,
-                effects,
-            } if id == record_id => Some(
-                effects
-                    .iter()
-                    .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
-                    .collect(),
-            ),
-            _ => None,
+        .filter(|r| r.record_id == record_id)
+        .map(|r| {
+            r.effects
+                .iter()
+                .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
+                .collect()
         })
         .collect()
 }

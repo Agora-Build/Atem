@@ -51,8 +51,7 @@ pub const NEVER_READY: &str = "its workspace was never ready; nothing was starte
 const SIGN_IN_ENDED_AT_START: &str = "the agent's sign-in ended (sign_in_failed)";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it created) was ready but which was never handed to the launcher (it
-/// waited for its sender, its scope's comparison or its class): nothing was
-/// spawned.
+/// waited for its sender or its class): nothing was spawned.
 pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).
@@ -4197,69 +4196,6 @@ mod tests {
         assert_eq!(store.settle_overdue(2_000, |_| None).unwrap(), 1);
     }
 
-    /// Ruling T20c (Task 32 review m1): the launch projects hashed for
-    /// delegated tasks at a start are those of every delegated task with a
-    /// `projects` scope whose record is open: settled ones too, until their
-    /// payloads (the reply among them) are dropped and the record closes.
-    #[test]
-    fn delegated_projects_include_settled_tasks_until_their_payloads_drop() {
-        use crate::runtime::delegated::{Admission, DelegatedSender, FeedRef};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        store.bind(&host()).unwrap();
-        let put = |project: &str, state: WorkState, scope: Option<serde_json::Value>| {
-            let mut r = task();
-            r.project = project.into();
-            r.status.state = state;
-            r.delegated = scope.map(|scope| Admission {
-                principal: "service:bot".into(),
-                principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Service {
-                    device_id: "bot".into(),
-                    feed: FeedRef {
-                        origin: "https://s.test".into(),
-                        feed_id: "f".into(),
-                    },
-                },
-                feed: None,
-                route_id: "backend".into(),
-                route_revision: 1,
-                ops_at_admission: vec!["notify".into(), "prompt".into()],
-                scope_at_admission: scope,
-                grant_expires_at: Some(100),
-                device_list_seq: 3,
-                projects_matched: vec![],
-                host: None,
-                mailbox: None,
-            });
-            store
-                .db
-                .execute(
-                    "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
-                    params![
-                        r.task.task_id,
-                        serde_json::to_string(&r).unwrap(),
-                        serde_json::to_value(state).unwrap().as_str().unwrap()
-                    ],
-                )
-                .unwrap();
-        };
-        let projects =
-            serde_json::json!({"ops": ["notify"], "hosts": ["host"], "projects": ["h1.k.aa"]});
-        let hosts = serde_json::json!({"ops": ["notify"], "hosts": ["host"]});
-        put("local:open", WorkState::Queued, Some(projects.clone()));
-        put("local:done", WorkState::Completed, Some(projects));
-        put("local:unscoped", WorkState::Queued, Some(hosts));
-        put("local:v1", WorkState::Queued, None);
-        let want = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
-        assert_eq!(
-            store.delegated_projects().unwrap(),
-            want(&["local:done", "local:open"])
-        );
-        store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap();
-        assert_eq!(store.delegated_projects().unwrap(), want(&["local:open"]));
-    }
-
     /// The admission record of a task of [`task`]'s sender, a native
     /// member: a delegated sender's.
     fn admission() -> crate::runtime::delegated::Admission {
@@ -4277,8 +4213,6 @@ mod tests {
             scope_at_admission: serde_json::Value::Null,
             grant_expires_at: None,
             device_list_seq: 3,
-            projects_matched: vec![],
-            host: None,
             mailbox: None,
         }
     }
@@ -7057,9 +6991,7 @@ profile_id = "backend-codex"
             error.starts_with("route `backend`: `anyone` is not a principal"),
             "{error}"
         );
-        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
-            assert!(error.contains(principal), "{error}");
-        }
+        assert!(error.contains("`local`"), "{error}");
         let mut config: Config = toml::from_str(PROFILE).unwrap();
         config.inherit(Some("member:owner".into()));
         config.profiles[0].principals = vec!["anyone".into()];
@@ -7184,7 +7116,6 @@ profile_id = "backend-codex"
         edited.routes.clear();
         for config in [&config, &edited, &Config::default()] {
             assert!(!config.route_changed(&native));
-            assert!(!config.route_changed_as(&native, "member:dev-phone"));
         }
         for principal in [
             "service:svc",
@@ -7198,7 +7129,6 @@ profile_id = "backend-codex"
                 ..native.clone()
             };
             assert!(config.route_changed(&other), "{principal}");
-            assert!(config.route_changed_as(&native, principal), "{principal}");
         }
         for changed in [
             Accepted {
@@ -7235,59 +7165,17 @@ profile_id = "backend-codex"
         config
     }
 
-    /// The routes' host-sender consents.
+    /// A host sender is named by no route (designs/projects.md section 6:
+    /// who may message whom is the device list's): `project:<name>` and
+    /// `host:<host_id>` are no principals, of a route or of a profile.
     #[test]
-    fn host_sender_route_principals_are_checked() {
-        let ok = route_principals(r#"["local", "project:astation", "host:Host_B.1-b:2"]"#);
-        ok.validate().unwrap();
-        let too_long = format!("[\"project:{}\"]", "a".repeat(33));
-        for (principals, problem) in [
-            (
-                r#"["project:Astation"]"#,
-                "`project:Astation`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["project:"]"#,
-                "`project:`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["project:a_b"]"#,
-                "`project:a_b`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                too_long.as_str(),
-                "a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["host:"]"#,
-                "`host:`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-            (
-                r#"["host:a b"]"#,
-                "`host:a b`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-            (
-                r#"["host:a/b"]"#,
-                "`host:a/b`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-        ] {
-            let error = route_principals(principals)
-                .validate()
-                .unwrap_err()
-                .to_string();
-            assert!(error.starts_with("route `backend`: "), "{error}");
-            assert!(error.contains(problem), "{principals}: {error}");
-        }
-        // Not the forms at all, and the list names the new ones.
-        for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
+    fn a_route_names_no_host_sender() {
+        route_principals(r#"["local"]"#).validate().unwrap();
+        for other in [r#"["project:astation"]"#, r#"["host:host-b"]"#] {
             let error = route_principals(other).validate().unwrap_err().to_string();
+            assert!(error.starts_with("route `backend`: "), "{error}");
             assert!(error.contains("is not a principal"), "{error}");
-            assert!(
-                error.contains("`project:<name>` or `host:<host_id>` (host senders)"),
-                "{error}"
-            );
         }
-        // A profile never takes them.
         let mut profile = route_principals(r#"["local"]"#);
         for principal in ["project:astation", "host:host-b"] {
             profile.profiles[0].principals = vec![principal.into()];
@@ -7323,28 +7211,22 @@ profile_id = "backend-codex"
         }
     }
 
-    /// `atem runtime check` (design II.2.3): a route's principals (who may
-    /// send: consent) and its labels (how agents address it) on lines of
-    /// their own, as before; a host-sender principal says what it accepts,
-    /// and a route that has one says that a `project:` label addresses
-    /// agents while a `project:` principal grants consent. Without one the
-    /// lines are main's. The workspaces it reaches on a line of their own:
-    /// any, or those under its `paths`.
+    /// `atem runtime check`: a route's principals (who may send: consent)
+    /// and its labels (how agents address it) on lines of their own. The
+    /// workspaces it reaches on a line of their own: any, or those under
+    /// its `paths`.
     #[test]
     fn check_prints_route_labels_and_principals_apart() {
         let plain = |list: &[String]| list.join(", ");
-        let mut config = route_principals(r#"["local", "project:astation", "host:host-b"]"#);
+        let mut config = route_principals(r#"["local", "member:dev-phone"]"#);
         config.routes[0].labels = vec!["project:astation".into(), "tag:auth".into()];
         assert_eq!(
             route_lines(&config.routes[0], &plain),
             [
-                "  backend -> backend-codex; may send: local, project:astation (the hosts of \
-                 that signed project), host:host-b (that host)",
+                "  backend -> backend-codex; may send: local, member:dev-phone",
                 "    workspaces: any",
                 "    labels: project:astation, tag:auth; launch: off; results: false; \
                  auto_report: status",
-                "    a `project:` label addresses agents; a `project:` principal grants consent \
-                 to the hosts of that signed project (both may name the same project)",
             ]
         );
         let mut config = route_principals(r#"["local"]"#);

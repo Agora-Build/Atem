@@ -405,15 +405,11 @@ impl HostBridge {
     pub(crate) fn ack_text(&mut self, due: &DueAck) -> Option<String> {
         #[cfg(test)]
         {
-            use atem_client::control::AckResult;
             let ids: Vec<String> = due
                 .ack
                 .results
                 .iter()
-                .filter_map(|r| match r {
-                    AckResult::Record { record_id, .. } => Some(record_id.clone()),
-                    AckResult::Entry { .. } => None,
-                })
+                .map(|r| r.record_id.clone())
                 .collect();
             let attached = self
                 .r9

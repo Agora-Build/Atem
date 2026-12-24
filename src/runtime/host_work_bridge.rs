@@ -5733,8 +5733,6 @@ principals = ["local"]
                 scope_at_admission: Value::Null,
                 grant_expires_at: None,
                 device_list_seq: seq,
-                projects_matched: vec![],
-                host: None,
                 mailbox: None,
             };
             assert_eq!(record.delegated.as_ref(), Some(&admission));
@@ -6431,13 +6429,10 @@ principals = ["local"]
             // No pass since: its launch project isn't known yet.
             assert!(!found(&rig));
             rig.bridge.session_added(&sid);
-            assert_eq!(
-                rig.bridge.projects.key_of(sid.as_str()),
-                Some("local:project")
-            );
+            assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:project"));
             assert!(found(&rig), "a session the runtime added is no candidate");
             rig.bridge.session_removed(&sid, None);
-            assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
+            assert!(rig.bridge.repos.key_of(sid.as_str()).is_none());
         });
     }
 

@@ -882,7 +882,7 @@ impl MembershipLog {
     /// key isn't retired and was replaced by an entry signed less than 24 h
     /// before `now_ms` (a second rotation cuts its window short; ask for an
     /// explicit confirmation). Advisory, for signers only; it bypasses no
-    /// refusal and no signing gate. A malformed action is
+    /// refusal and not the device check. A malformed action is
     /// `Invalid`/`Membership` as in `draft_entry`.
     pub fn change_advisories(&self, action_json: String, now_ms: u64) -> Result<ChangeReviewInfo> {
         let action = strict(&action_json)?;

@@ -19,7 +19,7 @@ mod support;
 use atem_client::connect::{Event as ClientEvent, Identity};
 use atem_client::control::relay::MAX_RELAY_MESSAGE_BYTES;
 use atem_client::control::{
-    AckResult, CallRefused, ControlAck, ControlAction, ControlSync, ControlSyncResult, FeedEntry,
+    CallRefused, ControlAck, ControlAction, ControlSync, ControlSyncResult, FeedEntry,
     MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError, ToStation,
 };
 use atem_client::membership::ServiceScope;
@@ -1690,16 +1690,14 @@ fn the_reference_ledger_counts_each_effect_once() {
     assert_eq!(kinds, ["revocation_applied", "revoked"], "{reports}");
     let first = rig.station().acks_sent();
     let revoke_id = match &first.last().unwrap().results[..] {
-        [atem_client::control::AckResult::Record { record_id, .. }] => record_id.clone(),
+        [result] => result.record_id.clone(),
         other => panic!("the revoke's result: {other:?}"),
     };
     let sent_again = |rig: &Rig, before: usize| {
         rig.serve_until("the revoke's result sent again", |rig| {
-            rig.station().acks_sent()[before..].iter().any(|ack| {
-                ack.results.iter().any(|r| {
-                    matches!(r, atem_client::control::AckResult::Record { record_id, .. } if *record_id == revoke_id)
-                })
-            })
+            rig.station().acks_sent()[before..]
+                .iter()
+                .any(|ack| ack.results.iter().any(|r| r.record_id == revoke_id))
         });
     };
     // A new connection: sent again (once the Station's `heads` came on
@@ -1740,12 +1738,7 @@ fn the_reference_ledger_counts_each_effect_once() {
     let results: Vec<&str> = copied
         .results
         .iter()
-        .flat_map(|r| match r {
-            atem_client::control::AckResult::Record { effects, .. } => {
-                effects.iter().map(|e| e.result.code()).collect::<Vec<_>>()
-            }
-            _ => Vec::new(),
-        })
+        .flat_map(|r| r.effects.iter().map(|e| e.result.code()))
         .collect();
     assert!(results.contains(&"duplicate"), "{copied:?}");
     assert_eq!((done(&rig), pending(&rig)), (counted, reports));
@@ -1889,7 +1882,7 @@ fn a_routed_hosts_revoke_with_interrupt_running_interrupts_the_turn_after_a_take
     within("the Esc", || escs(&rig) == 1);
     takeover_revoked(&mut phone, &mut r);
     // A later `interrupt_running` record: nothing more.
-    let later = rig.append(SVC, ControlAction::InterruptRunning { revoke_seq: None });
+    let later = rig.append(SVC, ControlAction::InterruptRunning);
     within("the later record read", || rig.cursor() >= Some(later));
     rig.two_passes();
     assert_eq!(intents(&rig, tid).len(), 1);
@@ -1928,7 +1921,7 @@ fn a_later_interrupt_running_record_interrupts_a_routed_hosts_turn_after_a_takeo
     assert_eq!(stored(&rig, tid)["state"], "submitted");
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     take_over(&mut phone, &mut r, &sid);
-    rig.append(SVC, ControlAction::InterruptRunning { revoke_seq: None });
+    rig.append(SVC, ControlAction::InterruptRunning);
     within("the later record's interrupt", || {
         intents(&rig, tid)
             .first()
@@ -3104,18 +3097,15 @@ fn counted(rig: &Rig) -> Vec<(String, String, String)> {
 
 /// The effects and results of `record_id` in `ack`, as wire codes.
 fn result_in(ack: &ControlAck, record_id: &str) -> Option<Vec<(String, String)>> {
-    ack.results.iter().find_map(|r| match r {
-        AckResult::Record {
-            record_id: id,
-            effects,
-        } if id == record_id => Some(
-            effects
+    ack.results
+        .iter()
+        .find(|r| r.record_id == record_id)
+        .map(|r| {
+            r.effects
                 .iter()
                 .map(|e| (e.effect.code().to_string(), e.result.code().to_string()))
-                .collect(),
-        ),
-        _ => None,
-    })
+                .collect()
+        })
 }
 
 /// How many of the host's acks the Station read so far carry a result for
@@ -4060,9 +4050,7 @@ fn relay_switch_waits_for_the_new_feed() {
         for ack in rig.station().acks_sent() {
             assert_eq!(ack.origin, other);
             for result in &ack.results {
-                let AckResult::Record { record_id, .. } = result else {
-                    panic!("no entry results in step 4");
-                };
+                let record_id = &result.record_id;
                 assert!(b_ids.contains(record_id), "not B's: {record_id}");
                 assert!(!a_ids.contains(record_id), "A's sent to B: {record_id}");
             }
@@ -4085,10 +4073,7 @@ fn relay_switch_waits_for_the_new_feed() {
         let again: std::collections::BTreeSet<String> = acks[before..]
             .iter()
             .flat_map(|ack| ack.results.iter())
-            .filter_map(|r| match r {
-                AckResult::Record { record_id, .. } => Some(record_id.clone()),
-                _ => None,
-            })
+            .map(|r| r.record_id.clone())
             .collect();
         again.len() == b_ids.len()
     });

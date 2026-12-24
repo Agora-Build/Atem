@@ -1150,10 +1150,10 @@ final class ConformanceTests: XCTestCase {
                 throw Failure(description: "\(x) isn't listed")
             }
         }
-        // The signing gate's requirement of each unsigned body (session-v1
-        // R9.2 "How the signing gate uses it"; Atem's proposal, for
-        // Astation's agreement): r9-vectors-required-verifier's requirement,
-        // or its refusal as Membership(membership_invalid, the case's reason).
+        // The device check's requirement of each unsigned body (session-v1
+        // R9.2 "The device check's helper"; designs/projects.md §9):
+        // r9-vectors-required-verifier's requirement, or its refusal as
+        // Membership(membership_invalid, the case's reason).
         let requirementFile = try load("r9-vectors-required-verifier")
         let requirements = a(requirementFile["cases"]).map(o)
         check("required verifier: the cases") { try eq(requirements.count, 58) }

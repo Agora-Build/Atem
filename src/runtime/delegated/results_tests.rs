@@ -806,75 +806,53 @@ fn a_result_on_a_route_without_results_is_kept() {
     });
 }
 
-/// A result from a host this host revoked meanwhile is kept as data with
+/// A result from a host this list removed meanwhile is kept as data with
 /// the return grant's detail, never delivered (its status still
-/// recorded); one from a host no current project shares with this host
-/// any more is kept too.
+/// recorded); one from a host no project with messaging holds with this
+/// host any more (the project removed, or its messaging off) is kept too.
 #[test]
-fn a_result_from_a_revoked_or_ungranted_host_is_kept_as_data() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            atem_client::membership::host_sender_revoke("host-b", false, 0).unwrap(),
-        );
-        mb_tick(&mut rig, &mut host, 0);
-        let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            ),
-            rb_from_b(&rig, &host, now, &rb_reply(&task, "from a revoked host")),
-        ];
-        rb_receive(&mut rig, &mut host, &objects);
-        assert!(rb_deliveries(&rig).is_empty());
-        let row = rb_remote(&rig, &m).remove(0);
-        assert_eq!(row.2, "awaiting_result", "its status recorded");
-        assert_eq!(
-            row.5.as_deref(),
-            Some("kept: result not delivered: sender revoked")
-        );
-    });
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            atem_client::membership::project_remove("build", 0).unwrap(),
-        );
-        mb_tick(&mut rig, &mut host, 0);
-        let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&m, &r, WorkState::AwaitingResult),
-            ),
-            rb_from_b(&rig, &host, now, &rb_reply(&task, "no project")),
-        ];
-        rb_receive(&mut rig, &mut host, &objects);
-        assert!(rb_deliveries(&rig).is_empty());
-        assert_eq!(
-            rb_remote(&rig, &m)[0].5.as_deref(),
-            Some("kept: result not delivered: sender no longer granted")
-        );
-    });
-    // Revoked once its delivery is queued, before the agent took it: the
+fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
+    for (action, why) in [
+        (
+            hs_remove_host(),
+            "kept: result not delivered: sender removed",
+        ),
+        (
+            hs_removed(),
+            "kept: result not delivered: no project with messaging holds both hosts",
+        ),
+        (
+            hs_muted(),
+            "kept: result not delivered: no project with messaging holds both hosts",
+        ),
+    ] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let os = ManualOs::at(host_now().wall_ms);
+            let mut host = sp_host(&mut rig, root, &os);
+            rig.bridge.work.config.routes[0].results = true;
+            let now = host_now().wall_ms;
+            let (m, r) = rb_send(&mut rig);
+            let task = rb_task_id(&m, &r);
+            sign_and_carry(&mut rig, &mut host.s, action);
+            mb_tick(&mut rig, &mut host, 0);
+            let objects = [
+                rb_from_b(
+                    &rig,
+                    &host,
+                    now,
+                    &rb_resolved(&m, &r, WorkState::AwaitingResult),
+                ),
+                rb_from_b(&rig, &host, now, &rb_reply(&task, "kept as data")),
+            ];
+            rb_receive(&mut rig, &mut host, &objects);
+            assert!(rb_deliveries(&rig).is_empty());
+            let row = rb_remote(&rig, &m).remove(0);
+            assert_eq!(row.2, "awaiting_result", "its status recorded");
+            assert_eq!(row.5.as_deref(), Some(why));
+        });
+    }
+    // Removed once its delivery is queued, before the agent took it: the
     // delivery is cancelled and the reply kept.
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -895,11 +873,7 @@ fn a_result_from_a_revoked_or_ungranted_host_is_kept_as_data() {
         ];
         rb_receive(&mut rig, &mut host, &objects);
         assert_eq!(rb_deliveries(&rig).len(), 1);
-        sign_and_carry(
-            &mut rig,
-            &mut host.s,
-            atem_client::membership::host_sender_revoke("host-b", false, 0).unwrap(),
-        );
+        sign_and_carry(&mut rig, &mut host.s, hs_remove_host());
         mb_tick(&mut rig, &mut host, 0);
         rig.bridge.remote_deliveries(&rig.sessions);
         let delivery = rb_delivery(&m, &task);
@@ -916,12 +890,12 @@ fn a_result_from_a_revoked_or_ungranted_host_is_kept_as_data() {
             (record.status.state, record.status.detail.as_str()),
             (
                 WorkState::Cancelled,
-                "not delivered: result not delivered: sender revoked"
+                "not delivered: result not delivered: sender removed"
             )
         );
         assert_eq!(
             rb_remote(&rig, &m)[0].5.as_deref(),
-            Some("kept: result not delivered: sender revoked")
+            Some("kept: result not delivered: sender removed")
         );
     });
 }
@@ -1536,11 +1510,10 @@ fn results_waiting_for_this_hosts_list_are_never_dropped() {
         let (m, r) = rb_send(&mut rig);
         let tasks: Vec<_> = rb_four(&m, &r).into_iter().take(3).collect();
         // B signs at a head this host doesn't hold yet.
-        let entry = host.s.log.append(
-            MAC,
-            atem_client::membership::project_set("later", ["host", "host-b"], task_ops(), 0)
-                .unwrap(),
-        );
+        let entry = host
+            .s
+            .log
+            .append(MAC, hs_project("later", "later", &["host", "host-b"], true));
         let ahead = host.s.log.log.head();
         let mut objects: Vec<Value> = tasks
             .iter()

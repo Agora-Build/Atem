@@ -709,7 +709,7 @@ pub fn passive_device_list_line(
 
 /// `Device list:` from the running runtime (r9, §R9.3, §R9.5): pinned,
 /// held, frozen, paused or failed, with what to do, the runtime's
-/// device-list verifier version (`verifier v2`, R9.2), each pending
+/// device-list verifier version (`verifier v3`, R9.2), each pending
 /// recovery with when it takes effect, and the push hints and seens the
 /// relay hasn't acknowledged yet (§R9.9).
 pub fn device_list_line(look: &Look, hhmm: impl Fn(u64) -> String) -> Option<Line> {
@@ -1386,7 +1386,7 @@ pub(crate) mod tests {
     }
 
     /// The runtime names its device-list verifier's version (R9.2 "How a
-    /// verifier reports itself"): `verifier v2` after what the list is,
+    /// verifier reports itself"): `verifier v3` after what the list is,
     /// before pending recoveries and push; a runtime that doesn't say
     /// (an older build) shows none.
     #[test]
@@ -1416,13 +1416,13 @@ pub(crate) mod tests {
                 action: "recovery_add".into(),
                 effective_at: 7,
             }],
-            verifier_version: Some(2),
+            verifier_version: Some(3),
             ..Default::default()
         };
         let line = device_list_line(&look(open.clone()), |ms| format!("@{ms}")).unwrap();
         assert_eq!(
             line.value,
-            "pinned at seq 4 (1 remote client); 4/1024 entries, 2/256 members, 1/64 hosts; verifier v2; recovery pending: dev-new (recovery_add) takes effect at @7 unless a managing device vetoes it"
+            "pinned at seq 4 (1 remote client); 4/1024 entries, 2/256 members, 1/64 hosts; verifier v3; recovery pending: dev-new (recovery_add) takes effect at @7 unless a managing device vetoes it"
         );
         let older = DeviceListStatus {
             verifier_version: None,
@@ -1472,7 +1472,7 @@ pub(crate) mod tests {
         let line = report(dir.path()).device_list.unwrap().value;
         // Three entries; the mac and the pending dev-new count as members.
         // This build's verifier (the runtime it starts judges the list).
-        assert!(line.starts_with("pinned at seq 3 (from disk; no runtime running); 3/1024 entries, 2/256 members, 1/64 hosts; verifier v2 (this build); recovery pending: dev-new (recovery_add) takes effect at "), "{line}");
+        assert!(line.starts_with("pinned at seq 3 (from disk; no runtime running); 3/1024 entries, 2/256 members, 1/64 hosts; verifier v3 (this build); recovery pending: dev-new (recovery_add) takes effect at "), "{line}");
         // An unfinished write after a plain crash: replayed at the next
         // start, no managing device asked for (Astation's review of
         // 66ea556).

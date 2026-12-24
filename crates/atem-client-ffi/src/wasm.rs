@@ -358,7 +358,7 @@ pub fn verifier_inventory() -> JsResult<JsValue> {
     to_js(&crate::log::verifier_inventory())
 }
 
-/// The signing gate's requirement of one unsigned membership-entry body
+/// The device check's requirement of one unsigned membership-entry body
 /// (`log::membership_required_version`): `null`, or `{action,
 /// minimumVersion}`. A body that doesn't parse throws `kind: "membership"`,
 /// `code: "membership_invalid"`, `detail` the verifier's code.
@@ -2250,9 +2250,9 @@ pub fn verify_control_record(log: &MembershipLog, record_json: String) -> JsResu
 
 /// A current manager's re-signed copy judged against a removed or demoted
 /// manager's stop (`control::check_resigned_copy`): `{originalRecordId,
-/// copyRecordId, signer, principal, action, feed?}` (`feed` `original` or
-/// `candidate`, absent for a host principal's record), or throws `kind:
-/// "invalid"` with the copy check's `code` and `detail`.
+/// copyRecordId, signer, principal, action, feed}` (`feed` `original` or
+/// `candidate`), or throws `kind: "invalid"` with the copy check's `code`
+/// and `detail`.
 #[wasm_bindgen(js_name = checkResignedCopy)]
 pub fn check_resigned_copy(
     log: &MembershipLog,
@@ -2358,7 +2358,7 @@ impl ControlStateHandle {
         to_js(&self.0.standing(principal))
     }
     /// Applies a record to this state (`pos`: `{origin, feedId, feedSeq}`,
-    /// or `null`/`undefined` over a channel) and returns a
+    /// or `null`/`undefined` for no position) and returns a
     /// `ControlTransition`: `applied` (`{result, effects: [{effect,
     /// result}], actions: [{type, principal, …}], evidence, why}`) and `next`,
     /// the state after it, and `touched`, the principals whose part it

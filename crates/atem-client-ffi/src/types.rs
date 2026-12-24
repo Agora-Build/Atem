@@ -437,7 +437,7 @@ record! {
     /// `verifier_inventory()` is this binding's own verifier;
     /// `WelcomeInfo.verifier` is the host's, when its welcome carried one.
     /// It is a claim, not a proof: an unknown, offline or unconfirmed
-    /// verifier still keeps the signing gate closed.
+    /// verifier still fails the device check (designs/projects.md §9).
     pub struct VerifierInventory {
         pub version: u32,
         pub actions: Vec<String>,
@@ -825,7 +825,7 @@ data_enum! {
     /// What a signer should be told about a change `check_change` lets
     /// through (`MembershipLog::change_advisories`): never a refusal. Show
     /// it and ask for an explicit confirmation; it bypasses neither
-    /// `check_change`'s refusals nor the signing gate.
+    /// `check_change`'s refusals nor the device check.
     pub enum ChangeAdvisoryInfo {
         /// A `host_enc_key` for a host whose previous key isn't retired,
         /// replaced by an entry signed less than 24 h before this one
@@ -1570,14 +1570,12 @@ data_enum! {
             key_seq: Option<u64>,
             head: LogHead,
         },
-        /// Not verifiable yet (`principal_unknown`, `signer_unknown`,
-        /// `revoke_not_in_list`): keep it and verify again after every
-        /// device-list advance.
+        /// Not verifiable yet (`principal_unknown`, `signer_unknown`): keep
+        /// it and verify again after every device-list advance.
         Pending { reason: String },
         /// Refused against this list (`wrong_account`, `bad_signature`,
         /// `key_mismatch`, `signer_not_allowed`, `removed_manager`,
-        /// `host_key_signed`, `not_a_service`, `not_a_revoke`): keep it as
-        /// evidence.
+        /// `not_a_service`): keep it as evidence.
         Refused { reason: String },
     }
 }
@@ -1675,13 +1673,11 @@ record! {
         /// exactly then (a colliding record is `collision`, whatever its
         /// result), `None` (JS `null`) for a record that counted without
         /// question. The verifier's reason (`principal_unknown`,
-        /// `signer_unknown`, `revoke_not_in_list`; `wrong_account`,
-        /// `bad_signature`, `key_mismatch`, `signer_not_allowed`,
-        /// `removed_manager`, `host_key_signed`, `not_a_service`,
-        /// `not_a_revoke`), or the state's: `list_frozen`, `not_revoked`,
-        /// `revoke_not_applied`, `order`, `after_revoke`, `collision`,
-        /// `not_newer`, `possible_replay`, `not_after_hold` (host-work-v1
-        /// §11.1).
+        /// `signer_unknown`; `wrong_account`, `bad_signature`,
+        /// `key_mismatch`, `signer_not_allowed`, `removed_manager`,
+        /// `not_a_service`), or the state's: `list_frozen`, `not_revoked`,
+        /// `order`, `after_revoke`, `collision`, `not_newer`,
+        /// `possible_replay`, `not_after_hold` (host-work-v1 §11.1).
         pub why: Option<String>,
     }
 }
@@ -1724,7 +1720,7 @@ record! {
 
 record! {
     /// Where a record was read: its feed's Station `origin` and `feed_id`,
-    /// and its position (`feed_seq`). None over a channel. A record counts
+    /// and its position (`feed_seq`). A record counts
     /// as read at its own feed's position only when its body names the
     /// same `origin` and `feed_id`. `origin` is always the Station origin
     /// you sync the feed from (a host's own configured Station), never one

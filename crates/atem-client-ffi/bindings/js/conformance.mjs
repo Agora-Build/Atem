@@ -776,11 +776,10 @@ check("verifier inventory: version and known actions (R9.2)", () => {
   for (const a of BUILT) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
 });
 
-// ---------------------------- the signing gate's requirement of each body
-// r9-vectors-required-verifier (session-v1 R9.2 "How the signing gate uses
-// it"; Atem's proposal, for Astation's agreement): each unsigned body's
-// requirement, or its refusal as membership/membership_invalid with the
-// case's reason.
+// ---------------------------- the device check's requirement of each body
+// r9-vectors-required-verifier (session-v1 R9.2 "The device check's
+// helper"; designs/projects.md §9): each unsigned body's requirement, or its
+// refusal as membership/membership_invalid with the case's reason.
 const requirements = load("r9-vectors-required-verifier").cases;
 check("required verifier: the cases", () => eq(requirements.length, 58));
 for (const value of requirements) {

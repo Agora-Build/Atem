@@ -41,7 +41,6 @@ use atem_client::membership::PairingRefusal;
 use atem_client::{KeyId, SignedObject, SoftwareKeys};
 use base64::Engine as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::Arc;
 
 const CRATE: &str = "atem-client runners (keys, the client side, exact vector bytes)";
 const CHAIN_ONLY: &str = "the fixture's note: this host is outside the vectors (chain handling only; no atem-ch1 client can reach a host missing from its log)";

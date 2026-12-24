@@ -56,6 +56,8 @@ mod host_enc_tests;
 mod host_senders_status_tests;
 #[cfg(test)]
 mod keys_tests;
+#[cfg(test)]
+mod needs_update_tests;
 pub mod peek;
 pub mod push;
 #[cfg(test)]

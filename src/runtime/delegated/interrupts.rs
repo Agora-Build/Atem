@@ -950,9 +950,10 @@ impl HostBridge {
     /// Withdraws `intent`'s unstarted attempt (design I.5.7): an `accepted`
     /// one in the session host (`withdrawn by the host`); a `rejected` one
     /// ends from its receipt; one absent from the recovered journal was
-    /// never admitted. The task takes the intent's state with the attempt's
-    /// end (`end_attempt`: one `BEGIN IMMEDIATE` transaction, the state
-    /// first). True when the intent is done: the attempt ended (here or
+    /// never admitted. The task takes the state of the device-list stop on
+    /// its record (`WorkRecord::list_stop`), else the intent's, with the
+    /// attempt's end (`end_attempt`: one `BEGIN IMMEDIATE` transaction, the
+    /// state first). True when the intent is done: the attempt ended (here or
     /// already); false when the withdrawal found it started (the next pass
     /// interrupts it) or couldn't be recorded (the journal halted: nothing
     /// starts until the restart, which withdraws it).
@@ -997,7 +998,12 @@ impl HostBridge {
                 }
             }
         };
-        self.end_attempt(&mut r, &a, end, intent.reason.withdrawn())?;
+        // A device-list entry's stop on the record is the task's outcome
+        // (its first stop); else the intent's own.
+        let next = r
+            .list_stop
+            .map_or_else(|| intent.reason.withdrawn(), |stop| stop.event.outcome());
+        self.end_attempt(&mut r, &a, end, next)?;
         Ok(true)
     }
 }

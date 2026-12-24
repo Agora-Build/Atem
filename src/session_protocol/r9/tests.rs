@@ -52,10 +52,6 @@ pub(super) struct Rig {
     pub stalled: bool,
     pub link_gen: u64,
     pub host_id: String,
-    /// The runtime's project scopes, whose hashes a test hands to the
-    /// session host as the runtime's pass does (none: a rig that needs no
-    /// cred agent).
-    pub projects: Option<crate::runtime::project_scope::ProjectScopes>,
     /// What Atem sent the relay (§R9.9), in order, not taken yet.
     pub relay: std::collections::VecDeque<Value>,
     /// A local link waits to close (a paired host is relay only): as the
@@ -251,7 +247,6 @@ impl Rig {
             stalled: false,
             link_gen: 0,
             host_id: host_id.to_string(),
-            projects: None,
             relay: Default::default(),
             relay_down: false,
             local_closing: false,
@@ -826,7 +821,7 @@ fn welcome_names_the_verifier_inventory() {
             .unwrap_or_else(|| panic!("{handle}: no verifier"));
         assert_eq!(verifier, &VerifierInventory::ours(), "{handle}");
         assert_eq!(verifier.version(), VERIFIER_VERSION);
-        assert_eq!(verifier.version(), 2);
+        assert_eq!(verifier.version(), 3);
         assert_eq!(verifier.actions(), known_actions());
         assert!(
             !w.features.iter().any(|f| f.contains("verifier")),
@@ -894,8 +889,8 @@ fn welcome_names_the_display_name_to_native_members() {
     );
 }
 
-/// Step 3 teaches the host the new device-list entries (project grants,
-/// host-sender revocation, host encryption keys) and advertises nothing: a
+/// The host carries the project entries and a host encryption key
+/// (designs/projects.md §2) and advertises nothing for them: a
 /// welcome after the host carried them lists the features it listed before,
 /// none of `host.delegated`, `host.alerts` or `host.senders` with hosting
 /// off, and nobody is
@@ -935,7 +930,7 @@ fn welcome_features_unchanged() {
         rig.log.append(r9log::MAC, action);
     }
     let client_log = rig.log.log.clone();
-    assert_eq!(client_log.head().seq, host_head.seq + 7);
+    assert_eq!(client_log.head().seq, host_head.seq + 5);
     rig.advance(1000);
     rig.connect_with(
         "ch-mac",
@@ -2407,91 +2402,34 @@ fn a_removed_phones_queued_terminal_input_is_dropped_at_the_write_boundary() {
     assert_eq!(rig.rt.host.control_gen("member:dev-phone"), 2);
 }
 
-/// §R9.6 project scopes on the real path (`ProjectScopes` asking a cred
-/// agent through `Crypt`, here a table agent): a project-scoped bot sees
-/// nothing while the agent is locked (pending, out of scope), and once an
-/// unlock makes the hashes known it gets `session_changed` for its
-/// project's session only; its `list` then shows exactly that session.
+/// A `projects` scope (designs/projects.md §7): a bot scoped to a project
+/// sees nothing while no session belongs to one; once the session host is
+/// told each session's project (`registry_rescope`) it gets
+/// `session_changed` for its project's session only, and its `list` then
+/// shows exactly that session.
 #[test]
-fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
+fn a_project_scoped_bot_sees_only_the_sessions_of_its_projects() {
     let wall = r9log::host_now().wall_ms;
-    let mine = "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
+    let (mine, other) = (r9log::project_id("mine"), r9log::project_id("other"));
     let mut rig = Rig::with(|log| {
         log.add_service_projects(
             "svc-proj",
             &[HOST],
-            Some(&[mine]),
+            Some(&[mine.as_str()]),
             None,
             &["prompt", "view"],
             wall + 3_600_000,
         );
     });
-    let agent = TableAgent::new(false);
-    {
-        let mut t = agent.table.lock().unwrap();
-        t.insert(
-            ("github.com/agora/mine".into(), "0a0b0c0d".into()),
-            mine.into(),
-        );
-        t.insert(
-            ("github.com/agora/other".into(), "0a0b0c0d".into()),
-            "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222".into(),
-        );
-    }
-    let mut scopes = ProjectScopes::new(std::sync::Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: "astation-1".into(),
-    }));
-    scopes.session(SID, Some("github.com/agora/mine".into()));
-    scopes.session(SID_B, Some("github.com/agora/other".into()));
-    rig.projects = Some(scopes);
-    let settle = |rig: &mut Rig| -> Vec<String> {
-        let kids = rig.engine.scope_project_kids();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        loop {
-            let fresh = rig
-                .projects
-                .as_mut()
-                .unwrap()
-                .pass(&kids, std::time::Instant::now());
-            if !fresh.is_empty() {
-                return fresh;
-            }
-            if std::time::Instant::now() > deadline {
-                return Vec::new();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-    };
     rig.link_up();
     rig.connect(
         "ch-proj",
         Identity::service("svc-proj", r9log::auth("svc-proj")),
     );
-    assert_eq!(rig.engine.scope_project_kids().len(), 1);
-    // Locked: nothing is in scope.
-    assert!(settle(&mut rig).is_empty());
-    assert!(*agent.requests.lock().unwrap() >= 1, "the agent was asked");
+    // No session belongs to a project: nothing is in scope.
     assert!(rig.list("ch-proj").is_empty());
-    // Unlocked: the hashes come, the descriptors go out again.
-    *agent.unlocked.lock().unwrap() = true;
-    let mut fresh = Vec::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while fresh.is_empty() && std::time::Instant::now() < deadline {
-        // The retry after a locked answer is RETRY later.
-        let kids = rig.engine.scope_project_kids();
-        fresh = rig.projects.as_mut().unwrap().pass(
-            &kids,
-            std::time::Instant::now() + crate::runtime::project_scope::RETRY,
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    fresh.sort();
-    assert_eq!(fresh, vec![SID.to_string(), SID_B.to_string()]);
-    for sid in fresh {
-        let hashes = rig.projects.as_ref().unwrap().hashes_of(&sid);
-        rig.rt.host.registry_rescope(&sid, hashes);
+    for (sid, project) in [(SID, &mine), (SID_B, &other)] {
+        rig.rt.host.registry_rescope(sid, Some(project.clone()));
         let effects = rig.rt.host.take_effects();
         rig.run(|_, _| ((), effects));
     }
@@ -2511,9 +2449,9 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
     assert_eq!(rig.list("ch-proj"), vec![SID.to_string()]);
 }
 
-/// Several sessions' launch-project hashes handed to the session host at
-/// once (`registry_rescope_all`, as the runtime's project pass does; §4,
-/// §R9.6): a bot whose `projects` scope lost one of them and gained
+/// Several sessions' projects handed to the session host at once
+/// (`registry_rescope_all`; §4, §R9.6): a bot whose `projects` scope lost
+/// one of them and gained
 /// another is sent one `sessions` snapshot, unsolicited (no `re`), at its
 /// next `seq`, listing what it sees now, the gained one included with no
 /// change of its own (agreed with Astation, #120 7689564172); the phone,
@@ -2523,8 +2461,11 @@ fn a_project_scoped_bot_sees_its_projects_sessions_only_after_an_unlock() {
 /// in sequence and never wants a list.
 #[test]
 fn a_scope_change_of_several_sessions_sends_one_snapshot() {
-    let hash = |digit: char| format!("h1.0a0b0c0d.{}", digit.to_string().repeat(64));
-    let (h1, h2, h3) = (hash('1'), hash('2'), hash('3'));
+    let (h1, h2, h3) = (
+        r9log::project_id("one"),
+        r9log::project_id("two"),
+        r9log::project_id("three"),
+    );
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
         log.add_service_projects(
@@ -2543,11 +2484,10 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         "ch-proj",
         Identity::service("svc-proj", r9log::auth("svc-proj")),
     );
-    let set = |h: &str| std::collections::BTreeSet::from([h.to_string()]);
     let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
         let changes = changes
             .into_iter()
-            .map(|(sid, h)| (sid.to_string(), set(h)))
+            .map(|(sid, project)| (sid.to_string(), Some(project.to_string())))
             .collect();
         rig.rt.host.registry_rescope_all(changes);
         let effects = rig.rt.host.take_effects();
@@ -2584,7 +2524,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     );
     let seq = rig.attached("ch-proj").registry().seq().unwrap();
 
-    // `SID` leaves its scope (a hash it doesn't name) as `SID_B` comes in:
+    // `SID` leaves its scope (a project it doesn't name) as `SID_B` comes in:
     // one snapshot, listing `SID_B`.
     rescope(&mut rig, vec![(SID, &h3), (SID_B, &h2)]);
     assert_eq!(
@@ -2599,7 +2539,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         sent(&mut rig, "ch-proj"),
         vec![("session_changed", None, seq + 2, vec![SID.to_string()])]
     );
-    // `SID_B` stays in scope by another hash: nothing.
+    // `SID_B` stays in scope by another of its projects: nothing.
     rescope(&mut rig, vec![(SID_B, &h1)]);
     assert_eq!(sent(&mut rig, "ch-proj"), vec![]);
     assert_eq!(sent(&mut rig, "ch-phone"), vec![]);
@@ -2632,8 +2572,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
 /// scope.
 #[test]
 fn a_session_back_in_sight_brings_back_its_pending_approvals() {
-    let hash = |digit: char| format!("h1.0a0b0c0d.{}", digit.to_string().repeat(64));
-    let (h1, h3) = (hash('1'), hash('3'));
+    let (h1, h3) = (r9log::project_id("one"), r9log::project_id("three"));
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
         log.add_service_projects(
@@ -2650,11 +2589,10 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
         "ch-appr",
         Identity::service("svc-appr", r9log::auth("svc-appr")),
     );
-    let set = |h: &str| std::collections::BTreeSet::from([h.to_string()]);
     let rescope = |rig: &mut Rig, changes: Vec<(&str, &str)>| {
         let changes = changes
             .into_iter()
-            .map(|(sid, h)| (sid.to_string(), set(h)))
+            .map(|(sid, project)| (sid.to_string(), Some(project.to_string())))
             .collect();
         rig.rt.host.registry_rescope_all(changes);
         let effects = rig.rt.host.take_effects();
@@ -2774,62 +2712,35 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
     assert_eq!(pending(&mut rig), vec![other]);
 }
 
-/// A `projects` scope and the registry's `seq` (§4, §R9.6) on the real
-/// path (`ProjectScopes` asking a table agent, the hashes handed to the
-/// session host as the bridge's pass does; r9's filter reads the session
-/// host's copy): the bot's scope names `SID`'s project under one kid and
-/// `SID_B`'s under another.
-/// - While the hashes are pending (locked), the sessions' changes spend no
+/// A `projects` scope and the registry's `seq` (§4, §R9.6; r9's filter
+/// reads the session host's copy of each session's project): the bot's
+/// scope names `SID`'s project and `SID_B`'s.
+/// - While the sessions belong to no project, their changes spend no
 ///   `seq` of the bot's.
-/// - Once each kid's hashes are known, the bot gets each session once, as
-///   it comes into scope (a kid that changes nothing for it sends
-///   nothing); the first change after its next snapshot lands at that
-///   snapshot's `seq` + 1.
-/// - The agent no longer retains the first kid (`NOT_RETAINED` at the
-///   retention check): `SID` leaves the bot's scope, and the bot is sent
-///   one unsolicited `sessions` snapshot (no `re`) at its next `seq`,
+/// - Once each session's project is told, the bot gets each session once,
+///   as it comes into scope; the first change after its next snapshot
+///   lands at that snapshot's `seq` + 1.
+/// - `SID` leaves its project: it leaves the bot's scope, and the bot is
+///   sent one unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 ///   which leaves `SID` out: its registry client takes it with no list
 ///   wanted, and its next change applies (agreed with Astation, #120
 ///   7689564172). The phone, which sees every session, is sent nothing.
 /// - `SID_B`'s removal reaches it at its next `seq`, before the runtime
-///   forgets the session's hashes.
+///   forgets the session's project.
 #[test]
 fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its_list() {
-    use crate::runtime::project_scope::{
-        CredAgentHasher, ProjectScopes, RETRY, REVALIDATE, TableAgent,
-    };
-    use std::time::Instant;
-    const KID_A: &str = "0a0b0c0d";
-    const KID_B: &str = "0e0f1011";
-    let hash = |kid: &str, digit: char| format!("h1.{kid}.{}", digit.to_string().repeat(64));
-    let (mine_a, other_a) = (hash(KID_A, '1'), hash(KID_A, '2'));
-    let (mine_b, other_b) = (hash(KID_B, '3'), hash(KID_B, '4'));
+    let (mine, other) = (r9log::project_id("mine"), r9log::project_id("other"));
     let wall = r9log::host_now().wall_ms;
     let mut rig = Rig::with(|log| {
         log.add_service_projects(
             "svc-proj",
             &[HOST],
-            Some(&[mine_a.as_str(), other_b.as_str()]),
+            Some(&[mine.as_str(), other.as_str()]),
             None,
             &["prompt", "view"],
             wall + 3_600_000,
         );
     });
-    let (mine, other) = ("github.com/agora/mine", "github.com/agora/other");
-    let agent = TableAgent::new(false);
-    agent.table.lock().unwrap().extend([
-        ((mine.into(), KID_A.into()), mine_a.clone()),
-        ((other.into(), KID_A.into()), other_a),
-        ((mine.into(), KID_B.into()), mine_b),
-        ((other.into(), KID_B.into()), other_b),
-    ]);
-    let mut scopes = ProjectScopes::new(std::sync::Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: "astation-1".into(),
-    }));
-    scopes.session(SID, Some(mine.into()));
-    scopes.session(SID_B, Some(other.into()));
-    rig.projects = Some(scopes);
     rig.link_up();
     rig.connect("ch-phone", phone());
     rig.advance(1000);
@@ -2842,36 +2753,11 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         rig.list("ch-phone"),
         vec![SID.to_string(), SID_B.to_string()]
     );
-    // The project pass, as the bridge's (its clock `ahead` of now), until
-    // `done`: every session whose hashes changed handed to the session
-    // host at once.
-    let pass_until =
-        |rig: &mut Rig, ahead: std::time::Duration, done: &dyn Fn(&ProjectScopes) -> bool| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(10);
-            loop {
-                let kids = rig.engine.scope_project_kids();
-                let at = Instant::now() + ahead;
-                let fresh = rig.projects.as_mut().unwrap().pass(&kids, at);
-                if !fresh.is_empty() {
-                    let projects = rig.projects.as_ref().unwrap();
-                    let changes = fresh
-                        .into_iter()
-                        .map(|sid| {
-                            let hashes = projects.hashes_of(&sid);
-                            (sid, hashes)
-                        })
-                        .collect();
-                    rig.rt.host.registry_rescope_all(changes);
-                    let effects = rig.rt.host.take_effects();
-                    rig.run(|_, _| ((), effects));
-                }
-                if done(rig.projects.as_ref().unwrap()) {
-                    return;
-                }
-                assert!(Instant::now() < deadline, "the project pass");
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        };
+    let rescope = |rig: &mut Rig, sid: &str, project: Option<&String>| {
+        rig.rt.host.registry_rescope(sid, project.cloned());
+        let effects = rig.rt.host.take_effects();
+        rig.run(|_, _| ((), effects));
+    };
     let snapshot = |rig: &mut Rig| -> (u64, Vec<String>) {
         let mono = rig.now.host.mono_ms;
         let (_, frame) = rig.attached("ch-proj").list(mono).unwrap();
@@ -2909,12 +2795,8 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         let fx = rig.rt.host.set_activity(sid, a, wall).unwrap();
         rig.run(|_, _| ((), fx));
     };
-    let kids: std::collections::BTreeSet<String> = [KID_A, KID_B].map(String::from).into();
 
-    // Locked: pending, so out of scope; the sessions' changes spend nothing.
-    pass_until(&mut rig, std::time::Duration::ZERO, &|p| {
-        p.failure_of(KID_A).is_some() && p.failure_of(KID_B).is_some()
-    });
+    // In no project: out of scope; the sessions' changes spend nothing.
     let (s0, listed) = snapshot(&mut rig);
     assert!(listed.is_empty());
     activity(&mut rig, SID, r8::Activity::Working);
@@ -2926,9 +2808,10 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     assert_eq!(changes(&mut rig), vec![]);
     assert_eq!(snapshot(&mut rig), (s0 + 1, vec![]));
 
-    // Unlocked: each session once, as it comes into scope.
-    *agent.unlocked.lock().unwrap() = true;
-    pass_until(&mut rig, RETRY, &|p| p.idle(&kids));
+    // Each session's project told: each session once, as it comes into
+    // scope.
+    rescope(&mut rig, SID, Some(&mine));
+    rescope(&mut rig, SID_B, Some(&other));
     assert_eq!(
         changes(&mut rig),
         vec![(SID.to_string(), s0 + 2), (SID_B.to_string(), s0 + 3)]
@@ -2941,22 +2824,14 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     activity(&mut rig, SID_B, r8::Activity::Ready);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 1)]);
 
-    // The first kid no longer retained: `SID` leaves the scope. The bot is
-    // sent one snapshot, unsolicited, at its next `seq`, without `SID`;
-    // `SID_B`, still in scope by the other kid, gets no change of its own,
-    // and the phone nothing.
+    // `SID` leaves its project, so the scope. The bot is sent one
+    // snapshot, unsolicited, at its next `seq`, without `SID`; `SID_B`,
+    // still in scope, gets no change of its own, and the phone nothing.
     rig.pump();
     rig.events("ch-phone");
-    {
-        let mut table = agent.table.lock().unwrap();
-        table.remove(&(mine.to_string(), KID_A.to_string()));
-        table.remove(&(other.to_string(), KID_A.to_string()));
-    }
     let lists = rig.attached("ch-proj").registry().lists_requested();
-    pass_until(&mut rig, REVALIDATE + RETRY, &|p| {
-        p.hashes_of(SID).iter().all(|h| !h.contains(KID_A))
-    });
-    assert_eq!(rig.rt.host.launch_projects_of(SID).unwrap().len(), 1);
+    rescope(&mut rig, SID, None);
+    assert_eq!(rig.rt.host.session_project(SID), None);
     assert!(
         !rig.rt
             .host
@@ -2999,10 +2874,10 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     let (s2, listed) = snapshot(&mut rig);
     assert_eq!((s2, listed), (s1 + 4, vec![SID_B.to_string()]));
 
-    // `SID_B` removed: at the bot's next `seq`, then its hashes forgotten.
+    // `SID_B` removed: at the bot's next `seq`, then its project forgotten.
     let fx = rig.rt.host.remove_session(SID_B);
     rig.run(|_, _| ((), fx));
-    rig.rt.host.forget_projects(SID_B);
+    rig.rt.host.forget_project(SID_B);
     rig.pump();
     let removed: Vec<(String, u64, r8::SessionState)> = rig
         .events("ch-proj")
@@ -3021,7 +2896,7 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
         removed,
         vec![(SID_B.to_string(), s2 + 1, r8::SessionState::Removed)]
     );
-    assert_eq!(rig.rt.host.launch_projects_of(SID_B), None);
+    assert_eq!(rig.rt.host.session_project(SID_B), None);
 }
 
 /// §R9.6 "fenced when the issuer is removed or loses `control`", with the
@@ -4278,318 +4153,6 @@ fn the_pairing_copy_is_never_lowered_by_a_running_engine() {
     );
 }
 
-/// `control_records` (delegated host-work design II.3.1, plan Task 12) is
-/// the op of `host.senders`, which no host advertises in step 3: an op of
-/// an unadvertised feature is `unsupported_version` (session-v1 §A), and
-/// nothing is applied, answered or fenced.
-mod control_records {
-    use super::*;
-    use atem_client::control::{ApplicationResult, ControlRecord, EffectKind, EffectResult};
-    use atem_client::session::host_work::{ALERTS_FEATURE, DELEGATED_FEATURE, SENDERS_FEATURE};
-    use atem_client::session::r9::{ControlRecordsResult, RecordResult, control_records_op};
-
-    const ID: &str = "aaaaaaaa-0000-4000-8000-0000000000c1";
-
-    /// A host principal's `interrupt_running`: the right shape, a
-    /// signature that nothing verifies (the host refuses before reading it).
-    fn record(n: u64) -> ControlRecord {
-        let body = json!({
-            "type": "atem-host-work-control", "v": 1,
-            "account_id": ACCOUNT, "genesis_hash": "11".repeat(32),
-            "principal": "host:host-other", "signer": "member:dev-mac",
-            "action": "interrupt_running", "revoke_seq": 7,
-            "record_id": format!("0b9a8c7d-6e5f-4a3b-9c2d-{n:012x}"),
-            "issued_at": 1_793_620_800_000u64,
-            "about": {"by": "owner"},
-        });
-        ControlRecord::parse(
-            json!({"body": body, "sig": atem_client::encoding::b64u(&[7u8; 64])})
-                .to_string()
-                .as_bytes(),
-        )
-        .unwrap()
-    }
-
-    /// What `handle` got back for a `control_records` the host was handed:
-    /// exactly one message, an error naming the request.
-    fn refusal(rig: &mut Rig, handle: &str) -> (String, Option<String>) {
-        let sent = control_records_op(ID, &[record(1), record(2)]).unwrap();
-        // The client core never sends it to a host that didn't advertise
-        // `host.senders`: the host is handed the record directly, as a
-        // misbehaving or newer client's would arrive.
-        let (att, authority) = match &rig.engine.chans[handle].phase {
-            Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-            _ => panic!("{handle} is open"),
-        };
-        let plain = sent.to_string().into_bytes();
-        rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-        rig.pump();
-        let events = rig.events(handle);
-        assert_eq!(events.len(), 1, "{events:?}");
-        let CEvent::Error(e) = &events[0] else {
-            panic!("an error: {events:?}");
-        };
-        assert_eq!(e.re.as_deref(), Some(ID));
-        (e.code.clone(), e.detail.clone())
-    }
-
-    #[test]
-    fn host_refuses_unadvertised() {
-        let mut rig = Rig::new();
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        rig.advance(1000);
-        rig.connect("ch-bot", bot());
-        for handle in ["ch-phone", "ch-bot"] {
-            for feature in [DELEGATED_FEATURE, ALERTS_FEATURE, SENDERS_FEATURE] {
-                assert!(
-                    !welcome(&mut rig, handle)
-                        .features
-                        .iter()
-                        .any(|f| f == feature),
-                    "{feature}"
-                );
-            }
-        }
-        // A native: the op is the feature's, so it is not supported here.
-        assert_eq!(
-            refusal(&mut rig, "ch-phone"),
-            (
-                "unsupported_version".into(),
-                Some("host.senders is not advertised".into())
-            )
-        );
-        // A service has no right to it either way (a native's op).
-        assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
-        // The channels are as they were: still attached, still served, and
-        // no host-work request, relay message or fence came of it.
-        assert_eq!(rig.engine.status().attachments, 2);
-        assert_eq!(
-            rig.list("ch-phone"),
-            vec![SID.to_string(), SID_B.to_string()]
-        );
-        assert_eq!(rig.list("ch-bot"), vec![SID.to_string()]);
-        assert!(rig.engine.take_host_work().is_empty());
-        assert!(rig.relay.is_empty());
-    }
-
-    /// The rig with hosting on: the phone and the bot connected.
-    fn senders_rig() -> Rig {
-        let mut rig = Rig::new();
-        rig.engine.enable_host_work(true);
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        rig.advance(1000);
-        rig.connect("ch-bot", bot());
-        rig
-    }
-
-    /// `plain` handed to the host on `handle`'s attachment as a client of
-    /// any build would send it (the client core builds no such message).
-    fn send_plain(rig: &mut Rig, handle: &str, plain: &Value) -> Vec<CEvent> {
-        let (att, authority) = match &rig.engine.chans[handle].phase {
-            Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-            _ => panic!("{handle} is open"),
-        };
-        let plain = plain.to_string().into_bytes();
-        rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-        rig.pump();
-        rig.events(handle)
-    }
-
-    /// The results a runtime answers for `records`: each `pending`.
-    fn pending(records: &[ControlRecord]) -> Vec<RecordResult> {
-        records
-            .iter()
-            .map(|r| RecordResult {
-                record_id: r.record_id().into(),
-                result: ApplicationResult::Pending,
-                effects: vec![EffectResult {
-                    effect: EffectKind::Interrupt,
-                    result: ApplicationResult::Pending,
-                    why: None,
-                }],
-            })
-            .collect()
-    }
-
-    /// With hosting on the welcome lists it, and a native's `control_records`
-    /// is served (host-work-v1 §11.1, "Carriage"; design II.3.1): read
-    /// strictly and handed to the runtime, which holds the control state, with
-    /// the carrier's principal (no authority from carrying). Nothing is
-    /// answered until the runtime replies: its `control_records_result` (one
-    /// result per record), or its refusal naming the request. A service still
-    /// gets `forbidden`, and nothing of it reaches the runtime.
-    #[test]
-    fn control_records_is_handed_to_the_runtime() {
-        let mut rig = senders_rig();
-        for handle in ["ch-phone", "ch-bot"] {
-            let features = welcome(&mut rig, handle).features;
-            assert!(
-                features.iter().any(|f| f == SENDERS_FEATURE),
-                "{features:?}"
-            );
-        }
-        let records = [record(1), record(2)];
-        let mono = rig.now.host.mono_ms;
-        let (id, frame) = rig
-            .attached("ch-phone")
-            .send_control_records(&records, mono)
-            .unwrap();
-        rig.send_frame("ch-phone", &frame);
-        assert!(rig.events("ch-phone").is_empty(), "the runtime answers");
-        let calls = rig.engine.take_control_records();
-        let [call] = calls.as_slice() else {
-            panic!("one call: {}", calls.len());
-        };
-        assert_eq!(
-            (call.carrier.as_str(), call.request.id.as_str()),
-            ("member:dev-phone", id.as_str())
-        );
-        assert_eq!(call.request.records, records);
-        let results = pending(&records);
-        rig.engine
-            .control_records_reply(&call.attachment, &id, Ok(results.clone()), mono);
-        rig.pump();
-        let events = rig.events("ch-phone");
-        let [CEvent::Family(message)] = events.as_slice() else {
-            panic!("one result: {events:?}");
-        };
-        let result = ControlRecordsResult::from_data(message.data.as_ref().unwrap()).unwrap();
-        assert_eq!((result.re.as_str(), result.results), (id.as_str(), results));
-        // The runtime's refusal names the request.
-        let (id, frame) = rig
-            .attached("ch-phone")
-            .send_control_records(&records[..1], mono)
-            .unwrap();
-        rig.send_frame("ch-phone", &frame);
-        let calls = rig.engine.take_control_records();
-        rig.engine.control_records_reply(
-            &calls[0].attachment,
-            &id,
-            Err(HostWorkError {
-                code: code::BUSY,
-                detail: Some("device list not serving".into()),
-            }),
-            mono,
-        );
-        rig.pump();
-        let events = rig.events("ch-phone");
-        let [CEvent::Error(e)] = events.as_slice() else {
-            panic!("an error: {events:?}");
-        };
-        assert_eq!(
-            (e.code.as_str(), e.re.as_deref(), e.detail.as_deref()),
-            ("busy", Some(id.as_str()), Some("device list not serving"))
-        );
-        // A service: a native's op.
-        assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
-        assert!(rig.engine.take_control_records().is_empty());
-        assert_eq!(rig.engine.status().attachments, 2);
-        assert!(rig.engine.take_host_work().is_empty());
-    }
-
-    /// A stop always wins (as `work_interrupt`'s ruling T27a): while hosting
-    /// is paused, `control_records` is still taken and handed to the
-    /// runtime, but only while the runtime says it can serve stops
-    /// (`enable_host_work_stops`), and only from a channel whose welcome
-    /// listed `host.senders` (one welcomed before the pause). A channel
-    /// welcomed during the pause lists no more and is refused as before;
-    /// so is everyone with the stops off.
-    #[test]
-    fn control_records_is_taken_while_hosting_is_paused() {
-        let mut rig = senders_rig();
-        let records = [record(1)];
-        let send = |rig: &mut Rig, handle: &str| {
-            let message = control_records_op(ID, &records).unwrap();
-            send_plain(rig, handle, &message)
-        };
-        let not_advertised = || {
-            Some((
-                "unsupported_version".to_string(),
-                Some("host.senders is not advertised".to_string()),
-            ))
-        };
-        rig.engine.enable_host_work(false);
-        // Paused, the runtime unable to serve a stop: refused as before.
-        assert_eq!(
-            Rig::last_error(&send(&mut rig, "ch-phone")),
-            not_advertised()
-        );
-        assert!(rig.engine.take_control_records().is_empty());
-        // It can serve it: handed to the runtime, unanswered until it
-        // answers.
-        rig.engine.enable_host_work_stops(true);
-        assert!(send(&mut rig, "ch-phone").is_empty(), "the runtime answers");
-        let calls = rig.engine.take_control_records();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].request.records, records);
-        // A service: a native's op, as ever.
-        assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
-        // A channel welcomed during the pause lists no `host.senders`, so
-        // its `control_records` is refused, the stops on or not.
-        rig.advance(1000);
-        rig.connect("ch-new", phone());
-        let features = welcome(&mut rig, "ch-new").features;
-        assert!(
-            !features.iter().any(|f| f == SENDERS_FEATURE),
-            "{features:?}"
-        );
-        assert_eq!(Rig::last_error(&send(&mut rig, "ch-new")), not_advertised());
-        assert!(rig.engine.take_control_records().is_empty());
-        assert!(rig.relay.is_empty());
-    }
-
-    /// Host-work-v1 §11.1, "Carriage": a service's record travels only in
-    /// its Station's feed, so a message holding one (alone or beside a host
-    /// principal's) is refused whole, `invalid_request`; so is one holding a
-    /// record that doesn't parse. Nothing of either reaches the runtime.
-    #[test]
-    fn a_service_record_or_an_unparsed_one_spoils_the_message() {
-        let mut rig = senders_rig();
-        let mut service = record(3).object().to_json();
-        service["body"]["principal"] = json!("service:svc-bot");
-        service["body"]["signer"] = json!("service:svc-bot");
-        service["body"]["action"] = json!("revoke");
-        service["body"]["interrupt_running"] = json!(false);
-        service["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("revoke_seq");
-        service["body"]["origin"] = json!("https://station-dev.agora.build");
-        service["body"]["feed_id"] = json!("0b9a8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d");
-        service["body"]["principal_key"] = json!("ab".repeat(32));
-        service["body"]["about"]["integration_id"] = json!("i-bot");
-        assert!(ControlRecord::parse(service.to_string().as_bytes()).is_ok());
-        let mut unparsed = record(4).object().to_json();
-        unparsed["body"]
-            .as_object_mut()
-            .unwrap()
-            .remove("record_id");
-        for (records, detail) in [
-            (vec![service.clone()], "not a host principal's record"),
-            (
-                vec![record(1).object().to_json(), service],
-                "not a host principal's record",
-            ),
-            (
-                vec![record(1).object().to_json(), unparsed],
-                "not a control record",
-            ),
-        ] {
-            let message = json!({"type": "session", "data": {"v": 1, "op": "control_records",
-                "id": ID, "records": records}});
-            let events = send_plain(&mut rig, "ch-phone", &message);
-            assert_eq!(
-                Rig::last_error(&events),
-                Some(("invalid_request".into(), Some(detail.into())))
-            );
-            assert!(rig.engine.take_control_records().is_empty(), "{detail}");
-        }
-        assert_eq!(rig.engine.status().attachments, 2);
-    }
-}
-
 /// `work_interrupt` and `work_resolve` (delegated host-work design I.4.5,
 /// plan Task 17) are host-work ops of `host.delegated`, and `alert_list`
 /// (I.4.6, plan Task 18) of `host.alerts`; no host advertises either feature
@@ -4876,8 +4439,8 @@ mod delegated_work_ops {
 }
 
 /// `host_enc_key_get` (delegated host-work design II.4.1, feature
-/// `host.senders`): refused like `control_records` until the host
-/// advertises the feature (served: `host_enc_tests`).
+/// `host.senders`): refused until the host advertises the feature
+/// (served: `host_enc_tests`).
 mod host_enc_key_get {
     use super::*;
     use atem_client::session::host_work::SENDERS_FEATURE;

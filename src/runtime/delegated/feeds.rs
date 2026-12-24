@@ -1487,18 +1487,18 @@ pub(crate) fn signed_record(
     let body = ControlBody {
         account_id: log.account.clone(),
         genesis_hash: log.genesis_hash(),
-        feed: Some(ControlFeed {
+        feed: ControlFeed {
             origin: origin.into(),
             feed_id: feed_id.into(),
-        }),
-        principal: ControlPrincipal::Service(service.into()),
-        principal_key: Some(principal_key_of(&public).unwrap()),
+        },
+        principal: ControlPrincipal::service(service).unwrap(),
+        principal_key: principal_key_of(&public).unwrap(),
         signer: ControlSigner::Principal,
         action,
         record_id,
         issued_at,
         about: ControlAbout {
-            integration_id: Some(format!("i-{service}")),
+            integration_id: format!("i-{service}"),
             by: "owner".into(),
         },
     };

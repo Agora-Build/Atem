@@ -594,31 +594,27 @@ mod tests {
         }
     }
 
-    fn host_sender(host_id: &str, generation: u64, epoch: u64) -> SenderClass {
+    fn host_sender(host_id: &str, epoch: u64) -> SenderClass {
         SenderClass::Delegated(DelegatedSender::Host {
             host_id: host_id.into(),
-            generation,
             epoch,
         })
     }
 
-    /// Design I.1.3, II.2.1, II.3.1: a host sender (`host:<host_id>`) is
-    /// delegated while it is a current host of the list and authorized as a sender;
-    /// its class names its authorization generation and its membership
-    /// epoch. Otherwise it is refused, never v1: a host no
-    /// `add_host` names, a removed one, a revoked one. Key changes never
-    /// change its authorization: a re-verification keeps both numbers; a
-    /// readmit gives a new generation, a re-add a new epoch.
+    /// Design I.1.3: a host sender (`host:<host_id>`) is delegated while it
+    /// is a current host of the list; its class names its membership
+    /// epoch. Otherwise it is refused, never v1: a host no `add_host`
+    /// names, a removed one. A re-verification keeps its epoch; a re-add
+    /// gives a new one.
     #[test]
-    fn host_senders_are_delegated_while_authorized() {
+    fn host_senders_are_delegated_while_current() {
         use crate::session_protocol::membership::r9log::MAC;
         use atem_client::membership::entry::Action;
-        use atem_client::membership::{host_sender_readmit, host_sender_revoke};
         let mut log = list();
         log.add_host("host-b", 1, &secret("host b"));
         let added = log.log.head().seq;
         let class = |log: &TestLog| classify("host:host-b", &log.log, &NoFeeds);
-        assert_eq!(class(&log), host_sender("host-b", added, added));
+        assert_eq!(class(&log), host_sender("host-b", added));
         // No `add_host` names it, or not a host principal of the grammar.
         for principal in ["host:host-z", "host:", "host:a b", "host:host-b "] {
             assert_eq!(
@@ -629,20 +625,8 @@ mod tests {
         }
         // Re-verification (a newer `add_host`, no removal): unchanged.
         log.add_host("host-b", 2, &secret("host b 2"));
-        assert_eq!(class(&log), host_sender("host-b", added, added));
-        // Revoked: refused; readmitted: the readmit's generation.
-        log.append(MAC, host_sender_revoke("host-b", false, 0).unwrap());
-        assert_eq!(class(&log), SenderClass::Refused);
-        log.add_host("host-b", 3, &secret("host b 3"));
-        assert_eq!(
-            class(&log),
-            SenderClass::Refused,
-            "a new key never readmits"
-        );
-        log.append(MAC, host_sender_readmit("host-b", 0).unwrap());
-        let readmitted = log.log.head().seq;
-        assert_eq!(class(&log), host_sender("host-b", readmitted, added));
-        // Removed: refused; added again: a new epoch, the same generation.
+        assert_eq!(class(&log), host_sender("host-b", added));
+        // Removed: refused; added again: a new epoch.
         log.append(
             MAC,
             Action::RemoveHost {
@@ -650,9 +634,9 @@ mod tests {
             },
         );
         assert_eq!(class(&log), SenderClass::Refused);
-        log.add_host("host-b", 4, &secret("host b 4"));
+        log.add_host("host-b", 3, &secret("host b 3"));
         let re_added = log.log.head().seq;
-        assert_eq!(class(&log), host_sender("host-b", readmitted, re_added));
+        assert_eq!(class(&log), host_sender("host-b", re_added));
         // The admission record reads back (its sender is the task's).
         let SenderClass::Delegated(sender) = class(&log) else {
             unreachable!()
@@ -660,8 +644,7 @@ mod tests {
         let text = serde_json::to_value(&sender).unwrap();
         assert_eq!(
             text,
-            serde_json::json!({"kind": "host", "host_id": "host-b",
-                "generation": readmitted, "epoch": re_added})
+            serde_json::json!({"kind": "host", "host_id": "host-b", "epoch": re_added})
         );
         assert_eq!(
             serde_json::from_value::<DelegatedSender>(text).unwrap(),
@@ -709,8 +692,6 @@ mod tests {
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: head,
-                projects_matched: vec![],
-                host: None,
                 mailbox: None,
             }
         );
@@ -743,35 +724,5 @@ mod tests {
             a.principal_key,
             "one definition of the key's fingerprint"
         );
-    }
-
-    /// An admission stored before `projects_matched` existed (as e1bb860
-    /// wrote it) reads with none, and one with none is written as before
-    /// (no field): records of either build read the same.
-    #[test]
-    fn an_admission_without_projects_matched_reads_and_writes_as_before() {
-        let old = serde_json::json!({
-            "principal": "service:svc-bot",
-            "principal_key": "ab".repeat(32),
-            "sender": {"kind": "service", "device_id": "svc-bot",
-                "feed": {"origin": "https://station-dev.agora.build", "feed_id": "feed-1"}},
-            "feed": {"origin": "https://station-dev.agora.build", "feed_id": "feed-1"},
-            "route_id": "r",
-            "route_revision": 1,
-            "ops_at_admission": ["notify", "prompt", "view"],
-            "scope_at_admission": {"ops": ["notify", "prompt", "view"], "hosts": [HOST]},
-            "grant_expires_at": 1_800_000_000_000_u64,
-            "device_list_seq": 6,
-        });
-        let a: Admission = serde_json::from_value(old.clone()).unwrap();
-        assert!(a.projects_matched.is_empty());
-        assert_eq!(
-            a.sender,
-            DelegatedSender::Service {
-                device_id: "svc-bot".into(),
-                feed: feed(),
-            }
-        );
-        assert_eq!(serde_json::to_value(&a).unwrap(), old);
     }
 }

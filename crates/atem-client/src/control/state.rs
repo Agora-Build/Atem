@@ -885,7 +885,7 @@ impl ControlState {
 
     /// Applies `rec`, verified against `list`: the device list at the head
     /// of the transaction that applies it. `pos` is where it was read
-    /// (`None` over a channel). The module docs give the rules.
+    /// (`None`: at no feed position). The module docs give the rules.
     ///
     /// The state it is called on doesn't change: the [`Transition`] gives
     /// the record's results, the next state and the principals whose part
@@ -5157,7 +5157,7 @@ mod control_state_tests {
     }
 
     /// Every verified hold counts, wherever it was read: from a feed that
-    /// doesn't cover the principal, over a channel (no position), and one
+    /// doesn't cover the principal, at no position, and one
     /// under a counted record id (evidence, still applied as a stop).
     #[test]
     fn a_hold_from_another_feed_with_no_position_or_a_colliding_id_protects() {
@@ -5179,7 +5179,7 @@ mod control_state_tests {
             at(A, 2),
             Why::NotAfterHold,
         );
-        // A hold over a channel, read at no position.
+        // A hold read at no position.
         assert_eq!(state.adopt(&a(8, C::Hold), &fx.list, None), dup(&[E::Hold]));
         assert_eq!(hold_time(&state, &svc1), Some(issued(8)));
         refused_for(
@@ -5323,8 +5323,8 @@ mod control_state_tests {
         );
     }
 
-    /// The hold's time in a stored part: a service part keeps it once a
-    /// hold was verified, never a host principal's. A part without it is
+    /// The hold's time in a stored part: a part keeps it once a hold was
+    /// verified. A part without it is
     /// read as "no hold's time known" only while it holds nothing (every
     /// hold a later release could lift is then verified after the load,
     /// and so recorded); a held part without it is damage.

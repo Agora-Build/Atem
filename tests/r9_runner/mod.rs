@@ -39,11 +39,7 @@
 //!   adopted worker's real chat shows what the fixture says (the state
 //!   dump's `chats`), and a `turn_complete` with `outcome: "interrupted"`
 //!   has the fake agent end its turn interrupted (`$FAKE_DIR/interrupt`);
-//! - `unpair`: the real `atem unpair --yes`;
-//! - services' `projects` scopes: the session's launch project key is the
-//!   runtime's own (`local:work-<n>`, its cwd); its keyed hash comes from a
-//!   table naming the fixture's hash (`ATEM_TEST_PROJECT_HASHES`; the
-//!   fixtures name hashes, never a `K`).
+//! - `unpair`: the real `atem unpair --yes`.
 //!
 //! What the fixtures assert of the host is read from the runtime: its state
 //! dump (`ATEM_TEST_STATE_DUMP`, written after each pass: the device list,
@@ -125,7 +121,7 @@ pub fn not_expressible(scenario: &Value) -> Option<String> {
             "known-answer mailbox calls (exact bytes between a host and its Station) and the Station's mailbox scenarios, no host process: crates/atem-client/tests/mailbox_calls.rs (the shared builders and readers, and the reference mailbox) and scripts/check-r9-vectors.py".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-required-verifier" => {
-            "unsigned device-list entry bodies and the signing gate's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export); scripts/check-r9-vectors.py doesn't check it".into()
+            "unsigned device-list entry bodies and the device check's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export); scripts/check-r9-vectors.py doesn't check it".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-signer-report" => {
             "a native manager's signed report of its control-record signing journal (host-work-v1 §11.1 \"The signer report\"), between a native app and the Station that minted its challenge, no host process: crates/atem-client/tests/signer_report.rs (the shared core's member_report::signer), crates/atem-client-ffi/tests/signer_report.rs (the production export) and scripts/check-r9-vectors.py".into()
@@ -363,7 +359,6 @@ struct Rt {
     host_clock: PathBuf,
     mfaults: PathBuf,
     dump: PathBuf,
-    projects: PathBuf,
     env_limit: bool,
     spec: Value,
     host_id: String,
@@ -508,7 +503,6 @@ impl Rt {
             .env("ATEM_TEST_HOST_CLOCK", &self.host_clock)
             .env("ATEM_TEST_MEMBERSHIP_FAULTS", &self.mfaults)
             .env("ATEM_TEST_STATE_DUMP", &self.dump)
-            .env("ATEM_TEST_PROJECT_HASHES", &self.projects)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log);
@@ -1107,25 +1101,12 @@ impl Runner {
             if hold_dispatch {
                 std::fs::write(sandbox.faults.join("hold_dispatch"), "").unwrap();
             }
-            // The launch project keys (the runtime's own: `local:<cwd's
-            // name>`) and the fixture's hash of each.
-            let mut table = serde_json::Map::new();
-            for (i, s) in sessions.iter().enumerate() {
-                if let Some(hash) = s["project"].as_str()
-                    && let Some((kid, _)) = hash.strip_prefix("h1.").and_then(|r| r.split_once('.'))
-                {
-                    table.insert(format!("local:work-{i}"), json!({kid: hash}));
-                }
-            }
-            let projects = sandbox.dir.path().join("projects.json");
-            std::fs::write(&projects, Value::Object(table).to_string()).unwrap();
             let sandbox_dir = sandbox.dir.path().to_path_buf();
             let mut rt = Rt {
                 name: format!("{} host {name}", self.name),
                 host_clock: sandbox.dir.path().join("host-clock"),
                 dump: sandbox.dir.path().join("state.json"),
                 mfaults,
-                projects,
                 env_limit,
                 astation: FakeAstation::start(),
                 frontend: None,
@@ -1201,10 +1182,6 @@ impl Runner {
             wait_sessions_ready(&mut rt);
             rt.wait_link();
             self.hosts.insert(name, rt);
-        }
-        // Wait for the project scopes' hashes (a service's first `list`).
-        if sessions.iter().any(|s| s.get("project").is_some()) {
-            std::thread::sleep(SETTLE);
         }
         let connected: Vec<String> = setup.get("connected").map(labels).unwrap_or_default();
         let leases: BTreeMap<String, u64> = setup

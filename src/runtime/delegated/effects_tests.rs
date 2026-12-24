@@ -289,7 +289,7 @@ fn a_later_interrupt_record_writes_intents_once() {
         assert!(intents(&rig, &running).is_empty());
         assert_eq!(escs(&rig), 0);
         assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        let interrupt = ControlAction::InterruptRunning { revoke_seq: None };
+        let interrupt = ControlAction::InterruptRunning;
         let first = bot_record(&s.log, interrupt, 3);
         feed(&mut rig, &s.log, &[&first]);
         assert_eq!(
@@ -931,8 +931,11 @@ fn a_new_identity_drops_what_the_old_stores_records_asked() {
             .reapplied
             .push(crate::runtime::delegated::feeds::Reapplied {
                 record,
-                pos: None,
-                carried: false,
+                pos: atem_client::control::FeedPos {
+                    origin: ORIGIN.into(),
+                    feed_id: OWN_FEED.into(),
+                    feed_seq: 2,
+                },
                 applied: atem_client::control::Applied {
                     record_result: atem_client::control::ApplicationResult::Applied,
                     effects: Vec::new(),
@@ -2009,7 +2012,7 @@ fn station_up(rig: &mut LocalRig, n: u64) -> crate::websocket_client::SentForTes
 /// identity; the Station counts per host, so nothing counts twice).
 #[test]
 fn another_identitys_store_takes_no_page_and_sends_no_ack() {
-    use atem_client::control::{AckResult, ApplicationResult};
+    use atem_client::control::ApplicationResult;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -2074,11 +2077,9 @@ fn another_identitys_store_takes_no_page_and_sends_no_ack() {
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         assert_eq!(acks[0].host_trust_gen, 2);
-        let AckResult::Record { record_id, effects } = &acks[0].results[0] else {
-            panic!("a record's result");
-        };
-        assert_eq!(record_id, cover.record_id());
-        assert_eq!(effects[0].result, ApplicationResult::Applied);
+        let result = &acks[0].results[0];
+        assert_eq!(result.record_id, cover.record_id());
+        assert_eq!(result.effects[0].result, ApplicationResult::Applied);
     });
 }
 
@@ -2119,10 +2120,7 @@ fn a_revokes_ack_goes_after_its_fence() {
         assert!(
             acks_in(&sent.texts())
                 .iter()
-                .any(|ack| ack.results.iter().any(|r| matches!(
-                    r,
-                    atem_client::control::AckResult::Record { record_id, .. } if *record_id == id
-                )))
+                .any(|ack| ack.results.iter().any(|r| r.record_id == id))
         );
     });
 }

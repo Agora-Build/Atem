@@ -448,7 +448,7 @@ pub const PREVIOUS_KEY_WINDOW_MS: u64 = 24 * 3_600_000;
 /// What a signer should be told about a change [`check_change`] lets
 /// through ([`check_change_advisories`]): never a refusal. The signer
 /// shows it and asks for an explicit confirmation; it bypasses neither
-/// `check_change`'s refusals nor the signing gate.
+/// `check_change`'s refusals nor the device check (designs/projects.md §9).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeAdvisory {
     /// A `host_enc_key` for a host whose previous key isn't retired in the

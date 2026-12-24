@@ -441,7 +441,7 @@ KEY_LABELS = {
     "dev-desk/enc": "dev-desk enc",
     "recovery/R": "recovery kit R",
     "recovery-2/R": "recovery-kit-2",
-    # The delegated host-work actions (II.2.2, II.3.1, II.4.1).
+    # Hosts' later generations, a second host and the host encryption keys.
     "host-a-enc-1/enc": "host-a host_enc_key 1",
     "host-a-enc-2/enc": "host-a host_enc_key 2",
     "host-a-enc-3/enc": "host-a host_enc_key 3",

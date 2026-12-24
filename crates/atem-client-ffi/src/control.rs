@@ -581,7 +581,7 @@ impl ControlStateHandle {
     /// result, what the host does, and whether to keep the record as
     /// evidence, with the next state (`ControlTransition`). This handle
     /// doesn't change. `pos` is where it was read: a feed the caller syncs
-    /// (`None` over a channel), its `origin` the Station origin the caller
+    /// (`None`: at no position), its `origin` the Station origin the caller
     /// syncs from, never one taken from a page or the record (that bounds
     /// a part's `order`). A record whose body names another `origin`
     /// or `feed_id` than `pos` counts as read at no position: its hold
