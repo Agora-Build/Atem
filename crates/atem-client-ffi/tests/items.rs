@@ -239,14 +239,29 @@ fn every_reason_reads_as_the_vectors_say() {
 #[test]
 fn every_item_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "items", 19) {
+    for case in cases(&file, "items", 26) {
         assert_eq!(case["result"]["kind"], "item");
         let object = &case["result"]["item"];
         let item =
             item_read(object.to_string()).unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
         assert_eq!(item_json(&item), *object, "{}", case["name"]);
     }
-    for case in cases(&file, "items_refused", 40) {
+    // A sending host's own status of an item it sent, before the target's
+    // first receipt: Sent, Relayed, or a Cancelled it recorded, with `n` 0.
+    let own: Vec<ItemInfo> = cases(&file, "items", 26)
+        .iter()
+        .map(|case| item_read(case["result"]["item"].to_string()).unwrap())
+        .filter(|item| item.n == 0)
+        .collect();
+    assert_eq!(own.len(), 7);
+    for status in [ItemStatus::Sent, ItemStatus::Relayed, ItemStatus::Cancelled] {
+        assert!(own.iter().any(|item| item.status == status), "{status:?}");
+    }
+    assert!(own.iter().all(|item| matches!(
+        item.status,
+        ItemStatus::Sent | ItemStatus::Relayed | ItemStatus::Cancelled
+    )));
+    for case in cases(&file, "items_refused", 47) {
         assert_eq!(
             refusal(item_read(case["result"]["item"].to_string())),
             malformed(&case["why"]),
@@ -540,7 +555,7 @@ fn every_entry_reads_as_the_vectors_say() {
 #[test]
 fn every_result_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "results", 13) {
+    for case in cases(&file, "results", 18) {
         let data = &case["result"];
         let read =
             item_result_read(session(data)).unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
@@ -573,7 +588,7 @@ fn every_result_reads_as_the_vectors_say() {
             ("malformed".into(), "not a session message".into())
         );
     }
-    for case in cases(&file, "results_refused", 17) {
+    for case in cases(&file, "results_refused", 19) {
         assert_eq!(
             refusal(item_result_read(session(&case["result"]))),
             malformed(&case["why"]),
@@ -586,7 +601,7 @@ fn every_result_reads_as_the_vectors_say() {
 #[test]
 fn every_answers_case_correlates_as_the_vectors_say() {
     let file = vectors();
-    let answers = cases(&file, "answers", 39);
+    let answers = cases(&file, "answers", 44);
     for case in answers {
         assert_eq!(
             item_result_answers(case["request"].to_string(), session(&case["result"])),

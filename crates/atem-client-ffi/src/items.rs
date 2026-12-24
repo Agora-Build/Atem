@@ -169,12 +169,17 @@ record! {
     pub struct ItemInfo {
         pub id: String,
         pub kind: ItemKind,
-        /// One a receipt carries: never `Sent` or `Relayed`.
+        /// Any of the eight. `Sent` and `Relayed` are a sending host's own:
+        /// it answers them for an item it sent, before the target's first
+        /// receipt.
         pub status: ItemStatus,
         pub reason: Option<ItemReason>,
-        /// The status's counter on that host, from 1: of two statuses of one
+        /// The status's counter on the target host: of two statuses of one
         /// item on one host, keep the one with the higher `n`
-        /// ([`item_replaces`]).
+        /// ([`item_replaces`]). 0 while no receipt came from the target
+        /// host: always with `Sent` and `Relayed`, and with a `Cancelled`
+        /// the sending host recorded itself. Every other status has `n`
+        /// from 1.
         pub n: u64,
         /// When the host recorded the status (ms).
         pub at: u64,
@@ -480,8 +485,10 @@ pub fn item_reason_read(status: ItemStatus, text: String) -> Option<ItemReason> 
 /// Reads an `item` object (`{id, kind, status, reason?, n, at}`, with the
 /// `text`, `context` and `from_session` of a message to `astation` that a
 /// manager reads): exactly its members, no `null`, a status its kind can
-/// have and a receipt carries, a reason that reads beside it (Paused and
-/// Cancelled always carry one), `n` from 1.
+/// have, a reason that reads beside it (Paused and Cancelled always carry
+/// one), `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`,
+/// `relayed` or `cancelled` (a sending host's own status, before the
+/// target's first receipt).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_read(item_json: String) -> Result<ItemInfo> {
     let item = Item::read(&strict(&item_json)?).map_err(AtemError::malformed)?;

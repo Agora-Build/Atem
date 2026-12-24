@@ -3029,9 +3029,14 @@ check("items: every status and reason reads as the vectors say (§5, §6)", () =
   }
 });
 check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)", () => {
-  eq(items.items.length, 19);
+  eq(items.items.length, 26);
   for (const c of items.items) same(itemObject(m.itemRead(str(c.result.item))), c.result.item, c.name);
-  eq(items.items_refused.length, 40);
+  // A sending host's own status of an item it sent, before the target's
+  // first receipt: sent, relayed, or a cancelled it recorded, with n 0.
+  const own = items.items.map((c) => m.itemRead(str(c.result.item))).filter((i) => Number(i.n) === 0);
+  eq(own.length, 7);
+  eq([...new Set(own.map((i) => i.status))].sort(), ["cancelled", "relayed", "sent"]);
+  eq(items.items_refused.length, 47);
   for (const c of items.items_refused) refusedFor(() => m.itemRead(str(c.result.item)), c.why, c.name);
   throwsCode(() => m.itemRead('{"n":1,"n":2}'), "not_strict_json");
   // Of two statuses of one item on one host, the higher counter is kept.
@@ -3098,7 +3103,7 @@ check("items: the seven requests, their results and activity_changed (§4.2, §9
   throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
   refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
   // A result as the Family event carries it: the whole session message.
-  eq(items.results.length, 13);
+  eq(items.results.length, 18);
   for (const c of items.results) {
     const read = m.itemResultRead(session(c.result));
     eq(read.id, c.result.id, c.name);
@@ -3109,9 +3114,9 @@ check("items: the seven requests, their results and activity_changed (§4.2, §9
     same(body, c.result.result, c.name);
     refusedFor(() => m.itemResultRead(str(c.result)), "not a session message", c.name);
   }
-  eq(items.results_refused.length, 17);
+  eq(items.results_refused.length, 19);
   for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
-  eq(items.answers.length, 39);
+  eq(items.answers.length, 44);
   for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
   eq(items.activity_changed.length, 3);
   for (const c of items.activity_changed) {
@@ -3152,8 +3157,8 @@ check("items: work_cancel, work_query, message_query and work_interrupt, answere
   eq(m.itemRequestAvailable(asked, ["host.delegated", "host.interrupt_rollback"]), false);
   // The answers: the status of the item the request names.
   const answers = items.answers.filter((c) => c.request.data.op in features);
-  eq(answers.length, 17);
-  eq(answers.filter((c) => c.answers).length, 7);
+  eq(answers.length, 22);
+  eq(answers.filter((c) => c.answers).length, 12);
   for (const c of answers) {
     eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
     if (!c.answers) continue;

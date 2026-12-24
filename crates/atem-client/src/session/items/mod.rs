@@ -191,21 +191,23 @@ fn read_state(o: &Fields) -> Result<(Status, Option<Reason>, u64), &'static str>
 }
 
 /// What holds of a status, its reason and its counter wherever they stand.
-/// `kind` is the item's when the place names it. `listed` is an activity
-/// entry, which a sender's own statuses appear in with `n` 0 (no receipt
-/// came yet): Sent and Relayed always, and a Cancelled the sending host
-/// recorded itself (a cancel or an expiry before any receipt); anywhere else
-/// the status is one a receipt carries and `n` counts from 1. A reason reads
-/// beside its status ([`Reason::beside`]); Paused and Cancelled always carry
-/// one.
+/// `kind` is the item's when the place names it. One rule for `n`: Sent and
+/// Relayed only with `n` 0, and `n` 0 only with Sent, Relayed or Cancelled.
+/// Those are a sending host's own statuses, held before the target's first
+/// receipt: Sent and Relayed always, and a Cancelled it recorded itself (a
+/// cancel or an expiry before any receipt). An item's status in an answer
+/// and an activity entry carry them; a receipt (`receipt`) never does: its
+/// status is one a receipt carries ([`Status::in_receipt`]) and its `n`
+/// counts from 1. A reason reads beside its status ([`Reason::beside`]);
+/// Paused and Cancelled always carry one.
 fn check_state(
     kind: Option<Kind>,
     status: Status,
     reason: Option<&Reason>,
     n: u64,
-    listed: bool,
+    receipt: bool,
 ) -> Result<(), &'static str> {
-    if kind.is_some_and(|kind| !status.of(kind)) || !listed && !status.in_receipt() {
+    if kind.is_some_and(|kind| !status.of(kind)) || receipt && !status.in_receipt() {
         return Err("status");
     }
     let reason_ok = match reason {
@@ -217,7 +219,7 @@ fn check_state(
     }
     let n_ok = match status {
         Status::Sent | Status::Relayed => n == 0,
-        Status::Cancelled if listed => true,
+        Status::Cancelled if !receipt => true,
         _ => n >= 1,
     };
     if !n_ok || n > MAX_SAFE_INTEGER {
@@ -272,8 +274,11 @@ impl Content {
 
 /// An item's status on one host, as a channel request is answered (§4.2):
 /// the `item` of `{"kind":"item","item":{"id","kind","status","reason"?,
-/// "n","at"}}`, the fields of a receipt with the item's kind. Its status is
-/// one a receipt carries and `n` counts from 1.
+/// "n","at"}}`, the fields of a receipt with the item's kind. A host that
+/// holds the item answers the status of its newest receipt, `n` from 1; a
+/// sending host that answers for an item it sent, before the target's first
+/// receipt, answers the status it has with `n` 0: Sent, Relayed, or a
+/// Cancelled it recorded itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     id: String,
@@ -480,7 +485,7 @@ impl Receipt {
         if !is_uuid_v4(&self.id) {
             return Err("id");
         }
-        check_state(None, self.status, self.reason.as_ref(), self.n, false)?;
+        check_state(None, self.status, self.reason.as_ref(), self.n, true)?;
         if self.at > MAX_SAFE_INTEGER {
             return Err("at");
         }

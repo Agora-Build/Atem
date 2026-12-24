@@ -528,6 +528,42 @@ fn items() -> Vec<(&'static str, Item)> {
             )
             .unwrap(),
         ),
+        // A sending host's own status of an item it sent, before the
+        // target's first receipt: n 0.
+        (
+            "a sending host's own status: a task sent, n 0",
+            task(Status::Sent, None, 0),
+        ),
+        (
+            "a sending host's own status: a task relayed, n 0",
+            task(Status::Relayed, None, 0),
+        ),
+        (
+            "a sending host's own status: a task relayed, its host offline",
+            task(
+                Status::Relayed,
+                Some(Reason::HostOffline {
+                    host: s("Genie-dc1649f-956631ec"),
+                }),
+                0,
+            ),
+        ),
+        (
+            "a sending host's own status: a task its sender cancelled before any receipt",
+            task(Status::Cancelled, Some(Reason::BySender), 0),
+        ),
+        (
+            "a sending host's own status: a message sent, n 0",
+            message(Status::Sent, None, 0),
+        ),
+        (
+            "a sending host's own status: a message relayed, n 0",
+            message(Status::Relayed, None, 0),
+        ),
+        (
+            "a sending host's own status: a message that expired before any receipt",
+            message(Status::Cancelled, Some(Reason::Expired), 0),
+        ),
     ]
 }
 
@@ -590,15 +626,12 @@ fn items_refused() -> Vec<(&'static str, Value, &'static str)> {
             with("reason", json!(7)),
             "reason",
         ),
+        ("sent with n 1", with("status", json!("sent")), "n"),
+        ("relayed with n 1", with("status", json!("relayed")), "n"),
         (
-            "sent: only a sender records it",
-            with("status", json!("sent")),
-            "status",
-        ),
-        (
-            "relayed: only a sender records it",
-            with("status", json!("relayed")),
-            "status",
+            "relayed with n 2 and its reason",
+            json!({"id": TASK, "kind": "task", "status": "relayed", "reason": "Genie-dc1649f-956631ec is offline", "n": 2, "at": AT}),
+            "n",
         ),
         ("no such status", with("status", json!("failed")), "status"),
         (
@@ -626,7 +659,37 @@ fn items_refused() -> Vec<(&'static str, Value, &'static str)> {
             with("status", json!("cancelled")),
             "reason",
         ),
-        ("n 0", with("n", json!(0)), "n"),
+        ("delivered with n 0", with("n", json!(0)), "n"),
+        (
+            "consumed with n 0",
+            json!({"id": TASK, "kind": "task", "status": "consumed", "n": 0, "at": AT}),
+            "n",
+        ),
+        (
+            "working with n 0",
+            json!({"id": TASK, "kind": "task", "status": "working", "n": 0, "at": AT}),
+            "n",
+        ),
+        (
+            "paused with n 0",
+            json!({"id": TASK, "kind": "task", "status": "paused", "reason": "interrupted", "n": 0, "at": AT}),
+            "n",
+        ),
+        (
+            "completed with n 0",
+            json!({"id": TASK, "kind": "task", "status": "completed", "n": 0, "at": AT}),
+            "n",
+        ),
+        (
+            "a message consumed with n 0",
+            json!({"id": MESSAGE, "kind": "message", "status": "consumed", "n": 0, "at": AT}),
+            "n",
+        ),
+        (
+            "cancelled with n 0 and no reason",
+            json!({"id": TASK, "kind": "task", "status": "cancelled", "n": 0, "at": AT}),
+            "reason",
+        ),
         ("n as text", with("n", json!("1")), "n"),
         ("n negative", with("n", json!(-1)), "n"),
         (
@@ -751,7 +814,21 @@ fn an_item_reads_as_it_was_built() {
     }
     // A builder makes nothing a reader refuses.
     let new = |kind, status, reason, n| Item::new(TASK, kind, status, reason, n, AT);
-    assert_eq!(new(Kind::Task, Status::Sent, None, 1), Err("status"));
+    // One rule for `n`: Sent and Relayed only with 0, and 0 only with Sent,
+    // Relayed or Cancelled (a sending host's own status).
+    for status in [Status::Sent, Status::Relayed] {
+        assert!(new(Kind::Task, status, None, 0).is_ok());
+        assert_eq!(new(Kind::Task, status, None, 1), Err("n"));
+    }
+    assert!(new(Kind::Task, Status::Cancelled, Some(Reason::BySender), 0).is_ok());
+    assert!(new(Kind::Task, Status::Cancelled, Some(Reason::BySender), 1).is_ok());
+    for status in [Status::Consumed, Status::Working, Status::Completed] {
+        assert_eq!(new(Kind::Task, status, None, 0), Err("n"));
+    }
+    assert_eq!(
+        new(Kind::Task, Status::Paused, Some(Reason::Failed), 0),
+        Err("n")
+    );
     assert_eq!(
         new(Kind::Message, Status::Paused, Some(Reason::Failed), 1),
         Err("status")
@@ -939,6 +1016,27 @@ fn receipts_refused() -> Vec<(&'static str, String, &'static str)> {
         ("an empty reason", with("reason", json!("")), "reason"),
         ("sent", with("status", json!("sent")), "status"),
         ("relayed", with("status", json!("relayed")), "status"),
+        // A sending host's own statuses read in an answer, never in a
+        // receipt.
+        (
+            "sent with n 0",
+            canonical(json!({"kind": "receipt", "id": TASK, "status": "sent", "at": AT, "n": 0})),
+            "status",
+        ),
+        (
+            "relayed with n 0",
+            canonical(
+                json!({"kind": "receipt", "id": TASK, "status": "relayed", "at": AT, "n": 0}),
+            ),
+            "status",
+        ),
+        (
+            "cancelled by sender with n 0",
+            canonical(
+                json!({"kind": "receipt", "id": TASK, "status": "cancelled", "reason": "by sender", "at": AT, "n": 0}),
+            ),
+            "n",
+        ),
         (
             "paused with no reason",
             with("status", json!("paused")),
@@ -1044,6 +1142,14 @@ fn a_receipt_is_its_canonical_plaintext() {
     }
     let new = |status, reason, n, answer| Receipt::new(TASK, status, reason, AT, n, answer);
     assert_eq!(new(Status::Relayed, None, 1, None), Err("status"));
+    // A sending host's own statuses are an answer's, never a receipt's.
+    for status in [Status::Sent, Status::Relayed] {
+        assert_eq!(new(status, None, 0, None), Err("status"));
+    }
+    assert_eq!(
+        new(Status::Cancelled, Some(Reason::BySender), 0, None),
+        Err("n")
+    );
     assert_eq!(new(Status::Cancelled, None, 1, None), Err("reason"));
     assert_eq!(
         new(
@@ -2511,6 +2617,43 @@ fn results() -> Vec<(&'static str, Response)> {
                 task_item(Status::Paused, Some(Reason::Interrupted), 5),
             ),
         ),
+        // A sending host answers for an item it sent, before the target's
+        // first receipt, with the status it has: n 0.
+        (
+            "a sending host's own status: a task sent",
+            response(&query(), task_item(Status::Sent, None, 0)),
+        ),
+        (
+            "a sending host's own status: a task relayed, its host offline",
+            response(
+                &query(),
+                task_item(
+                    Status::Relayed,
+                    Some(Reason::HostOffline {
+                        host: s("Genie-dc1649f-956631ec"),
+                    }),
+                    0,
+                ),
+            ),
+        ),
+        (
+            "a sending host's own status: a message relayed",
+            response(&message_query(), message_item(Status::Relayed, None, 0)),
+        ),
+        (
+            "a sending host's own status: a task cancelled before any receipt",
+            response(
+                &cancel(TASK),
+                task_item(Status::Cancelled, Some(Reason::BySender), 0),
+            ),
+        ),
+        (
+            "a sending host's own status: a message cancelled before any receipt",
+            response(
+                &cancel(MESSAGE),
+                message_item(Status::Cancelled, Some(Reason::BySender), 0),
+            ),
+        ),
     ]
 }
 
@@ -2560,6 +2703,24 @@ fn results_refused() -> Vec<(&'static str, Value, &'static str)> {
             "an item no reader takes",
             result(item(), "item", json!({"id": TASK})),
             "members",
+        ),
+        (
+            "a sent status with n 1",
+            result(
+                item(),
+                "item",
+                json!({"id": TASK, "kind": "task", "status": "sent", "n": 1, "at": AT}),
+            ),
+            "n",
+        ),
+        (
+            "a delivered status with n 0",
+            result(
+                item(),
+                "item",
+                json!({"id": TASK, "kind": "task", "status": "delivered", "n": 0, "at": AT}),
+            ),
+            "n",
         ),
         ("a page without more", unset_in(list(), "more"), "members"),
         (
@@ -2628,6 +2789,11 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             message_query(),
             interrupt(None),
             interrupt(Some(ROLLBACK)),
+            query(),
+            query(),
+            message_query(),
+            cancel(TASK),
+            cancel(MESSAGE),
         ])
         .map(|((name, response), request)| (name, request, response, true))
         .collect();
@@ -2985,7 +3151,7 @@ fn calls() -> Map<String, Value> {
 
 // ------------------------------------------------------------ the file
 
-const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the seven requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
+const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others are a sending host's own) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads), a sending host's own status among them, the one it has of an item it sent before the target's first receipt: `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`, `relayed` or `cancelled`; items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped, its status never `sent` or `relayed` and its `n` from 1; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the seven requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
 
 fn vectors() -> Value {
     let mut file = Map::new();

@@ -3583,10 +3583,16 @@ fun main(args: Array<String>) {
     }
     check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
         val read = items["items"].arr()
-        eq(read.size, 19)
+        eq(read.size, 26)
         for (c in read) eq(itemObject(itemRead(Json.write(c["result"]["item"]))), c["result"]["item"], c["name"].s())
+        // A sending host's own status of an item it sent, before the
+        // target's first receipt: sent, relayed, or a cancelled it
+        // recorded, with n 0.
+        val own = read.map { itemRead(Json.write(it["result"]["item"])) }.filter { it.n == 0uL }
+        eq(own.size, 7)
+        eq(own.map { itemStatusInfo(it.status).name }.toSortedSet().toList(), listOf("cancelled", "relayed", "sent"))
         val refused = items["items_refused"].arr()
-        eq(refused.size, 40)
+        eq(refused.size, 47)
         for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { itemRead(Json.write(c["result"]["item"])) }
         throwsCode("not_strict_json") { itemRead("{\"n\":1,\"n\":2}") }
         // Of two statuses of one item on one host, the higher counter is kept.
@@ -3667,7 +3673,7 @@ fun main(args: Array<String>) {
         refusedFor("not a session message", "a request's data alone") { itemRequestCheck(Json.write(asked[0]["message"]["data"])) }
         // A result as the Family event carries it: the whole session message.
         val results = items["results"].arr()
-        eq(results.size, 13)
+        eq(results.size, 18)
         for (c in results) {
             val data = c["result"]
             val read = itemResultRead(session(data))
@@ -3690,10 +3696,10 @@ fun main(args: Array<String>) {
             refusedFor("not a session message", c["name"].s()) { itemResultRead(Json.write(data)) }
         }
         val resultsRefused = items["results_refused"].arr()
-        eq(resultsRefused.size, 17)
+        eq(resultsRefused.size, 19)
         for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
         val answers = items["answers"].arr()
-        eq(answers.size, 39)
+        eq(answers.size, 44)
         for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
         val changes = items["activity_changed"].arr()
         eq(changes.size, 3)
@@ -3734,8 +3740,8 @@ fun main(args: Array<String>) {
         eq(itemRequestAvailable(asked, listOf("host.delegated", "host.interrupt_rollback")), false)
         // The answers: the status of the item the request names.
         val answers = items["answers"].arr().filter { it["request"]["data"]["op"].s() in features }
-        eq(answers.size, 17)
-        eq(answers.count { it["answers"] == true }, 7)
+        eq(answers.size, 22)
+        eq(answers.count { it["answers"] == true }, 12)
         for (c in answers) {
             eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
             if (c["answers"] != true) continue

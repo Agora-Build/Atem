@@ -10855,21 +10855,23 @@ def item_state_read(o):
     return status, reason, o["n"]
 
 
-def item_state_why(kind, status, reason, n, listed):
+def item_state_why(kind, status, reason, n, receipt):
     """What holds of a status, its reason and its counter wherever they
-    stand: the status one the item's kind has; outside the activity list
-    (`listed`) one a receipt carries; Paused and Cancelled always with a
-    reason. `n` is 0 before the target's first receipt: always with Sent
-    and Relayed, a sender's own record, and in the list with a Cancelled
-    the sending host recorded itself; every other status has `n` from 1."""
-    if (kind is not None and not ITEM_STATUS[status][kind]) or (not listed and not ITEM_STATUS[status]["receipt"]):
+    stand: the status one the item's kind has; Paused and Cancelled always
+    with a reason. One rule for `n`: Sent and Relayed only with 0, and 0
+    only with Sent, Relayed or Cancelled: a sending host's own statuses,
+    held before the target's first receipt (a Cancelled it recorded
+    itself). An item's status in an answer and an activity entry carry
+    them; a receipt (`receipt`) never does: its status is one a receipt
+    carries and its `n` counts from 1."""
+    if (kind is not None and not ITEM_STATUS[status][kind]) or (receipt and not ITEM_STATUS[status]["receipt"]):
         return "status"
     if reason is None and status in ("paused", "cancelled"):
         return "reason"
     if status in ("sent", "relayed"):
         n_ok = n == 0
     else:
-        n_ok = n >= 1 or (listed and status == "cancelled")
+        n_ok = n >= 1 or (not receipt and status == "cancelled")
     return None if n_ok else "n"
 
 
@@ -10973,7 +10975,7 @@ def receipt_why(plain):
         return "at"
     if not is_uuid(value["id"], 4):
         return "id"
-    why = item_state_why(None, status, reason, n, False)
+    why = item_state_why(None, status, reason, n, True)
     if why:
         return why
     if "answer" in value and not (
@@ -11184,7 +11186,7 @@ def activity_entry_why(value):
         )
     if not to_ok:
         return "to"
-    return item_state_why(value["kind"], status, reason, n, True)
+    return item_state_why(value["kind"], status, reason, n, False)
 
 
 def item_result_why(value):
@@ -11358,13 +11360,21 @@ def check_items(file, data, report):
     with report.case(file, "items: coverage") as case:
         read = [c["result"]["item"] for c in data["items"]]
         for kind in ITEM_KINDS:
-            want = {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"] and ITEM_STATUS[s][kind]}
-            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status a receipt carries")
+            want = {s for s in ITEM_STATUS if ITEM_STATUS[s][kind]}
+            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status it can have")
+            # A sending host's own status, before the target's first receipt.
+            case.equal({i["status"] for i in read if i["kind"] == kind and i["n"] == 0}, {"sent", "relayed", "cancelled"}, f"a {kind} with n 0: sent, relayed and cancelled")
+        case.check(any(i["status"] == "cancelled" and i["n"] >= 1 for i in read), "a cancelled from a receipt, n from 1")
+        refused = [c["result"]["item"] for c in data["items_refused"] if c["why"] == "n" and isinstance(c["result"].get("item"), dict)]
+        case.check({i.get("status") for i in refused if i.get("n") == 0} >= {"delivered", "consumed", "working", "paused", "completed"}, "n 0 refused beside every other status")
+        case.check({i.get("status") for i in refused if type(i.get("n")) is int and i["n"] >= 1} >= {"sent", "relayed"}, "sent and relayed refused with n from 1")
         case.check(any("text" in i and "from_session" in i for i in read) and any("text" in i and "from_session" not in i for i in read), "a message to astation read, from a session and from the owner's terminal")
     group("receipts", receipt_why, lambda c: c["plain"])
     with report.case(file, "receipts: coverage") as case:
         read = [json.loads(c["plain"]) for c in data["receipts"]]
         case.equal({r["status"] for r in read}, {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"]}, "each status a receipt carries")
+        refused = [json.loads(c["plain"]) for c in data["receipts_refused"] if c["why"] in ("status", "n") and c["plain"].startswith("{")]
+        case.check({(r["status"], c) for r in refused for c in [r["n"]]} >= {("sent", 0), ("relayed", 0), ("cancelled", 0)}, "a sending host's own statuses refused in a receipt")
         case.check(any("answer" in r for r in read) and any(r["status"] == "completed" and "answer" not in r for r in read), "completed with its answer, and with none")
     group("addresses", lambda text: item_address(text)[0], lambda c: c["text"])
     with report.case(file, "addresses: parts") as case:

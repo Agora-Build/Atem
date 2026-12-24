@@ -497,7 +497,7 @@ impl Entry {
             self.status,
             self.reason.as_ref(),
             self.n,
-            true,
+            false,
         )?;
         if self.created_at > MAX_SAFE_INTEGER {
             return Err("created_at");
