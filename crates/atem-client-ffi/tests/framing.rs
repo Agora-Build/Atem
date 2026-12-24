@@ -363,7 +363,7 @@ mod rendering {
             assert!(!first.contains(" session "));
         }
         let refused = file["refused"].as_array().unwrap();
-        assert_eq!(refused.len(), 14);
+        assert_eq!(refused.len(), 12);
         for case in refused {
             let e = framing_render_for_vectors(case["input"].to_string(), bits_of(tag))
                 .expect_err(str_of(case, "name"));

@@ -67,7 +67,6 @@ roots = ["~/Dev"]
 #                         # account's end-to-end encryption on.
 # per_hour = 30
 # per_workflow = 8        # messages per workflow, however many agents each reaches
-# result_timeout = "30m"  # 1s-24h; automatic status never completes a task
 
 # -- Who may launch and send work ---------------------------------------------
 # A profile or route that lists no `principals` is open to the Astation this
@@ -174,7 +173,6 @@ roots = ["~/Dev"]
 # labels = ["tag:mobile"]
 # paths = ["mobile"]      # only sessions in workspaces under <root>/mobile
 # results = false         # opt in to receive correlated results as agent input
-# auto_report = "status"  # "final_message" opts in to assistant-text reports
 #
 # Inside an Atem-launched agent, after enabling [collab] and route consent:
 #   atem message send --to tag:mobile "Review the mobile API contract"

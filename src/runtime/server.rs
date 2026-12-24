@@ -565,7 +565,6 @@ fn waits_for_adoption(incoming: &Incoming) -> bool {
                 | ClientMsg::Stop { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
-                | ClientMsg::MessageComplete { .. }
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageCancel { .. }
                 | ClientMsg::MessageDirectory { .. }
@@ -1263,7 +1262,6 @@ impl Server {
                 ClientMsg::Launch { .. }
                 | ClientMsg::MessageSend { .. }
                 | ClientMsg::MessageReply { .. }
-                | ClientMsg::MessageComplete { .. }
                 | ClientMsg::MessageCancel { .. }
                 | ClientMsg::TaskResolve { .. }
                 | ClientMsg::AstationOp { .. }
@@ -1659,21 +1657,6 @@ impl Server {
                         },
                     ),
                     Err(e) => self.error(id, e.to_string(), "message_reply"),
-                }
-            }
-            ClientMsg::MessageComplete { task_id } => {
-                // Outside any session: the owner.
-                let Ok(caller) = self.session_or_owner(id, "message_complete") else {
-                    return;
-                };
-                let result = self
-                    .bridge
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| b.collab_complete(caller.as_ref(), &task_id, &self.sessions));
-                match result {
-                    Ok(remote) => self.send(id, &RuntimeMsg::MessageCompleted { task_id, remote }),
-                    Err(e) => self.error(id, e.to_string(), "message_complete"),
                 }
             }
             ClientMsg::MessageStatus { message_id } => {

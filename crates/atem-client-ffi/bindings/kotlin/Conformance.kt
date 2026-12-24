@@ -3058,10 +3058,10 @@ fun main(args: Array<String>) {
         }
         // What is never rendered: a host result naming a session, a sender
         // that isn't a host principal, and anything but another host's reply
-        // as the runtime delivers it (a context read back, another closing,
+        // as the runtime delivers it (a context read back, a closing line,
         // a mark, a screenshot).
         val refused = framingHost["refused"].arr()
-        eq(refused.size, 14)
+        eq(refused.size, 12)
         for (r in refused) throwsCode(r["code"].s()) { framingRenderForVectors(Json.write(r["input"]), bits) }
         // The longest first and last lines are within the worst case the
         // size checks count, which is prompt-framing-v1.json's: the bound

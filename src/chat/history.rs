@@ -335,7 +335,7 @@ pub const MAX_ANSWER_BYTES: usize = atem_client::session::host_work::MAX_REPLY_T
 ///
 /// 1. the turn's assistant messages newest first, approval cards left out:
 ///    the first with text is the candidate, its text parts joined with
-///    `\n` (the silent-turn report's rule);
+///    `\n`;
 /// 2. a hole after the candidate within the turn (its `after` the
 ///    candidate or a later message of the turn), or at the live edge
 ///    (`before` none) after it: [`Answer::Unreadable`], the answer may be

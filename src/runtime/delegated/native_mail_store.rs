@@ -20,9 +20,12 @@
 //!   envelope are refused `malformed` under the SHA-256 of the bytes as
 //!   fetched, unless they read as one of a host's own objects (a Station
 //!   that misroutes): `wrong_kind`, under its `object_hash`.
-//! - **Opened** (`task`, `cancel`, `interrupt`, `complete`): an inbox row
-//!   waiting for admission (§3.3), its plaintext, the body's `expires_at`
-//!   and `signed_at_head.seq`, and its claim.
+//! - **Opened** (`task`, `cancel`, `interrupt`): an inbox row waiting for
+//!   admission (§3.3), its plaintext, the body's `expires_at` and
+//!   `signed_at_head.seq`, and its claim. An opened `complete` (nobody
+//!   completes a task from the sender's side) is refused as a plaintext
+//!   that doesn't read, `plaintext_malformed`: its claim and a refusal row,
+//!   no inbox row.
 //! - **Refused after the copy proved its sender's** (§1.9): its claim and
 //!   a refusal row with the sender and id. When the refusal carries what a
 //!   closed record needs ([`NativeClosed`]: a task refused
@@ -62,7 +65,7 @@ use atem_client::KeyProvider;
 use atem_client::SignedObject;
 use atem_client::encoding::Hash32;
 use atem_client::host_mail::mailbox::MailboxEntry;
-use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED};
+use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED, PLAINTEXT_MALFORMED};
 use atem_client::host_mail::{
     NativeBody, NativeClosed, NativePlain, NativeVerdict, Recipient, object_hash,
     open_native_envelope, parse_native_object, parse_object,
@@ -77,7 +80,6 @@ pub mod kind {
     pub const TASK: &str = "task";
     pub const CANCEL: &str = "cancel";
     pub const INTERRUPT: &str = "interrupt";
-    pub const COMPLETE: &str = "complete";
     pub const CLOSED: &str = "closed";
 }
 
@@ -149,9 +151,8 @@ const TABLES: &str = "
 /// §3.5), each its sender's device, its own object id, the task it names,
 /// its kind, its object's expiry and the head it was signed at. No
 /// plaintext: applying one reads nothing more (a `cancel` cancels its
-/// task; an `interrupt` or a `complete` finds a task just admitted neither
-/// running nor awaiting its result, so an early `complete`'s result is
-/// never used and isn't kept; row 6 review, M2).
+/// task; an `interrupt` finds a task just admitted not running; row 6
+/// review, M2).
 const ADMISSION: &str = "
     CREATE TABLE IF NOT EXISTS native_stops (
         device_id TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
@@ -388,6 +389,22 @@ impl NativeCx<'_> {
             (_, None) => anyhow::bail!("a native verdict about a body that doesn't read"),
         };
         let f = &body.fields;
+        // Nobody completes a task from the sender's side
+        // (designs/messages-and-tasks.md §8): a `complete` is a plaintext
+        // this host doesn't read, refused as one that doesn't parse. No
+        // inbox row, no early stop.
+        let verdict = match verdict {
+            NativeVerdict::Open {
+                plain: NativePlain::Complete { .. },
+                ..
+            } => NativeVerdict::RefusedAuthenticated {
+                object_id: f.id.clone(),
+                reason: PLAINTEXT_MALFORMED,
+                device_id: f.device_id.clone(),
+                closed: None,
+            },
+            other => other,
+        };
         let hash = object_hash(object);
         let sender = Sender {
             id: &f.device_id,
@@ -421,7 +438,9 @@ impl NativeCx<'_> {
                         NativePlain::Task { .. } => kind::TASK,
                         NativePlain::Cancel { .. } => kind::CANCEL,
                         NativePlain::Interrupt { .. } => kind::INTERRUPT,
-                        NativePlain::Complete { .. } => kind::COMPLETE,
+                        NativePlain::Complete { .. } => {
+                            anyhow::bail!("a complete is refused before any inbox row")
+                        }
                     };
                     inbox_row(
                         tx,
@@ -489,7 +508,7 @@ pub const MAX_EARLY_STOPS: u64 = super::admit::MAX_EARLY_STOPS;
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum RowObject {
-    /// An opened object (`task`, `cancel`, `interrupt`, `complete`).
+    /// An opened object (`task`, `cancel`, `interrupt`).
     Plain(NativePlain),
     /// A refused task a closed record is made of ([`kind::CLOSED`]).
     Closed(ClosedRow),
@@ -548,7 +567,8 @@ fn read_object(kind: &str, plain: &[u8]) -> Option<RowObject> {
         NativePlain::Task { .. } => kind == kind::TASK,
         NativePlain::Cancel { .. } => kind == kind::CANCEL,
         NativePlain::Interrupt { .. } => kind == kind::INTERRUPT,
-        NativePlain::Complete { .. } => kind == kind::COMPLETE,
+        // No row holds one: a `complete` is refused before any inbox row.
+        NativePlain::Complete { .. } => false,
     };
     agrees.then_some(RowObject::Plain(plain))
 }
@@ -643,7 +663,7 @@ pub fn stops_full(db: &Connection, device_id: &str) -> Result<bool> {
 /// An early stop taken by its task's admission ([`take_stops`]).
 #[derive(Debug, Clone)]
 pub struct NativeStop {
-    /// `cancel`, `interrupt` or `complete`.
+    /// `cancel` or `interrupt`.
     pub kind: String,
     /// Its object's expiry and the head it was signed at: whether it still
     /// applies is the taker's (`native_standing` at that head, `D`).

@@ -453,16 +453,15 @@ atem message send --to tag:backend "Review the API contract"
 atem message status MESSAGE_ID
 # From the receiving agent, using the task ID in its prompt:
 atem message reply --task TASK_ID "Contract verified"
-# From the sending agent, to finish the task:
-atem message complete TASK_ID
 ```
 
 Tasks use the normal per-session queue and wait for readiness, drafts,
-approvals and control leases. `atem message reply` answers a task from any
-sender (a local agent, Astation's apps, an integration) and never completes
-it: the sender does, with `atem message complete TASK_ID` (or, for a remote
-sender, `work_complete`), and a task nobody completes expires at its deadline.
-Remote senders read the reply with `reply_query`. A workflow (the chain of
+approvals and control leases. A task completes when its agent's turn ends:
+its answer is the reply the agent made with `atem message reply` (for a task
+from any sender: a local agent, Astation's apps, an integration), else the
+last text the agent wrote in that turn. Nobody completes a task from the
+sender's side.
+Remote senders read the answer with `reply_query`. A workflow (the chain of
 messages one request starts) is limited to 8 messages (`per_workflow`); a
 message counts once however many agents it reaches, and replies count against
 nothing. `results = true` on the originating route also queues the reply into
@@ -517,7 +516,7 @@ reach. Each agent's own tool approvals still apply.
 A `runtime.toml` that doesn't load or hosting turned off pauses local work (new
 sends are refused, queued tasks wait) and never fences it; `send = false` only
 refuses new sends. A sender that goes away cancels nothing: its tasks still run and the
-reply is kept for you (`atem message complete TASK_ID`). A task whose sender's
+answer is kept for you (`atem message status`). A task whose sender's
 authority or route approval changed fails at once (`sender's authority
 changed`, `route changed`). Records are kept; a day after a task settles past
 its deadline only its text is dropped. Sending and result prompts are off by

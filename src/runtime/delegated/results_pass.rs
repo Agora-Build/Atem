@@ -23,8 +23,9 @@
 //!   stage 1's result delivery (a local task carrying it, its prompt framed
 //!   as another host's result), only while its return grant is live (the
 //!   session runs on its route, which takes results, the message unexpired,
-//!   the task not ended) and its sender is still a host this one takes
-//!   work from (`authorized`, not removed, a current project listing both).
+//!   the task not cancelled, failed or expired) and its sender is still a
+//!   host this one takes work from (`authorized`, not removed, a current
+//!   project listing both).
 //!   Otherwise it is kept as data, with why. A delivery queued but not
 //!   started is looked at again each pass: one whose grant or sender no
 //!   longer qualifies is cancelled and its reply kept.
@@ -112,8 +113,6 @@ impl HostBridge {
         if due {
             self.results_drain();
         }
-        // Held completes a status made due, sealed in this pass (ruling R50).
-        self.remote_stops_pass();
         self.remote_deliveries(sessions);
     }
 
@@ -396,12 +395,8 @@ impl HostBridge {
         if due && now >= d.expires_at {
             return Check::Keep(results_back::GRANT_EXPIRED);
         }
-        if due
-            && matches!(
-                d.state.as_str(),
-                "cancelled" | "expired" | "failed" | "completed"
-            )
-        {
+        // A completed task's reply is its answer: delivered as any reply.
+        if due && matches!(d.state.as_str(), "cancelled" | "expired" | "failed") {
             return Check::Keep(results_back::TASK_ENDED);
         }
         if self.origin_unchecked(&origin, sessions) {

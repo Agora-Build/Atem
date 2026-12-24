@@ -44,8 +44,8 @@
 //!   served meanwhile are `work_interrupt`, a stop too (ruling T27a,
 //!   `stops_while_paused`), and a delegated task's `work_cancel`, a stop
 //!   that starts nothing (the ruling of 2026-12-18, Atem's reading for
-//!   Astation's agreement; a v1 task's, whose rule reads its route, and
-//!   `work_complete` stay `busy`); so are the native mailbox's stops that
+//!   Astation's agreement; a v1 task's, whose rule reads its route,
+//!   stays `busy`); so are the native mailbox's stops that
 //!   start nothing, a plain `interrupt` and a `cancel`, decided before the
 //!   intents are carried out (the owner's decision of 2026-12-18,
 //!   `admit_native_stops`). Host senders' mailbox stops wait. Two
