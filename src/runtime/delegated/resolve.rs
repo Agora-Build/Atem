@@ -19,9 +19,7 @@
 //!
 //! Who may resolve (the task's sender with current authority, or the
 //! owner) is the bridge's check (`HostBridge::work_resolve`), made before
-//! this. `resolved` reaches the wire only behind `host.delegated` (§11.2,
-//! "Compatibility"): the bridge serves `work_resolve` only then, and strips
-//! it from what it answers otherwise.
+//! this.
 use crate::runtime::host_work::{RESULT_PUBLISHED, Store};
 use crate::session_protocol::r9::HostWorkError;
 use atem_client::session::host_work::{Resolution, Resolved, WorkState, WorkStatus};

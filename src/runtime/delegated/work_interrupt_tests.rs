@@ -71,7 +71,7 @@ fn work_interrupt_by_the_sender_with_interrupt() {
 /// here the bot's, whose grant has no `interrupt`. A second owner's request
 /// while the first's write waits for the worker's answer writes nothing
 /// (one write in flight per attempt) and still answers the status. A viewer
-/// (`view` only) is `forbidden`. A v1 task (admitted with the hook off) is
+/// (`view` only) is `forbidden`. A v1 task is
 /// `forbidden` to the owner and to its own sender: only a delegated task is
 /// interrupted on the host's authority.
 #[test]
@@ -83,11 +83,9 @@ fn work_interrupt_by_the_owner() {
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = bot_task(&mut rig, &s, "OWNER_INTERRUPT", start + HOUR);
         turn_journaled(&mut rig, &task, "OWNER_INTERRUPT").await;
-        // The phone's v1 task (the hook off): no admission.
-        rig.bridge.features = HostFeatures::default();
+        // The phone's v1 task: no admission.
         let v1 = phone_task(&mut rig, &s.phone, "OWNER_V1", start + HOUR);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        assert_eq!(stored_record(&rig, &v1).delegated, None);
+        as_v1(&rig, &v1);
         assert_eq!(ask(&mut rig, &s.mac, Q::Interrupt(&v1)), forbidden());
         assert_eq!(ask(&mut rig, &s.phone, Q::Interrupt(&v1)), forbidden());
         let attempt = stored_record(&rig, &task).status.receipt_id;
@@ -546,7 +544,7 @@ fn repeated_work_interrupts_of_one_turn_give_one_esc() {
 }
 
 /// Ruling T27a (2): a stop is served while hosting is paused when it can
-/// be: `host.delegated` on, the store recovered, no receipt-database fault,
+/// be: the store recovered, no receipt-database fault,
 /// a paired host. Otherwise, as before, `busy`.
 #[test]
 fn stops_are_served_while_paused_only_when_they_can_be() {
@@ -571,8 +569,6 @@ fn stops_are_served_while_paused_only_when_they_can_be() {
         rig.bridge.work.recovered = false;
         assert!(!rig.bridge.stops_while_paused(&identity), "not recovered");
         rig.bridge.work.recovered = true;
-        rig.bridge.features = HostFeatures::default();
-        assert!(!rig.bridge.stops_while_paused(&identity), "the hook off");
     });
 }
 
@@ -658,12 +654,10 @@ fn the_paused_pass_serves_only_the_stops() {
         let accepted = phone_task(&mut rig, &phone, "PAUSED_ACCEPTED", start + HOUR);
         blocked(&mut rig, &accepted, behind).await;
         let waiting = attempt_behind_the_turn(&mut rig, &accepted, "PAUSED_ACCEPTED");
-        // A v1 task (enqueued with the hook off): its cancel reads its
-        // route, which a `runtime.toml` that doesn't load can't give.
-        rig.bridge.features = HostFeatures::default();
+        // A v1 task: its cancel reads its route, which a `runtime.toml` that
+        // doesn't load can't give.
         let v1 = phone_task(&mut rig, &phone, "PAUSED_V1", start + HOUR);
-        rig.bridge.features = HostFeatures::parse("host.delegated").unwrap();
-        assert_eq!(stored_record(&rig, &v1).delegated, None);
+        as_v1(&rig, &v1);
         blocked(&mut rig, &v1, behind).await;
         // Another principal's delegated task (the phone, its owner, only
         // reads it): no answer may tell it from a task the host doesn't
@@ -682,8 +676,7 @@ fn the_paused_pass_serves_only_the_stops() {
                 .save_work(&r)
                 .unwrap();
         }
-        // The engine lists host work and `host.delegated` (hosting on).
-        rig.bridge.r9.set_delegated_features(true, false);
+        // The engine lists host work (hosting on).
         rig.bridge.r9.enable_host_work(true);
         r9_link_up(&mut rig);
         let mut client = channel(&mut rig, &log, "ph-paused", "dev-phone");

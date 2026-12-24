@@ -79,7 +79,7 @@ async fn owner_done_with(
 }
 
 /// The listed tasks as (task, session, sender, reason).
-fn listed(tasks: &[UnknownTask]) -> Vec<(String, String, String, String)> {
+fn unknown_rows(tasks: &[UnknownTask]) -> Vec<(String, String, String, String)> {
     tasks
         .iter()
         .map(|t| {
@@ -100,8 +100,7 @@ fn listed(tasks: &[UnknownTask]) -> Vec<(String, String, String, String)> {
 /// its outcome is unknown (the reason its alert was raised with, kept past
 /// the deadline) and when it became unknown; the line the CLI prints shows
 /// them in that order. A v1 task of unknown outcome isn't one. A resolved
-/// task leaves the list, the rest keep their order; the list is the same
-/// with the hook off.
+/// task leaves the list, the rest keep their order.
 #[test]
 fn task_list_unknown_lists_task_session_sender_reason_and_when() {
     local_test(async |root| {
@@ -109,7 +108,6 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         assert_eq!(rig.bridge.owner_unknown_tasks().unwrap(), vec![]);
         let before = host_now().wall_ms;
         let phone = phone_unknowns(&mut rig, &s, 2, start + HOUR);
@@ -117,10 +115,10 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         let bot = bot_task(&mut rig, &s, "BOT_UNKNOWN", start + HOUR);
         make_unknown(&rig, &bot, details::WRITE_INTERRUPTED);
         let after = host_now().wall_ms;
-        // A v1 task of unknown outcome (accepted with the hook off).
-        rig.bridge.features = HostFeatures::default();
-        let v1 = phone_task(&mut rig, &s.phone, "V1_UNKNOWN", start + HOUR);
-        alerts_on(&mut rig);
+        // A v1 task of unknown outcome.
+        let v1 = uncovered(&mut rig, |rig| {
+            bot_v1_task(rig, &s, "V1_UNKNOWN", start + HOUR)
+        });
         make_unknown(&rig, &v1, details::AGENT_EXITED);
         let sid = rig.sid.to_string();
         let row = |task: &str, sender: &str, reason: &str| {
@@ -133,7 +131,7 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         };
         let tasks = rig.bridge.owner_unknown_tasks().unwrap();
         assert_eq!(
-            listed(&tasks),
+            unknown_rows(&tasks),
             [
                 row(&phone[0], PHONE, details::AGENT_EXITED),
                 row(&phone[1], PHONE, details::AGENT_EXITED),
@@ -165,9 +163,6 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         owner_fails(&mut rig, &phone[1], "checked").unwrap();
         let rest = rig.bridge.owner_unknown_tasks().unwrap();
         assert_eq!(rest, vec![tasks[0].clone(), tasks[2].clone()]);
-        // The hook off (a restart without it): the same list.
-        rig.bridge.features = HostFeatures::default();
-        assert_eq!(rig.bridge.owner_unknown_tasks().unwrap(), rest);
     });
 }
 
@@ -190,7 +185,6 @@ fn task_resolve_failed_and_done_as_local() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 3, start + HOUR);
         let unknown = (WorkState::OutcomeUnknown, details::AGENT_EXITED.to_string());
         // Details no reader takes: nothing changes.
@@ -240,7 +234,7 @@ fn task_resolve_failed_and_done_as_local() {
             assert!((before..=after).contains(&by.at), "{by:?}");
             assert!(st.valid());
             assert_eq!(&stored_record(&rig, task).status, st);
-            // Its sender reads it so (`resolved` on the wire: the hook is on).
+            // Its sender reads it so (`resolved` on the wire).
             assert_eq!(&status(ask(&mut rig, &s.phone, Q::Query(task))), st);
         }
         assert_eq!(rig.bridge.owner_unknown_tasks().unwrap(), vec![]);
@@ -315,12 +309,10 @@ fn task_resolve_refuses_a_v1_task() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         rig.bridge.start_view().gates = Gates::default();
-        rig.bridge.features = HostFeatures::default();
-        let v1 = phone_task(&mut rig, &s.phone, "V1_UNKNOWN", start + HOUR);
-        alerts_on(&mut rig);
-        assert_eq!(stored_record(&rig, &v1).delegated, None);
+        let v1 = uncovered(&mut rig, |rig| {
+            bot_v1_task(rig, &s, "V1_UNKNOWN", start + HOUR)
+        });
         make_unknown(&rig, &v1, details::AGENT_EXITED);
         let waiting = phone_task(&mut rig, &s.phone, "DELEGATED_WAITING", start + HOUR);
         let never = uuid::Uuid::new_v4().to_string();
@@ -369,83 +361,27 @@ fn task_resolve_refuses_a_v1_task() {
     });
 }
 
-/// Ruling T23a, step 4's Decision 10 ("started ones follow their
-/// receipts"): with the hook off (a restart without it), remote
-/// `work_resolve` isn't served, so the owner's command is the only way to
-/// settle a delegated task of unknown outcome, and it works: listed,
-/// resolved `failed` and `done` by `local`, its alert ended. The store keeps
-/// `resolved`; the wire doesn't carry it while the hook is off (§11.2,
-/// "Compatibility"), and remote `work_resolve` stays `busy`.
-#[test]
-fn task_resolve_works_with_the_hook_off() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
-        let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
-        // A restart without the hook.
-        rig.bridge.features = HostFeatures::default();
-        rig.bridge.r9.set_delegated_features(false, false);
-        assert_eq!(
-            resolve_by(&mut rig, &s.phone, &tasks[0], &failure("remote")).1,
-            busy()
-        );
-        assert_eq!(rig.bridge.owner_unknown_tasks().unwrap().len(), 2);
-        let failed = owner_fails(&mut rig, &tasks[0], RESOLVED_AS_FAILED_ON_THE_HOST).unwrap();
-        remembered(root, "mem_f00dbabe", "done while the hook was off");
-        let done = owner_done_with(&mut rig, &tasks[1], "mem_f00dbabe")
-            .await
-            .unwrap();
-        assert_eq!(
-            (failed.state, failed.resolved.as_ref().unwrap().by.as_str()),
-            (WorkState::Failed, "local")
-        );
-        assert_eq!(
-            (done.state, done.resolved.as_ref().unwrap().by.as_str()),
-            (WorkState::Completed, "local")
-        );
-        assert_eq!(rig.bridge.owner_unknown_tasks().unwrap(), vec![]);
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert_eq!(store.unresolved().unwrap().0, 0);
-        for (task, st) in tasks.iter().zip([&failed, &done]) {
-            assert_eq!(&stored_record(&rig, task).status, st);
-            let body = ask(&mut rig, &s.phone, Q::Query(task)).unwrap();
-            let wire = serde_json::to_string(&body).unwrap();
-            assert!(!wire.contains("\"resolved\""), "{wire}");
-            let mut shown = st.clone();
-            shown.resolved = None;
-            assert_eq!(status(Ok(body)), shown);
-        }
-    });
-}
-
 /// `atem status`'s `Delegated:` data (host-work-v1 §11.6 "On the host"):
-/// none while nothing is delegated (the hook off, no delegated task, none
-/// unresolved: main's status); with the hook on, the count, zero included;
-/// with the hook off, while a delegated task of unknown outcome is
-/// unresolved (ruling T23a), its count, and none again once it was
-/// resolved and its task closed.
+/// the count of the unresolved outcomes, zero included, on a host with a
+/// pinned device list. With no list it is told only while a delegated task
+/// is open or one of unknown outcome is unresolved, and no longer once it
+/// was resolved and its task closed.
 #[test]
-fn delegated_status_only_while_something_is_delegated() {
+fn delegated_status_counts_the_unresolved_outcomes() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        assert_eq!(rig.bridge.delegated_status(), None);
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let on = |n| Some(DelegatedStatus { unresolved: n });
         assert_eq!(rig.bridge.delegated_status(), on(0));
         let tasks = phone_unknowns(&mut rig, &s, 2, start + HOUR);
         assert_eq!(rig.bridge.delegated_status(), on(2));
-        // The hook off: shown while one is unresolved.
-        rig.bridge.features = HostFeatures::default();
-        assert_eq!(rig.bridge.delegated_status(), on(2));
         owner_fails(&mut rig, &tasks[0], "checked").unwrap();
         assert_eq!(rig.bridge.delegated_status(), on(1));
         owner_fails(&mut rig, &tasks[1], "checked").unwrap();
+        assert_eq!(rig.bridge.delegated_status(), on(0));
+        let list = rig.bridge.membership.take();
         // Resolved, their tasks still open: still delegated work.
         assert_eq!(rig.bridge.delegated_status(), on(0));
         // Closed a day after their deadline, with the phone's template
@@ -462,6 +398,8 @@ fn delegated_status_only_while_something_is_delegated() {
             .unwrap();
         assert!(!store.has_delegated().unwrap());
         assert_eq!(rig.bridge.delegated_status(), None);
+        rig.bridge.membership = list;
+        assert_eq!(rig.bridge.delegated_status(), on(0));
     });
 }
 
@@ -508,7 +446,6 @@ fn a_repeated_done_publishes_nothing() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        alerts_on(&mut rig);
         let tasks = phone_unknowns(&mut rig, &s, 3, start + HOUR);
         remembered(root, "mem_f00dbabe", "the change landed");
         let done = owner_done_with(&mut rig, &tasks[0], "mem_f00dbabe")

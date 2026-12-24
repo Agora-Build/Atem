@@ -13,9 +13,7 @@
 //! of 2026-12-20), the fake Station behind it requiring the host's route
 //! proof at connect (as a Station associates a link only after it: its
 //! `heads` carry the native mailbox once the host announced
-//! `host.native_mail` there). `host.delegated` (and
-//! with it `host.native_mail`) comes from the debug hook
-//! (`ATEM_TEST_HOST_FEATURES`). The host's state is read from the debug
+//! `host.native_mail` there). The host's state is read from the debug
 //! state dump, its store (`runtime/host-work.sqlite`) and the phone's own
 //! channel; its clocks are moved on the debug host clock, never by waiting.
 //! Every test of the runtime needs the debug hooks (release builds ignore
@@ -67,11 +65,6 @@ const OTHER_ENC_SEED: &str = "native mail other host enc";
 const STATION: &str = "http://127.0.0.1:1";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
-/// The debug hook's features: `host.delegated` brings `host.native_mail`
-/// (designs/offline-tasks.md §3.1).
-const DELEGATED: &str = "host.delegated";
-/// Delegated host work with native mail off (the behaviour before it).
-const NO_NATIVE_MAIL: &str = "host.delegated,-host.native_mail";
 /// What a native's task waits with while the native mailbox holds it
 /// (§3.7: its part closed, or its own inbox row waiting).
 const MAILBOX_WAIT: &str = "waiting for the Station's mailbox";
@@ -122,33 +115,30 @@ struct Rig {
     /// The host's link (the fake's connection number), the newest.
     link: Cell<u64>,
     fake: PathBuf,
-    /// The debug hook's features (`ATEM_TEST_HOST_FEATURES`; none: unset,
-    /// as in every release build).
-    features: Option<&'static str>,
 }
 
 impl Rig {
     /// A verified host whose pinned list is [`device_list`], agent hosting
     /// on (the profile and route `backend` for the Mac, the phone and the
     /// tablet; natives' tasks name the implied route `direct`), its
-    /// encryption key the one the list sets, the runtime running with the
-    /// debug hook's `features`. The fake Station holds the same list and
+    /// encryption key the one the list sets, the runtime
+    /// running. The fake Station holds the same list and
     /// requires the host's relay proof at connect; it answers only
     /// once a test puts it online ([`Rig::online`]).
-    fn start(features: Option<&'static str>) -> Rig {
-        let rig = Rig::prepared(features);
+    fn start() -> Rig {
+        let rig = Rig::prepared();
         rig.with_runtime()
     }
 
     /// [`Rig::start`], with `marker` (a fault or hold) in the faults
     /// directory before the runtime starts.
-    fn start_with(features: Option<&'static str>, marker: &str) -> Rig {
-        let rig = Rig::prepared(features);
+    fn start_with(marker: &str) -> Rig {
+        let rig = Rig::prepared();
         rig.fault(marker);
         rig.with_runtime()
     }
 
-    fn prepared(features: Option<&'static str>) -> Rig {
+    fn prepared() -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let log = device_list();
@@ -193,7 +183,6 @@ impl Rig {
             runtime: None,
             link: Cell::new(0),
             fake,
-            features,
         }
     }
 
@@ -224,9 +213,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if let Some(features) = self.features {
-            command.env("ATEM_TEST_HOST_FEATURES", features);
-        }
         // A killed runtime's socket file and state dump aren't the new one's.
         let _ = std::fs::remove_file(self.sandbox.config().join("runtime.socket"));
         let _ = std::fs::remove_file(self.dump_file());
@@ -235,6 +221,7 @@ impl Rig {
             .env("ATEM_TEST_PTY_FAULTS", self.faults())
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.origin())
@@ -601,16 +588,6 @@ fn inbox_of(db: &rusqlite::Connection) -> Vec<(String, String, String)> {
         .collect()
 }
 
-/// The native mailbox's tables (and admission's) in a store.
-fn native_tables(db: &rusqlite::Connection) -> i64 {
-    db.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name GLOB 'native_*'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 fn host() -> Value {
     IDS.json()
 }
@@ -834,10 +811,10 @@ fn the_fake_station_takes_a_done_for_an_earlier_generation_of_the_same_host() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -899,21 +876,20 @@ fn a_task_put_while_the_host_is_down_runs_at_start_and_completes_with_its_answer
 }
 
 /// The task hint (designs/offline-tasks.md §4.4, §8 row 9;
-/// `host.task_hints`, with `host.delegated`): a task put through the
-/// native mailbox while
-/// the host runs gets its `hint_id` at admission, and the phone, its
-/// sender, alone gets a sealed `task_status` hint at its admission and one
-/// at its settling (`completed`), under the same `hint_id`, the second
-/// later; nothing of the task in clear.
+/// `host.task_hints`): a task put through the native mailbox while the host
+/// runs gets its `hint_id` at admission, and the phone, its sender, alone gets
+/// a sealed `task_status` hint at its admission and one at its settling
+/// (`completed`), under the same `hint_id`, the second later; nothing of the
+/// task in clear.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
     use atem_client::push::{TASK_KIND, TaskHint, Verifier};
     use atem_client::session::host_work::{TASK_HINTS_FEATURE, WorkState};
-    let rig = Rig::start(Some("host.delegated"));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1002,10 +978,10 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_cancel_put_before_its_task_is_admitted_stops_it() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1072,10 +1048,10 @@ fn a_cancel_put_before_its_task_is_admitted_stops_it() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_task_to_an_ended_session_is_a_closed_record() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1123,10 +1099,10 @@ fn a_task_to_an_ended_session_is_a_closed_record() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_removed_or_demoted_native_between_signing_and_admission_gets_no_record() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1183,10 +1159,10 @@ fn a_removed_or_demoted_native_between_signing_and_admission_gets_no_record() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_replayed_object_is_a_duplicate_and_runs_once() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1246,10 +1222,10 @@ fn a_replayed_object_is_a_duplicate_and_runs_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1316,10 +1292,10 @@ fn the_channel_and_the_mailbox_copy_are_one_task_in_either_order() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1404,10 +1380,10 @@ fn a_station_mailbox_fault_holds_a_natives_channel_task_until_the_mailbox_reads(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1446,10 +1422,10 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let mut r = rig.router();
     let mut phone = rig.dev(&mut r, PHONE);
@@ -1521,10 +1497,10 @@ fn an_interrupt_with_rollback_by_mail_stops_the_turn_and_the_rollback_runs_next(
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_plain_interrupt_put_while_the_host_is_down_stops_the_running_turn_once() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let running = {
         let mut r = rig.router();
@@ -1663,10 +1639,10 @@ fn retired_stores(rig: &Rig) -> Vec<PathBuf> {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reverify_retires_an_object_committed_but_not_admitted() {
-    let mut rig = Rig::start_with(Some(DELEGATED), "hold_admission");
+    let mut rig = Rig::start_with("hold_admission");
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1758,10 +1734,10 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
-    let mut rig = Rig::start_with(Some(DELEGATED), "hold_admission");
+    let mut rig = Rig::start_with("hold_admission");
     rig.online();
     rig.station().refuse_mailbox(MailboxRefusedCall::Done, true);
     let object = Phone::new(PHONE).cancel(&rig.log.log, HOST, &uuid());
@@ -1856,10 +1832,10 @@ fn a_reverify_sends_the_retired_stores_owed_done_on_the_new_link() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1923,10 +1899,10 @@ fn a_kill_between_a_native_pages_commit_and_its_done_sends_the_done_once() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_a_native_admission_applies_nothing_twice() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();
@@ -1971,10 +1947,10 @@ fn a_kill_after_a_native_admission_applies_nothing_twice() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
-    let mut rig = Rig::start(Some(DELEGATED));
+    let mut rig = Rig::start();
     rig.online();
     let (launch, running) = {
         let mut r = rig.router();
@@ -2017,88 +1993,6 @@ fn a_kill_after_a_mailbox_rollback_is_admitted_stops_the_turn_once() {
     assert!(rig.refused().is_empty(), "{:?}", rig.refused());
 }
 
-// ── The feature off (§3.1) ──
-
-/// §3.1: with native mail off (`-host.native_mail` in the debug hook), then
-/// in controls-only mode (the hook gone, not opted in, a delegated task
-/// still open from before): the host announces no `host.native_mail`
-/// after its proof (none at all here), a `heads` naming its native mailbox
-/// anyway (a Station that sends it to every host) is one the link's
-/// reader refuses, unread; no native mailbox call goes, the store gets no
-/// native table, the welcome lists no `host.native_mail`, and the phone's
-/// object stays on the Station.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
-)]
-fn without_native_mail_or_in_controls_only_mode_the_native_mailbox_is_never_read() {
-    let mut rig = Rig::start(Some(NO_NATIVE_MAIL));
-    rig.online();
-    let launch = {
-        let mut r = rig.router();
-        let mut phone = rig.dev(&mut r, PHONE);
-        let features = phone.a.welcome().features.clone();
-        assert!(
-            features.iter().any(|f| f == "host.delegated"),
-            "{features:?}"
-        );
-        assert!(
-            !features.iter().any(|f| f == HOST_NATIVE_MAIL),
-            "{features:?}"
-        );
-        let launch = phone.session(&mut r, &rig);
-        // A delegated task left open (host work's scheduling held): kept
-        // from this opt-in at the next start.
-        rig.fault("hold_host_work");
-        let open = task(IDS, &launch, "NATIVE_OFF_OPEN", HOUR);
-        let reply = enqueue_direct(&mut phone, &mut r, &open);
-        assert_eq!(reply["result"]["work"]["state"], "queued", "{reply}");
-        assert!(record(&rig, &open["task_id"])["delegated"].is_object());
-        launch
-    };
-    let never_read = |rig: &Rig, what: &str| {
-        let unread = rig.dump()["station"]["unread"].as_u64().unwrap_or(0);
-        rig.put(&rig.task_object(PHONE, &task(IDS, &launch, what, HOUR)));
-        rig.station().heads_naming_the_native_mailbox();
-        rig.within("the heads refused", || {
-            rig.dump()["station"]["unread"].as_u64() > Some(unread)
-        });
-        rig.two_passes();
-        rig.station().serve(rig.link());
-        assert!(rig.station().native_calls().is_empty(), "no native call");
-        assert!(!rig.station().announced(rig.link(), HOST_NATIVE_MAIL));
-        assert!(rig.station().host_features().is_empty(), "no announcement");
-        assert_eq!(native_tables(&rig.db()), 0, "no native table");
-        assert_eq!(rig.dump()["station"]["native_mailbox"], Value::Null);
-        assert_eq!(rig.dump()["station"]["native_part"], Value::Null);
-    };
-    never_read(&rig, "NATIVE_OFF_HOOK");
-    assert_eq!(rig.station().native_positions(), [1]);
-    // Controls only: started again without the hook.
-    rig.offline();
-    rig.kill();
-    rig.features = None;
-    rig.release("hold_host_work");
-    rig.start_again();
-    rig.online();
-    within("the start's line", || {
-        rig.runtime_log()
-            .contains("atem runtime: delegated host work: controls only")
-    });
-    never_read(&rig, "NATIVE_OFF_CONTROLS_ONLY");
-    assert_eq!(rig.station().native_positions(), [1, 2], "both left there");
-    let mut r = rig.router();
-    let phone = rig.dev(&mut r, PHONE);
-    let features = &phone.a.welcome().features;
-    for feature in ["host.delegated", HOST_NATIVE_MAIL] {
-        assert!(!features.iter().any(|f| f == feature), "{features:?}");
-    }
-    for never in ["NATIVE_OFF_HOOK", "NATIVE_OFF_CONTROLS_ONLY"] {
-        assert!(!input(&rig).contains(never), "{never}");
-    }
-}
-
 // ── The host's own checks (§1.8, §2.5, §6.1) ──
 
 /// §1.8, §2.5, §6.1: a Station that skips its intake checks stores, in this
@@ -2115,10 +2009,10 @@ fn without_native_mail_or_in_controls_only_mode_the_native_mailbox_is_never_read
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn forged_misrouted_and_unauthorized_objects_get_no_record() {
-    let rig = Rig::start(Some(DELEGATED));
+    let rig = Rig::start();
     rig.online();
     let launch = {
         let mut r = rig.router();

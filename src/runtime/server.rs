@@ -325,34 +325,31 @@ pub async fn serve(
         adoptions_tx,
     ));
     let journal = options.launcher.state().join("journal");
-    let (bridge, host_error) = match HostBridge::open_with_features(
-        &journal,
-        options.profile.as_ref(),
-        options.clock.clone(),
-        app.host_features,
-    ) {
-        Ok(mut bridge) => {
-            bridge.set_start_mode(app.host_mode.clone());
-            // `atem cred unlock`'s run, which the r9 carrier joins
-            // (unlock custody, #234).
-            bridge.set_unlocks(options.ops.unlocks.clone());
-            (Some(bridge), None)
-        }
-        // Stopped while it waited for the journal's lock: nothing was
-        // opened, so nothing closes cleanly; the loop ends at once. Any
-        // other failure is logged as such, a stop pending or not.
-        Err(error) if error.to_string() == crate::session_protocol::file_journal::STOPPING => {
-            eprintln!("atem runtime: stopped while starting; the session journal wasn't opened");
-            (None, None)
-        }
-        Err(error) => {
-            // Never repaired behind the user's back: remote sessions stay
-            // off until the cause is fixed and the runtime restarts.
-            let text = format!("remote sessions disabled: {error:#}");
-            eprintln!("atem runtime: {text}");
-            (None, Some(text))
-        }
-    };
+    let (bridge, host_error) =
+        match HostBridge::open(&journal, options.profile.as_ref(), options.clock.clone()) {
+            Ok(mut bridge) => {
+                // `atem cred unlock`'s run, which the r9 carrier joins
+                // (unlock custody, #234).
+                bridge.set_unlocks(options.ops.unlocks.clone());
+                (Some(bridge), None)
+            }
+            // Stopped while it waited for the journal's lock: nothing was
+            // opened, so nothing closes cleanly; the loop ends at once. Any
+            // other failure is logged as such, a stop pending or not.
+            Err(error) if error.to_string() == crate::session_protocol::file_journal::STOPPING => {
+                eprintln!(
+                    "atem runtime: stopped while starting; the session journal wasn't opened"
+                );
+                (None, None)
+            }
+            Err(error) => {
+                // Never repaired behind the user's back: remote sessions stay
+                // off until the cause is fixed and the runtime restarts.
+                let text = format!("remote sessions disabled: {error:#}");
+                eprintln!("atem runtime: {text}");
+                (None, Some(text))
+            }
+        };
     app.hosted = Some(crate::app::hosted::Hosted::default());
     // §R9.7b: the relay link (already connecting) answers the relay's
     // challenge from the device list as opened, then as each pass leaves it.
@@ -408,10 +405,10 @@ pub async fn serve(
                 let op_running = server.op.is_some() || server.op_waiting.is_some();
                 let admitting = server.bridge.as_ref().is_some_and(HostBridge::r9_admitting);
                 server.app.route_reconnect_due(op_running, admitting);
-                // §11.4 "An identity change": the host's identity moved on
-                // its live link (the control feeds on only), or a relay route
-                // found another identity at a fresh challenge (§R9.7b, every
-                // build), once no operation runs.
+                // §11.4 "An identity change": the host's identity moved on its
+                // live link, or a relay route found another identity at a
+                // fresh challenge (§R9.7b, every build), once no operation
+                // runs.
                 server.app.identity_reconnect_due(op_running, admitting);
             }
             Some(call) = op_called.recv() => server.op_call(call),
@@ -1950,11 +1947,6 @@ impl Server {
             feeds: self.bridge.as_ref().and_then(HostBridge::feeds_status),
             delegated: self.bridge.as_ref().and_then(HostBridge::delegated_status),
             workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
-            host_senders: self
-                .bridge
-                .as_ref()
-                .and_then(HostBridge::host_senders_status),
-            host_key: app.host_features.host_key(),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
