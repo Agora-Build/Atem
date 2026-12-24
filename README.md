@@ -254,6 +254,18 @@ status` and `atem --version` only look. When an agent that
 printed something ends, its last output and a short summary are saved under
 `~/.config/atem/logs/<session id>/`.
 
+`atem pair` also installs a per-user service, so the runtime starts with the
+machine: a systemd user unit on Linux (with lingering, so it starts at boot
+without a login), a LaunchAgent on macOS (it starts at login). Without
+lingering Linux gets no service (it would end the agents at logout): `atem
+pair` says what to run. `atem unpair` removes it, and `atem status` shows it on
+the `Service:` line. A runtime the service starts reads only `PATH` and `HOME`,
+as they were when it was installed: put settings in `config.toml`, and keys in
+a profile's `env_file` or in account credentials. Variables exported in a shell
+(a profile's `env_names`, `ASTATION_*`, `ATEM_*`, `RUST_LOG`) reach only a
+runtime started detached. Set `ATEM_SERVICE=off` to run the runtime yourself:
+nothing is installed, removed or started through it.
+
 For opt-in remote agent launch and notifications, `atem runtime start` creates
 a private `~/.config/atem/runtime.toml` if missing, initially disabled, and
 starts or reuses the background runtime. Existing configuration, agents and

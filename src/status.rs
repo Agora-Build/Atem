@@ -92,6 +92,9 @@ pub struct StatusReport {
     pub authorization: Line,
     pub relay: Line,
     pub local_agents: Line,
+    /// The service that starts the runtime with the machine (`Service:`,
+    /// `service.rs`): only on a paired host.
+    pub service: Option<Line>,
     /// The runtime's r9 device list, when it has one (`Device list:`).
     pub device_list: Option<Line>,
     /// The runtime's delegated clock (`Clock:`, host-work-v1 §11.6): while
@@ -567,6 +570,11 @@ fn gather_report(
         authorization,
         relay,
         local_agents,
+        service: paired
+            .as_ref()
+            .filter(|p| bound(src, &p.astation_id))
+            .and_then(|_| crate::service::status_line(src.service.as_ref()))
+            .map(Line::new),
         device_list,
         clock,
         feeds,
@@ -1111,6 +1119,9 @@ pub fn render(report: &StatusReport) -> String {
     for (label, line) in rows {
         out.push_str(&format!("{label:<16}{}\n", line.value));
     }
+    if let Some(line) = &report.service {
+        out.push_str(&format!("{:<16}{}\n", "Service:", line.value));
+    }
     if let Some(line) = &report.device_list {
         out.push_str(&format!("{:<16}{}\n", "Device list:", line.value));
     }
@@ -1362,6 +1373,7 @@ pub(crate) mod tests {
             authorization: Line::new("au"),
             relay: Line::new("r"),
             local_agents: Line::new("l"),
+            service: None,
             device_list: Some(line),
             clock: None,
             feeds: None,
@@ -1521,6 +1533,7 @@ pub(crate) mod tests {
             ),
             relay: Line::new("connected locally"),
             local_agents: Line::new("2 running (claude ready, codex ready)"),
+            service: None,
             device_list: None,
             clock: None,
             feeds: None,
