@@ -3556,9 +3556,9 @@ pass (every v2 host's runtime runs one while it holds the key under
   keep their own once-a-minute limit, per process.
 - **Migration:** it is a vault, so it migrates with the vault.
 - **Agents** never get its contents: nothing applies or injects a vault;
-  `atem vault` hides it (`list` unless `--all`; `read`, `write` and
-  `set-summary` refuse it, each checking only its target's own summary,
-  and `new` and `set-summary` refuse `atem.projects` as a summary); and
+  `atem vault` hides it (`list` unless `--all`; `read` and `write`
+  refuse it, each checking only its target's own summary,
+  and `new` and `write --summary` refuse `atem.projects` as a summary); and
   `atem message send --vault` refuses it as context (the message shows
   `refused`). Nothing on Astation's side lists vaults, so it shows up
   nowhere there.
@@ -3855,7 +3855,7 @@ the host holds (threat model).
       with the way to get the key.
     - A fact that doesn't open still fails its page.
     - A migration or read-back that meets such a row names it and the
-      command that removes it (`atem skill purge <name> --version <n>`).
+      command that removes it (`atem skill rm <name> --purge --version <n>`).
 - **Skill files on the wire (F8; Atem #130).** The contract is Astation's
   `designs/protocol/skill-file-wire.md` in Astation PR #76, pinned at
   89a2d50; the vectors are in `designs/protocol/fixtures/skills-wire/`. It
@@ -4213,7 +4213,7 @@ Planned:
   approval, never on the relay's word.
 - **Held content stays visible to explicit reads** (`memory list`,
   `memory search`, `skill list`), each item marked "held: from the relay before
-  encryption; approve in Astation or republish". `atem memory status` counts
+  encryption; approve in Astation or republish". `atem status` counts
   them.
 - **Per-row author tracking comes first.** Every row carries its authoring
   device's id (the verified `device_id`), written locally when the row is

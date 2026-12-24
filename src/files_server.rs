@@ -8,7 +8,7 @@
 //!
 //! Background mode re-execs as a detached daemon, registers in
 //! `~/.config/atem/servers/files-<port>.json`, exits — manageable
-//! via `atem serv list/kill/killall`.
+//! via `atem serv list/kill`.
 
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
@@ -156,7 +156,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
 
         println!("atem serv files");
         let report = tunnels.read(&mut child).await;
-        // Every URL it printed, for `atem serv info`.
+        // Every URL it printed, for `atem serv list <id>`.
         entry.links = report.links(&access, &target_path, &custom_urls);
         crate::rtc_test_server::register_server(&entry)?;
         field("DIR", root.display());
@@ -167,7 +167,7 @@ pub async fn run_server(cfg: ServeFilesConfig) -> Result<()> {
         println!();
         report.print_warnings();
         println!("Use `atem serv list` to see running servers.");
-        println!("Use `atem serv kill {}` (or `killall`) to stop.", sid);
+        println!("Use `atem serv kill {}` (or `kill --all`) to stop.", sid);
         return Ok(());
     }
 

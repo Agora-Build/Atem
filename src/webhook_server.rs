@@ -481,7 +481,7 @@ pub async fn run_server(cfg: ServeWebhooksConfig) -> Result<()> {
         println!("  PID:     {}", child.id());
         println!("  Log:     {}", log_path.display());
         println!();
-        println!("Use `atem serv list` / `kill {} ` / `killall` to manage.", sid);
+        println!("Use `atem serv list` / `kill {} ` / `kill --all` to manage.", sid);
         return Ok(());
     }
 

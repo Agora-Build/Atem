@@ -210,7 +210,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
     } else {
         anyhow::bail!(
             "No config at {}.\n\
-             Create one with: atem config convo   (interactive wizard)\n\
+             Create one with: atem serv convo --setup   (interactive wizard)\n\
              Or copy & edit:  configs/convo.example.toml from the atem repo.",
             toml_path.display()
         )
@@ -323,7 +323,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
         println!("  Log:       {}", log_path.display());
         println!();
         println!("Use `atem serv list` to see running agents.");
-        println!("Use `atem serv kill {}` (or `killall`) to /leave + stop.", sid);
+        println!("Use `atem serv kill {}` (or `kill --all`) to /leave + stop.", sid);
         return Ok(());
     }
 
@@ -642,7 +642,7 @@ async fn run_background(
     );
 
     // Block until SIGINT or SIGTERM. The daemon process is reaped via
-    // SIGTERM by `atem serv kill`/`killall`; tokio::signal::ctrl_c only
+    // SIGTERM by `atem serv kill`; tokio::signal::ctrl_c only
     // catches SIGINT on Unix, so listen for both.
     {
         use tokio::signal::unix::{signal, SignalKind};

@@ -63,7 +63,7 @@ atem repl                               # Interactive REPL with AI command inter
 ```bash
 atem login                              # Log in with Agora Console (opens browser)
 atem logout                             # Log out from SSO
-atem status                             # Account, pairing, verification, credentials, Astation link and sessions (read-only)
+atem status                             # Account, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
 atem pair                               # Pair with Astation, then verify this device (shows the status when already paired)
 atem pair verify                        # Verify this device with the paired Astation (no re-pairing)
 atem unpair [--yes]                     # Remove the Astation pairing (asks first; your own login stays)
@@ -528,12 +528,12 @@ opt-in of their own, default off: `[delegated] enabled = true` in
 ```bash
 atem vault new --summary "auth refactor context"   # Create a vault, prints its id
 atem vault list                                     # List vaults you can read
-atem vault read --vault-id <id>                     # Current contents
-atem vault read --vault-id <id> --history           # Every version (shown eN vM)
-atem vault read --vault-id <id> --format plain      # Bare text (pipe into a prompt)
-atem vault write --vault-id <id> --text "decided: JWT in cookie"   # Append an entry
-atem vault write --vault-id <id> --entry-id 3 --text "..."         # Override entry e3
-atem vault set-summary --vault-id <id> --text "..."  # Update the summary
+atem vault read <id>                                # Current contents
+atem vault read <id> --history                      # Every version (shown eN vM)
+atem vault read <id> --format plain                 # Bare text (pipe into a prompt)
+atem vault write <id> --text "decided: JWT in cookie"   # Append an entry
+atem vault write <id> --entry-id 3 --text "..."         # Override entry e3
+atem vault write <id> --summary "..."                   # Update the summary (with --text, both)
 ```
 
 Requires pairing with Astation. Lets multiple atems (each driving an agent)
@@ -558,16 +558,14 @@ atem memory search "valkey"                      # Local full-text search (offli
 atem memory replace <id> "the fact as it is now" # New fact replaces the old one (history kept)
 atem memory invalidate <id>                      # Mark outdated without a replacement
 atem memory rm <id>                              # Remove everywhere
-atem memory purge <id> [--yes]                   # Remove a fact that contained a credential, stop re-harvesting it (asks first)
-atem memory apply                                # Rewrite the managed blocks and skills from the local store
-atem memory status                               # Account, machine, project, pending changes
+atem memory rm <id> --purge [--yes]              # Remove a fact that contained a credential, stop re-harvesting it (asks first)
 
 atem skill add ./my-skill                        # Directory with SKILL.md (global by default)
 atem skill list
 atem skill rm <name>                             # Remove everywhere
 atem skill history <name>                        # Every version, newest first
 atem skill restore <name> --version 3            # Re-push an old version as a new one
-atem skill purge <name> --version 3 [--yes]      # Erase versions that contained a credential (or --all-versions; asks first)
+atem skill rm <name> --purge --version 3 [--yes] # Erase versions that contained a credential (or --all-versions; asks first)
 ```
 
 Listings show short ids like `8245ecf6…e6fe` (first 8 + last 4 characters).
@@ -635,6 +633,9 @@ budgets, set from measurements, that block a release when broken. It needs Astat
 atem serv convo                         # Launch ConvoAI test page (HTTPS)
 atem serv convo --config ~/convo.toml   # Use custom config file
 atem serv convo --background            # Detached daemon — POSTs /join, registers, exits
+atem serv convo --setup                 # Interactive wizard that writes convo.toml
+atem serv convo --setup --validate      # Validate the config without modifying it
+atem serv convo --setup --config <PATH> # Use a specific config file
 atem serv attach <ID>                   # Open UI bound to a running convo daemon (talk to live agent)
 atem serv attach 3                      # …or by index from `atem serv list`
 atem serv rtc                           # Launch RTC test page (HTTPS)
@@ -646,9 +647,9 @@ atem serv webhooks                      # Receive Agora webhooks locally (auto-t
 atem serv webhooks --no-tunnel          # Local listener only — bring your own tunnel
 atem serv webhooks --background         # Run as background daemon
 atem serv list                          # List running background servers (#, ID, PID, PORT, STATUS, URL)
-atem serv info <ID|#>                   # One server: status, start, every URL with its access code, log
+atem serv list <ID|#>                   # One server: status, start, every URL with its access code, log
 atem serv kill <ID|#>                   # Kill a server (POSTs /leave for convo)
-atem serv killall                       # Kill all background servers
+atem serv kill --all                    # Kill all background servers
 
 # Fleet test loop — {appid} and {ts} are expanded by atem
 for i in $(seq -f '%04g' 1 10); do
@@ -658,7 +659,7 @@ done
 
 **`serv convo`** — ConvoAI voice agent: live transcription (RTM), preset selection, avatar (Akool, LiveAvatar, Anam), RTC Stats, API History, camera toggle, RTC encryption (key + salt forwarded to the agent), HIPAA mode (routes via `/hipaa/api/...`), audio dump.
 
-`--background` re-execs as a detached daemon: parent POSTs `/join`, registers the agent in `~/.config/atem/servers/<channel>.json`, and exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `kill`/`killall` SIGTERM the daemon, which catches the signal and POSTs `/leave` before exiting. The daemon's log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked, useful for debugging encryption mismatches.
+`--background` re-execs as a detached daemon: parent POSTs `/join`, registers the agent in `~/.config/atem/servers/<channel>.json`, and exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `atem serv kill` SIGTERMs the daemon, which catches the signal and POSTs `/leave` before exiting. The daemon's log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked, useful for debugging encryption mismatches.
 
 **`serv attach <id>`** — opens a foreground HTTPS UI bound to a running convo daemon's channel. The page hides Start/Stop because the daemon owns the agent; you Join to talk to the live agent. Encryption / HIPAA / geofence are read from the same `convo.toml` so the local SDK matches what the daemon used.
 
@@ -685,12 +686,9 @@ atem config set astation_relay_url <URL> # Set Astation relay URL
 atem config set display_name "私のパソコン 🚀" # Name this host, in any script
 atem config unset display_name          # Back to the hostname
 atem config clear                       # Clear active project selection
-atem config convo                       # Interactive wizard to configure ConvoAI agent
-atem config convo --validate            # Validate ConvoAI config without modifying
-atem config convo --config <PATH>       # Use a specific config file
 ```
 
-The `atem config convo` wizard walks you through Channel & User → Agent → Preset (empty = skip) → Add Custom override? → Pipeline → Avatar. Preset and Custom stack: preset sets defaults, explicit blocks override per-field. Pipeline selects one of:
+The `atem serv convo --setup` wizard walks you through Channel & User → Agent → Preset (empty = skip) → Add Custom override? → Pipeline → Avatar. Preset and Custom stack: preset sets defaults, explicit blocks override per-field. Pipeline selects one of:
 - **Cascaded** (ASR + LLM + TTS): 10 ASR, 9 LLM, 12 TTS vendors
 - **Multimodal LLM**: OpenAI Realtime (`gpt-realtime`), Google Gemini Live, xAI Grok Realtime — single model handles voice in/out
 - **Avatar**: Akool, LiveAvatar, Anam
@@ -728,7 +726,7 @@ preset            = "preset_a, preset_b"   # comma-separated; UI splits into che
 [parameters]
 ```
 
-Both peers must use matching encryption/geofence or audio fails silently. `enable_avatar` is opt-in even when `[agent.avatar]` is configured — fleet `--background` launches won't burn avatar minutes by accident. `atem config convo --validate` reports any issue (unknown geofence, gcm2 mode without salt, missing `[agent].user_id`, etc.).
+Both peers must use matching encryption/geofence or audio fails silently. `enable_avatar` is opt-in even when `[agent.avatar]` is configured — fleet `--background` launches won't burn avatar minutes by accident. `atem serv convo --setup --validate` reports any issue (unknown geofence, gcm2 mode without salt, missing `[agent].user_id`, etc.).
 
 ## How It Works
 

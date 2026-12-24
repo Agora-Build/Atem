@@ -97,7 +97,7 @@ no git, it's `local:<cwd name>`. `--project <key>` overrides.
 The key is lowercased only for **matching**, so clones whose remotes differ
 in case (`agora-build/atem` vs `Agora-Build/Atem`) still share one project.
 What atem **shows** keeps the remote's own spelling:
-`Project: github.com/Agora-Build/Atem` in `memory status`, and the short name
+`project github.com/Agora-Build/Atem` in `atem status`, and the short name
 `project:Atem` in `memory list`, `search`, history and `skill list`. A project
 other than the one you're in has no remote to read, so it shows its stored
 (lowercase) key's last segment.
@@ -118,7 +118,7 @@ for its hash, so a pulled fact or skill of that project is **unresolved**:
   and `/` is neither hex nor a kid character, or `local:<folder>`.)
 - `memory list --all`, `memory search` and `skill list` show it as
   `project:(not known here yet)`, also inside that project's checkout until
-  a sync runs there; `memory status` counts these under "Not known".
+  a sync runs there; `atem status` counts these under "not known".
 - Once this machine has the name, the next `atem sync` resolves it: the row
   moves to the project key and is applied like any other. When a hash under
   the current key has no name, the sync first hashes under that key, and
@@ -201,8 +201,8 @@ keep pulling.
     recorded at all.
 - **Reported.** The sync prints one note per newly held version ("… can't
   open on this machine and are held: deploy v2 (encrypted field
-  authentication failed) …"), once. `atem memory status` has an
-  `Unreadable:` line with the count and the versions while any is held.
+  authentication failed) …"), once. `atem status` has an
+  `unreadable:` line with the count and the versions while any is held.
 - **Cleared.** The hold goes when a readable version of that skill at or
   above it is applied: a later version, a tombstone, or that version purged.
   A held row's project moves with its skills when its hash is named, and goes
@@ -603,7 +603,7 @@ credential named in memory is always fetched from the vault, never copied.
   `.git/info/exclude`. That is a local-only ignore; atem never edits a
   committed `.gitignore`.
 - **Worktrees:** a new worktree doesn't contain these local files until
-  `atem sync` (or `atem memory apply`) runs in it. Phase 2's session-start
+  `atem sync` runs in it. Phase 2's session-start
   hook would fix this (not implemented).
 
 ### Apply report
@@ -706,18 +706,16 @@ atem memory search "<query>" [--scope …] [--project <key>] [--history] [--limi
                                     # FTS5 + BM25, trigram (works for CJK)
 atem memory rm <id>
 
-atem memory apply                   # rewrite the managed blocks from the local store
-
 atem skill add <dir> [--scope global|project] [--name <n>]
 atem skill list
 atem skill rm <name> [--scope …]
 atem skill history <name> [--scope …]              # every version (asks the relay)
 atem skill restore <name> --version <n> [--scope …]  # re-push version n as a new version
 
-atem memory purge <id>              # remove a leaked credential (see Security)
-atem skill purge <name> [--version <n> | --all-versions]
+atem memory rm <id> --purge         # remove a leaked credential (see Security)
+atem skill rm <name> --purge --version <n> | --all-versions
 
-atem memory status                  # account, machine, pending ops, last sync, targets,
+atem status                         # its Memory: lines: pending ops, last sync, targets,
                                     # held-back memories, local-only memories (never
                                     # synced: refused by the relay, or --force),
                                     # credential findings,
@@ -726,7 +724,7 @@ atem memory status                  # account, machine, pending ops, last sync, 
                                     # held skill versions that don't open here
 ```
 
-- `<date>` is `YYYY-MM-DD` (midnight UTC) or unix seconds. `<id>` for `replace`, `invalidate`, `rm`, `purge` and `list --history` is a full id or a unique prefix, with or without `mem_` (the Codex block's short id works), or the listing form `<head>…<tail>` (`..` works in place of `…`).
+- `<date>` is `YYYY-MM-DD` (midnight UTC) or unix seconds. `<id>` for `replace`, `invalidate`, `rm` and `list --history` is a full id or a unique prefix, with or without `mem_` (the Codex block's short id works), or the listing form `<head>…<tail>` (`..` works in place of `…`).
 - `list` and `search` show one row per memory: the id abbreviated to the short id plus its last 4 characters (`8245ecf6…e6fe`), and the content cut to fit. `--all` widens *which* memories are shown; `--full` shows *everything* about each one, one field per line: the whole id, status (`valid` / `replaced` / `invalidated`), where, confidence, source agent @ machine, `created_at`, `valid_at`, `invalid_at`, `replaced_by`, the relay `seq`, and the content with its line breaks.
 
 - `memory add` defaults to `--scope project` inside a git repo and
@@ -734,7 +732,7 @@ atem memory status                  # account, machine, pending ops, last sync, 
 - Commands that change something write locally, queue the change, then try a
   best-effort sync. That sync fails silently when offline and is retried on
   the next command.
-- `sync` and `apply` always handle global targets, and project targets when
+- `sync` always handles global targets, and project targets when
   the current directory is in a repo.
 - Every command refuses to run without an active Astation pairing, and says
   so plainly.
@@ -760,7 +758,7 @@ atem memory status                  # account, machine, pending ops, last sync, 
    | `memory does not match the account encryption mode`, `skill does not match the account encryption mode` (the route's check against the account's mode and key as the Station read them for the batch), `content does not match the account encryption mode` (the store's repeat of it in its write transaction) | for now, unless the op's own value is the cause (below): a mode change, a key rotation or a migration racing the push, or a device behind the account's state | queued as it was, with a note; nothing more of that skill or memory goes out in that sync (`Held`: a later push, delete or purge of the skill; the memory's delete or invalidation, or a replacement's invalidation naming it as the successor), so it is sent once per sync and nothing of it lands first; other skills and memories go on; the sync is incomplete; sealed again and sent at the next sync, under the mode and key Atem has then |
    | the same texts, when the op's own value is the cause | for good | acked, with a note naming the op and why |
    | `version_conflict` | settled (see "Relay API") | |
-   | `invalid memory`, `invalid skill`, `invalid base64`, `invalid skill version`, `reserved token`, `possible credential: …`, `id conflict`, any other text or none | for good | acked (never sent again), with a note naming the op and the reason. A refused memory add stays on this machine only: never synced, still injected here like any local fact, its harvested file still linked; the note quotes its first line (only while the fact is still live here: one deleted or purged here since is neither kept nor quoted), and `atem memory status` counts these under "Local only". Except a refusal by the relay's secret check (`possible credential: …`, `reserved token`): that fact is removed here and its harvested file recorded `held_back` (knowledge.db holds no secret, and the token would break the managed blocks), and the note doesn't quote it. A refused skill push keeps its local copy, as before |
+   | `invalid memory`, `invalid skill`, `invalid base64`, `invalid skill version`, `reserved token`, `possible credential: …`, `id conflict`, any other text or none | for good | acked (never sent again), with a note naming the op and the reason. A refused memory add stays on this machine only: never synced, still injected here like any local fact, its harvested file still linked; the note quotes its first line (only while the fact is still live here: one deleted or purged here since is neither kept nor quoted), and `atem status` counts these under "local only". Except a refusal by the relay's secret check (`possible credential: …`, `reserved token`): that fact is removed here and its harvested file recorded `held_back` (knowledge.db holds no secret, and the token would break the managed blocks), and the note doesn't quote it. A refused skill push keeps its local copy, as before |
 
    Atem judges a mode refusal against the op as it went out (the Station
    allows a field only as its mode does: while it encrypts, an envelope or
@@ -942,8 +940,8 @@ planned on 2026-11-08 are dropped.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
   verified. Run `atem pair verify` first." Local commands (`memory add`,
-  `list`, `search`, `apply`, `skill add`, `list`) still work on what the
-  store holds, and changes stay queued until the device is verified.
+  `list`, `search`, `skill add`, `list`) still work on what the
+  store holds, `atem sync` still applies it before it refuses, and changes stay queued until the device is verified.
 - **What earlier builds pulled is dropped once.** At its first open by this
   build, `knowledge.db` drops every memory row and skill version with a
   relay `seq` that no queued change names, the held skills and its pull
@@ -997,10 +995,10 @@ does depends on where it finds one.
 | Where | What atem does |
 |---|---|
 | `atem memory add` | Refuses, shows the match masked (`sk-…a41f`), and suggests naming the vault credential instead |
-| Harvested Claude memory | Holds the memory back: it isn't synced and Claude's file isn't changed. It's listed in the sync output and in `atem memory status` ("1 held back"), and checked again only when the file changes |
+| Harvested Claude memory | Holds the memory back: it isn't synced and Claude's file isn't changed. It's listed in the sync output and in `atem status` ("held back: 1 …"), and checked again only when the file changes |
 | `atem skill add` | Refuses the whole skill and shows `file:line` with the value masked. Syncing part of a skill would be worse than syncing none of it |
 | Settings and MCP config (Phase 4) | Keeps syncing, with the value stripped automatically and replaced by a vault reference |
-| Keys already in files atem reads or writes (the memory targets, skill directories, and Claude's memory directory) | Never uploads them and never edits the file without asking. `atem memory status` reports each one as a credential finding |
+| Keys already in files atem reads or writes (the memory targets, skill directories, and Claude's memory directory) | Never uploads them and never edits the file without asking. `atem status` reports each one as a credential finding |
 
 atem holds the whole item back rather than stripping out just the matched
 text. If the detector matches only part of a key, stripping would upload the
@@ -1010,11 +1008,11 @@ rest of it. The original stays on disk, so nothing is lost.
 
 If the detector misses a credential and it syncs:
 
-- `atem memory purge <id>` deletes the memory, which also clears its text on
+- `atem memory rm <id> --purge` deletes the memory, which also clears its text on
   the server. Other machines drop it and rewrite their managed blocks on
   their next sync. If the memory was harvested, its Claude file is marked
   `excluded`, so it isn't harvested again unless the file changes.
-- `atem skill purge <name> --version <n>` (or `--all-versions`) erases the
+- `atem skill rm <name> --purge --version <n>` (or `--all-versions`) erases the
   files of those versions on the server. Other machines delete the skill
   directory on their next sync, unless it was edited locally; in that case
   they report the directory instead of deleting it.
@@ -1114,7 +1112,7 @@ lives.
   (other than by the secret check) stays here, still injected, counted as
   local only, and is never pushed again, while a credential refusal still
   removes it; a refused fact purged here since is neither kept nor quoted.
-- **Version purges:** `skill purge --version` is refused while the skill has
+- **Version purges:** `skill rm --purge --version` is refused while the skill has
   a queued push or an unsettled or coalesced conflict, and goes once a sync
   settled it; the command checks before its question (nothing asked) and
   again with the queue (an edit queued while it waited); `--all-versions`
@@ -1130,7 +1128,7 @@ lives.
   account is refused, and a sync that starts off is unchanged.
 - **Relay (Astation):** idempotent add, dedup to `canonical_id`, a
   tombstone that clears the text, `since` paging, skill versioning and
-  `superseded_concurrent`, skill purge (files erased, latest-version purge
+  `superseded_concurrent`, a skill's `purge` (files erased, latest-version purge
   deletes the skill, new `seq`), account isolation, server-side secret
   rejection, auth rejection.
 - **Credentials:** masked output, the whole skill refused, a held-back
@@ -1186,7 +1184,7 @@ memory can be **invalidated**: it stops being injected, but it's kept.
 
 | | Delete | Invalidate |
 |---|---|---|
-| Use for | Facts that were never true (mistakes), and leaked credentials (`purge`) | Facts that were true and changed |
+| Use for | Facts that were never true (mistakes), and leaked credentials (`rm --purge`) | Facts that were true and changed |
 | Text on the server | Cleared | Kept |
 | Injected into agent files | No | No |
 | Shown by `memory list --history` | No | Yes |
@@ -1270,7 +1268,7 @@ it.
   two valid successors. Both survive. Because invalidation is final, the
   relay keeps only the first `superseded_by`; the machine whose replacement
   came second still knows its link from its local `replacements` table.
-  `atem memory status` lists facts with more than one valid successor (from
+  `atem status` lists facts with more than one valid successor (from
   `superseded_by` plus that local table), so an agent or the user can
   replace one of them. Only that machine sees the fork.
 - The server runs the same scope and account checks as for delete. An

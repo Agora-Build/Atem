@@ -214,15 +214,6 @@ pub enum ConfigCommands {
     },
     /// Clear the current project
     Clear,
-    /// Interactive wizard to configure ConvoAI agent
-    Convo {
-        /// Config file path (default: ~/.config/atem/convo.toml)
-        #[arg(long)]
-        config: Option<std::path::PathBuf>,
-        /// Validate config without modifying it
-        #[arg(long)]
-        validate: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -425,9 +416,22 @@ pub enum ServCommands {
     atem serv convo --background --channel 'atem-convo-{appid}-{ts}-'$i; \\
   done
   atem serv list                # inspect them
-  atem serv killall             # stop all of them
+  atem serv kill --all          # stop all of them
+
+  # Write ~/.config/atem/convo.toml with the interactive wizard, or check it
+  atem serv convo --setup
+  atem serv convo --setup --validate
 ")]
     Convo {
+        /// Interactive wizard to configure the ConvoAI agent (writes the
+        /// config TOML; launches nothing)
+        #[arg(long, conflicts_with_all = [
+            "channel", "rtc_user_id", "agent_user_id", "port", "no_browser", "background",
+        ])]
+        setup: bool,
+        /// With --setup: validate the config without modifying it
+        #[arg(long, requires = "setup")]
+        validate: bool,
         /// Channel to join. Supports `{appid}` (first 12 chars of the
         /// active app id) and `{ts}` (unix timestamp) placeholders, e.g.
         /// `--channel atem-convo-{appid}-{ts}-001`.
@@ -450,7 +454,7 @@ pub enum ServCommands {
         no_browser: bool,
         /// Daemon mode: re-execs as a detached daemon process. Parent
         /// exits immediately after the agent is created and registered.
-        /// Use `atem serv list` / `kill` / `killall` to manage running
+        /// Use `atem serv list` / `kill` / `kill --all` to manage running
         /// agents — `kill` sends SIGTERM to the daemon which POSTs
         /// `/leave` before exiting.
         #[arg(long)]
@@ -514,20 +518,21 @@ pub enum ServCommands {
         #[arg(long, hide = true)]
         _serv_daemon: bool,
     },
-    /// List running background servers
-    List,
-    /// Show one background server: status, URLs (with its access code), log
-    Info {
-        /// Server ID or index from `atem serv list`
-        id: String,
+    /// List running background servers, or show one: status, URLs (with its
+    /// access code), log
+    List {
+        /// Server ID or index from `atem serv list`: show only that server
+        id: Option<String>,
     },
-    /// Kill a background server by ID
+    /// Kill a background server by ID, or all of them
     Kill {
         /// Server ID (e.g. rtc-demo-8443)
-        id: String,
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        id: Option<String>,
+        /// Kill all background servers
+        #[arg(long)]
+        all: bool,
     },
-    /// Kill all background servers
-    Killall,
     /// Open a UI to talk to a running convo agent (kind=convo). Spawns
     /// a foreground HTTPS page bound to the daemon's channel/uids; the
     /// page hides "Start Agent" since the agent is already alive.
@@ -603,7 +608,6 @@ pub enum VaultCommands {
     /// Read a vault's current contents (or history)
     Read {
         /// Vault id (from 'vault new' / 'vault list')
-        #[arg(long = "vault-id")]
         vault_id: String,
         /// Only entries newer than this seq cursor
         #[arg(long)]
@@ -615,26 +619,19 @@ pub enum VaultCommands {
         #[arg(long, default_value = "human")]
         format: String,
     },
-    /// Append an entry, or override one with --entry-id
+    /// Append an entry, override one with --entry-id, or update the summary
     Write {
         /// Vault id to write to
-        #[arg(long = "vault-id")]
         vault_id: String,
         /// Override this entry id instead of appending
-        #[arg(long = "entry-id")]
+        #[arg(long = "entry-id", requires = "text")]
         entry_id: Option<u32>,
         /// Entry text
+        #[arg(long, required_unless_present = "summary")]
+        text: Option<String>,
+        /// New summary text (alone, no entry is written)
         #[arg(long)]
-        text: String,
-    },
-    /// Update the mutable summary
-    SetSummary {
-        /// Vault id whose summary to update
-        #[arg(long = "vault-id")]
-        vault_id: String,
-        /// New summary text
-        #[arg(long)]
-        text: String,
+        summary: Option<String>,
     },
 }
 
@@ -701,6 +698,12 @@ pub enum MemoryCommands {
     /// Remove a memory everywhere
     Rm {
         id: String,
+        /// The memory contained a credential: also stop re-harvesting it (asks first)
+        #[arg(long)]
+        purge: bool,
+        /// With --purge: don't ask for confirmation (needed when input isn't a terminal)
+        #[arg(short, long, requires = "purge")]
+        yes: bool,
     },
     /// Replace an outdated fact: adds the new one and invalidates the old one
     Replace {
@@ -720,20 +723,6 @@ pub enum MemoryCommands {
         #[arg(long)]
         at: Option<String>,
     },
-    /// Remove a memory that contained a credential, everywhere, and stop re-harvesting it
-    Purge {
-        id: String,
-        /// Don't ask for confirmation (needed when input isn't a terminal)
-        #[arg(short, long)]
-        yes: bool,
-    },
-    /// Rewrite the managed memory blocks and skills from the local store
-    Apply {
-        #[arg(long)]
-        allow_tracked: bool,
-    },
-    /// Account, machine, pending changes, held-back memories, credential findings
-    Status,
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -755,6 +744,18 @@ pub enum SkillCommands {
         name: String,
         #[arg(long, default_value = "global")]
         scope: String,
+        /// Erase skill versions that contained a credential (--version or --all-versions; asks first)
+        #[arg(long)]
+        purge: bool,
+        /// With --purge: erase this version
+        #[arg(long, requires = "purge")]
+        version: Option<i64>,
+        /// With --purge: erase every version
+        #[arg(long, requires = "purge")]
+        all_versions: bool,
+        /// With --purge: don't ask for confirmation (needed when input isn't a terminal)
+        #[arg(short, long, requires = "purge")]
+        yes: bool,
     },
     /// Every version of a skill, newest first (asks the relay)
     History {
@@ -769,19 +770,6 @@ pub enum SkillCommands {
         version: i64,
         #[arg(long, default_value = "global")]
         scope: String,
-    },
-    /// Erase skill versions that contained a credential
-    Purge {
-        name: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
-        #[arg(long)]
-        version: Option<i64>,
-        #[arg(long)]
-        all_versions: bool,
-        /// Don't ask for confirmation (needed when input isn't a terminal)
-        #[arg(short, long)]
-        yes: bool,
     },
 }
 
@@ -986,15 +974,6 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 crate::config::ProjectCache::clear_current()?;
                 println!("Current project cleared.");
                 Ok(())
-            }
-            ConfigCommands::Convo { config, validate } => {
-                let path = config.unwrap_or_else(||
-                    crate::config::AtemConfig::config_dir().join("convo.toml"));
-                if validate {
-                    crate::convo_wizard::run_validate(&path)
-                } else {
-                    crate::convo_wizard::run_wizard(&path)
-                }
             }
         },
         Commands::Project { project_command } => match project_command {
@@ -1205,7 +1184,17 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 };
                 crate::rtc_test_server::run_server(config).await
             }
+            ServCommands::Convo { setup: true, validate, config, .. } => {
+                let path = config.unwrap_or_else(||
+                    crate::config::AtemConfig::config_dir().join("convo.toml"));
+                if validate {
+                    crate::convo_wizard::run_validate(&path)
+                } else {
+                    crate::convo_wizard::run_wizard(&path)
+                }
+            }
             ServCommands::Convo {
+                setup: false, validate: _,
                 channel, rtc_user_id, agent_user_id, config, port,
                 no_browser, background, _serv_daemon,
             } => {
@@ -1242,10 +1231,11 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 };
                 crate::files_server::run_server(config).await
             }
-            ServCommands::List => crate::rtc_test_server::cmd_list_servers(),
-            ServCommands::Info { id } => crate::rtc_test_server::cmd_server_info(&id),
-            ServCommands::Kill { id } => crate::rtc_test_server::cmd_kill_server(&id),
-            ServCommands::Killall => crate::rtc_test_server::cmd_kill_all_servers(),
+            ServCommands::List { id: None } => crate::rtc_test_server::cmd_list_servers(),
+            ServCommands::List { id: Some(id) } => crate::rtc_test_server::cmd_server_info(&id),
+            // clap takes an id or --all, never both or neither.
+            ServCommands::Kill { id: Some(id), .. } => crate::rtc_test_server::cmd_kill_server(&id),
+            ServCommands::Kill { id: None, .. } => crate::rtc_test_server::cmd_kill_all_servers(),
             ServCommands::Attach { id, port, no_browser } => {
                 // Look up the running daemon by id (or 1-based index from
                 // `atem serv list`), validate it's a convo agent, then
@@ -1328,7 +1318,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
 fn gives_reserved_summary(command: &VaultCommands) -> bool {
     matches!(
         command,
-        VaultCommands::New { summary } | VaultCommands::SetSummary { text: summary, .. }
+        VaultCommands::New { summary } | VaultCommands::Write { summary: Some(summary), .. }
             if summary == crate::memory::project_directory::NAME
     )
 }
@@ -1357,8 +1347,7 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
         anyhow::bail!(crate::memory::project_directory::RESERVED_SUMMARY);
     }
     if let VaultCommands::Read { vault_id, .. }
-    | VaultCommands::Write { vault_id, .. }
-    | VaultCommands::SetSummary { vault_id, .. } = &command
+    | VaultCommands::Write { vault_id, .. } = &command
         && crate::memory::project_directory::is_reserved(&client, vault_id).await?
     {
         anyhow::bail!(crate::memory::project_directory::NOT_A_VAULT_COMMAND);
@@ -1390,14 +1379,30 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
             };
             print!("{}", out);
         }
-        VaultCommands::Write { vault_id, entry_id, text } => {
-            let r = client.write(&vault_id, &text, entry_id).await?;
-            println!("Wrote e{} v{} (seq {})", r.entry_no, r.version, r.seq);
+        VaultCommands::Write { vault_id, entry_id, text, summary } => {
+            vault_write(&client, &vault_id, entry_id, text, summary).await?;
         }
-        VaultCommands::SetSummary { vault_id, text } => {
-            client.set_summary(&vault_id, &text).await?;
-            println!("Summary updated.");
-        }
+    }
+    Ok(())
+}
+
+/// `atem vault write`: the summary first, so a command run again after a
+/// failed entry sets the same summary and never appends an entry twice.
+/// Without `text` no entry is written.
+pub(crate) async fn vault_write(
+    client: &crate::vault_client::VaultClient,
+    vault_id: &str,
+    entry_id: Option<u32>,
+    text: Option<String>,
+    summary: Option<String>,
+) -> Result<()> {
+    if let Some(summary) = summary {
+        client.set_summary(vault_id, &summary).await?;
+        println!("Summary updated.");
+    }
+    if let Some(text) = text {
+        let r = client.write(vault_id, &text, entry_id).await?;
+        println!("Wrote e{} v{} (seq {})", r.entry_no, r.version, r.seq);
     }
     Ok(())
 }
@@ -1597,21 +1602,35 @@ mod tests {
     fn purge_and_unpair_accept_yes() {
         let cli = Cli::try_parse_from(["atem", "unpair", "--yes"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Unpair { yes: true })));
-        let cli = Cli::try_parse_from(["atem", "memory", "purge", "mem_1a2b", "-y"]).unwrap();
+        let cli = Cli::try_parse_from(["atem", "memory", "rm", "mem_1a2b", "--purge", "-y"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Memory { command: MemoryCommands::Purge { yes: true, .. } })
+            Some(Commands::Memory { command: MemoryCommands::Rm { purge: true, yes: true, .. } })
         ));
-        let cli = Cli::try_parse_from(["atem", "skill", "purge", "demo", "--all-versions", "--yes"]).unwrap();
+        let cli = Cli::try_parse_from(["atem", "skill", "rm", "demo", "--purge", "--all-versions", "--yes"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Skill { command: SkillCommands::Purge { yes: true, all_versions: true, .. } })
+            Some(Commands::Skill { command: SkillCommands::Rm { purge: true, yes: true, all_versions: true, .. } })
         ));
-        let cli = Cli::try_parse_from(["atem", "memory", "purge", "mem_1a2b"]).unwrap();
+        let cli = Cli::try_parse_from(["atem", "memory", "rm", "mem_1a2b", "--purge"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Commands::Memory { command: MemoryCommands::Purge { yes: false, .. } })
+            Some(Commands::Memory { command: MemoryCommands::Rm { purge: true, yes: false, .. } })
         ));
+        // A plain rm asks nothing, and takes none of the purge's flags.
+        let cli = Cli::try_parse_from(["atem", "memory", "rm", "mem_1a2b"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Memory { command: MemoryCommands::Rm { purge: false, yes: false, .. } })
+        ));
+        for args in [
+            &["atem", "memory", "rm", "mem_1a2b", "--yes"][..],
+            &["atem", "skill", "rm", "demo", "--yes"],
+            &["atem", "skill", "rm", "demo", "--version", "3"],
+            &["atem", "skill", "rm", "demo", "--all-versions"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -2217,19 +2236,15 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Serv {
-                serv_command: ServCommands::List
+                serv_command: ServCommands::List { id: None }
             })
         ));
-    }
-
-    #[test]
-    fn cli_serv_info_parses() {
-        let cli = Cli::try_parse_from(["atem", "serv", "info", "3"]).unwrap();
+        let cli = Cli::try_parse_from(["atem", "serv", "list", "3"]).unwrap();
         match cli.command {
             Some(Commands::Serv {
-                serv_command: ServCommands::Info { id },
+                serv_command: ServCommands::List { id: Some(id) },
             }) => assert_eq!(id, "3"),
-            _ => panic!("expected Serv Info command"),
+            _ => panic!("expected Serv List command with an id"),
         }
     }
 
@@ -2238,21 +2253,25 @@ mod tests {
         let cli = Cli::try_parse_from(["atem", "serv", "kill", "rtc-demo-8443"]).unwrap();
         match cli.command {
             Some(Commands::Serv {
-                serv_command: ServCommands::Kill { id },
+                serv_command: ServCommands::Kill { id, all },
             }) => {
-                assert_eq!(id, "rtc-demo-8443");
+                assert_eq!(id.as_deref(), Some("rtc-demo-8443"));
+                assert!(!all);
             }
             _ => panic!("expected Serv Kill command"),
         }
     }
 
     #[test]
-    fn cli_serv_killall_parses() {
-        let cli = Cli::try_parse_from(["atem", "serv", "killall"]).unwrap();
+    fn cli_serv_kill_all_parses() {
+        // An id or --all, never both or neither.
+        assert!(Cli::try_parse_from(["atem", "serv", "kill"]).is_err());
+        assert!(Cli::try_parse_from(["atem", "serv", "kill", "1", "--all"]).is_err());
+        let cli = Cli::try_parse_from(["atem", "serv", "kill", "--all"]).unwrap();
         assert!(matches!(
             cli.command,
             Some(Commands::Serv {
-                serv_command: ServCommands::Killall
+                serv_command: ServCommands::Kill { id: None, all: true }
             })
         ));
     }
@@ -2303,6 +2322,25 @@ mod tests {
             }
             _ => panic!("Expected ServCommands::Convo"),
         }
+    }
+
+    #[test]
+    fn cli_serv_convo_setup_parses() {
+        let setup = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Some(Commands::Serv {
+                serv_command: ServCommands::Convo { setup, validate, config, .. },
+            })) => Some((setup, validate, config)),
+            _ => None,
+        };
+        assert_eq!(setup(&["atem", "serv", "convo", "--setup"]), Some((true, false, None)));
+        assert_eq!(
+            setup(&["atem", "serv", "convo", "--setup", "--validate", "--config", "/tmp/x.toml"]),
+            Some((true, true, Some("/tmp/x.toml".into())))
+        );
+        // --validate only checks the setup's file, and the wizard launches nothing.
+        assert_eq!(setup(&["atem", "serv", "convo", "--validate"]), None);
+        assert_eq!(setup(&["atem", "serv", "convo", "--setup", "--background"]), None);
+        assert_eq!(setup(&["atem", "serv", "convo", "--setup", "--port", "9443"]), None);
     }
 
     /// `--save` (keep Astation's shared login offline) is gone with
@@ -2434,36 +2472,65 @@ mod tests {
         };
         assert!(gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "atem.projects"])));
         assert!(gives_reserved_summary(&parse(&[
-            "atem", "vault", "set-summary", "--vault-id", "v-1", "--text", "atem.projects",
+            "atem", "vault", "write", "v-1", "--summary", "atem.projects",
+        ])));
+        assert!(gives_reserved_summary(&parse(&[
+            "atem", "vault", "write", "v-1", "--text", "x", "--summary", "atem.projects",
         ])));
         assert!(!gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "notes"])));
         assert!(!gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "--vault-id", "v-1", "--text", "atem.projects",
+            "atem", "vault", "write", "v-1", "--text", "atem.projects",
         ])));
     }
 
     #[test]
     fn cli_vault_write_with_entry_id_parses() {
         let cli = Cli::try_parse_from([
-            "atem", "vault", "write", "--vault-id", "v-1", "--entry-id", "3", "--text", "edit",
+            "atem", "vault", "write", "v-1", "--entry-id", "3", "--text", "edit",
         ])
         .unwrap();
         match cli.command {
             Some(Commands::Vault {
-                command: VaultCommands::Write { vault_id, entry_id, text },
+                command: VaultCommands::Write { vault_id, entry_id, text, summary },
             }) => {
                 assert_eq!(vault_id, "v-1");
                 assert_eq!(entry_id, Some(3));
-                assert_eq!(text, "edit");
+                assert_eq!(text.as_deref(), Some("edit"));
+                assert_eq!(summary, None);
             }
             _ => panic!("expected vault write"),
         }
     }
 
     #[test]
+    fn cli_vault_write_takes_an_entry_a_summary_or_both() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(args).map(|cli| cli.command) {
+            Ok(Some(Commands::Vault {
+                command: VaultCommands::Write { text, summary, .. },
+            })) => Some((text, summary)),
+            _ => None,
+        };
+        // Only a summary: no entry.
+        assert_eq!(
+            parse(&["atem", "vault", "write", "v-1", "--summary", "s"]),
+            Some((None, Some("s".into())))
+        );
+        assert_eq!(
+            parse(&["atem", "vault", "write", "v-1", "--text", "t", "--summary", "s"]),
+            Some((Some("t".into()), Some("s".into())))
+        );
+        // Nothing to write, or an entry id with no entry.
+        assert_eq!(parse(&["atem", "vault", "write", "v-1"]), None);
+        assert_eq!(
+            parse(&["atem", "vault", "write", "v-1", "--entry-id", "3", "--summary", "s"]),
+            None
+        );
+    }
+
+    #[test]
     fn cli_vault_read_history_flag_parses() {
         let cli = Cli::try_parse_from([
-            "atem", "vault", "read", "--vault-id", "v-1", "--history",
+            "atem", "vault", "read", "v-1", "--history",
         ])
         .unwrap();
         match cli.command {
@@ -2478,7 +2545,7 @@ mod tests {
     #[test]
     fn cli_vault_read_since_and_format_parse() {
         let cli = Cli::try_parse_from([
-            "atem", "vault", "read", "--vault-id", "v-1", "--since", "5", "--format", "plain",
+            "atem", "vault", "read", "v-1", "--since", "5", "--format", "plain",
         ])
         .unwrap();
         match cli.command {
@@ -2489,7 +2556,7 @@ mod tests {
             _ => panic!("expected vault read"),
         }
         // Default format when omitted.
-        let cli = Cli::try_parse_from(["atem", "vault", "read", "--vault-id", "v-1"]).unwrap();
+        let cli = Cli::try_parse_from(["atem", "vault", "read", "v-1"]).unwrap();
         match cli.command {
             Some(Commands::Vault { command: VaultCommands::Read { format, .. } }) => {
                 assert_eq!(format, "human");

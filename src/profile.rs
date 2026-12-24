@@ -36,6 +36,9 @@ pub struct Sources {
     /// Ask an already running `atem runtime` here for its link and sessions
     /// (never starts one). `None` in tests unless they set it.
     pub runtime: Option<crate::runtime::client::Locator>,
+    /// The home directory whose coding agents' files `atem status` looks at
+    /// (read only). `None` in tests, so they never read the user's.
+    pub home: Option<std::path::PathBuf>,
 }
 
 impl Sources {
@@ -47,6 +50,7 @@ impl Sources {
             paths: ProfilePaths::default_paths(),
             query_agent: true,
             runtime: Some(crate::runtime::client::Locator::default_paths()),
+            home: dirs::home_dir(),
         })
     }
 
@@ -64,6 +68,7 @@ impl Sources {
             paths,
             query_agent: false,
             runtime: None,
+            home: None,
         }
     }
 }

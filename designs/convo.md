@@ -1,4 +1,4 @@
-# ConvoAI: `atem serv convo` and `atem config convo`
+# ConvoAI: `atem serv convo` and its `--setup` wizard
 
 Status: implemented; current as of Atem v0.8.3 (2026-11-04). Access codes
 for every `atem serv` page since v0.8.1.
@@ -10,10 +10,10 @@ Code: `src/convo_config.rs` (schema, `/join` body), `src/convo_test_server.rs` (
 
 | Command | What it does |
 |---|---|
-| `atem config convo` | Wizard that writes `~/.config/atem/convo.toml`. `--validate` checks a file without changing it. |
+| `atem serv convo --setup` | Wizard that writes `~/.config/atem/convo.toml`. With `--validate`, checks a file without changing it. |
 | `atem serv convo` | Starts an agent from `convo.toml`. Default: a local HTTPS test page. `--background`: a headless daemon. |
 | `atem serv attach <id>` | Opens the test page against a running background agent. |
-| `atem serv list / kill / killall` | Manage background servers (shared with `serv rtc`, `files`, `webhooks`). |
+| `atem serv list / kill` | Manage background servers (shared with `serv rtc`, `files`, `webhooks`). |
 
 Atem is the only caller of the ConvoAI REST API; the browser talks to Atem's local server. It needs
 an app id and certificate (`AGORA_APP_ID` / `AGORA_APP_CERTIFICATE`, else the current project from
@@ -22,7 +22,7 @@ an app id and certificate (`AGORA_APP_ID` / `AGORA_APP_CERTIFICATE`, else the cu
 ## Configuration
 
 Default path `~/.config/atem/convo.toml`, override with `--config`. A missing file is an error that
-points to `atem config convo` and `configs/convo.example.toml`. The file holds API keys: the wizard
+points to `atem serv convo --setup` and `configs/convo.example.toml`. The file holds API keys: the wizard
 writes it `0600`. Precedence: CLI flag, then TOML, then default (or an error).
 
 Unknown keys are a parse error at the top level, in `[atem]`, `[agent]`, `[atem.encryption]`,
@@ -203,7 +203,7 @@ daemon has `kind = "convo"`, `port = 0`, empty URLs and the channel name as `id`
 |---|---|
 | `atem serv list` | Columns `#`, `ID`, `PID`, `PORT`, `STATUS` (`—` before the first poll). Entries whose pid is dead are deleted. |
 | `atem serv kill <id\|#>` | SIGTERM, and removes the registry file at once. The daemon then sends `/leave`. |
-| `atem serv killall` | The same for every registered server, of any kind. |
+| `atem serv kill --all` | The same for every registered server, of any kind. |
 
 ### Attach
 
@@ -233,11 +233,11 @@ so two runs give the same bytes (`UPDATE_LOCK=1` re-resolves dependencies). The 
 job in `release.yml` fails the release if the committed bundle differs. Upstream has since moved to an
 npm package. **Not implemented:** adopting it (a separate step).
 
-## `atem config convo`
+## `atem serv convo --setup`
 
 ```
-atem config convo [--config PATH]              # wizard
-atem config convo --validate [--config PATH]   # read-only check
+atem serv convo --setup [--config PATH]              # wizard
+atem serv convo --setup --validate [--config PATH]   # read-only check
 ```
 
 ### Wizard

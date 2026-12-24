@@ -547,6 +547,7 @@ impl App {
             paths: crate::paths::ProfilePaths::default_paths(),
             query_agent: false,
             runtime: None,
+            home: None,
         };
         tokio::spawn(async move {
             // Connection priority:

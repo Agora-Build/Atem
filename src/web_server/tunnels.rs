@@ -154,7 +154,7 @@ impl StartupReport {
 
     /// The URLs `print_urls` prints after Local and LAN (public tunnels,
     /// each with the access code, then the custom hostnames), for the
-    /// server registry (`atem serv info`).
+    /// server registry (`atem serv list <id>`).
     pub fn links(
         &self,
         access: &AccessCode,
