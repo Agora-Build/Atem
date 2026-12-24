@@ -91,12 +91,13 @@ Writes follow the same table:
 | Scope | Applied |
 |---|---|
 | `repo` | Where that repo is checked out inside the host's `folders`, for agents working in it |
-| `project` | For sessions that belong to that project |
+| `project` | On the project's hosts, in every checkout inside the host's `folders` of a repo that project holds, for agents working in it |
 | `host` | On that host, for every agent |
 | `global` | On every host, for every agent |
 
 - An agent gets every scope that applies, each fact labelled with its scope. A closer scope hides nothing.
-- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`.
+- When a repo is in two of the host's projects, both projects' rows apply there, each labelled with its project.
+- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`.
 - A host never stores or applies a `project` row of a project it isn't in at its committed device list, or a `host` row of another host.
 - A `repo` row whose hash the host can't name is kept and not applied.
 - Vaults are never put into an agent's files. `atem vault list` shows those whose scope applies where it runs, each with its scope. `--all` shows every vault the host is sent. `atem vault read` and `write` take the id of any vault the host is sent.
@@ -124,7 +125,7 @@ An agent or a person in a terminal can add facts, skills and vaults. They are sa
 
 ## Change Scope and Copy To
 
-The caller must be sent both the old scope and the new one, so a manager can do either for any row.
+The caller must be sent both the old scope and the new one, so a manager can do either for any row. The apps offer both; Atem has no command for them.
 
 | | Change Scope | Copy To |
 |---|---|---|
@@ -149,7 +150,7 @@ The vault keeps its id, entries and history, and nothing is sealed again. From t
 | **A host joins a project** | Sends it the project's rows | When it commits the entry, it starts its memory and skill pulls again from `since=0`. The project's rows arrive with that sync |
 | **A host leaves a project** | Sends it none of the project's rows | When it commits the entry, it deletes the project's facts, skills and any vault text it keeps, with their unsent changes, and removes them from its agents' files |
 | **A project is removed** | When it stores `project_remove`, it erases every row in that project's scope, history included | As when it leaves |
-| **A host is removed from the account** | When it stores `remove_host`, it erases every row in that host's scope, history included | It is out of every project, so it deletes those rows as above. The rest is in `credentials.md` |
+| **A host is removed from the account** | When it stores `remove_host`, it erases every row in that host's scope, history included | When it reads its own `remove_host` in the device list it verified, it deletes every fact, skill and vault text it holds from the account, with their unsent changes, and removes them from its agents' files. When Station only refuses it, it deletes nothing (the same rule as for keys: `credentials.md`) |
 
 - What is in the host's own scope stays on the host when it leaves a project. So does what it saved in other scopes.
 - A skill directory the user edited by hand stays. An agent that is running may still know what it read.
@@ -180,15 +181,15 @@ Station starts v0.20.0 with empty memory, skill and vault tables, and every row 
 
 Each is Atem's proposal.
 
-1. **The four scope fields**, with `host`, `project` and `repo` empty unless the scope uses them.
-2. **Identifying the host:** `?id=` is the `atem_id`, checked against the session's bound host, on the memory, skill and vault calls too.
-3. **Only managers** among the apps' devices read and write these rows.
-4. **`out of scope`** as the refusal, and "doesn't exist" for a row the caller isn't sent.
-5. **`POST /api/vault/<id>/scope`**, the one new call. Making a new vault instead would lose the id and the history.
-6. **Moving a skill** leaves its history behind in the old scope.
-7. **Joining a project:** the host pulls again from the start. Station keeps no per-host cursor.
-8. **Station erases** a scope's rows when it stores `project_remove` or `remove_host`, without deletion rows.
-9. **Account-key change:** the manager seals the rows no reporting host is sent, before it signs `on`.
+1. **Account-key change:** the manager seals the rows no reporting host is sent, before it signs `on`. This is the one that adds work in the apps.
+2. **The four scope fields**, with `host`, `project` and `repo` empty unless the scope uses them.
+3. **Identifying the host:** `?id=` is the `atem_id`, checked against the session's bound host, on the memory, skill and vault calls too.
+4. **Only managers** among the apps' devices read and write these rows.
+5. **`out of scope`** as the refusal, and "doesn't exist" for a row the caller isn't sent.
+6. **`POST /api/vault/<id>/scope`**, the one new call. Making a new vault instead would lose the id and the history.
+7. **Moving a skill** leaves its history behind in the old scope.
+8. **Joining a project:** the host pulls again from the start. Station keeps no per-host cursor.
+9. **Station erases** a scope's rows when it stores `project_remove` or `remove_host`, without deletion rows.
 10. **Skills with the same name:** the closest scope keeps the name, the others get `-<scope>`.
 11. **Claude's own `user` and `feedback` notes** follow the default scope, since Global is never a default.
 12. **`atem.repos`** as the directory's summary, and the apps adding names to it.
