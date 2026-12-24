@@ -51,7 +51,7 @@ A `project_remove` carries `"project_id":"<id>"` in place of `project`.
 | Field | Rule |
 |---|---|
 | `id` | UUID v4, lowercase. It never changes. A `project_set` naming a live id replaces that project's whole state, a rename included. An id that was removed is never set again |
-| `name` | The shared core's display-name rule ([atem-identity.md](atem-identity.md), "`display_name`: any script"): 1 to 64 characters, any script |
+| `name` | 1 to 256 bytes of UTF-8 (a JSON string, R9.1) with no control character (U+0000 to U+001F, U+007F to U+009F). The verifier checks nothing more: its verdict must not depend on a Unicode version. The apps apply the display-name rule ([atem-identity.md](atem-identity.md), "`display_name`: any script": 1 to 64 characters, any script) before they sign a name and when they show one |
 | `address` | 1 to 32 of `[A-Za-z0-9-]`. Unique among live projects, ignoring ASCII case. `astation` is reserved, in any case. Free again once its project is removed. The apps make it from the name; the verifier checks only this rule |
 | `hosts` | 0 to 64 host ids, each a current host at `seq − 1`, each once, sorted by bytes |
 | `messaging` | `true` or `false` |
@@ -175,15 +175,17 @@ for all but `global`, an id.
 | `global` | none | Every current host | Every current host |
 | `host` | A host id | That host | That host |
 | `project` | A project's `id` | The project's `hosts` | The project's `hosts` |
-| `repo` | A repo key | The hosts of every live project whose repos hold the key | Every current host; shown only to agents whose workspace has that repo key |
+| `repo` | A repo key | The hosts of every live project whose repos hold the key | Every current host; applied where that repo is checked out |
 
 - A `project` scope uses the project's `id`, so a rename changes nothing. A
   host is in a project's scope whether `messaging` is `true` or `false`.
-- For an agent the scopes apply in this order: `repo` (its workspace's repo
-  key), `project` (its session's project), `host`, `global`.
+- Where one name is looked up for an agent (credentials), the order is
+  `repo` (its workspace's repo key), `project` (its session's project),
+  `host`, `global`.
 - What an agent or a person in a terminal adds goes by default to the
   session's project when it has one, else to the host. Never to `global`.
-- How a scope is keyed, sealed, routed and deleted is the other documents'.
+- What memory, skills and vaults apply where is `memory-and-vault-scopes.md`'s;
+  how a scope is keyed, sealed, routed and deleted is the other documents'.
 
 ## 6. What a project grants
 
@@ -227,7 +229,7 @@ fenced for good. Any other entry is handled as R9.2 to R9.4 say, unchanged.
 
 | Who | What it does while held |
 |---|---|
-| A host | Commits the entries before it and nothing from it on, and keeps what it received. Admits no remote client, answers no route challenge (R9.7b), sends no push hint, starts no custody rotation, and sends and accepts no message or task. Local use goes on. `atem status` names the entry's `seq` and action and says `update Atem` |
+| A host | Commits the entries before it and nothing from it on, and keeps what it received. Proves its route as usual (R9.7b), at its own head as any host behind Station's head does, so every device can open a channel and read the refusal below. On the relay it does only two things: it fetches the device list and refuses every `hello`. It makes no other Station call (no custody put, no mailbox call, no feed read), sends no push hint, and sends and accepts no message or task. A turn that runs when the hold begins runs on; local use goes on. `atem status` names the entry's `seq` and action and says `update Atem` |
 | An app | Commits nothing from it on, signs no entry, opens no channel to a host, and says `Update Astation` |
 | Station | Verifies every entry with the shared core before it stores it, and stores none it holds at. So Station is updated before any app signs a new action |
 
@@ -290,7 +292,9 @@ Each item is **Atem's proposal** where the agreed design is silent.
 
 1. Section 2: the fields sit in a `project` object and `project_remove`
    carries `project_id`; the new details `project_removed`, `address_taken`
-   and `too_many_projects`; a native manager signs; at most 64 live projects.
+   and `too_many_projects`; a native manager signs; at most 64 live
+   projects; the verifier checks a `name`'s bytes and control characters
+   only, and the apps apply the display-name rule.
 2. Section 2: `remove_host` takes the host out of every project with no
    extra entry; a host paired again while current keeps its projects; a
    `project_remove` of an id that isn't live is invalid.
@@ -307,7 +311,8 @@ Each item is **Atem's proposal** where the agreed design is silent.
 7. Section 7: a service's `projects` are checked for form only.
 8. Section 8: the hold needs a native manager's valid signature, so a
    service's key or the recovery key can't hold a host.
-9. Section 8: `busy` with `unknown_action: {seq, action}` and the detail
+9. Section 8: a held host still proves its route, so every device reads
+   its refusal: `busy` with `unknown_action: {seq, action}` and the detail
    `this host needs an update`; open channels close with it.
 10. Section 9: a `host_enc_key` of a project's batch is under the check; a
     newer answer that lists less takes a remembered one's place.
