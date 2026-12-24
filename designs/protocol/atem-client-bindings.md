@@ -169,6 +169,9 @@ Every production SDK artifact includes
 `atem-client-<version>-host-work-requests-v1.json`,
 `atem-client-<version>-host-work-items-v1.json` (v0.20.0's items,
 designs/messages-and-tasks.md: a new file in the manifest),
+`atem-client-<version>-projects-project-repos-v1.json` (the field seal
+and a project's repos document, designs/projects.md §3: a new file in the
+manifest),
 `atem-client-<version>-session-descriptors-v1.json` (amended for
 `session.last_message`, which Astation asked for cases of, #120 comment
 7668763574: a new file in the manifest),

@@ -209,8 +209,8 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 A reason is a contract text: readers match it exactly; the parts in `<…>`
 vary. It is at most 256 bytes, under the rules of the `task_status` hint's
 detail (session-v1 R9.9). Sent, Consumed, Working and Completed carry none.
-A reader that meets another text beside a status shows it and refuses
-nothing.
+A reader that meets another text within these rules beside a status shows
+it and refuses nothing.
 
 | Status | Reason | When |
 |---|---|---|
