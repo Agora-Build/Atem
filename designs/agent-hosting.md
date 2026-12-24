@@ -1,7 +1,7 @@
 # Agent hosting: remote launch, messages and notifications
 
 Status: implemented and released (Atem v0.8.2; principals default to the paired Astation since v0.8.3).
-**Delegated work** (step 4 of [delegated-host-work.md](delegated-host-work.md), Part I: the host runs a
+**Delegated work** (the host runs a
 native member's or a covered service's task while its sender is offline) is also used by the
 ordinary host-sender opt-in described in section 2. The debug hook in section 14 remains available
 for isolated development.
@@ -24,7 +24,7 @@ workers and sessions are described in [agent-runtime.md](agent-runtime.md);
 principals, scopes and the device list in [account-trust.md](account-trust.md)
 and the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md).
 
-[Agent collaboration](agent-collaboration.md) adds opt-in messaging between
+Agent collaboration adds opt-in messaging between
 agents in this runtime, including selectors, context publication, correlated
 replies and local launch on message (stage 1, released in v0.8.5). It adds one
 read-only remote op, `reply_query` (section 7); the remote contract described
@@ -242,7 +242,7 @@ senders" says below.
 
 **Host senders (off by default).**
 A route's `principals` also take two forms for host senders, other Atem hosts
-of the account ([delegated host work](delegated-host-work.md) II.2.3):
+of the account:
 
 | Entry | Accepts | Account permission |
 |---|---|---|
@@ -367,8 +367,7 @@ its agent's sign-in included (`sign_in_canceled`, [agent-auth.md](agent-auth.md)
 `auth`, `model`, `models`) change: requests name the revision they were made
 under, a mismatch is `forbidden`, and work queued under an older revision, or
 under a route that no longer lists its sender, fails at once for every sender
-(`route changed`; [agent collaboration](agent-collaboration.md) section 10,
-"Lifecycle"). A profile edit that keeps its id and revision is no change of
+(`route changed`). A profile edit that keeps its id and revision is no change of
 approval: its queued work stays blocked until it expires, and clients keep
 reading the profile's options under the old revision. Running sessions keep
 what their launch had (their `models` too). A file that fails to load turns hosting off while it
@@ -464,8 +463,7 @@ owner's local consent in `runtime.toml`.
 - **Delegated senders** (on a host that opted in, section 2, "Delegated
   tasks" and "Host senders"; host-work-v1 §11's **On** mode). With `host.delegated` on, the task of a native member, or
   of a service whose Station's control feed covers it, is delegated (decided
-  when it is admitted; [delegated-host-work.md](delegated-host-work.md)
-  I.1.3). For it, the start check replaces the checks above, made when an
+  when it is admitted). For it, the start check replaces the checks above, made when an
   attempt is created and again when it reaches `executing`
   ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6):
   - no `revoke` record, no removal or hold, and no device-list update
@@ -858,9 +856,7 @@ identical request returns the recorded receipt, other content is
 way, so a closed record frees its slot; at a limit the runtime refuses new
 requests with `busy` instead of evicting anything. An upload no task ever named
 is not dropped (the upload limits hold it). The file grows by a compact row set
-per task and is never trimmed: moving it aside is the only reset. [Agent
-collaboration](agent-collaboration.md) section 10 ("Records and retention") has
-the details. Files and the database are owner-private but not encrypted at
+per task and is never trimmed: moving it aside is the only reset. Files and the database are owner-private but not encrypted at
 rest; keep secrets out of screenshots and context.
 
 **Delegated work** (made by a host that opted in, section 2; what an earlier
@@ -942,8 +938,7 @@ Delegated work adds these (on a host that opted in, section 2):
   (section 2), a delegated sender's accepted task runs while the sender is
   offline (section 7); it still has to reach the host to send it.
   Cross-instance sending, as host senders whose sealed envelopes wait in the
-  receiving host's mailbox, is the same release opt-in
-  ([delegated-host-work.md](delegated-host-work.md), Part II).
+  receiving host's mailbox, is the same release opt-in.
 - **Not implemented:** remote selector routing and context subscriptions.
   Remote senders resolve recipients (host, route, session, process)
   themselves; `host_routes` (section 7) tells them the routes they may name
@@ -978,7 +973,7 @@ Delegated work adds these (on a host that opted in, section 2):
 
 ### Sending work from Atem agents
 
-[Agent collaboration](agent-collaboration.md) stage 1 is released in
+Agent collaboration stage 1 is released in
 v0.8.5: agents in this runtime can address work by project, tag or
 `atem_id`, with a durable outbox, publish-before-notify, status reports and
 explicit correlated results. It uses this receiver and its approved routes.
@@ -997,8 +992,8 @@ the same way until that restart; `[collab] send = false` only refuses new
 sends. A session is launched only for `atem message send --launch` on a route
 with `launch = "on_message"`, and only for a Claude Code profile.
 Cross-instance sending, as host senders through the Station mailbox, is a
-release opt-in (section 2, "Host senders"; [delegated-host-work.md](delegated-host-work.md),
-Part II; section 14, "Host senders on a dev host"). **Not implemented:** the
+release opt-in (section 2, "Host senders"; section 14, "Host senders on a dev
+host"). **Not implemented:** the
 shared directory.
 
 ### OS service and boot startup (not implemented)
@@ -1193,13 +1188,6 @@ For the joint check of host senders (the delegated host-work design's
 VII.B, after VII.A): agents on two dev hosts of the same account sending
 each other work through the Station mailbox (the design's Part II;
 host-work-v1 §11.5). Each host is set up as above, plus:
-
-(CI builds ready-made, NON-PRODUCTION debug artifacts for Genie and Truck
-from one commit: `scripts/dev-host/README.md`, `scripts/package-dev-host.sh`,
-`.github/workflows/dev-host.yml`. They come from main, built on each push
-that changes what goes in, or from a manual run of the workflow on any
-branch; a pull request builds them only when it changes the dev host's own
-files.)
 
 1. **The hook** in each host's `env.sh`:
    `ATEM_TEST_HOST_FEATURES=host.delegated,host.senders` (add `host.alerts`

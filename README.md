@@ -511,8 +511,7 @@ changed`, `route changed`). Records are kept; a day after a task settles past
 its deadline only its text is dropped. Sending and result prompts are off by
 default.
 
-See the [collaboration design](designs/agent-collaboration.md) and
-[runtime sample](configs/runtime.example.toml). This stage is local and
+See the [runtime sample](configs/runtime.example.toml). This stage is local and
 released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
 account, as host senders) is a release opt-in, default off: `[host_senders]
 enabled = true` in `runtime.toml` on both hosts

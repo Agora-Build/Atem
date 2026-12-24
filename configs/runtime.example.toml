@@ -199,6 +199,4 @@ enabled = false
 #   atem message reply --task TASK_ID "Contract verified"
 # Read progress with `atem message status MESSAGE_ID`.
 # Full examples: https://github.com/Agora-Build/Atem/blob/main/designs/agent-workspaces.md
-# (section 2, this file's version 2) and
-# https://github.com/Agora-Build/Atem/blob/main/designs/agent-collaboration.md
-# (section 13, collaboration).
+# (section 2, this file's version 2).

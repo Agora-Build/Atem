@@ -19,8 +19,8 @@ uses them (batched `Crypt` requests), the mode and kid come from the signed
 account state alone, project names live in `project_names.json`, and
 `data_keys.enc` is moved in at the first unlock and deleted. 2b needs nothing
 new from Astation. Also built on the atem side since: encrypted
-credential-project reports (`atem cred projects`,
-`docs/credential-project-reporting.md`) and migration with its signed
+credential-project reports (`atem cred projects`)
+and migration with its signed
 completion ("Migration completion lifecycle"). Everything here is in Atem
 v0.8.0. Device-signed writes (3), the recovery
 secret (4), credentials (5–6, 8) and auto-unlock (7): design approved for
@@ -2240,7 +2240,7 @@ reports too):
 **The host's head** (**agreed with Astation, #120 7727695614**). Before it
 seals a rotation, the host brings its committed list to the head its Station
 last announced (`heads`, then `membership_fetch`, as the revocation gate
-does, delegated-host-work.md I.5.8). It fetches again on any
+does). It fetches again on any
 `not_a_custodian` before it seals again. A Station can still hide a removal
 by announcing an older head, as account-trust.md §3.5 says; until another
 device carries the entry, the host goes on sealing to the removed manager.
@@ -3545,8 +3545,7 @@ pass (every v2 host's runtime runs one while it holds the key under
   name, or when it has names to publish (above). Otherwise a sync makes
   no directory request. Each name is hashed under the kids the unnamed
   hashes name and the agent holds, and the mapping recorded in
-  `project_names.json` (so it also reaches the credential-project reports,
-  docs/credential-project-reporting.md). An entry that doesn't open, isn't
+  `project_names.json` (so it also reaches the credential-project reports). An entry that doesn't open, isn't
   UTF-8 or isn't a valid name is skipped, with a log line; one the relay
   served in plain text, or under a kid the list doesn't name, is never
   read.
@@ -4518,8 +4517,6 @@ Display and saved scopes keep the Git remote's original capitalization, while
 identity and matching remain case-insensitive. An optional signed, encrypted
 label envelope preserves compatibility with the existing lowercase report;
 labels never alter project hashes or credential permissions.
-See [credential project reporting](../docs/credential-project-reporting.md) for
-the protocol, lifecycle and optional metadata failure behavior.
 
 A project is the repo's normalized git `origin` URL, the same key Atem
 Memory uses (`src/memory/project.rs`): `git@github.com:Agora-Build/DialF.git`
@@ -5798,7 +5795,7 @@ should it refuse there, as a soft guard only?
 - Answer: no. Agents are meant to run it: Memory names a credential so an
   agent fetches it ("Commands"). The owner's rule is that a principal
   allowed to reach an agent acts with the local user's permissions, with no
-  guard on who prompted the agent (agent-collaboration.md §6, PR #124).
+  guard on who prompted the agent (PR #124).
   And any same-user process steps around such a guard (the cred agent's
   socket, or `atem` run outside the session). If the owner wants a
   correctness guard anyway, the narrow one refuses, inside a session
@@ -6051,8 +6048,7 @@ name_hmac              = HMAC-SHA256(I_name,  enc(scope_hmac, ascii_lowercase(na
 The `I_scope` input for `global` (#236 item 1, second point) is
 `enc("global")`, and a project's is `enc("project", project_key)` (the
 design said `project_key` alone). Why: no project key, whatever text a
-manager's picker accepts (it takes typed remotes,
-docs/credential-project-reporting.md), can give the global scope's hmac,
+manager's picker accepts (it takes typed remotes), can give the global scope's hmac,
 and no project name is reserved. `name_hmac` binds the scope, so one name
 in two scopes has two hmacs and the relay can't link `openai` across
 projects.

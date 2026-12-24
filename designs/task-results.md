@@ -326,8 +326,6 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
 | host-work-v1 §4 "Observable behaviour" (`:1169-1272`) | The bullets on `turn interrupted`, `outcome_unknown → awaiting_result` and the explicit-result detail, for tasks |
 | host-work-v1 §11.2 (`work_interrupt`) | The turn's end makes a task `failed`, `turn interrupted` |
 | host-work-v1 §11.6 "The deadline interrupt" (`:7292-7307`) and "Details" (`:7392-7410`) | The row `awaiting_result`, `interrupted at deadline` becomes `expired`. `delegated/details.rs:37-39` and its table test (`details.rs:82-120`) follow |
-| agent-collaboration §10 "Lifecycle" (`:797-814`) | Rows "Sender offline", "Interrupt" and "Lost receipt": a note that a remote sender's `work_enqueue` task completes at its turn's end (§1.4) and fails on an interrupt; the rest is unchanged |
-| delegated-host-work I.4.5, I.4.7 | A note: a task's reply may be the turn's final answer; retention unchanged |
 | agent-hosting §7, AGENTS.md ("Host work extension", "Shared Task Queue") | "Turn-end waits for an explicit result" holds for message tasks only |
 
 ### 1.10 Compatibility
@@ -693,7 +691,7 @@ Atem's readings, made while building it; none changes the wire above.
 | 5 | The `direct` route: `TaskRoute`, `Config::task_route`, the reserved id, `route_changed_as`, `host_routes`, the enqueue, condition 6, `atem runtime check` | `host_work.rs`, `host_work_bridge.rs`, `delegated/dispatch.rs`, `host_routes_tests.rs` | M |
 | 6 | History marks: `ChatMessage.task`, `bytes`, `MessageBody.task`, `chat_outs`, re-marking after restore and reload, the feature | `src/chat/session.rs`, `src/chat/wire.rs`, `src/runtime/host_bridge.rs`, `broker.rs`, `session_protocol/revision.rs` | M |
 | 7 | Binary tests: a native's task over `direct` completes with its answer; interrupt fails it; a restart mid-turn | `tests/delegated_binary.rs`, `tests/support/delegated.rs` | M |
-| 8 | Documents | host-work-v1, agent-collaboration, agent-hosting, delegated-host-work, agent-chat-api, session-v1 r8 §B, AGENTS.md | M |
+| 8 | Documents | host-work-v1, agent-hosting, agent-chat-api, session-v1 r8 §B, AGENTS.md | M |
 
 Task 1 lands first, as its own PR, so its SDK pin can precede a host with
 task 4. Tasks 5 and 6 are independent of 4.

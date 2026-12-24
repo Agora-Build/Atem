@@ -21,9 +21,6 @@ Related designs:
 - [agent-hosting.md](agent-hosting.md): today's `runtime.toml`, profiles,
   routes and launches.
 - [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md): the wire.
-- [delegated-host-work.md](delegated-host-work.md): delegated tasks and host
-  senders. Its diagrams are in
-  [delegated-host-work-flows.html](delegated-host-work-flows.html).
 
 ## 1. Why
 
