@@ -17,7 +17,7 @@
 use serde_json::{Map, Value, json};
 
 use crate::canonical::{MAX_SAFE_INTEGER, Numbers, jcs, parse_strict};
-use crate::session::host_work::{ContextSnapshot, ResultReply, result_id};
+use crate::session::host_work::{ContextSnapshot, ReplyState, ResultReply, result_id};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
 mod address;
@@ -112,9 +112,14 @@ impl Status {
         Self::ALL.into_iter().find(|s| s.as_str() == name)
     }
 
-    /// Completed and Cancelled: nothing follows them.
-    pub const fn is_final(self) -> bool {
-        matches!(self, Status::Completed | Status::Cancelled)
+    /// Whether an item of `kind` with this status is finished (§5):
+    /// Completed or Cancelled, or, for a message, Consumed.
+    pub const fn finished(self, kind: Kind) -> bool {
+        match self {
+            Status::Completed | Status::Cancelled => true,
+            Status::Consumed => matches!(kind, Kind::Message),
+            _ => false,
+        }
     }
 
     /// Whether a receipt may carry it (§7): every status the target host
@@ -186,10 +191,12 @@ fn read_state(o: &Fields) -> Result<(Status, Option<Reason>, u64), &'static str>
 
 /// What holds of a status, its reason and its counter wherever they stand.
 /// `kind` is the item's when the place names it. `listed` is an activity
-/// entry, which a sender's own Sent and Relayed appear in, with `n` 0 (no
-/// receipt came yet); anywhere else the status is one a receipt carries and
-/// `n` counts from 1. A reason reads beside its status ([`Reason::beside`]);
-/// Paused and Cancelled always carry one.
+/// entry, which a sender's own statuses appear in with `n` 0 (no receipt
+/// came yet): Sent and Relayed always, and a Cancelled the sending host
+/// recorded itself (a cancel or an expiry before any receipt); anywhere else
+/// the status is one a receipt carries and `n` counts from 1. A reason reads
+/// beside its status ([`Reason::beside`]); Paused and Cancelled always carry
+/// one.
 fn check_state(
     kind: Option<Kind>,
     status: Status,
@@ -207,10 +214,10 @@ fn check_state(
     if !reason_ok {
         return Err("reason");
     }
-    let n_ok = if status.in_receipt() {
-        listed || n >= 1
-    } else {
-        n == 0
+    let n_ok = match status {
+        Status::Sent | Status::Relayed => n == 0,
+        Status::Cancelled if listed => true,
+        _ => n >= 1,
     };
     if !n_ok || n > MAX_SAFE_INTEGER {
         return Err("n");
@@ -247,9 +254,11 @@ pub struct Content {
 
 impl Content {
     /// A message's text (at most 16 KiB, no control character but a line
-    /// feed or a tab), 0 to 8 valid context snapshots, a session id.
+    /// feed or a tab), 0 to 8 valid context snapshots, a session id; text
+    /// that isn't blank, or at least one snapshot (§1).
     pub fn valid(&self) -> bool {
         self.text.len() <= MAX_MESSAGE_TEXT_BYTES
+            && (!self.text.trim().is_empty() || !self.context.is_empty())
             && !self
                 .text
                 .chars()
@@ -429,8 +438,8 @@ pub const MAX_RECEIPT_BYTES: usize = crate::host_mail::MAX_PLAINTEXT_BYTES;
 /// there. Between hosts it is the sealed part of an `atem-result` object,
 /// the `jcs` of `{"kind":"receipt","id","status","reason"?,"at","n",
 /// "answer"?}`. `answer`, a task's answer as the reply object of
-/// host-work-v1 §4 "Reply" (its `result_id` the task's), comes only with
-/// `completed`.
+/// host-work-v1 §4 "Reply" (its `result_id` the task's, in state `submitted`
+/// and not dropped), comes only with `completed`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Receipt {
     id: String,
@@ -478,6 +487,8 @@ impl Receipt {
             Some(answer)
                 if self.status != Status::Completed
                     || !answer.valid()
+                    || answer.state != ReplyState::Submitted
+                    || answer.dropped
                     || answer.result_id != result_id(&self.id) =>
             {
                 Err("answer")

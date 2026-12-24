@@ -795,8 +795,8 @@ impl Attached {
                 Some("work_resume" | "work_done" | "activity_list")
             )
         {
-            let request =
-                crate::session::items::Request::from_data(data).map_err(ConnectError::Request)?;
+            let request = crate::session::items::Request::from_data(data)
+                .map_err(|_| ConnectError::Request("invalid_request"))?;
             return self.send_item_request(request, now_ms);
         }
         if message["type"] == "session"
@@ -1561,11 +1561,17 @@ impl Attached {
     /// `activity_list` (bound to its request as a host work result is), or
     /// an `activity_changed` once an `activity_list` was answered here: a
     /// `session` [`Event::Family`] message. None for any other record,
-    /// which the machines below take. Nothing is read twice unless one of
-    /// these may come.
+    /// which the machines below take. A record is parsed here only when one
+    /// of the two may come and its bytes hold that op's name as the host
+    /// writes it: a filter before the parse, which alone decides, so the
+    /// terminal and chat frames of a channel that listed its activity are
+    /// not parsed once more.
     fn item_message(&mut self, plain: &[u8]) -> Result<Option<Event>, ConnectError> {
         use crate::session::items::{ActivityChanged, Request, Response};
-        if self.items.is_empty() && !self.activity {
+        let text = std::str::from_utf8(plain).unwrap_or_default();
+        let may_answer = !self.items.is_empty() && text.contains("\"host_work_result\"");
+        let may_change = self.activity && text.contains("\"activity_changed\"");
+        if !may_answer && !may_change {
             return Ok(None);
         }
         let Ok(root) = crate::canonical::parse_strict(

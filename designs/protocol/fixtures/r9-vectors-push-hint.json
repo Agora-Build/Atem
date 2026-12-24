@@ -65,6 +65,28 @@
       "ct": "GMTYHNXeu8DmMW7THZXpGmDd9-vezMlVl6ezfpv7NHRUk3MHn465fG6VIUHjK0Rx-d64_ULJ0AXMab2YnDRop_ixDeybNe8cQWLQzMEntUl5whNKwg7kBk0FVOXdAJWZ19euah3x0aBg1jCSLEpjsKmQKhY6ytt14Kb8-MnEZzEv6MYUaTshVV14rQhrth0OXSHhLG9lSi5MjzVmRpJ1JoDIO0Wo_gIGgPf83dQGMvgqIUBEJE_Jwkc9D2OHwrArvell6kBO_pnAHUrXnv3iPi61o4tagaAHqWsAPGQIH8JaTIb3sZr8Oif3ZfpjfDA8X0m49-5s5c8esfGkDyBSN39sf_sBz3RZnp9XpQ77CynGG7H_yxGbkBEY4OdS1bwaQnhMy7mslyC4Cl90BBes4tdl43AFsXcVJtQBmnSOjoX7gAKVMHxv6DoK70ZnTvE",
       "enc": "lgdwb206cqhu5GrhIyUqUA6Iqvw75YiSqPFKeQRI3wI",
       "sig": "6QAZ87rF0EgDOrTVWUAJqq2JQR4TSGa0eOowZRVoQI4Gmgj2kUWkeXAskzR2PunNg-hAsVl4-XQqrU2j8HO0BQ"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264004500,
+        "expires_at": 1793264904500,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "hint_id": "3b9c1d2e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "astation_message",
+        "recipient": {
+          "device_id": "dev-mac",
+          "enc_kid": "742c1f83d7133047"
+        },
+        "sealed_hash": "d9983da018f8887b82c07eb3adcfaf209cf35c086e48b47d97213d97db78a177",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "ct": "hoajHKvBSJLVRhZA2sABFm1nANfFpM7mhrs229yerENloM3cAfNzxdni-tQT3xphbQbGBeD7V78OzYfe4-3xB48blCielnE16sTa-mnm03FUr65kttwFl-iNBqw2csjPju4cfVYor1gc7KSBUiuDjoSFebqsCbyowXwihlp628VZKQiPiQvaV4CwsXUGWZnj5jRn2rqMdrCgrw8blFSTc2pSZect4DJZftiykqZvUC-tYflUufYDCgKdbd4_",
+      "enc": "lnxuNsf5o74BfvBx0kDXN0c3jrQ5uyR0Ac5nI0yNrUc",
+      "sig": "9VfZuOSpzpcYDMoefCfQW9jGK0GxnOFp0S4wLT_wRPhyf3CJV_MyaNJJNQ1LQmCLD54t_8-Z5zrTQWq04oaeCg"
     }
   ],
   "astation_message_acks": [
@@ -94,6 +116,16 @@
       "device_id": "dev-phone",
       "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
       "hint_id": "6e7f8a9b-0c1d-4e2f-a3b4-c5d6e7f8a9b0",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "astation_message"
+    },
+    {
+      "account_id": "acct-test-1",
+      "created_at": 1793264004500,
+      "device_id": "dev-mac",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "hint_id": "3b9c1d2e-5f60-4a7b-8c9d-0e1f2a3b4c5d",
       "host_id": "host-a",
       "host_trust_gen": 1,
       "kind": "astation_message"
@@ -227,6 +259,23 @@
       "plain_jcs": "{\"message_id\":\"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d\",\"text\":\"The migration is ready to run; éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé.\"}",
       "sealed_hash": "9d36bab228d77f48dec0f05a06a461f5b50894cec1e0b55519d4ffac35e86a2e",
       "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001c77b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030353030302c22657870697265735f6174223a313739333236343930353030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268696e745f6964223a2236653766386139622d306331642d346532662d613362342d633564366537663861396230222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a226173746174696f6e5f6d657373616765222c22726563697069656e74223a7b226465766963655f6964223a226465762d70686f6e65222c22656e635f6b6964223a2230376236396533656531386431363935227d2c227365616c65645f68617368223a2239643336626162323238643737663438646563306630356130366134363166356235303839346365633165306235353531396434666661633335653836613265222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    },
+    {
+      "ct_hex": "8686a31cabc14892d5461640dac001166d6700d7c5a4cee686bb36dbdc9eac4365a0cddc01f373c5d9e2fad413df1a616d06c605e0fb57bf0ecd87dee3edf1078f1b94289e967135eac4dafa69e6d37154afae64b6dc0597e88d06ac3672c8cf8eee1c7d5628af581ceca481522b838e848579baac09bca8c17c22865a7adbc55929088f890bda5780b0b175065999e3e63467daba8c76b0a0af0f1b945493736a5265e72de032597ed8b292a66f502fad61f954b9f6030a029d6dde3f",
+      "device_id": "dev-mac",
+      "enc_hex": "967c6e36c7f9a3be017ef071d240d73747378eb439bb247401ce67234c8dad47",
+      "enc_kid": "742c1f83d7133047",
+      "facts": {
+        "from_session": "ses-aaaaaaaaaaaa",
+        "message_id": "c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f",
+        "text": "Three tests fail in crates/atem-client; shall I fix them before the release?"
+      },
+      "ikmE_hex": "e803e621493db05a086b2548a93bc359f292ff5129b2e7fed2ee64028533fd94",
+      "ikm_label": "astation-M-mac-later",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d61000000080000000000000001000000106173746174696f6e5f6d6573736167650000002433623963316432652d356636302d346137622d386339642d30653166326133623463356400000008000001a186dd2d9400000008000001a186eae934000000076465762d6d61630000001037343263316638336437313333303437",
+      "plain_jcs": "{\"from_session\":\"ses-aaaaaaaaaaaa\",\"message_id\":\"c4d5e6f7-a8b9-4c0d-9e1f-2a3b4c5d6e7f\",\"text\":\"Three tests fail in crates/atem-client; shall I fix them before the release?\"}",
+      "sealed_hash": "d9983da018f8887b82c07eb3adcfaf209cf35c086e48b47d97213d97db78a177",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001c57b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030343530302c22657870697265735f6174223a313739333236343930343530302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c2268696e745f6964223a2233623963316432652d356636302d346137622d386339642d306531663261336234633564222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a226173746174696f6e5f6d657373616765222c22726563697069656e74223a7b226465766963655f6964223a226465762d6d6163222c22656e635f6b6964223a2237343263316638336437313333303437227d2c227365616c65645f68617368223a2264393938336461303138663838383762383263303765623361646366616632303963663335633038366534386234376439373231336439376462373861313737222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
     }
   ],
   "astation_message_invalid": [
@@ -1606,7 +1655,7 @@
       "reason": "a task hint's facts under this kind"
     }
   ],
-  "astation_message_note": "Hints of kind astation_message (designs/messages-and-tasks.md §4.3): an agent's message to the people in Astation, one hint to each native member holding `manage` at the host's committed head. Built and carried as a task_status hint is: the body's type is atem-push-hint and its label atem-push-hint-v1, the same twelve fields with kind astation_message and a fresh `hint_id` (a UUID v4 the host draws, never the message's id). The message's id, the sending session's id (absent when no session sent it) and the start of its text (at most 256 bytes under the task hint detail's rules: no control or format character, empty allowed) are only in the sealed part, jcs of {from_session?, message_id, text}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"astation_message\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields: a task hint's with this kind). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one message's hints to the managers dev-mac and dev-phone (here under one hint_id; the core takes any); entry 2 is another message's, sent from the owner's terminal (no from_session), its text at the bound. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): astation_message_acks are the push_ack entries, exactly those with kind (8 fields, as a task hint's). No hint follows a message's first, so nothing dominates one: the same bytes again are idempotent, other bytes under an identity a duplicate. Notifications collapse on the hint_id. Each astation_message_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries astation_message[0]'s sealed envelope unless the case is about the seal. Each astation_message_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). astation_message_sequences: the relay's verdicts as the hints come. astation_message_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). astation_message_invalid_acks: ack entries of the kind that don't read.",
+  "astation_message_note": "Hints of kind astation_message (designs/messages-and-tasks.md §4.3): an agent's message to the people in Astation, one hint to each native member holding `manage` at the host's committed head. Built and carried as a task_status hint is: the body's type is atem-push-hint and its label atem-push-hint-v1, the same twelve fields with kind astation_message and one fresh `hint_id` for the message, the same in every recipient's hint (a UUID v4 the host draws, never the message's id). The message's id, the sending session's id (absent when no session sent it) and the start of its text (at most 256 bytes under the task hint detail's rules: no control or format character, empty allowed) are only in the sealed part, jcs of {from_session?, message_id, text}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"astation_message\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields: a task hint's with this kind). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one message's hints to the managers dev-mac and dev-phone, under the message's one hint_id; entry 2 is another message's, sent from the owner's terminal (no from_session), its text at the bound; entry 3 is entry 0's hint_id and device with another created_at, well formed alone. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): astation_message_acks are the push_ack entries, exactly those with kind (8 fields, as a task hint's). No hint follows a message's first, so nothing dominates one, and a book holds one hint per (hint_id, device_id): the same bytes again are idempotent, any other hint for that pair a duplicate, one with another created_at included (the first stays). Notifications collapse on the hint_id. Each astation_message_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries astation_message[0]'s sealed envelope unless the case is about the seal. Each astation_message_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). astation_message_sequences: the relay's verdicts as the hints come (a refusal by its code). astation_message_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). astation_message_invalid_acks: ack entries of the kind that don't read.",
   "astation_message_sequences": [
     {
       "hints": [
@@ -1657,6 +1706,34 @@
         "accepted",
         "accepted",
         "accepted",
+        "idempotent"
+      ]
+    },
+    {
+      "hints": [
+        0,
+        3,
+        1,
+        0
+      ],
+      "name": "another_created_at_for_the_pair",
+      "verdicts": [
+        "accepted",
+        "duplicate",
+        "accepted",
+        "idempotent"
+      ]
+    },
+    {
+      "hints": [
+        3,
+        0,
+        3
+      ],
+      "name": "the_later_one_first",
+      "verdicts": [
+        "accepted",
+        "duplicate",
         "idempotent"
       ]
     }

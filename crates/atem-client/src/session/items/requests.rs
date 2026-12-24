@@ -6,11 +6,12 @@
 //! activity list, answered with `{"kind":"activity","entries","next",
 //! "more"}`; and the unsolicited `activity_changed` that follows it.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{Item, Kind, Reason, Status, built, check_state, number, object, read_state, text};
 use crate::canonical::MAX_SAFE_INTEGER;
+use crate::identity::atem_id_ok;
 use crate::membership::entry::id_ok;
 use crate::session::host_work::{HostTarget, MAX_REQUEST_BYTES, WORK_FEATURE};
 use crate::session::messages::MAX_RECIPIENTS;
@@ -23,8 +24,8 @@ pub const MAX_ACTIVITY_ENTRIES: usize = 64;
 
 /// One of the three requests. Exact fields, as host work's requests: `v` 1,
 /// a fresh UUID v4 `id`, the `host` triple the welcome named.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "op")]
 pub enum Request {
     /// Resume (§9): one more attempt on the same agent. `busy` unless the
     /// task is Paused with its turn over. `request_id` is a UUID v4: sent
@@ -54,22 +55,10 @@ pub enum Request {
         v: u8,
         id: String,
         host: HostTarget,
-        #[serde(
-            default,
-            deserialize_with = "present",
-            skip_serializing_if = "Option::is_none"
-        )]
+        #[serde(skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
         after: u64,
     },
-}
-
-fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(deserializer).map(Some)
 }
 
 impl Request {
@@ -167,18 +156,55 @@ impl Request {
         fields && is_uuid_v4(self.id()) && self.host().valid()
     }
 
-    /// Reads a request's `data` as the host reads it: exact fields, no
-    /// `null`, within host work's request bound.
+    /// Reads a request's `data` as the host reads it: within host work's
+    /// request bound, one of the three ops, exactly its fields, no `null`,
+    /// each within its rule. A refusal names what it found wrong; the host
+    /// answers every one `invalid_request`.
     pub fn from_data(value: &Value) -> Result<Request, &'static str> {
         if serde_json::to_vec(value).map_or(true, |b| b.len() > MAX_REQUEST_BYTES) {
-            return Err("invalid_request");
+            return Err("too large");
         }
-        let request: Request =
-            serde_json::from_value(value.clone()).map_err(|_| "invalid_request")?;
-        if !request.valid() || serde_json::to_value(&request).ok().as_ref() != Some(value) {
-            return Err("invalid_request");
+        let decision = match value.get("op").and_then(Value::as_str) {
+            Some("work_resume" | "work_done") => true,
+            Some("activity_list") => false,
+            _ if value.is_object() => return Err("op"),
+            _ => return Err("not an object"),
+        };
+        let o = if decision {
+            object(
+                value,
+                &["v", "op", "id", "host", "task_id", "request_id"],
+                &[],
+            )?
+        } else {
+            object(value, &["v", "op", "id", "host", "after"], &["project_id"])?
+        };
+        if o["v"] != 1 {
+            return Err("v");
         }
-        Ok(request)
+        let id = text(o, "id").ok().filter(|id| is_uuid_v4(id)).ok_or("id")?;
+        let host: HostTarget = serde_json::from_value(o["host"].clone())
+            .ok()
+            .filter(|host: &HostTarget| {
+                host.valid() && serde_json::to_value(host).ok().as_ref() == Some(&o["host"])
+            })
+            .ok_or("host")?;
+        let uuid = |key| text(o, key).ok().filter(|id| is_uuid_v4(id)).ok_or(key);
+        Ok(match o["op"].as_str() {
+            Some("activity_list") => Request::activity_list(
+                id,
+                &host,
+                match o.get("project_id") {
+                    None => None,
+                    Some(_) => Some(uuid("project_id")?),
+                },
+                number(o, "after")?,
+            ),
+            Some("work_resume") => {
+                Request::work_resume(id, &host, uuid("task_id")?, uuid("request_id")?)
+            }
+            _ => Request::work_done(id, &host, uuid("task_id")?, uuid("request_id")?),
+        })
     }
 
     /// The `session` message: [`Request::from_data`] reads its `data` back
@@ -231,18 +257,21 @@ pub struct Entry {
 }
 
 /// A sender as a principal: one of the four forms, its id by the device
-/// list's id rule.
+/// list's id rule, a host's by the host id rule ([`atem_id_ok`]).
 fn principal_ok(sender: &str) -> bool {
-    ["host:", "member:", "service:", "browser:"]
-        .iter()
-        .any(|form| sender.strip_prefix(form).is_some_and(id_ok))
+    sender.strip_prefix("host:").is_some_and(atem_id_ok)
+        || ["member:", "service:", "browser:"]
+            .iter()
+            .any(|form| sender.strip_prefix(form).is_some_and(id_ok))
 }
 
 impl Entry {
     /// An entry. `seq` counts from 1; `n` is 0 before the target's first
-    /// receipt, the only `n` a sender's own Sent or Relayed has; a task
+    /// receipt: always with Sent and Relayed, and with a Cancelled this
+    /// host recorded itself; every other status has `n` from 1. A task
     /// reached at most one agent, a message at most 32; only a message goes
-    /// to the people in Astation.
+    /// to the people in Astation. The two times are never compared: an
+    /// item's `created_at` is its sender's clock.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         seq: u64,

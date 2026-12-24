@@ -2,7 +2,7 @@
 //! beside a status, matched exactly, its parts in `<…>` varying.
 
 use super::Status;
-use crate::membership::entry::id_ok;
+use crate::identity::atem_id_ok;
 use crate::session::messages::MAX_RECIPIENTS;
 use crate::session::wire::is_session_id;
 
@@ -15,8 +15,8 @@ pub const MAX_REASON_BYTES: usize = crate::push::MAX_TASK_DETAIL_BYTES;
 /// makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reason {
-    /// Relayed, `<host> is offline`: the target host, by its host id, has
-    /// no link to Station.
+    /// Relayed, `<host> is offline`: the target host, by its host id
+    /// ([`atem_id_ok`]), has no link to Station.
     HostOffline { host: String },
     /// Delivered, `no agent running`.
     NoAgentRunning,
@@ -231,7 +231,7 @@ impl Reason {
             return Some(fixed.clone());
         }
         if let Some(host) = text.strip_suffix(OFFLINE) {
-            return id_ok(host).then(|| Reason::HostOffline {
+            return atem_id_ok(host).then(|| Reason::HostOffline {
                 host: host.to_owned(),
             });
         }

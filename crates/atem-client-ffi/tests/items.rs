@@ -11,9 +11,9 @@ use atem_client_ffi::AtemError;
 use atem_client_ffi::items::{
     ActivityEntry, ActivityTo, ItemAddress, ItemInfo, ItemKind, ItemReason, ItemReasonKind,
     ItemResult, ItemStatus, activity_changed_read, activity_entry_read, item_address_format,
-    item_address_parse, item_read, item_reason_read, item_replaces, item_request_available,
-    item_request_valid, item_result_answers, item_result_read, item_status_info, item_status_read,
-    item_target_project, item_target_session,
+    item_address_parse, item_finished, item_read, item_reason_read, item_replaces,
+    item_request_available, item_request_check, item_result_answers, item_result_read,
+    item_status_info, item_status_read, item_target_project, item_target_session,
 };
 use serde_json::{Value, json};
 
@@ -166,11 +166,13 @@ fn every_status_reads_as_the_vectors_say() {
     let file = vectors();
     let mut names = Vec::new();
     for case in cases(&file, "statuses", 8) {
-        let info = item_status_info(status(&case["status"]));
+        let read = status(&case["status"]);
+        let info = item_status_info(read);
         assert_eq!(
             json!({
                 "status": info.name,
-                "final": info.is_final,
+                "finished_message": item_finished(ItemKind::Message, read),
+                "finished_task": item_finished(ItemKind::Task, read),
                 "receipt": info.in_receipt,
                 "message": info.message,
                 "task": info.task,
@@ -205,7 +207,7 @@ fn every_reason_reads_as_the_vectors_say() {
         assert_eq!(reason.text, text(&case["text"]));
         assert_eq!(reason_json(&reason), case["reason"], "{}", case["text"]);
     }
-    for case in cases(&file, "reasons_unknown", 29) {
+    for case in cases(&file, "reasons_unknown", 30) {
         let reason = item_reason_read(status(&case["status"]), text(&case["text"])).unwrap();
         assert_eq!(
             reason,
@@ -237,14 +239,14 @@ fn every_reason_reads_as_the_vectors_say() {
 #[test]
 fn every_item_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "items", 17) {
+    for case in cases(&file, "items", 19) {
         assert_eq!(case["result"]["kind"], "item");
         let object = &case["result"]["item"];
         let item =
             item_read(object.to_string()).unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
         assert_eq!(item_json(&item), *object, "{}", case["name"]);
     }
-    for case in cases(&file, "items_refused", 33) {
+    for case in cases(&file, "items_refused", 40) {
         assert_eq!(
             refusal(item_read(case["result"]["item"].to_string())),
             malformed(&case["why"]),
@@ -301,7 +303,7 @@ fn every_address_reads_as_the_vectors_say() {
             ItemAddress::Astation
         );
     }
-    for case in cases(&file, "addresses_refused", 20) {
+    for case in cases(&file, "addresses_refused", 27) {
         assert_eq!(
             refusal(item_address_parse(text(&case["text"]))),
             malformed(&case["why"]),
@@ -315,6 +317,7 @@ fn every_address_reads_as_the_vectors_say() {
         ("atem", None, None, Some("ses-aaaaaaaaaaaa"), "host"),
         ("astation", None, None, None, "project"),
         ("atem", Some("Genie"), Some("a//b"), None, "repo"),
+        ("atem", Some("Genie"), Some("my repo"), None, "repo"),
         ("atem", Some("Genie"), None, Some("ses-A"), "session"),
     ] {
         assert_eq!(
@@ -405,7 +408,7 @@ fn every_target_is_built_as_the_vectors_say() {
     // its reason; the others (a missing or unknown member, both forms, a
     // value of another type) can't be asked of a builder at all.
     let mut built = Vec::new();
-    for case in cases(&file, "targets_refused", 16) {
+    for case in cases(&file, "targets_refused", 22) {
         if let Some(target) = build_target(&case["target"]) {
             assert_eq!(refusal(target), malformed(&case["why"]), "{}", case["name"]);
             built.push(text(&case["name"]));
@@ -421,6 +424,9 @@ fn every_target_is_built_as_the_vectors_say() {
             "an empty repo",
             "a repo over 256 bytes",
             "a session that is no session id",
+            "a repo with a space",
+            "a repo with a control character",
+            "a repo with a format character",
         ]
     );
 }
@@ -431,7 +437,12 @@ fn every_request_reads_as_the_vectors_say() {
     let requests = cases(&file, "requests", 5);
     for case in requests {
         let message = case["message"].to_string();
-        assert!(item_request_valid(message.clone()), "{}", case["name"]);
+        assert_eq!(
+            item_request_check(message.clone()),
+            Ok(()),
+            "{}",
+            case["name"]
+        );
         assert!(
             item_request_available(message.clone(), vec![text(&case["feature"])]),
             "{}",
@@ -439,9 +450,14 @@ fn every_request_reads_as_the_vectors_say() {
         );
         assert!(!item_request_available(message, vec![]), "{}", case["name"]);
     }
-    for case in cases(&file, "requests_refused", 16) {
+    for case in cases(&file, "requests_refused", 18) {
         let message = case["message"].to_string();
-        assert!(!item_request_valid(message.clone()), "{}", case["name"]);
+        assert_eq!(
+            refusal(item_request_check(message.clone())),
+            malformed(&case["why"]),
+            "{}",
+            case["name"]
+        );
         assert!(
             !item_request_available(message, vec!["host.work".into(), "host.activity".into()]),
             "{}",
@@ -462,16 +478,22 @@ fn every_request_reads_as_the_vectors_say() {
     }
     // Only a whole session message is one: its `data` alone isn't, nor is
     // text that is no JSON.
-    assert!(!item_request_valid(
-        requests[0]["message"]["data"].to_string()
-    ));
-    assert!(!item_request_valid("not json".into()));
+    assert_eq!(
+        refusal(item_request_check(
+            requests[0]["message"]["data"].to_string()
+        )),
+        ("malformed".into(), "not a session message".into())
+    );
+    assert_eq!(
+        refusal(item_request_check("not json".into())).0,
+        "not_strict_json"
+    );
 }
 
 #[test]
 fn every_entry_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "entries", 10) {
+    for case in cases(&file, "entries", 11) {
         let entry = activity_entry_read(case["entry"].to_string())
             .unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
         assert_eq!(entry_json(&entry), case["entry"], "{}", case["name"]);
@@ -482,7 +504,7 @@ fn every_entry_reads_as_the_vectors_say() {
             );
         }
     }
-    for case in cases(&file, "entries_refused", 31) {
+    for case in cases(&file, "entries_refused", 40) {
         assert_eq!(
             refusal(activity_entry_read(case["entry"].to_string())),
             malformed(&case["why"]),

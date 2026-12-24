@@ -1610,19 +1610,20 @@ package (UniFFI and WASM). Vectors
 | call | effect |
 |---|---|
 | `item_status_read(name)` | the `ItemStatus` a wire name is (`sent`, `relayed`, `delivered`, `consumed`, `working`, `paused`, `completed`, `cancelled`; §5), none for any other text |
-| `item_status_info(status)` | `ItemStatusInfo{name, is_final, in_receipt, message, task}`: its wire name, whether nothing follows it (`completed`, `cancelled`), whether a receipt may carry it (never `sent` or `relayed`), and whether a message or a task can have it |
+| `item_status_info(status)` | `ItemStatusInfo{name, in_receipt, message, task}`: its wire name, whether a receipt may carry it (never `sent` or `relayed`), and whether a message or a task can have it |
+| `item_finished(kind, status)` | whether an item of that kind with that status is finished (§5): `completed` or `cancelled`, or, for a message, `consumed`. The one answer to "is this item over": a status alone doesn't say |
 | `item_reason_read(status, text)` | the reason beside a status (§6), `ItemReason{text, kind, host, k, n, sessions, turn_over}`: `kind` an `ItemReasonKind`, one of the table's 23 or `Unknown` for a text the table doesn't hold beside that status (show `text` as it is); `host` for `<host> is offline`, `k` and `n` for `taken by <k> of <n> agents`, `sessions` for `several agents match: <session ids>`; `turn_over` for a Paused task's reason, false while its turn waits for a person, true once the turn is over and a person decides (`send_work_resume`, `send_work_done` or a cancel). None for a text no reason may be (empty, over 256 bytes, a control or format character) |
-| `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on that host, from 1; `content` (`ItemContent{text, context, from_session}`) only on a message to `astation` read by a manager (§4.3) |
+| `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on that host, from 1; `content` (`ItemContent{text, context, from_session}`: text that isn't blank, or at least one context snapshot) only on a message to `astation` read by a manager (§4.3) |
 | `item_replaces(n, held_n)` | whether a status with counter `n` replaces the one held with `held_n` for the same item on the same host: the higher counter wins (§7) |
-| `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Project{project, host, repo, session}` (`project[/host[/repo[/session]]]`) |
+| `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Project{project, host, repo, session}` (`project[/host[/repo[/session]]]`); a repo part holds no control or format character and no white space |
 | `item_address_format(project, host, repo, session)` | the text `item_address_parse` reads back as those parts; a repo or session part needs the host part |
 | `item_target_session(account_id, atem_device_id, host_trust_gen, session_id, process_gen)`, `item_target_project(account_id, atem_device_id, host_trust_gen, project_id, repo, session)` | a channel request's `target` (§4.2) as canonical JSON: the welcome's host triple with one session named directly, or a project's id with an address's repo and session parts |
 | `ClientConnection::send_work_resume(task_id, request_id, now)`, `send_work_done(task_id, request_id, now)` | → `Outgoing{id, frame}`: a person's decision about a task Paused with its turn over (§9): deliver it to its agent again, or take it as done as it stands. Only to a host listing `host.work` (else `Request`, "host feature not available", nothing sealed); `request_id` a UUID v4 the app keeps, the same request again returning the task's status |
 | `ClientConnection::send_activity_list(project_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one project with `project_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
 | `item_result_read(message_json)` | the answer to one of the three, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
-| `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}` |
-| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, project_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 while no receipt came from the target host; no text, context or answer |
-| `item_request_valid(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the three requests' strict reader, its feature check, and whether a result answers a request (not the channel binding, which only the connection has). Each takes the whole session message |
+| `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by project |
+| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, project_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
+| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the three requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check, and whether a result answers a request (not the channel binding, which only the connection has). Each takes the whole session message |
 
 The connection tracks each of the three requests: a result that doesn't
 answer it (another task or kind, a page that doesn't follow the cursor or
@@ -1636,7 +1637,9 @@ rule that refuses it, the vectors' `why`); JSON that isn't strict is
 return `null` for none, statuses and kinds are their wire names (a
 reason's `kind` its snake_case name, `"unknown"` included), `ItemResult`,
 `ActivityTo` and `ItemAddress` objects carry a `type` tag (`"item"`,
-`"activity"`; `"host"`, `"astation"`; `"astation"`, `"project"`), and
+`"activity"`; `"host"`, `"astation"`; `"astation"`, `"project"`),
+`itemFinished(kind, status)` takes the two wire names, `itemRequestCheck`
+throws for a refused request, and
 `sendWorkResume(taskId, requestId, nowMs)`, `sendWorkDone`,
 `sendActivityList(projectId?, after, nowMs)` are the sends. The receipt a
 host seals in an `atem-result` (§7) and a target's reader are the core's
@@ -1655,8 +1658,9 @@ the session that sent it (none from the owner's terminal) and the start of
 its text, at most 256 bytes under the `task_status` detail's rules;
 refused `malformed` for another device or `enc_key`). The other kinds'
 verifiers refuse it `malformed`, and `verify_astation_message_hint`
-theirs. `PushHintBook::offer_astation_message(hint)` keeps it
-(`accepted`, the same bytes again `idempotent`; `duplicate`,
+theirs. `PushHintBook::offer_astation_message(hint)` keeps it by its `hint_id`
+and `device_id` (`accepted`, the same bytes again `idempotent`; any other
+hint for that pair, another `created_at` included, `duplicate`;
 `bad_sealed`); nothing dominates it and it has no resolved hint. Its ack
 goes through `push_ack_message`/`parse_push_ack` unchanged (eight fields,
 as a task hint's, with the kind `astation_message`). The host's builders

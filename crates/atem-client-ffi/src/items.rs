@@ -6,8 +6,8 @@
 //! messages.
 //!
 //! - [`item_status_read`] and [`item_status_info`]: a status by its wire
-//!   name, and what holds of it (final, in a receipt, a message's or a
-//!   task's);
+//!   name, and what holds of it (in a receipt, a message's or a task's);
+//!   [`item_finished`]: whether an item of a kind with a status is finished;
 //! - [`item_reason_read`]: the reason beside a status, one of the table's
 //!   (§6) with its parts, or an unknown one that keeps its text;
 //! - [`item_read`]: an item's status on one host (§4.2), with what a message
@@ -22,7 +22,7 @@
 //!   arrive as `session` `Family` events with `op` `host_work_result`, read
 //!   by [`item_result_read`], and after an answered `activity_list` each
 //!   `activity_changed` arrives the same way, read by
-//!   [`activity_changed_read`]. [`item_request_valid`],
+//!   [`activity_changed_read`]. [`item_request_check`],
 //!   [`item_request_available`] and [`item_result_answers`] are the checks
 //!   the connection applies, for a message an app holds;
 //!   [`activity_entry_read`] reads one entry an app kept.
@@ -78,8 +78,6 @@ record! {
     pub struct ItemStatusInfo {
         /// The wire name.
         pub name: String,
-        /// Completed and Cancelled: nothing follows them.
-        pub is_final: bool,
         /// A receipt may carry it (§7). Sent and Relayed are never in one:
         /// only the sender's own host records them.
         pub in_receipt: bool,
@@ -152,7 +150,8 @@ record! {
     /// What a message to `astation` also carries when a member device
     /// holding `manage` reads it (§4.3).
     pub struct ItemContent {
-        /// The message's text (at most 16 KiB).
+        /// The message's text (at most 16 KiB). Blank only when `context`
+        /// holds a snapshot.
         pub text: String,
         /// Its context snapshots, at most 8, each as canonical JSON
         /// (`{kind, id, version, digest, text}`, host-work-v1 §4).
@@ -219,8 +218,9 @@ record! {
         /// Any of the eight: the sender's own `Sent` and `Relayed` too.
         pub status: ItemStatus,
         pub reason: Option<ItemReason>,
-        /// 0 while no receipt came from the target host (`Sent`,
-        /// `Relayed`).
+        /// 0 while no receipt came from the target host: always with `Sent`
+        /// and `Relayed`, and with a `Cancelled` the listing host recorded
+        /// itself. Every other status has `n` from 1.
         pub n: u64,
         pub created_at: u64,
         pub changed_at: u64,
@@ -307,6 +307,13 @@ fn status_info(status: Status) -> ItemStatus {
         Status::Paused => ItemStatus::Paused,
         Status::Completed => ItemStatus::Completed,
         Status::Cancelled => ItemStatus::Cancelled,
+    }
+}
+
+fn kind_of(kind: ItemKind) -> Kind {
+    match kind {
+        ItemKind::Message => Kind::Message,
+        ItemKind::Task => Kind::Task,
     }
 }
 
@@ -419,7 +426,7 @@ fn page_info(page: &Activity) -> ActivityPage {
 fn session_data(message_json: &str) -> Result<serde_json::Value> {
     let value = strict(message_json)?;
     match value.as_object() {
-        Some(o) if o.len() == 2 && value["type"] == "session" && value["data"].is_object() => {
+        Some(o) if o.len() == 2 && value["type"] == "session" && o.contains_key("data") => {
             Ok(value["data"].clone())
         }
         _ => Err(AtemError::malformed("not a session message")),
@@ -440,11 +447,17 @@ pub fn item_status_info(status: ItemStatus) -> ItemStatusInfo {
     let status = status_of(status);
     ItemStatusInfo {
         name: status.as_str().into(),
-        is_final: status.is_final(),
         in_receipt: status.in_receipt(),
         message: status.of(Kind::Message),
         task: status.of(Kind::Task),
     }
+}
+
+/// Whether an item of `kind` with `status` is finished (§5): Completed or
+/// Cancelled, or, for a message, Consumed. Nothing follows it.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn item_finished(kind: ItemKind, status: ItemStatus) -> bool {
+    status_of(status).finished(kind_of(kind))
 }
 
 /// Reads the reason `text` beside `status` (§6). None for a text that is
@@ -479,18 +492,21 @@ pub fn item_replaces(n: u64, held_n: u64) -> bool {
     items::replaces(n, held_n)
 }
 
-/// Whether the shared core's strict reader takes `message_json`, a whole
-/// `work_resume`, `work_done` or `activity_list` request
-/// (`{"type":"session","data":{…}}`): what the connection's typed sends
-/// build.
+/// Checks `message_json`, a whole `work_resume`, `work_done` or
+/// `activity_list` request (`{"type":"session","data":{…}}`), by the shared
+/// core's strict reader: what the connection's typed sends build. One the
+/// reader refuses is `Invalid{malformed}` with why as its `detail` (a host
+/// answers every such request `invalid_request`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn item_request_valid(message_json: String) -> bool {
-    request_of(&message_json).is_some()
+pub fn item_request_check(message_json: String) -> Result<()> {
+    Request::from_data(&session_data(&message_json)?)
+        .map(|_| ())
+        .map_err(AtemError::malformed)
 }
 
 /// Whether a host whose welcome lists `features` is sent `message_json`,
 /// one of the three requests: false when the reader refuses it
-/// ([`item_request_valid`]), else whether its feature is listed
+/// ([`item_request_check`]), else whether its feature is listed
 /// (`host.work` for `work_resume` and `work_done`, `host.activity` for
 /// `activity_list`). The connection's typed sends refuse it otherwise
 /// (`Request` "host feature not available").
@@ -561,8 +577,10 @@ pub fn activity_entry_read(entry_json: String) -> Result<ActivityEntry> {
 /// Reads an `activity_changed` from the message a `ClientEvent::Family`
 /// carries: the entry that changed or was added. A host sends them, with
 /// no request, to a channel it answered an `activity_list` on; the
-/// connection reads none before that. Keep the entry with the highest
-/// `seq` per item and target host.
+/// connection reads none before that, and hands the app every one the host
+/// sends there (the host decides which changes follow a list; the
+/// connection filters none by the list's `project_id`). Keep the entry with
+/// the highest `seq` per item and target host.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn activity_changed_read(message_json: String) -> Result<ActivityChangedMessage> {
     let data = session_data(&message_json)?;
@@ -595,11 +613,11 @@ pub fn item_address_parse(text: String) -> Result<ItemAddress> {
 
 /// The text of a project address from its parts, which
 /// [`item_address_parse`] reads back as the same parts: a project's
-/// address (1 to 32 of `[A-Za-z0-9-]`, a letter or digit first), a host
-/// part (1 to 128 bytes of the device list's id rule), a repo part (at
-/// most 256 bytes) and a session id. A repo or session part needs the
-/// host part. (The people in Astation are addressed by the word
-/// `astation`.)
+/// address (1 to 32 of `[A-Za-z0-9-]`), a host part (1 to 128 bytes of the
+/// device list's id rule), a repo part (at most 256 bytes, with no control
+/// or format character and no white space) and a session id. A repo or
+/// session part needs the host part. (The people in Astation are addressed
+/// by the word `astation`.)
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_address_format(
     project: String,

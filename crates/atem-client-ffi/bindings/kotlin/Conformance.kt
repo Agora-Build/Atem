@@ -2777,7 +2777,7 @@ fun main(args: Array<String>) {
     // a key need's.
     check("astation_message hints verify and open for their recipient only") {
         val hints = push["astation_message"].arr()
-        eq(hints.size, 3)
+        eq(hints.size, 4)
         hints.forEachIndexed { i, h ->
             val d = push["astation_message_details"][i]
             val hint = verifyAstationMessageHint(Json.write(h), logL(), nowP, PushVerifier.CLIENT)
@@ -2825,11 +2825,18 @@ fun main(args: Array<String>) {
             }
         }
         // Nothing dominates a message's hint: the same bytes again are
-        // idempotent.
-        for (seq in push["astation_message_sequences"].arr()) {
+        // idempotent, another hint for the same message and device a
+        // duplicate.
+        val sequences = push["astation_message_sequences"].arr()
+        eq(sequences.size, 6)
+        for (seq in sequences) {
             val book = PushHintBook()
             val verdicts = seq["hints"].arr().map {
-                verdict(book.offerAstationMessage(verifyAstationMessageHint(Json.write(hints[(it as Long).toInt()]), logL(), nowP, PushVerifier.RELAY)))
+                try {
+                    verdict(book.offerAstationMessage(verifyAstationMessageHint(Json.write(hints[(it as Long).toInt()]), logL(), nowP, PushVerifier.RELAY)))
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
             }
             eq(verdicts, seq["verdicts"], seq["name"].s())
         }
@@ -3543,7 +3550,8 @@ fun main(args: Array<String>) {
         for (c in statuses) {
             val status = itemStatusRead(c["status"].s())!!
             val info = itemStatusInfo(status)
-            eq(mapOf("status" to info.name, "final" to info.isFinal, "receipt" to info.inReceipt, "message" to info.message, "task" to info.task), c, c["status"].s())
+            val finished = mapOf("finished_message" to itemFinished(ItemKind.MESSAGE, status), "finished_task" to itemFinished(ItemKind.TASK, status))
+            eq(mapOf("status" to info.name, "receipt" to info.inReceipt, "message" to info.message, "task" to info.task) + finished, c, c["status"].s())
         }
         for (name in listOf("", "Sent", "done", "failed")) eq(itemStatusRead(name), null, name)
         val reasons = items["reasons"].arr()
@@ -3555,7 +3563,7 @@ fun main(args: Array<String>) {
         }
         // A text the table doesn't hold beside that status keeps its text.
         val unknown = items["reasons_unknown"].arr()
-        eq(unknown.size, 29)
+        eq(unknown.size, 30)
         for (c in unknown) {
             val reason = itemReasonRead(itemStatusRead(c["status"].s())!!, c["text"].s())!!
             eq(reason, ItemReason(c["text"].s(), ItemReasonKind.UNKNOWN, null, null, null, listOf(), null), c["text"].s())
@@ -3570,10 +3578,10 @@ fun main(args: Array<String>) {
     }
     check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
         val read = items["items"].arr()
-        eq(read.size, 17)
+        eq(read.size, 19)
         for (c in read) eq(itemObject(itemRead(Json.write(c["result"]["item"]))), c["result"]["item"], c["name"].s())
         val refused = items["items_refused"].arr()
-        eq(refused.size, 33)
+        eq(refused.size, 40)
         for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { itemRead(Json.write(c["result"]["item"])) }
         throwsCode("not_strict_json") { itemRead("{\"n\":1,\"n\":2}") }
         // Of two statuses of one item on one host, the higher counter is kept.
@@ -3581,10 +3589,10 @@ fun main(args: Array<String>) {
         eq(itemReplaces(1uL, 1uL), false)
         eq(itemReplaces(1uL, 2uL), false)
         val entries = items["entries"].arr()
-        eq(entries.size, 10)
+        eq(entries.size, 11)
         for (c in entries) eq(entryObject(activityEntryRead(Json.write(c["entry"]))), c["entry"], c["name"].s())
         val entriesRefused = items["entries_refused"].arr()
-        eq(entriesRefused.size, 31)
+        eq(entriesRefused.size, 40)
         for (c in entriesRefused) refusedFor(c["why"].s(), c["name"].s()) { activityEntryRead(Json.write(c["entry"])) }
         val addresses = items["addresses"].arr()
         eq(addresses.size, 15)
@@ -3602,7 +3610,7 @@ fun main(args: Array<String>) {
         }
         eq(itemAddressParse("Astation"), ItemAddress.Astation, "the word in any case")
         val addressesRefused = items["addresses_refused"].arr()
-        eq(addressesRefused.size, 20)
+        eq(addressesRefused.size, 27)
         for (c in addressesRefused) refusedFor(c["why"].s(), c["text"].s()) { itemAddressParse(c["text"].s()) }
         refusedFor("host", "a repo part with no host part") { itemAddressFormat("atem", null, "atem", null) }
         refusedFor("project", "the word is no project") { itemAddressFormat("astation", null, null, null) }
@@ -3612,14 +3620,14 @@ fun main(args: Array<String>) {
         // The refused targets the builders' arguments can express, each with
         // its reason; the others can't be asked of a builder at all.
         val targetsRefused = items["targets_refused"].arr()
-        eq(targetsRefused.size, 16)
+        eq(targetsRefused.size, 22)
         val built = ArrayList<String>()
         for (c in targetsRefused) {
             val build = targetBuilder(c["target"]) ?: continue
             refusedFor(c["why"].s(), c["name"].s()) { build() }
             built.add(c["name"].s())
         }
-        eq(built.size, 7, "the refused targets a builder is asked for: $built")
+        eq(built.size, 10, "the refused targets a builder is asked for: $built")
     }
     check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
         fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
@@ -3627,15 +3635,15 @@ fun main(args: Array<String>) {
         eq(asked.size, 5)
         for (c in asked) {
             val message = Json.write(c["message"])
-            eq(itemRequestValid(message), true, c["name"].s())
+            itemRequestCheck(message)
             eq(itemRequestAvailable(message, listOf(c["feature"].s())), true, "${c["name"]}: its feature")
             eq(itemRequestAvailable(message, listOf()), false, "${c["name"]}: no feature")
         }
         val askedRefused = items["requests_refused"].arr()
-        eq(askedRefused.size, 16)
+        eq(askedRefused.size, 18)
         for (c in askedRefused) {
             val message = Json.write(c["message"])
-            eq(itemRequestValid(message), false, c["name"].s())
+            refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
             eq(itemRequestAvailable(message, listOf("host.work", "host.activity")), false, c["name"].s())
         }
         val gates = items["gates"].arr()
@@ -3644,8 +3652,8 @@ fun main(args: Array<String>) {
             val request = asked.first { it["message"]["data"]["op"] == g["request"] }
             eq(itemRequestAvailable(Json.write(request["message"]), g["features"].arr().map { it.s() }), g["available"] as Boolean, Json.write(g))
         }
-        eq(itemRequestValid("not json"), false)
-        eq(itemRequestValid(Json.write(asked[0]["message"]["data"])), false, "a request's data alone")
+        throwsCode("not_strict_json") { itemRequestCheck("not json") }
+        refusedFor("not a session message", "a request's data alone") { itemRequestCheck(Json.write(asked[0]["message"]["data"])) }
         // A result as the Family event carries it: the whole session message.
         val results = items["results"].arr()
         eq(results.size, 6)

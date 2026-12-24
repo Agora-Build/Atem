@@ -94,11 +94,14 @@
 //! and the start of its text sealed to that member's `enc_key`
 //! ([`AstationMessagePlain`]); [`AstationMessageHint::verify`] and
 //! [`AstationMessageHint::open`] read it. It is built and carried as a
-//! `task_status` hint is: the same body with a fresh `hint_id`, this kind
-//! in its seal's `info`, the same window, resends and acknowledgment
+//! `task_status` hint is: the same body with one fresh `hint_id` for the
+//! message (the same in every recipient's hint), this kind in its seal's
+//! `info`, the same window, resends and acknowledgment
 //! ([`Identity::AstationMessage`]). One hint goes per message and
-//! recipient, none for a later change, so nothing dominates it. The other
-//! verifiers refuse it `malformed`, and its verifier theirs.
+//! recipient, none for a later change, so nothing dominates it: a book
+//! holds one per `hint_id` and device, and another for that pair is a
+//! duplicate. The other verifiers refuse it `malformed`, and its verifier
+//! theirs.
 //!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
@@ -3711,9 +3714,9 @@ pub struct HintBook {
     /// The accepted `key_needed` hints, open and resolved.
     keys: BTreeMap<Identity, KeyHint>,
     keys_resolved: BTreeSet<KeyNeedKey>,
-    /// The accepted `astation_message` hints (one per message and device:
-    /// nothing resolves or replaces one).
-    astation_messages: BTreeMap<Identity, AstationMessageHint>,
+    /// The accepted `astation_message` hints, one per `hint_id` and device:
+    /// nothing resolves or replaces one.
+    astation_messages: BTreeMap<(TaskHintKey, String), AstationMessageHint>,
 }
 
 impl HintBook {
@@ -3916,15 +3919,17 @@ impl HintBook {
             .is_some_and(|latest| *latest > hint.created_at)
     }
 
-    /// Offers a verified `astation_message` hint: the same identity with
-    /// other bytes is [`Refusal::Duplicate`] (the first stays); a new one
-    /// must carry its sealed part ([`AstationMessageHint::check_sealed`]).
+    /// Offers a verified `astation_message` hint. The book holds one per
+    /// `hint_id` and device: the same bytes again are idempotent, any other
+    /// hint for that pair, one with another `created_at` included, is
+    /// [`Refusal::Duplicate`] (the first stays); a new one must carry its
+    /// sealed part ([`AstationMessageHint::check_sealed`]).
     pub fn offer_astation_message(
         &mut self,
         hint: AstationMessageHint,
     ) -> std::result::Result<Accepted, Refusal> {
-        let identity = hint.identity();
-        if let Some(stored) = self.astation_messages.get(&identity) {
+        let pair = (hint.key.clone(), hint.device_id.clone());
+        if let Some(stored) = self.astation_messages.get(&pair) {
             return if stored.object == hint.object {
                 Ok(Accepted::Idempotent)
             } else {
@@ -3932,7 +3937,7 @@ impl HintBook {
             };
         }
         hint.check_sealed()?;
-        self.astation_messages.insert(identity, hint);
+        self.astation_messages.insert(pair, hint);
         Ok(Accepted::Accepted)
     }
 
@@ -4522,9 +4527,9 @@ impl RelayLedger {
 
     /// An `astation_message` hint arrives: verified as the relay does
     /// ([`Verifier::Relay`]: the skew bound, as for an open), offered to the
-    /// book (identical bytes idempotent, other bytes under its identity
-    /// refused, a missing or mismatched sealed part refused) and scheduled
-    /// for its device as a task's hint is.
+    /// book (identical bytes idempotent, another hint for its `hint_id` and
+    /// device refused, a missing or mismatched sealed part refused) and
+    /// scheduled for its device as a task's hint is.
     fn receive_astation_message(
         &mut self,
         object: &SignedObject,

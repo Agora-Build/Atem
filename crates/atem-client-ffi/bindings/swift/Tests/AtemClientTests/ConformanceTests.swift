@@ -3286,7 +3286,7 @@ final class ConformanceTests: XCTestCase {
             try verifyAstationMessageHint(hintJson: js(h), log: logL(), nowMs: nowP, verifier: .client)
         }
         check("astation_message hints verify and open for their recipient only") {
-            try eq(messageHints.count, 3)
+            try eq(messageHints.count, 4)
             for (i, h) in messageHints.enumerated() {
                 let d = messageDetails[i]
                 let device = s(d["device_id"])
@@ -3334,12 +3334,19 @@ final class ConformanceTests: XCTestCase {
                 }
             }
             // Nothing dominates a message's hint: the same bytes again are
-            // idempotent.
-            for seq in a(push["astation_message_sequences"]).map(o) {
+            // idempotent, another hint for the same message and device a
+            // duplicate.
+            let sequences = a(push["astation_message_sequences"]).map(o)
+            try eq(sequences.count, 6)
+            for seq in sequences {
                 let book = PushHintBook()
                 var verdicts: [String] = []
                 for i in a(seq["hints"]) {
-                    verdicts.append(verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: nowP, verifier: .relay))))
+                    do {
+                        verdicts.append(verdict(try book.offerAstationMessage(hint: verifyAstationMessageHint(hintJson: js(messageHints[Int(u(i))]), log: logL(), nowMs: nowP, verifier: .relay))))
+                    } catch let e as AtemError {
+                        verdicts.append(codeOf(e).0)
+                    }
                 }
                 try eq(verdicts, a(seq["verdicts"]).map(s), s(seq["name"]))
             }
@@ -4155,8 +4162,9 @@ final class ConformanceTests: XCTestCase {
                 return status
             }
             for c in statuses {
-                let info = itemStatusInfo(status: try status(c["status"]))
-                let read: [String: Any] = ["status": info.name, "final": info.isFinal, "receipt": info.inReceipt, "message": info.message, "task": info.task]
+                let st = try status(c["status"])
+                let info = itemStatusInfo(status: st)
+                let read: [String: Any] = ["status": info.name, "finished_message": itemFinished(kind: .message, status: st), "finished_task": itemFinished(kind: .task, status: st), "receipt": info.inReceipt, "message": info.message, "task": info.task]
                 try eq(canon(read), canon(c), s(c["status"]))
             }
             for name in ["", "Sent", "done", "failed"] { try eq(itemStatusRead(name: name), nil as ItemStatus?, name) }
@@ -4170,7 +4178,7 @@ final class ConformanceTests: XCTestCase {
             // A text the table doesn't hold beside that status keeps its
             // text.
             let unknown = a(items["reasons_unknown"]).map(o)
-            try eq(unknown.count, 29)
+            try eq(unknown.count, 30)
             for c in unknown {
                 guard let reason = itemReasonRead(status: try status(c["status"]), text: s(c["text"])) else { throw Failure(description: "\(s(c["text"])): refused") }
                 try eq(Array(reason.text.utf8), Array(s(c["text"]).utf8))
@@ -4186,13 +4194,13 @@ final class ConformanceTests: XCTestCase {
         }
         check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
             let read = a(items["items"]).map(o)
-            try eq(read.count, 17)
+            try eq(read.count, 19)
             for c in read {
                 let item = o(c["result"])["item"]!
                 try eq(canon(try itemObject(try itemRead(itemJson: js(item)))), canon(item), s(c["name"]))
             }
             let refused = a(items["items_refused"]).map(o)
-            try eq(refused.count, 33)
+            try eq(refused.count, 40)
             for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemRead(itemJson: js(o(c["result"])["item"]!)) } }
             try throwsCode("not_strict_json") { _ = try itemRead(itemJson: "{\"n\":1,\"n\":2}") }
             // Of two statuses of one item on one host, the higher counter is
@@ -4201,10 +4209,10 @@ final class ConformanceTests: XCTestCase {
             try eq(itemReplaces(n: 1, heldN: 1), false)
             try eq(itemReplaces(n: 1, heldN: 2), false)
             let entries = a(items["entries"]).map(o)
-            try eq(entries.count, 10)
+            try eq(entries.count, 11)
             for c in entries { try eq(canon(entryObject(try activityEntryRead(entryJson: js(c["entry"]!)))), canon(c["entry"]!), s(c["name"])) }
             let entriesRefused = a(items["entries_refused"]).map(o)
-            try eq(entriesRefused.count, 31)
+            try eq(entriesRefused.count, 40)
             for c in entriesRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try activityEntryRead(entryJson: js(c["entry"]!)) } }
             let addresses = a(items["addresses"]).map(o)
             try eq(addresses.count, 15)
@@ -4223,7 +4231,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(try itemAddressParse(text: "Astation"), .astation, "the word in any case")
             let addressesRefused = a(items["addresses_refused"]).map(o)
-            try eq(addressesRefused.count, 20)
+            try eq(addressesRefused.count, 27)
             for c in addressesRefused { try refusedFor(s(c["why"]), s(c["text"])) { _ = try itemAddressParse(text: s(c["text"])) } }
             try refusedFor("host", "a repo part with no host part") { _ = try itemAddressFormat(project: "atem", host: nil, repo: "atem", session: nil) }
             try refusedFor("project", "the word is no project") { _ = try itemAddressFormat(project: "astation", host: nil, repo: nil, session: nil) }
@@ -4236,14 +4244,14 @@ final class ConformanceTests: XCTestCase {
             // The refused targets the builders' arguments can express, each
             // with its reason; the others can't be asked of a builder at all.
             let targetsRefused = a(items["targets_refused"]).map(o)
-            try eq(targetsRefused.count, 16)
+            try eq(targetsRefused.count, 22)
             var built: [String] = []
             for c in targetsRefused {
                 guard let build = targetBuilder(c["target"]) else { continue }
                 try refusedFor(s(c["why"]), s(c["name"])) { _ = try build() }
                 built.append(s(c["name"]))
             }
-            try eq(built.count, 7, "the refused targets a builder is asked for: \(built)")
+            try eq(built.count, 10, "the refused targets a builder is asked for: \(built)")
         }
         check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
             func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
@@ -4252,15 +4260,15 @@ final class ConformanceTests: XCTestCase {
             try eq(asked.count, 5)
             for c in asked {
                 let message = js(c["message"]!)
-                try eq(itemRequestValid(messageJson: message), true, s(c["name"]))
+                try itemRequestCheck(messageJson: message)
                 try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, "\(s(c["name"])): its feature")
                 try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
             }
             let askedRefused = a(items["requests_refused"]).map(o)
-            try eq(askedRefused.count, 16)
+            try eq(askedRefused.count, 18)
             for c in askedRefused {
                 let message = js(c["message"]!)
-                try eq(itemRequestValid(messageJson: message), false, s(c["name"]))
+                try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
                 try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
             }
             let gates = a(items["gates"]).map(o)
@@ -4269,8 +4277,8 @@ final class ConformanceTests: XCTestCase {
                 guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) }) else { throw Failure(description: "\(s(g["request"])): no request") }
                 try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
             }
-            try eq(itemRequestValid(messageJson: "not json"), false)
-            try eq(itemRequestValid(messageJson: js(dataOf(asked[0]))), false, "a request's data alone")
+            try throwsCode("not_strict_json") { try itemRequestCheck(messageJson: "not json") }
+            try refusedFor("not a session message", "a request's data alone") { try itemRequestCheck(messageJson: js(dataOf(asked[0]))) }
             // A result as the Family event carries it: the whole session
             // message.
             let results = a(items["results"]).map(o)

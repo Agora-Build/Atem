@@ -107,7 +107,7 @@ struct VecHint {
     label: &'static str,
 }
 
-fn vec_hints(now: u64) -> [VecHint; 3] {
+fn vec_hints(now: u64) -> [VecHint; 4] {
     let asked = plain(
         MESSAGE_ID,
         Some(SESSION),
@@ -125,7 +125,7 @@ fn vec_hints(now: u64) -> [VecHint; 3] {
             hint_id: HINT_ID,
             device: "dev-phone",
             created_at: now - 1_000,
-            plain: asked,
+            plain: asked.clone(),
             label: "astation-M-phone",
         },
         VecHint {
@@ -134,6 +134,15 @@ fn vec_hints(now: u64) -> [VecHint; 3] {
             created_at: now,
             plain: plain(OTHER_MESSAGE, None, &text_at_the_bound()),
             label: "astation-O-phone",
+        },
+        // The first hint's `hint_id` and device with another `created_at`:
+        // well formed alone, a duplicate where the first is held.
+        VecHint {
+            hint_id: HINT_ID,
+            device: "dev-mac",
+            created_at: now - 500,
+            plain: asked,
+            label: "astation-M-mac-later",
         },
     ]
 }
@@ -495,10 +504,11 @@ fn invalid_acks(ack: &Value) -> Vec<(&'static str, Value)> {
 
 // ------------------------------------------------------------- the book
 
-/// The book: identical bytes idempotent, other bytes under an identity a
-/// duplicate (the first stays), a missing or swapped sealed part refused;
-/// each recipient's hint and each message apart, and apart from a task
-/// hint under the same `hint_id`.
+/// The book: identical bytes idempotent, any other hint for a `hint_id` and
+/// device a duplicate, one with another `created_at` included (the first
+/// stays), a missing or swapped sealed part refused; each recipient's hint
+/// and each message apart, and apart from a task hint under the same
+/// `hint_id`.
 #[test]
 fn the_book() {
     let v = Vectors::load();
@@ -542,6 +552,25 @@ fn the_book() {
         Err(PushRefusal::Duplicate)
     );
     assert_eq!(b.stored_astation_message(&again), None, "the first stays");
+    // The same `hint_id` and device with another `created_at`: a duplicate,
+    // not a new hint, whichever of the two came first.
+    assert_ne!(h(3).identity(), h(0).identity());
+    assert_eq!(b.offer_astation_message(h(3)), Err(PushRefusal::Duplicate));
+    assert_eq!(b.stored_astation_message(h(3).object()), None);
+    let mut later_first = HintBook::new();
+    assert_eq!(
+        later_first.offer_astation_message(h(3)),
+        Ok(Accepted::Accepted)
+    );
+    assert_eq!(
+        later_first.offer_astation_message(h(0)),
+        Err(PushRefusal::Duplicate)
+    );
+    assert_eq!(
+        later_first.offer_astation_message(h(1)),
+        Ok(Accepted::Accepted),
+        "the other recipient's is its own"
+    );
     // A sealed part that isn't the one sealed_hash names.
     let mut swapped = build(&book, &log, &hints[0]).to_json();
     swapped["ct"] = build(&book, &log, &hints[1]).to_json()["ct"].clone();
@@ -650,6 +679,19 @@ fn the_relay_ledger() {
     let (verdict, identity) = ledger.receive_hint(&again, &log, t0 + 1_000);
     assert_eq!(verdict, Verdict::Refused(PushRefusal::Duplicate));
     assert!(identity.is_some());
+    // And one for the same `hint_id` and device with another `created_at`:
+    // refused, acknowledged by its own identity.
+    let later = build(&book, &log, &hints[3]);
+    let (verdict, identity) = ledger.receive_hint(&later, &log, t0 + 1_000);
+    assert_eq!(verdict, Verdict::Refused(PushRefusal::Duplicate));
+    assert_eq!(
+        identity,
+        Some(Identity::AstationMessage {
+            key: key(&log, HINT_ID),
+            created_at: hints[3].created_at,
+            device_id: "dev-mac".into()
+        })
+    );
     // The relay's skew bound at first receipt, its identity acknowledged.
     let (verdict, identity) = RelayLedger::new().receive_hint(&mac, &log, t0 + 120_001);
     assert_eq!(verdict, Verdict::Refused(PushRefusal::Skew));
@@ -775,7 +817,7 @@ fn verdict_of(
     }
 }
 
-const NOTE: &str = "Hints of kind astation_message (designs/messages-and-tasks.md §4.3): an agent's message to the people in Astation, one hint to each native member holding `manage` at the host's committed head. Built and carried as a task_status hint is: the body's type is atem-push-hint and its label atem-push-hint-v1, the same twelve fields with kind astation_message and a fresh `hint_id` (a UUID v4 the host draws, never the message's id). The message's id, the sending session's id (absent when no session sent it) and the start of its text (at most 256 bytes under the task hint detail's rules: no control or format character, empty allowed) are only in the sealed part, jcs of {from_session?, message_id, text}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"astation_message\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields: a task hint's with this kind). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one message's hints to the managers dev-mac and dev-phone (here under one hint_id; the core takes any); entry 2 is another message's, sent from the owner's terminal (no from_session), its text at the bound. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): astation_message_acks are the push_ack entries, exactly those with kind (8 fields, as a task hint's). No hint follows a message's first, so nothing dominates one: the same bytes again are idempotent, other bytes under an identity a duplicate. Notifications collapse on the hint_id. Each astation_message_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries astation_message[0]'s sealed envelope unless the case is about the seal. Each astation_message_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). astation_message_sequences: the relay's verdicts as the hints come. astation_message_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). astation_message_invalid_acks: ack entries of the kind that don't read.";
+const NOTE: &str = "Hints of kind astation_message (designs/messages-and-tasks.md §4.3): an agent's message to the people in Astation, one hint to each native member holding `manage` at the host's committed head. Built and carried as a task_status hint is: the body's type is atem-push-hint and its label atem-push-hint-v1, the same twelve fields with kind astation_message and one fresh `hint_id` for the message, the same in every recipient's hint (a UUID v4 the host draws, never the message's id). The message's id, the sending session's id (absent when no session sent it) and the start of its text (at most 256 bytes under the task hint detail's rules: no control or format character, empty allowed) are only in the sealed part, jcs of {from_session?, message_id, text}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"astation_message\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields: a task hint's with this kind). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one message's hints to the managers dev-mac and dev-phone, under the message's one hint_id; entry 2 is another message's, sent from the owner's terminal (no from_session), its text at the bound; entry 3 is entry 0's hint_id and device with another created_at, well formed alone. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): astation_message_acks are the push_ack entries, exactly those with kind (8 fields, as a task hint's). No hint follows a message's first, so nothing dominates one, and a book holds one hint per (hint_id, device_id): the same bytes again are idempotent, any other hint for that pair a duplicate, one with another created_at included (the first stays). Notifications collapse on the hint_id. Each astation_message_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries astation_message[0]'s sealed envelope unless the case is about the seal. Each astation_message_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). astation_message_sequences: the relay's verdicts as the hints come (a refusal by its code). astation_message_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). astation_message_invalid_acks: ack entries of the kind that don't read.";
 
 /// The `astation_message` entries of `r9-vectors-push-hint` (kept apart
 /// from the file's other fields, whose bytes never move): every value from
@@ -1201,12 +1243,15 @@ fn vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         }));
     }
 
-    // The relay's verdicts as the hints come: nothing dominates.
+    // The relay's verdicts as the hints come: nothing dominates, and a
+    // `hint_id` and device have one hint.
     let sequences = json!([
         {"name": "both_recipients", "hints": [0, 1], "verdicts": ["accepted", "accepted"]},
         {"name": "either_order", "hints": [1, 0], "verdicts": ["accepted", "accepted"]},
         {"name": "the_same_bytes_again", "hints": [0, 0, 1, 1], "verdicts": ["accepted", "idempotent", "accepted", "idempotent"]},
         {"name": "another_message_apart", "hints": [2, 1, 0, 2], "verdicts": ["accepted", "accepted", "accepted", "idempotent"]},
+        {"name": "another_created_at_for_the_pair", "hints": [0, 3, 1, 0], "verdicts": ["accepted", "duplicate", "accepted", "idempotent"]},
+        {"name": "the_later_one_first", "hints": [3, 0, 3], "verdicts": ["accepted", "duplicate", "idempotent"]},
     ]);
 
     // Each kind's verifier refuses the others' hints.

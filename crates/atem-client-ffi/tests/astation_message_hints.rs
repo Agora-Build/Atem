@@ -164,7 +164,7 @@ fn every_astation_message_hint_verifies_and_opens_for_its_recipient_only() {
     let hints = f["astation_message"].as_array().unwrap();
     let details = f["astation_message_details"].as_array().unwrap();
     let acks = f["astation_message_acks"].as_array().unwrap();
-    assert_eq!((hints.len(), details.len(), acks.len()), (3, 3, 3));
+    assert_eq!((hints.len(), details.len(), acks.len()), (4, 4, 4));
     let mut entries = Vec::new();
     for ((h, d), ack) in hints.iter().zip(details).zip(acks) {
         let text = h.to_string();
@@ -323,7 +323,8 @@ fn every_refused_astation_message_hint_gives_its_code() {
 }
 
 /// The book's verdicts as each sequence's hints come: nothing dominates a
-/// message's hint, the same bytes again are idempotent.
+/// message's hint, the same bytes again are idempotent, and another hint
+/// for the same message and device is a duplicate.
 #[test]
 fn every_sequence_gives_its_verdicts() {
     let f = file();
@@ -331,10 +332,10 @@ fn every_sequence_gives_its_verdicts() {
     let now = u(&f["verifier_now"]);
     let hints = f["astation_message"].as_array().unwrap();
     let sequences = f["astation_message_sequences"].as_array().unwrap();
-    assert_eq!(sequences.len(), 4);
+    assert_eq!(sequences.len(), 6);
     for seq in sequences {
         let book = PushHintBook::new();
-        let verdicts: Vec<&str> = seq["hints"]
+        let verdicts: Vec<String> = seq["hints"]
             .as_array()
             .unwrap()
             .iter()
@@ -346,7 +347,10 @@ fn every_sequence_gives_its_verdicts() {
                     PushVerifier::Relay,
                 )
                 .unwrap();
-                offer_code(book.offer_astation_message(hint).unwrap())
+                match book.offer_astation_message(hint) {
+                    Err(e) => code(e),
+                    Ok(offer) => offer_code(offer).into(),
+                }
             })
             .collect();
         assert_eq!(json!(verdicts), seq["verdicts"], "{}", seq["name"]);

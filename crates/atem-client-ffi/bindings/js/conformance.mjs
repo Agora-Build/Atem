@@ -2334,7 +2334,7 @@ check("task_status hints: refusals, a later hint dominating, refused facts and a
 // message to the people in Astation, one hint to each member device holding
 // manage; its own verifier and object, as an unlock's and a key need's.
 check("astation_message hints verify and open for their recipient only", () => {
-  eq(push.astation_message.length, 3);
+  eq(push.astation_message.length, 4);
   push.astation_message.forEach((h, i) => {
     const d = push.astation_message_details[i];
     const hint = m.verifyAstationMessageHint(str(h), logL(), NOWP, "client");
@@ -2373,10 +2373,19 @@ check("astation_message hints: refusals, sequences, refused facts, the other kin
       eq(got, c[field], `${c.name} (${field})`);
     }
   }
-  // Nothing dominates a message's hint: the same bytes again are idempotent.
+  // Nothing dominates a message's hint: the same bytes again are
+  // idempotent, another hint for the same message and device a duplicate.
+  eq(push.astation_message_sequences.length, 6);
   for (const seq of push.astation_message_sequences) {
     const book = new m.PushHintBook();
-    eq(seq.hints.map((i) => book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), NOWP, "relay"))), seq.verdicts, seq.name);
+    const verdicts = seq.hints.map((i) => {
+      try {
+        return book.offerAstationMessage(m.verifyAstationMessageHint(str(hints[i]), logL(), NOWP, "relay"));
+      } catch (e) {
+        return e.code;
+      }
+    });
+    eq(verdicts, seq.verdicts, seq.name);
   }
   // Well signed and well sealed, but sealed facts the recipient refuses:
   // verified and kept, refused at open.
@@ -2995,10 +3004,11 @@ check("items: every status and reason reads as the vectors say (§5, §6)", () =
     const status = m.itemStatusRead(c.status);
     eq(status, c.status);
     const info = m.itemStatusInfo(status);
-    same({ status: info.name, final: info.isFinal, receipt: info.inReceipt, message: info.message, task: info.task }, c, c.status);
+    same({ status: info.name, finished_message: m.itemFinished("message", status), finished_task: m.itemFinished("task", status), receipt: info.inReceipt, message: info.message, task: info.task }, c, c.status);
   }
   for (const name of ["", "Sent", "done", "failed"]) eq(m.itemStatusRead(name) ?? null, null, name);
   throwsCode(() => m.itemStatusInfo("done"), "malformed");
+  throwsCode(() => m.itemFinished("note", "completed"), "malformed");
   eq(items.reasons.length, 28);
   for (const c of items.reasons) {
     const reason = m.itemReasonRead(c.status, c.text);
@@ -3006,7 +3016,7 @@ check("items: every status and reason reads as the vectors say (§5, §6)", () =
     same(reasonObject(reason), c.reason, c.text);
   }
   // A text the table doesn't hold beside that status keeps its text.
-  eq(items.reasons_unknown.length, 29);
+  eq(items.reasons_unknown.length, 30);
   for (const c of items.reasons_unknown) {
     const reason = m.itemReasonRead(c.status, c.text);
     eq(reason.text, c.text);
@@ -3018,18 +3028,18 @@ check("items: every status and reason reads as the vectors say (§5, §6)", () =
   }
 });
 check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)", () => {
-  eq(items.items.length, 17);
+  eq(items.items.length, 19);
   for (const c of items.items) same(itemObject(m.itemRead(str(c.result.item))), c.result.item, c.name);
-  eq(items.items_refused.length, 33);
+  eq(items.items_refused.length, 40);
   for (const c of items.items_refused) refusedFor(() => m.itemRead(str(c.result.item)), c.why, c.name);
   throwsCode(() => m.itemRead('{"n":1,"n":2}'), "not_strict_json");
   // Of two statuses of one item on one host, the higher counter is kept.
   eq(m.itemReplaces(2, 1), true);
   eq(m.itemReplaces(1, 1), false);
   eq(m.itemReplaces(1, 2), false);
-  eq(items.entries.length, 10);
+  eq(items.entries.length, 11);
   for (const c of items.entries) same(entryObject(m.activityEntryRead(str(c.entry))), c.entry, c.name);
-  eq(items.entries_refused.length, 31);
+  eq(items.entries_refused.length, 40);
   for (const c of items.entries_refused) refusedFor(() => m.activityEntryRead(str(c.entry)), c.why, c.name);
   eq(items.addresses.length, 15);
   for (const c of items.addresses) {
@@ -3043,7 +3053,7 @@ check("items: items, entries and addresses read as the vectors say; targets are 
     eq(m.itemAddressFormat(c.project, c.host, c.repo, c.session), c.text, `${c.text}: formatted`);
   }
   eq(m.itemAddressParse("Astation"), { type: "astation" }, "the word in any case");
-  eq(items.addresses_refused.length, 20);
+  eq(items.addresses_refused.length, 27);
   for (const c of items.addresses_refused) refusedFor(() => m.itemAddressParse(c.text), c.why, c.text);
   refusedFor(() => m.itemAddressFormat("atem", undefined, "atem", undefined), "host", "a repo part with no host part");
   refusedFor(() => m.itemAddressFormat("astation", undefined, undefined, undefined), "project", "the word is no project");
@@ -3051,7 +3061,7 @@ check("items: items, entries and addresses read as the vectors say; targets are 
   for (const c of items.targets) eq(targetBuilder(c.target)(), m.canonicalJson(str(c.target)), c.name);
   // The refused targets the builders' arguments can express, each with its
   // reason; the others can't be asked of a builder at all.
-  eq(items.targets_refused.length, 16);
+  eq(items.targets_refused.length, 22);
   const built = [];
   for (const c of items.targets_refused) {
     const build = targetBuilder(c.target);
@@ -3059,19 +3069,19 @@ check("items: items, entries and addresses read as the vectors say; targets are 
     refusedFor(build, c.why, c.name);
     built.push(c.name);
   }
-  eq(built.length, 7, `the refused targets a builder is asked for: ${built}`);
+  eq(built.length, 10, `the refused targets a builder is asked for: ${built}`);
 });
 check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)", () => {
   const session = (data) => str({ type: "session", data });
   eq(items.requests.length, 5);
   for (const c of items.requests) {
-    eq(m.itemRequestValid(str(c.message)), true, c.name);
+    m.itemRequestCheck(str(c.message));
     eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, `${c.name}: its feature`);
     eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
   }
-  eq(items.requests_refused.length, 16);
+  eq(items.requests_refused.length, 18);
   for (const c of items.requests_refused) {
-    eq(m.itemRequestValid(str(c.message)), false, c.name);
+    refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
     eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
   }
   eq(items.gates.length, 7);
@@ -3079,8 +3089,8 @@ check("items: work_resume, work_done and activity_list, their results and activi
     const request = items.requests.find((c) => c.message.data.op === g.request);
     eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
   }
-  eq(m.itemRequestValid("not json"), false);
-  eq(m.itemRequestValid(str(items.requests[0].message.data)), false, "a request's data alone");
+  throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
+  refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
   // A result as the Family event carries it: the whole session message.
   eq(items.results.length, 6);
   for (const c of items.results) {

@@ -4,6 +4,7 @@
 //! the device list is the sender's.
 
 use crate::membership::entry::id_ok;
+use crate::session::framing::{is_format, is_white_space};
 use crate::session::wire::is_session_id;
 
 /// A project's address (designs/projects.md §2): at most 32 bytes.
@@ -32,9 +33,15 @@ pub fn project_address_ok(address: &str) -> bool {
 
 /// An address's repo part, also a target's `repo`: 1 to 256 bytes, split at
 /// `/` into parts none of which is empty (a full repo key keeps its own
-/// `/`).
+/// `/`), with no control or format character (Cc, Cf) and no White_Space
+/// (Unicode 18.0.0, the framing's data), as a repo key holds none
+/// (designs/projects.md §3).
 pub fn repo_part_ok(repo: &str) -> bool {
-    (1..=MAX_REPO_PART_BYTES).contains(&repo.len()) && repo.split('/').all(|part| !part.is_empty())
+    (1..=MAX_REPO_PART_BYTES).contains(&repo.len())
+        && repo.split('/').all(|part| !part.is_empty())
+        && !repo
+            .chars()
+            .any(|c| c.is_control() || is_format(c) || is_white_space(c))
 }
 
 /// Where an item goes, as its sender wrote it.

@@ -28,17 +28,17 @@ fn s(text: &str) -> String {
 
 // ------------------------------------------------- kinds and statuses
 
-/// §5's table: the wire names in order, which are final, which a receipt
-/// carries, and which a message can have.
-const STATUSES: [(Status, &str, bool, bool, bool); 8] = [
-    (Status::Sent, "sent", false, false, true),
-    (Status::Relayed, "relayed", false, false, true),
-    (Status::Delivered, "delivered", false, true, true),
-    (Status::Consumed, "consumed", false, true, true),
-    (Status::Working, "working", false, true, false),
-    (Status::Paused, "paused", false, true, false),
-    (Status::Completed, "completed", true, true, false),
-    (Status::Cancelled, "cancelled", true, true, true),
+/// §5's table: the wire names in order, whether a message and a task with
+/// it are finished, which a receipt carries, and which a message can have.
+const STATUSES: [(Status, &str, (bool, bool), bool, bool); 8] = [
+    (Status::Sent, "sent", (false, false), false, true),
+    (Status::Relayed, "relayed", (false, false), false, true),
+    (Status::Delivered, "delivered", (false, false), true, true),
+    (Status::Consumed, "consumed", (true, false), true, true),
+    (Status::Working, "working", (false, false), true, false),
+    (Status::Paused, "paused", (false, false), true, false),
+    (Status::Completed, "completed", (true, true), true, false),
+    (Status::Cancelled, "cancelled", (true, true), true, true),
 ];
 
 #[test]
@@ -50,11 +50,15 @@ fn the_kinds_and_statuses() {
     }
     assert_eq!(Kind::parse("Task"), None);
     assert_eq!(Status::ALL.len(), STATUSES.len());
-    for (i, (status, name, is_final, receipt, message)) in STATUSES.into_iter().enumerate() {
+    for (i, (status, name, finished, receipt, message)) in STATUSES.into_iter().enumerate() {
         assert_eq!(Status::ALL[i], status);
         assert_eq!(status.as_str(), name);
         assert_eq!(Status::parse(name), Some(status));
-        assert_eq!(status.is_final(), is_final, "{name}");
+        assert_eq!(
+            (status.finished(Kind::Message), status.finished(Kind::Task)),
+            finished,
+            "{name}"
+        );
         assert_eq!(status.in_receipt(), receipt, "{name}");
         assert_eq!(status.of(Kind::Message), message, "{name}");
         assert!(status.of(Kind::Task), "{name}");
@@ -70,7 +74,8 @@ fn statuses() -> Value {
         .map(|s| {
             json!({
                 "status": s.as_str(),
-                "final": s.is_final(),
+                "finished_message": s.finished(Kind::Message),
+                "finished_task": s.finished(Kind::Task),
                 "receipt": s.in_receipt(),
                 "message": s.of(Kind::Message),
                 "task": s.of(Kind::Task),
@@ -132,10 +137,8 @@ fn varying() -> Vec<(Status, String, Reason)> {
     vec![
         (
             Status::Relayed,
-            s("host.b:1-x is offline"),
-            Reason::HostOffline {
-                host: s("host.b:1-x"),
-            },
+            s("h is offline"),
+            Reason::HostOffline { host: s("h") },
         ),
         (
             Status::Relayed,
@@ -185,6 +188,8 @@ fn unknown() -> Vec<(Status, String)> {
         (Status::Cancelled, s("by  sender")),
         // A varying part outside its rule.
         (Status::Relayed, s("host b is offline")),
+        // Within the device list's id rule, outside the host id rule.
+        (Status::Relayed, s("host.b:1-x is offline")),
         (Status::Relayed, s(" is offline")),
         (Status::Relayed, format!("{} is offline", "h".repeat(129))),
         (Status::Delivered, s("taken by 2 of 2 agents")),
@@ -329,6 +334,7 @@ fn a_text_outside_the_table_is_an_unknown_reason() {
         Reason::TakenBy { k: 2, n: 2 },
         Reason::TakenBy { k: 0, n: 33 },
         Reason::HostOffline { host: s("host b") },
+        Reason::HostOffline { host: s("host.b") },
         Reason::HostOffline { host: s("") },
         Reason::SeveralAgentsMatch {
             sessions: vec![s(SES_A)],
@@ -490,6 +496,26 @@ fn items() -> Vec<(&'static str, Item)> {
                 .unwrap(),
         ),
         (
+            "a message to astation with text and no context, read",
+            message(Status::Consumed, None, 1)
+                .with_content(Content {
+                    text: s("The build is green."),
+                    context: vec![],
+                    from_session: Some(s(SES_A)),
+                })
+                .unwrap(),
+        ),
+        (
+            "a message to astation with a context snapshot and no text, read",
+            message(Status::Consumed, None, 1)
+                .with_content(Content {
+                    text: s(""),
+                    context: vec![snapshot("mem_release", "Tag only after the smoke test.")],
+                    from_session: Some(s(SES_A)),
+                })
+                .unwrap(),
+        ),
+        (
             "the largest counter and time",
             Item::new(
                 TASK,
@@ -532,6 +558,10 @@ fn items_refused() -> Vec<(&'static str, Value, &'static str)> {
         o
     };
     let nine: Vec<ContextSnapshot> = (0..9).map(|i| snapshot(&format!("mem_{i}"), "x")).collect();
+    let result = ContextSnapshot {
+        kind: ContextKind::Result,
+        ..snapshot("mem_1", "x")
+    };
     vec![
         ("not an object", json!([base()]), "not an object"),
         ("no n", without("n"), "members"),
@@ -609,6 +639,7 @@ fn items_refused() -> Vec<(&'static str, Value, &'static str)> {
             "id",
         ),
         ("no such kind", with("kind", json!("note")), "kind"),
+        ("an at that is text", with("at", json!("now")), "at"),
         (
             "text with no context",
             read(json!({"text": "hello"})),
@@ -660,6 +691,36 @@ fn items_refused() -> Vec<(&'static str, Value, &'static str)> {
         (
             "a text with a control character",
             read(json!({"text": "hel\u{7}lo", "context": []})),
+            "content",
+        ),
+        (
+            "a text that is no text",
+            read(json!({"text": 7, "context": []})),
+            "text",
+        ),
+        (
+            "a from_session that is no text",
+            read(json!({"text": "hello", "context": [], "from_session": 7})),
+            "from_session",
+        ),
+        (
+            "a text over 16 KiB",
+            read(json!({"text": "x".repeat(16 * 1024 + 1), "context": []})),
+            "content",
+        ),
+        (
+            "a context snapshot of kind result",
+            read(json!({"text": "hello", "context": [result]})),
+            "content",
+        ),
+        (
+            "no text and no context snapshot",
+            read(json!({"text": "", "context": []})),
+            "content",
+        ),
+        (
+            "a blank text and no context snapshot",
+            read(json!({"text": " \n\t", "context": []})),
             "content",
         ),
     ]
@@ -731,7 +792,13 @@ fn an_item_reads_as_it_was_built() {
     let message = Item::new(MESSAGE, Kind::Message, Status::Consumed, None, 1, AT).unwrap();
     let mut large = content(None);
     large.text = "x".repeat(16 * 1024 + 1);
-    assert_eq!(message.with_content(large), Err("content"));
+    assert_eq!(message.clone().with_content(large), Err("content"));
+    // A message has text that isn't blank, or a context snapshot.
+    let mut blank = content(None);
+    blank.text = s("\u{a0} ");
+    assert!(message.clone().with_content(blank.clone()).is_ok());
+    blank.context.clear();
+    assert_eq!(message.with_content(blank), Err("content"));
     // The higher counter is the one a reader keeps.
     assert!(replaces(2, 1));
     assert!(!replaces(1, 1));
@@ -816,6 +883,22 @@ fn receipts_refused() -> Vec<(&'static str, String, &'static str)> {
     bad_digest.digest = s("abc");
     let mut publishing = answer("done");
     publishing.state = ReplyState::Publishing;
+    // Replies that are valid as `reply_query` returns them, and no answer.
+    let unsubmitted = |state| ResultReply {
+        state,
+        submitted_at: None,
+        ..answer("done")
+    };
+    let dropped = ResultReply {
+        text: s(""),
+        dropped: true,
+        ..answer("done")
+    };
+    assert!(
+        unsubmitted(ReplyState::Publishing).valid()
+            && unsubmitted(ReplyState::Refused).valid()
+            && dropped.valid()
+    );
     vec![
         (
             "members in another order",
@@ -893,7 +976,49 @@ fn receipts_refused() -> Vec<(&'static str, String, &'static str)> {
             },
             "answer",
         ),
+        (
+            "an answer still publishing",
+            done(unsubmitted(ReplyState::Publishing)),
+            "answer",
+        ),
+        (
+            "an answer the host refused",
+            done(unsubmitted(ReplyState::Refused)),
+            "answer",
+        ),
+        ("an answer the host dropped", done(dropped), "answer"),
+        ("an at that is text", with("at", json!("now")), "at"),
+        (
+            "cancelled with no reason",
+            with("status", json!("cancelled")),
+            "reason",
+        ),
+        (
+            "a plaintext one byte over the bound",
+            over_the_bound(),
+            "not strict JSON",
+        ),
     ]
+}
+
+/// A receipt, canonical and within every rule but its size: one byte over a
+/// host-to-host plaintext's bound.
+fn over_the_bound() -> String {
+    let plain = |bytes: usize| {
+        let mut large = answer("done");
+        large.context = vec![
+            snapshot("mem_0", &"x".repeat(127 * 1024)),
+            snapshot("mem_1", &"x".repeat(bytes)),
+        ];
+        assert!(large.valid());
+        atem_client::canonical::jcs(&json!({
+            "kind": "receipt", "id": TASK, "status": "completed", "at": AT, "n": 2, "answer": large,
+        }))
+        .unwrap()
+    };
+    let plain = plain(MAX_RECEIPT_BYTES + 2 - plain(1).len());
+    assert_eq!(plain.len(), MAX_RECEIPT_BYTES + 1);
+    plain
 }
 
 #[test]
@@ -1045,6 +1170,18 @@ fn addresses_refused() -> Vec<(String, &'static str)> {
         (format!("atem/Genie/atem//{SES_A}"), "repo"),
         (format!("atem/Genie/{}", "r".repeat(257)), "repo"),
         (format!("atem/Genie/{}/{SES_A}", "r".repeat(257)), "repo"),
+        // A repo part holds no control or format character and no white
+        // space.
+        (s("atem/Genie/my repo"), "repo"),
+        (s("atem/Genie/at\u{7}em"), "repo"),
+        (s("atem/Genie/atem\u{85}"), "repo"),
+        (s("atem/Genie/at\u{200b}em"), "repo"),
+        (s("atem/Genie/\u{202e}atem"), "repo"),
+        (s("atem/Genie/at\u{3000}em"), "repo"),
+        (
+            format!("atem/Genie/github.com/agora build/atem/{SES_A}"),
+            "repo",
+        ),
         ("x".repeat(MAX_ADDRESS_BYTES + 1), "too long"),
     ]
 }
@@ -1089,6 +1226,7 @@ fn an_address_splits_by_the_rule() {
     assert_eq!(new("atem", Some("a/b"), None, None), Err("host"));
     assert!(project_address_ok("a") && !project_address_ok("AStation") && !project_address_ok(""));
     assert!(repo_part_ok(REPO_KEY) && !repo_part_ok("") && !repo_part_ok("/atem"));
+    assert!(repo_part_ok("atém") && !repo_part_ok("at em") && !repo_part_ok("atem\n"));
 }
 
 // ------------------------------------------------------------ targets
@@ -1221,6 +1359,36 @@ fn targets_refused() -> Vec<(&'static str, Value, &'static str)> {
             "a session that is no session id",
             with(project(), "session", json!("atem")),
             "session",
+        ),
+        (
+            "a repo with a space",
+            with(project(), "repo", json!("my repo")),
+            "repo",
+        ),
+        (
+            "a repo with a control character",
+            with(project(), "repo", json!("at\u{7}em")),
+            "repo",
+        ),
+        (
+            "a repo with a format character",
+            with(project(), "repo", json!("at\u{200b}em")),
+            "repo",
+        ),
+        (
+            "an account_id that is no text",
+            with(project(), "account_id", json!(7)),
+            "account_id",
+        ),
+        (
+            "an atem_device_id that is no text",
+            with(direct(), "atem_device_id", json!(["host-a"])),
+            "atem_device_id",
+        ),
+        (
+            "a host_trust_gen that is text",
+            with(project(), "host_trust_gen", json!("1")),
+            "host_trust_gen",
         ),
     ]
 }
@@ -1376,8 +1544,9 @@ fn requests() -> Vec<(&'static str, Request)> {
     ]
 }
 
-/// Messages whose `data` no reader takes as one of the three requests.
-fn requests_refused() -> Vec<(&'static str, Value)> {
+/// Messages whose `data` no reader takes as one of the three requests, each
+/// with why.
+fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
     let resume = || resume().to_json()["data"].clone();
     let list = || list(Some(PROJECT), 41).to_json()["data"].clone();
     let mut no_gen = resume();
@@ -1389,42 +1558,76 @@ fn requests_refused() -> Vec<(&'static str, Value)> {
         (
             "a decision without its request_id",
             unset(resume(), "request_id"),
+            "members",
         ),
         (
             "a null request_id",
             set(resume(), "request_id", Value::Null),
+            "members",
         ),
         (
             "a request_id that is no UUID v4",
             set(resume(), "request_id", json!("decision-1")),
+            "request_id",
         ),
         (
             "a task_id that is a UUID v5",
             set(resume(), "task_id", json!(result_id(TASK))),
+            "task_id",
         ),
         (
             "a member a decision doesn't have",
             set(resume(), "detail", json!("try again")),
+            "members",
         ),
-        ("v 2", set(resume(), "v", json!(2))),
-        ("an id that is no UUID v4", set(resume(), "id", json!("1"))),
-        ("a host triple without its generation", no_gen),
+        ("v 2", set(resume(), "v", json!(2)), "v"),
+        (
+            "an id that is no UUID v4",
+            set(resume(), "id", json!("1")),
+            "id",
+        ),
+        ("a host triple without its generation", no_gen, "host"),
         (
             "an op that is none of the three",
             set(resume(), "op", json!("work_retry")),
+            "op",
         ),
-        ("a list without its cursor", unset(list(), "after")),
-        ("a null project_id", set(list(), "project_id", Value::Null)),
+        ("no op", unset(resume(), "op"), "op"),
+        ("not an object", json!([resume()]), "not an object"),
+        (
+            "a list without its cursor",
+            unset(list(), "after"),
+            "members",
+        ),
+        (
+            "a null project_id",
+            set(list(), "project_id", Value::Null),
+            "members",
+        ),
         (
             "a project_id that is no UUID v4",
             set(list(), "project_id", json!("atem")),
+            "project_id",
         ),
-        ("a negative cursor", set(list(), "after", json!(-1))),
-        ("a cursor as text", set(list(), "after", json!("41"))),
-        ("a list with a limit", set(list(), "limit", json!(64))),
+        (
+            "a negative cursor",
+            set(list(), "after", json!(-1)),
+            "after",
+        ),
+        (
+            "a cursor as text",
+            set(list(), "after", json!("41")),
+            "after",
+        ),
+        (
+            "a list with a limit",
+            set(list(), "limit", json!(64)),
+            "members",
+        ),
         (
             "a list with a request_id",
             set(list(), "request_id", json!(DECISION)),
+            "members",
         ),
     ]
 }
@@ -1443,24 +1646,40 @@ fn the_three_requests_read_as_they_were_built() {
         assert_eq!(request.id(), MSG);
         assert_eq!(request.host(), &host_triple());
     }
-    for (name, data) in requests_refused() {
-        assert_eq!(Request::from_data(&data), Err("invalid_request"), "{name}");
+    for (name, data, why) in requests_refused() {
+        assert_eq!(Request::from_data(&data), Err(why), "{name}");
     }
     // What a builder can hold and no reader takes isn't valid.
-    for request in [
-        Request::work_resume("1", &host_triple(), TASK, DECISION),
-        Request::work_resume(MSG, &host_triple(), "task", DECISION),
-        Request::work_done(MSG, &host_triple(), TASK, "again"),
-        Request::work_done(MSG, &host_triple(), &result_id(TASK), DECISION),
-        list(Some("atem"), 0),
-        list(None, 1 << 53),
+    for (request, why) in [
+        (
+            Request::work_resume("1", &host_triple(), TASK, DECISION),
+            "id",
+        ),
+        (
+            Request::work_resume(MSG, &host_triple(), "task", DECISION),
+            "task_id",
+        ),
+        (
+            Request::work_done(MSG, &host_triple(), TASK, "again"),
+            "request_id",
+        ),
+        (
+            Request::work_done(MSG, &host_triple(), &result_id(TASK), DECISION),
+            "task_id",
+        ),
+        (list(Some("atem"), 0), "project_id"),
+        (list(None, 1 << 53), "after"),
     ] {
         assert!(!request.valid(), "{request:?}");
-        assert_eq!(
-            Request::from_data(&request.to_json()["data"]),
-            Err("invalid_request")
-        );
+        assert_eq!(Request::from_data(&request.to_json()["data"]), Err(why));
     }
+    // Over host work's request bound.
+    let large = set(
+        resume().to_json()["data"].clone(),
+        "pad",
+        json!("x".repeat(256 * 1024)),
+    );
+    assert_eq!(Request::from_data(&large), Err("too large"));
     // A decision is host work's; the list has its own feature.
     assert_eq!(WORK_FEATURE, "host.work");
     assert_eq!(ACTIVITY_FEATURE, "host.activity");
@@ -1656,6 +1875,25 @@ fn entries() -> Vec<(&'static str, Entry)> {
         .collect()
 }
 
+/// What a sending host records itself, before any receipt: a Cancelled
+/// with `n` 0. Not one of the pages' entries.
+fn entry_own_cancel() -> Entry {
+    Entry::new(
+        10,
+        &item_id(10),
+        Kind::Task,
+        Some(PROJECT),
+        from("host:host-a", Some(SES_A)),
+        to_host("host-b", &[]),
+        Status::Cancelled,
+        Some(Reason::Expired),
+        0,
+        AT,
+        AT + 10_000,
+    )
+    .unwrap()
+}
+
 /// An entry a host could send that a reader takes though no builder makes
 /// it: a reason the table doesn't hold.
 fn entry_unknown_reason() -> Value {
@@ -1685,6 +1923,8 @@ fn entries_refused() -> Vec<(&'static str, Value, &'static str)> {
     let task = || entries()[0].1.to_json();
     let message = || entries()[1].1.to_json();
     let to = |entry: Value, to: Value| set(entry, "to", to);
+    // Entry `i` with the counter `n`.
+    let counted = |i: usize, n: u64| set(entries()[i].1.to_json(), "n", json!(n));
     vec![
         ("seq 0", set(task(), "seq", json!(0)), "seq"),
         ("no seq", unset(task(), "seq"), "members"),
@@ -1739,7 +1979,20 @@ fn entries_refused() -> Vec<(&'static str, Value, &'static str)> {
             "n",
         ),
         ("a negative counter", set(task(), "n", json!(-1)), "n"),
+        ("relayed with a counter", counted(3, 1), "n"),
+        // Only Sent, Relayed and a Cancelled the host recorded itself come
+        // before the target's first receipt.
+        ("delivered with no counter", counted(5, 0), "n"),
+        ("consumed with no counter", counted(4, 0), "n"),
+        ("working with no counter", counted(0, 0), "n"),
+        ("paused with no counter", counted(6, 0), "n"),
+        ("completed with no counter", counted(8, 0), "n"),
         ("no created_at", unset(task(), "created_at"), "members"),
+        (
+            "a created_at as text",
+            set(task(), "created_at", json!("now")),
+            "created_at",
+        ),
         (
             "a changed_at as text",
             set(task(), "changed_at", json!("now")),
@@ -1758,6 +2011,11 @@ fn entries_refused() -> Vec<(&'static str, Value, &'static str)> {
         (
             "a sender whose id is outside the id rule",
             set(task(), "from", json!({"sender": "member:dev phone"})),
+            "from",
+        ),
+        (
+            "a host sender whose id is outside the host id rule",
+            set(task(), "from", json!({"sender": "host:host.b"})),
             "from",
         ),
         (
@@ -1821,6 +2079,11 @@ fn entries_refused() -> Vec<(&'static str, Value, &'static str)> {
             "to",
         ),
         (
+            "sessions that is no list",
+            to(message(), json!({"host_id": "host-a", "sessions": SES_A})),
+            "to",
+        ),
+        (
             "a host_id outside the id rule",
             to(message(), json!({"host_id": "host a"})),
             "to",
@@ -1867,6 +2130,9 @@ fn an_activity_entry_reads_as_it_was_built() {
         })
     );
     assert_eq!(unknown.to_json(), entry_unknown_reason());
+    let own = entry_own_cancel();
+    assert_eq!(Entry::read(&own.to_json()).as_ref(), Ok(&own));
+    assert_eq!((own.status(), own.n()), (Status::Cancelled, 0));
     for (name, value, why) in entries_refused() {
         assert_eq!(Entry::read(&value).err(), Some(why), "{name}");
     }
@@ -1927,9 +2193,26 @@ fn an_activity_entry_reads_as_it_was_built() {
         build(Kind::Task, host(), Status::Relayed, None, 1),
         Some("n")
     );
-    // Before its first receipt an entry's counter is 0, whatever the status
-    // this host recorded.
-    assert_eq!(build(Kind::Task, host(), Status::Delivered, None, 0), None);
+    // Before the target's first receipt an entry's counter is 0: with Sent
+    // and Relayed always, with a Cancelled this host recorded itself, and
+    // with no other status.
+    assert_eq!(
+        build(Kind::Task, host(), Status::Delivered, None, 0),
+        Some("n")
+    );
+    assert_eq!(build(Kind::Task, host(), Status::Sent, None, 1), Some("n"));
+    for n in [0, 1] {
+        assert_eq!(
+            build(
+                Kind::Task,
+                host(),
+                Status::Cancelled,
+                Some(Reason::BySender),
+                n
+            ),
+            None
+        );
+    }
 }
 
 fn page(range: std::ops::Range<usize>, next: u64, more: bool) -> Activity {
@@ -2328,7 +2611,7 @@ fn calls() -> Map<String, Value> {
             s("requests_refused"),
             requests_refused()
                 .into_iter()
-                .map(|(name, data)| json!({"name": name, "message": {"type": "session", "data": data}}))
+                .map(|(name, data, why)| json!({"name": name, "message": {"type": "session", "data": data}, "why": why}))
                 .collect(),
         ),
         (s("gates"), gates()),
@@ -2337,7 +2620,10 @@ fn calls() -> Map<String, Value> {
             entries()
                 .into_iter()
                 .map(|(name, entry)| json!({"name": name, "entry": entry.to_json()}))
-                .chain([json!({"name": "a reason the table doesn't hold", "entry": entry_unknown_reason()})])
+                .chain([
+                    json!({"name": "a task this host sent, expired before any receipt", "entry": entry_own_cancel().to_json()}),
+                    json!({"name": "a reason the table doesn't hold", "entry": entry_unknown_reason()}),
+                ])
                 .collect(),
         ),
         (
@@ -2394,7 +2680,7 @@ fn calls() -> Map<String, Value> {
 
 // ------------------------------------------------------------ the file
 
-const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `final` (nothing follows), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7); receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more) and `activity_list` (§12), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them (`invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request`. entries: activity entries that read (§12: no text, context or answer; `n` 0 and the statuses `sent` and `relayed` only before the target host's first receipt; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the three requests, `{kind: item, item}` for a decision and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple, the decided task's own status, or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
+const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more) and `activity_list` (§12), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request`. entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the three requests, `{kind: item, item}` for a decision and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple, the decided task's own status, or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
 
 fn vectors() -> Value {
     let mut file = Map::new();
@@ -2425,7 +2711,11 @@ fn the_items_file() {
     assert_eq!(file, vectors(), "the file holds what the core builds");
     for case in file["statuses"].as_array().unwrap() {
         let status = Status::parse(case["status"].as_str().unwrap()).unwrap();
-        assert_eq!(json!(status.is_final()), case["final"]);
+        assert_eq!(
+            json!(status.finished(Kind::Message)),
+            case["finished_message"]
+        );
+        assert_eq!(json!(status.finished(Kind::Task)), case["finished_task"]);
         assert_eq!(json!(status.in_receipt()), case["receipt"]);
         assert_eq!(json!(status.of(Kind::Message)), case["message"]);
         assert_eq!(json!(status.of(Kind::Task)), case["task"]);
@@ -2538,8 +2828,8 @@ fn the_items_file() {
     }
     for case in file["requests_refused"].as_array().unwrap() {
         assert_eq!(
-            Request::from_data(&case["message"]["data"]),
-            Err("invalid_request"),
+            Request::from_data(&case["message"]["data"]).err(),
+            case["why"].as_str(),
             "{}",
             case["name"]
         );

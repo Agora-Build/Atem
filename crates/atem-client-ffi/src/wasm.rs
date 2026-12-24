@@ -1588,10 +1588,20 @@ pub fn item_status_read(name: String) -> JsResult<JsValue> {
     to_js(&crate::items::item_status_read(name))
 }
 
-/// What holds of a status: `{name, isFinal, inReceipt, message, task}`.
+/// What holds of a status: `{name, inReceipt, message, task}`.
 #[wasm_bindgen(js_name = itemStatusInfo)]
 pub fn item_status_info(status: &str) -> JsResult<JsValue> {
     to_js(&crate::items::item_status_info(io_name(status, "status")?))
+}
+
+/// Whether an item of `kind` (`message`, `task`) with `status` is
+/// finished: Completed or Cancelled, or, for a message, Consumed.
+#[wasm_bindgen(js_name = itemFinished)]
+pub fn item_finished(kind: &str, status: &str) -> JsResult<bool> {
+    Ok(crate::items::item_finished(
+        io_name(kind, "kind")?,
+        io_name(status, "status")?,
+    ))
 }
 
 /// The reason `text` beside `status`: `{text, kind, host?, k?, n?,
@@ -1622,11 +1632,12 @@ pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
     ))
 }
 
-/// Whether the shared core's reader takes a whole `work_resume`,
-/// `work_done` or `activity_list` request.
-#[wasm_bindgen(js_name = itemRequestValid)]
-pub fn item_request_valid(message_json: String) -> bool {
-    crate::items::item_request_valid(message_json)
+/// Checks a whole `work_resume`, `work_done` or `activity_list` request
+/// by the shared core's reader: throws `malformed`, its `detail` why, for
+/// one the reader refuses.
+#[wasm_bindgen(js_name = itemRequestCheck)]
+pub fn item_request_check(message_json: String) -> JsResult<()> {
+    err(crate::items::item_request_check(message_json))
 }
 
 /// Whether a host listing `features` is sent that request (`host.work`,

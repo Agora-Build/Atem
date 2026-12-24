@@ -3285,25 +3285,29 @@ def check_key_needed(file, data, report, context):
 # holding `manage` at the host's committed head, read here from the
 # contract: a task hint's twelve fields with this kind, the host's
 # signature and binding against log L, its window (after created_at, by at
-# most 900 s), each verifier's skew rule, staleness, the book (no hint
-# follows a message's first, so nothing dominates one: the same bytes again
-# are idempotent, other bytes under an identity a duplicate), its sealed
-# part: jcs of {from_session?, message_id, text}.
+# most 900 s), each verifier's skew rule, staleness, the book (one hint per
+# `hint_id` and device; no hint follows a message's first, so nothing
+# dominates one: the same bytes again are idempotent, any other hint for
+# that pair, another `created_at` included, a duplicate), its sealed part:
+# jcs of {from_session?, message_id, text}.
 ASTATION_MESSAGE_KIND = "astation_message"
 ASTATION_MESSAGE_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
 
 
-def astation_message_identity(body):
-    """(account, genesis, host, generation, hint_id, created_at, device)."""
+def astation_message_pair(body):
+    """What a book keeps one hint for: the message's `hint_id` under its
+    host (account, genesis, host, generation) and the device. Not the
+    `created_at`: another hint for the pair is a duplicate, not a new hint."""
     return (
         body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"],
-        body["hint_id"], body["created_at"], body["recipient"]["device_id"],
+        body["hint_id"], body["recipient"]["device_id"],
     )
 
 
 def astation_message_hint_verdict(wire, now, verifier, log, held):
     """What `verifier` ("client" or "relay") makes of an astation_message
-    hint at `now`, after the hints in `held` (identity -> the bytes taken):
+    hint at `now`, after the hints in `held` (`astation_message_pair` ->
+    the bytes taken):
     a refusal's code, or accepted, or idempotent. `log` is (account, genesis
     hex, {host_id: (newest generation, alg, public)})."""
     account, genesis, hosts = log
@@ -3343,12 +3347,12 @@ def astation_message_hint_verdict(wire, now, verifier, log, held):
         return "skew"
     if expires + 300_000 <= now:
         return "stale"
-    identity = astation_message_identity(body)
-    if identity in held:
-        return "idempotent" if held[identity] == wire else "duplicate"
+    pair = astation_message_pair(body)
+    if pair in held:
+        return "idempotent" if held[pair] == wire else "duplicate"
     if "enc" not in wire or "ct" not in wire or sha256(enc([b64u_decode(wire["enc"]), b64u_decode(wire["ct"])])).hex() != body["sealed_hash"]:
         return "bad_sealed"
-    held[identity] = wire
+    held[pair] = wire
     return "accepted"
 
 
@@ -3442,14 +3446,19 @@ def check_astation_message(file, data, report, context):
     details = data["astation_message_details"]
     acks = data["astation_message_acks"]
     with report.case(file, "astation_message: shape") as case:
-        case.equal((len(hints), len(details), len(acks)), (3, 3, 3), "three hints, each with its details and ack")
+        case.equal((len(hints), len(details), len(acks)), (4, 4, 4), "four hints, each with its details and ack")
         b = [h["body"] for h in hints]
         f = [d["facts"] for d in details]
         case.equal(f[0], f[1], "hints 0 and 1: one message")
+        case.equal(b[0]["hint_id"], b[1]["hint_id"], "one hint_id for the message, the same in every recipient's hint")
         case.equal(sorted(x["recipient"]["device_id"] for x in b[:2]), managers_of(chain), "one hint to each native member holding manage at log L's head")
         case.check(f[2]["message_id"] != f[0]["message_id"] and b[2]["hint_id"] != b[0]["hint_id"], "hint 2: another message")
         case.check(not any(x["hint_id"] == y["message_id"] for x in b for y in f), "a hint_id is never a message's id")
         case.check("from_session" in f[0] and "from_session" not in f[2], "a session's message, and one from the owner's terminal")
+        case.check(
+            astation_message_pair(b[3]) == astation_message_pair(b[0]) and b[3]["created_at"] != b[0]["created_at"] and f[3] == f[0],
+            "hint 3: hint 0's hint_id and device with another created_at",
+        )
         case.check(all(x["expires_at"] - x["created_at"] == 900_000 for x in b), "a window of exactly 900000 ms")
         case.equal(len(f[2]["text"].encode()), 256, "a text at the bound")
     for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
@@ -3533,6 +3542,12 @@ def check_astation_message(file, data, report, context):
             held = {}
             got = [relay_receive_astation_message(hints[i], now, log, held) for i in s["hints"]]
             case.equal(got, s["verdicts"], "the relay's verdicts in order")
+    with report.case(file, "astation_message_sequences: coverage") as case:
+        orders = [s["hints"] for s in data["astation_message_sequences"] if "duplicate" in s["verdicts"]]
+        case.check(
+            any(o.index(0) < o.index(3) for o in orders) and any(o.index(3) < o.index(0) for o in orders),
+            "another created_at for a hint_id and device is a duplicate, whichever came first",
+        )
 
     verdicts = {
         "approval": lambda w, v: "accepted" if approval_hint_shaped(w["body"]) else "malformed",
@@ -10696,19 +10711,19 @@ def check_host_work_agent_options(file, data, report):
 # target and status shape, §9's decisions, §12's activity list. Each reader
 # below gives why it refuses a value (the member or rule), or None.
 
-# §5, in its order: (status, final, a receipt may carry it, a message can
-# have it, a task can have it).
+# §5, in its order: (status, a receipt may carry it, a message can have it,
+# a task can have it).
 ITEM_STATUSES = (
-    ("sent", False, False, True, True),
-    ("relayed", False, False, True, True),
-    ("delivered", False, True, True, True),
-    ("consumed", False, True, True, True),
-    ("working", False, True, False, True),
-    ("paused", False, True, False, True),
-    ("completed", True, True, False, True),
-    ("cancelled", True, True, True, True),
+    ("sent", False, True, True),
+    ("relayed", False, True, True),
+    ("delivered", True, True, True),
+    ("consumed", True, True, True),
+    ("working", True, False, True),
+    ("paused", True, False, True),
+    ("completed", True, False, True),
+    ("cancelled", True, True, True),
 )
-ITEM_STATUS = {s[0]: {"final": s[1], "receipt": s[2], "message": s[3], "task": s[4]} for s in ITEM_STATUSES}
+ITEM_STATUS = {s[0]: {"receipt": s[1], "message": s[2], "task": s[3]} for s in ITEM_STATUSES}
 # §6's table: the texts with no varying part, by the status they stand
 # beside. A reason's name in code is its text with `_` for each space.
 ITEM_REASONS = {
@@ -10734,6 +10749,12 @@ MAX_ACTIVITY_ENTRIES = 64
 MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
 
 
+def item_finished(kind, status):
+    """§5: an item is finished when it is Completed or Cancelled, or, for a
+    message, Consumed. A status alone doesn't say."""
+    return status in ("completed", "cancelled") or (kind == "message" and status == "consumed")
+
+
 def _session_id(v):
     return isinstance(v, str) and re.fullmatch(SESSION_ID, v) is not None
 
@@ -10742,10 +10763,16 @@ def _opaque_id(v):
     return isinstance(v, str) and re.fullmatch(OPAQUE_ID, v) is not None
 
 
+def _host_id(v):
+    """The host id rule (designs/atem-identity.md): 1 to 128 of
+    [A-Za-z0-9-]."""
+    return isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9-]{1,128}", v) is not None
+
+
 def item_reason_known(text):
     """The table's reason `text` is, with the status it stands beside:
     (status, {name, its varying parts}), or None. `<host> is offline`: an
-    id of the device list's rule. `taken by <k> of <n> agents`: decimals of
+    id of the host id rule. `taken by <k> of <n> agents`: decimals of
     one or two digits with no leading zero, k < n <= 32. `several agents
     match: <ids>`: two or more session ids joined by ", ", ascending."""
     for status, texts in ITEM_REASONS.items():
@@ -10756,7 +10783,7 @@ def item_reason_known(text):
             return status, reason
     if text.endswith(" is offline"):
         host = text[: -len(" is offline")]
-        return ("relayed", {"name": "host_offline", "host": host}) if _opaque_id(host) else None
+        return ("relayed", {"name": "host_offline", "host": host}) if _host_id(host) else None
     if text.startswith("taken by ") and text[len("taken by "):].endswith(" agents"):
         counts = text[len("taken by "): -len(" agents")].split(" of ", 1)
         if len(counts) != 2 or not all(re.fullmatch(r"0|[1-9][0-9]?", c) for c in counts):
@@ -10821,16 +10848,19 @@ def item_state_read(o):
 def item_state_why(kind, status, reason, n, listed):
     """What holds of a status, its reason and its counter wherever they
     stand: the status one the item's kind has; outside the activity list
-    (`listed`) one a receipt carries, with `n` from 1; Paused and Cancelled
-    always with a reason; Sent and Relayed, a sender's own record, only
-    with `n` 0."""
+    (`listed`) one a receipt carries; Paused and Cancelled always with a
+    reason. `n` is 0 before the target's first receipt: always with Sent
+    and Relayed, a sender's own record, and in the list with a Cancelled
+    the sending host recorded itself; every other status has `n` from 1."""
     if (kind is not None and not ITEM_STATUS[status][kind]) or (not listed and not ITEM_STATUS[status]["receipt"]):
         return "status"
     if reason is None and status in ("paused", "cancelled"):
         return "reason"
-    if not ((listed or n >= 1) if ITEM_STATUS[status]["receipt"] else n == 0):
-        return "n"
-    return None
+    if status in ("sent", "relayed"):
+        n_ok = n == 0
+    else:
+        n_ok = n >= 1 or (listed and status == "cancelled")
+    return None if n_ok else "n"
 
 
 def _snapshots_shaped(value):
@@ -10850,7 +10880,8 @@ def item_why(value):
     and an optional `reason`; a message to astation that a member device
     reads (§4.3) also `text` and `context` together, with an optional
     `from_session`: a text of at most 16 KiB with no control character but
-    a line feed or a tab, 0 to 8 memory or vault snapshots, a session id."""
+    a line feed or a tab, 0 to 8 memory or vault snapshots, a session id;
+    text that isn't blank, or at least one snapshot (§1)."""
     why = _item_members(value, ["id", "kind", "status", "n", "at"], ["reason", "text", "context", "from_session"])
     if why:
         return why
@@ -10882,6 +10913,7 @@ def item_why(value):
     if content and not (
         value["kind"] == "message"
         and len(value["text"].encode()) <= 16 * 1024
+        and (any(c not in WHITE_SPACE for c in value["text"]) or len(value["context"]) >= 1)
         and not any(is_control(c) and c not in "\n\t" for c in value["text"])
         and len(value["context"]) <= 8
         and all(task_snapshot_ok(s) for s in value["context"])
@@ -10889,19 +10921,6 @@ def item_why(value):
     ):
         return "content"
     return None
-
-
-def jcs_with_null(value):
-    """`jcs`, with `null` written too: a reply that isn't submitted says
-    `"submitted_at": null`."""
-    if value is None:
-        return "null"
-    if isinstance(value, list):
-        return "[" + ",".join(jcs_with_null(v) for v in value) + "]"
-    if isinstance(value, dict):
-        keys = sorted(value, key=lambda k: k.encode("utf-16-be"))
-        return "{" + ",".join(_jcs_string(k) + ":" + jcs_with_null(value[k]) for k in keys) + "}"
-    return jcs(value)
 
 
 def _safe_integer(text):
@@ -10917,7 +10936,8 @@ def receipt_why(plain):
     and an optional `reason` and `answer`, canonical. The status is one a
     receipt carries and `n` counts from 1. `answer`, the reply object of
     host-work-v1 §4 "Reply" with each of its members, comes only with
-    `completed`, its `result_id` the task's."""
+    `completed`, in state `submitted` and not dropped, its `result_id` the
+    task's."""
     if len(plain.encode()) > MAX_MESSAGE_BYTES:
         return "not strict JSON"
     try:
@@ -10946,17 +10966,27 @@ def receipt_why(plain):
     why = item_state_why(None, status, reason, n, False)
     if why:
         return why
-    if "answer" in value and not (status == "completed" and channel_reply_ok(answer) and answer["result_id"] == result_id_of(value["id"])):
+    if "answer" in value and not (
+        status == "completed"
+        and channel_reply_ok(answer)
+        and answer["state"] == "submitted"
+        and not answer["dropped"]
+        and answer["result_id"] == result_id_of(value["id"])
+    ):
         return "answer"
-    if jcs_with_null(value) != plain:
+    if jcs(value) != plain:
         return "not canonical"
     return None
 
 
 def _repo_part(v):
     """An address's repo part, also a target's `repo`: 1 to 256 bytes, no
-    empty part between its `/`."""
-    return isinstance(v, str) and 1 <= len(v.encode()) <= 256 and all(v.split("/"))
+    empty part between its `/`, and no control or format character and no
+    white space, as a repo key holds none."""
+    return (
+        isinstance(v, str) and 1 <= len(v.encode()) <= 256 and all(v.split("/"))
+        and not any(is_control(c) or is_format(c) or c in WHITE_SPACE for c in v)
+    )
 
 
 def item_address(text):
@@ -11018,29 +11048,41 @@ def item_target_why(value):
     return None
 
 
-def item_request_ok(message):
+def item_request_why(message):
     """A whole `work_resume`, `work_done` or `activity_list` request (§9,
-    §12): `{"type":"session","data":{...}}` within a request's bound, the
-    op's exact members, v 1, UUID v4 ids, the host triple; a decision names
-    its task and its `request_id`, a list its cursor `after` and optionally
-    one project (never null)."""
+    §12), `{"type":"session","data":{...}}`: why its `data` is refused, or
+    None. Within a request's bound, one of the three ops, the op's exact
+    members (never null), v 1, a UUID v4 id, the host triple; a decision
+    names its task and its `request_id` (UUID v4s), a list optionally one
+    project and its cursor `after`."""
     if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
-        return False
+        return "not a session message"
     d = message["data"]
-    if not isinstance(d, dict) or len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
-        return False
-    op = d.get("op")
+    if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
+        return "too large"
+    op = d.get("op") if isinstance(d, dict) else None
     if op in ("work_resume", "work_done"):
-        fields = sorted(d) == ["host", "id", "op", "request_id", "task_id", "v"] and is_uuid(d["task_id"], 4) and is_uuid(d["request_id"], 4)
+        why = _item_members(d, ["v", "op", "id", "host", "task_id", "request_id"])
     elif op == "activity_list":
-        fields = (
-            sorted(set(d) - {"project_id"}) == ["after", "host", "id", "op", "v"]
-            and safe_int(d["after"])
-            and ("project_id" not in d or is_uuid(d["project_id"], 4))
-        )
+        why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
     else:
-        return False
-    return fields and type(d["v"]) is int and d["v"] == 1 and is_uuid(d["id"], 4) and host_target_ok(d["host"])
+        return "op" if isinstance(d, dict) else "not an object"
+    if why:
+        return why
+    if type(d["v"]) is not int or d["v"] != 1:
+        return "v"
+    if not is_uuid(d["id"], 4):
+        return "id"
+    if not host_target_ok(d["host"]):
+        return "host"
+    if op == "activity_list":
+        if "project_id" in d and not is_uuid(d["project_id"], 4):
+            return "project_id"
+        return None if safe_int(d["after"]) else "after"
+    for key in ("task_id", "request_id"):
+        if not is_uuid(d[key], 4):
+            return key
+    return None
 
 
 def activity_entry_why(value):
@@ -11049,8 +11091,10 @@ def activity_entry_why(value):
     (`{astation: true}`, a message only, or `{host_id, sessions?}`: the
     agents reached, each once, at most 32 for a message and one for a task,
     left out while none was), `status`, `n`, `created_at`, `changed_at` and
-    an optional `project_id` and `reason`; no text, context or answer. Any
-    of the eight statuses: Sent and Relayed with `n` 0."""
+    an optional `project_id` and `reason`; no text, context or answer. A
+    `host:` sender follows the host id rule. Any of the eight statuses:
+    `n` 0 with Sent and Relayed, and with a Cancelled the host recorded
+    itself."""
     why = _item_members(value, ["seq", "id", "kind", "from", "to", "status", "n", "created_at", "changed_at"], ["project_id", "reason"])
     if why:
         return why
@@ -11088,7 +11132,9 @@ def activity_entry_why(value):
         return "id"
     if "project_id" in value and not is_uuid(value["project_id"], 4):
         return "project_id"
-    if re.fullmatch(r"(host|member|service|browser):" + OPAQUE_ID, sender["sender"]) is None or ("session" in sender and not _session_id(sender["session"])):
+    form, _, name = sender["sender"].partition(":")
+    sender_ok = _host_id(name) if form == "host" else form in ("member", "service", "browser") and _opaque_id(name)
+    if not sender_ok or ("session" in sender and not _session_id(sender["session"])):
         return "from"
     if astation:
         to_ok = value["kind"] == "message"
@@ -11215,7 +11261,13 @@ def check_items(file, data, report):
         case.equal(sorted(data), sorted(sections + ("name", "note")), "exactly its sections")
 
     with report.case(file, "statuses") as case:
-        want = [{"status": s[0], "final": s[1], "receipt": s[2], "message": s[3], "task": s[4]} for s in ITEM_STATUSES]
+        want = [
+            {
+                "status": s[0], "finished_message": item_finished("message", s[0]), "finished_task": item_finished("task", s[0]),
+                "receipt": s[1], "message": s[2], "task": s[3],
+            }
+            for s in ITEM_STATUSES
+        ]
         case.equal(data["statuses"], want, "the eight statuses in §5's order, with what holds of each")
 
     with report.case(file, "reasons") as case:
@@ -11279,11 +11331,12 @@ def check_items(file, data, report):
     group("targets", item_target_why, lambda c: c["target"])
     with report.case(file, "requests") as case:
         for c in data["requests"]:
-            case.check(item_request_ok(c["message"]), f"{c['name']}: read")
+            case.equal(item_request_why(c["message"]), None, f"{c['name']}: read")
             case.equal(ITEM_FEATURES[c["message"]["data"]["op"]], c["feature"], f"{c['name']}: its feature")
         case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the three requests")
+    with report.case(file, "requests_refused") as case:
         for c in data["requests_refused"]:
-            case.check(not item_request_ok(c["message"]), f"{c['name']}: refused")
+            case.equal(item_request_why(c["message"]), c["why"], f"{c['name']!r}")
     with report.case(file, "gates") as case:
         for g in data["gates"]:
             case.check(sorted(g) == ["available", "features", "request"], f"{g.get('request')}: exactly its fields")
@@ -11294,14 +11347,18 @@ def check_items(file, data, report):
     with report.case(file, "entries: coverage") as case:
         read = [c["entry"] for c in data["entries"]]
         case.check(all(not ({"text", "context", "answer"} & set(e)) for e in read), "no text, context or answer")
-        case.check(all((e["n"] == 0) == (e["status"] in ("sent", "relayed")) for e in read), "n 0 exactly with sent and relayed")
+        case.check(
+            all((e["n"] == 0) == (e["status"] in ("sent", "relayed")) for e in read if e["status"] != "cancelled"),
+            "n 0 exactly with sent and relayed, a cancelled aside",
+        )
         case.check({"sent", "relayed"} <= {e["status"] for e in read}, "a sender's own sent and relayed")
+        case.equal({e["n"] == 0 for e in read if e["status"] == "cancelled"}, {True, False}, "a cancelled the host recorded itself (n 0), and one a receipt told")
         case.check(any("astation" in e["to"] for e in read) and any("sessions" not in e["to"] and "astation" not in e["to"] for e in read), "one to the people in Astation; one that reached no agent yet")
         case.equal({e["from"]["sender"].split(":")[0] for e in read}, {"host", "member", "service", "browser"}, "each form of sender")
     group("results", item_response_why, lambda c: c["result"])
     with report.case(file, "answers") as case:
         for c in data["answers"]:
-            case.check(item_request_ok(c["request"]) and item_response_why(c["result"]) is None, f"{c['name']}: a request and a result that read")
+            case.check(item_request_why(c["request"]) is None and item_response_why(c["result"]) is None, f"{c['name']}: a request and a result that read")
             case.equal(item_result_answers(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.equal({c["answers"] for c in data["answers"]}, {True, False}, "both verdicts")
     group("activity_changed", activity_changed_why, lambda c: c["message"])

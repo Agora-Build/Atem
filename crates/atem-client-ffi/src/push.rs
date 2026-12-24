@@ -436,9 +436,11 @@ impl PushHintBook {
         Ok(self.lock().is_key_resolved(&need.to_key()?))
     }
 
-    /// Offers a verified `astation_message` hint: the same identity with
-    /// other bytes is refused `duplicate` (the first stays); a new one must
-    /// carry its sealed part (`bad_sealed`).
+    /// Offers a verified `astation_message` hint: the same bytes again are
+    /// idempotent; any other hint for the same message and device (its
+    /// `hint_id` and `device_id`, another `created_at` included) is refused
+    /// `duplicate` (the first stays); a new one must carry its sealed part
+    /// (`bad_sealed`).
     pub fn offer_astation_message(&self, hint: Arc<AstationMessageHint>) -> Result<HintOffer> {
         Ok(offer_of(
             self.lock().offer_astation_message(hint.hint.clone())?,
