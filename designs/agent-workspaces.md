@@ -109,10 +109,11 @@ the agent can clone or make directories itself. A separate permission to
 create a workspace would be no real boundary. The owner bounds workspaces
 with the roots, `[[repos]]` and the limits.
 
-**An integration** only ever uses or creates workspaces whose project key is
-in its signed `projects` scope, whatever else it is allowed. An empty
-directory's key is `local:<name>`, so an integration scoped to projects can
-create one only if its scope names that key.
+**An integration** whose signed scope has `projects` (project ids,
+[projects.md](projects.md) §7) only ever uses or creates workspaces whose
+sessions belong to a listed project (§4), whatever else it is allowed. A
+host reads no repos document yet, so no session belongs to a project and
+such an integration uses and creates none.
 
 ### Repositories and refs
 
@@ -405,8 +406,7 @@ contents exist anywhere else. It goes only by an explicit delete.
   being prepared", "the workspace is being deleted", "the workspace can't
   be checked now", "its project changed" (a scoped caller's, since its
   scope was compared), "reading the workspace's project", "the workspace's
-  project couldn't be read", "the workspace's project is being compared
-  with the caller's scope"; "the last run's workspaces are being settled",
+  project couldn't be read"; "the last run's workspaces are being settled",
   "the workspace is being checked and deleted", "its delete didn't end",
   "too many workspaces are being deleted", "too many workspace jobs",
   "workspace records unavailable", "the workspace records are
@@ -530,8 +530,10 @@ Commands, arguments and environment values still never come over the wire.
 - **`workspace_delete`** is in the `view` op: anyone the host admits may
   delete a workspace Atem created **(owner)**. That covers a native member, an
   integration and a browser grant. The safety rules below still apply.
-- **A scoped integration** sees, uses and deletes only workspaces whose project
-  key is in its signed `projects` scope.
+- **A scoped integration** sees, uses and deletes only workspaces whose
+  sessions belong to a project its signed `projects` scope lists
+  ([projects.md](projects.md) §4, §7): none, while a host reads no repos
+  document.
 
 | Request | Answer |
 |---|---|
@@ -590,8 +592,8 @@ for its spawn. With no channel, the launch stays `starting` and goes once
 the principal connects again, until its expiry; then it is `failed`, "its
 sender wasn't connected when its workspace was ready", never
 `outcome_unknown`. Another principal's channel never takes it. A ready
-workspace's launch that expires waiting for anything else (its scope's
-comparison, its class, a removal's hold) fails "it expired before it could
+workspace's launch that expires waiting for anything else (its class, a
+removal's hold) fails "it expired before it could
 start". A delegated sender's launch is unchanged: it needs no channel.
 
 `host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
@@ -603,8 +605,10 @@ The ordinary reply is unchanged (§8).
 ## 5. Launching
 
 - **The agent runs in the workspace's directory.** The session's project key is
-  the workspace's, checked again at spawn. Service `projects` scopes and
-  project grants keep working unchanged.
+  the workspace's, checked again at spawn. Which project the session
+  belongs to, and so which services' `projects` scopes hold it, is
+  [projects.md](projects.md) §4's: none yet, since a host reads no repos
+  document.
 - **A cloned repo's own agent configuration is not loaded** unless its
   `[[repos]]` entry says `agent_config = true` **(owner)**. The decision is
   made at the launch and checked again at the spawn, and applied as the
