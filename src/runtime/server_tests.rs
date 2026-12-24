@@ -1032,8 +1032,7 @@ fn the_runtime_environment_is_sanitized() {
         // passed on to a runtime a client starts.
         ("ATEM_TEST_CLOCK_FILE", "/tmp/clock"),
         ("ATEM_TEST_PTY_FAULTS", "/tmp/faults"),
-        // The delegated host-work hooks too (step 4, Decision 10).
-        ("ATEM_TEST_HOST_FEATURES", "host.delegated"),
+        // The delegated host-work hook too.
         ("ATEM_TEST_HOST_WORK_DRIVE", "/tmp/drive"),
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));

@@ -2,8 +2,7 @@
 //! delegated host-work design I.5.2, I.5.8, I.6.5; session-v1 R9.3): its
 //! own device-list fetch and the sync of its own Station's control feed
 //! over its one link, and the revocation gate they open, against the fake
-//! Station (tests/support/station.rs), behind the debug-only
-//! `host.delegated` hook (step 4's Decision 11). A temp profile with a
+//! Station (tests/support/station.rs). A temp profile with a
 //! pinned device list and agent hosting on (`runtime.toml`: a profile and a
 //! route for the Mac, the phone and the service, the fake Claude); the
 //! fake Astation as the relay with Astation in the room (a paired host
@@ -80,24 +79,6 @@ const DAMAGED: &str = "the stored control state doesn't read; no delegated task 
 /// The host's deadline for a `control_sync` (`sync::SYNC_TIMEOUT_MS`: the
 /// Station's 30 s and a 5 s grace).
 const SYNC_DEADLINE: u64 = 35_000;
-/// The runtime.log lines only the Station link and the control feeds
-/// write, by their exact patterns: the sync's alerts (`sync.rs`) and the
-/// feed store's evidence lines (`feeds.rs`, "… an hour per source") end
-/// alike; the link's refusals and unread messages (`station.rs`); the
-/// bridge's mark and page failures (`feed_pass.rs`) and fetch results not
-/// carried (`host_bridge.rs`); the delegated clock's cap; the
-/// acknowledgments' failures (`feed_pass.rs`, Task 36).
-const STATION_LINES: [&str; 9] = [
-    "; at most one such line an hour",
-    "atem runtime: the Station refused this host's ",
-    " Station message(s) the reader refused were dropped",
-    "atem runtime: a control feed's reset couldn't be marked",
-    "atem runtime: a control feed page couldn't be applied",
-    " device-list fetch result(s) not carried",
-    "Station clock ahead of this host",
-    " control acknowledgment(s) couldn't be marked sent",
-    " control acknowledgment(s) the shared builder refused",
-];
 /// The host the clients name.
 const IDS: HostIds = HostIds {
     account: ACCOUNT,
@@ -142,7 +123,6 @@ struct Rig {
     /// The host's link (the fake's connection number), the newest.
     link: Cell<u64>,
     via: Via,
-    delegated: bool,
     /// The runtime's relay setting: the host's own Station's origin.
     relay_url: String,
     /// The fake agent's directory.
@@ -151,25 +131,25 @@ struct Rig {
 
 impl Rig {
     /// A verified host whose pinned list is the Mac, this host and (with
-    /// `phone`) a native member; `delegated`: the `host.delegated` hook on.
+    /// `phone`) a native member.
     /// The fake Station holds the same list until the test grows it.
-    fn start(via: Via, delegated: bool, phone: bool) -> Rig {
-        Rig::with(via, delegated, phone, None)
+    fn start(via: Via, phone: bool) -> Rig {
+        Rig::with(via, phone, None)
     }
 
-    /// [`Rig::start`] with `host.delegated` on, the phone and [`SVC`]
+    /// [`Rig::start`] with the phone and [`SVC`]
     /// ([`SVC_OPS`], for four hours).
     fn full(via: Via) -> Rig {
-        Rig::with(via, true, true, Some(&SVC_OPS))
+        Rig::with(via, true, Some(&SVC_OPS))
     }
 
     /// [`Rig::full`], [`SVC`]'s grant holding `ops` instead.
     fn full_ops(via: Via, ops: &[&str]) -> Rig {
-        Rig::with(via, true, true, Some(ops))
+        Rig::with(via, true, Some(ops))
     }
 
     /// `service`: [`SVC`] enrolled with these ops.
-    fn with(via: Via, delegated: bool, phone: bool, service: Option<&[&str]>) -> Rig {
+    fn with(via: Via, phone: bool, service: Option<&[&str]>) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("control feed host");
@@ -245,7 +225,6 @@ impl Rig {
             runtime: None,
             link: Cell::new(0),
             via,
-            delegated,
             relay_url,
             fake,
         };
@@ -264,9 +243,6 @@ impl Rig {
             .unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_atem"));
         command.env_clear();
-        if self.delegated {
-            command.env("ATEM_TEST_HOST_FEATURES", "host.delegated");
-        }
         let local = match self.via {
             Via::Astation => self.astation.url.clone(),
             Via::Relay | Via::Routed => "ws://127.0.0.1:1/ws".into(),
@@ -659,13 +635,6 @@ impl Rig {
         found.unwrap()
     }
 
-    /// `atem status` has no `Control feeds:` line (the hook off: as main).
-    fn status_feeds_absent(&self) {
-        let (out, err, _) = self.sandbox.atem(&["status"]);
-        assert!(out.contains("Local agents:"), "{out}{err}");
-        assert!(!out.contains("Control feeds:"), "{out}");
-    }
-
     /// The host-work store (`runtime/host-work.sqlite`).
     fn db(&self) -> rusqlite::Connection {
         host_db(self)
@@ -929,7 +898,7 @@ fn admission(rig: &Rig, tid: &Value) -> Value {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn fetch_applies_entries_as_a_carriage() {
-    let mut rig = Rig::start(Via::Astation, true, true);
+    let mut rig = Rig::start(Via::Astation, true);
     let mut router = Router::on(&rig.astation, rig.link());
     let mut phone = router
         .connect("ph", &rig.log, HOST, &Identity::native(PHONE, auth(PHONE)))
@@ -973,7 +942,7 @@ fn fetch_applies_entries_as_a_carriage() {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn fetch_again_while_behind_the_announced_head() {
-    let mut rig = Rig::start(Via::Astation, true, true);
+    let mut rig = Rig::start(Via::Astation, true);
     let mut n = 0;
     rig.log.grow(|log, head| {
         n += 1;
@@ -1001,7 +970,7 @@ fn fetch_again_while_behind_the_announced_head() {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP and ATEM_TEST_HOST_CLOCK hooks"
 )]
 fn fetch_refused_advances_nothing_and_retries() {
-    let mut rig = Rig::start(Via::Astation, true, true);
+    let mut rig = Rig::start(Via::Astation, true);
     rig.log.add_native("dev-tablet", &["view"]);
     rig.station().set_log(&rig.log);
     rig.station().refuse(RefusedCall::MembershipFetch, true);
@@ -1071,7 +1040,7 @@ fn fetch_refused_advances_nothing_and_retries() {
 )]
 fn fetch_runs_on_relay_and_routed_links() {
     for via in [Via::Astation, Via::Relay, Via::Routed] {
-        let mut rig = Rig::start(via, true, true);
+        let mut rig = Rig::start(via, true);
         rig.log.add_native("dev-tablet", &["view"]);
         rig.station().set_log(&rig.log);
         rig.announce();
@@ -1092,7 +1061,7 @@ fn fetch_runs_on_relay_and_routed_links() {
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
 fn a_fetch_result_over_256_kib_is_dropped_unread() {
-    let mut rig = Rig::start(Via::Astation, true, true);
+    let mut rig = Rig::start(Via::Astation, true);
     let mut big = 0;
     rig.log.grow(|log, head| {
         big += 1;
@@ -1136,82 +1105,6 @@ fn a_fetch_result_over_256_kib_is_dropped_unread() {
 
     // The Station answers within the bound: applied, then the rest.
     rig.serve_until_head(67);
-}
-
-/// Decision 11: with `host.delegated` off the host makes no control
-/// feed's call, agent hosting on or not and whatever its link (the relay
-/// with Astation in the room, a routed relay link: §R9.7b, where today's
-/// relay is the peer): a feed announced in heads is read and dropped. Since unlock
-/// custody's cutover (the custody plan's row 13) its Station link runs for
-/// custody alone on a pinned host: its device-list fetch and custody puts,
-/// nothing else (`feeds` off). No feed state, no control table.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
-)]
-fn no_control_feed_call_without_host_delegated() {
-    for via in [Via::Astation, Via::Routed] {
-        let mut rig = Rig::start(via, false, true);
-        let link = rig.link();
-        let mut router = Router::on(&rig.astation, link);
-        let mut phone = router
-            .connect("ph", &rig.log, HOST, &Identity::native(PHONE, auth(PHONE)))
-            .expect("the phone");
-        rig.log.add_native("dev-tablet", &["view"]);
-        {
-            let mut station = rig.station();
-            station.set_log(&rig.log);
-            let record = station.record_for(SVC, ControlAction::Cover);
-            station.append(record);
-        }
-        rig.announce();
-        // The heads were read: a `push_ack` sent after them was (its line).
-        router.send_raw(json!({"type": "relay", "op": "push_ack", "acks": []}).to_string());
-        within("the push_ack", || {
-            rig.runtime_log()
-                .contains("a push_ack acknowledged nothing pending")
-        });
-        // Anything the host sent then is on the link before this reply.
-        let sessions = router.list("ph", &mut phone);
-        assert!(sessions.is_empty(), "{sessions:?}");
-        let served = rig.station().serve(link);
-        assert!(
-            served.iter().all(|call| matches!(
-                call,
-                Ok(ToStation::MembershipFetch(_) | ToStation::CustodyPut(_))
-            )),
-            "{via:?}: custody's calls only: {served:?}"
-        );
-        assert!(
-            rig.station()
-                .sent()
-                .iter()
-                .all(|call| !call.contains("\"control_")),
-            "{via:?}: no control feed call"
-        );
-        assert_eq!(
-            rig.dump()["station"]["feeds"],
-            false,
-            "custody's link alone"
-        );
-        rig.status_feeds_absent();
-        // No new table or log line (Task 34 review m1): the store has no
-        // control table, and runtime.log no line of the feeds'.
-        let db = rig.db();
-        let tables: i64 = db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(tables, 0, "{via:?}: no control tables");
-        let log = rig.runtime_log();
-        for line in STATION_LINES {
-            assert!(!log.contains(line), "{via:?}: {line:?} in {log}");
-        }
-    }
 }
 
 // ── The feed sync and the revocation gate (Tasks 33, 34) ──
@@ -1263,7 +1156,7 @@ fn the_hosts_station_calls_match_the_goldens() {
     }
     let golden_feed = after_2["fields"]["feed_id"].as_str().unwrap().to_string();
     let golden_origin = after_2["fields"]["origin"].as_str().unwrap().to_string();
-    let mut rig = Rig::start(Via::Astation, true, false);
+    let mut rig = Rig::start(Via::Astation, false);
     let host_origin = rig.origin();
     // A case's wire with the host's origin and `request_id` (its own,
     // fresh for every call: wire rule 11).
@@ -2130,7 +2023,7 @@ fn a_revoked_service_is_refused_across_restarts_and_every_service_is_busy_while_
     );
 }
 
-/// Ruling T35d, A: with `host.delegated` on, a host that keeps no control
+/// Ruling T35d, A: a host that keeps no control
 /// state (hosting never configured: no `runtime.toml`, no store) refuses
 /// no service: its `hello` is admitted as on main, the phone's too.
 #[test]
@@ -4533,18 +4426,15 @@ fn a_reverify_on_a_live_link_starts_a_fresh_authenticated_link_generation() {
     assert_eq!(rig.feed()["identity_moved"], false, "{}", rig.feed());
 }
 
-/// The hook off: since unlock custody's cutover (the custody plan's row
-/// 13) every pinned host runs a Station link for custody, so the same
-/// re-verify on a live relay link reconnects it once, as with the control
-/// feeds on (§11.4 "An identity change"; it used to keep the link): the
-/// new connection proves its route under the new `host_channel_key` (its
-/// proof verifies against the grown list; the old one no longer does), and
-/// nothing reconnects again. (A relay route that would retire itself at a
-/// fresh challenge on the old socket, the path this replaced, is covered
-/// by reverify_tests.rs.)
+/// The same re-verify in every build (no debug hook needed): the live relay
+/// link reconnects once (§11.4 "An identity change"), the new connection
+/// proves its route under the new `host_channel_key` (its proof verifies
+/// against the grown list; the old one no longer does), and nothing
+/// reconnects again. (A relay route that would retire itself at a fresh
+/// challenge on the old socket is covered by reverify_tests.rs.)
 #[test]
-fn with_the_hook_off_a_reverify_reconnects_the_link_once() {
-    let mut rig = Rig::start(Via::Relay, false, false);
+fn in_every_build_a_reverify_reconnects_the_link_once() {
+    let mut rig = Rig::start(Via::Relay, false);
     let old_link = rig.link();
     let connections = rig.astation.sender();
     let old_proof = proof_on(&rig, old_link);

@@ -697,7 +697,7 @@ impl FakeStation {
         }
         self.retire_suspended();
         // The link served, else the fake's newest (a host whose Station
-        // calls it never served: the hook off).
+        // calls it never served).
         let Some(link) = self.link.or_else(|| self.out.latest()) else {
             return;
         };
@@ -959,11 +959,11 @@ impl FakeStation {
     }
 
     /// Serves `link` until the host's next call of any kind (a
-    /// `control_ack` included; the native mailbox's calls, which a host
-    /// with `host.native_mail` makes on its own, answered as they come)
+    /// `control_ack` included; both mailboxes' calls, which the host makes
+    /// on its own, answered as they come)
     /// arrived (at most a minute) and answers it.
     pub fn next_call(&mut self, link: u64) -> Result<ToStation, RelayError> {
-        let held = self.hold_next(link, |_| true, Some(&|_: &MailboxToStation| true));
+        let held = self.hold_next(link, |_| true, None);
         self.answer_held(held)
     }
 
