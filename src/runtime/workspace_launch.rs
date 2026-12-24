@@ -935,22 +935,18 @@ impl ResolvedWorkspace {
 
 /// A launch's approval at the spawn boundary (its guard): `runtime.toml` in
 /// `config_dir` as re-read now loads with hosting on, still approves
-/// `profile` (and `route`, a launch on message's) as they were, its
+/// `profile` as it was, its
 /// `workspace` still resolves as it did ([`ResolvedWorkspace::still`]), and
 /// the profile isn't Codex's in a clone whose repo's configuration is off
 /// ([`codex_refused`]). Blocking (the disk and Git).
 pub fn still_approved(
     config_dir: &Path,
     profile: &super::host_work::Profile,
-    route: Option<&super::host_work::Route>,
     workspace: &ResolvedWorkspace,
 ) -> bool {
     !codex_refused(&profile.provider, workspace.no_repo_config)
         && Config::load(config_dir).is_ok_and(|c| {
-            c.enabled
-                && c.profile(&profile.id) == Some(profile)
-                && route.is_none_or(|route| c.route(&route.id) == Some(route))
-                && workspace.still(&c)
+            c.enabled && c.profile(&profile.id) == Some(profile) && workspace.still(&c)
         })
 }
 
