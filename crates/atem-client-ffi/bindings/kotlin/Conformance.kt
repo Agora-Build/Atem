@@ -3634,34 +3634,40 @@ fun main(args: Array<String>) {
         }
         eq(built.size, 10, "the refused targets a builder is asked for: $built")
     }
-    check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
+    // A `work_interrupt` that carries a `rollback`: it needs
+    // `host.interrupt_rollback` beside its feature, and a gate names it
+    // with `rollback: true`.
+    fun asksRollback(c: Any?) = c["message"]["data"].obj().containsKey("rollback")
+    check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
         fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
         val asked = items["requests"].arr()
-        eq(asked.size, 5)
+        eq(asked.size, 11)
         for (c in asked) {
             val message = Json.write(c["message"])
             itemRequestCheck(message)
-            eq(itemRequestAvailable(message, listOf(c["feature"].s())), true, "${c["name"]}: its feature")
+            eq(itemRequestAvailable(message, listOf(c["feature"].s())), !asksRollback(c), "${c["name"]}: its feature")
+            eq(itemRequestAvailable(message, listOf(c["feature"].s(), "host.interrupt_rollback")), true, "${c["name"]}: its feature and a rollback's")
             eq(itemRequestAvailable(message, listOf()), false, "${c["name"]}: no feature")
         }
         val askedRefused = items["requests_refused"].arr()
-        eq(askedRefused.size, 18)
+        eq(askedRefused.size, 34)
         for (c in askedRefused) {
             val message = Json.write(c["message"])
             refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
             eq(itemRequestAvailable(message, listOf("host.work", "host.activity")), false, c["name"].s())
         }
         val gates = items["gates"].arr()
-        eq(gates.size, 7)
+        eq(gates.size, 18)
         for (g in gates) {
-            val request = asked.first { it["message"]["data"]["op"] == g["request"] }
+            val rollback = g.obj()["rollback"] == true
+            val request = asked.first { it["message"]["data"]["op"] == g["request"] && asksRollback(it) == rollback }
             eq(itemRequestAvailable(Json.write(request["message"]), g["features"].arr().map { it.s() }), g["available"] as Boolean, Json.write(g))
         }
         throwsCode("not_strict_json") { itemRequestCheck("not json") }
         refusedFor("not a session message", "a request's data alone") { itemRequestCheck(Json.write(asked[0]["message"]["data"])) }
         // A result as the Family event carries it: the whole session message.
         val results = items["results"].arr()
-        eq(results.size, 6)
+        eq(results.size, 13)
         for (c in results) {
             val data = c["result"]
             val read = itemResultRead(session(data))
@@ -3687,7 +3693,7 @@ fun main(args: Array<String>) {
         eq(resultsRefused.size, 17)
         for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
         val answers = items["answers"].arr()
-        eq(answers.size, 21)
+        eq(answers.size, 39)
         for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
         val changes = items["activity_changed"].arr()
         eq(changes.size, 3)
@@ -3707,6 +3713,51 @@ fun main(args: Array<String>) {
         throwsCode("request") { conn.sendWorkResume(task, decision, 1000uL) }
         throwsCode("request") { conn.sendWorkDone(task, decision, 1000uL) }
         throwsCode("request") { conn.sendActivityList(null, 0uL, 1000uL) }
+    }
+    check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+        fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
+        // Each of the four with the feature a host lists to serve it.
+        val features = mapOf("work_cancel" to "host.work", "work_query" to "host.work", "message_query" to "host.messages", "work_interrupt" to "host.work")
+        val four = items["requests"].arr().filter { it["message"]["data"]["op"].s() in features }
+        eq(four.size, 6)
+        for (c in four) eq(c["feature"], features[c["message"]["data"]["op"].s()], c["name"].s())
+        eq(four.count { it["message"]["data"]["op"] == "work_cancel" }, 2, "a cancel of a task, and one of a message")
+        // An interrupt's rollback goes only to a host listing
+        // host.interrupt_rollback too.
+        val rollback = four.filter { asksRollback(it) }
+        eq(rollback.size, 1)
+        eq(rollback[0]["message"]["data"]["op"], "work_interrupt")
+        val asked = Json.write(rollback[0]["message"])
+        eq(itemRequestAvailable(asked, listOf("host.work", "host.interrupt_rollback")), true)
+        eq(itemRequestAvailable(asked, listOf("host.work")), false)
+        eq(itemRequestAvailable(asked, listOf("host.interrupt_rollback")), false)
+        eq(itemRequestAvailable(asked, listOf("host.delegated", "host.interrupt_rollback")), false)
+        // The answers: the status of the item the request names.
+        val answers = items["answers"].arr().filter { it["request"]["data"]["op"].s() in features }
+        eq(answers.size, 17)
+        eq(answers.count { it["answers"] == true }, 7)
+        for (c in answers) {
+            eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
+            if (c["answers"] != true) continue
+            val result = itemResultRead(session(c["result"])).result as ItemResult.Item
+            val d = c["request"]["data"]
+            eq(result.item.id, if (d["op"] == "message_query") d["message_id"] else d["task_id"], c["name"].s())
+        }
+        // A cancel names a task or a message; only a message's query brings
+        // a message's content.
+        val content = answers.filter { (it["result"]["result"]["item"] as? Map<*, *>)?.containsKey("text") == true }
+        eq(content.map { listOf(it["request"]["data"]["op"], it["answers"]) }, listOf(listOf("message_query", true), listOf("work_cancel", false)))
+        eq(answers.any { it["answers"] == true && it["request"]["data"]["op"] == "work_cancel" && it["result"]["result"]["item"]["kind"] == "message" }, true)
+        // The typed sends: a connection that isn't attached refuses each
+        // (`request`); the bindings' Rust tests send them to a host.
+        val conn = ClientConnection("host-a", ClientIdentity(PrincipalKind.NATIVE, "dev-phone", "dev-phone/auth", null), null)
+        val task = rollback[0]["message"]["data"]["task_id"].s()
+        val message = four.first { it["message"]["data"]["op"] == "message_query" }["message"]["data"]["message_id"].s()
+        throwsCode("request") { conn.sendWorkCancel(task, 1000uL) }
+        throwsCode("request") { conn.sendWorkQuery(task, 1000uL) }
+        throwsCode("request") { conn.sendMessageQuery(message, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, null, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, rollback[0]["message"]["data"]["rollback"]["task_id"].s(), 1000uL) }
     }
 
     // --------------------------------------------------- session descriptors

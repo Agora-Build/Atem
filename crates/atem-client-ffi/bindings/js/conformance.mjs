@@ -3072,28 +3072,33 @@ check("items: items, entries and addresses read as the vectors say; targets are 
   }
   eq(built.length, 10, `the refused targets a builder is asked for: ${built}`);
 });
-check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)", () => {
+// A `work_interrupt` that carries a `rollback`: it needs
+// `host.interrupt_rollback` beside its feature, and a gate names it with
+// `rollback: true`.
+const asksRollback = (c) => "rollback" in c.message.data;
+check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)", () => {
   const session = (data) => str({ type: "session", data });
-  eq(items.requests.length, 5);
+  eq(items.requests.length, 11);
   for (const c of items.requests) {
     m.itemRequestCheck(str(c.message));
-    eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), [c.feature]), !asksRollback(c), `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), [c.feature, "host.interrupt_rollback"]), true, `${c.name}: its feature and a rollback's`);
     eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
   }
-  eq(items.requests_refused.length, 18);
+  eq(items.requests_refused.length, 34);
   for (const c of items.requests_refused) {
     refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
     eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
   }
-  eq(items.gates.length, 7);
+  eq(items.gates.length, 18);
   for (const g of items.gates) {
-    const request = items.requests.find((c) => c.message.data.op === g.request);
+    const request = items.requests.find((c) => c.message.data.op === g.request && asksRollback(c) === (g.rollback === true));
     eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
   }
   throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
   refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
   // A result as the Family event carries it: the whole session message.
-  eq(items.results.length, 6);
+  eq(items.results.length, 13);
   for (const c of items.results) {
     const read = m.itemResultRead(session(c.result));
     eq(read.id, c.result.id, c.name);
@@ -3106,7 +3111,7 @@ check("items: work_resume, work_done and activity_list, their results and activi
   }
   eq(items.results_refused.length, 17);
   for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
-  eq(items.answers.length, 21);
+  eq(items.answers.length, 39);
   for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
   eq(items.activity_changed.length, 3);
   for (const c of items.activity_changed) {
@@ -3126,6 +3131,52 @@ check("items: work_resume, work_done and activity_list, their results and activi
   throwsCode(() => conn.sendWorkDone(task, decision, 1000), "request");
   throwsCode(() => conn.sendActivityList(undefined, 0, 1000), "request");
   throwsCode(() => conn.sendActivityList(undefined, -1, 1000), "malformed");
+});
+check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)", () => {
+  const session = (data) => str({ type: "session", data });
+  // Each of the four with the feature a host lists to serve it.
+  const features = { work_cancel: "host.work", work_query: "host.work", message_query: "host.messages", work_interrupt: "host.work" };
+  const four = items.requests.filter((c) => c.message.data.op in features);
+  eq(four.length, 6);
+  for (const c of four) eq(c.feature, features[c.message.data.op], c.name);
+  eq(four.filter((c) => c.message.data.op === "work_cancel").length, 2, "a cancel of a task, and one of a message");
+  // An interrupt's rollback goes only to a host listing
+  // host.interrupt_rollback too.
+  const rollback = four.filter(asksRollback);
+  eq(rollback.length, 1);
+  eq(rollback[0].message.data.op, "work_interrupt");
+  const asked = str(rollback[0].message);
+  eq(m.itemRequestAvailable(asked, ["host.work", "host.interrupt_rollback"]), true);
+  eq(m.itemRequestAvailable(asked, ["host.work"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.interrupt_rollback"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.delegated", "host.interrupt_rollback"]), false);
+  // The answers: the status of the item the request names.
+  const answers = items.answers.filter((c) => c.request.data.op in features);
+  eq(answers.length, 17);
+  eq(answers.filter((c) => c.answers).length, 7);
+  for (const c of answers) {
+    eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+    if (!c.answers) continue;
+    const read = m.itemResultRead(session(c.result));
+    eq(read.result.type, "item", c.name);
+    const d = c.request.data;
+    eq(read.result.item.id, d.op === "message_query" ? d.message_id : d.task_id, c.name);
+  }
+  // A cancel names a task or a message; only a message's query brings a
+  // message's content.
+  const content = answers.filter((c) => c.result.result.item !== undefined && "text" in c.result.result.item);
+  eq(content.map((c) => [c.request.data.op, c.answers]), [["message_query", true], ["work_cancel", false]]);
+  eq(answers.some((c) => c.answers && c.request.data.op === "work_cancel" && c.result.result.item.kind === "message"), true);
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`); the bindings' Rust tests send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const task = rollback[0].message.data.task_id;
+  const message = four.find((c) => c.message.data.op === "message_query").message.data.message_id;
+  throwsCode(() => conn.sendWorkCancel(task, 1000), "request");
+  throwsCode(() => conn.sendWorkQuery(task, 1000), "request");
+  throwsCode(() => conn.sendMessageQuery(message, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, undefined, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, rollback[0].message.data.rollback.task_id, 1000), "request");
 });
 
 // ------------------------------------------------------ session descriptors

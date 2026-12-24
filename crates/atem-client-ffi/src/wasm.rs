@@ -4607,6 +4607,40 @@ impl ClientConnection {
     ) -> JsResult<JsValue> {
         ok(self.0.send_work_done(task_id, request_id, ms(now_ms)?))
     }
+    /// `work_cancel` of the task or the message `itemId`, answered with
+    /// its status: `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkCancel)]
+    pub fn send_work_cancel(&self, item_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_cancel(item_id, ms(now_ms)?))
+    }
+    /// `work_query`, a task's status: `{id, frame}`; only to a host
+    /// listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkQuery)]
+    pub fn send_work_query(&self, task_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_query(task_id, ms(now_ms)?))
+    }
+    /// `message_query`, a message's status (with its content for a message
+    /// to `astation`): `{id, frame}`; only to a host listing
+    /// `host.messages`.
+    #[wasm_bindgen(js_name = sendMessageQuery)]
+    pub fn send_message_query(&self, message_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_message_query(message_id, ms(now_ms)?))
+    }
+    /// `work_interrupt` of the task `taskId`'s running turn, with a
+    /// rollback task under `rollbackTaskId` (else `undefined`), answered
+    /// with the task's status: `{id, frame}`; only to a host listing
+    /// `host.work`, and with a rollback `host.interrupt_rollback` too.
+    #[wasm_bindgen(js_name = sendWorkInterrupt)]
+    pub fn send_work_interrupt(
+        &self,
+        task_id: String,
+        rollback_task_id: Option<String>,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_work_interrupt(task_id, rollback_task_id, ms(now_ms)?))
+    }
     /// `activity_list` after the cursor `after` (0 for the start), of one
     /// project with `projectId` (else `undefined`): `{id, frame}`; only to
     /// a host listing `host.activity`.

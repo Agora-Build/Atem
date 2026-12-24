@@ -4738,19 +4738,21 @@ mod workspace_ops {
     }
 }
 
-/// v0.20.0's item requests (designs/messages-and-tasks.md §9, §12):
-/// `work_resume`, `work_done` and `activity_list` go only to a host that
-/// lists their feature, each tracked until an answer bound to it comes;
-/// `activity_changed` is read once a list was answered on the attachment.
-/// The host's side is a later step: the stand-in's answers are the test's
-/// (`HostCore::items`).
+/// v0.20.0's item requests (designs/messages-and-tasks.md §4.2, §9, §12):
+/// `work_resume`, `work_done` and `activity_list`, and `work_cancel`,
+/// `work_query`, `message_query` and `work_interrupt` sent by their own
+/// methods, go only to a host that lists their feature, each tracked until
+/// an answer bound to it comes; `activity_changed` is read once a list was
+/// answered on the attachment. The host's side is a later step: the
+/// stand-in's answers are the test's (`HostCore::items`).
 mod item_ops {
     use super::*;
-    use atem_client::session::host_work::{HostTarget, WORK_FEATURE};
+    use atem_client::session::host_work::{HostTarget, INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
     use atem_client::session::items::{
-        ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, Item, Kind,
-        Request, Response, ResultBody, Status,
+        ACTIVITY_FEATURE, Activity, ActivityChanged, Content, Entry, EntryFrom, EntryTo, Item,
+        Kind, Reason, Request, Response, ResultBody, Status,
     };
+    use atem_client::session::messages::FEATURE as MESSAGES_FEATURE;
 
     const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000a0";
     const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
@@ -4758,14 +4760,23 @@ mod item_ops {
     const DECISION: &str = "aaaaaaaa-0000-4000-8000-0000000000a3";
     const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
     const PROJECT: &str = "aaaaaaaa-0000-4000-8000-0000000000a5";
+    const MESSAGE: &str = "aaaaaaaa-0000-4000-8000-0000000000a6";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000a7";
     const AT: u64 = 1_793_264_005_000;
 
-    /// The host lists both features and answers with `items`.
+    /// The host lists the requests' features and answers with `items`.
     fn serve(world: &World, items: fn(&Value, &str, &str) -> Vec<Value>) {
         let mut core = world.core.lock().unwrap();
         core.welcome_override = Some(|w| {
-            w.features
-                .extend([WORK_FEATURE, ACTIVITY_FEATURE].map(String::from))
+            w.features.extend(
+                [
+                    WORK_FEATURE,
+                    ACTIVITY_FEATURE,
+                    MESSAGES_FEATURE,
+                    INTERRUPT_ROLLBACK_FEATURE,
+                ]
+                .map(String::from),
+            )
         });
         core.items = Some(items);
     }
@@ -4793,6 +4804,30 @@ mod item_ops {
 
     fn status(task_id: &str, status: Status) -> ResultBody {
         ResultBody::Item(Item::new(task_id, Kind::Task, status, None, 7, AT).unwrap())
+    }
+
+    /// A task's status with its reason.
+    fn reasoned(task_id: &str, status: Status, reason: Reason) -> ResultBody {
+        ResultBody::Item(Item::new(task_id, Kind::Task, status, Some(reason), 8, AT).unwrap())
+    }
+
+    fn message(id: &str, status: Status, reason: Option<Reason>) -> Item {
+        Item::new(id, Kind::Message, status, reason, 2, AT).unwrap()
+    }
+
+    /// A message to `astation` as a member device reads it: with its
+    /// content.
+    fn message_read(id: &str) -> ResultBody {
+        let content = Content {
+            text: "The build is green; say when to tag.".into(),
+            context: Vec::new(),
+            from_session: Some(SES_A.into()),
+        };
+        ResultBody::Item(
+            message(id, Status::Consumed, None)
+                .with_content(content)
+                .unwrap(),
+        )
     }
 
     fn entry(seq: u64, project: Option<&str>) -> Entry {
@@ -4826,13 +4861,21 @@ mod item_ops {
         .to_json()
     }
 
-    /// A decision's task as it then stands; one entry after the cursor, and
+    /// A decision's task as it then stands; the named item's status for a
+    /// cancel, a query and an interrupt; one entry after the cursor, and
     /// the change after it.
     fn honest(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
         let task = data["task_id"].as_str().unwrap_or_default();
         let result = match data["op"].as_str() {
             Some("work_resume") => status(task, Status::Delivered),
             Some("work_done") => status(task, Status::Completed),
+            Some("work_query") => status(task, Status::Working),
+            Some("work_cancel") if task == MESSAGE => {
+                ResultBody::Item(message(task, Status::Cancelled, Some(Reason::BySender)))
+            }
+            Some("work_cancel") => reasoned(task, Status::Cancelled, Reason::ByOwner),
+            Some("work_interrupt") => reasoned(task, Status::Paused, Reason::Interrupted),
+            Some("message_query") => message_read(data["message_id"].as_str().unwrap()),
             _ => {
                 let after = data["after"].as_u64().unwrap();
                 let project = data["project_id"].as_str();
@@ -4874,6 +4917,10 @@ mod item_ops {
         assert_eq!(attached.send_work_resume(TASK, DECISION, now()).err(), none);
         assert_eq!(attached.send_work_done(TASK, DECISION, now()).err(), none);
         assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
+        assert_eq!(attached.send_work_cancel(TASK, now()).err(), none);
+        assert_eq!(attached.send_work_query(TASK, now()).err(), none);
+        assert_eq!(attached.send_message_query(MESSAGE, now()).err(), none);
+        assert_eq!(attached.send_work_interrupt(TASK, None, now()).err(), none);
         let host = host_of(&attached);
         for request in [
             Request::work_resume(MINE, &host, TASK, DECISION),
@@ -4890,6 +4937,219 @@ mod item_ops {
         let mut attached = phone.connect(&mut wire).unwrap();
         assert_eq!(attached.send_activity_list(None, 0, now()).err(), none);
         attached.send_work_done(TASK, DECISION, now()).unwrap();
+        // `host.work` alone: a cancel, a query and an interrupt go; a
+        // message's query needs `host.messages`, an interrupt's rollback
+        // `host.interrupt_rollback`.
+        assert_eq!(attached.send_message_query(MESSAGE, now()).err(), none);
+        assert_eq!(
+            attached
+                .send_work_interrupt(TASK, Some(ROLLBACK), now())
+                .err(),
+            none
+        );
+        attached.send_work_cancel(TASK, now()).unwrap();
+        attached.send_work_query(TASK, now()).unwrap();
+        attached.send_work_interrupt(TASK, None, now()).unwrap();
+    }
+
+    /// A cancel, a query, a message's query and an interrupt sent by their
+    /// own methods are checked as the host reads them and answered with the
+    /// named item's status; a message's query brings a message's content.
+    #[test]
+    fn a_cancel_a_query_and_an_interrupt_are_answered_with_the_items_status() {
+        let world = World::new(&L);
+        serve(&world, honest);
+        let now = || world.mono();
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let invalid = Some(ConnectError::Request("invalid_request"));
+        assert_eq!(attached.send_work_cancel("task-1", now()).err(), invalid);
+        assert_eq!(attached.send_work_query("task-1", now()).err(), invalid);
+        assert_eq!(
+            attached.send_message_query("message-1", now()).err(),
+            invalid
+        );
+        for rollback in [TASK, "undo-1"] {
+            assert_eq!(
+                attached
+                    .send_work_interrupt(TASK, Some(rollback), now())
+                    .err(),
+                invalid,
+                "{rollback}"
+            );
+        }
+
+        let host = host_of(&attached);
+        let answered = |attached: &mut Attached,
+                        wire: &mut Wire,
+                        sent: (String, Vec<u8>),
+                        request: Request|
+         -> Item {
+            let (id, frame) = sent;
+            let events = exchange(attached, wire, &frame, world.mono(), |e| {
+                family(e, "host_work_result").is_some()
+            });
+            let response =
+                Response::from_data(&family(&events, "host_work_result").unwrap()).unwrap();
+            assert_eq!(response.re, id);
+            // The request as the method built it, under the id it drew.
+            let mut asked = request.to_json();
+            asked["data"]["id"] = json!(id);
+            let asked = Request::from_data(&asked["data"]).unwrap();
+            assert!(response.answers(&asked), "{asked:?}");
+            let ResultBody::Item(item) = response.result else {
+                panic!("an item");
+            };
+            item
+        };
+
+        let sent = attached.send_work_cancel(TASK, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_cancel(MINE, &host, TASK),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.reason()),
+            (TASK, Kind::Task, Status::Cancelled, Some(&Reason::ByOwner))
+        );
+        // A cancel names a message by its id too.
+        let sent = attached.send_work_cancel(MESSAGE, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_cancel(MINE, &host, MESSAGE),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status(), item.reason()),
+            (
+                MESSAGE,
+                Kind::Message,
+                Status::Cancelled,
+                Some(&Reason::BySender)
+            )
+        );
+        let sent = attached.send_work_query(TASK, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::work_query(MINE, &host, TASK),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status()),
+            (TASK, Kind::Task, Status::Working)
+        );
+        let sent = attached.send_message_query(MESSAGE, now()).unwrap();
+        let item = answered(
+            &mut attached,
+            &mut wire,
+            sent,
+            Request::message_query(MINE, &host, MESSAGE),
+        );
+        assert_eq!(
+            (item.id(), item.kind(), item.status()),
+            (MESSAGE, Kind::Message, Status::Consumed)
+        );
+        let content = item.content().expect("the message's content");
+        assert_eq!(content.text, "The build is green; say when to tag.");
+        assert_eq!(content.from_session.as_deref(), Some(SES_A));
+        for rollback in [None, Some(ROLLBACK)] {
+            let sent = attached.send_work_interrupt(TASK, rollback, now()).unwrap();
+            let item = answered(
+                &mut attached,
+                &mut wire,
+                sent,
+                Request::work_interrupt(MINE, &host, TASK, rollback),
+            );
+            assert_eq!(
+                (item.id(), item.status(), item.reason()),
+                (TASK, Status::Paused, Some(&Reason::Interrupted))
+            );
+        }
+    }
+
+    /// An answer to one of the four that isn't its request's fails the
+    /// record: another item's status, the rollback task's for an
+    /// interrupt, a message's content for a cancel, a task's status for a
+    /// message's query, and host work's own `task` shape, which the typed
+    /// sends never read.
+    #[test]
+    fn an_answer_to_the_four_not_bound_to_its_request_is_refused() {
+        type Serve = fn(&Value, &str, &str) -> Vec<Value>;
+        let another_item: Serve =
+            |data, gen_, channel| vec![answer(data, gen_, channel, status(OTHER, Status::Working))];
+        let rollback_task: Serve = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(ROLLBACK, Status::Delivered),
+            )]
+        };
+        let content: Serve =
+            |data, gen_, channel| vec![answer(data, gen_, channel, message_read(MESSAGE))];
+        let a_task: Serve = |data, gen_, channel| {
+            vec![answer(
+                data,
+                gen_,
+                channel,
+                status(MESSAGE, Status::Delivered),
+            )]
+        };
+        let host_works: Serve = |data, gen_, channel| {
+            let mut sent = answer(data, gen_, channel, status(TASK, Status::Working));
+            sent["data"]["result"] = json!({"kind": "task", "task": {"task_id": TASK}});
+            vec![sent]
+        };
+        type Send = fn(&mut Attached, u64) -> (String, Vec<u8>);
+        let cancel: Send = |a, now| a.send_work_cancel(TASK, now).unwrap();
+        let cancel_message: Send = |a, now| a.send_work_cancel(MESSAGE, now).unwrap();
+        let query: Send = |a, now| a.send_work_query(TASK, now).unwrap();
+        let message_query: Send = |a, now| a.send_message_query(MESSAGE, now).unwrap();
+        let interrupt: Send = |a, now| a.send_work_interrupt(TASK, Some(ROLLBACK), now).unwrap();
+        let unbound = "unbound host work result";
+        for (what, items, send, refused) in [
+            ("another item for a cancel", another_item, cancel, unbound),
+            ("another item for a query", another_item, query, unbound),
+            (
+                "the rollback task's status",
+                rollback_task,
+                interrupt,
+                unbound,
+            ),
+            (
+                "a message's content for a cancel",
+                content,
+                cancel_message,
+                unbound,
+            ),
+            (
+                "a task's status for a message's query",
+                a_task,
+                message_query,
+                unbound,
+            ),
+            ("host work's task shape", host_works, query, "kind"),
+        ] {
+            let world = World::new(&L);
+            serve(&world, items);
+            let phone = Device::native(&world, "dev-phone", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = phone.connect(&mut wire).unwrap();
+            let (_, frame) = send(&mut attached, world.mono());
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, world.mono()).err(),
+                Some(ConnectError::Malformed(refused)),
+                "{what}"
+            );
+        }
     }
 
     /// A decision is checked as the host reads it, sent once while it waits,

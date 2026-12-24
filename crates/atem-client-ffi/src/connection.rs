@@ -1007,6 +1007,51 @@ impl ClientConnection {
         self.request(|a| a.send_work_done(&task_id, &request_id, now_ms))
     }
 
+    /// `work_cancel` (feature `host.work`; designs/messages-and-tasks.md
+    /// §9, §10): cancel the task or the message `item_id`. Refused
+    /// (`Request` "host feature not available", nothing sealed) to a host
+    /// that doesn't list `host.work`. The answer, a `host_work_result`
+    /// with this request's `id` as `re` and the item's status in the one
+    /// status shape, arrives as a `session` `Family` event
+    /// (`item_result_read`); one that doesn't answer it (another item's
+    /// status, or host work's own `task` or `message` shape) fails
+    /// `on_frame` `malformed` and closes the channel. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`. The same op through
+    /// `send` is host work's request, answered in host work's shape.
+    pub fn send_work_cancel(&self, item_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_work_cancel(&item_id, now_ms))
+    }
+
+    /// `work_query` (feature `host.work`; §4.2): the status of the task
+    /// `task_id`. Sent and answered as `send_work_cancel`.
+    pub fn send_work_query(&self, task_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_work_query(&task_id, now_ms))
+    }
+
+    /// `message_query` (feature `host.messages`; §4.2): the status of the
+    /// message `message_id`. Sent and answered as `send_work_cancel`; for a
+    /// message to `astation` a member device reads, the answer's item
+    /// carries the message's content too (`ItemInfo.content`, §4.3).
+    pub fn send_message_query(&self, message_id: String, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_message_query(&message_id, now_ms))
+    }
+
+    /// `work_interrupt` (feature `host.work`; host-work-v1 §11.2, §4.2):
+    /// interrupt the running turn of the task `task_id`. With
+    /// `rollback_task_id`, a fresh UUID v4 other than `task_id`, the host
+    /// also queues a rollback task under that id; that form goes only to a
+    /// host that lists `host.interrupt_rollback` too. Sent and answered as
+    /// `send_work_cancel`: the answer is the interrupted task's status
+    /// (follow the rollback task with `send_work_query`).
+    pub fn send_work_interrupt(
+        &self,
+        task_id: String,
+        rollback_task_id: Option<String>,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        self.request(|a| a.send_work_interrupt(&task_id, rollback_task_id.as_deref(), now_ms))
+    }
+
     /// `activity_list` (feature `host.activity`; §12): the host's activity
     /// entries with `seq` above `after` (0 for the start), of one project
     /// with `project_id`, at most 64 a page. Refused (`Request` "host

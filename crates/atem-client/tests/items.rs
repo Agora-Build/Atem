@@ -4,8 +4,8 @@
 mod support;
 
 use atem_client::session::host_work::{
-    ContextKind, ContextSnapshot, HostTarget, ReplyState, ResultReply, WORK_FEATURE, digest,
-    result_id,
+    ContextKind, ContextSnapshot, HostTarget, INTERRUPT_ROLLBACK_FEATURE, ReplyState, ResultReply,
+    WORK_FEATURE, digest, result_id,
 };
 use atem_client::session::items::{
     ACTIVITY_FEATURE, Activity, ActivityChanged, Address, Aim, Content, Entry, EntryFrom, EntryTo,
@@ -13,6 +13,7 @@ use atem_client::session::items::{
     ProjectAddress, Reason, Receipt, Request, Response, ResultBody, Status, Target,
     project_address_ok, replaces, repo_part_ok,
 };
+use atem_client::session::messages::FEATURE as MESSAGES_FEATURE;
 use serde_json::{Map, Value, json};
 use support::*;
 
@@ -1505,6 +1506,8 @@ const ANSWER: &str = "33333333-3333-4333-8333-333333333333";
 const ATTACHMENT: &str = "44444444-4444-4444-8444-444444444444";
 const OTHER_PROJECT: &str = "5f6a7b8c-9d0e-4f1a-b2c3-d4e5f6a7b8c9";
 const SES_D: &str = "ses-dddddddddddd";
+/// A rollback task's id.
+const ROLLBACK: &str = "55555555-5555-4555-8555-555555555555";
 
 fn set(mut o: Value, key: &str, value: Value) -> Value {
     o[key] = value;
@@ -1528,6 +1531,23 @@ fn list(project_id: Option<&str>, after: u64) -> Request {
     Request::activity_list(MSG, &host_triple(), project_id, after)
 }
 
+/// A cancel of the task or the message `id`.
+fn cancel(id: &str) -> Request {
+    Request::work_cancel(MSG, &host_triple(), id)
+}
+
+fn query() -> Request {
+    Request::work_query(MSG, &host_triple(), TASK)
+}
+
+fn message_query() -> Request {
+    Request::message_query(MSG, &host_triple(), MESSAGE)
+}
+
+fn interrupt(rollback: Option<&str>) -> Request {
+    Request::work_interrupt(MSG, &host_triple(), TASK, rollback)
+}
+
 fn requests() -> Vec<(&'static str, Request)> {
     vec![
         ("resume a task paused with its turn over", resume()),
@@ -1541,14 +1561,28 @@ fn requests() -> Vec<(&'static str, Request)> {
             list(Some(PROJECT), 41),
         ),
         ("the largest cursor", list(None, (1 << 53) - 1)),
+        ("cancel a task", cancel(TASK)),
+        ("cancel a message", cancel(MESSAGE)),
+        ("a task's status", query()),
+        ("a message's status", message_query()),
+        ("interrupt a task's running turn", interrupt(None)),
+        (
+            "interrupt a task's turn and queue its rollback task",
+            interrupt(Some(ROLLBACK)),
+        ),
     ]
 }
 
-/// Messages whose `data` no reader takes as one of the three requests, each
+/// Messages whose `data` no reader takes as one of the seven requests, each
 /// with why.
 fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
     let resume = || resume().to_json()["data"].clone();
     let list = || list(Some(PROJECT), 41).to_json()["data"].clone();
+    let cancel = || cancel(TASK).to_json()["data"].clone();
+    let query = || query().to_json()["data"].clone();
+    let message_query = || message_query().to_json()["data"].clone();
+    let interrupt = || interrupt(None).to_json()["data"].clone();
+    let rollback = |value: Value| set(interrupt(), "rollback", value);
     let mut no_gen = resume();
     no_gen["host"]
         .as_object_mut()
@@ -1588,7 +1622,7 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
         ),
         ("a host triple without its generation", no_gen, "host"),
         (
-            "an op that is none of the three",
+            "an op that is none of the seven",
             set(resume(), "op", json!("work_retry")),
             "op",
         ),
@@ -1629,11 +1663,95 @@ fn requests_refused() -> Vec<(&'static str, Value, &'static str)> {
             set(list(), "request_id", json!(DECISION)),
             "members",
         ),
+        (
+            "a cancel without its task_id",
+            unset(cancel(), "task_id"),
+            "members",
+        ),
+        (
+            "a cancel with a request_id",
+            set(cancel(), "request_id", json!(DECISION)),
+            "members",
+        ),
+        (
+            "a cancel naming its message by message_id",
+            set(unset(cancel(), "task_id"), "message_id", json!(MESSAGE)),
+            "members",
+        ),
+        (
+            "a cancel of a UUID v5",
+            set(cancel(), "task_id", json!(result_id(TASK))),
+            "task_id",
+        ),
+        (
+            "a cancel with a rollback",
+            set(cancel(), "rollback", json!({"task_id": ROLLBACK})),
+            "members",
+        ),
+        (
+            "a query of a UUID v5",
+            set(query(), "task_id", json!(result_id(TASK))),
+            "task_id",
+        ),
+        (
+            "a query with a null task_id",
+            set(query(), "task_id", Value::Null),
+            "members",
+        ),
+        (
+            "a message query naming a task_id",
+            set(
+                unset(message_query(), "message_id"),
+                "task_id",
+                json!(MESSAGE),
+            ),
+            "members",
+        ),
+        (
+            "a message_id that is no UUID v4",
+            set(message_query(), "message_id", json!("message-1")),
+            "message_id",
+        ),
+        ("a null rollback", rollback(Value::Null), "members"),
+        (
+            "a rollback that is an id, not an object",
+            rollback(json!(ROLLBACK)),
+            "rollback",
+        ),
+        (
+            "a rollback without its task_id",
+            rollback(json!({})),
+            "rollback",
+        ),
+        (
+            "a rollback with a member it doesn't have",
+            rollback(json!({"task_id": ROLLBACK, "prompt": "undo it"})),
+            "rollback",
+        ),
+        (
+            "a rollback id that is no UUID v4",
+            rollback(json!({"task_id": "undo-1"})),
+            "rollback",
+        ),
+        (
+            "a rollback under the interrupted task's own id",
+            rollback(json!({"task_id": TASK})),
+            "rollback",
+        ),
+        (
+            "an interrupt of a UUID v5, with a rollback no reader takes",
+            set(
+                rollback(json!({"task_id": "undo-1"})),
+                "task_id",
+                json!(result_id(TASK)),
+            ),
+            "task_id",
+        ),
     ]
 }
 
 #[test]
-fn the_three_requests_read_as_they_were_built() {
+fn the_requests_read_as_they_were_built() {
     for (name, request) in requests() {
         assert!(request.valid(), "{name}");
         let message = request.to_json();
@@ -1669,6 +1787,19 @@ fn the_three_requests_read_as_they_were_built() {
         ),
         (list(Some("atem"), 0), "project_id"),
         (list(None, 1 << 53), "after"),
+        (cancel("task"), "task_id"),
+        (cancel(&result_id(TASK)), "task_id"),
+        (Request::work_query(MSG, &host_triple(), "task"), "task_id"),
+        (
+            Request::message_query(MSG, &host_triple(), "message"),
+            "message_id",
+        ),
+        (
+            Request::work_interrupt(MSG, &host_triple(), "task", None),
+            "task_id",
+        ),
+        (interrupt(Some("undo-1")), "rollback"),
+        (interrupt(Some(TASK)), "rollback"),
     ] {
         assert!(!request.valid(), "{request:?}");
         assert_eq!(Request::from_data(&request.to_json()["data"]), Err(why));
@@ -1680,13 +1811,22 @@ fn the_three_requests_read_as_they_were_built() {
         json!("x".repeat(256 * 1024)),
     );
     assert_eq!(Request::from_data(&large), Err("too large"));
-    // A decision is host work's; the list has its own feature.
+    // A decision is host work's; the list has its own feature. A cancel, a
+    // query and an interrupt are host work's too, a message's query host
+    // messages': the features hosting lists for them already.
     assert_eq!(WORK_FEATURE, "host.work");
     assert_eq!(ACTIVITY_FEATURE, "host.activity");
+    assert_eq!(MESSAGES_FEATURE, "host.messages");
+    assert_eq!(INTERRUPT_ROLLBACK_FEATURE, "host.interrupt_rollback");
     for (request, feature) in [
         (resume(), WORK_FEATURE),
         (done(), WORK_FEATURE),
         (list(None, 0), ACTIVITY_FEATURE),
+        (cancel(TASK), WORK_FEATURE),
+        (cancel(MESSAGE), WORK_FEATURE),
+        (query(), WORK_FEATURE),
+        (message_query(), MESSAGES_FEATURE),
+        (interrupt(None), WORK_FEATURE),
     ] {
         assert_eq!(request.feature(), feature);
         assert!(request.available_in(&[feature]));
@@ -1695,6 +1835,23 @@ fn the_three_requests_read_as_they_were_built() {
     }
     assert!(!resume().available_in(&[ACTIVITY_FEATURE]));
     assert!(!list(None, 0).available_in(&[WORK_FEATURE]));
+    assert!(!message_query().available_in(&[WORK_FEATURE]));
+    assert!(!query().available_in(&[MESSAGES_FEATURE]));
+    // An interrupt is host work's, no longer host.delegated's; with a
+    // rollback it needs host.interrupt_rollback too.
+    assert!(!interrupt(None).available_in(&["host.delegated"]));
+    let rollback = interrupt(Some(ROLLBACK));
+    assert_eq!(rollback.feature(), WORK_FEATURE);
+    assert!(!rollback.available_in(&[WORK_FEATURE]));
+    assert!(!rollback.available_in(&[INTERRUPT_ROLLBACK_FEATURE]));
+    assert!(!rollback.available_in(&["host.delegated", INTERRUPT_ROLLBACK_FEATURE]));
+    assert!(rollback.available_in(&[INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE]));
+}
+
+/// Whether a request is a `work_interrupt` with `rollback`: what a gate's
+/// `rollback: true` says.
+fn asks_rollback(request: &Request) -> bool {
+    request.to_json()["data"].get("rollback").is_some()
 }
 
 fn gates() -> Value {
@@ -1706,14 +1863,38 @@ fn gates() -> Value {
         (list(None, 0), vec![ACTIVITY_FEATURE]),
         (list(None, 0), vec![WORK_FEATURE]),
         (list(None, 0), vec!["host.delegated", "host.messages"]),
+        (cancel(TASK), vec![WORK_FEATURE]),
+        (cancel(TASK), vec![MESSAGES_FEATURE, ACTIVITY_FEATURE]),
+        (query(), vec![WORK_FEATURE]),
+        (query(), vec![]),
+        (message_query(), vec![MESSAGES_FEATURE]),
+        (message_query(), vec![WORK_FEATURE]),
+        (interrupt(None), vec![WORK_FEATURE]),
+        (
+            interrupt(None),
+            vec!["host.delegated", INTERRUPT_ROLLBACK_FEATURE],
+        ),
+        (
+            interrupt(Some(ROLLBACK)),
+            vec![WORK_FEATURE, INTERRUPT_ROLLBACK_FEATURE],
+        ),
+        (interrupt(Some(ROLLBACK)), vec![WORK_FEATURE]),
+        (
+            interrupt(Some(ROLLBACK)),
+            vec!["host.delegated", INTERRUPT_ROLLBACK_FEATURE],
+        ),
     ]
     .into_iter()
     .map(|(request, features)| {
-        json!({
+        let mut gate = json!({
             "request": request.to_json()["data"]["op"],
             "features": features,
             "available": request.available_in(&features),
-        })
+        });
+        if asks_rollback(&request) {
+            gate["rollback"] = json!(true);
+        }
+        gate
     })
     .collect()
 }
@@ -2249,6 +2430,17 @@ fn task_item(status: Status, reason: Option<Reason>, n: u64) -> ResultBody {
     ResultBody::Item(Item::new(TASK, Kind::Task, status, reason, n, AT).unwrap())
 }
 
+fn message_item(status: Status, reason: Option<Reason>, n: u64) -> ResultBody {
+    ResultBody::Item(Item::new(MESSAGE, Kind::Message, status, reason, n, AT).unwrap())
+}
+
+/// A message to `astation` as a member device's `message_query` reads it:
+/// Consumed by that read, with its content (§4.3).
+fn message_read() -> ResultBody {
+    let item = Item::new(MESSAGE, Kind::Message, Status::Consumed, None, 1, AT).unwrap();
+    ResultBody::Item(item.with_content(content(Some(SES_A))).unwrap())
+}
+
 /// `host_work_result`s that read.
 fn results() -> Vec<(&'static str, Response)> {
     vec![
@@ -2278,6 +2470,46 @@ fn results() -> Vec<(&'static str, Response)> {
         (
             "nothing new",
             response(&list(None, 9), ResultBody::Activity(page(9..9, 9, false))),
+        ),
+        (
+            "a cancelled task",
+            response(
+                &cancel(TASK),
+                task_item(Status::Cancelled, Some(Reason::ByOwner), 8),
+            ),
+        ),
+        (
+            "a cancelled message",
+            response(
+                &cancel(MESSAGE),
+                message_item(Status::Cancelled, Some(Reason::BySender), 3),
+            ),
+        ),
+        (
+            "a task's status",
+            response(&query(), task_item(Status::Working, None, 3)),
+        ),
+        (
+            "a message's status",
+            response(&message_query(), message_item(Status::Consumed, None, 2)),
+        ),
+        (
+            "a message to astation, read with its content",
+            response(&message_query(), message_read()),
+        ),
+        (
+            "an interrupted task",
+            response(
+                &interrupt(None),
+                task_item(Status::Paused, Some(Reason::Interrupted), 5),
+            ),
+        ),
+        (
+            "an interrupted task, its rollback task queued",
+            response(
+                &interrupt(Some(ROLLBACK)),
+                task_item(Status::Paused, Some(Reason::Interrupted), 5),
+            ),
         ),
     ]
 }
@@ -2389,6 +2621,13 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             list(None, 4),
             list(Some(OTHER_PROJECT), 0),
             list(None, 9),
+            cancel(TASK),
+            cancel(MESSAGE),
+            query(),
+            message_query(),
+            message_query(),
+            interrupt(None),
+            interrupt(Some(ROLLBACK)),
         ])
         .map(|((name, response), request)| (name, request, response, true))
         .collect();
@@ -2482,6 +2721,72 @@ fn answers() -> Vec<(&'static str, Request, Response, bool)> {
             list(Some(OTHER_PROJECT), 8),
             response(&list(Some(OTHER_PROJECT), 8), pages(9..9, 9, false)),
             true,
+        ),
+        (
+            "another item's status for a cancel",
+            cancel(TASK),
+            response(&cancel(TASK), item(&item_id(4), Kind::Task)),
+            false,
+        ),
+        (
+            "a message's content for a cancel",
+            cancel(MESSAGE),
+            response(&cancel(MESSAGE), message_read()),
+            false,
+        ),
+        (
+            "a page for a cancel",
+            cancel(TASK),
+            response(&cancel(TASK), pages(0..4, 4, true)),
+            false,
+        ),
+        (
+            "a message's status for a task's query",
+            query(),
+            response(&query(), item(TASK, Kind::Message)),
+            false,
+        ),
+        (
+            "another task's status for a query",
+            query(),
+            response(&query(), item(&item_id(4), Kind::Task)),
+            false,
+        ),
+        (
+            "a task's status for a message's query",
+            message_query(),
+            response(&message_query(), item(MESSAGE, Kind::Task)),
+            false,
+        ),
+        (
+            "another message's status",
+            message_query(),
+            response(&message_query(), item(&item_id(4), Kind::Message)),
+            false,
+        ),
+        (
+            "a page for a message's query",
+            message_query(),
+            response(&message_query(), pages(0..4, 4, true)),
+            false,
+        ),
+        (
+            "the rollback task's status for an interrupt",
+            interrupt(Some(ROLLBACK)),
+            response(&interrupt(Some(ROLLBACK)), item(ROLLBACK, Kind::Task)),
+            false,
+        ),
+        (
+            "a message's status for an interrupt",
+            interrupt(None),
+            response(&interrupt(None), item(TASK, Kind::Message)),
+            false,
+        ),
+        (
+            "a status for the list, from a query's answer",
+            list(None, 0),
+            response(&list(None, 0), message_item(Status::Consumed, None, 2)),
+            false,
         ),
     ]);
     cases
@@ -2680,7 +2985,7 @@ fn calls() -> Map<String, Value> {
 
 // ------------------------------------------------------------ the file
 
-const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more) and `activity_list` (§12), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request`. entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the three requests, `{kind: item, item}` for a decision and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple, the decided task's own status, or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
+const NOTE: &str = "Items of v0.20.0 (designs/messages-and-tasks.md), read and built by the shared core (crates/atem-client, session/items). statuses: the eight statuses in §5's order with their wire names; `finished_message` and `finished_task` (whether an item of that kind with the status is finished: Completed or Cancelled, or, for a message, Consumed), `receipt` (a receipt may carry it; the others only a sender records) and whether a message or a task can have it. reasons: every reason of §6's table and more texts of those with a varying part, each `text` beside its `status` reading as `reason` (`name` is the reason's name in code, never on the wire; `host`, `k` and `n`, `sessions` its varying parts; `turn_over` for a Paused task's reason: false while the turn is alive, true once it is over). reasons_unknown: texts under the hint detail's rules that are no reason of the table beside that status (another status's reason included): each reads as an unknown reason that keeps its text, and no reader refuses its status for it. reasons_refused: texts that are no reason beside any status (empty, over 256 bytes, a control or format character). several_agents_match: the agents `matched` give the reason `text`: the ids ascending, each once, as many as fit in 256 bytes. items: `host_work_result` results `{kind: item, item}` that read (§4.2, with §4.3's `text`, `context` and `from_session` of a message to astation that a member device reads); items_refused: ones no reader takes, each with `why` (the member or rule that refuses it). receipts: a receipt's sealed plaintext as text, the jcs of `{kind: receipt, …}` (§7), its `answer` a reply in state `submitted` that isn't dropped; receipts_refused with `why`. addresses: texts that parse by §3's splitting rule into `project`, `host`, `repo` and `session` (an absent part has no member), or the word `astation`; each formats back to its text; addresses_refused with `why`. targets: a channel request's `target` (§4.2), the host triple with `session_id` and `process_gen`, or with `project_id` and an optional `repo` and `session`; targets_refused with `why`. requests: the `session` messages `work_resume` and `work_done` (§9: a person's decision about a task Paused with its turn over; `request_id` makes a repeat return the status and do nothing more), `activity_list` (§12), and `work_cancel` (its `task_id` the id of a task or of a message), `work_query`, `message_query` and `work_interrupt` with its optional `rollback` (§4.2, §10; host-work-v1 §11.2), each with the `feature` a host lists to serve it; requests_refused: messages no reader takes as one of them, each with `why` (a host answers every one `invalid_request`). gates: whether a host whose welcome lists `features` is sent the `request` (its op; `rollback: true` for a `work_interrupt` that carries a `rollback`, which needs `host.interrupt_rollback` too). entries: activity entries that read (§12: no text, context or answer; `n` 0 before the target host's first receipt, always with `sent` and `relayed` and with a `cancelled` the sending host recorded itself, every other status with `n` from 1; `sessions` left out while no agent was reached); entries_refused with `why`. results: `host_work_result` data answering the seven requests, `{kind: item, item}` for every one but the list and `{kind: activity, entries, next, more}` for the list; results_refused with `why`. answers: a `request`, a `result` that reads, and whether it answers the request: its `re` and host triple; then the status of the item the request names (a task's for a decision, a `work_query` and a `work_interrupt`, never its rollback task's; a task's or a message's for a `work_cancel`; a message's for a `message_query`, which alone may come with the message's content), or a page whose entries all come after the cursor and belong to the project asked for, its `next` never behind the cursor and ahead of it when `more`. activity_changed: the unsolicited `session` message a host sends a channel after it answered an `activity_list` there, one entry each; activity_changed_refused with `why`.";
 
 fn vectors() -> Value {
     let mut file = Map::new();
@@ -2836,10 +3141,15 @@ fn the_items_file() {
     }
     for case in file["gates"].as_array().unwrap() {
         let features: Vec<String> = serde_json::from_value(case["features"].clone()).unwrap();
+        let rollback = case.get("rollback").is_some();
+        assert!(!rollback || case["rollback"] == true, "{case}");
         let request = requests()
             .into_iter()
             .map(|(_, request)| request)
-            .find(|request| request.to_json()["data"]["op"] == case["request"])
+            .find(|request| {
+                request.to_json()["data"]["op"] == case["request"]
+                    && asks_rollback(request) == rollback
+            })
             .unwrap();
         assert_eq!(
             json!(request.available_in(&features)),

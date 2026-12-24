@@ -90,9 +90,11 @@
 //!   serves them yet): a message's or a task's status and its reason, the
 //!   status shape a request is answered with, the activity list's entries
 //!   and pages, an address and a channel request's target, and the checks
-//!   the connection applies to `work_resume`, `work_done` and
-//!   `activity_list` (`ClientConnection::send_work_resume`,
-//!   `send_work_done` and `send_activity_list` send them); the
+//!   the connection applies to `work_resume`, `work_done`, `work_cancel`,
+//!   `work_query`, `message_query`, `work_interrupt` and `activity_list`
+//!   (`ClientConnection::send_work_resume`, `send_work_done`,
+//!   `send_work_cancel`, `send_work_query`, `send_message_query`,
+//!   `send_work_interrupt` and `send_activity_list` send them); the
 //!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the

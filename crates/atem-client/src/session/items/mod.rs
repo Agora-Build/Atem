@@ -5,8 +5,9 @@
 //! status shape a channel request is answered with ([`Item`], §4.2) and the
 //! receipt between hosts ([`Receipt`], §7), an address ([`Address`], §3),
 //! a channel request's target ([`Target`], §4.2), and the requests
-//! `work_resume`, `work_done` and `activity_list` with their answers and
-//! `activity_changed` ([`Request`], [`Response`], §9, §12).
+//! `work_resume`, `work_done`, `work_cancel`, `work_query`, `message_query`,
+//! `work_interrupt` and `activity_list` with their answers and
+//! `activity_changed` ([`Request`], [`Response`], §4.2, §9, §12).
 //!
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.

@@ -442,7 +442,10 @@ fn every_target_is_built_as_the_vectors_say() {
 #[test]
 fn every_request_reads_as_the_vectors_say() {
     let file = vectors();
-    let requests = cases(&file, "requests", 5);
+    let requests = cases(&file, "requests", 11);
+    // A `work_interrupt` that carries a `rollback`: it needs
+    // `host.interrupt_rollback` beside its feature.
+    let asks_rollback = |case: &Value| case["message"]["data"].get("rollback").is_some();
     for case in requests {
         let message = case["message"].to_string();
         assert_eq!(
@@ -451,14 +454,24 @@ fn every_request_reads_as_the_vectors_say() {
             "{}",
             case["name"]
         );
-        assert!(
+        assert_eq!(
             item_request_available(message.clone(), vec![text(&case["feature"])]),
+            !asks_rollback(case),
+            "{}",
+            case["name"]
+        );
+        assert!(
+            item_request_available(
+                message.clone(),
+                vec![text(&case["feature"]), "host.interrupt_rollback".into()]
+            ),
             "{}",
             case["name"]
         );
         assert!(!item_request_available(message, vec![]), "{}", case["name"]);
     }
-    for case in cases(&file, "requests_refused", 18) {
+    assert_eq!(requests.iter().filter(|c| asks_rollback(c)).count(), 1);
+    for case in cases(&file, "requests_refused", 34) {
         let message = case["message"].to_string();
         assert_eq!(
             refusal(item_request_check(message.clone())),
@@ -472,10 +485,12 @@ fn every_request_reads_as_the_vectors_say() {
             case["name"]
         );
     }
-    for gate in cases(&file, "gates", 7) {
+    for gate in cases(&file, "gates", 18) {
+        // `rollback: true` names the interrupt that carries a rollback.
+        let rollback = gate.get("rollback").is_some();
         let request = requests
             .iter()
-            .find(|c| c["message"]["data"]["op"] == gate["request"])
+            .find(|c| c["message"]["data"]["op"] == gate["request"] && asks_rollback(c) == rollback)
             .unwrap_or_else(|| panic!("{}", gate["request"]));
         let features: Vec<String> = serde_json::from_value(gate["features"].clone()).unwrap();
         assert_eq!(
@@ -525,7 +540,7 @@ fn every_entry_reads_as_the_vectors_say() {
 #[test]
 fn every_result_reads_as_the_vectors_say() {
     let file = vectors();
-    for case in cases(&file, "results", 6) {
+    for case in cases(&file, "results", 13) {
         let data = &case["result"];
         let read =
             item_result_read(session(data)).unwrap_or_else(|e| panic!("{}: {e:?}", case["name"]));
@@ -571,7 +586,7 @@ fn every_result_reads_as_the_vectors_say() {
 #[test]
 fn every_answers_case_correlates_as_the_vectors_say() {
     let file = vectors();
-    let answers = cases(&file, "answers", 21);
+    let answers = cases(&file, "answers", 39);
     for case in answers {
         assert_eq!(
             item_result_answers(case["request"].to_string(), session(&case["result"])),

@@ -4256,28 +4256,34 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(built.count, 10, "the refused targets a builder is asked for: \(built)")
         }
-        check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
+        // A `work_interrupt` that carries a `rollback`: it needs
+        // `host.interrupt_rollback` beside its feature, and a gate names it
+        // with `rollback: true`.
+        func asksRollback(_ c: [String: Any]) -> Bool { o(o(c["message"])["data"])["rollback"] != nil }
+        check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
             func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
             func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
             let asked = a(items["requests"]).map(o)
-            try eq(asked.count, 5)
+            try eq(asked.count, 11)
             for c in asked {
                 let message = js(c["message"]!)
                 try itemRequestCheck(messageJson: message)
-                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), !asksRollback(c), "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"]), "host.interrupt_rollback"]), true, "\(s(c["name"])): its feature and a rollback's")
                 try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
             }
             let askedRefused = a(items["requests_refused"]).map(o)
-            try eq(askedRefused.count, 18)
+            try eq(askedRefused.count, 34)
             for c in askedRefused {
                 let message = js(c["message"]!)
                 try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
                 try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
             }
             let gates = a(items["gates"]).map(o)
-            try eq(gates.count, 7)
+            try eq(gates.count, 18)
             for g in gates {
-                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) }) else { throw Failure(description: "\(s(g["request"])): no request") }
+                let rollback = (g["rollback"] as? Bool) == true
+                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) && asksRollback($0) == rollback }) else { throw Failure(description: "\(s(g["request"])): no request") }
                 try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
             }
             try throwsCode("not_strict_json") { try itemRequestCheck(messageJson: "not json") }
@@ -4285,7 +4291,7 @@ final class ConformanceTests: XCTestCase {
             // A result as the Family event carries it: the whole session
             // message.
             let results = a(items["results"]).map(o)
-            try eq(results.count, 6)
+            try eq(results.count, 13)
             for c in results {
                 let result = o(c["result"])
                 let read = try itemResultRead(messageJson: session(result))
@@ -4306,7 +4312,7 @@ final class ConformanceTests: XCTestCase {
             try eq(resultsRefused.count, 17)
             for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
             let answers = a(items["answers"]).map(o)
-            try eq(answers.count, 21)
+            try eq(answers.count, 39)
             for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
             let changes = a(items["activity_changed"]).map(o)
             try eq(changes.count, 3)
@@ -4326,6 +4332,55 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("request") { _ = try conn.sendWorkResume(taskId: task, requestId: decision, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendWorkDone(taskId: task, requestId: decision, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendActivityList(projectId: nil, after: 0, nowMs: 1000) }
+        }
+        check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            func asks(_ c: [String: Any]) -> [String: Any] { o(o(c["request"])["data"]) }
+            func answered(_ c: [String: Any]) -> [String: Any] { (o(o(c["result"])["result"])["item"] as? [String: Any]) ?? [:] }
+            // Each of the four with the feature a host lists to serve it.
+            let features = ["work_cancel": "host.work", "work_query": "host.work", "message_query": "host.messages", "work_interrupt": "host.work"]
+            let four = a(items["requests"]).map(o).filter { features[s(dataOf($0)["op"])] != nil }
+            try eq(four.count, 6)
+            for c in four { try eq(s(c["feature"]), features[s(dataOf(c)["op"])]!, s(c["name"])) }
+            try eq(four.filter { s(dataOf($0)["op"]) == "work_cancel" }.count, 2, "a cancel of a task, and one of a message")
+            // An interrupt's rollback goes only to a host listing
+            // host.interrupt_rollback too.
+            let rollback = four.filter(asksRollback)
+            try eq(rollback.count, 1)
+            try eq(s(dataOf(rollback[0])["op"]), "work_interrupt")
+            let asked = js(rollback[0]["message"]!)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work", "host.interrupt_rollback"]), true)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.interrupt_rollback"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.delegated", "host.interrupt_rollback"]), false)
+            // The answers: the status of the item the request names.
+            let answers = a(items["answers"]).map(o).filter { features[s(asks($0)["op"])] != nil }
+            try eq(answers.count, 17)
+            try eq(answers.filter { $0["answers"] as! Bool }.count, 7)
+            for c in answers {
+                try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"]))
+                if !(c["answers"] as! Bool) { continue }
+                guard case let .item(item) = try itemResultRead(messageJson: session(c["result"]!)).result else { throw Failure(description: "\(s(c["name"])): no item") }
+                let d = asks(c)
+                try eq(item.id, s(d["op"]) == "message_query" ? s(d["message_id"]) : s(d["task_id"]), s(c["name"]))
+            }
+            // A cancel names a task or a message; only a message's query
+            // brings a message's content.
+            let content = answers.filter { answered($0)["text"] != nil }
+            try eq(content.map { "\(s(asks($0)["op"])) \($0["answers"] as! Bool)" }, ["message_query true", "work_cancel false"])
+            try eq(answers.contains { ($0["answers"] as! Bool) && s(asks($0)["op"]) == "work_cancel" && s(answered($0)["kind"]) == "message" }, true)
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            let task = s(dataOf(rollback[0])["task_id"])
+            let message = s(dataOf(four.first { s(dataOf($0)["op"]) == "message_query" }!)["message_id"])
+            let rollbackTask = s(o(dataOf(rollback[0])["rollback"])["task_id"])
+            try throwsCode("request") { _ = try conn.sendWorkCancel(itemId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkQuery(taskId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendMessageQuery(messageId: message, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: nil, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: rollbackTask, nowMs: 1000) }
         }
 
         // Session descriptors (session-v1 §4) over
@@ -6087,7 +6142,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 224)
+        XCTAssertEqual(passed, 225)
     }
 }
 
