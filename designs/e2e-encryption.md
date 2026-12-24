@@ -271,12 +271,12 @@ flowchart TB
   REC["Recovery kit public key"] -->|HPKE seal| BK
 ```
 
-**Scope keys are random, not derived.** One project's key tells you nothing
-about another's. Astation keeps the table `project key → (scope key, kid)`
-in its Keychain. The relay knows a project only as
-`scope_hmac = HMAC(I_scope, enc("project", project_key))`, and the global
-scope as `HMAC(I_scope, enc("global"))` ("Credentials formats (build step
-5)").
+**Scope keys are random, not derived.** One scope's key tells you nothing
+about another's. Astation keeps the table `scope → (scope key, kid)` in
+its Keychain. The relay knows a scope only as its `scope_hmac`:
+`HMAC(I_scope, enc("global"))`, `enc("host", host_id)`,
+`enc("project", project_id)` or `enc("repo", repo_key)` under the same key
+(credentials.md "Scopes and keys"; "Credentials formats (build step 5)").
 
 **Why the signatures.** A scope key keeps a value secret; it doesn't prove
 who wrote it. Every device granted DialF holds DialF's scope key, so a
@@ -5964,8 +5964,8 @@ project `…/a/bc` + name `d`).
 | Storage key to a custodian (the custody object; agreed for #234) | same HPKE to the custodian's device-list `enc_key`, empty AAD, the raw 32-byte key | `info = enc("atem-custody-seal-v1", account_id, genesis_hash, host_id, u64(host_trust_gen), unlock_auth_pub, device_id, enc_kid, u64(epoch), storage_kid, prev_storage_kid, u64(created_at))`; the body, signed by the host's `host_channel_key` under `atem-custody-v1`, carries SHA-256(enc(enc, ct)) and `key_check = SHA-256(enc("atem-custody-key-check-v1", account_id, host_id, u64(host_trust_gen), u64(epoch), storage_kid, storage_key))` ("Unlock custody (#234)") |
 | Unlock reply from a custodian (agreed for #234) | same HPKE to the request's `e_pub`, empty AAD | the same `atem-unlock-info-v1` `info`; the signed `atem-unlock-grant-v2` names its `signer` and carries SHA-256(enc(encapped_key, ciphertext)) |
 | `device_keys.sealed` | JSON `{version: 1, device_id, storage_kid, nonce, ciphertext}`; XChaCha20-Poly1305 under the 32-byte storage key; plaintext is the device key, the device signing key and (step 2b) `account_keys`, per account the current kid and key and the previous keys; the payload `version` is 2 when `account_keys` is present, else 1 (the unlock-auth key lives in its own 0600 file `unlock_auth_key`) | AAD `enc("atem-device-keys-v1", device_id, storage_kid)` |
-| Credential names (built in the shared core) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(name)))`, 32 raw bytes | — |
-| Credential scopes (built in the shared core) | `HMAC-SHA256(I_scope, enc("project", project_key))`; global `HMAC-SHA256(I_scope, enc("global"))`; 32 raw bytes | — |
+| Credential names (built in the shared core) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(reference)))`, 32 raw bytes | — |
+| Credential scopes (built in the shared core) | `HMAC-SHA256(I_scope, x)` with `x` one of `enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`, `enc("repo", repo_key)` (credentials.md "Scopes and keys"); 32 raw bytes | — |
 | Memory projects (and service `projects` scopes) | `h1.<kid>.<hex HMAC-SHA256(K, project_key)>` | — |
 | Astation signatures | P-256 ECDSA (Secure Enclave), SHA-256, carried as fixed 64-byte `r ‖ s`; Astation converts from the Enclave's DER and normalizes to low-S; atem rejects high-S | the statement's encoding |
 | Device, unlock-auth and recovery signatures | Ed25519, 64 bytes | the statement's encoding |
@@ -6270,9 +6270,11 @@ for Astation's confirmation, #236):
   6: "both `c1.` texts name that kid"), checked just before
   `name_ct_hash`; the generator's read model checks the value's only. No
   vector separates them.
-- A project key that isn't its own lowercase (a label, or a remote as
-  typed), an empty one and a `local:` one get no `scope_hmac`
-  (`malformed`): a manager can't make one and a reader computes none.
+- A repo key that isn't one `is_repo_key` takes (a label, a remote as
+  typed, an empty one, a `local:` one) gets no `scope_hmac` (`malformed`):
+  a manager can't make one and a reader computes none. The same holds for
+  a host id outside the id rule and a project id that isn't a lowercase
+  UUID v4.
 - A manifest above the pin with no directory fetched again is the
   manifest that isn't its pin (`mismatch`, exit 6), as one still above the
   re-fetched directory's pin.
@@ -6313,115 +6315,57 @@ the script reproduces three known answers the Rust code computed: the `e1.`
 field vector (`account_keys.rs`), the device certificate's RFC 6979
 signature and the opening of the fixed `K` grant ("Test vectors" above), so
 its XChaCha20-Poly1305, RFC 6979 and HPKE are the ones the shared core
-uses. The values were also reproduced, when this was written, with the
-crates the shared core will use (`chacha20poly1305`, `hkdf`, `hmac`, `p256`
-and `hpke`, at Cargo.lock's versions): every hmac, associated data, `c1.`
-value, `ct_hash` and signature, the directory rebuilt from its four-part
-entries, each seal from an RNG that yields its `ikm_e`, and every refusal
-and read signature verified (the deliberately bad ones failing). That throwaway check isn't in the repository; the shared core's
-tests replace it and reproduce every value, byte for byte, with every
-refusal's class and reason (`crates/atem-client/tests/credentials.rs`, the
-FFI's `tests/credentials.rs`, and the Swift, Kotlin and JS conformance
+uses. The shared core's tests reproduce every value, byte for byte, with
+every refusal's class and reason (`crates/atem-client/tests/credentials.rs`,
+the FFI's `tests/credentials.rs`, and the Swift, Kotlin and JS conformance
 suites through the bindings). The signer classes are judged there against a
 real committed device list: `credentials/device-list-v1.json` is
 `inputs.device_list` signed (its genesis by `mgr-1`; written and checked by
 the core's test). The statements carry `signer`, as the
 owner decided on 2026-12-13 (question 2).
 
-Inputs (the device key and the signer's P-256 scalar are the step 0–1
-inputs, so `device_pub` and the signer's public key are the ones listed
-there):
+The inputs and every known answer are in that file and nowhere else, as
+the script writes them: `inputs` (the account, the signer and the device
+with their keys, the index key, and one key and kid for each of the four
+scopes), `derived` (`I_name`, `I_scope`, each scope's `I_scope` input and
+`scope_hmac`), and each row's, manifest's, directory's and grant's
+associated data, `c1.` texts, hashes, statement and signature beside it.
 
-| Input | Value |
-|---|---|
-| account, signer, device_id | `"acct-1"`, `"mgr-1"`, `"dev-1"` |
-| signer `auth_key` (P-256 scalar) | 32 × `55` |
-| device key (X25519 secret) | 32 × `11` |
-| index key, `index_kid` | 32 × `12`, `"1d2e3f40"` |
-| global scope key, kid | 32 × `13`, `"2a3b4c5d"` |
-| project scope key, kid | 32 × `14`, `"3c4d5e6f"` |
-| the project's next scope key, kid (granted only in the reads' kid case) | 32 × `15`, `"4d5e6f70"` |
-| project key | `"github.com/agora-build/dialf"` |
-| rows | global: `ANTHROPIC_API_KEY` v2 `"sk-ant-test-global"`, `OPENAI_API_KEY` v1 `"sk-openai-test-global"`; project: `ANTHROPIC_API_KEY` v3 `"sk-ant-test-dialf"`, `ANTHROPIC_BASE_URL` v1 `"https://gateway.example.com/anthropic"` |
-| nonces | row i (0–3, in that order): value 24 × `a0`+i, display name 24 × `b0`+i |
-| counters | global manifest 3, project manifest 5, directory 7 (and every grant's `dir_counter`); the cap 2^62 = `"4611686018427387904"` (a string in the JSON: above JSON's safe integers) |
-| HPKE `ikm_e` | index grant 32 × `e1`, global grant 32 × `e2`, project grant 32 × `e3`, the next kid's grant 32 × `e4` |
-
-Outputs:
-
-| Value | Result |
-|---|---|
-| `I_name` | `91c8e02240b389b29d1238e3c97d4de14f0c184cf0dfcf9318a4f42b94ebe99c` |
-| `I_scope` | `1197bd747a56a912ab9322f24a443572b979254218d85183b4dd154b6d23686a` |
-| `I_scope` input, global | `00000006676c6f62616c` |
-| `I_scope` input, project | `0000000770726f6a6563740000001c6769746875622e636f6d2f61676f72612d6275696c642f6469616c66` |
-| `scope_hmac`, global | `b361db0b77ffb7687f3a9bc64a04d0a590aae47e33ccdc83b2479db7ec25ec34` |
-| `scope_hmac`, project | `11a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858` |
-| `name_hmac` of `OPENAI_API_KEY`, `OpenAI_API_Key` and `openai_api_key`, project | `e9de4b07b2c5761fba7ba5f03a0542b49180a48bf88d6dd79d28d5e904278bee` |
-| `name_hmac` of `OPENAI_API_KEY`, global | `ec2ce04a1163d9aa132faf6988fa783c8e74fb706ae132d105715aa71774bdc8` |
-| `scope_hmac` over the label `github.com/Agora-Build/DialF` (never computed: shows the label isn't the key) | `69770bed43c8abdc1b6a676fa2c5198e15e02fb25a52f77405891eb81531ae27` |
-
-The project's `ANTHROPIC_API_KEY` row (version 3):
-
-| Value | Result |
-|---|---|
-| `name_hmac` | `2b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae` |
-| value associated data | `0000000c6174656d2d637265642d763100000006616363742d310000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858000000083363346435653666000000202b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae000000080000000000000003` |
-| value `c1.` | `"c1.3c4d5e6f.oqKioqKioqKioqKioqKioqKioqKioqKi78g/02WcjbqJfLD829OmFpGfToWFon9r09Y3M1cAny6K"` |
-| `ct_hash` | `8b8538a461f0d7458247253386c96fe62bdeea3e853c233a9e0affb420076653` |
-| display-name associated data | `000000116174656d2d637265642d6e616d652d763100000006616363742d310000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858000000083363346435653666000000202b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae000000080000000000000003` |
-| display-name `c1.` | `"c1.3c4d5e6f.srKysrKysrKysrKysrKysrKysrKysrKyAdlmpSs9vU/6Saw40wEz3xgh6sngWu4NEzjooH3Vv956"` |
-| `name_ct_hash` | `7dca5a60002f763db9a4c2a6591c63123116a507c55099099541d60db109382e` |
-| `atem-cred-row-v1` | `000000106174656d2d637265642d726f772d763100000006616363742d31000000056d67722d310000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858000000083363346435653666000000202b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae000000080000000000000003000000208b8538a461f0d7458247253386c96fe62bdeea3e853c233a9e0affb420076653000000207dca5a60002f763db9a4c2a6591c63123116a507c55099099541d60db109382e` |
-| row signature (`r ‖ s`, RFC 6979) | `df7a7a59328874a2ceb4c466993294f7ba0351a8343e58cba261b6171aee5a3b25964bb65bfbc6ded53725c013d5a63680306090e41b53e5ef6eb95b4a5ab229` |
-
-The project's manifest (counter 5, two entries) and the directory (counter
-7, two scopes, each entry pinning its manifest's counter, hash and kid):
-
-| Value | Result |
-|---|---|
-| project `manifest_hash` | `b6ee315a25a6a7f3e2bc144d6e40cf30ca90edbd238b5ad66dfe587394fad66f` |
-| global `manifest_hash` | `384e6beb6b95cb870260569b2ecc142d1c5dc05ccd1a677b51a9cb60ac11109d` |
-| `atem-cred-manifest-v1` | `000000156174656d2d637265642d6d616e69666573742d763100000006616363742d31000000056d67722d310000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f85800000008336334643565366600000008000000000000000500000054000000202b8bcbb42b990e4b06d462e744d77727d7d7ac381177cc58cf5d9180bf97f1ae000000080000000000000003000000208b8538a461f0d7458247253386c96fe62bdeea3e853c233a9e0affb4200766530000005400000020380340ae16555357c64a8439e84a93a07297eb2b71d3dd682a2fbe7fbd53e8ea00000008000000000000000100000020f626480065f8e53ba630f242846f2757c5f20cc433d77c76c31e054734f02860` |
-| manifest signature | `69b08843afdece3182cd2c79e0187420a44c04e677b4b604f33f555f453a85a903e334d1467a0b8ab0bbd0d4af530557e3f5c66101695a591de5ac90e00abd83` |
-| `atem-scope-directory-v1` | `000000176174656d2d73636f70652d6469726563746f72792d763100000006616363742d31000000056d67722d31000000080000000000000007000000083164326533663430000000600000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f85800000008000000000000000500000020b6ee315a25a6a7f3e2bc144d6e40cf30ca90edbd238b5ad66dfe587394fad66f0000000833633464356536660000006000000020b361db0b77ffb7687f3a9bc64a04d0a590aae47e33ccdc83b2479db7ec25ec3400000008000000000000000300000020384e6beb6b95cb870260569b2ecc142d1c5dc05ccd1a677b51a9cb60ac11109d000000083261336234633564` |
-| directory signature | `ce6c4c6a16eba8051c4b24eb9b183d69b1552a4d6c3393ccb208ebf5bd52f7414183b2b1e363dcef56ab5e73747d7385822ade281b634c5964ff4dcdbfa8ad90` |
-
-The index grant and the project's scope grant (each opens with the device
-key to its key):
-
-| Value | Result |
-|---|---|
-| index grant `info` | `000000176174656d2d637265642d6772616e742d696e666f2d763100000006616363742d3100000005696e646578000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008316432653366343000000000` |
-| index `encapped_key` | `f5a3baf1f88dc02425911e1ee85e67025ca1e2bb6ad617fa0190925146d45d4b` |
-| index `ciphertext` | `365789baf511cfe5ef78c1b9469178b0bf4b2b58e56c58f2fb54e32fa6f906f09aa874f70e92961f61f0f6460f129fe7` |
-| index `sealed_hash` | `0ab4e44fc88bcc081fe0424545a57a68462ad01934291c89611204ef28ca97f8` |
-| index `atem-cred-grant-v1` | `000000126174656d2d637265642d6772616e742d763100000006616363742d31000000056d67722d3100000005696e646578000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f1300000008316432653366343000000000000000080000000000000007000000200ab4e44fc88bcc081fe0424545a57a68462ad01934291c89611204ef28ca97f8` |
-| index grant signature | `8e7c017cafdfe5624a0fcff91feae7bc84f1cd484fb7328407b61cfbbef2a63501a6e93649abe3ad8e4310c3094ec85c61a88dfc91552f21345007989bafb56a` |
-| project grant `info` | `000000176174656d2d637265642d6772616e742d696e666f2d763100000006616363742d310000000573636f7065000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f130000000833633464356536660000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f858` |
-| project `encapped_key` | `0939752ab6f16c6a9053f2a0bad60834179d27135251e457be3cffdab521c61e` |
-| project `ciphertext` | `892c4be87176d27a22fde0aeacbbeee1ce64105f42879ac35130d9ab26b4e675ecaaaa43be29397d353e9d2905368c61` |
-| project `sealed_hash` | `b03d0a7a46126c2ea66f4f94cb2f47b1bee3e921db8da8bc2efe5f4a48932562` |
-| project `atem-cred-grant-v1` | `000000126174656d2d637265642d6772616e742d763100000006616363742d31000000056d67722d310000000573636f7065000000056465762d31000000207b4e909bbe7ffe44c465a220037d608ee35897d31ef972f07f74892cb0f73f130000000833633464356536660000002011a3783879a293b1b1287c2a8df06c1cd3a01fb53021b37381b66104c1a2f85800000008000000000000000700000020b03d0a7a46126c2ea66f4f94cb2f47b1bee3e921db8da8bc2efe5f4a48932562` |
-| project grant signature | `b8d32ebdbaa16816cafcc41ecdfea1bc2c5d59abb97586254bc93a6b599760b11e22550c5a1bb7132245c5a68b34e09bc58c74d44666aeff2c8ed4736e510576` |
-
-The file also holds (counts as of this commit; every expectation derived
-by the script's reader and rules, not typed):
-- all four rows, both manifests (with their `manifest_hash`), the directory
-  and four grants (index, global, project, and the project at its next kid
-  `4d5e6f70`), each with its signature;
+The file holds (counts as of this commit; every expectation derived by the
+script's reader and rules, not typed):
+- four rows of named values (two in the global scope, two in the scope of
+  the repo `github.com/agora-build/dialf`), both scopes' manifests (with
+  their `manifest_hash`), the directory and four grants (index, global, the
+  repo, and the repo at its next kid `4d5e6f70`), each with its signature;
 - `inputs.device_list`, the committed device list the signer classes are
   judged against: `mgr-1` (the P-256 manager that signs), `mgr-ed` (an
   Ed25519 manager), `viewer-1` (no `manage`), `mgr-old` (removed), `svc-1`
   (a service), and `mgr-new`, absent;
 - `remotes`: four spellings of one remote (scp form, `https`, `ssh` with a
-  port, user info and a trailing slash), each normalized to
-  `github.com/agora-build/dialf` and the project's `scope_hmac`; the
+  port, user info and a trailing slash), each normalized to the repo key
+  `github.com/agora-build/dialf` and the repo's `scope_hmac`; the
   label's hmac, which no reader computes; and `local:` keys, which have no
   scope;
 - the name rule: valid names (`A`, `OPENAI_API_KEY`, `a.b-c_d`, `9lives`,
   64 × `x`) and refused ones (empty, `_lead`, `.env`, `-x`, 65 × `x`, `has
   space`, `café`, `a/b`, a newline);
+- credentials.md's shapes, each with what a reader refuses and why:
+  `scopes` (20 that are no scope, and the lookup order in six cases, with
+  and without a repo and a project), `references` (named values,
+  connections and the list of names: 14 that read, 17 that don't, the
+  spellings that share a `name_hmac` and two that don't), `sealed_values`
+  (the sealed JSON of a named value and of a connection: 12 that read, 4
+  that read in another spelling of the same JSON, 54 refused, 14 refused
+  for their reference or scope, the 64 KiB bound, 3 sealed rows, and a row
+  whose plaintext isn't that JSON), `names_list` (2 lists that read, 44
+  refused, the bounds of 1,024 entries and 256 defaults, and the lookup of
+  a service alone and of a word that may be a named value), `commits`
+  (one history of 19 commits by the core's commit builder, each with its
+  confirmation, 7 of them routine; 38 a rule refuses; a commit's 4 grants
+  and 4 refused; what a host then holds) and `holders` (who is granted
+  which scope's key: 10 views refused, 4 answered, and 6 device-list
+  changes with the scopes that get a new key, those deleted, and whether
+  the index key is rotated);
 - 44 refusals of single statements, each validly signed (or deliberately
   not) so only the rule refuses it, with its class and effect: 27
   `malformed` (a wrong label; an extra field in a row and in a grant;
@@ -6445,7 +6389,7 @@ by the script's reader and rules, not typed):
 - 3 statements at the cap, each accepted (`at_cap`, so a shared core tests
   `>` against `>=`): a directory at exactly 2^62, a manifest at exactly
   2^62, and a grant whose `dir_counter` is exactly 2^62;
-- 13 whole reads of the project's `ANTHROPIC_API_KEY`, each from this
+- 13 whole reads of the repo scope's `ANTHROPIC_API_KEY`, each from this
   read's grants (indexes into `grants`), the floor, the directory (and the
   directory fetched again once, where the case says), the manifest and the
   row, in "Reading"'s order (step 3's index grant and step 4's grant at the
@@ -6463,7 +6407,7 @@ by the script's reader and rules, not typed):
 - one floor sequence of 9 steps (grants that raise the counter and clear
   the hash, or change nothing; directories accepted, recorded, refused
   below the floor or with other bytes at it);
-- 39 `resolve_anthropic` cases and 11 `atem cred get` cases: a project base
+- 39 `resolve_anthropic` cases and 11 `atem cred get` cases: a repo base
   URL with no key (`no_key`, never the global key); no fallback past a
   scope not granted, or granted at an old kid only (`cred_no_grant`, exit
   3); a manifest or row that doesn't come (`cred_unavailable`, exit 1);

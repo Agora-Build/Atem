@@ -69,7 +69,7 @@ Where those sections say a project's scope and `project_key`, read the repo scop
 
 **A named value is in one scope.** Copy To makes a separate credential in another scope, with its own row and its own entry in the list. The same name may so exist in several scopes with different values.
 
-**A new key from the service.** When a service hands over a new key and the connection's scopes are the same, the manager signs the new version of its rows with no confirmation. Every other credential write asks for a fresh confirmation, except the two below.
+**A new key from the service.** When a service hands over a new key, the manager signs the new version of the connection's rows with no confirmation. That holds only while nothing but the secret changes: the same reference, the same scopes and the same public fields, and, for a row with `sessions`, the same sessions. A new version that changes a public field, such as `base_url` or `app_id`, asks for a fresh confirmation: it changes where the key is sent or which app it belongs to. Every other credential write asks for a fresh confirmation, except the two below.
 
 **A connection ticked as a whole.** A commit that only adds entries with no scope to the list of names, each for a connection, needs no confirmation. It writes the list and changes nothing else: no other row, no manifest of another scope, no default, and no entry the list already holds. It gives no host access ("The list of names").
 
