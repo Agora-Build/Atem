@@ -471,6 +471,7 @@ fn cli_version(bin: &Path, node: bool, home: &Path) -> String {
         .env_clear()
         .env("PATH", path)
         .env("HOME", home)
+        .env("ATEM_SERVICE", "off")
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

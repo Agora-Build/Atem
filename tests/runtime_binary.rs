@@ -42,6 +42,7 @@ fn runtime(home: &Path, run: &Path) -> Child {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", home)
+        .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", run)
         // Never reach a real Astation from a test.
         .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
@@ -158,6 +159,7 @@ fn an_idle_runtime_exits_by_itself() {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &home)
+        .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", &run)
         .env("ASTATION_WS", "ws://127.0.0.1:1/ws")
         .env("ATEM_RUNTIME_IDLE_SECS", "1")
@@ -336,6 +338,7 @@ fn an_unreadable_pairing_record_never_tries_the_local_astation() {
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", &home)
+                .env("ATEM_SERVICE", "off")
                 .env("XDG_RUNTIME_DIR", &run)
                 .env("ASTATION_WS", &url)
                 .env("ASTATION_RELAY_URL", "http://127.0.0.1:1")

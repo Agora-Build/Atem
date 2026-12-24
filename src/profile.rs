@@ -36,6 +36,9 @@ pub struct Sources {
     /// Ask an already running `atem runtime` here for its link and sessions
     /// (never starts one). `None` in tests unless they set it.
     pub runtime: Option<crate::runtime::client::Locator>,
+    /// What this process may do about the runtime's service
+    /// (`service::find`). `None` in tests.
+    pub service: Option<crate::service::Lookup>,
 }
 
 impl Sources {
@@ -47,6 +50,7 @@ impl Sources {
             paths: ProfilePaths::default_paths(),
             query_agent: true,
             runtime: Some(crate::runtime::client::Locator::default_paths()),
+            service: crate::service::find(),
         })
     }
 
@@ -64,6 +68,7 @@ impl Sources {
             paths,
             query_agent: false,
             runtime: None,
+            service: None,
         }
     }
 }

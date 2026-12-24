@@ -304,6 +304,7 @@ auth = ["credentials"]
         .arg("runtime")
         .env_clear()
         .env("HOME", &sandbox.home)
+        .env("ATEM_SERVICE", "off")
         .env("XDG_RUNTIME_DIR", &sandbox.run)
         .env("PATH", "/usr/bin:/bin")
         .env("ASTATION_WS", &astation.url)
