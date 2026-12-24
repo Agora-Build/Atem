@@ -596,7 +596,7 @@ fn record_replacement(path: &Path, from: &str, to: &str) {
 /// Whether `client`'s runtime can be replaced by build `own` now: `Err`
 /// says why it is kept. `flap_guard`: refuse within `REPLACE_WINDOW` of
 /// the last replacement (an explicit `atem runtime restart` skips it).
-/// `runtime.toml` must pass `atem runtime check` either way.
+/// Whatever `runtime.toml` says: one mistake in it keeps no runtime.
 async fn may_replace(
     client: &mut RuntimeClient,
     locator: &Locator,

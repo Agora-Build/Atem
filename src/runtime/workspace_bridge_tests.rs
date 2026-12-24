@@ -2548,7 +2548,7 @@ fn ws_a_create_past_its_expiry_fails() {
     });
 }
 
-/// Review M8: a device list that stopped opening (hosting off) fails the
+/// Review M8: a device list that stopped opening fails the
 /// launches waiting for their workspace and drops their preparations not
 /// started.
 #[test]

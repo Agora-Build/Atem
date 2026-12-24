@@ -4537,7 +4537,7 @@ mod local_tests {
 
         /// The rig's device list stops opening, as one that failed to open
         /// while the runtime ran (its error recorded, the start view with
-        /// no list): hosting is off until `list_opens`.
+        /// no list): nothing is hosted until `list_opens`.
         fn list_fails(&mut self) {
             self.bridge.membership_error = Some("the rig's device list doesn't open".into());
             self.parked_list = self.bridge.start_view().list.take();

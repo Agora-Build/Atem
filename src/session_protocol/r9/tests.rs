@@ -5242,7 +5242,7 @@ fn relay_messages_are_peeked_by_their_op() {
 /// under the `notify` op (a native holding `control`, a service with
 /// `notify`; one without it `forbidden`), read strictly and queued for the
 /// runtime, which judges the session it names (the channel checks none:
-/// the request names no binding); with hosting off `busy`, as
+/// the request names no binding); while host work doesn't run `busy`, as
 /// `host_profiles`.
 mod host_routes {
     use super::*;

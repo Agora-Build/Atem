@@ -232,7 +232,7 @@ impl HostBridge {
     }
 
     /// Ruling T26a: the host's device list stopped being pinned while it
-    /// ran (hosting is off), and the stops still run (see the module doc):
+    /// ran, and the stops still run (see the module doc):
     /// a fresh `D`, the deadline's intents of tasks past it, every pending
     /// intent carried out. Only once the store was recovered, with no
     /// receipt-database fault; on the

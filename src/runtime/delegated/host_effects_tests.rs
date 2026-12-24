@@ -829,7 +829,7 @@ fn the_applied_seq_is_read_from_memory() {
     });
 }
 
-// ── Project entries judged per entry; the effects while paused; replay ──
+// ── Project entries judged per entry; replay ──
 
 /// `build` narrowed to `message` alone: a task's `notify` and `prompt` gone.
 fn hs_narrowing() -> ListAction {

@@ -873,7 +873,8 @@ impl R9Host {
 
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
-    /// session-v1 §A). `host.senders.status` is also available with hosting off.
+    /// session-v1 §A). `host.senders.status` is listed whether or not host
+    /// work runs.
     pub(crate) fn advertised_features(&self) -> Vec<String> {
         let mut features: Vec<String> = crate::session_protocol::revision::FEATURES
             .iter()
@@ -2481,7 +2482,7 @@ impl R9Host {
                 )
             ) {
                 // A host-work op of a feature this host doesn't advertise
-                // (`alert_list`'s; any with hosting off) is refused as every
+                // (`alert_list`'s; any while host work doesn't run) is refused as every
                 // host-work request the host can't take is (`busy`, host-work
                 // v1 §7), naming the feature; it is never decoded or queued.
                 // Advertised, it is queued for the runtime like the others.

@@ -279,7 +279,7 @@ pub enum AgentCommands {
 
 #[derive(Subcommand)]
 pub enum MessageCommands {
-    /// Send from the calling agent session (requires [collab] send = true)
+    /// Send from the calling agent session
     Send {
         #[arg(long, required = true)]
         to: Vec<String>,

@@ -1530,8 +1530,8 @@ fn a_reverify_never_admits_a_revoked_service_in_between() {
 /// leaves `host-work.sqlite` either the old identity's store, its control
 /// state whole, or the new identity's, bound, with its control tables and
 /// its unread mark; never no store, never one without control tables. A
-/// start with hosting off then finds a control state kept: the revoked bot
-/// stays refused (revoked, or every service `busy`).
+/// start then finds a control state kept: the revoked bot stays refused
+/// (revoked, or every service `busy`).
 #[test]
 fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
     for step in [
@@ -1582,8 +1582,8 @@ fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
                 assert_eq!(bound.as_ref(), Some(&new), "{step}: bound");
                 assert!(unread, "{step}: the new store unread");
             }
-            // A start with hosting off: the store opened, its control state
-            // kept, and the revoked bot refused either way.
+            // A start: the store opened, its control state kept, and the
+            // revoked bot refused either way.
             rig.bridge.work.store = Some(store);
             rig.bridge.work.kept = None;
             rig.bridge.work.feeds = Feeds::Unloaded;

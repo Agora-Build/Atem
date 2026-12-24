@@ -350,8 +350,9 @@ impl HostBridge {
     /// (a Git one whose work the expiry or a list last read as uncommitted,
     /// unpushed or unknown, or whose record the expiry kept with a reason);
     /// and those idle past `idle_days` and last read as safe, with no
-    /// session recorded in them, so due at the next expiry. None with
-    /// hosting off or no created workspace. No Git runs for it.
+    /// session recorded in them, so due at the next expiry. None without
+    /// a pinned device list or with no created workspace. No Git runs for
+    /// it.
     fn refresh_workspaces_status(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
         self.work.status_at = Instant::now();
         self.work.status_due = false;

@@ -1171,7 +1171,7 @@ fn a_task_hint_needs_host_task_hints_and_a_recipient() {
             .any(|f| f == TASK_HINTS_FEATURE)
     );
     hint_task(&mut rig, &task_fact("dev-phone", WorkState::Queued, ""));
-    assert!(rig.relay_out().is_empty(), "hosting off");
+    assert!(rig.relay_out().is_empty(), "host work not running");
     rig.engine.enable_host_work(true);
     for device in ["svc-bot", "dev-viewer", "dev-gone"] {
         hint_task(&mut rig, &task_fact(device, WorkState::Queued, ""));

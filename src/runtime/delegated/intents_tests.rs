@@ -289,8 +289,8 @@ fn an_intent_withdraws_an_unstarted_attempt_and_the_task_expires() {
 }
 
 /// Task 26 re-review N2, PR 8 review n2: withdrawing an attempt still
-/// waiting `accepted` at its task's deadline is a stop, so it is done with
-/// hosting off too (the device list stopped opening while the runtime ran),
+/// waiting `accepted` at its task's deadline is a stop, so it is done
+/// without a list too (the device list stopped opening while the runtime ran),
 /// and its task is `expired` (`expired before submission`) at once: the one
 /// record change made then. Nothing is written, and the other task's turn
 /// goes on.
@@ -620,10 +620,10 @@ fn an_intent_revokes_a_native_takeover_again() {
     });
 }
 
-/// Hosting is off (the device list stopped opening while the runtime ran)
-/// while a delegated turn runs, and the delegated clock reaches its
-/// deadline. Design I.4.4 still holds (ruling T26a): the deadline's intent
-/// is written and the Esc delivered once, with hosting off. Host-work
+/// The device list stopped opening while the runtime ran, a delegated
+/// turn runs, and the delegated clock reaches its deadline. Design I.4.4
+/// still holds (ruling T26a): the deadline's intent is written and the Esc
+/// delivered once, without a list. Host-work
 /// dispatches nothing meanwhile: the next task of the session gets no
 /// attempt, even once the interrupted turn ended. When the list opens
 /// again, the task expires, `interrupted at deadline`, and the next task
@@ -653,7 +653,7 @@ fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
         assert_eq!(written[0].reason, IntentReason::Deadline);
         assert!(
             pending_write(&rig, &attempt).is_some(),
-            "written with hosting off"
+            "written without a list"
         );
         rig.until(|r| intents(r, &task)[0].delivered_turn.is_some())
             .await;
@@ -664,13 +664,13 @@ fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
         settle(&mut rig).await;
         escs_reach(&rig, 1).await;
         assert_eq!(escs(&rig), 1);
-        // The turn ends interrupted; host-work dispatches nothing with
-        // hosting off.
+        // The turn ends interrupted; host-work dispatches nothing without
+        // a list.
         turn_interrupted(&mut rig, &task).await;
         passes(&mut rig, 5);
         settle(&mut rig).await;
         assert!(intents(&rig, &task)[0].done_ms.is_some(), "its turn ended");
-        assert!(attempts(&rig, &next).is_empty(), "no attempt with hosting off");
+        assert!(attempts(&rig, &next).is_empty(), "no attempt without a list");
         assert!(!input(&rig).contains("PAUSED_NEXT"));
         assert_eq!(settled(&rig, &task).0, WorkState::Submitted, "untouched");
         // The list opens again.

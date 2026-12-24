@@ -1259,7 +1259,7 @@ impl HostBridge {
         let Some(p) = self.work.pending.get(request_id) else {
             return Standing::Fenced(Refusal::SignInCanceled, None);
         };
-        // A receipt database fault: hosting is off until a restart.
+        // A receipt database fault: nothing is hosted until a restart.
         if self.work.error {
             return Standing::Fenced(Refusal::SignInCanceled, None);
         }
