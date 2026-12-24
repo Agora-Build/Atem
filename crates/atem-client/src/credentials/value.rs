@@ -9,9 +9,9 @@
 //!
 //! XChaCha20-Poly1305 under the scope key `kid` names, a random 24-byte
 //! nonce, RFC 4648 standard base64 with padding (as `e1.`); the payload is
-//! at least 24 + 1 + 16 bytes. A value's plaintext is 1 to 65,536 bytes of
-//! UTF-8 with no NUL; a display name's is the row's reference in its own
-//! spelling. The
+//! at least 24 + 1 + 16 bytes. A value's plaintext is the sealed value's
+//! JSON, at most 65,536 bytes ([`super::sealed`], which seals and opens
+//! it); a display name's is the row's reference in its own spelling. The
 //! display name's associated data binds what the value's binds under its
 //! own label, so neither ciphertext can be read as the other or moved to
 //! another row, version or key. `ct_hash` is SHA-256 of a `c1.` text's
@@ -24,7 +24,7 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand_core::{OsRng, RngCore};
 use zeroize::Zeroizing;
 
-use super::names::{MAX_VALUE_BYTES, Reference, value_ok};
+use super::names::{MAX_VALUE_BYTES, Reference};
 use super::statements::kid_ok;
 use super::{CredResult, Refusal};
 use crate::domain::{CRED_NAME, CRED_VALUE};
@@ -32,11 +32,11 @@ use crate::encoding::{Hash32, enc, u64_field};
 
 /// The nonce, then at least one byte of ciphertext, then the tag.
 pub const MIN_PAYLOAD: usize = 24 + 1 + 16;
-/// The largest payload: a 65,536-byte value.
+/// The largest payload: a sealed value of 65,536 bytes.
 pub const MAX_PAYLOAD: usize = 24 + MAX_VALUE_BYTES + 16;
 
 /// Which `c1.` text: a value or a display name (their own associated-data
-/// labels and plaintext rules).
+/// labels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CredText {
     Value,
@@ -49,13 +49,6 @@ impl CredText {
         match self {
             CredText::Value => CRED_VALUE,
             CredText::DisplayName => CRED_NAME,
-        }
-    }
-
-    fn plaintext_ok(self, text: &str) -> bool {
-        match self {
-            CredText::Value => value_ok(text),
-            CredText::DisplayName => Reference::parse(text).is_ok(),
         }
     }
 }
@@ -168,37 +161,17 @@ pub fn ct_hash(text: &str) -> Hash32 {
     Hash32::of(text.as_bytes())
 }
 
-/// Seals `plaintext` (a value, or a display name in its own spelling) under
-/// the scope key `kid` names, with a fresh random nonce. Refused
-/// (`malformed`): a binding outside its rules (an empty account, a kid that
-/// isn't 8 lowercase hex characters, version 0) or a plaintext outside its
-/// rule (a value of 1 to 65,536 bytes with no NUL, a reference).
-pub fn seal(
-    kind: CredText,
-    scope_key: &[u8; 32],
-    binding: &TextBinding,
-    plaintext: &str,
-) -> CredResult<String> {
+pub(super) fn fresh_nonce() -> [u8; 24] {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
-    seal_nonce(kind, scope_key, binding, plaintext, &nonce)
+    nonce
 }
 
-/// [`seal`] with a given nonce, for the known-answer vectors only (feature
-/// `test-vectors`; never exported in an app's package). A nonce must never
-/// be used twice under one key.
-#[cfg(feature = "test-vectors")]
-pub fn seal_with_nonce(
-    kind: CredText,
-    scope_key: &[u8; 32],
-    binding: &TextBinding,
-    plaintext: &str,
-    nonce: &[u8; 24],
-) -> CredResult<String> {
-    seal_nonce(kind, scope_key, binding, plaintext, nonce)
-}
-
-fn seal_nonce(
+/// Seals a plaintext of `kind` under the scope key `binding.kid` names.
+/// Refused (`malformed`): a binding outside its rules (an empty account, a
+/// kid that isn't 8 lowercase hex characters, version 0). The plaintext's
+/// own rule is its caller's.
+pub(super) fn seal_text(
     kind: CredText,
     scope_key: &[u8; 32],
     binding: &TextBinding,
@@ -206,12 +179,6 @@ fn seal_nonce(
     nonce: &[u8; 24],
 ) -> CredResult<String> {
     binding.check()?;
-    if !kind.plaintext_ok(plaintext) {
-        return Err(Refusal::malformed(match kind {
-            CredText::Value => "a value is 1 to 65,536 bytes of UTF-8 with no NUL",
-            CredText::DisplayName => "a display name is outside the reference rule",
-        }));
-    }
     let aad = binding.associated_data(kind);
     let sealed = XChaCha20Poly1305::new(scope_key.into())
         .encrypt(
@@ -230,12 +197,12 @@ fn seal_nonce(
     .to_text())
 }
 
-/// Opens a `c1.` text under the scope key: the text read strictly
+/// Opens a `c1.` text of `kind` under the scope key: the text read strictly
 /// (`malformed`), its kid the binding's, then the AEAD under the binding's
-/// associated data and the plaintext's rule (`mismatch`: a value that
-/// doesn't open is an integrity failure, exit 6). The plaintext is wiped
-/// when dropped.
-pub fn open(
+/// associated data, to UTF-8 (`mismatch`: a text that doesn't open is an
+/// integrity failure, exit 6). The plaintext is wiped when dropped; its own
+/// rule is the caller's.
+pub(super) fn open_text(
     kind: CredText,
     scope_key: &[u8; 32],
     binding: &TextBinding,
@@ -260,13 +227,52 @@ pub fn open(
     );
     let text = std::str::from_utf8(&plain)
         .map_err(|_| Refusal::mismatch("the c1. text doesn't open to UTF-8"))?;
-    if !kind.plaintext_ok(text) {
-        return Err(Refusal::mismatch(match kind {
-            CredText::Value => "the c1. text opens to a value outside the value rule",
-            CredText::DisplayName => "the c1. text opens to a name outside the reference rule",
-        }));
-    }
     Ok(Zeroizing::new(text.to_owned()))
+}
+
+/// Seals a row's display name, its reference in its own spelling, under the
+/// scope key `binding.kid` names, with a fresh random nonce. Refused
+/// (`malformed`): a binding outside its rules.
+pub fn seal_name(
+    scope_key: &[u8; 32],
+    binding: &TextBinding,
+    reference: &Reference,
+) -> CredResult<String> {
+    seal_text(
+        CredText::DisplayName,
+        scope_key,
+        binding,
+        reference.as_str(),
+        &fresh_nonce(),
+    )
+}
+
+/// [`seal_name`] with a given nonce, for the known-answer vectors only
+/// (feature `test-vectors`; never exported in an app's package). A nonce
+/// must never be used twice under one key.
+#[cfg(feature = "test-vectors")]
+pub fn seal_name_with_nonce(
+    scope_key: &[u8; 32],
+    binding: &TextBinding,
+    reference: &Reference,
+    nonce: &[u8; 24],
+) -> CredResult<String> {
+    seal_text(
+        CredText::DisplayName,
+        scope_key,
+        binding,
+        reference.as_str(),
+        nonce,
+    )
+}
+
+/// Opens a row's display name: the `c1.` text read strictly (`malformed`),
+/// then the AEAD under the binding's associated data and the reference's
+/// rule (`mismatch`).
+pub fn open_name(scope_key: &[u8; 32], binding: &TextBinding, text: &str) -> CredResult<Reference> {
+    let name = open_text(CredText::DisplayName, scope_key, binding, text)?;
+    Reference::parse(&name)
+        .map_err(|_| Refusal::mismatch("the c1. text opens to a name outside the reference rule"))
 }
 
 #[cfg(test)]
@@ -287,14 +293,15 @@ mod tests {
     fn a_seal_opens_only_under_its_binding_and_kind() {
         let key = [0x14; 32];
         let b = binding();
-        let text = seal(CredText::Value, &key, &b, "sk-ant").unwrap();
+        let name = Reference::parse("OpenAI_API_Key").unwrap();
+        let text = seal_name(&key, &b, &name).unwrap();
         assert_eq!(C1::parse(&text).unwrap().to_text(), text);
-        assert_eq!(&*open(CredText::Value, &key, &b, &text).unwrap(), "sk-ant");
+        assert_eq!(open_name(&key, &b, &text).unwrap(), name);
         // Another nonce each time.
-        assert_ne!(seal(CredText::Value, &key, &b, "sk-ant").unwrap(), text);
-        // Not a display name, not another version, key or row.
+        assert_ne!(seal_name(&key, &b, &name).unwrap(), text);
+        // Not a value, not another version, key or row.
         assert_eq!(
-            open(CredText::DisplayName, &key, &b, &text)
+            open_text(CredText::Value, &key, &b, &text)
                 .unwrap_err()
                 .code(),
             "mismatch"
@@ -304,15 +311,11 @@ mod tests {
             ..binding()
         };
         assert_eq!(
-            open(CredText::Value, &key, &other, &text)
-                .unwrap_err()
-                .code(),
+            open_name(&key, &other, &text).unwrap_err().code(),
             "mismatch"
         );
         assert_eq!(
-            open(CredText::Value, &[0x15; 32], &b, &text)
-                .unwrap_err()
-                .code(),
+            open_name(&[0x15; 32], &b, &text).unwrap_err().code(),
             "mismatch"
         );
         let moved = TextBinding {
@@ -320,55 +323,61 @@ mod tests {
             ..binding()
         };
         assert_eq!(
-            open(CredText::Value, &key, &moved, &text)
-                .unwrap_err()
-                .reason,
+            open_name(&key, &moved, &text).unwrap_err().reason,
             "the c1. text's kid isn't its row's kid"
         );
     }
 
     #[test]
-    fn the_plaintext_rules_hold_both_ways() {
+    fn a_binding_and_a_name_follow_their_rules() {
         let key = [0x14; 32];
         let b = binding();
-        assert!(seal(CredText::Value, &key, &b, "").is_err());
-        assert!(seal(CredText::Value, &key, &b, "a\0b").is_err());
-        assert!(seal(CredText::DisplayName, &key, &b, "has space").is_err());
-        assert!(seal(CredText::DisplayName, &key, &b, "OpenAI_API_Key").is_ok());
+        let name = Reference::parse("Agora:Astation dev").unwrap();
         let bad_kid = TextBinding {
             kid: "3C4D5E6F".into(),
             ..binding()
         };
-        assert!(seal(CredText::Value, &key, &bad_kid, "x").is_err());
+        assert_eq!(
+            seal_name(&key, &bad_kid, &name).unwrap_err().code(),
+            "malformed"
+        );
         let v0 = TextBinding {
             version: 0,
             ..binding()
         };
-        assert!(seal(CredText::Value, &key, &v0, "x").is_err());
-        // A value sealed as a display name's plaintext doesn't pass as a name.
-        let text = seal_nonce(CredText::Value, &key, &b, "has space", &[7; 24]).unwrap();
+        assert_eq!(seal_name(&key, &v0, &name).unwrap_err().code(), "malformed");
+        let text = seal_name(&key, &b, &name).unwrap();
+        assert_eq!(open_name(&key, &b, &text).unwrap(), name);
+        // A display name that opens to no reference.
+        let forged = seal_text(CredText::DisplayName, &key, &b, "has space", &[7; 24]).unwrap();
+        let refusal = open_name(&key, &b, &forged).unwrap_err();
+        assert_eq!(
+            (refusal.code(), refusal.reason.as_str()),
+            (
+                "mismatch",
+                "the c1. text opens to a name outside the reference rule"
+            )
+        );
+        // Bytes that aren't UTF-8.
         let aad = b.associated_data(CredText::DisplayName);
         let sealed = XChaCha20Poly1305::new((&key).into())
             .encrypt(
                 XNonce::from_slice(&[7; 24]),
                 Payload {
-                    msg: b"has space",
+                    msg: &[0xff, 0xfe],
                     aad: &aad,
                 },
             )
             .unwrap();
-        let forged = C1 {
+        let bytes = C1 {
             kid: b.kid.clone(),
             nonce: [7; 24],
             sealed,
         }
         .to_text();
-        assert_ne!(forged, text);
         assert_eq!(
-            open(CredText::DisplayName, &key, &b, &forged)
-                .unwrap_err()
-                .reason,
-            "the c1. text opens to a name outside the reference rule"
+            open_name(&key, &b, &bytes).unwrap_err().reason,
+            "the c1. text doesn't open to UTF-8"
         );
     }
 

@@ -21,18 +21,20 @@ use std::collections::BTreeSet;
 
 use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
+use atem_client::credentials::list::{DefaultFor, Entry as ListEntry, NamesList};
 use atem_client::credentials::names::Reference;
 use atem_client::credentials::read::{ReadInput, Signed, check_read};
+use atem_client::credentials::sealed::{Content, Secret, open_value, seal_value_with_nonce};
 use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, StatementKind,
 };
-use atem_client::credentials::value::{CredText, TextBinding, open, seal_with_nonce};
+use atem_client::credentials::value::{CredText, TextBinding, open_name, seal_name_with_nonce};
 use atem_client::credentials::verify::{
     Context, Device, verify_grant, verify_grant_any_device, verify_statement,
 };
 use atem_client::credentials::{
-    IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash, grant_info, names,
-    sign_cred_statement,
+    CredResult, IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash,
+    grant_info, names, sign_cred_statement,
 };
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
@@ -547,6 +549,314 @@ fn sign_as_mgr1(v: &Value, list: &Membership, kind: StatementKind, statement: &[
     sign_cred_statement(&signer_keys(v), &KeyId::new("mgr-1"), &request).unwrap()
 }
 
+fn scope_from(json: &Value) -> Scope {
+    Scope::of(s(&json["scope"]), json["id"].as_str()).unwrap()
+}
+
+fn strings(json: &Value) -> Vec<String> {
+    json.as_array()
+        .map(|a| a.iter().map(|x| s(x).to_owned()).collect())
+        .unwrap_or_default()
+}
+
+/// A names list as the vectors show one, through the core's constructors.
+fn list_from(json: &Value) -> CredResult<NamesList> {
+    let entries = json["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            ListEntry::new(
+                Reference::parse(s(&e["ref"]))?,
+                e["service"].as_str(),
+                s(&e["description"]),
+                e["scopes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(scope_from)
+                    .collect(),
+            )
+        })
+        .collect::<CredResult<Vec<_>>>()?;
+    let defaults = json["defaults"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            DefaultFor::new(
+                s(&d["service"]),
+                Reference::parse(s(&d["ref"]))?,
+                d["project_id"].as_str(),
+            )
+        })
+        .collect::<CredResult<Vec<_>>>()?;
+    NamesList::new(entries, defaults)
+}
+
+/// A content as the vectors show one, through the core's constructors.
+fn content_from(json: &Value) -> Content {
+    let content = match s(&json["kind"]) {
+        "value" => Content::value(Secret::copy_of(s(&json["value"]))).unwrap(),
+        "connection" => {
+            let public = json["public"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, v)| (n.clone(), s(v).to_owned()))
+                .collect();
+            let secret = json["secret"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(n, v)| (n.clone(), Secret::copy_of(s(v))))
+                .collect();
+            Content::connection(public, secret).unwrap()
+        }
+        "names" => Content::names(list_from(json).unwrap()),
+        other => panic!("no such kind: {other}"),
+    };
+    match json.get("sessions") {
+        Some(ids) => content.with_sessions(strings(ids)).unwrap(),
+        None => content,
+    }
+}
+
+#[test]
+fn sealed_values_are_written_and_read_strictly() {
+    let v = vectors();
+    let sealed = &v["sealed_values"];
+    let valid = sealed["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 12);
+    for c in valid {
+        let content = content_from(&c["content"]);
+        let reference = Reference::parse(s(&c["ref"])).unwrap();
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["json"]), "{c}");
+        assert_eq!(Content::parse(s(&c["json"])).unwrap(), content, "{c}");
+        content.check(&reference, &scope_from(&c["scope"])).unwrap();
+        assert_eq!(content.kind(), reference.kind());
+        assert_eq!(content.sessions(), strings(&c["content"]["sessions"]));
+    }
+    let reads_as = sealed["reads_as"].as_array().unwrap();
+    assert_eq!(reads_as.len(), 4);
+    for c in reads_as {
+        let content = Content::parse(s(&c["json"])).unwrap();
+        assert_eq!(content, content_from(&c["content"]), "{c}");
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["written"]));
+    }
+    let invalid = sealed["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 54);
+    let mut reasons = BTreeSet::new();
+    for c in invalid {
+        let refused = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        reasons.insert(refused.reason);
+    }
+    assert_eq!(reasons.len(), 14);
+    let refused_for = sealed["refused_for"].as_array().unwrap();
+    assert_eq!(refused_for.len(), 14);
+    for c in refused_for {
+        let content = Content::parse(s(&c["json"])).unwrap();
+        let refused = content
+            .check(
+                &Reference::parse(s(&c["ref"])).unwrap(),
+                &scope_from(&c["scope"]),
+            )
+            .unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+    }
+    // The bound is on the JSON as written.
+    let bound = usize::try_from(u(&sealed["bound"]["bytes"])).unwrap();
+    let fits = usize::try_from(u(&sealed["bound"]["value_bytes_that_fit"])).unwrap();
+    let at = Content::value(Secret::copy_of(&"x".repeat(fits))).unwrap();
+    assert_eq!(at.to_json().unwrap().len(), bound);
+    let over = Content::value(Secret::copy_of(&"x".repeat(fits + 1))).unwrap();
+    assert_eq!(
+        over.to_json().unwrap_err().reason,
+        "a sealed value is at most 65,536 bytes"
+    );
+}
+
+#[test]
+fn sealed_rows_of_each_kind_reproduce_and_open() {
+    let v = vectors();
+    let idx = index_keys(&v);
+    let account = s(&v["inputs"]["account"]);
+    let rows = v["sealed_values"]["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    let binding_of = |r: &Value, scope: &Scope, reference: &str| {
+        let scope_hmac = idx.scope_hmac(scope);
+        let name_hmac = idx.name_hmac(&scope_hmac, reference).unwrap();
+        assert_eq!(name_hmac.to_hex(), s(&r["name_hmac"]));
+        TextBinding {
+            account: account.into(),
+            scope_hmac,
+            kid: s(&r["kid"]).into(),
+            name_hmac,
+            version: u(&r["version"]),
+        }
+    };
+    let mut kinds = BTreeSet::new();
+    for r in rows {
+        let scope = scope_from(&r["scope"]);
+        let reference = Reference::parse(s(&r["ref"])).unwrap();
+        let key = unhex32(s(&r["key"]));
+        assert_eq!(scope_key(&v, scope.kind()), (key, s(&r["kid"]).to_owned()));
+        let binding = binding_of(r, &scope, reference.as_str());
+        let content = content_from(&r["content"]);
+        assert_eq!(content.to_json().unwrap().as_str(), s(&r["json"]));
+        let value_c1 = seal_value_with_nonce(
+            &key,
+            &binding,
+            &reference,
+            &scope,
+            &content,
+            &unhex(s(&r["value_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(value_c1, s(&r["value_c1"]));
+        assert_eq!(
+            open_value(&key, &binding, &reference, &scope, &value_c1).unwrap(),
+            content
+        );
+        let name_c1 = seal_name_with_nonce(
+            &key,
+            &binding,
+            &reference,
+            &unhex(s(&r["name_nonce"])).try_into().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(name_c1, s(&r["name_c1"]));
+        assert_eq!(open_name(&key, &binding, &name_c1).unwrap(), reference);
+        kinds.insert(content.kind().as_str());
+    }
+    assert_eq!(
+        kinds.len(),
+        2,
+        "a connection twice (one for a session) and the list"
+    );
+    // A row whose value isn't a sealed value's JSON: an integrity failure.
+    let bare = &v["sealed_values"]["not_sealed_json"];
+    let scope = scope_from(&bare["scope"]);
+    let reference = Reference::parse(s(&bare["ref"])).unwrap();
+    let refused = open_value(
+        &unhex32(s(&bare["key"])),
+        &binding_of(bare, &scope, reference.as_str()),
+        &reference,
+        &scope,
+        s(&bare["value_c1"]),
+    )
+    .unwrap_err();
+    assert_eq!(refused.code(), s(&bare["class"]));
+    assert_eq!(refused.reason, s(&bare["reason"]));
+    assert_eq!(refused.exit(), 6);
+}
+
+#[test]
+fn the_names_list_follows_its_table() {
+    let v = vectors();
+    let names = &v["names_list"];
+    let valid = names["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 2);
+    for c in valid {
+        let content = content_from(&c["content"]);
+        assert_eq!(content.to_json().unwrap().as_str(), s(&c["json"]));
+        assert_eq!(Content::parse(s(&c["json"])).unwrap(), content);
+    }
+    let invalid = names["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 41);
+    let mut reasons = BTreeSet::new();
+    for c in invalid {
+        let refused = Content::parse(s(&c["json"])).unwrap_err();
+        assert_eq!(refused.code(), "malformed", "{c}");
+        assert_eq!(refused.reason, s(&c["reason"]), "{c}");
+        reasons.insert(refused.reason);
+    }
+    assert_eq!(reasons.len(), 14);
+    // The counts' bounds: each list by its rule, checked by its JSON's hash.
+    let entry = |i: usize| json!({"ref": format!("N{i:04}"), "description": "", "scopes": [{"scope": "global"}]});
+    let default = |i: usize| {
+        json!({"service": "Agora", "ref": "Agora:dev",
+               "project_id": format!("{i:08x}-0000-4000-8000-000000000000")})
+    };
+    let bounds = names["bounds"].as_array().unwrap();
+    assert_eq!(bounds.len(), 4);
+    for c in bounds {
+        let count = usize::try_from(u(&c["count"])).unwrap();
+        let shown = match s(&c["what"]) {
+            "entries" => json!({"entries": (0..count).map(entry).collect::<Vec<_>>(),
+                                "defaults": []}),
+            "defaults" => json!({
+                "entries": [{"ref": "Agora:dev", "description": "", "scopes": [{"scope": "global"}]}],
+                "defaults": (0..count).map(default).collect::<Vec<_>>()}),
+            other => panic!("no such bound: {other}"),
+        };
+        match c["reason"].as_str() {
+            None => {
+                let text = Content::names(list_from(&shown).unwrap())
+                    .to_json()
+                    .unwrap();
+                assert_eq!(u(&c["bytes"]), text.len() as u64);
+                assert_eq!(Hash32::of(text.as_bytes()).to_hex(), s(&c["sha256"]));
+                assert!(Content::parse(&text).is_ok());
+            }
+            Some(reason) => {
+                assert_eq!(list_from(&shown).unwrap_err().reason, reason);
+                // The same list as its JSON, written by hand.
+                let part = |items: &Value, write: &dyn Fn(&Value) -> String| {
+                    let items: Vec<String> = items.as_array().unwrap().iter().map(write).collect();
+                    items.join(",")
+                };
+                let text = format!(
+                    r#"{{"v":1,"kind":"names","entries":[{}],"defaults":[{}]}}"#,
+                    part(&shown["entries"], &|e| format!(
+                        r#"{{"ref":"{}","description":"","scopes":[{{"scope":"global"}}]}}"#,
+                        s(&e["ref"])
+                    )),
+                    part(&shown["defaults"], &|d| format!(
+                        r#"{{"service":"Agora","ref":"Agora:dev","project_id":"{}"}}"#,
+                        s(&d["project_id"])
+                    )),
+                );
+                assert_eq!(u(&c["bytes"]), text.len() as u64);
+                assert_eq!(Hash32::of(text.as_bytes()).to_hex(), s(&c["sha256"]));
+                assert_eq!(Content::parse(&text).unwrap_err().reason, reason);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_service_alone_is_the_lists_default_or_its_one_credential() {
+    let v = vectors();
+    let lookup = &v["names_list"]["lookup"];
+    let Content::Names(list) = Content::parse(s(&lookup["json"])).unwrap() else {
+        panic!("not a names list");
+    };
+    let shown = |reference: Option<&Reference>| match reference {
+        Some(reference) => json!(reference.as_str()),
+        None => Value::Null,
+    };
+    let cases = lookup["service_alone"].as_array().unwrap();
+    assert_eq!(cases.len(), 8);
+    for c in cases {
+        let alone = list.service_alone(s(&c["service"]), c["project_id"].as_str());
+        assert_eq!(shown(alone.project_default), c["project_default"], "{c}");
+        assert_eq!(shown(alone.default), c["default"], "{c}");
+        let credentials: Vec<&str> = alone.credentials.iter().map(|r| r.as_str()).collect();
+        assert_eq!(json!(credentials), c["credentials"], "{c}");
+        assert_eq!(shown(alone.only()), c["only"], "{c}");
+    }
+    let words = lookup["has_name"].as_array().unwrap();
+    assert_eq!(words.len(), 8);
+    for c in words {
+        assert_eq!(json!(list.has_name(s(&c["word"]))), c["named_value"], "{c}");
+    }
+    assert!(NamesList::empty().entries().is_empty());
+}
+
 #[test]
 fn rows_reproduce_byte_for_byte() {
     let v = vectors();
@@ -577,20 +887,24 @@ fn rows_reproduce_byte_for_byte() {
             hex(&binding.associated_data(CredText::DisplayName)),
             s(&r["name_aad"])
         );
-        let value_c1 = seal_with_nonce(
-            CredText::Value,
+        let reference = Reference::parse(s(&r["name"])).unwrap();
+        let row_scope = scope_of(&v, scope);
+        let content = Content::value(Secret::copy_of(s(&r["value"]))).unwrap();
+        assert_eq!(content.to_json().unwrap().as_str(), s(&r["sealed"]));
+        let value_c1 = seal_value_with_nonce(
             &key,
             &binding,
-            s(&r["value"]),
+            &reference,
+            &row_scope,
+            &content,
             &unhex(s(&r["value_nonce"])).try_into().unwrap(),
         )
         .unwrap();
         assert_eq!(value_c1, s(&r["value_c1"]));
-        let name_c1 = seal_with_nonce(
-            CredText::DisplayName,
+        let name_c1 = seal_name_with_nonce(
             &key,
             &binding,
-            s(&r["name"]),
+            &reference,
             &unhex(s(&r["name_nonce"])).try_into().unwrap(),
         )
         .unwrap();
@@ -598,13 +912,10 @@ fn rows_reproduce_byte_for_byte() {
         assert_eq!(ct_hash(&value_c1).to_hex(), s(&r["ct_hash"]));
         assert_eq!(ct_hash(&name_c1).to_hex(), s(&r["name_ct_hash"]));
         assert_eq!(
-            &*open(CredText::Value, &key, &binding, &value_c1).unwrap(),
-            s(&r["value"])
+            open_value(&key, &binding, &reference, &row_scope, &value_c1).unwrap(),
+            content
         );
-        assert_eq!(
-            &*open(CredText::DisplayName, &key, &binding, &name_c1).unwrap(),
-            s(&r["name"])
-        );
+        assert_eq!(open_name(&key, &binding, &name_c1).unwrap(), reference);
         let row = Row::new(Row {
             account: account.into(),
             signer: s(&v["inputs"]["signer"]).into(),

@@ -1012,6 +1012,361 @@ def cred_get(case):
     return {"exit": 2}
 
 
+# ------------------------------- the sealed value and the list of names
+
+MAX_SEALED = 65536
+JSON_DEPTH = 8
+MEMBER_RE = re.compile(r"[a-z0-9_]{1,32}")
+SESSION_RE = re.compile(r"ses-[a-z2-7]{12}")
+HEX32_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def strict_json(text):
+    """`(True, value)` for strict JSON: RFC 8259, the whole text one value,
+    no member name twice in an object (after unescaping), no lone
+    surrogate, at most 8 containers deep. Else `(False, None)`."""
+
+    def pairs(items):
+        names = [k for k, _ in items]
+        if len(set(names)) != len(names):
+            raise ValueError("a member name twice")
+        return dict(items)
+
+    def constant(_):
+        raise ValueError("not JSON")
+
+    try:
+        value = json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, RecursionError):
+        return False, None
+
+    def walk(v):
+        """The depth, or None for a lone surrogate."""
+        if isinstance(v, str):
+            return None if any("\ud800" <= c <= "\udfff" for c in v) else 0
+        if isinstance(v, dict):
+            parts = [walk(k) for k in v] + [walk(x) for x in v.values()]
+        elif isinstance(v, list):
+            parts = [walk(x) for x in v]
+        else:
+            return 0
+        return None if None in parts else 1 + max(parts, default=0)
+
+    depth = walk(value)
+    if depth is None or depth > JSON_DEPTH:
+        return False, None
+    return True, value
+
+
+def jstr(text):
+    """A JSON string as the core writes it: `"` and `\\` escaped, `\\b`,
+    `\\f`, `\\n`, `\\r`, `\\t`, other characters below U+0020 as `\\u00xx`,
+    the rest as it is (Python's own escapes with `ensure_ascii=False`)."""
+    return json.dumps(text, ensure_ascii=False)
+
+
+def scope_json(scope):
+    kind, ident = scope
+    return {"scope": kind} if ident is None else {"scope": kind, "id": ident}
+
+
+def description_ok(text):
+    import unicodedata
+
+    return len(text.encode("utf-8")) <= 256 and not any(unicodedata.category(c) in ("Cc", "Cf") for c in text)
+
+
+def entry_service(entry):
+    """An entry's service: its connection's, or its `service` member."""
+    if ":" in entry["ref"]:
+        return entry["ref"].split(":", 1)[0]
+    return entry.get("service")
+
+
+def names_list(entries, defaults):
+    """credentials.md "The list of names": the table's rules, in the order
+    the core applies them. Returns `{"entries", "defaults"}`."""
+
+    def refuse(reason):
+        raise Refused("malformed", reason)
+
+    def members(v, required, optional):
+        return isinstance(v, dict) and required <= set(v) <= required | optional
+
+    if not (isinstance(entries, list) and isinstance(defaults, list)):
+        refuse("the names list's entries and defaults are arrays")
+    if len(entries) > 1024:
+        refuse("the names list holds 0 to 1,024 entries")
+    if len(defaults) > 256:
+        refuse("the names list holds 0 to 256 defaults")
+    out_entries = []
+    for e in entries:
+        shape = "a names-list entry has ref, description, scopes and, on a named value, service"
+        if not members(e, {"ref", "description", "scopes"}, {"service"}):
+            refuse(shape)
+        if not (isinstance(e["ref"], str) and isinstance(e["description"], str) and isinstance(e["scopes"], list)):
+            refuse(shape)
+        if "service" in e and not isinstance(e["service"], str):
+            refuse(shape)
+        ref_reason = "a names-list entry's ref is a named value's or a connection's reference"
+        try:
+            kind = reference(e["ref"])
+        except Refused:
+            refuse(ref_reason)
+        count = "a names-list entry's scopes are 1 to 64, each once"
+        if len(e["scopes"]) > 64:
+            refuse(count)
+        scopes = []
+        for sc in e["scopes"]:
+            if not (
+                members(sc, {"scope"}, {"id"})
+                and isinstance(sc["scope"], str)
+                and isinstance(sc.get("id", ""), str)
+                and scope_ok(sc["scope"], sc.get("id"))
+            ):
+                refuse("a names-list entry's scope isn't a scope")
+            scopes.append((sc["scope"], sc.get("id")))
+        if kind == "names":
+            refuse(ref_reason)
+        if "service" in e and (kind != "value" or SERVICE_RE.fullmatch(e["service"]) is None):
+            refuse("a names-list entry's service is on a named value only, by the service rule")
+        if not description_ok(e["description"]):
+            refuse("a description is 0 to 256 bytes with no control or format character")
+        if not 1 <= len(scopes) <= 64 or len(set(scopes)) != len(scopes):
+            refuse(count)
+        if kind == "value" and len(scopes) != 1:
+            refuse("a named value is in one scope")
+        entry = {"ref": e["ref"]}
+        if "service" in e:
+            entry["service"] = e["service"]
+        entry["description"] = e["description"]
+        entry["scopes"] = scopes
+        out_entries.append(entry)
+    out_defaults = []
+    for d in defaults:
+        shape = "a default has service, ref and, for one project, project_id"
+        if not members(d, {"service", "ref"}, {"project_id"}):
+            refuse(shape)
+        if not (isinstance(d["service"], str) and isinstance(d["ref"], str) and isinstance(d.get("project_id", ""), str)):
+            refuse(shape)
+        try:
+            reference(d["ref"])
+        except Refused:
+            refuse("a default's ref is an entry's of its service")
+        if SERVICE_RE.fullmatch(d["service"]) is None:
+            refuse("a default's service is outside the service rule")
+        if "project_id" in d and UUID4_RE.fullmatch(d["project_id"]) is None:
+            refuse("a default's project_id is a lowercase UUID v4")
+        out_defaults.append(dict(d))
+    places = [(ascii_lower(e["ref"]), sc) for e in out_entries for sc in e["scopes"]]
+    if len(set(places)) != len(places):
+        refuse("two names-list entries with the same ref share a scope")
+    for d in out_defaults:
+        if not any(
+            ascii_lower(e["ref"]) == ascii_lower(d["ref"])
+            and entry_service(e) is not None
+            and ascii_lower(entry_service(e)) == ascii_lower(d["service"])
+            for e in out_entries
+        ):
+            refuse("a default's ref is an entry's of its service")
+    targets = [(ascii_lower(d["service"]), d.get("project_id")) for d in out_defaults]
+    if len(set(targets)) != len(targets):
+        refuse("two defaults are for the same service and project")
+    return {"entries": out_entries, "defaults": out_defaults}
+
+
+def service_alone(names, service, project_id):
+    """credentials.md "Lookup": the list's part of what a service alone
+    means. Order 3 (the default for this project), order 5 (the default
+    everywhere), and the service's credentials, each reference once: with no
+    default, exactly one means that one."""
+
+    def default(project):
+        for d in names["defaults"]:
+            if ascii_lower(d["service"]) == ascii_lower(service) and d.get("project_id") == project:
+                return d["ref"]
+        return None
+
+    credentials = []
+    for e in names["entries"]:
+        own = entry_service(e)
+        if own is not None and ascii_lower(own) == ascii_lower(service):
+            if not any(ascii_lower(c) == ascii_lower(e["ref"]) for c in credentials):
+                credentials.append(e["ref"])
+    return {
+        "project_default": default(project_id) if project_id is not None else None,
+        "default": default(None),
+        "credentials": credentials,
+        "only": credentials[0] if len(credentials) == 1 else None,
+    }
+
+
+def has_name(names, word):
+    """"A word with no `:` is a named value when the list has that name,
+    else a service." """
+    try:
+        if reference(word) != "value":
+            return False
+    except Refused:
+        return False
+    return any(ascii_lower(e["ref"]) == ascii_lower(word) for e in names["entries"])
+
+
+def sealed_value(text):
+    """credentials.md "The two kinds": the sealed value's JSON read
+    strictly, by the rules that need neither its reference nor its scope,
+    in the order the core applies them. Returns its content."""
+
+    def refuse(reason):
+        raise Refused("malformed", reason)
+
+    if len(text.encode("utf-8")) > MAX_SEALED:
+        refuse("a sealed value is at most 65,536 bytes")
+    ok, v = strict_json(text)
+    if not ok:
+        refuse("a sealed value isn't strict JSON")
+    if not isinstance(v, dict):
+        refuse("a sealed value is a JSON object")
+    if not (type(v.get("v")) is int and v["v"] == 1):
+        refuse("a sealed value's v is 1")
+    kind = v.get("kind")
+    exactly = "a sealed value has exactly its kind's members"
+    if kind == "value":
+        if not {"v", "kind", "value"} <= set(v) <= {"v", "kind", "value", "sessions"}:
+            refuse(exactly)
+        value = v["value"]
+        if not isinstance(value, str) or value == "" or "\0" in value:
+            refuse("a value is a string of at least 1 byte with no NUL")
+        content = {"kind": "value", "value": value}
+    elif kind == "connection":
+        if not {"v", "kind", "public", "secret"} <= set(v) <= {"v", "kind", "public", "secret", "sessions"}:
+            refuse(exactly)
+        public, secret = v["public"], v["secret"]
+        if not (isinstance(public, dict) and isinstance(secret, dict)):
+            refuse("public and secret are JSON objects")
+        if len(public) > 16 or len(secret) > 16:
+            refuse("public and secret each hold 0 to 16 members")
+        value_rule = "a member's value is a string of 1 to 4,096 bytes"
+        if any(not isinstance(x, str) for x in list(public.values()) + list(secret.values())):
+            refuse(value_rule)
+        for part in (public, secret):
+            if any(MEMBER_RE.fullmatch(n) is None for n in part):
+                refuse("a member's name is 1 to 32 of [a-z0-9_], there once")
+            if any(not 1 <= len(x.encode("utf-8")) <= 4096 for x in part.values()):
+                refuse(value_rule)
+        if "base_url" in public:
+            if not base_url_ok(public["base_url"]):
+                refuse("a connection's base_url is outside the base-URL rule")
+            if "api_key" not in secret:
+                refuse("a connection with a base_url has an api_key")
+        if "api_key" in secret and not key_ok(secret["api_key"]):
+            refuse("a connection's api_key is outside the key rule")
+        content = {"kind": "connection", "public": dict(sorted(public.items())), "secret": dict(sorted(secret.items()))}
+    elif kind == "names":
+        if set(v) != {"v", "kind", "entries", "defaults"}:
+            refuse(exactly)
+        return {"kind": "names", **names_list(v["entries"], v["defaults"])}
+    else:
+        refuse("a sealed value's kind is value, connection or names")
+    if "sessions" in v:
+        ids = v["sessions"]
+        if not (
+            isinstance(ids, list)
+            and 1 <= len(ids) <= 32
+            and all(isinstance(i, str) and SESSION_RE.fullmatch(i) for i in ids)
+            and len(set(ids)) == len(ids)
+        ):
+            refuse("sessions is 1 to 32 session ids, each once")
+        content["sessions"] = ids
+    return content
+
+
+def sealed_check(content, ref, scope_kind):
+    """What the row named `ref` in a scope of `scope_kind` may hold. A
+    builder refuses the rest as `malformed`, a reader as `mismatch`."""
+
+    def refuse(reason):
+        raise Refused("malformed", reason)
+
+    kind = reference(ref)
+    if content["kind"] != kind:
+        refuse("the sealed value's kind isn't its reference's")
+    if "sessions" in content and scope_kind != "host":
+        refuse("only a row in a host scope carries sessions")
+    if kind == "names" and scope_kind != "global":
+        refuse("the names list is a row of the global scope")
+    if kind == "connection" and ascii_lower(ref.split(":", 1)[0]) == "agora":
+        if HEX32_RE.fullmatch(content["public"].get("app_id", "")) is None:
+            refuse("an Agora connection's app_id is 32 lowercase hex")
+        if "certificate" in content["secret"] and HEX32_RE.fullmatch(content["secret"]["certificate"]) is None:
+            refuse("an Agora connection's certificate is 32 lowercase hex")
+
+
+def sealed_json(content):
+    """The sealed value's JSON as the core's builder writes it: no white
+    space, the members in the design's order, those of `public` and
+    `secret` by name."""
+
+    def obj(pairs):
+        return "{" + ",".join(jstr(k) + ":" + v for k, v in pairs) + "}"
+
+    def arr(items):
+        return "[" + ",".join(items) + "]"
+
+    pairs = [("v", "1"), ("kind", jstr(content["kind"]))]
+    if content["kind"] == "value":
+        pairs.append(("value", jstr(content["value"])))
+    elif content["kind"] == "connection":
+        for part in ("public", "secret"):
+            pairs.append((part, obj((k, jstr(v)) for k, v in sorted(content[part].items()))))
+    else:
+        entries = []
+        for e in content["entries"]:
+            fields = [("ref", jstr(e["ref"]))]
+            if "service" in e:
+                fields.append(("service", jstr(e["service"])))
+            fields.append(("description", jstr(e["description"])))
+            fields.append(
+                (
+                    "scopes",
+                    arr(
+                        obj([("scope", jstr(k))] + ([] if i is None else [("id", jstr(i))]))
+                        for k, i in e["scopes"]
+                    ),
+                )
+            )
+            entries.append(obj(fields))
+        defaults = []
+        for d in content["defaults"]:
+            fields = [("service", jstr(d["service"])), ("ref", jstr(d["ref"]))]
+            if "project_id" in d:
+                fields.append(("project_id", jstr(d["project_id"])))
+            defaults.append(obj(fields))
+        pairs += [("entries", arr(entries)), ("defaults", arr(defaults))]
+    if "sessions" in content:
+        pairs.append(("sessions", arr(jstr(i) for i in content["sessions"])))
+    text = obj(pairs)
+    if len(text.encode("utf-8")) > MAX_SEALED:
+        raise Refused("malformed", "a sealed value is at most 65,536 bytes")
+    assert sealed_value(text) == content, text
+    return text
+
+
+def content_vector(content):
+    """A content as the vectors show it: a scope as `{"scope", "id"?}`."""
+    if content["kind"] != "names":
+        return content
+    return {
+        "kind": "names",
+        "entries": [dict(e, scopes=[scope_json(sc) for sc in e["scopes"]]) for e in content["entries"]],
+        "defaults": content["defaults"],
+    }
+
+
+def named_value(value):
+    return {"kind": "value", "value": value}
+
+
 # --------------------------------------------------------- the vectors
 
 
@@ -1043,7 +1398,12 @@ HOST_ID = DEVICE_ID
 PROJECT_ID = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
 # The four scopes of the vectors, by kind.
 SCOPE_IDS = {"global": None, "host": HOST_ID, "project": PROJECT_ID, "repo": REPO_KEY}
-SCOPE_KEYS = {"global": (b"\x13" * 32, "2a3b4c5d"), "repo": (b"\x14" * 32, "3c4d5e6f")}
+SCOPE_KEYS = {
+    "global": (b"\x13" * 32, "2a3b4c5d"),
+    "repo": (b"\x14" * 32, "3c4d5e6f"),
+    "host": (b"\x16" * 32, "5e6f7081"),
+    "project": (b"\x17" * 32, "6f708192"),
+}
 # The repo's next scope key (a rotation's), granted in the reads' kid case.
 NEXT_REPO_KEY = (b"\x15" * 32, "4d5e6f70")
 MANIFEST_COUNTERS = {"global": 3, "repo": 5}
@@ -1082,7 +1442,7 @@ def build():
     members = members_model()
     device_pub = x25519_public(DEVICE_SECRET)
     context = {"account": ACCOUNT, "device_id": DEVICE_ID, "device_pub": device_pub}
-    scopes = {"global": scope_hmac(INDEX_KEY, "global"), "repo": scope_hmac(INDEX_KEY, "repo", REPO_KEY)}
+    scopes = {kind: scope_hmac(INDEX_KEY, kind, ident) for kind, ident in SCOPE_IDS.items()}
     rows_in = [
         ("global", "ANTHROPIC_API_KEY", 2, "sk-ant-test-global"),
         ("global", "OPENAI_API_KEY", 1, "sk-openai-test-global"),
@@ -1097,18 +1457,21 @@ def build():
         n_nonce = bytes([0xB0 + i]) * 24
         v_aad = value_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
         n_aad = name_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
-        v_c1 = c1(kid, key, v_nonce, value.encode("utf-8"), v_aad)
+        sealed = sealed_json(named_value(value))
+        sealed_check(sealed_value(sealed), name, scope)
+        v_c1 = c1(kid, key, v_nonce, sealed.encode("utf-8"), v_aad)
         n_c1 = c1(kid, key, n_nonce, name.encode("utf-8"), n_aad)
         statement = row_statement(
             ACCOUNT, SIGNER, row_scope or scopes[scope], kid, nhmac, version, ct_hash(v_c1), ct_hash(n_c1)
         )
         payload = base64.b64decode(v_c1.split(".", 2)[2])
-        assert xchacha_open(key, payload[:24], payload[24:], v_aad) == value.encode()
+        assert xchacha_open(key, payload[:24], payload[24:], v_aad) == sealed.encode()
         return {
             "scope": scope,
             "name": name,
             "version": version,
             "value": value,
+            "sealed": sealed,
             "name_hmac": nhmac.hex(),
             "value_nonce": v_nonce.hex(),
             "value_aad": v_aad.hex(),
@@ -1301,6 +1664,8 @@ def build():
         },
         "scopes": build_scopes(),
         "references": build_references(scopes),
+        "sealed_values": build_sealed(scopes),
+        "names_list": build_names_list(),
         "names": {
             "valid": ["A", "OPENAI_API_KEY", "a.b-c_d", "9lives", "x" * 64],
             "invalid": ["", "_lead", ".env", "-x", "x" * 65, "has space", "café", "a/b", "a\nb"],
@@ -1439,6 +1804,374 @@ def build_references(scopes):
             "scope": "repo",
             "refs": ["Agora:CAF\u00c9", "Agora:CAF\u00e9"],
             "name_hmacs": [name_hmac(INDEX_KEY, scopes["repo"], x).hex() for x in ("Agora:CAF\u00c9", "Agora:CAF\u00e9")],
+        },
+    }
+
+
+SESSION_A = "ses-abcdefghij23"
+SESSION_B = "ses-zyxwvutsrq76"
+OTHER_PROJECT_ID = "9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e"
+APP_ID = "0123456789abcdef0123456789abcdef"
+CERTIFICATE = "fedcba9876543210fedcba9876543210"
+
+
+def build_sealed(scopes):
+    """credentials.md "The two kinds": what a row's value `c1.` text holds.
+    `valid`: a content, where it is, and the JSON the builder writes for
+    it. `reads_as`: other spellings of a JSON that read as the same
+    content. `invalid`: what the reader refuses whatever the row.
+    `refused_for`: a JSON that reads, in a row that may not hold it (a
+    builder refuses it `malformed`, a reader `mismatch`, exit 6). `rows`:
+    known answers of the seal, one of each kind beside the named values of
+    `rows`."""
+    agora = {"kind": "connection", "public": {"app_id": APP_ID}, "secret": {"certificate": CERTIFICATE}}
+    open_router = {
+        "kind": "connection",
+        "public": {"base_url": "https://openrouter.ai/api/v1"},
+        "secret": {"api_key": "sk-or-v1-test"},
+    }
+    valid_in = [
+        ("ANTHROPIC_API_KEY", "global", named_value("sk-ant-test-global")),
+        ("PEM", "repo", named_value("-----BEGIN KEY-----\nMIIB\"\\/\t\u00e9\U0001f600\x7f\x01\n-----END KEY-----\n")),
+        ("ONE_BYTE", "project", named_value("x")),
+        ("Agora:Astation dev", "project", agora),
+        ("agora:No certificate", "global", {"kind": "connection", "public": {"app_id": APP_ID}, "secret": {}}),
+        ("OpenRouter:work", "repo", open_router),
+        ("Fish Audio:Demo page", "global",
+         {"kind": "connection", "public": {"region": "us", "account": "demo"}, "secret": {"token": "t-1", "api_key": "fa-key"}}),
+        ("Empty:none", "host", {"kind": "connection", "public": {}, "secret": {}}),
+        ("Sixteen:members", "global",
+         {"kind": "connection", "public": {f"m{i:02d}": "v" for i in range(16)},
+          "secret": {"n" * 32: "s" * 4096}}),
+        ("SESSION_KEY", "host", dict(named_value("sk-session"), sessions=[SESSION_B, SESSION_A])),
+        ("OpenRouter:one session", "host", dict(open_router, sessions=[SESSION_A])),
+        ("atem.names", "global", {"kind": "names", "entries": [], "defaults": []}),
+    ]
+    valid = []
+    for ref, scope, content in valid_in:
+        text = sealed_json(content)
+        sealed_check(sealed_value(text), ref, scope)
+        valid.append({"ref": ref, "scope": scope_json((scope, SCOPE_IDS[scope])), "content": content_vector(content),
+                      "json": text})
+
+    reads_as = [
+        ' {\n\t"value" : "a\\u0062\\/\\n" ,\r "kind" : "value" , "v" : 1 } ',
+        '{"sessions":["' + SESSION_A + '"],"secret":{"b":"2","a":"1"},"public":{},"kind":"connection","v":1}',
+        '{"v":1,"kind":"value","value":"\\ud83d\\ude00"}',
+        '{"defaults":[],"entries":[{"scopes":[{"scope":"global"}],"description":"","ref":"NAME"}],"kind":"names","v":1}',
+    ]
+    reads_as_cases = []
+    for text in reads_as:
+        content = sealed_value(text)
+        assert sealed_json(content) != text
+        reads_as_cases.append({"json": text, "content": content_vector(content), "written": sealed_json(content)})
+
+    seventeen = ",".join(f'"m{i}":"x"' for i in range(17))
+    invalid = [
+        '{"v":1,"kind":"value","value":"x"',
+        '{"v":1,"kind":"value","value":"x"} x',
+        '{"v":1,"kind":"value","value":"x","value":"y"}',
+        '{"v":1,"kind":"value","value":"x","v":1}',
+        '{"v":1,"kind":"value","value":"\\ud83d"}',
+        '{"v":1,"kind":"value","value":"a\nb"}',
+        "{'v':1,'kind':'value','value':'x'}",
+        '"x"',
+        '["v",1]',
+        '{"kind":"value","value":"x"}',
+        '{"v":2,"kind":"value","value":"x"}',
+        '{"v":1.0,"kind":"value","value":"x"}',
+        '{"v":"1","kind":"value","value":"x"}',
+        '{"v":true,"kind":"value","value":"x"}',
+        '{"v":1,"value":"x"}',
+        '{"v":1,"kind":"Value","value":"x"}',
+        '{"v":1,"kind":"secret","value":"x"}',
+        '{"v":1,"kind":["value"],"value":"x"}',
+        '{"v":1,"kind":"value"}',
+        '{"v":1,"kind":"value","value":"x","note":"y"}',
+        '{"v":1,"kind":"value","public":{},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{},"value":"x"}',
+        '{"v":1,"kind":"names","entries":[]}',
+        '{"v":1,"kind":"names","entries":[],"defaults":[],"sessions":["' + SESSION_A + '"]}',
+        '{"v":1,"kind":"value","value":""}',
+        '{"v":1,"kind":"value","value":"a\\u0000b"}',
+        '{"v":1,"kind":"value","value":7}',
+        '{"v":1,"kind":"value","value":null}',
+        '{"v":1,"kind":"connection","public":[],"secret":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":"x"}',
+        '{"v":1,"kind":"connection","public":{' + seventeen + '},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{' + seventeen + "}}",
+        '{"v":1,"kind":"connection","public":{"App_Id":"x"},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{"":"x"},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{"a-b":"x"},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{"' + "n" * 33 + '":"x"}}',
+        '{"v":1,"kind":"connection","public":{"a":""},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{"a":1},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{"a":null}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{"a":{"b":"c"}}}',
+        '{"v":1,"kind":"connection","public":{"a":"' + "v" * 4097 + '"},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{"base_url":"http://openrouter.ai/api/v1"},"secret":{"api_key":"k"}}',
+        '{"v":1,"kind":"connection","public":{"base_url":"https://127.0.0.1/v1"},"secret":{"api_key":"k"}}',
+        '{"v":1,"kind":"connection","public":{"base_url":"https://openrouter.ai/api/v1"},"secret":{}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{"api_key":"a b"}}',
+        '{"v":1,"kind":"connection","public":{},"secret":{"api_key":"k\u00e9y"}}',
+        '{"v":1,"kind":"value","value":"x","sessions":[]}',
+        '{"v":1,"kind":"value","value":"x","sessions":"' + SESSION_A + '"}',
+        '{"v":1,"kind":"value","value":"x","sessions":["' + SESSION_A + '","' + SESSION_A + '"]}',
+        '{"v":1,"kind":"value","value":"x","sessions":["ses-ABCDEFGHIJ23"]}',
+        '{"v":1,"kind":"value","value":"x","sessions":["ses-abcdefghij2"]}',
+        '{"v":1,"kind":"value","value":"x","sessions":[1]}',
+        '{"v":1,"kind":"connection","public":{},"secret":{},"sessions":['
+        + ",".join(f'"ses-aaaaaaaaaa{chr(97 + i // 26)}{chr(97 + i % 26)}"' for i in range(33)) + "]}",
+    ]
+    invalid_cases = []
+    for text in invalid:
+        try:
+            sealed_value(text)
+        except Refused as r:
+            assert r.cls == "malformed"
+            invalid_cases.append({"json": text, "reason": r.reason})
+        else:
+            raise AssertionError(f"{text!r} is a sealed value")
+    assert len({c["reason"] for c in invalid_cases}) == 14
+
+    for_session = sealed_json(dict(named_value("sk-session"), sessions=[SESSION_A]))
+    refused_in = [
+        ("OpenRouter:work", "global", sealed_json(named_value("x"))),
+        ("atem.names", "global", sealed_json(named_value("x"))),
+        ("NAME", "global", sealed_json(open_router)),
+        ("NAME", "global", sealed_json({"kind": "names", "entries": [], "defaults": []})),
+        ("Atem.Names", "global", sealed_json(open_router)),
+        ("NAME", "global", for_session),
+        ("NAME", "project", for_session),
+        ("NAME", "repo", for_session),
+        ("atem.names", "host", sealed_json({"kind": "names", "entries": [], "defaults": []})),
+        ("atem.names", "repo", sealed_json({"kind": "names", "entries": [], "defaults": []})),
+        ("Agora:dev", "global", sealed_json(open_router)),
+        ("agora:dev", "global", sealed_json({"kind": "connection", "public": {"app_id": APP_ID.upper()}, "secret": {}})),
+        ("AGORA:dev", "global", sealed_json({"kind": "connection", "public": {"app_id": APP_ID[:31]}, "secret": {}})),
+        ("Agora:dev", "global",
+         sealed_json({"kind": "connection", "public": {"app_id": APP_ID}, "secret": {"certificate": "none"}})),
+    ]
+    refused_cases = []
+    for ref, scope, text in refused_in:
+        try:
+            sealed_check(sealed_value(text), ref, scope)
+        except Refused as r:
+            assert r.cls == "malformed"
+            refused_cases.append({"ref": ref, "scope": scope_json((scope, SCOPE_IDS[scope])), "json": text,
+                                  "reason": r.reason})
+        else:
+            raise AssertionError(f"{ref!r} in {scope} holds {text!r}")
+    assert len({c["reason"] for c in refused_cases}) == 5
+
+    # The bound is on the JSON as written: 33 bytes around a value.
+    fits = sealed_json(named_value("x" * (MAX_SEALED - 33)))
+    assert len(fits) == MAX_SEALED
+    for over in (named_value("x" * (MAX_SEALED - 32)), named_value("\n" * (MAX_SEALED // 2))):
+        try:
+            sealed_json(over)
+        except Refused as r:
+            assert r.reason == "a sealed value is at most 65,536 bytes"
+        else:
+            raise AssertionError("over the bound")
+
+    rows = []
+    rows_in = [
+        ("project", "Agora:Astation dev", 2, agora),
+        ("host", "OpenRouter:one session", 1, dict(open_router, sessions=[SESSION_A])),
+        ("global", "atem.names", 4,
+         {"kind": "names",
+          "entries": [{"ref": "Agora:Astation dev", "description": "Test calls for Astation",
+                       "scopes": [("project", PROJECT_ID)]}],
+          "defaults": [{"service": "Agora", "ref": "Agora:Astation dev"}]}),
+    ]
+    for i, (scope, ref, version, content) in enumerate(rows_in):
+        key, kid = SCOPE_KEYS[scope]
+        nhmac = name_hmac(INDEX_KEY, scopes[scope], ref)
+        v_nonce = bytes([0xD0 + i]) * 24
+        n_nonce = bytes([0xD8 + i]) * 24
+        v_aad = value_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
+        n_aad = name_aad(ACCOUNT, scopes[scope], kid, nhmac, version)
+        text = sealed_json(content)
+        sealed_check(sealed_value(text), ref, scope)
+        rows.append(
+            {
+                "scope": scope_json((scope, SCOPE_IDS[scope])),
+                "ref": ref,
+                "version": version,
+                "kid": kid,
+                "key": key.hex(),
+                "name_hmac": nhmac.hex(),
+                "content": content_vector(content),
+                "json": text,
+                "value_nonce": v_nonce.hex(),
+                "value_c1": c1(kid, key, v_nonce, text.encode("utf-8"), v_aad),
+                "name_nonce": n_nonce.hex(),
+                "name_c1": c1(kid, key, n_nonce, ref.encode("utf-8"), n_aad),
+            }
+        )
+    # A row whose value isn't a sealed value's JSON at all: an integrity failure.
+    key, kid = SCOPE_KEYS["global"]
+    nhmac = name_hmac(INDEX_KEY, scopes["global"], "BARE")
+    bare = {
+        "scope": {"scope": "global"},
+        "ref": "BARE",
+        "version": 1,
+        "kid": kid,
+        "key": key.hex(),
+        "name_hmac": nhmac.hex(),
+        "value_c1": c1(kid, key, b"\xdf" * 24, b"sk-ant-bare", value_aad(ACCOUNT, scopes["global"], kid, nhmac, 1)),
+        "class": "mismatch",
+        "reason": "a sealed value isn't strict JSON",
+    }
+    return {
+        "valid": valid,
+        "reads_as": reads_as_cases,
+        "invalid": invalid_cases,
+        "refused_for": refused_cases,
+        "bound": {"bytes": MAX_SEALED, "value_bytes_that_fit": MAX_SEALED - 33},
+        "rows": rows,
+        "not_sealed_json": bare,
+    }
+
+
+def build_names_list():
+    """credentials.md "The list of names" and the list's part of "Lookup"."""
+    project, other = ("project", PROJECT_ID), ("project", OTHER_PROJECT_ID)
+    glob, host, repo = ("global", None), ("host", HOST_ID), ("repo", REPO_KEY)
+    names = {
+        "kind": "names",
+        "entries": [
+            {"ref": "Agora:Astation dev", "description": "Test calls for Astation", "scopes": [project, glob]},
+            {"ref": "Agora:Playground", "description": "", "scopes": [other]},
+            {"ref": "FISH_AUDIO_API_KEY", "service": "Fish Audio", "description": "Voices for the demo page",
+             "scopes": [glob]},
+            {"ref": "fish_audio_api_key", "service": "Fish Audio", "description": "The project's own", "scopes": [project]},
+            {"ref": "OpenRouter:work", "description": "\u58f0\u7f51 \"quoted\"", "scopes": [repo, host]},
+            {"ref": "DEPLOY_TOKEN", "description": "", "scopes": [host]},
+        ],
+        "defaults": [
+            {"service": "Agora", "ref": "Agora:Astation dev"},
+            {"service": "agora", "ref": "agora:playground", "project_id": OTHER_PROJECT_ID},
+            {"service": "Fish Audio", "ref": "FISH_AUDIO_API_KEY", "project_id": PROJECT_ID},
+        ],
+    }
+    text = sealed_json(names)
+    valid = [
+        {"json": sealed_json(c), "content": content_vector(c)}
+        for c in (names, {"kind": "names", "entries": [], "defaults": []})
+    ]
+
+    def listed(entries, defaults=None):
+        return json.dumps({"v": 1, "kind": "names", "entries": entries, "defaults": defaults or []},
+                          ensure_ascii=False, separators=(",", ":"))
+
+    def entry(ref="NAME", description="", scopes=None, **more):
+        return dict({"ref": ref, "description": description, "scopes": scopes or [{"scope": "global"}]}, **more)
+
+    two = [{"scope": "global"}, {"scope": "project", "id": PROJECT_ID}]
+    agora_entry = entry("Agora:dev", scopes=two)
+    invalid = [
+        '{"v":1,"kind":"names","entries":{},"defaults":[]}',
+        '{"v":1,"kind":"names","entries":[],"defaults":null}',
+        listed(["NAME"]),
+        listed([{"ref": "NAME", "scopes": [{"scope": "global"}]}]),
+        listed([entry(note="x")]),
+        listed([entry(description=7)]),
+        listed([entry(service=7)]),
+        listed([{"ref": "NAME", "description": "", "scopes": {"scope": "global"}}]),
+        listed([entry("has space")]),
+        listed([entry("atem.names")]),
+        listed([entry("Agora:")]),
+        listed([entry(scopes=[{"scope": "global"}] * 65)]),
+        listed([entry(scopes=[{"scope": "global", "id": "x"}])]),
+        listed([entry(scopes=[{"scope": "project"}])]),
+        listed([entry(scopes=[{"scope": "project", "id": REPO_KEY}])]),
+        listed([entry(scopes=[{"scope": "repo", "id": "github.com/Agora-Build/DialF"}])]),
+        listed([entry(scopes=[{"scope": "host", "id": 7}])]),
+        listed([entry(scopes=[{"scope": "global", "kid": "2a3b4c5d"}])]),
+        listed([entry(scopes=["global"])]),
+        listed([entry("Agora:dev", service="Agora")]),
+        listed([entry(service="Fish Audio ")]),
+        listed([entry(description="a\u0007b")]),
+        listed([entry(description="a\u200bb")]),
+        listed([entry(description="d" * 257)]),
+        '{"v":1,"kind":"names","entries":[{"ref":"NAME","description":"","scopes":[]}],"defaults":[]}',
+        listed([entry("Agora:dev", scopes=[{"scope": "global"}, {"scope": "global"}])]),
+        listed([entry(scopes=two)]),
+        listed([entry("NAME"), entry("name")]),
+        listed([entry("Agora:dev", scopes=two), entry("agora:dev", scopes=[{"scope": "project", "id": PROJECT_ID}])]),
+        listed([agora_entry], ["Agora"]),
+        listed([agora_entry], [{"service": "Agora"}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "scope": "global"}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": 7}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:"}]),
+        listed([agora_entry], [{"service": "Agora ", "ref": "Agora:dev"}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": REPO_KEY}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:prod"}]),
+        listed([agora_entry, entry("NAME", service="Fish Audio")], [{"service": "Agora", "ref": "NAME"}]),
+        listed([agora_entry, entry("NAME")], [{"service": "Fish Audio", "ref": "NAME"}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev"}, {"service": "AGORA", "ref": "agora:dev"}]),
+        listed([agora_entry], [{"service": "Agora", "ref": "Agora:dev", "project_id": PROJECT_ID}] * 2),
+    ]
+    invalid_cases = []
+    for text_ in invalid:
+        try:
+            sealed_value(text_)
+        except Refused as r:
+            assert r.cls == "malformed"
+            invalid_cases.append({"json": text_, "reason": r.reason})
+        else:
+            raise AssertionError(f"{text_[:200]!r} is a names list")
+    assert len({c["reason"] for c in invalid_cases}) == 14
+
+    # The counts' bounds, each list given by its rule and its JSON's hash
+    # rather than in full: `entries` named N0000, N0001, … in the global
+    # scope with an empty description; `defaults` for the service Agora and
+    # the one entry Agora:dev (global), default i for the project
+    # <i as 8 hex digits>-0000-4000-8000-000000000000.
+    bounds = []
+    for what, count in (("entries", 1024), ("entries", 1025), ("defaults", 256), ("defaults", 257)):
+        if what == "entries":
+            text_ = listed([entry(f"N{i:04d}") for i in range(count)])
+        else:
+            text_ = listed(
+                [entry("Agora:dev")],
+                [{"service": "Agora", "ref": "Agora:dev", "project_id": f"{i:08x}-0000-4000-8000-000000000000"}
+                 for i in range(count)],
+            )
+        case = {"what": what, "count": count, "bytes": len(text_.encode("utf-8")),
+                "sha256": sha256(text_.encode("utf-8")).hex()}
+        try:
+            assert sealed_json(sealed_value(text_)) == text_
+        except Refused as r:
+            case["reason"] = r.reason
+        bounds.append(case)
+    assert [("reason" in c) for c in bounds] == [False, True, False, True]
+
+    alone = []
+    for service, project_id in [
+        ("Agora", None),
+        ("Agora", PROJECT_ID),
+        ("AGORA", OTHER_PROJECT_ID),
+        ("Fish Audio", None),
+        ("fish audio", PROJECT_ID),
+        ("OpenRouter", PROJECT_ID),
+        ("Anthropic", None),
+        ("DEPLOY_TOKEN", None),
+    ]:
+        alone.append(dict({"service": service, "project_id": project_id}, **service_alone(names, service, project_id)))
+    words = ["FISH_AUDIO_API_KEY", "deploy_token", "Agora", "OpenRouter", "Agora:Astation dev", "atem.names",
+             "NOT_LISTED", "not a name"]
+    return {
+        "valid": valid,
+        "invalid": invalid_cases,
+        "bounds": bounds,
+        "lookup": {
+            "json": text,
+            "service_alone": alone,
+            "has_name": [{"word": w, "named_value": has_name(names, w)} for w in words],
         },
     }
 
@@ -1665,7 +2398,8 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
     m_other = manifest_statement(ACCOUNT, SIGNER, other_scope, p_kid, 5, entries)
     key, kid = SCOPE_KEYS["repo"]
     nh = bytes.fromhex(row["name_hmac"])
-    old_v = c1(kid, key, b"\xc0" * 24, b"sk-ant-test-dialf-old", value_aad(ACCOUNT, p_scope, kid, nh, 2))
+    old_v = c1(kid, key, b"\xc0" * 24, sealed_json(named_value("sk-ant-test-dialf-old")).encode(),
+               value_aad(ACCOUNT, p_scope, kid, nh, 2))
     old_n = c1(kid, key, b"\xc1" * 24, b"ANTHROPIC_API_KEY", name_aad(ACCOUNT, p_scope, kid, nh, 2))
     old = row_statement(ACCOUNT, SIGNER, p_scope, kid, nh, 2, ct_hash(old_v), ct_hash(old_n))
     wrong_scope_row = row_statement(ACCOUNT, SIGNER, scopes["global"], kid, nh, row["version"],

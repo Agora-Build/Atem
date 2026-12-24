@@ -1,6 +1,5 @@
-//! What a row is named, and a value's bound (credentials.md "The two
-//! kinds"; e2e-encryption.md "Credentials formats (build step 5)",
-//! "Identifiers").
+//! What a row is named (credentials.md "The two kinds"; e2e-encryption.md
+//! "Credentials formats (build step 5)", "Identifiers").
 //!
 //! A row's name is its **reference**, of one of three kinds:
 //!
@@ -20,7 +19,7 @@
 use super::{CredResult, Refusal};
 use crate::identity::DisplayName;
 
-/// A value's largest size in bytes.
+/// A sealed value's largest size in bytes.
 pub const MAX_VALUE_BYTES: usize = 65_536;
 
 /// A name's longest length.
@@ -42,11 +41,6 @@ pub fn name_ok(name: &str) -> bool {
 /// `A`–`Z` to `a`–`z`, nothing else.
 pub fn ascii_lowercase(name: &str) -> String {
     name.to_ascii_lowercase()
-}
-
-/// 1 to 65,536 bytes of UTF-8 (a `&str` is), no NUL.
-pub fn value_ok(value: &str) -> bool {
-    (1..=MAX_VALUE_BYTES).contains(&value.len()) && !value.as_bytes().contains(&0)
 }
 
 /// The reference reserved for the list of names (in any ASCII case).
@@ -204,15 +198,6 @@ mod tests {
         assert_eq!(ascii_lowercase("A.B-C_9"), "a.b-c_9");
         // Not a name, but nothing else moves.
         assert_eq!(ascii_lowercase("ÄÖ"), "ÄÖ");
-    }
-
-    #[test]
-    fn the_value_rule() {
-        assert!(value_ok("x"));
-        assert!(value_ok(&"k".repeat(MAX_VALUE_BYTES)));
-        assert!(!value_ok(""));
-        assert!(!value_ok(&"k".repeat(MAX_VALUE_BYTES + 1)));
-        assert!(!value_ok("a\0b"));
     }
 
     #[test]

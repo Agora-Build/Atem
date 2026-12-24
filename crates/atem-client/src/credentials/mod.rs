@@ -46,8 +46,11 @@ pub mod base_url;
 pub mod floor;
 pub mod grant;
 pub mod index;
+mod json;
+pub mod list;
 pub mod names;
 pub mod read;
+pub mod sealed;
 pub mod sign;
 pub mod statements;
 pub mod value;
@@ -56,15 +59,18 @@ pub mod verify;
 pub use floor::Floor;
 pub use grant::{SealedGrant, grant_info};
 pub use index::{IndexKeys, Scope};
+pub use list::NamesList;
+pub use names::{RefKind, Reference};
 pub use read::{
     ManifestPin, PinnedManifest, ReadGrants, ReadInput, ReadOutcome, VerifiedDirectory, check_read,
 };
+pub use sealed::{Content, Secret, open_value, seal_value};
 pub use sign::{CredStatementRequest, cred_statement_request, sign_cred_statement};
 pub use statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
-pub use value::{CredText, ct_hash};
+pub use value::{CredText, ct_hash, open_name, seal_name};
 pub use verify::{Device, VerifiedGrant, verify_statement};
 
 /// Every counter (a directory's, a manifest's, a pin's manifest counter, a
