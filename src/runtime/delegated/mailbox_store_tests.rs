@@ -1422,7 +1422,7 @@ fn an_expired_result_is_done_as_expired_never_skipped() {
 /// the furthest position reached (`read_to`), so a re-read never closes the
 /// gate on its own; a reset forgets both.
 #[test]
-fn only_a_skipped_request_cancel_or_complete_holds_the_gate() {
+fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let mail = Mail::new();
     let mut b = Box::new();
     let cx = DecideCx {

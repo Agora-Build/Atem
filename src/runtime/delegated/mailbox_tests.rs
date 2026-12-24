@@ -737,7 +737,7 @@ fn many_owed_dones_hold_the_sync() {
 /// own; a page whose head is below that position is a reset (the mailbox
 /// went back), and so is such a `heads`.
 #[test]
-fn only_a_skipped_request_cancel_or_complete_holds_the_gate() {
+fn only_a_skipped_request_or_cancel_holds_the_gate() {
     let mut c = client(10 * SEC, Some((MAILBOX, 6)));
     c.on_heads(head(MAILBOX, 6));
     c.observe(Some(Observed {
