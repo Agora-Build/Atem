@@ -229,7 +229,7 @@ run_contains "atem serv --help"        ""                -- "$ATEM" serv --help
 run_contains "atem serv list --help"   ""                -- "$ATEM" serv list --help
 run_contains "atem login --help"       ""                -- "$ATEM" login --help
 run_contains "atem logout --help"      ""                -- "$ATEM" logout --help
-run_contains "atem pair --help"        "save"            -- "$ATEM" pair --help
+run_contains "atem pair --help"        "verify"          -- "$ATEM" pair --help
 run_contains "atem unpair --help"      ""                -- "$ATEM" unpair --help
 echo
 

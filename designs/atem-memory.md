@@ -97,7 +97,7 @@ no git, it's `local:<cwd name>`. `--project <key>` overrides.
 The key is lowercased only for **matching**, so clones whose remotes differ
 in case (`agora-build/atem` vs `Agora-Build/Atem`) still share one project.
 What atem **shows** keeps the remote's own spelling:
-`project github.com/Agora-Build/Atem` in `atem status`, and the short name
+the short name
 `project:Atem` in `memory list`, `search`, history and `skill list`. A project
 other than the one you're in has no remote to read, so it shows its stored
 (lowercase) key's last segment.
@@ -715,10 +715,9 @@ atem skill restore <name> --version <n> [--scope …]  # re-push version n as a 
 atem memory rm <id> --purge         # remove a leaked credential (see Security)
 atem skill rm <name> --purge --version <n> | --all-versions
 
-atem status                         # its Memory: lines: pending ops, last sync, targets,
+atem status                         # its Memory: lines: pending ops, last sync,
                                     # held-back memories, local-only memories (never
                                     # synced: refused by the relay, or --force),
-                                    # credential findings,
                                     # facts with more than one valid successor,
                                     # rows of projects not known here yet,
                                     # held skill versions that don't open here
@@ -998,7 +997,7 @@ does depends on where it finds one.
 | Harvested Claude memory | Holds the memory back: it isn't synced and Claude's file isn't changed. It's listed in the sync output and in `atem status` ("held back: 1 …"), and checked again only when the file changes |
 | `atem skill add` | Refuses the whole skill and shows `file:line` with the value masked. Syncing part of a skill would be worse than syncing none of it |
 | Settings and MCP config (Phase 4) | Keeps syncing, with the value stripped automatically and replaced by a vault reference |
-| Keys already in files atem reads or writes (the memory targets, skill directories, and Claude's memory directory) | Never uploads them and never edits the file without asking. `atem status` reports each one as a credential finding |
+| Keys already in files atem reads or writes (the memory targets, skill directories, and Claude's memory directory) | Never uploads them and never edits the file without asking. `atem sync` reports each one as a credential finding |
 
 atem holds the whole item back rather than stripping out just the matched
 text. If the detector matches only part of a key, stripping would upload the

@@ -1,7 +1,8 @@
 //! Atem Memory's commands through the real CLI on a paired, unverified temp
 //! profile (no network): `memory rm --purge` and `skill rm --purge` ask
 //! first, naming the id and scope only; `atem sync` applies the local store
-//! even when it refuses to sync; `atem status` shows the store and writes
+//! even when it refuses to sync, and reports credentials in the agents'
+//! files; `atem status` shows the store and writes
 //! nothing.
 #![cfg(target_os = "linux")]
 
@@ -24,9 +25,30 @@ fn purge_asks_first_and_status_shows_the_store() {
     // An unverified device syncs nothing, but the store is still applied.
     let block = sandbox.home.join(".claude/CLAUDE.md");
     std::fs::remove_file(&block).unwrap();
+    let skill = sandbox.home.join(".claude/skills/leak");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "key sk-abcdefghijklmnopqrstuvwx").unwrap();
     let (out, err, ok) = sandbox.atem(&["sync"]);
+    let findings = "Credential findings (never uploaded — move them to the vault):\n";
+    assert!(out.contains(findings) && out.contains("sk-…uvwx"), "{out}");
+    assert!(!out.contains("abcdefghijklmnop"), "{out}");
     assert!(!ok && err.contains("isn't verified"), "{out}{err}");
     assert!(std::fs::read_to_string(&block).unwrap().contains(FACT));
+
+    // So does a sync that fails later: a trust store that doesn't read gets
+    // past the first check and fails the sync itself.
+    let trust = sandbox.config().join("cred/state.json");
+    std::fs::create_dir_all(trust.parent().unwrap()).unwrap();
+    let kept = std::fs::read(&trust).ok();
+    std::fs::write(&trust, "not json").unwrap();
+    std::fs::remove_file(&block).unwrap();
+    let (out, err, ok) = sandbox.atem(&["sync"]);
+    assert!(!ok && !err.contains("isn't verified"), "{out}{err}");
+    assert!(std::fs::read_to_string(&block).unwrap().contains(FACT));
+    match kept {
+        Some(bytes) => std::fs::write(&trust, bytes).unwrap(),
+        None => std::fs::remove_file(&trust).unwrap(),
+    }
 
     let db = sandbox.config().join("knowledge.db");
     let before = std::fs::read(&db).unwrap();
@@ -36,10 +58,8 @@ fn purge_asks_first_and_status_shows_the_store() {
         out.contains("\nMemory:         1 valid, 0 outdated (kept as history); 0 skill(s); 1 change(s) waiting to sync; never synced\n"),
         "{out}"
     );
-    assert!(
-        out.contains("agents: claude found, codex not installed"),
-        "{out}"
-    );
+    // The credential check is the sync's: status reads the store only.
+    assert!(!out.contains("redential findings"), "{out}");
     assert_eq!(std::fs::read(&db).unwrap(), before);
 
     // Without a terminal, --yes is needed.

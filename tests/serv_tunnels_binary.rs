@@ -292,6 +292,17 @@ fn list_shows_one_server_and_kill_all_stops_every_one() {
     let (none, ok) = serv(&["list", "no-such-server"]);
     assert!(!ok, "{none}");
 
+    let servers = fixture.sandbox.config().join("servers");
+    let pids: Vec<i32> = ids
+        .iter()
+        .map(|id| {
+            let entry = std::fs::read_to_string(servers.join(format!("{id}.json"))).unwrap();
+            let entry: serde_json::Value = serde_json::from_str(&entry).unwrap();
+            entry["pid"].as_i64().unwrap() as i32
+        })
+        .collect();
+    let runs = |pid: i32| unsafe { libc::kill(pid, 0) == 0 };
+    assert!(pids.iter().all(|pid| runs(*pid)));
     let (out, ok) = serv(&["kill", "--all"]);
     assert!(ok, "{out}");
     let (left, ok) = serv(&["list"]);
@@ -299,6 +310,9 @@ fn list_shows_one_server_and_kill_all_stops_every_one() {
         ok && ids.iter().all(|id| !left.contains(id.as_str())),
         "{left}"
     );
+    within("every server stopped", || {
+        pids.iter().all(|pid| !runs(*pid))
+    });
 }
 
 #[test]

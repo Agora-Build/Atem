@@ -1,7 +1,6 @@
 //! CLI handlers for `atem sync`, `atem memory …`, `atem skill …`.
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 use crate::auth::PairingProblem;
 use crate::cli::{MemoryCommands, SkillCommands};
 use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, ReportLine};
@@ -478,12 +477,8 @@ fn files_under(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// How long `atem status` looks for credentials in the agents' files.
-const SCAN_BUDGET: Duration = Duration::from_secs(1);
-
-/// Credentials sitting in files atem reads or writes. Reported, never
-/// uploaded. The flag: every file was read before `deadline`.
-fn credential_findings(ctx: &Ctx, deadline: Instant) -> (Vec<String>, bool) {
+/// Credentials sitting in files atem reads or writes. Reported, never uploaded.
+fn credential_findings(ctx: &Ctx) -> Vec<String> {
     let mut files = Vec::new();
     for agent in Agent::all() {
         if !agent.discover(ctx) {
@@ -504,9 +499,6 @@ fn credential_findings(ctx: &Ctx, deadline: Instant) -> (Vec<String>, bool) {
     }
     let mut out = Vec::new();
     for f in files {
-        if Instant::now() >= deadline {
-            return (out, false);
-        }
         // Regular files only: a FIFO would block.
         if !std::fs::metadata(&f).is_ok_and(|m| m.is_file()) {
             continue;
@@ -517,7 +509,7 @@ fn credential_findings(ctx: &Ctx, deadline: Instant) -> (Vec<String>, bool) {
             out.push(format!("{}:{}  {} {}", f.display(), s.line, s.kind, s.masked));
         }
     }
-    (out, true)
+    out
 }
 
 pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
@@ -527,6 +519,7 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     let c = client().await;
     if let Err(PairingProblem::NotVerified) = &c {
         print_apply(&store, &ctx);
+        print_credential_findings(&ctx);
         bail!(crate::memory::crypto::NOT_VERIFIED);
     }
     let opts = SyncOptions { harvest: !no_harvest && harvest_enabled(), directory: true };
@@ -534,11 +527,24 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
         Ok(out) => out,
         Err(error) => {
             print_apply(&store, &ctx);
+            print_credential_findings(&ctx);
             return Err(error);
         }
     };
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
+    print_credential_findings(&ctx);
     Ok(())
+}
+
+/// `atem sync`'s last lines: the credentials in the agents' files, if any.
+fn print_credential_findings(ctx: &Ctx) {
+    let findings = credential_findings(ctx);
+    if !findings.is_empty() {
+        println!("Credential findings (never uploaded — move them to the vault):");
+        for f in findings {
+            println!("  {}", f);
+        }
+    }
 }
 
 /// A sync that can't run still writes the managed blocks and skills from the
@@ -910,32 +916,15 @@ fn purged_version_label(version: i64, history: Option<&[crate::memory::api::Skil
 }
 
 /// `atem status`'s `Memory:` lines: what the local store (`db`) holds and
-/// waits to sync, the agents found under `home`, and what needs the owner's
-/// attention (only when there is any). Read only and offline: a store that
-/// doesn't read says why, and is never made or migrated here.
-pub fn status_lines(db: &Path, home: Option<&Path>, cwd: Option<&Path>) -> Vec<String> {
-    let mut out = match Store::open_read_only(db) {
+/// waits to sync, and what in it needs the owner's attention (only when there
+/// is any). Reads that one file and starts no process: a store that doesn't
+/// read says why, and is never made or migrated here.
+pub fn status_lines(db: &Path) -> Vec<String> {
+    match Store::open_read_only(db) {
         Ok(Some(store)) => store_status(&store, now_secs()).unwrap_or_else(|e| vec![format!("unknown ({e:#})")]),
         Ok(None) => vec!["nothing stored yet; never synced".into()],
         Err(e) => vec![format!("unknown ({e:#})")],
-    };
-    let Some(home) = home else { return out };
-    // Never `identity::atem_id`: it may write one. Nothing here reads it.
-    let ctx = Ctx { home: home.to_path_buf(), repo: cwd.and_then(detect_repo), atem_id: String::new(), allow_tracked: false };
-    let project = ctx.repo.as_ref().map(|r| r.label.as_str()).unwrap_or("(not in a git repo)");
-    let agents: Vec<String> = Agent::all().iter()
-        .map(|a| format!("{} {}", a.name(), if a.discover(&ctx) { "found" } else { "not installed" }))
-        .collect();
-    out.push(format!("project {}; agents: {}", project, agents.join(", ")));
-    let (findings, complete) = credential_findings(&ctx, Instant::now() + SCAN_BUDGET);
-    if !findings.is_empty() {
-        out.push("credential findings (never uploaded — move them to the vault):".into());
-        out.extend(findings.into_iter().map(|f| format!("  {f}")));
     }
-    if !complete {
-        out.push("credential check incomplete: too many files to read here".into());
-    }
-    out
 }
 
 fn store_status(store: &Store, now: i64) -> Result<Vec<String>> {
@@ -1010,7 +999,7 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let db = td.path().join("knowledge.db");
         // No store: nothing is made.
-        assert_eq!(status_lines(&db, None, None), vec!["nothing stored yet; never synced"]);
+        assert_eq!(status_lines(&db), vec!["nothing stored yet; never synced"]);
         assert!(!db.exists());
 
         let store = Store::open(&db).unwrap();
@@ -1019,31 +1008,23 @@ mod tests {
         store.put_skill(&global_skill("deploy", 2)).unwrap();
         store.enqueue(&PendingOp::DeleteMemory { id: "mem_x".into() }).unwrap();
         drop(store);
-        let home = td.path().join("home");
-        std::fs::create_dir_all(home.join(".claude")).unwrap();
-        std::fs::write(home.join(".claude/CLAUDE.md"), "key sk-abcdefghijklmnopqrstuvwx").unwrap();
         let before = crate::status::tests::snapshot(td.path());
-        let lines = status_lines(&db, Some(&home), None);
+        let lines = status_lines(&db);
         assert_eq!(crate::status::tests::snapshot(td.path()), before);
         assert_eq!(lines[0], "1 valid, 1 outdated (kept as history); 1 skill(s); 1 change(s) waiting to sync; never synced");
         assert!(lines[1].starts_with("local only: "), "{lines:?}");
-        assert_eq!(lines[2], "project (not in a git repo); agents: claude found, codex not installed");
-        assert!(lines[3].starts_with("credential findings"), "{lines:?}");
-        assert!(lines[4].contains("sk-…uvwx") && !lines[4].contains("abcdefghijklmnop"), "{lines:?}");
-
-        // Out of time: said, never silently a clean result.
-        let ctx = Ctx { home, repo: None, atem_id: String::new(), allow_tracked: false };
-        assert_eq!(credential_findings(&ctx, Instant::now()), (Vec::new(), false));
+        assert_eq!(lines.len(), 2, "{lines:?}");
 
         // One that isn't a store is left as it is.
         std::fs::write(&db, "not a database, just some text that is long enough").unwrap();
-        assert!(status_lines(&db, None, None)[0].starts_with("unknown ("));
+        assert!(status_lines(&db)[0].starts_with("unknown ("));
         assert!(std::fs::read_to_string(&db).unwrap().starts_with("not a database"));
     }
 
-    /// A sync that can't run (an unverified device) still applies.
+    /// What a sync that can't run does instead (`tests/memory_binary.rs`
+    /// runs such syncs).
     #[test]
-    fn a_refused_sync_still_writes_the_managed_blocks() {
+    fn print_apply_writes_the_managed_blocks() {
         let (_td, ctx) = skill_ctx();
         let store = Store::open_in_memory().unwrap();
         store.upsert_memory(&hist("mem_a", "port 8765 is the relay", 1, None, None)).unwrap();
