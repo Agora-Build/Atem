@@ -51,6 +51,8 @@ fn js_error(e: AtemError) -> JsValue {
         AtemError::Credential { .. } => "credential",
         AtemError::Custody { .. } => "custody",
         AtemError::Keys { .. } => "keys",
+        AtemError::Field { .. } => "field",
+        AtemError::Repos { .. } => "repos",
     };
     set("kind", kind.into());
     set("code", e.code().into());
@@ -93,6 +95,8 @@ fn js_error(e: AtemError) -> JsValue {
         | AtemError::Report { detail, .. }
         | AtemError::Credential { detail, .. }
         | AtemError::Keys { detail, .. }
+        | AtemError::Field { detail, .. }
+        | AtemError::Repos { detail, .. }
         | AtemError::State { detail } => set("detail", detail.as_str().into()),
     }
     error.into()
@@ -5853,4 +5857,160 @@ impl KeyHint {
     ) -> JsResult<JsValue> {
         ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
     }
+}
+
+// ------------------------------------- the field seal and repos documents
+
+/// Seals `plain` as `record`'s `field` under the account key: the `e1.` text.
+#[wasm_bindgen(js_name = fieldSeal)]
+pub fn field_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    record: String,
+    field: String,
+    plain: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::field_seal::field_seal(
+        kid,
+        account_key,
+        record,
+        field,
+        plain,
+    ))
+}
+
+/// `fieldSeal` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = fieldSealWithNonce)]
+pub fn field_seal_with_nonce(
+    kid: String,
+    account_key: Vec<u8>,
+    record: String,
+    field: String,
+    plain: Vec<u8>,
+    nonce: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::field_seal::field_seal_with_nonce(
+        kid,
+        account_key,
+        record,
+        field,
+        plain,
+        nonce,
+    ))
+}
+
+/// Opens an `e1.` text with the account key `kid` names.
+#[wasm_bindgen(js_name = fieldOpen)]
+pub fn field_open(
+    kid: String,
+    account_key: Vec<u8>,
+    record: String,
+    field: String,
+    text: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::field_seal::field_open(
+        kid,
+        account_key,
+        record,
+        field,
+        text,
+    ))
+}
+
+/// The kid an `e1.` text names.
+#[wasm_bindgen(js_name = fieldKid)]
+pub fn field_kid(text: String) -> JsResult<String> {
+    err(crate::field_seal::field_kid(text))
+}
+
+/// A new repos document with a fresh salt: `{projectId, repos, document,
+/// reposHash}`.
+#[wasm_bindgen(js_name = projectReposBuild)]
+pub fn project_repos_build(project_id: String, repos: Vec<String>) -> JsResult<JsValue> {
+    ok(crate::project_repos::project_repos_build(project_id, repos))
+}
+
+/// `projectReposBuild` with a given salt (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = projectReposBuildWithSalt)]
+pub fn project_repos_build_with_salt(
+    project_id: String,
+    salt: Vec<u8>,
+    repos: Vec<String>,
+) -> JsResult<JsValue> {
+    ok(crate::project_repos::project_repos_build_with_salt(
+        project_id, salt, repos,
+    ))
+}
+
+/// Reads a document's bytes strictly.
+#[wasm_bindgen(js_name = projectReposRead)]
+pub fn project_repos_read(document: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::project_repos::project_repos_read(document))
+}
+
+/// Lowercase hex SHA-256 of a document's exact bytes.
+#[wasm_bindgen(js_name = projectReposHash)]
+pub fn project_repos_hash(document: Vec<u8>) -> String {
+    crate::project_repos::project_repos_hash(document)
+}
+
+/// Seals a document's exact bytes under the account key.
+#[wasm_bindgen(js_name = projectReposSeal)]
+pub fn project_repos_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    document: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::project_repos::project_repos_seal(
+        kid,
+        account_key,
+        document,
+    ))
+}
+
+/// `projectReposSeal` with a given nonce (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = projectReposSealWithNonce)]
+pub fn project_repos_seal_with_nonce(
+    kid: String,
+    account_key: Vec<u8>,
+    document: Vec<u8>,
+    nonce: Vec<u8>,
+) -> JsResult<String> {
+    err(crate::project_repos::project_repos_seal_with_nonce(
+        kid,
+        account_key,
+        document,
+        nonce,
+    ))
+}
+
+/// Opens the sealed copy of a project's document: its bytes.
+#[wasm_bindgen(js_name = projectReposOpen)]
+pub fn project_repos_open(
+    kid: String,
+    account_key: Vec<u8>,
+    project_id: String,
+    text: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::project_repos::project_repos_open(
+        kid,
+        account_key,
+        project_id,
+        text,
+    ))
+}
+
+/// Checks an opened document against its signed project entry.
+#[wasm_bindgen(js_name = projectReposAccept)]
+pub fn project_repos_accept(
+    document: Vec<u8>,
+    repos_hash: String,
+    project_id: String,
+) -> JsResult<JsValue> {
+    ok(crate::project_repos::project_repos_accept(
+        document, repos_hash, project_id,
+    ))
 }

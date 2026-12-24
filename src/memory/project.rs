@@ -31,7 +31,7 @@ pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
 }
 
 /// The remote as `<host>/<path>` with its own capitalization
-/// (`github.com/Agora-Build/Atem`); credentials, port and `.git` dropped.
+/// (`github.com/Agora-Build/Atem`); credentials, port, outer `/` and `.git` dropped.
 pub fn remote_label(url: &str) -> Option<String> {
     atem_client::repo::remote_label(url)
 }
@@ -69,7 +69,7 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
         .and_then(|u| remote_label(&u))
         .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(&root)));
     // `local:` keys keep the folder name's case, as they always have.
-    let key = if label.starts_with("local:") { label.clone() } else { label.to_lowercase() };
+    let key = if label.starts_with("local:") { label.clone() } else { label.to_ascii_lowercase() };
     Some(RepoInfo { root, key, label })
 }
 

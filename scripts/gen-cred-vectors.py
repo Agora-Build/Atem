@@ -33,7 +33,7 @@ class the case was built for; a read model gives each whole read's outcome
 (the floor, the directory's pins, the manifest, the row); a floor model
 gives each step of a floor's sequence; and the rules of "The `credentials`
 launch mode" and "Reading" give the resolution cases (`resolve_anthropic`,
-`resolve_openai`, `cred_get`). `remote_label` and `project_key_of_remote` are written again
+`resolve_openai`, `cred_get`). `remote_label` and `repo_key_of_remote` are written again
 from `atem_client::project`.
 
 Usage:
@@ -321,7 +321,7 @@ def ascii_lower(name):
 
 
 def remote_label(url):
-    """`atem_client::project::remote_label`, written again from its doc."""
+    """`atem_client::repo::remote_label`, written again from its doc."""
     u = url.strip()
     if not u:
         return None
@@ -329,26 +329,25 @@ def remote_label(url):
         rest = u[u.index("://") + 3 :]
         authority, _, path = rest.partition("/")
         host = authority.rsplit("@", 1)[-1]
-        if ":" in host:
-            h, port = host.rsplit(":", 1)
-            if re.fullmatch(r"[0-9]+", port):
-                host = h
+        host = re.sub(r"(:[0-9]+)+$", "", host)
     elif ":" in u:
         left, path = u.split(":", 1)
         host = left.rsplit("@", 1)[-1]
     else:
         return None
-    path = path.strip("/")
-    if path.endswith(".git"):
-        path = path[:-4]
+    before = None
+    while path != before:
+        before = path
+        path = path.strip("/")
+        path = path[:-4] if path.lower().endswith(".git") else path
     if not host or not path:
         return None
     return f"{host}/{path}"
 
 
-def project_key_of_remote(url):
+def repo_key_of_remote(url):
     label = remote_label(url)
-    return label.lower() if label is not None else None
+    return ascii_lower(label) if label is not None else None
 
 
 def i_name(index_key):
@@ -1165,7 +1164,7 @@ def build():
     ]
     remote_cases = []
     for url in remotes:
-        key = project_key_of_remote(url)
+        key = repo_key_of_remote(url)
         assert key == PROJECT_KEY
         remote_cases.append(
             {"remote": url, "label": remote_label(url), "project_key": key,
