@@ -1034,8 +1034,7 @@ fn a_crash_after_the_deliverys_commit_dispatches_it_once() {
 /// another session's view): before any status, "status pending", and a
 /// row waiting for the Station to announce this host's mailbox says so;
 /// once statuses and a result came, each task with its state and its
-/// reply, delivered or kept. With the hook turned off afterwards, the rows
-/// stay readable.
+/// reply, delivered or kept.
 #[test]
 fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
     local_test(async |root| {

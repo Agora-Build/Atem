@@ -1,7 +1,6 @@
 //! The sending host's delivery rows (the delegated host-work design
-//! II.4.4, "Outbox and resends"; collaboration §7), behind the debug-only
-//! hook's `host.senders`: one row per (envelope, target host), the first
-//! user of the put engine ([`super::outbox`]).
+//! II.4.4, "Outbox and resends"; collaboration §7): one row per (envelope,
+//! target host), the first user of the put engine ([`super::outbox`]).
 //!
 //! - **States:** `publishing` → `ready` → `sent` → `accepted` | `refused`
 //!   | `expired`; and `skipped`, a host a `project:` fan-out planned but

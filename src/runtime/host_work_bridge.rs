@@ -408,6 +408,9 @@ pub(super) struct State {
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
+    /// The store was asked whether it holds an open delegated task
+    /// (`ensure_clock`, no device list pinned).
+    clock_checked: bool,
     /// When the next reading of `D` is due outside the scheduling pass
     /// (`take_reading`).
     read_due: Instant,
@@ -616,6 +619,7 @@ impl State {
             // Constructed once the store is open (`ensure_clock`).
             clock: None,
             clock_due: Instant::now(),
+            clock_checked: false,
             read_due: Instant::now(),
             feeds: crate::runtime::delegated::feeds::Feeds::Unloaded,
             reverified: None,
@@ -957,9 +961,10 @@ impl HostBridge {
         let state = self.dir.parent().unwrap_or(&self.dir).to_path_buf();
         let exists = state.join("host-work.sqlite").exists();
         let wanted = self.work.config.enabled || exists || self.custody_runs();
-        // With hosting off, a store that couldn't be opened is tried again
-        // only after a minute (row 7's review, M3).
-        let held_back = !self.work.config.enabled
+        // Unlock custody's alone (hosting off): a store that couldn't be
+        // opened is tried again only after a minute (row 7's review, M3).
+        let custody_only = !self.work.config.enabled && self.custody_runs();
+        let held_back = custody_only
             && self
                 .work
                 .custody_store
@@ -973,10 +978,6 @@ impl HostBridge {
                             "atem runtime: unlock custody: the host-work store opened; the delegated clock runs"
                         );
                     }
-                    // With hosting on, a store keeps a control state from
-                    // its open, never read if fresh (ruling T35d, B): this
-                    // pass's `hello`s come before its first load.
-                    let prepared = !self.work.config.enabled || FeedStore::prepare(&store).is_ok();
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
@@ -984,7 +985,7 @@ impl HostBridge {
                     self.work.native_admit_failures.clear();
                     self.work.result_failures.clear();
                     // Load retained control state before admitting services.
-                    self.work.kept = (!prepared).then_some(KeptControls::Unreadable);
+                    self.work.kept = None;
                     self.read_kept();
                 }
                 Err(error) => {
@@ -993,7 +994,7 @@ impl HostBridge {
                     }
                     if self.work.config.enabled {
                         self.work_fail();
-                    } else {
+                    } else if custody_only {
                         // Said once per reason, then tried again after a
                         // minute: the delegated clock custody dates its
                         // copies on waits for it.
@@ -1120,14 +1121,24 @@ impl HostBridge {
 
     /// Whether the open store keeps a control state, and whose, read once
     /// (ruling T35d, A): nothing while it's read already or there is no
-    /// store.
+    /// store. With hosting on and a device list pinned, a store with none
+    /// gets one first, never read (ruling T35d, B): from its open, or from
+    /// the pin when that comes later, always before a service's `hello`
+    /// under the list ([`HostBridge::sync_services`]).
     pub(super) fn read_kept(&mut self) {
-        if self.work.kept.is_some() {
-            return;
+        let make = self.work.config.enabled && self.list_pinned();
+        match self.work.kept {
+            None => {}
+            Some(KeptControls::None) if make => {}
+            Some(_) => return,
         }
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
+        if make && FeedStore::prepare(store).is_err() {
+            self.work.kept = Some(KeptControls::Unreadable);
+            return;
+        }
         let kept = match (FeedStore::kept_in(store), store.bound()) {
             (Ok(true), Ok(Some(identity))) => KeptControls::Of(identity),
             // Not bound yet: bound to this identity at its first use.
@@ -1894,7 +1905,9 @@ impl HostBridge {
     /// §11.6): the delegated tasks' deadlines, the control feeds'
     /// acknowledgments and the Station's time run on it, and unlock
     /// custody's copies (#234: `created_at` and the 24 h keep-alive are
-    /// readings of `D`). Once built, it stays for the run.
+    /// readings of `D`). Only on a host with a pinned device list, or whose
+    /// store holds an open delegated task (which still expires on it; a
+    /// store that can't say gets one). Once built, it stays for the run.
     fn ensure_clock(&mut self) {
         if self.work.clock.is_some() || self.work.error {
             return;
@@ -1902,6 +1915,13 @@ impl HostBridge {
         let Some(store) = self.work.store.as_ref() else {
             return;
         };
+        // Asked once: only a host with a list admits a delegated task.
+        if !self.list_pinned()
+            && (std::mem::replace(&mut self.work.clock_checked, true)
+                || !store.has_delegated().unwrap_or(true))
+        {
+            return;
+        }
         self.work.clock = Some(HostClock::load(store));
         self.work.clock_due = Instant::now();
     }
@@ -8556,6 +8576,66 @@ principals = ["browser:b"]
             bridge.exec(effects, &mut cx);
             bridge.sync_local(&mut cx);
             assert!(bridge.local_attachment().is_empty());
+        });
+    }
+
+    /// A host with no pinned device list, agent hosting on, sets up nothing
+    /// of delegated host work at its first pass: no internal `host-work`
+    /// attachment, no `principals` entry, no control table and no clock row
+    /// in its store. The pin made later sets it all up in the very next
+    /// pass, services `busy` until the control feed is read.
+    #[test]
+    fn an_unpinned_host_sets_up_nothing_of_delegated_host_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let _profile = crate::test_profile::use_dir(dir.path());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let toml = dir.path().join("runtime.toml");
+            let root = dir.path().canonicalize().unwrap().join("work");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&toml, rig_toml_head(&root)).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&toml, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let journal = dir.path().join("runtime/journal");
+            let mut app = App::new();
+            app.hosted = Some(Default::default());
+            app.astation_reconnect = false;
+            let mut sessions = BTreeMap::new();
+            let mut bridge = HostBridge::open(&journal, None, Clock::default()).unwrap();
+            bridge.work.available = true;
+            let named = || {
+                std::fs::read_to_string(journal.join("principals"))
+                    .is_ok_and(|text| text.contains("\"host-work\""))
+            };
+            let count = |bridge: &HostBridge, sql: &str| -> i64 {
+                let store = bridge.work.store.as_ref().expect("hosting on: open");
+                store.db.query_row(sql, [], |r| r.get(0)).unwrap()
+            };
+            const CONTROL: &str =
+                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'control%'";
+            const MAIL: &str = "SELECT count(*) FROM sqlite_master WHERE type='table'
+                AND (name LIKE 'mailbox%' OR name LIKE 'native%')";
+
+            bridge.tick(&mut app, &mut sessions, false);
+            assert!(bridge.hosting_enabled(), "hosting is on");
+            assert!(!bridge.list_pinned());
+            assert_eq!(bridge.host_work_attachment(), None);
+            assert!(!named(), "no principals entry");
+            assert_eq!(count(&bridge, CONTROL), 0, "no control table");
+            assert_eq!(count(&bridge, MAIL), 0, "no mailbox table");
+            assert_eq!(count(&bridge, "SELECT count(*) FROM clock"), 0);
+            assert!(!bridge.controls_unchecked());
+
+            // The pin comes while the runtime runs.
+            bridge.list_pinned_in_test = true;
+            bridge.tick(&mut app, &mut sessions, false);
+            assert!(bridge.host_work_attachment().is_some());
+            assert!(named());
+            assert!(count(&bridge, CONTROL) > 0, "the control tables");
+            assert!(bridge.r9.services_unchecked(), "services wait for the feed");
         });
     }
 

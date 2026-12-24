@@ -234,7 +234,7 @@ fn task_resolve_failed_and_done_as_local() {
             assert!((before..=after).contains(&by.at), "{by:?}");
             assert!(st.valid());
             assert_eq!(&stored_record(&rig, task).status, st);
-            // Its sender reads it so (`resolved` on the wire: the hook is on).
+            // Its sender reads it so (`resolved` on the wire).
             assert_eq!(&status(ask(&mut rig, &s.phone, Q::Query(task))), st);
         }
         assert_eq!(rig.bridge.owner_unknown_tasks().unwrap(), vec![]);

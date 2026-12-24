@@ -262,7 +262,7 @@ fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
     });
 }
 
-/// The broker's loop around the App's link, for the hook-on tests below:
+/// The broker's loop around the App's link, for the tests below:
 /// the sockets the App reconnected to, and the links the identity
 /// reconnect dropped.
 struct RvLoop {

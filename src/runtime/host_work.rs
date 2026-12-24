@@ -2696,7 +2696,7 @@ impl Store {
     }
 
     /// Whether an open task is a delegated sender's: the store then needs
-    /// the delegated clock, whatever the hook says now (step 4, Decision
+    /// the delegated clock, a device list pinned or not (step 4, Decision
     /// 10). Read through `open_records`, so closed records cost nothing.
     pub fn has_delegated(&self) -> Result<bool> {
         Ok(self.db.query_row(

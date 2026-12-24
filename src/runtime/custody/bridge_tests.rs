@@ -415,6 +415,32 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
     });
 }
 
+/// Where custody doesn't run (no device list pinned), a store that exists
+/// and can't be opened with hosting off is no custody trouble: nothing said
+/// or held back, tried again at the next look.
+#[test]
+fn a_store_that_cant_open_without_custody_is_not_held_back() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        rig.bridge.list_pinned_in_test = false;
+        assert!(!rig.bridge.custody_runs());
+        let file = root.join("runtime/host-work.sqlite");
+        rig.bridge.work.store = None;
+        rig.bridge.work.available = true;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(!rig.bridge.hosting_enabled());
+        assert!(rig.bridge.work.store.is_none());
+        assert!(rig.bridge.work.custody_store.is_none(), "not custody's");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_some(), "opened at the next look");
+    });
+}
+
 // ------------------------------------------- the rotation driver (row 9)
 
 /// The sealed file a host starts with, and its key.
