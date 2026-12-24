@@ -304,7 +304,8 @@ A task is Paused in one of two ways; its reason says which (section 6).
 - **Who may decide:** the task's sender, or a member device holding
   `control`. On a host: `atem message resume|done|cancel <id>` from the
   owner's terminal or the sending session; for a task on another host the
-  decision travels as its own envelope (4.1).
+  decision travels as its own envelope (4.1). A member device sends Resume
+  and Done over a channel: the native mailbox carries neither.
 - A task Paused with its turn over frees its agent at once. Its expiry
   doesn't end it; it is Cancelled, `no decision`, 7 days after its last
   change.
@@ -438,23 +439,3 @@ member device, a service or a browser grant.
 
 - `work_resume`, `work_done`; `activity_list`, `activity_changed`, feature `host.activity`; the `astation_message` hint.
 - The eight statuses, the reasons of section 6, the receipt; the address and the `astation` target.
-
-## Open for Astation
-
-Each item is **Atem's proposal** on a point the agreed design leaves open.
-
-1. Section 3: a message goes to every matching agent on a host, at most 32; a task needs exactly one, and several is Cancelled, `several agents match`. `atem message directory` lists no other host's agents.
-2. Section 9: a task Paused with its turn over frees its agent, isn't ended by its expiry, and is Cancelled, `no decision`, after 7 days; a Resume sets its expiry 24 hours ahead, with no limit on resumes.
-3. Section 4.1: the envelope stays `atem-envelope` at `v` 1 with its field names and labels, plus `kind` and `project_id`; the sealed part also holds `workflow_id` and `reply_to`; a cancel, a resume and a done each travel as their own envelope.
-4. Section 4.1: `target` is sealed, so Station reads no repo name and no session id. This differs from the envelope's field list in section 7 of Astation's design, where `target` stands beside the ciphertext; nothing on Station needs it.
-5. Section 7: `mailbox_stored` gains `online`, the only source of `<host> is offline`; without it that reason goes.
-6. Section 4.2: the channel keeps the Task and the Message with their field names; `target` gains the address form; a mark rides on a task; both kinds answer one status shape, a status being its lowercase name.
-7. Section 4.3: a message to `astation` stays on its host and is read over a channel by a member device holding `manage`; one `astation_message` push hint to each such member wakes it, carried as the `task_status` hint is, with none for a later change. Station relays the new kind as it relays the others.
-8. Section 8: a reply to a member device's or a service's message is read with `reply_query`; it isn't a new item.
-9. Section 6: the reasons `host not ready`, `waiting for attachments`, `sender on hold`, `taken by <k> of <n> agents`, `by owner` and `not accepted`.
-10. Section 7: the `task_status` hint keeps `state` and `detail`, and goes at Delivered, Paused with the turn over, Completed and Cancelled.
-11. Section 12: pages of 64, the `seq` cursor, `activity_changed` after a read, 30 days for a finished item, feature `host.activity`.
-12. Section 2: a browser grant sends tasks only, with an expiry no later than its own.
-13. Section 4.2: `host.delegated` and `host.turn_results` go; `work_interrupt`, `work_resume` and `work_done` belong to `host.work`.
-14. Section 10: services' control records keep their rules and map to `sender removed` and `sender on hold`; `control_records` about a host goes.
-15. Sections 4.2 and 13: Resume and Done from a phone need a channel (the native mailbox doesn't carry them); the per-hour and per-workflow limits count only what an agent on a host sends.
