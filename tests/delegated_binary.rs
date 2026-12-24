@@ -3709,6 +3709,10 @@ fn a_record_against_a_live_attempt() {
 /// verifies with the host's `host_key`; the phone (no `manage`) is
 /// `forbidden`; a restart keeps the key.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "opens channels faster than one a second: needs the debug ATEM_TEST_NO_INIT_LIMIT hook"
+)]
 fn host_senders_hand_a_manager_the_host_encryption_key() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let key_file = rig.sandbox.config().join("pairing").join("host_enc_key");
@@ -3769,6 +3773,10 @@ fn host_senders_hand_a_manager_the_host_encryption_key() {
 /// - `host_enc_key_get` still hands out the current key, and the phone (no
 ///   `manage`) is `forbidden`.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "opens channels faster than one a second: needs the debug ATEM_TEST_NO_INIT_LIMIT hook"
+)]
 fn host_senders_keep_one_pending_key_across_a_restart() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     rig.start();
