@@ -3,8 +3,10 @@
 //! definition of what an item's status is on the wire: the kinds and the
 //! eight statuses (§1, §5), the reasons beside them (§6, [`Reason`]), the
 //! status shape a channel request is answered with ([`Item`], §4.2) and the
-//! receipt between hosts ([`Receipt`], §7), an address ([`Address`], §3)
-//! and a channel request's target ([`Target`], §4.2).
+//! receipt between hosts ([`Receipt`], §7), an address ([`Address`], §3),
+//! a channel request's target ([`Target`], §4.2), and the requests
+//! `work_resume`, `work_done` and `activity_list` with their answers and
+//! `activity_changed` ([`Request`], [`Response`], §9, §12).
 //!
 //! Every reader is strict: exactly its members, no `null`, each value
 //! within its rule. A builder makes nothing a reader refuses.
@@ -20,6 +22,7 @@ use crate::session::wire::{is_session_id, is_uuid_v4};
 
 mod address;
 mod reason;
+mod requests;
 mod target;
 
 pub use address::{
@@ -27,6 +30,10 @@ pub use address::{
     project_address_ok, repo_part_ok,
 };
 pub use reason::{MAX_REASON_BYTES, Reason};
+pub use requests::{
+    ACTIVITY_FEATURE, Activity, ActivityChanged, Entry, EntryFrom, EntryTo, MAX_ACTIVITY_ENTRIES,
+    Request, Response, ResultBody,
+};
 pub use target::{Aim, Target};
 
 /// What an item is (§1): a task asks for a result, a message doesn't.
