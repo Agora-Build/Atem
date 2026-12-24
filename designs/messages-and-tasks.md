@@ -24,7 +24,7 @@ One kind of item, one engine that runs it, one set of statuses. An item is a
 | sender | A session on a host, the owner in a host's terminal, a member device, a service or a browser grant |
 | target | Section 3 |
 | created, expiry | Milliseconds since the epoch. The expiry is at most 24 hours after the created time. `atem message send` sets 24 hours unless `--expires` gives less (from 1 second) |
-| text | A message: at most 16 KiB. A task's request: at most 17 KiB, not blank |
+| text | A message: at most 16 KiB; a message has text that isn't blank, or at least one context snapshot. A task's request: at most 17 KiB, not blank |
 | context | 0 to 8 context snapshots (host-work-v1 §4 "Task") |
 | workflow | `workflow_id`, UUID v4: that of the task its sending agent works on, else a fresh one. Section 13 counts it |
 
@@ -61,6 +61,8 @@ addresses the people in Astation (section 4.3).
 - The address is split at `/`: first the project, then the host; a last part
   in the form of a session id is the session; what lies between is the repo
   part, so a full repo key keeps its own `/`.
+- The repo part holds no control or format character and no white space, as
+  a repo key doesn't (`projects.md` section 3).
 - A project, host or repo part that matches several things, or nothing,
   fails the send with the choices listed. No item is made.
 - The sender's own host is a target only when named; such an item skips
@@ -159,16 +161,18 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 ### 4.3 To the people in Astation
 
 `atem message send --to astation "…"` makes a message that stays on the
-sending host: Sent when recorded, Consumed when a member device holding
-`manage` first reads it. The device finds it in the activity list (section
-12) and reads it with `message_query`, whose `item` then also carries
-`text`, `context` and `from_session`.
+sending host: Sent when recorded (`n` 0), Consumed when a member device
+holding `manage` first reads it: that read's answer already says Consumed,
+`n` 1. The device finds it in the activity list (section 12) and reads it
+with `message_query`, whose `item` then also carries `text`, `context` and
+`from_session`.
 
 **The hint.** When the message is recorded, the host sends one sealed push
 hint of kind `astation_message` to each native member holding `manage` at
 its committed head. It is built and carried as the `task_status` hint is
-(session-v1 R9.9): the same body with a fresh `hint_id`, the same seal with
-this kind in its `info`, the same window, resends and acknowledgment. Its
+(session-v1 R9.9): the same body with one fresh `hint_id` for the message,
+the same in every recipient's hint, the same seal with this kind in its
+`info`, the same window, resends and acknowledgment. Its
 sealed part is the `jcs` of `{"message_id","from_session"?,"text"}`: the
 message's id, the sending session's id, and the first 256 bytes of the
 message's text under the hint detail's rules. No hint goes for a later
@@ -190,6 +194,8 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 
 - A status moves forward only, except that Working and Paused alternate.
   Completed and Cancelled are final. There is no Failed status.
+- An item is **finished** when it is Completed or Cancelled, or, for a
+  message, Consumed.
 - Waiting isn't a status: an item that waits keeps its status and carries
   one reason (section 6).
 - On a host where a message reaches several agents it is Consumed once each
@@ -203,6 +209,8 @@ own with its own rules ([credentials.md](credentials.md), "Requests").
 A reason is a contract text: readers match it exactly; the parts in `<…>`
 vary. It is at most 256 bytes, under the rules of the `task_status` hint's
 detail (session-v1 R9.9). Sent, Consumed, Working and Completed carry none.
+A reader that meets another text within these rules beside a status shows
+it and refuses nothing.
 
 | Status | Reason | When |
 |---|---|---|
@@ -241,7 +249,7 @@ A receipt tells the sender an item's status on one target host.
 | `reason` | Section 6; absent when there is none |
 | `at` | The reporting host's clock, in ms. For display only: no clocks are compared across hosts |
 | `n` | The target host's counter for that item: 1 for its first receipt, one more for each later one |
-| `answer` | Only with `completed`, when the task has an answer (section 8) |
+| `answer` | Only with `completed`, when the task has an answer (section 8): the reply object, in state `submitted` and not dropped |
 
 - The target host makes a receipt at every change of the item's status or
   reason. A reader keeps the receipt with the highest `n`.
@@ -367,16 +375,18 @@ the whole picture of an item. Station keeps nothing.
 | `project_id` | Absent for an item with no project |
 | `from` | `{sender, session?}`: the sender as a principal (`host:<host_id>`, `member:<device_id>`, `service:<id>`, `browser:<grant_id>`), and the sending session's id when a session sent it |
 | `to` | `{host_id, sessions?}`: the target host and, on that host, the agents the item reached; or `{"astation": true}` |
-| `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt |
+| `status`, `reason`, `n` | The newest this host has; `n` is 0 before the target's first receipt (Sent, Relayed, or a Cancelled this host recorded itself) |
 | `created_at`, `changed_at` | The item's created time and the time of its latest change on this host, in ms |
 
 - An entry holds no text, context or answer. An item sent to several hosts
   is one entry for each.
 - **While attached:** after an `activity_list`, the host sends that channel
   `activity_changed {entry}` for every later change the request's
-  `project_id` admits. A device that attaches again reads on from its
-  cursor; an `after` beyond the host's last `seq` is `stale_target` (read
-  from 0).
+  `project_id` admits. It is a `session` message
+  `{"v":1,"op":"activity_changed","id":<UUID v4>,"entry":{…}}`. The
+  channel's latest answered `activity_list` decides which changes follow. A
+  device that attaches again reads on from its cursor; an `after` beyond the
+  host's last `seq` is `stale_target` (read from 0).
 - A finished item (Completed, Cancelled, a Consumed message) stays listed
   for 30 days after its last change.
 

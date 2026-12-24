@@ -536,6 +536,28 @@ async fn real_clients_migrate_upload_pull_and_rotate_every_history_row() {
     assert_eq!(vault.read("v-test", None, true).await.unwrap().len(), 3);
 }
 
+/// `atem vault write ID --summary`: alone it writes no entry; with a text it
+/// does both.
+#[tokio::test]
+async fn a_vault_summary_alone_writes_no_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(directory.path());
+    let relay_state = Arc::new(Mutex::new(sealed_relay(&mut device)));
+    let base = stub_relay(relay_state.clone()).await;
+    let (_, vault) = clients(&base, &device);
+    let id = vault.create("first").await.unwrap().vault_id;
+    let sealed = || relay_state.lock().unwrap().vaults[&id].clone();
+    let before = sealed().0;
+    crate::cli::vault_write(&vault, &id, None, None, Some("second".into())).await.unwrap();
+    assert_ne!(sealed().0, before);
+    assert!(sealed().1.is_empty(), "no entry");
+    let before = sealed().0;
+    crate::cli::vault_write(&vault, &id, None, Some("a note".into()), Some("third".into())).await.unwrap();
+    assert_ne!(sealed().0, before);
+    let entries = vault.read(&id, None, true).await.unwrap();
+    assert_eq!(entries.iter().map(|entry| entry.content.as_str()).collect::<Vec<_>>(), vec!["a note"]);
+}
+
 /// The vault client collaboration reads context with (`encryption_on_only`)
 /// reads only while the counting state is `on`: with no key yet or
 /// migrating it refuses; on, it opens the sealed entries and refuses one the

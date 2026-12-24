@@ -4,7 +4,7 @@
 # Checks what scripts/package-atem-client-bindings.sh put in <dir>, the way
 # Astation should after downloading it (designs/protocol/atem-client-bindings.md
 # §7): the SHA-256 sums, the source pin, the shared vectors listed in the sums
-# and unchanged (host-work requests, session descriptors, submits and identity, prompt framing,
+# and unchanged (host-work requests and items, session descriptors, submits and identity, prompt framing,
 # framing size, the host-result header's framing; r9 control, push-hint, delegated-wire,
 # host-envelope, native-envelope, Station-call, required-verifier, verifier-report,
 # signer-report and Station-binding vectors; the account Credentials vectors and
@@ -38,6 +38,8 @@ VECTORS="$ROOT/designs/protocol/fixtures/r9-vectors-pairing.json"
 # same bytes as the repository's.
 SHIPPED_VECTORS=(
   host-work/requests-v1.json:host-work-requests-v1.json
+  host-work/items-v1.json:host-work-items-v1.json
+  projects/project-repos-v1.json:projects-project-repos-v1.json
   session/descriptors-v1.json:session-descriptors-v1.json
   session/submit-v1.json:session-submit-v1.json
   session/identity-v1.json:session-identity-v1.json
@@ -91,7 +93,7 @@ EOF
 # No test-only or host-role export ships (a native envelope's known-answer
 # builder and the receiver's checks of one included: the phone's builders,
 # native_mail_seal_task and native_mail_seal_stop, do ship).
-FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealValueWithNonce|cred_seal_value_with_nonce|credSealNameWithNonce|cred_seal_name_with_nonce|withNonces|with_nonces|fieldSealWithNonce|field_seal_with_nonce|projectReposBuildWithSalt|project_repos_build_with_salt|projectReposSealWithNonce|project_repos_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|withIkm|with_ikm'
+FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealValueWithNonce|cred_seal_value_with_nonce|credSealNameWithNonce|cred_seal_name_with_nonce|withNonces|with_nonces|fieldSealWithNonce|field_seal_with_nonce|projectReposBuildWithSalt|project_repos_build_with_salt|projectReposSealWithNonce|project_repos_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|signAstationMessageHint|sign_astation_message_hint|signKeyHint|sign_key_hint|signKeyResolvedHint|sign_key_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|withIkm|with_ikm'
 
 WASM="$DIR/atem-client-${VERSION}-wasm.tar.gz"
 if [ -f "$WASM" ]; then

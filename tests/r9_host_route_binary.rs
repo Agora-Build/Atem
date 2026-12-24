@@ -1132,7 +1132,9 @@ fn a_running_astation_operation_delays_the_reconnect() {
 /// host connects only through the relay; Astation dropped its local Station
 /// proxy): a local (loopback) Astation link that connected before its host
 /// pinned a list is dropped once the list is pinned, and the host
-/// reconnects through the relay, once (no local reconnect for the route).
+/// reconnects through the relay, once (no local reconnect for the route);
+/// once more only when its first relay link came up before the list
+/// opened and so proved no route.
 #[test]
 fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let sandbox = Sandbox::new();
@@ -1189,7 +1191,20 @@ fn a_local_link_gives_way_to_the_relay_once_for_a_pin() {
     let text = runtime_log();
     let _ = runtime.kill();
     let _ = runtime.wait();
-    assert_eq!(reconnected.len(), 1, "once: {reconnected:?}\n{text}");
+    // A pass that read the pin while `write_pin` was still writing it (its
+    // key there, the list not yet) takes the host as paired with a list
+    // that doesn't open: the local link gives way at once, and the relay
+    // link that follows can't answer its challenge. Once the list opens,
+    // the runtime reconnects that relay link, once, to prove its route.
+    let unanswered = text.contains("r9: host_challenge not answered: device list failed");
+    let links = if unanswered { 2 } else { 1 };
+    assert_eq!(reconnected.len(), links, "once: {reconnected:?}\n{text}");
+    assert_eq!(
+        text.matches("r9: relay link reconnecting to prove its route")
+            .count(),
+        links - 1,
+        "{text}"
+    );
     assert!(astation.sender().ended(local), "the local link dropped");
 }
 

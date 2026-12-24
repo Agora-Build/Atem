@@ -38,7 +38,7 @@
 //! (`damaged_line`); one the relay served in plain text, or under a
 //! kid the list doesn't name, is never read (`without_unreadable`). Agents
 //! never get its contents: nothing applies or injects a vault, `atem vault`
-//! hides it (`list` unless `--all`; `read`, `write` and `set-summary`
+//! hides it (`list` unless `--all`; `read` and `write`
 //! refuse it, and no summary may be set to [`NAME`]), and a message refuses
 //! it as context.
 use anyhow::{Result, anyhow};
@@ -67,10 +67,10 @@ pub const POSTS_IN_FLIGHT: usize = 8;
 pub const NOT_CONTEXT: &str =
     "that vault is Atem's project-name directory, which is never given to agents";
 
-/// `atem vault read`, `write` and `set-summary`'s refusal of the directory.
+/// `atem vault read` and `write`'s refusal of the directory.
 pub const NOT_A_VAULT_COMMAND: &str = "that vault is Atem's project-name directory: `atem vault` doesn't read or write it (`atem vault list --all` lists it)";
 
-/// `atem vault new` and `set-summary`'s refusal of the reserved summary.
+/// `atem vault new` and `write --summary`'s refusal of the reserved summary.
 pub const RESERVED_SUMMARY: &str =
     "`atem.projects` is reserved for Atem's project-name directory: choose another summary";
 

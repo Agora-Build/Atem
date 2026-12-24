@@ -167,6 +167,11 @@ work; `agent.prompt` alone does not authorize creating a process.
 
 Every production SDK artifact includes
 `atem-client-<version>-host-work-requests-v1.json`,
+`atem-client-<version>-host-work-items-v1.json` (v0.20.0's items,
+designs/messages-and-tasks.md: a new file in the manifest),
+`atem-client-<version>-projects-project-repos-v1.json` (the field seal
+and a project's repos document, designs/projects.md §3: a new file in the
+manifest),
 `atem-client-<version>-session-descriptors-v1.json` (amended for
 `session.last_message`, which Astation asked for cases of, #120 comment
 7668763574: a new file in the manifest),
@@ -489,7 +494,9 @@ on_welcome(frame, log, now)             → WelcomeInfo, or AtemError::Refused{n
 list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / submit_model / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
-chat_open / send_host_enc_key_new       → Outgoing{id, frame}   send; replies carry re = id
+chat_open / send_host_enc_key_new /
+send_work_resume / send_work_done / send_activity_list
+                                        → Outgoing{id, frame}   send; replies carry re = id
 host_senders_status(now)                → Outgoing{id, frame}   on a native attachment with host.senders.status
 send_json(message_json, now)            → frame                 send (other terminal-v1/chat-v1 messages)
 on_frame(frame, now)                    → [ClientEvent]
@@ -1702,6 +1709,91 @@ Tests: `projects/project-repos-v1.json` (written by
 `scripts/gen-repos-vectors.py`) runs in the core's and the FFI's
 `tests/project_repos.rs` and in five checks of each conformance suite.
 
+### Items (v0.20.0; designs/messages-and-tasks.md)
+
+The shapes of v0.20.0's messages and tasks, from the shared core's
+`session::items`, so an app, a host and the Station read one item the same
+way. **No host serves them yet**: the runtime still runs today's tasks and
+messages, and nothing here changes a call an app makes today. In every
+package (UniFFI and WASM). Vectors
+`designs/protocol/fixtures/host-work/items-v1.json`.
+
+| call | effect |
+|---|---|
+| `item_status_read(name)` | the `ItemStatus` a wire name is (`sent`, `relayed`, `delivered`, `consumed`, `working`, `paused`, `completed`, `cancelled`; §5), none for any other text |
+| `item_status_info(status)` | `ItemStatusInfo{name, in_receipt, message, task}`: its wire name, whether a receipt may carry it (never `sent` or `relayed`), and whether a message or a task can have it |
+| `item_finished(kind, status)` | whether an item of that kind with that status is finished (§5): `completed` or `cancelled`, or, for a message, `consumed`. The one answer to "is this item over": a status alone doesn't say |
+| `item_reason_read(status, text)` | the reason beside a status (§6), `ItemReason{text, kind, host, k, n, sessions, turn_over}`: `kind` an `ItemReasonKind`, one of the table's 23 or `Unknown` for a text the table doesn't hold beside that status (show `text` as it is); `host` for `<host> is offline`, `k` and `n` for `taken by <k> of <n> agents`, `sessions` for `several agents match: <session ids>`; `turn_over` for a Paused task's reason, false while its turn waits for a person, true once the turn is over and a person decides (`send_work_resume`, `send_work_done` or a cancel). None for a text no reason may be (empty, over 256 bytes, a control or format character) |
+| `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on that host, from 1; `content` (`ItemContent{text, context, from_session}`: text that isn't blank, or at least one context snapshot) only on a message to `astation` read by a manager (§4.3) |
+| `item_replaces(n, held_n)` | whether a status with counter `n` replaces the one held with `held_n` for the same item on the same host: the higher counter wins (§7) |
+| `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Project{project, host, repo, session}` (`project[/host[/repo[/session]]]`); a repo part holds no control or format character and no white space |
+| `item_address_format(project, host, repo, session)` | the text `item_address_parse` reads back as those parts; a repo or session part needs the host part |
+| `item_target_session(account_id, atem_device_id, host_trust_gen, session_id, process_gen)`, `item_target_project(account_id, atem_device_id, host_trust_gen, project_id, repo, session)` | a channel request's `target` (§4.2) as canonical JSON: the welcome's host triple with one session named directly, or a project's id with an address's repo and session parts |
+| `ClientConnection::send_work_resume(task_id, request_id, now)`, `send_work_done(task_id, request_id, now)` | → `Outgoing{id, frame}`: a person's decision about a task Paused with its turn over (§9): deliver it to its agent again, or take it as done as it stands. Only to a host listing `host.work` (else `Request`, "host feature not available", nothing sealed); `request_id` a UUID v4 the app keeps, the same request again returning the task's status |
+| `ClientConnection::send_activity_list(project_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one project with `project_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
+| `item_result_read(message_json)` | the answer to one of the three, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
+| `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by project |
+| `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, project_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
+| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the three requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check, and whether a result answers a request (not the channel binding, which only the connection has). Each takes the whole session message |
+
+The connection tracks each of the three requests: a result that doesn't
+answer it (another task or kind, a page that doesn't follow the cursor or
+the project asked for) fails `on_frame` with `malformed` and closes the
+channel, and an `activity_changed` before an `activity_list` was answered
+on the attachment is refused the same way. A refused request arrives as
+`ClientEvent::Error` with `re` its `id`. A refused value is
+`Invalid{malformed}` with the core's reason as its `detail` (the member or
+rule that refuses it, the vectors' `why`); JSON that isn't strict is
+`Invalid{not_strict_json}`. JS: `itemStatusRead` and `itemReasonRead`
+return `null` for none, statuses and kinds are their wire names (a
+reason's `kind` its snake_case name, `"unknown"` included), `ItemResult`,
+`ActivityTo` and `ItemAddress` objects carry a `type` tag (`"item"`,
+`"activity"`; `"host"`, `"astation"`; `"astation"`, `"project"`),
+`itemFinished(kind, status)` takes the two wire names, `itemRequestCheck`
+throws for a refused request, and
+`sendWorkResume(taskId, requestId, nowMs)`, `sendWorkDone`,
+`sendActivityList(projectId?, after, nowMs)` are the sends. The receipt a
+host seals in an `atem-result` (§7) and a target's reader are the core's
+only (hosts read them), not exported.
+
+**The `astation_message` hint** (§4.3; session-v1 R9.9's push hints): an
+agent's message to the people in Astation, one hint to each member device
+holding `manage`. `verify_astation_message_hint(hint_json, log, now,
+verifier)` → `AstationMessageHint` (`hint()`: a `TaskHintRef` with the
+account, genesis, host, trust generation and the hint's `hint_id`, on
+which the notification collapses; `device_id()`, `enc_kid()`,
+`sealed_hash()`, `created_at()`, `expires_at()`, `ack_json()`, `json()`,
+`check_sealed()`; `open(provider, enc_key_id, device_id)` →
+`AstationMessageInfo{message_id, from_session, text}`: the message's id,
+the session that sent it (none from the owner's terminal) and the start of
+its text, at most 256 bytes under the `task_status` detail's rules;
+refused `malformed` for another device or `enc_key`). The other kinds'
+verifiers refuse it `malformed`, and `verify_astation_message_hint`
+theirs. `PushHintBook::offer_astation_message(hint)` keeps it by its `hint_id`
+and `device_id` (`accepted`, the same bytes again `idempotent`; any other
+hint for that pair, another `created_at` included, `duplicate`;
+`bad_sealed`); nothing dominates it and it has no resolved hint. Its ack
+goes through `push_ack_message`/`parse_push_ack` unchanged (eight fields,
+as a task hint's, with the kind `astation_message`). The host's builders
+(`sign_astation_message_hint`, `sign_astation_message_hint_with_ikm`) are
+feature `host`, never in an app build. JS: `verifyAstationMessageHint`,
+`PushHintBook.offerAstationMessage`, `open(store, encKeyId, deviceId)`
+with `software-keys`.
+
+Tests: `host-work/items-v1.json` runs in the core's `tests/items.rs` and
+the FFI's `tests/items.rs`, and in three checks of each conformance suite
+(every status and reason; items, entries and addresses read and targets
+built; the three requests, their results and `activity_changed`, with an
+unattached connection refusing each send); `r9-vectors-push-hint`'s
+`astation_message*` in the core's `tests/astation_message_hint.rs`, the
+FFI's `tests/astation_message_hints.rs` (the host's builder byte for byte
+with `host` and `test-vectors`) and two checks of each suite (both
+verifiers, open, acks; the 29 refusals with the book, sequences, refused
+facts, the other kinds). The typed sends run against the test host in the
+core's `tests/client_e2e.rs` and the FFI's
+`tests/no_lock_during_signing.rs` (refused without the features, a
+decision's status read, a page and an `activity_changed` read).
+
 ### Control records (delegated host work)
 
 `build_control_record`, `control_record_signing_input`,
@@ -2217,7 +2309,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (217 checks in JS, 219 in Kotlin and in Swift: the same 217
+- **Conformance** (222 checks in JS, 224 in Kotlin and in Swift: the same 222
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the five device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2241,7 +2333,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 217 and 219 above): `custody/custody-v1.json`'s
+  language, of the 222 and 224 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2256,7 +2348,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 217 and 219 above):
+  conformance checks per language, of the 222 and 224 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2269,13 +2361,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 217 and 219
+  core and the FFI; five conformance checks per language, of the 222 and 224
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 217 and 219 above):
+  fourteen conformance checks per language, of the 222 and 224 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind

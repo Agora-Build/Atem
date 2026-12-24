@@ -272,7 +272,7 @@ fn server_status(s: &ServerEntry) -> String {
     }
 }
 
-/// `atem serv info <id|#>`: everything the registry knows about one
+/// `atem serv list <id|#>`: everything the registry knows about one
 /// server: kind, process, status, start, channel, its URLs (with the access
 /// code when it has one) and its log.
 pub fn cmd_server_info(id: &str) -> Result<()> {
@@ -293,7 +293,7 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// `serv info`'s text for `s` at `now` (unix seconds).
+/// `serv list <id>`'s text for `s` at `now` (unix seconds).
 fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     use crate::memory::model::format_datetime;
     let ago = |secs: u64| {
@@ -487,7 +487,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         println!("RTC server started in background:");
         let report = tunnels.read(&mut child).await;
         // Every URL it printed (after the daemon's own registration), for
-        // `atem serv info`.
+        // `atem serv list <id>`.
         entry.links = report.links(&access, "/", &custom_urls);
         register_server(&entry)?;
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
@@ -1638,7 +1638,7 @@ mod tests {
         assert_eq!(page_url(&convo), None);
     }
 
-    /// `serv info` shows every URL the server printed, each with its code,
+    /// `serv list <id>` shows every URL the server printed, each with its code,
     /// and says whether it has one.
     #[test]
     fn info_shows_every_url() {
