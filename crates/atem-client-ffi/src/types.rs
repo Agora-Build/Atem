@@ -154,6 +154,19 @@ unit_enum! {
         /// isn't JSON: `body_json` is absent, and the request's
         /// `statement()` shows its fields.
         Credentials,
+        /// A statement of a credentials commit the core found routine
+        /// (designs/credentials.md "The two kinds"): every change in it is
+        /// a connection's new version, with the same reference in the same
+        /// scopes, or the removal of ended sessions from a `sessions` row;
+        /// or its one change adds connections' entries with no scope to
+        /// the list of names.
+        /// **Routine**: no confirmation, as `KeyState`; the Mac signs it in
+        /// the background, a phone while Astation is in the foreground.
+        /// Asked only by `CredCommit.sign_requests()` (and
+        /// `sign_cred_commit`), which decides it from the commit's changes:
+        /// a credential statement signed any other way is `Credentials`.
+        /// No `body_json`.
+        CredentialsRoutine,
         /// A custodian's unlock grant (`atem-unlock-grant-v2`;
         /// e2e-encryption.md "Unlock custody (#234)", "The grant back"):
         /// releases one host's storage key to one unlock request, signed by
@@ -203,8 +216,8 @@ impl SigningPurpose {
     /// Whether R9.6 rule 4 asks for a fresh confirmation (everything but the
     /// channel signature and a native's mail, rule 3's routine class, host
     /// signing, a service key's own control records, a verifier report,
-    /// which never prompts, and a manager's `K` state and grant, routine:
-    /// owner decision 2026-12-20).
+    /// which never prompts, a manager's `K` state and grant, routine:
+    /// owner decision 2026-12-20, and a routine credentials commit).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
@@ -215,6 +228,7 @@ impl SigningPurpose {
                 | SigningPurpose::VerifierReport
                 | SigningPurpose::KeyState
                 | SigningPurpose::KeyGrant
+                | SigningPurpose::CredentialsRoutine
         )
     }
 }

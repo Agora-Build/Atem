@@ -1,15 +1,25 @@
-//! A credential's name and value (e2e-encryption.md "Names and values",
+//! What a row is named (credentials.md "The two kinds"; e2e-encryption.md
 //! "Credentials formats (build step 5)", "Identifiers").
 //!
-//! A name is `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, ASCII only. It keeps its
-//! spelling for display and is matched case-insensitively: `name_hmac` is
-//! computed over [`ascii_lowercase`] of it, which maps `A`–`Z` to `a`–`z`
-//! and nothing else (exact for this alphabet), so two names that differ
-//! only in case can't both exist in a scope. A value is 1 to 65,536 bytes
-//! of UTF-8 with no NUL: an empty value is never stored (deleting is the
-//! way).
+//! A row's name is its **reference**, of one of three kinds:
+//!
+//! - a named value's `NAME`, `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, ASCII only;
+//! - a connection's `Service:name`: the first `:` ends the service, 1 to 32
+//!   characters of `[A-Za-z0-9 ._-]` whose first and last are a letter or a
+//!   digit; `name` is a display name in its canonical form
+//!   ([`crate::identity::DisplayName`]: NFC, 1 to 64 characters);
+//! - `atem.names`, in any ASCII case: the list of names, never a
+//!   credential.
+//!
+//! A reference keeps its spelling for display and is matched without regard
+//! to ASCII case: `name_hmac` is computed over [`ascii_lowercase`] of the
+//! whole reference, which maps `A`–`Z` to `a`–`z` and nothing else, so two
+//! references that differ only in ASCII case can't both exist in a scope. A
+//! sealed value is at most 65,536 bytes.
+use super::{CredResult, Refusal};
+use crate::identity::DisplayName;
 
-/// A value's largest size in bytes.
+/// A sealed value's largest size in bytes.
 pub const MAX_VALUE_BYTES: usize = 65_536;
 
 /// A name's longest length.
@@ -33,9 +43,128 @@ pub fn ascii_lowercase(name: &str) -> String {
     name.to_ascii_lowercase()
 }
 
-/// 1 to 65,536 bytes of UTF-8 (a `&str` is), no NUL.
-pub fn value_ok(value: &str) -> bool {
-    (1..=MAX_VALUE_BYTES).contains(&value.len()) && !value.as_bytes().contains(&0)
+/// The reference reserved for the list of names (in any ASCII case).
+pub const NAMES_LIST: &str = "atem.names";
+
+/// A service's longest length.
+pub const MAX_SERVICE_LEN: usize = 32;
+
+/// A service: 1 to 32 characters of `[A-Za-z0-9 ._-]`, the first and the
+/// last a letter or a digit.
+pub fn service_ok(service: &str) -> bool {
+    let bytes = service.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    bytes.len() <= MAX_SERVICE_LEN
+        && first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'.' | b'_' | b'-'))
+}
+
+/// Which kind of row a reference names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind {
+    /// `NAME`: a named value.
+    Value,
+    /// `Service:name`: a connection.
+    Connection,
+    /// `atem.names`: the list of names.
+    Names,
+}
+
+impl RefKind {
+    /// The sealed value's `kind` for a row of this reference.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RefKind::Value => "value",
+            RefKind::Connection => "connection",
+            RefKind::Names => "names",
+        }
+    }
+}
+
+/// A reference, read by its rule: what a row is named, in its own spelling.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Reference {
+    text: String,
+    kind: RefKind,
+    /// Where a connection's service ends.
+    colon: usize,
+}
+
+impl Reference {
+    /// The one reader of a reference. A `:` makes it a connection (the
+    /// first one ends the service); else `atem.names` in any ASCII case is
+    /// the list; else it is a named value. Refused (`malformed`): a service
+    /// or a name outside its rule.
+    pub fn parse(text: &str) -> CredResult<Reference> {
+        if let Some((service, name)) = text.split_once(':') {
+            if !service_ok(service) {
+                return Err(Refusal::malformed(
+                    "a connection's service is outside the service rule",
+                ));
+            }
+            if DisplayName::read(name).is_none() {
+                return Err(Refusal::malformed(
+                    "a connection's name is outside the display-name rule",
+                ));
+            }
+            return Ok(Reference {
+                text: text.to_owned(),
+                kind: RefKind::Connection,
+                colon: service.len(),
+            });
+        }
+        if text.eq_ignore_ascii_case(NAMES_LIST) {
+            return Ok(Reference {
+                text: text.to_owned(),
+                kind: RefKind::Names,
+                colon: 0,
+            });
+        }
+        if !name_ok(text) {
+            return Err(Refusal::malformed("a name is outside the name rule"));
+        }
+        Ok(Reference {
+            text: text.to_owned(),
+            kind: RefKind::Value,
+            colon: 0,
+        })
+    }
+
+    /// The reference in its own spelling: what the display name seals.
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    pub fn kind(&self) -> RefKind {
+        self.kind
+    }
+
+    /// A connection's service.
+    pub fn service(&self) -> Option<&str> {
+        (self.kind == RefKind::Connection).then(|| &self.text[..self.colon])
+    }
+
+    /// `ascii_lowercase` of the whole reference: what `name_hmac` hashes,
+    /// and what two spellings of one reference share.
+    pub fn key(&self) -> String {
+        ascii_lowercase(&self.text)
+    }
+
+    /// Whether `other` is this reference in another ASCII case.
+    pub fn same(&self, other: &Reference) -> bool {
+        self.text.eq_ignore_ascii_case(&other.text)
+    }
+}
+
+impl std::fmt::Display for Reference {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 #[cfg(test)]
@@ -72,14 +201,107 @@ mod tests {
     }
 
     #[test]
-    fn the_value_rule() {
-        assert!(value_ok("x"));
-        assert!(value_ok(&"k".repeat(MAX_VALUE_BYTES)));
-        assert!(value_ok("-----BEGIN KEY-----\n{\"json\": true}\n"));
-        assert!(!value_ok(""));
-        assert!(!value_ok(&"k".repeat(MAX_VALUE_BYTES + 1)));
-        assert!(!value_ok("a\0b"));
-        // Bytes, not characters.
-        assert!(!value_ok(&"é".repeat(MAX_VALUE_BYTES / 2 + 1)));
+    fn the_service_rule() {
+        for ok in [
+            "A",
+            "Agora",
+            "Fish Audio",
+            "open-router.ai",
+            "a_b",
+            &"s".repeat(32),
+        ] {
+            assert!(service_ok(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            " Agora",
+            "Agora ",
+            ".x",
+            "x-",
+            "a:b",
+            "Café",
+            "a/b",
+            &"s".repeat(33),
+        ] {
+            assert!(!service_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_reference_is_one_of_three_kinds() {
+        let value = Reference::parse("OPENAI_API_KEY").unwrap();
+        assert_eq!(value.kind(), RefKind::Value);
+        assert_eq!(value.service(), None);
+        assert_eq!(value.key(), "openai_api_key");
+
+        // The first `:` ends the service; the name keeps the rest.
+        let conn = Reference::parse("Agora:Astation dev").unwrap();
+        assert_eq!(conn.kind(), RefKind::Connection);
+        assert_eq!(conn.service(), Some("Agora"));
+        assert_eq!(conn.key(), "agora:astation dev");
+        assert_eq!(conn.as_str(), "Agora:Astation dev");
+        assert!(conn.same(&Reference::parse("AGORA:astation DEV").unwrap()));
+        let nested = Reference::parse("Open Router:a:b").unwrap();
+        assert_eq!(nested.service(), Some("Open Router"));
+        // Only ASCII letters fold.
+        assert_eq!(Reference::parse("Agora:Café").unwrap().key(), "agora:café");
+        assert!(
+            !Reference::parse("Agora:Café")
+                .unwrap()
+                .same(&Reference::parse("Agora:CAFÉ").unwrap())
+        );
+
+        // The list's name, in any case; with a `:` it is a connection.
+        for list in ["atem.names", "Atem.Names", "ATEM.NAMES"] {
+            assert_eq!(Reference::parse(list).unwrap().kind(), RefKind::Names);
+        }
+        assert_eq!(
+            Reference::parse("atem.names:x").unwrap().kind(),
+            RefKind::Connection
+        );
+
+        for (bad, reason) in [
+            ("", "a name is outside the name rule"),
+            ("has space", "a name is outside the name rule"),
+            (
+                ":name",
+                "a connection's service is outside the service rule",
+            ),
+            (
+                " Agora:x",
+                "a connection's service is outside the service rule",
+            ),
+            (
+                "Agora:",
+                "a connection's name is outside the display-name rule",
+            ),
+            (
+                "Agora: x",
+                "a connection's name is outside the display-name rule",
+            ),
+            (
+                "Agora:x ",
+                "a connection's name is outside the display-name rule",
+            ),
+            (
+                "Agora:a\nb",
+                "a connection's name is outside the display-name rule",
+            ),
+            // Decomposed: not the canonical (NFC) form.
+            (
+                "Agora:Cafe\u{301}",
+                "a connection's name is outside the display-name rule",
+            ),
+        ] {
+            let r = Reference::parse(bad).unwrap_err();
+            assert_eq!(
+                (r.code(), r.reason.as_str()),
+                ("malformed", reason),
+                "{bad:?}"
+            );
+        }
+        let long = format!("Agora:{}", "n".repeat(65));
+        assert!(Reference::parse(&long).is_err());
+        assert!(Reference::parse(&long[..long.len() - 1]).is_ok());
     }
 }

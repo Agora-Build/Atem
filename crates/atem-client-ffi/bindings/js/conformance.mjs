@@ -3180,13 +3180,17 @@ check("identity: atem_id and display_name as the vectors say", () => {
 });
 
 // ------------------------------------------------------ account Credentials
-// designs/protocol/fixtures/credentials/credentials-v1.json (e2e-encryption
-// "Test vectors (build step 5)"), with credentials/device-list-v1.json, its
-// inputs.device_list signed: the derivations, the c1. seals, the four
-// statements built and verified against that log, the grants' seals, every
-// refusal (class and reason), the cap, the whole reads, the floor, the
-// base-URL and key rules, and a manager's CredStatementRequest and signer.
-// Counters, versions and dirCounter are bigints.
+// designs/protocol/fixtures/credentials/credentials-v1.json (designs/
+// credentials.md; e2e-encryption "Test vectors (build step 5)"), with
+// credentials/device-list-v1.json, its inputs.device_list signed: the four
+// scopes and the references, a sealed value of each kind and the list of
+// names, the c1. seals, the four statements built and verified against that
+// log, the grants' seals, every refusal (class and reason), the cap, the
+// whole reads, the floor, the base-URL and key rules, a manager's
+// CredStatementRequest and signer, a whole commit through CredCommit (byte
+// for byte, and which confirmation it asks), a commit's keys granted to
+// hosts, and who holds which key. Counters, versions and dirCounter are
+// bigints.
 const cred = JSON.parse(readFileSync(join(fixturesDir, "credentials", "credentials-v1.json"), "utf8"));
 const credList = JSON.parse(readFileSync(join(fixturesDir, "credentials", "device-list-v1.json"), "utf8"));
 const credLog = () =>
@@ -3212,18 +3216,158 @@ function credRefusal(f) {
   }
   throw new Error("expected a credential refusal");
 }
+// The vectors' shapes as the records an app passes: a scope `{scope, id?}`,
+// a content `{kind, …}`, a names list, a key `{kid, key}`.
+const credGlobal = { kind: "global", id: null };
+const credScopeOf = (j) => ({ kind: j.scope, id: j.id ?? null });
+const credScopesOf = (a) => a.map(credScopeOf);
+const credScopeNamed = (kind) =>
+  ({ kind, id: { global: null, host: cred.inputs.host_id, project: cred.inputs.project_id, repo: cred.inputs.repo_key }[kind] });
+const credListOf = (j) => ({
+  entries: j.entries.map((e) => ({ reference: e.ref, service: e.service ?? null, description: e.description, scopes: credScopesOf(e.scopes) })),
+  defaults: j.defaults.map((d) => ({ service: d.service, reference: d.ref, projectId: d.project_id ?? null })),
+});
+const credFieldsOf = (o) => Object.keys(o).sort().map((name) => ({ name, value: o[name] }));
+const credContentOf = (j) => {
+  const sessions = j.sessions ?? [];
+  if (j.kind === "value") return { type: "value", value: j.value, sessions };
+  if (j.kind === "connection") return { type: "connection", publicFields: credFieldsOf(j.public), secretFields: credFieldsOf(j.secret), sessions };
+  if (j.kind === "names") return { type: "names", list: credListOf(j) };
+  throw new Error(`no such kind: ${j.kind}`);
+};
+const credKeyOf = (j) => ({ kid: j.kid, key: unhex(j.key) });
+const credStartFloor = () => ({ counter: 0n, hash: null });
+// The binding a sealed row of the vectors is under.
+const credRowBinding = (r) => {
+  const scopeHmac = m.credScopeHmac(credIndex, credScopeOf(r.scope));
+  const nameHmac = m.credNameHmac(credIndex, scopeHmac, r.ref);
+  eq(nameHmac, r.name_hmac, r.ref);
+  return { account: credAccount, scopeHmac, kid: r.kid, nameHmac, version: r.version };
+};
+// The device list's keys: the software store's P-256 is RFC 6979.
+const credStore = () => {
+  const store = new m.SoftwareKeyStore();
+  for (const mem of cred.inputs.device_list) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  return store;
+};
 check("credentials: derivations, remotes and names", () => {
-  eq(m.credScopeHmac(credIndex, null), credScope("global"));
-  eq(m.credScopeHmac(credIndex, cred.inputs.project_key), credScope("project"));
-  for (const c of cred.remotes.same_scope) eq(m.credScopeHmac(credIndex, m.projectKeyOfRemote(c.remote)), c.scope_hmac, c.remote);
-  eq(credRefusal(() => m.credScopeHmac(credIndex, cred.remotes.label_is_never_hashed.label))[0], "malformed");
-  for (const k of cred.remotes.no_scope) eq(credRefusal(() => m.credScopeHmac(credIndex, k))[0], "malformed", k);
+  for (const kind of ["global", "host", "project", "repo"]) eq(m.credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind);
+  const repo = (id) => ({ kind: "repo", id });
+  for (const c of cred.remotes.same_scope) {
+    eq(m.projectKeyOfRemote(c.remote), c.repo_key, c.remote);
+    eq(m.credScopeHmac(credIndex, repo(c.repo_key)), c.scope_hmac, c.remote);
+  }
+  eq(credRefusal(() => m.credScopeHmac(credIndex, repo(cred.remotes.label_is_never_hashed.label)))[0], "malformed");
+  for (const k of cred.remotes.no_scope) {
+    eq(credRefusal(() => m.credScopeHmac(credIndex, repo(k)))[0], "malformed", k);
+    // A `local:` key is no repo: the lookup has no repo scope.
+    eq(m.credReadOrder(k, null, null), [credGlobal], k);
+  }
   for (const n of cred.names.valid) eq(m.credNameValid(n), true, n);
   for (const n of cred.names.invalid) eq(m.credNameValid(n), false, n);
-  for (const sp of cred.names.same_hmac.spellings) eq(m.credNameHmac(credIndex, credScope("project"), sp), cred.names.same_hmac.name_hmac);
+  eq(cred.names.same_hmac.scope, "repo");
+  for (const sp of cred.names.same_hmac.spellings) eq(m.credNameHmac(credIndex, credScope("repo"), sp), cred.names.same_hmac.name_hmac);
   const per = cred.names.per_scope;
-  eq(m.credNameHmac(credIndex, credScope("global"), per.name), per.global);
-  eq(m.credNameHmac(credIndex, credScope("project"), per.name), per.project);
+  for (const scope of ["global", "repo"]) eq(m.credNameHmac(credIndex, credScope(scope), per.name), per[scope], scope);
+  for (const [service, valid] of [["Agora", true], ["Fish Audio", true], ["", false], [" Agora", false], ["Agora:", false]]) {
+    eq(m.credServiceValid(service), valid, service);
+  }
+});
+check("credentials: the four scopes, the lookup's order and the references", () => {
+  // A scope takes its own id. The two kinds a typed binding can't write
+  // are refused here by the binding's own reader of the scope.
+  eq(cred.scopes.invalid.length, 20);
+  let typed = 0;
+  for (const c of cred.scopes.invalid) {
+    if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
+    eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
+  }
+  eq(typed, 18);
+  eq(cred.scopes.order.length, 6);
+  for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
+  eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
+  const repo = credScope("repo");
+  const r = cred.references;
+  eq(r.valid.length, 14);
+  for (const c of r.valid) {
+    eq(m.credReference(c.ref), { kind: c.kind, service: c.service ?? null, key: c.lower }, c.ref);
+    eq(m.credNameHmac(credIndex, repo, c.ref), c.name_hmac, c.ref);
+  }
+  eq(r.invalid.length, 17);
+  for (const c of r.invalid) {
+    eq(credRefusal(() => m.credReference(c.ref)), ["malformed", c.reason], str(c));
+    eq(credRefusal(() => m.credNameHmac(credIndex, repo, c.ref)), ["malformed", c.reason], str(c));
+  }
+  for (const sp of r.same_hmac.spellings) eq(m.credNameHmac(credIndex, repo, sp), r.same_hmac.name_hmac, sp);
+  r.not_the_same.refs.forEach((ref, i) => eq(m.credNameHmac(credIndex, repo, ref), r.not_the_same.name_hmacs[i], ref));
+});
+check("credentials: a sealed value of each kind, written and read strictly", () => {
+  const sv = cred.sealed_values;
+  eq(sv.valid.length, 12);
+  for (const c of sv.valid) {
+    const content = credContentOf(c.content);
+    eq(m.credContentJson(c.ref, credScopeOf(c.scope), content), c.json, c.ref);
+    eq(m.credContentParse(c.json), content, c.json);
+  }
+  eq(sv.reads_as.length, 4);
+  for (const c of sv.reads_as) eq(m.credContentParse(c.json), credContentOf(c.content), c.json);
+  eq(sv.invalid.length, 54);
+  for (const c of sv.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
+  eq(sv.refused_for.length, 14);
+  for (const c of sv.refused_for) {
+    const content = m.credContentParse(c.json);
+    eq(credRefusal(() => m.credContentJson(c.ref, credScopeOf(c.scope), content)), ["malformed", c.reason], c.json);
+  }
+  // The bound is on the JSON as written.
+  const value = (bytes) => ({ type: "value", value: "x".repeat(bytes), sessions: [] });
+  eq(m.credContentJson("NAME", credGlobal, value(sv.bound.value_bytes_that_fit)).length, sv.bound.bytes);
+  eq(credRefusal(() => m.credContentJson("NAME", credGlobal, value(sv.bound.value_bytes_that_fit + 1))),
+    ["malformed", "a sealed value is at most 65,536 bytes"]);
+});
+check("credentials: the list of names", () => {
+  const nl = cred.names_list;
+  const listJson = (content) => m.credContentJson("atem.names", credGlobal, content);
+  eq(nl.valid.length, 2);
+  for (const c of nl.valid) {
+    const content = credContentOf(c.content);
+    eq(listJson(content), c.json);
+    eq(m.credContentParse(c.json), content);
+  }
+  eq(nl.invalid.length, 44);
+  for (const c of nl.invalid) eq(credRefusal(() => m.credContentParse(c.json)), ["malformed", c.reason], c.json);
+  // The counts' bounds.
+  eq(nl.bounds.length, 4);
+  for (const c of nl.bounds) {
+    const entry = (reference) => ({ reference, service: null, description: "", scopes: [credGlobal] });
+    const list = c.what === "entries"
+      ? { entries: Array.from({ length: c.count }, (_, i) => entry(`N${String(i).padStart(4, "0")}`)), defaults: [] }
+      : { entries: [entry("Agora:dev")],
+          defaults: Array.from({ length: c.count }, (_, i) => ({ service: "Agora", reference: "Agora:dev",
+            projectId: `${i.toString(16).padStart(8, "0")}-0000-4000-8000-000000000000` })) };
+    if (c.reason == null) {
+      const text = utf8(listJson({ type: "names", list }));
+      eq(text.length, c.bytes, `${c.what} ${c.count}`);
+      eq(m.credStatementHash(text), c.sha256, `${c.what} ${c.count}`);
+    } else {
+      eq(credRefusal(() => m.credNamesHasName(list, "N0000")), ["malformed", c.reason], `${c.what} ${c.count}`);
+    }
+  }
+  // What a service alone means, and which word is a named value.
+  const lookup = nl.lookup;
+  const list = m.credContentParse(lookup.json).list;
+  eq(lookup.service_alone.length, 9);
+  for (const c of lookup.service_alone) {
+    eq(m.credNamesServiceAlone(list, c.service, c.project_id ?? null),
+      { projectDefault: c.project_default ?? null, defaultEverywhere: c.default ?? null, credentials: c.credentials, only: c.only ?? null }, str(c));
+  }
+  eq(lookup.has_name.length, 9);
+  for (const c of lookup.has_name) eq(m.credNamesHasName(list, c.word), c.named_value, c.word);
+  // An entry is found by its reference in a scope it lists, and in no other.
+  for (const e of list.entries) for (const scope of e.scopes) eq(m.credNamesEntry(list, e.reference, scope), e, e.reference);
+  eq(m.credNamesEntry(list, list.entries[0].reference, { kind: "host", id: "host-elsewhere" }), null);
 });
 check("credentials: rows, c1. texts and their statements", () => {
   const log = credLog();
@@ -3231,16 +3375,21 @@ check("credentials: rows, c1. texts and their statements", () => {
     const sk = cred.inputs.scope_keys[r.scope];
     const binding = { account: credAccount, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac, version: r.version };
     const key = unhex(sk.key);
+    const scope = credScopeNamed(r.scope);
+    // The row's value is the sealed JSON of a named value.
+    const content = { type: "value", value: r.value, sessions: [] };
+    eq(m.credContentJson(r.name, scope, content), r.sealed);
     eq(hex(m.credAssociatedData("value", binding)), r.value_aad);
     eq(hex(m.credAssociatedData("display_name", binding)), r.name_aad);
-    eq(m.credSealWithNonce("value", key, binding, r.value, unhex(r.value_nonce)), r.value_c1);
-    eq(m.credSealWithNonce("display_name", key, binding, r.name, unhex(r.name_nonce)), r.name_c1);
+    eq(m.credSealValueWithNonce(key, binding, r.name, scope, content, unhex(r.value_nonce)), r.value_c1);
+    eq(m.credSealNameWithNonce(key, binding, r.name, unhex(r.name_nonce)), r.name_c1);
     eq(m.credCtHash(r.value_c1), r.ct_hash);
     eq(m.credCtHash(r.name_c1), r.name_ct_hash);
-    eq(m.credOpen("value", key, binding, r.value_c1), r.value);
-    eq(m.credOpen("display_name", key, binding, r.name_c1), r.name);
-    eq(credRefusal(() => m.credOpen("display_name", key, binding, r.value_c1))[0], "mismatch");
-    eq(m.credOpen("value", key, binding, m.credSeal("value", key, binding, r.value)), r.value);
+    eq(m.credOpenValue(key, binding, r.name, scope, r.value_c1), content);
+    eq(m.credOpenName(key, binding, r.name_c1), r.name);
+    eq(credRefusal(() => m.credOpenName(key, binding, r.value_c1))[0], "mismatch");
+    eq(m.credOpenValue(key, binding, r.name, scope, m.credSealValue(key, binding, r.name, scope, content)), content);
+    eq(m.credOpenName(key, binding, m.credSealName(key, binding, r.name)), r.name);
     const row = {
       type: "row",
       row: { account: credAccount, signer: credSigner, scopeHmac: credScope(r.scope), kid: sk.kid, nameHmac: r.name_hmac,
@@ -3255,6 +3404,23 @@ check("credentials: rows, c1. texts and their statements", () => {
     const verified = m.verifyCredStatement(log, "row", bytes, unhex(r.signature), null, r.value_c1);
     eq(verified.row.ctHash, r.ct_hash);
   }
+  // A connection, one for a session, and the list of names.
+  eq(cred.sealed_values.rows.length, 3);
+  for (const r of cred.sealed_values.rows) {
+    const key = unhex(r.key);
+    const scope = credScopeOf(r.scope);
+    const binding = credRowBinding(r);
+    const content = credContentOf(r.content);
+    eq(m.credSealValueWithNonce(key, binding, r.ref, scope, content, unhex(r.value_nonce)), r.value_c1, r.ref);
+    eq(m.credSealNameWithNonce(key, binding, r.ref, unhex(r.name_nonce)), r.name_c1, r.ref);
+    eq(m.credOpenValue(key, binding, r.ref, scope, r.value_c1), content, r.ref);
+    eq(m.credOpenName(key, binding, r.name_c1), r.ref);
+  }
+  // A row whose value isn't a sealed value's JSON: an integrity failure.
+  const bare = cred.sealed_values.not_sealed_json;
+  eq(credRefusal(() => m.credOpenValue(unhex(bare.key), credRowBinding(bare), bare.ref, credScopeOf(bare.scope), bare.value_c1)),
+    [bare.class, bare.reason]);
+  eq(m.credRefusalExit(bare.class), 6);
 });
 check("credentials: manifests, the directory and grants", () => {
   const log = credLog();
@@ -3402,11 +3568,7 @@ check("credentials: the base-URL and key rules", () => {
 });
 check("credentials: a manager's request and signer (a fresh confirmation)", () => {
   const log = credLog();
-  const store = new m.SoftwareKeyStore();
-  for (const mem of cred.inputs.device_list) {
-    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
-    else store.insertEd25519(mem.device_id, unhex(mem.secret));
-  }
+  const store = credStore();
   for (const [kind, v] of [["row", cred.rows[2]], ["manifest", cred.manifests[1]], ["directory", cred.directory], ["grant", cred.grants[0]]]) {
     const statement = unhex(v.statement);
     const request = new m.CredStatementRequest(log, kind, statement, "mgr-1", "mgr-1");
@@ -3430,6 +3592,217 @@ check("credentials: a manager's request and signer (a fresh confirmation)", () =
   }
   eq(String(m.credTakeoverCounter(7n)), String(7n + (1n << 32n)));
   eq(credRefusal(() => m.credCheckCounter(7n, 7n))[0], "counter_refused");
+});
+
+// A commit case's input (the directory and each scope's state as the Station
+// gave them, the app's floor at its start) and its changes.
+const credCommitInput = (c) => ({
+  signer: c.signer,
+  index: credKeyOf(cred.commits.index),
+  floor: credStartFloor(),
+  directory: c.directory ? credSigned(c.directory) : null,
+  scopes: c.scopes.map((s) => ({
+    scope: credScopeOf(s.scope),
+    key: credKeyOf(s),
+    manifest: credSigned(s.manifest),
+    rows: s.rows.map((r) => ({ row: credSigned(r), valueC1: r.value_c1, nameC1: r.name_c1 })),
+  })),
+});
+const credChangeOf = (j) => {
+  const scope = j.scope ? credScopeOf(j.scope) : null;
+  switch (j.change) {
+    case "put": return { type: "put", scope, reference: j.ref, content: credContentOf(j.content) };
+    case "delete": return { type: "delete", scope, reference: j.ref };
+    case "add_scope": return { type: "add_scope", scope, key: credKeyOf(j) };
+    case "delete_scope": return { type: "delete_scope", scope };
+    case "new_key": return { type: "new_key", scope, key: credKeyOf(j) };
+    case "names": return { type: "names", list: credListOf(j.content) };
+    case "remove_sessions": return { type: "remove_sessions", scope, reference: j.ref, sessions: j.sessions };
+    default: throw new Error(`no such change: ${j.change}`);
+  }
+};
+const credChangesOf = (c) => c.changes.map(credChangeOf);
+const credKeyToGrantOf = (j) =>
+  ({ grantType: j.type, scope: j.scope ? credScopeOf(j.scope) : null, scopeHmac: j.scope_hmac ?? null, kid: j.kid, dirCounter: BigInt(j.dir_counter) });
+const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
+check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
+  const log = credLog();
+  const store = credStore();
+  eq(cred.commits.cases.length, 19);
+  const routine = [];
+  for (const c of cred.commits.cases) {
+    const e = c.expect;
+    const nonces = c.nonces.map(unhex);
+    const commit = m.CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", nonces);
+    eq(commit.confirmation(), e.confirmation, c.name);
+    if (commit.confirmation() === "routine") routine.push(c.name);
+    const rows = commit.rows();
+    eq(rows.length, e.rows.length, c.name);
+    rows.forEach((row, i) => {
+      const x = e.rows[i];
+      eq(row.scope, credScopeOf(x.scope), c.name);
+      eq([row.scopeHmac, row.nameHmac, row.valueC1, row.nameC1, hex(row.statement)],
+        [x.scope_hmac, x.name_hmac, x.value_c1, x.name_c1, x.statement], c.name);
+      eq(String(m.credStatementParse("row", row.statement).row.version), String(x.version), c.name);
+    });
+    eq(commit.deletedRows(), e.deleted_rows.map((d) => ({ scopeHmac: d.scope_hmac, nameHmac: d.name_hmac })), c.name);
+    eq(commit.manifests().map(hex), e.manifests.map((x) => x.statement), c.name);
+    eq(commit.deletedScopes(), e.deleted_scopes, c.name);
+    eq(hex(commit.directory()), e.directory.statement, c.name);
+    eq(commit.grants().map(credGrantStr), e.grants.map((g) => credGrantStr(credKeyToGrantOf(g))), c.name);
+    // What the signer's key is asked: one request per statement, in the
+    // commit's order, its purpose the commit's confirmation.
+    const signed = [...e.rows, ...e.manifests, e.directory];
+    eq(commit.statements().map(hex), signed.map((x) => x.statement), c.name);
+    const requests = commit.signRequests();
+    eq(requests.length, signed.length, c.name);
+    requests.forEach((sr, i) => {
+      eq(sr.purpose, e.confirmation === "routine" ? "credentials_routine" : "credentials", c.name);
+      eq(sr.freshConfirmation, e.confirmation === "fresh", c.name);
+      eq(sr.keyId, "mgr-1");
+      eq(sr.bodyJson ?? null, null, "no body");
+      eq(hex(sr.input), signed[i].statement, c.name);
+    });
+    // RFC 6979: the vectors' signatures, through finish and through the
+    // signer; a signature of another statement, or another number of them,
+    // is refused.
+    const signatures = signed.map((x) => unhex(x.signature));
+    eq(commit.finish(signatures).map((x) => [hex(x.statement), hex(x.signature)]), signed.map((x) => [x.statement, x.signature]), c.name);
+    eq(m.signCredCommit(store, commit).map((x) => hex(x.signature)), signed.map((x) => x.signature), c.name);
+    eq(credRefusal(() => commit.finish(signatures.slice(1))), ["malformed", "a commit takes one signature for each of its statements"], c.name);
+    eq(credRefusal(() => commit.finish([...signatures.slice(1), signatures[0]]))[0], "bad_signature", c.name);
+    // Two nonces for every row it seals.
+    eq(credRefusal(() => m.CredCommit.withNonces(log, credCommitInput(c), credChangesOf(c), "mgr-1", [...nonces, new Uint8Array(24)])),
+      ["malformed", "a commit takes two nonces for every row it seals"], c.name);
+    // With nonces of its own: the same confirmation, other seals, and a
+    // reader takes it (the directory above the one before, each manifest
+    // its pin, each row its manifest's entry).
+    const fresh = new m.CredCommit(log, credCommitInput(c), credChangesOf(c), "mgr-1");
+    eq(fresh.confirmation(), e.confirmation, c.name);
+    const freshRows = fresh.rows();
+    freshRows.forEach((row, i) => eq(row.valueC1 !== e.rows[i].value_c1, true, c.name));
+    const all = m.signCredCommit(store, fresh);
+    const floor = c.directory ? m.credCheckDirectory(log, credStartFloor(), credSigned(c.directory)).floor : credStartFloor();
+    const directory = all[all.length - 1];
+    const checked = m.credCheckDirectory(log, floor, directory);
+    eq(String(checked.floor.counter), String(BigInt(floor.counter) + 1n), c.name);
+    for (const manifest of all.slice(freshRows.length, all.length - 1)) {
+      const scopeHmac = m.credStatementParse("manifest", manifest.statement).manifest.scopeHmac;
+      eq(m.credCheckManifest(log, checked.floor, directory, scopeHmac, manifest).type, "pinned", c.name);
+      freshRows.forEach((row, i) => {
+        if (row.scopeHmac === scopeHmac) m.credCheckRow(log, checked.floor, directory, scopeHmac, manifest, row.nameHmac, all[i], row.valueC1, row.nameC1);
+      });
+    }
+  }
+  eq(routine, [
+    "a_new_key_from_the_service", "a_session_ended", "a_new_key_with_its_sessions_row",
+    "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
+    "only_the_secret_changed",
+  ]);
+});
+check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused", () => {
+  const log = credLog();
+  eq(cred.commits.refused.length, 38);
+  // A manifest that isn't the directory's pin, or isn't its scope's, is
+  // refused by the binding's own check of the state, in the reader's words.
+  const bindingsWords = {
+    a_stale_manifest: "the manifest counter isn't the directory's pin",
+    a_manifest_of_another_scope: "the manifest's scope_hmac isn't the scope asked for (not in the directory)",
+  };
+  for (const c of cred.commits.refused) {
+    const [code, detail] = credRefusal(() => new m.CredCommit(log, credCommitInput(c), credChangesOf(c), c.signer));
+    eq(code, c.class, c.name);
+    eq(detail, bindingsWords[c.name] ?? c.reason, c.name);
+  }
+  // What the binding checks itself before the core builds: the directory
+  // against the app's floor, each manifest as the directory's pin, and a
+  // first commit only on a floor that saw no directory.
+  const c = cred.commits.cases.find((x) => x.name === "a_new_key_from_the_service");
+  const build = (of, edit) => {
+    const input = credCommitInput(of);
+    edit(input);
+    return new m.CredCommit(log, input, credChangesOf(of), "mgr-1");
+  };
+  build(c, () => {});
+  eq(credRefusal(() => build(c, (i) => { i.directory.signature[7] ^= 1; }))[0], "bad_signature", "a forged directory");
+  eq(credRefusal(() => build(c, (i) => { i.floor = { counter: 1n << 40n, hash: null }; }))[0], "mismatch", "below the floor");
+  eq(credRefusal(() => build(c, (i) => { i.scopes[0].manifest.signature[7] ^= 1; }))[0], "bad_signature", "a forged manifest");
+  eq(credRefusal(() => build(c, (i) => { i.directory = null; })), ["mismatch", "a scope's manifest isn't the directory's pin"]);
+  const first = cred.commits.cases[0];
+  eq(first.directory, null, "the account's first commit");
+  eq(credRefusal(() => build(first, (i) => { i.floor = { counter: 3n, hash: null }; }))[0], "counter_refused");
+  eq(credRefusal(() => build(first, (i) => { i.index.key = i.index.key.slice(1); }))[0], "malformed", "a short index key");
+});
+check("credentials: a commit's keys, granted to current hosts", () => {
+  const log = credLog();
+  const store = credStore();
+  eq(cred.commits.grants.length, 4);
+  for (const g of cred.commits.grants) {
+    eq(g.device_id, credDevice.deviceId);
+    const toGrant = credKeyToGrantOf(g.grant);
+    // The vector's ephemeral: its seal and its statement byte for byte;
+    // signed as any one statement, with a fresh confirmation.
+    const made = m.credGrantRequestWithIkm(log, "mgr-1", toGrant, credKeyOf(g), credDevice, unhex(g.ikm_e));
+    eq([hex(made.sealed.encappedKey), hex(made.sealed.ciphertext), hex(made.statement)], [g.encapped_key, g.ciphertext, g.statement]);
+    const sr = new m.CredStatementRequest(log, "grant", made.statement, "mgr-1", "mgr-1").signRequest();
+    eq([sr.purpose, sr.freshConfirmation], ["credentials", true]);
+    eq(hex(m.signCredStatement(store, log, "grant", made.statement, "mgr-1", "mgr-1")), g.signature);
+    // A fresh ephemeral: another seal, which its statement names; the host
+    // takes it.
+    const fresh = m.credGrantRequest(log, "mgr-1", toGrant, credKeyOf(g), credDevice);
+    eq(hex(fresh.sealed.encappedKey) !== g.encapped_key, true);
+    const parsed = m.credStatementParse("grant", fresh.statement).grant;
+    eq([parsed.sealedHash, parsed.kid, parsed.scopeHmac ?? null, String(parsed.dirCounter), parsed.grantType, parsed.deviceId, hex(parsed.devicePub)],
+      [fresh.sealed.sealedHash, toGrant.kid, toGrant.scopeHmac, String(toGrant.dirCounter), toGrant.grantType, credDevice.deviceId, cred.derived.device_pub]);
+    const signature = m.signCredStatement(store, log, "grant", fresh.statement, "mgr-1", "mgr-1");
+    m.verifyCredStatement(log, "grant", fresh.statement, signature, credDevice, null);
+  }
+  eq(cred.commits.grants_refused.length, 4);
+  for (const g of cred.commits.grants_refused) {
+    const to = { deviceId: g.device_id, devicePub: unhex(g.device_pub) };
+    eq(credRefusal(() => m.credGrantRequest(log, "mgr-1", credKeyToGrantOf(g.grant), credKeyOf(g), to)), [g.class, g.reason], g.about);
+  }
+  // A signer a reader refuses signs no grant.
+  const g0 = cred.commits.grants[0];
+  eq(credRefusal(() => m.credGrantRequest(log, "viewer-1", credKeyToGrantOf(g0.grant), credKeyOf(g0), credDevice))[0], "signer_not_manager");
+  // The keys a committed directory pins; never from one the app didn't verify.
+  const held = cred.commits.held;
+  eq(held.keys.length, 5);
+  for (const k of held.keys) {
+    const get = () =>
+      k.scope
+        ? m.credKeyToGrantScope(log, credStartFloor(), credSigned(held.directory), credKeyOf(cred.commits.index), credScopeOf(k.scope))
+        : m.credKeyToGrantIndex(log, credStartFloor(), credSigned(held.directory));
+    if (k.expect) eq(credGrantStr(get()), credGrantStr(credKeyToGrantOf(k.expect)), str(k));
+    else eq(credRefusal(get), [k.class, k.reason], str(k));
+  }
+  const forged = credSigned(held.directory);
+  forged.signature[9] ^= 1;
+  eq(credRefusal(() => m.credKeyToGrantIndex(log, credStartFloor(), forged))[0], "bad_signature");
+});
+check("credentials: who holds which key, and what a list's change calls for", () => {
+  const h = cred.holders;
+  const view = (j) => ({
+    hosts: j.hosts ?? [],
+    projects: j.projects.map((p) => ({ projectId: p.project_id, hosts: p.hosts ?? [], repos: p.repos ?? [] })),
+  });
+  const good = view(h.called_for[0].view);
+  eq(h.invalid.length, 10);
+  for (const c of h.invalid) {
+    eq(credRefusal(() => m.credKeysCalledFor(view(c), [])), ["malformed", c.reason], str(c));
+    // As either side of a change, too.
+    eq(credRefusal(() => m.credChangeCallsFor(good, view(c), [])), ["malformed", c.reason], str(c));
+    eq(credRefusal(() => m.credChangeCallsFor(view(c), good, [])), ["malformed", c.reason], str(c));
+  }
+  eq(h.called_for.length, 4);
+  for (const c of h.called_for) {
+    eq(m.credKeysCalledFor(view(c.view), credScopesOf(c.scopes)), c.expect.map((e) => ({ hostId: e.host_id, scopes: credScopesOf(e.scopes) })), c.about);
+  }
+  eq(h.changes.length, 6);
+  for (const c of h.changes) {
+    eq(m.credChangeCallsFor(view(c.before), view(c.after), credScopesOf(c.scopes)),
+      { indexKey: c.expect.index_key, newKeys: credScopesOf(c.expect.new_keys), deleted: credScopesOf(c.expect.deleted) }, c.name);
+  }
 });
 
 // ------------------------------------------------------- unlock custody

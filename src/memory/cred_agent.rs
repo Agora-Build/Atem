@@ -181,13 +181,15 @@ pub enum Request {
         #[serde(default)]
         names: Vec<String>,
     },
-    /// "Reading" step 7: the value of `row`, whose value's `c1.` text is
-    /// `value`, under the scope grant `grant`; only the asking command gets
-    /// it, on this same-user socket.
+    /// "Reading" step 7: the value of `row`, the named value `name` in
+    /// `scope` whose value's `c1.` text is `value`, under the scope grant
+    /// `grant`; only the asking command gets it, on this same-user socket.
     CredOpen {
         grant: GrantWire,
         row: SignedWire,
         value: String,
+        name: String,
+        scope: CredScope,
     },
     /// `atem cred list`: the display names of `rows` under the scope grant
     /// `grant` (display-name-only: no value is read).
@@ -1601,9 +1603,17 @@ impl CredAgent {
                 let scopes = self.creds.hmacs(&holder, &grant, &scopes, &names)?;
                 Ok(Reply::CredHmacs { scopes })
             }
-            Request::CredOpen { grant, row, value } => {
+            Request::CredOpen {
+                grant,
+                row,
+                value,
+                name,
+                scope,
+            } => {
                 let holder = self.cred_holder()?;
-                let value = self.creds.open_value(&holder, &grant, &row, &value)?;
+                let value = self
+                    .creds
+                    .open_value(&holder, &grant, &row, &value, &name, &scope)?;
                 Ok(Reply::CredValue {
                     value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
                 })
@@ -2211,17 +2221,22 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Account Credentials: `cred_open`, a value under its scope grant.
+    /// Account Credentials: `cred_open`, the value of the named value
+    /// `name` in `scope` under its scope grant.
     fn cred_open(
         &self,
         grant: &GrantWire,
         row: &SignedWire,
         value: &str,
+        name: &str,
+        scope: CredScope,
     ) -> Result<Zeroizing<String>> {
         match self.call(Request::CredOpen {
             grant: grant.clone(),
             row: row.clone(),
             value: value.into(),
+            name: name.into(),
+            scope,
         })? {
             Reply::CredValue { value_b64 } => decode_value(&value_b64),
             _ => unexpected(),

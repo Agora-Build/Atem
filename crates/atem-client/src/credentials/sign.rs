@@ -10,7 +10,10 @@
 //! The app's provider sees purpose credentials: **a fresh confirmation
 //! every time**, never a cached approval; one confirmation may cover the
 //! statements of one write (showing the scope, the names, what changes) or
-//! of one grant (the host and the scope), how is the app's.
+//! of one grant (the host and the scope), how is the app's. The one
+//! exception is a commit the builder finds routine (commit.rs,
+//! `Confirmation::Routine`; credentials.md "The two kinds"), which is
+//! signed with no confirmation.
 //!
 //! What every writing manager keeps to (Atem's readings, agreed with
 //! Astation, #236 7671136081): one statement per counter (a retry resends
