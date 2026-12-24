@@ -87,29 +87,30 @@ One envelope goes to each target host, through that host's mailbox on
 Station. It is the `atem-envelope` object of host-work-v1 §11.5: its
 signature (the sending host's `host_channel_key`), its seal (to the target
 host's `host_enc_key`), its bounds and the mailbox calls are unchanged. Its
-body gains `kind`, `project_id` and `target`, under the signature only.
+body gains `kind` and `project_id`, under the signature only. The target is
+in the sealed part.
 
-| Agreed name | Body field | Rule |
+| Agreed name | Field | Rule |
 |---|---|---|
-| `id` | `id` | The item's id |
-| `kind` | `kind` | `message` or `task` |
-| `project_id` | `project_id` | The id of the project the sender sends under |
-| `from_host`, `to_host` | `sender`, `recipient` | Unchanged |
-| `target` | `target` | `{repo?, session?}`: the address's repo part (at most 256 bytes) and session part; `{}` when it has neither |
-| `created`, `expires` | `created_at`, `expires_at` | Unchanged; the item's times |
+| `id` | Body `id` | The item's id |
+| `kind` | Body `kind` | `message` or `task` |
+| `project_id` | Body `project_id` | The id of the project the sender sends under |
+| `from_host`, `to_host` | Body `sender`, `recipient` | Unchanged |
+| `created`, `expires` | Body `created_at`, `expires_at` | Unchanged; the item's times |
+| `target` | Sealed `target` | `{repo?, session?}`: the address's repo part (at most 256 bytes) and session part; `{}` when it has neither |
 | `ciphertext` | `enc`, `ct` beside the body | Unchanged |
 
 The sealed part is the `jcs` of one of these, strict, with no `null`:
 
 | Plaintext | Meaning |
 |---|---|
-| `{"kind":"request","workflow_id","from_session"?,"text","context","reply_to"?}` | The item's content. `from_session` is the sending session's id, absent from the owner's terminal. `reply_to` is the id of the message this one answers (section 8) |
-| `{"kind":"cancel","id"}`, `{"kind":"resume","id"}`, `{"kind":"done","id"}` | A decision about an item this sender sent (sections 9, 10), in an envelope of its own: a fresh body `id`, the item's `kind` and `project_id`, `target` `{}` |
+| `{"kind":"request","target","workflow_id","from_session"?,"text","context","reply_to"?}` | The item's target and content. `from_session` is the sending session's id, absent from the owner's terminal. `reply_to` is the id of the message this one answers (section 8) |
+| `{"kind":"cancel","id"}`, `{"kind":"resume","id"}`, `{"kind":"done","id"}` | A decision about an item this sender sent (sections 9, 10), in an envelope of its own: a fresh body `id`, the item's `kind` and `project_id` |
 
-- **Station sees** the body (ids, host ids, the project id, the kind, the
-  target's repo and session parts, times) and sizes. It reads the new fields
-  and judges none. It never sees the text, the context or the sending
-  session.
+- **Station sees** the body (ids, host ids, the project id, the kind, times)
+  and sizes. It reads `kind` and `project_id` and judges neither. It never
+  sees the target (no repo, no session), the text, the context or the
+  sending session.
 - **The target's checks** are the receiver's checks of host-work-v1 §11.5,
   with the sender's revocation replaced by one rule: `project_id` names a
   live project with `messaging: true` that holds both hosts. An envelope
@@ -139,7 +140,7 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 - **`target`** in a task and in a message is the host triple with either
   `session_id` and `process_gen` (one session, named directly) or
   `project_id` with optional `repo` and `session` (an address, resolved as
-  an envelope's is).
+  an envelope's `project_id` and `target` are).
 - **Status** is one shape for both kinds, the fields of a receipt (section
   7): `{"kind":"item","item":{"id","kind","status","reason"?,"n","at"}}`.
 - The op, scope and order of checks are unchanged (host-work-v1 §2, §4
@@ -161,7 +162,19 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
 sending host: Sent when recorded, Consumed when a member device holding
 `manage` first reads it. The device finds it in the activity list (section
 12) and reads it with `message_query`, whose `item` then also carries
-`text`, `context` and `from_session`. Nothing goes to Station.
+`text`, `context` and `from_session`.
+
+**The hint.** When the message is recorded, the host sends one sealed push
+hint of kind `astation_message` to each native member holding `manage` at
+its committed head. It is built and carried as the `task_status` hint is
+(session-v1 R9.9): the same body with a fresh `hint_id`, the same seal with
+this kind in its `info`, the same window, resends and acknowledgment. Its
+sealed part is the `jcs` of `{"message_id","from_session"?,"text"}`: the
+message's id, the sending session's id, and the first 256 bytes of the
+message's text under the hint detail's rules. No hint goes for a later
+change. A credential request is carried the same way, as the
+`cred_requested` hint to each custodian ([credentials.md](credentials.md),
+"Requests").
 
 ## 5. Statuses
 
@@ -402,7 +415,7 @@ member device, a service or a browser grant.
 
 **Changed**
 
-- `atem-envelope`: the body gains `kind`, `project_id` and `target`; its plaintexts are `request` (new fields), `cancel` (names its item by `id`), `resume` and `done`.
+- `atem-envelope`: the body gains `kind` and `project_id`; its plaintexts are `request` (new fields, the `target` among them), `cancel` (names its item by `id`), `resume` and `done`.
 - `atem-result`: one plaintext, `receipt`. `mailbox_stored` gains `online`.
 - `work_enqueue` and the native envelope's `task`: no route; a task's `target` may be an address; `task.mark`.
 - `message_publish` and the Message: one `target` in place of `recipients`.
@@ -424,7 +437,7 @@ member device, a service or a browser grant.
 
 **New**
 
-- `work_resume`, `work_done`; `activity_list`, `activity_changed`, feature `host.activity`.
+- `work_resume`, `work_done`; `activity_list`, `activity_changed`, feature `host.activity`; the `astation_message` hint.
 - The eight statuses, the reasons of section 6, the receipt; the address and the `astation` target.
 
 ## Open for Astation
@@ -433,11 +446,11 @@ Each item is **Atem's proposal** on a point the agreed design leaves open.
 
 1. Section 3: a message goes to every matching agent on a host, at most 32; a task needs exactly one, and several is Cancelled, `several agents match`. `atem message directory` lists no other host's agents.
 2. Section 9: a task Paused with its turn over frees its agent, isn't ended by its expiry, and is Cancelled, `no decision`, after 7 days; a Resume sets its expiry 24 hours ahead, with no limit on resumes.
-3. Section 4.1: the envelope stays `atem-envelope` at `v` 1 with its field names and labels, plus the three fields; the sealed part also holds `workflow_id` and `reply_to`; a cancel, a resume and a done each travel as their own envelope.
-4. Section 4.1: `target` is in the signed body, as agreed, so Station can read a repo's short name or key though the repos document is sealed. Say if it should move into the sealed part; nothing on Station needs it.
+3. Section 4.1: the envelope stays `atem-envelope` at `v` 1 with its field names and labels, plus `kind` and `project_id`; the sealed part also holds `workflow_id` and `reply_to`; a cancel, a resume and a done each travel as their own envelope.
+4. Section 4.1: `target` is sealed, so Station reads no repo name and no session id. This differs from the envelope's field list in section 7 of Astation's design, where `target` stands beside the ciphertext; nothing on Station needs it.
 5. Section 7: `mailbox_stored` gains `online`, the only source of `<host> is offline`; without it that reason goes.
 6. Section 4.2: the channel keeps the Task and the Message with their field names; `target` gains the address form; a mark rides on a task; both kinds answer one status shape, a status being its lowercase name.
-7. Section 4.3: a message to `astation` stays on its host and is read over a channel by a member device holding `manage`; no push hint wakes a phone for it.
+7. Section 4.3: a message to `astation` stays on its host and is read over a channel by a member device holding `manage`; one `astation_message` push hint to each such member wakes it, carried as the `task_status` hint is and as `credentials.md`'s `cred_requested` hint is, with none for a later change. Station relays the new kind as it relays the others.
 8. Section 8: a reply to a member device's or a service's message is read with `reply_query`; it isn't a new item.
 9. Section 6: the reasons `host not ready`, `waiting for attachments`, `sender on hold`, `taken by <k> of <n> agents`, `by owner` and `not accepted`.
 10. Section 7: the `task_status` hint keeps `state` and `detail`, and goes at Delivered, Paused with the turn over, Completed and Cancelled.
