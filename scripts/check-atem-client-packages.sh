@@ -38,6 +38,7 @@ VECTORS="$ROOT/designs/protocol/fixtures/r9-vectors-pairing.json"
 # same bytes as the repository's.
 SHIPPED_VECTORS=(
   host-work/requests-v1.json:host-work-requests-v1.json
+  host-work/items-v1.json:host-work-items-v1.json
   session/descriptors-v1.json:session-descriptors-v1.json
   session/submit-v1.json:session-submit-v1.json
   session/identity-v1.json:session-identity-v1.json
@@ -91,7 +92,7 @@ EOF
 # No test-only or host-role export ships (a native envelope's known-answer
 # builder and the receiver's checks of one included: the phone's builders,
 # native_mail_seal_task and native_mail_seal_stop, do ship).
-FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealWithNonce|cred_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|withIkm|with_ikm'
+FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealWithNonce|cred_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|signAstationMessageHint|sign_astation_message_hint|signKeyHint|sign_key_hint|signKeyResolvedHint|sign_key_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|withIkm|with_ikm'
 
 WASM="$DIR/atem-client-${VERSION}-wasm.tar.gz"
 if [ -f "$WASM" ]; then

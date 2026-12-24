@@ -26,7 +26,7 @@
 #           are checked before it is packaged.
 #
 # Next to them: the shared host-work vectors (atem-client-<version>-host-work-
-# {requests,prompt-framing,framing-size,framing-host-result}-v1.json),
+# {requests,items,prompt-framing,framing-size,framing-host-result}-v1.json),
 # atem-client-<version>-SOURCE.json
 # (commit, crate versions, features, toolchains; scripts/atem-client-source-pin.sh)
 # and atem-client-<version>-SHA256SUMS.txt over every file. Archives are
@@ -204,6 +204,11 @@ FILES+=("$PIN")
 WORK_VECTOR="atem-client-${VERSION}-host-work-requests-v1.json"
 cp designs/protocol/fixtures/host-work/requests-v1.json "$OUT/$WORK_VECTOR"
 FILES+=("$WORK_VECTOR")
+# v0.20.0's items (designs/messages-and-tasks.md): statuses, reasons,
+# receipts, addresses, targets, the three requests and the activity list.
+ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
+cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
+FILES+=("$ITEMS_VECTOR")
 # Session descriptors and what a client reads from each (session-v1 §4;
 # `last_message`, `model`, `models`, `sign_in`), for apps that decode them.
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"

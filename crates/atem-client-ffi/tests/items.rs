@@ -311,13 +311,21 @@ fn every_address_reads_as_the_vectors_say() {
             case["text"]
         );
     }
-    // A repo or session part needs the host part; the word is no project.
+    // A repo or session part needs the host part; the word is no project;
+    // no repo part that would read back as another address.
     for (project, host, repo, session, why) in [
         ("atem", None, Some("atem"), None, "host"),
         ("atem", None, None, Some("ses-aaaaaaaaaaaa"), "host"),
         ("astation", None, None, None, "project"),
         ("atem", Some("Genie"), Some("a//b"), None, "repo"),
         ("atem", Some("Genie"), Some("my repo"), None, "repo"),
+        (
+            "atem",
+            Some("Genie"),
+            Some("atem/ses-aaaaaaaaaaaa"),
+            None,
+            "repo",
+        ),
         ("atem", Some("Genie"), None, Some("ses-A"), "session"),
     ] {
         assert_eq!(
