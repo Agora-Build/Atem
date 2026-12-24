@@ -121,7 +121,7 @@ pub fn not_expressible(scenario: &Value) -> Option<String> {
             "known-answer mailbox calls (exact bytes between a host and its Station) and the Station's mailbox scenarios, no host process: crates/atem-client/tests/mailbox_calls.rs (the shared builders and readers, and the reference mailbox) and scripts/check-r9-vectors.py".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-required-verifier" => {
-            "unsigned device-list entry bodies and the device check's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export); scripts/check-r9-vectors.py doesn't check it".into()
+            "unsigned device-list entry bodies and the device check's requirement of each (R9.2), no host process: crates/atem-client/tests/required_verifier.rs (the shared core's required_version) and crates/atem-client-ffi/tests/required_verifier.rs (the production export) and scripts/check-r9-vectors.py".into()
         }
         (Some("vectors"), _) if name == "r9-vectors-signer-report" => {
             "a native manager's signed report of its control-record signing journal (host-work-v1 §11.1 \"The signer report\"), between a native app and the Station that minted its challenge, no host process: crates/atem-client/tests/signer_report.rs (the shared core's member_report::signer), crates/atem-client-ffi/tests/signer_report.rs (the production export) and scripts/check-r9-vectors.py".into()

@@ -1,5 +1,5 @@
-//! Host senders on the receiving host (designs/projects.md §6; the
-//! delegated host-work design II.2, II.7, II.8; host-work-v1 §11.5, §11.6):
+//! Host senders on the receiving host (designs/projects.md §6;
+//! host-work-v1 §11.5, §11.6):
 //! another Atem host of the account, `host:<host_id>`, sending work through
 //! the Station mailbox.
 //!

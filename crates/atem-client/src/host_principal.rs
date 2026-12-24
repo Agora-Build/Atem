@@ -1,4 +1,5 @@
-//! The `host:<host_id>` principal (delegated host-work design II.2.1).
+//! The `host:<host_id>` principal (designs/projects.md §6; host-work-v1
+//! §11.5).
 //!
 //! A host's identity in the device list is its `host_id` (the
 //! `atem_device_id` its `add_host` names); as a sender of envelopes and in
@@ -11,8 +12,8 @@
 //!
 //! **Never a channel principal.** A host never opens an `atem-ch1` channel
 //! as a client (R9.6), so this isn't a [`crate::principal`] kind and no
-//! admission check reads it: it only names who signed an envelope or
-//! which sender a route consents to. The id grammar is the device list's
+//! admission check reads it: it only names who signed an envelope or a
+//! result. The id grammar is the device list's
 //! ([`crate::membership::entry::id_ok`]: 1 to 128 bytes of
 //! `[A-Za-z0-9._:-]`), so a name parsed here is a `host_id` a device list
 //! can hold, and every reader of `host:<id>` agrees on it.
