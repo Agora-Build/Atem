@@ -859,7 +859,7 @@ for its shape, or its own refusal (`Membership` `bad_scope`,
 | `service_add_action(device_id, auth_key, scope, expires_at, signed_at)` | the `add` of a service (`auth_key` P-256 or Ed25519, the bot's own key; `expires_at` ≤ 90 days after `signed_at`): `{"action":"add","member":{…}}`, for `check_change` then `draft_entry` (purpose `Enroll`) |
 | `service_set_roles_action(device_id, scope, expires_at, signed_at)` | a service `set_roles` (purpose `Roles`). Any `set_roles` fences the service's live channels at once (`unauthorized` "roles changed"); it reconnects under the new grant |
 | `ServiceScopeInfo{hosts, projects?, sessions?, ops}` | lists in any order: sorted by bytes, duplicates dropped, `view` added to `ops`; `projects`/`sessions` absent don't restrict (`hosts` 1–16, `projects` and `sessions` ≤ 64, ops from §R9.6) |
-| `project_key_of_remote(url)`, `local_project_key(folder_name)` | a session's launch project key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character), else `local:<folder>` (case kept) |
+| `project_key_of_remote(url)`, `local_project_key(folder_name)` | a session's launch project key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/projects.md §3), else `local:<folder>` (case kept) |
 | `project_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `project_hash_input(project_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`) |
 | `project_hash(account_key, project_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_project_hash(text)` | the verifier's syntax check of a scope's project entry |
@@ -1282,7 +1282,7 @@ What an app passes:
   `host_id`), `Project` (`id` its `project_id`, a lowercase UUID v4) or
   `Repo` (`id` a repo key by the core's `is_repo_key`: exactly what
   `project_key_of_remote` makes of a remote; never a `local:` key, a label
-  or a remote as typed). A scope
+  or a remote as typed, and never text holding `@`, `:`, `?` or `#`). A scope
   outside its rule is `malformed` wherever it is passed: no scope is made
   for it.
 - **A reference**, a string: a named value's name, a connection
@@ -1683,7 +1683,8 @@ agent uses the same field seal: there is one definition.
   says which key a text needs; nothing is authenticated until it opens.
 - `project_repos_build(project_id, repos)` → `ProjectReposData{project_id,
   repos, document, repos_hash}`: a new document with a fresh random salt, the
-  repos (canonical repo keys, any order, 1 to 256, each once) sorted by bytes.
+  repos (canonical repo keys, any order, 1 to 256, each once; a key holds
+  none of `@`, `:`, `?` and `#`) sorted by bytes.
   Build one whenever a project's repos change. `document` is its exact bytes:
   never encode it again.
 - `project_repos_read(document)` reads bytes strictly;

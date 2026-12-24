@@ -32,6 +32,8 @@ pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
 
 /// The remote as `<host>/<path>` with its own capitalization
 /// (`github.com/Agora-Build/Atem`); credentials, port, outer `/` and `.git` dropped.
+/// None for a remote no repo key can be made of (one that would hold `@`,
+/// `:`, `?` or `#` included): its folder is a `local:` project.
 pub fn remote_label(url: &str) -> Option<String> {
     atem_client::project::remote_label(url)
 }
@@ -117,6 +119,54 @@ mod tests {
         assert_eq!(remote_label("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/Agora-Build/Atem"));
         assert_eq!(remote_label("https://user:tok@github.com/Agora-Build/Atem.git/").as_deref(), Some("github.com/Agora-Build/Atem"));
         assert_eq!(atem_client::project::project_key_of_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
+    }
+
+    /// A repo key holds none of `@`, `:`, `?` and `#` (designs/projects.md
+    /// §3): an `origin` that would give one has no repo key, nothing of it
+    /// is stripped or guessed, and its folder is a `local:` project, as a
+    /// repository with no usable `origin` is.
+    #[test]
+    fn an_origin_whose_key_would_hold_one_of_the_four_is_a_local_project() {
+        for origin in [
+            "user:TOKEN@github.com/org/repo.git",
+            "https://github.com/org/repo.git?x=1#frag",
+            "https://github.com/org/repo@v1",
+            "https://github.com/org/re:po",
+            "https://github.com/org/repo?x=1",
+            "https://github.com/org/repo#frag",
+        ] {
+            assert_eq!(remote_label(origin), None, "{origin}");
+            let td = tempfile::tempdir().unwrap();
+            run_git(td.path(), &["init", "-q"]);
+            run_git(td.path(), &["remote", "add", "origin", origin]);
+            let info = detect_repo(td.path()).unwrap();
+            let folder = td
+                .path()
+                .canonicalize()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            assert_eq!(info.key, format!("local:{folder}"), "{origin}");
+            assert_eq!(info.label, info.key, "{origin}");
+            assert_eq!(project_key_for(td.path()), info.key, "{origin}");
+        }
+        // Credentials before the host were always dropped: still a repo key.
+        let td = tempfile::tempdir().unwrap();
+        run_git(td.path(), &["init", "-q"]);
+        run_git(
+            td.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://user:TOKEN@github.com/org/repo.git",
+            ],
+        );
+        let info = detect_repo(td.path()).unwrap();
+        assert_eq!(info.key, "github.com/org/repo");
+        assert_eq!(info.label, "github.com/org/repo");
     }
 
     #[test]

@@ -442,7 +442,7 @@ fn scope_json(scope: &Scope) -> Value {
 fn scopes_take_their_own_ids_and_a_lookup_its_order() {
     let v = vectors();
     let invalid = v["scopes"]["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 20);
+    assert_eq!(invalid.len(), 21);
     for c in invalid {
         let r = Scope::of(s(&c["scope"]), c["id"].as_str()).unwrap_err();
         assert_eq!(r.code(), "malformed", "{c}");

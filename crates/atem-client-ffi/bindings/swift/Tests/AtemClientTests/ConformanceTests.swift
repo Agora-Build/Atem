@@ -4644,7 +4644,7 @@ final class ConformanceTests: XCTestCase {
             // can't write are no scope at all.
             let scopes = o(cred["scopes"])
             let invalid = a(scopes["invalid"]).map(o)
-            try eq(invalid.count, 20)
+            try eq(invalid.count, 21)
             var typed = 0
             for c in invalid {
                 guard let kind = credScopeKind(s(c["scope"])) else { continue }
@@ -4652,7 +4652,7 @@ final class ConformanceTests: XCTestCase {
                 let scope = CredScope(kind: kind, id: c["id"] as? String)
                 try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, scope: scope) }.0, "malformed", js(c))
             }
-            try eq(typed, 18)
+            try eq(typed, 19)
             let order = a(scopes["order"]).map(o)
             try eq(order.count, 6)
             for c in order {

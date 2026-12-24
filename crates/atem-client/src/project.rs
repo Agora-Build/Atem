@@ -3,7 +3,8 @@
 //!
 //! A session's launch project key is its working directory's repository,
 //! named by the normalized `origin` remote (`github.com/agora-build/atem`,
-//! ASCII lowercase, credentials, port, outer `/` and `.git` dropped), else
+//! ASCII lowercase, credentials, port, outer `/` and `.git` dropped; none
+//! for a remote whose key would hold `@`, `:`, `?` or `#`), else
 //! `local:<folder name>` (the repository root's folder, or the working
 //! directory's when it isn't in a repository; case kept). Atem records it
 //! at launch and compares `h1.<kid>.<hex HMAC-SHA256(K, project key)>`
@@ -32,10 +33,18 @@ use crate::session::framing::is_white_space;
 ///   no credentials, port, outer `/` or `.git` ending);
 /// - it holds no control or format character (Cc, Cf) and no White_Space
 ///   (Unicode 18.0.0, the data the framing and [`crate::identity`] use);
+/// - it holds none of `@`, `:`, `?` and `#` ([`REPO_KEY_EXCLUDED`];
+///   designs/projects.md §3), so no credential, port, query or fragment a
+///   remote was written with is ever part of a key;
 /// - it doesn't start with `local:` (a folder's key, [`local_project_key`]).
 pub fn is_repo_key(key: &str) -> bool {
     project_key_of_remote(&format!("https://{key}")).as_deref() == Some(key)
 }
+
+/// The four characters no repo key holds (designs/projects.md §3). A
+/// remote whose normalized form would hold one has no repo key: nothing is
+/// stripped or guessed.
+const REPO_KEY_EXCLUDED: [char; 4] = ['@', ':', '?', '#'];
 
 /// Whether a normalized remote holds only what a repo key may.
 fn repo_text_ok(label: &str) -> bool {
@@ -44,7 +53,8 @@ fn repo_text_ok(label: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case("local:"));
     !folder_key
         && !label.chars().any(|c| {
-            is_white_space(c)
+            REPO_KEY_EXCLUDED.contains(&c)
+                || is_white_space(c)
                 || matches!(
                     c.general_category(),
                     GeneralCategory::Control | GeneralCategory::Format
@@ -84,7 +94,9 @@ fn strip_port(mut host: &str) -> &str {
 /// endings dropped, until none is left. `None` for a remote that names no
 /// host and path (`file:///…`, a bare name, a local path with a `:` after a
 /// `/`), and for one no repo key can be made of ([`is_repo_key`]: white
-/// space or an invisible character in it, a host `local:…`).
+/// space or an invisible character in it, one of `@`, `:`, `?` and `#`
+/// left after the credentials and the port were dropped, a host
+/// `local:…`).
 pub fn remote_label(url: &str) -> Option<String> {
     let u = url.trim_matches(is_white_space);
     let (host, path) = if let Some((_, rest)) = u.split_once("://") {
@@ -109,7 +121,11 @@ pub fn remote_label(url: &str) -> Option<String> {
 /// `https://github.com/Agora-Build/Atem` both become
 /// `github.com/agora-build/atem` ([`remote_label`], `A`-`Z` lowercased and
 /// every other character kept). Its output is always a repo key
-/// ([`is_repo_key`]).
+/// ([`is_repo_key`]): none for a remote whose key would hold `@`, `:`, `?`
+/// or `#` (`user:TOKEN@github.com/org/repo.git`, which Git reads as the
+/// host `user`; `https://github.com/org/repo.git?x=1#frag`), while
+/// `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`,
+/// its credentials dropped with the rest of what stands before the host.
 pub fn project_key_of_remote(url: &str) -> Option<String> {
     remote_label(url).map(|s| s.to_ascii_lowercase())
 }
@@ -256,14 +272,27 @@ mod tests {
             ("https://host//a//b//", Some("host/a//b")),
             ("https://host/.git", None),
             ("git@host:/.git/", None),
-            ("https://u:p@host:443/a@b:1", Some("host/a@b:1")),
+            ("https://u:p@host:443/a", Some("host/a")),
             ("https://host:22:33/a", Some("host/a")),
-            ("https://host:/a", Some("host:/a")),
-            ("https://host:abc/a", Some("host:abc/a")),
             ("https://:22/a", None),
-            ("ssh://git@[::1]:22/a", Some("[::1]/a")),
             ("git@host:~/a.git", Some("host/~/a")),
-            ("https://host/x://y", Some("host/x://y")),
+            // `@`, `:`, `?` or `#` left in the key: no key, nothing
+            // stripped or guessed.
+            ("https://u:p@host:443/a@b:1", None),
+            ("https://host:/a", None),
+            ("https://host:abc/a", None),
+            ("ssh://git@[::1]:22/a", None),
+            ("https://host/x://y", None),
+            ("user:TOKEN@github.com/org/repo.git", None),
+            ("https://github.com/org/repo.git?x=1#frag", None),
+            ("https://host/a@b", None),
+            ("git@host:a:b", None),
+            ("https://host/a?b", None),
+            ("https://host/a#b", None),
+            (
+                "https://user:TOKEN@github.com/org/repo.git",
+                Some("github.com/org/repo"),
+            ),
             ("C:\\src\\Atem", Some("c/\\src\\atem")),
             ("/srv/a:b", None),
             ("./a:b/c", None),
@@ -327,8 +356,53 @@ mod tests {
             "github.com/agora-build/a\u{200d}tem",
             "local:atem",
             "local:x/y",
+            // None of the four: in the host or in the path.
+            "github.com/agora-build/atem@v1",
+            "github.com/agora-build/a:tem",
+            "github.com/agora-build/atem?x=1",
+            "github.com/agora-build/atem#frag",
+            "user/token@github.com/org/repo",
+            "github.com/org/repo.git?x=1#frag",
+            "host:abc/a",
+            "[::1]/a",
         ] {
             assert!(!is_repo_key(bad), "{bad:?}");
+        }
+        for c in REPO_KEY_EXCLUDED {
+            assert!(!is_repo_key(&format!("host/a{c}b")), "{c:?} in the path");
+            assert!(!is_repo_key(&format!("ho{c}st/a")), "{c:?} in the host");
+        }
+    }
+
+    /// No key the normalizer makes holds `@`, `:`, `?` or `#`: a remote
+    /// that would give one has no key, while credentials and a port before
+    /// the path are dropped as before.
+    #[test]
+    fn a_repo_key_holds_none_of_the_four_characters() {
+        for c in REPO_KEY_EXCLUDED {
+            for remote in [
+                format!("https://host/a{c}b"),
+                format!("https://host/a/b{c}"),
+                format!("git@host:a{c}b"),
+                format!("ssh://git@host:22/{c}a"),
+            ] {
+                assert_eq!(project_key_of_remote(&remote), None, "{remote:?}");
+                assert_eq!(remote_label(&remote), None, "{remote:?}");
+            }
+        }
+        for (remote, want) in [
+            (
+                "https://user:TOKEN@github.com/org/repo.git",
+                "github.com/org/repo",
+            ),
+            (
+                "https://user@github.com:8443/org/repo.git",
+                "github.com/org/repo",
+            ),
+            ("ssh://git@github.com:22/org/repo", "github.com/org/repo"),
+            ("git@github.com:org/repo.git", "github.com/org/repo"),
+        ] {
+            assert_eq!(project_key_of_remote(remote).as_deref(), Some(want));
         }
     }
 }

@@ -3356,13 +3356,13 @@ check("credentials: derivations, remotes and names", () => {
 check("credentials: the four scopes, the lookup's order and the references", () => {
   // A scope takes its own id. The two kinds a typed binding can't write
   // are refused here by the binding's own reader of the scope.
-  eq(cred.scopes.invalid.length, 20);
+  eq(cred.scopes.invalid.length, 21);
   let typed = 0;
   for (const c of cred.scopes.invalid) {
     if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
     eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
   }
-  eq(typed, 18);
+  eq(typed, 19);
   eq(cred.scopes.order.length, 6);
   for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
   eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");

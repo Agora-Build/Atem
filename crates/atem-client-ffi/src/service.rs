@@ -109,7 +109,8 @@ pub fn service_key_fingerprint(auth_key: PublicKeyData) -> Result<String> {
 
 /// A launch project key from a repository's `origin` remote
 /// (`github.com/agora-build/atem`); `None` for a remote with no host and
-/// path.
+/// path, and for one whose key would hold `@`, `:`, `?` or `#`
+/// (designs/projects.md §3: nothing is stripped or guessed).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn project_key_of_remote(url: String) -> Option<String> {
     atem_client::project::project_key_of_remote(&url)

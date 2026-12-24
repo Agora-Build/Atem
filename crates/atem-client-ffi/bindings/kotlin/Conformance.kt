@@ -3970,14 +3970,14 @@ fun main(args: Array<String>) {
         // A scope takes its own id. The two kinds this typed binding can't
         // write are no scope at all.
         val invalid = cred["scopes"]["invalid"].arr()
-        eq(invalid.size, 20)
+        eq(invalid.size, 21)
         var typed = 0
         for (c in invalid) {
             val kind = credScopeKind(c["scope"].s()) ?: continue
             typed++
             eq(credCode { credScopeHmac(credIndex, CredScope(kind, c["id"] as String?)) }.first, "malformed", Json.write(c))
         }
-        eq(typed, 18)
+        eq(typed, 19)
         val order = cred["scopes"]["order"].arr()
         eq(order.size, 6)
         for (c in order) {
