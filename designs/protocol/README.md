@@ -108,8 +108,8 @@ are in git history.
   live tests before the release.
 - **v0.9.0 (2026-12-04, #128, PR #221).** No r8 admission: every host refuses
   an r8 `hello` on the Astation link, so Atem serves remote sessions only over
-  r9; a host without a pinned device list serves none until `atem pair
-  verify` pins one. The clear `push_approval`/`push_resolved` relay messages
+  r9; a host without a pinned device list serves none until `atem pair`
+  pins one. The clear `push_approval`/`push_resolved` relay messages
   are gone. r8's wire rules stay as the inner protocol of the channel.
 
 Rules:

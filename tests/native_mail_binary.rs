@@ -1601,16 +1601,14 @@ fn astation_saw(rig: &Rig, kind: &str) -> (u64, Value) {
     }
 }
 
-/// `atem pair verify` run in a terminal against the rig's runtime on its
+/// `atem pair` (a new verification) run in a terminal against the rig's runtime on its
 /// live link (as host_mail_binary's): it moves the pairing to the next host
 /// trust generation on that link and waits at the safety-code question.
 fn start_reverify(rig: &Rig) -> support::Frontend {
     use base64::Engine;
     let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
     support::astation::write_unverified_trust(&rig.sandbox.config());
-    let cli = rig
-        .sandbox
-        .spawn(&["pair", "verify"], &rig.sandbox.home, &[]);
+    let cli = rig.sandbox.spawn(&["pair"], &rig.sandbox.home, &[]);
     let (on, commit) = astation_saw(rig, "verifyCommit");
     assert_eq!(on, rig.link(), "on the live link");
     assert_eq!(commit["data"]["host_trust_gen"], 2, "{commit}");
@@ -1675,7 +1673,7 @@ fn retired_stores(rig: &Rig) -> Vec<PathBuf> {
 
 /// §5, §6.1 (row 5's owed dones at a re-verify): the phone's task is read
 /// and committed to the native inbox (its done sent), but not admitted
-/// (admission held), when `atem pair verify` moves the host to its next
+/// (admission held), when a new verification moves the host to its next
 /// trust generation on the live link. The object is retired with the
 /// store (`host-work.sqlite` moved aside, its inbox row in it): the new
 /// identity's store has no row and no record of the task. The new link
@@ -1771,8 +1769,8 @@ fn a_reverify_retires_an_object_committed_but_not_admitted() {
 
 /// Astation's answer (b) to the owed dones at a re-verify (#120
 /// 7808168877): the phone's object is read and committed, its done refused
-/// (owed in the store, the object kept on the Station), when `atem pair
-/// verify` moves the host to its next trust generation: the owed done goes
+/// (owed in the store, the object kept on the Station), when a new
+/// verification moves the host to its next trust generation: the owed done goes
 /// aside with the retired store. The new link, once its `heads` announced
 /// the new native mailbox and that mailbox owes no done, sends the retired
 /// store's owed done, naming the earlier generation's mailbox; the Station

@@ -43,8 +43,8 @@
 //! that `--again` is gone, keep it"): the `revoked` flag is recorded in
 //! `cred/state.json` before the run judges the denial (plan-fixes row 10,
 //! row 3's review R25), whatever its code: the run itself keeps `revoked`
-//! only beside `owner_denied`. `atem status` shows it, and `atem pair
-//! verify` refuses; `atem unpair` then `atem pair` set the host up again.
+//! only beside `owner_denied`. `atem status` shows it, and `atem pair`
+//! refuses; `atem unpair` then `atem pair` set the host up again.
 //! An r9 custodian's "Deny and revoke" (`owner_denied` with `revoked`) is
 //! named in the command's error only: Astation commits `remove_host` right
 //! after it, and that entry is the revocation (Astation's item 8; Atem's

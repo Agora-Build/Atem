@@ -1,5 +1,5 @@
-//! Astation operations in the broker: `atem pair` (first pairing), `atem
-//! pair verify` and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
+//! Astation operations in the broker: `atem pair` (the first pairing, or the
+//! verification of an existing one) and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
 //! interface (`print`/`ask` out, `answer` in, `done` at the end; see
 //! `op_client.rs`). One operation at a time; while one runs, the handshake
 //! replies it waits for are routed to it (`app/op_route.rs`) and dropped
@@ -308,8 +308,9 @@ pub(super) enum OpCall {
         client: Box<AstationClient>,
         reply: oneshot::Sender<Option<AstationClient>>,
     },
-    /// `atem pair verify`: the link's pairing moves to the next trust
-    /// generation before the ceremony (`App::rebind_for_verification`).
+    /// The verification of an existing pairing: the link's pairing moves to
+    /// the next trust generation before the ceremony
+    /// (`App::rebind_for_verification`).
     Rebind {
         astation_id: String,
         reply: oneshot::Sender<
@@ -371,7 +372,6 @@ async fn run<U: OpUi>(
     match kind {
         // Verification ends itself when the CLI goes away (`verifyAbort`).
         OpKind::Pair => pair(ui, calls, env).await,
-        OpKind::PairVerify => pair_verify(ui, calls, env).await,
         OpKind::CredUnlock => guard(ui, cred_unlock(ui, calls, env)).await,
         OpKind::CredProjects => guard(ui, cred_projects(options.cwd.clone(), ui, calls, env)).await,
     }
@@ -420,7 +420,7 @@ fn linked_to(view: AstationClient, astation_id: &str, what: &str) -> Result<Asta
     }
 }
 
-/// The end of `atem pair` and `atem pair verify` after the ceremony: the
+/// The end of `atem pair`, on either path, after the ceremony: the
 /// verdict (`verification_result`, ending a failure with `failed`).
 async fn conclude_verification<U: OpUi>(
     ui: &U,
@@ -439,21 +439,16 @@ async fn conclude_verification<U: OpUi>(
     Ok(())
 }
 
-// ── atem pair verify ──
+// ── atem pair (an existing pairing's verification) ──
 
-async fn pair_verify<U: OpUi>(
+/// Verifies this device with `astation_id`, the paired Astation.
+async fn verify_pairing<U: OpUi>(
     ui: &U,
     calls: &mpsc::UnboundedSender<OpCall>,
     env: &OpEnv,
+    src: &Sources,
+    astation_id: String,
 ) -> Result<()> {
-    let src = env.sources()?;
-    let astation_id = match crate::status::verify_start(&src)? {
-        crate::status::VerifyStart::AlreadyVerified(message) => {
-            ui.print(PrintLevel::Info, &message);
-            return Ok(());
-        }
-        crate::status::VerifyStart::Verify { astation_id } => astation_id,
-    };
     // Every verification draws fresh keys (unlock custody, the custody
     // plan's rows 12 and 13): a device verified before device lists were
     // pinned, or a re-pair's retry after its ceremony failed or was
@@ -616,7 +611,7 @@ pub(crate) async fn verify_device<U: OpUi>(
                     let failure = VerifyFailure::local(
                         "Atem needs a device list (atem-session r9)",
                         anyhow!(
-                            "This Astation doesn't send a device list yet (atem-session r9). Update Astation, then run `atem pair verify`."
+                            "This Astation doesn't send a device list yet (atem-session r9). Update Astation, then run `atem pair`."
                         ),
                     );
                     return Err(
@@ -932,17 +927,26 @@ async fn custody_alarm_cleared(
     })
 }
 
-// ── atem pair (first pairing) ──
+// ── atem pair ──
 
+/// By the profile's state (`status::pair_start`): a first pairing, the
+/// verification of an existing one, or only its status.
 async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEnv) -> Result<()> {
+    use crate::status::PairStart;
     let src = env.sources()?;
-    let already = {
+    let start = {
         let src = src.clone();
-        blocking(move || Ok(crate::status::already_paired(&src))).await?
+        blocking(move || crate::status::pair_start(&src)).await?
     };
-    if let Some(text) = already {
-        ui.print(PrintLevel::Info, text.trim_end());
-        return Ok(());
+    match start {
+        PairStart::Pair => {}
+        PairStart::Verify { astation_id } => {
+            return verify_pairing(ui, calls, env, &src, astation_id).await;
+        }
+        PairStart::AlreadyPaired(text) => {
+            ui.print(PrintLevel::Info, text.trim_end());
+            return Ok(());
+        }
     }
     // The trust state this pairing starts from: its binding is created only
     // if nothing changed meanwhile (another atem pair or atem unpair).

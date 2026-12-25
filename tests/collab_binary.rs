@@ -681,7 +681,7 @@ fn a_bad_selector_reports_its_own_reason() {
 /// replies, and says how to pin one.
 #[test]
 fn collaboration_needs_a_pinned_device_list() {
-    const NEEDS_LIST: &str = "collaboration needs a pinned device list: run `atem pair verify`";
+    const NEEDS_LIST: &str = "collaboration needs a pinned device list: run `atem pair`";
     let mut rig = Rig::unstarted_as(false);
     rig.start();
     let (_, a) = rig.launch("a", "sender");

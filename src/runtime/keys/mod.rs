@@ -170,11 +170,6 @@ impl Migration {
         self.left = None;
     }
 
-    /// Whether a pass runs now.
-    pub fn is_running(&self) -> bool {
-        self.running.is_some()
-    }
-
     /// Whether a pass is due under `report` at `now`: the counting state
     /// is `enabling` for the current kid, its `K` held, none running, and
     /// none under this kid ended in the last [`MIGRATION_RETRY_MS`]; and

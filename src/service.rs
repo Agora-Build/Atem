@@ -22,6 +22,8 @@ pub struct Cmd {
     pub args: Vec<String>,
     /// A failure doesn't stop the action.
     pub may_fail: bool,
+    /// Run when this one fails; its result then counts.
+    pub or_else: Option<Box<Cmd>>,
 }
 
 impl Cmd {
@@ -30,11 +32,17 @@ impl Cmd {
             program,
             args: args.iter().map(|arg| arg.to_string()).collect(),
             may_fail: false,
+            or_else: None,
         }
     }
 
     fn may_fail(mut self) -> Self {
         self.may_fail = true;
+        self
+    }
+
+    fn or_else(mut self, other: Cmd) -> Self {
+        self.or_else = Some(Box::new(other));
         self
     }
 
@@ -72,7 +80,11 @@ impl Runner for System {
 
 fn run_all(runner: &impl Runner, commands: &[Cmd]) -> Result<(), String> {
     for cmd in commands {
-        if let Err(error) = runner.run(cmd)
+        let result = match (runner.run(cmd), &cmd.or_else) {
+            (Err(_), Some(other)) => runner.run(other),
+            (result, _) => result,
+        };
+        if let Err(error) = result
             && !cmd.may_fail
         {
             return Err(error);
@@ -239,28 +251,45 @@ pub fn after_unpair(lookup: Option<&Lookup>, runner: &impl Runner) -> Option<Str
     }
 }
 
-/// Starts the runtime through a usable service (`restart`: after one was
-/// stopped to be replaced), its unit moved to this build first. `None`: no
+/// How the runtime is started through its service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The service as installed: its file isn't rewritten and nothing
+    /// running is restarted. A frontend's way back after a restart: the
+    /// client that asked for the restart starts the next runtime, and a
+    /// frontend of an older build must never move the unit back to its own
+    /// build and restart that runtime.
+    Installed,
+    /// The unit moved to this build first.
+    ThisBuild,
+    /// As `ThisBuild`, after a runtime was stopped to be replaced.
+    Restart,
+}
+
+/// Starts the runtime through a usable service, as `how` says. `None`: no
 /// service, so the caller starts the runtime itself.
 pub fn start(
     lookup: Option<&Lookup>,
     runner: &impl Runner,
-    restart: bool,
+    how: Start,
 ) -> Option<Result<(), String>> {
     match lookup? {
-        Lookup::Here(service) if service.usable() => Some(service.start(runner, restart)),
+        Lookup::Here(service) if service.usable() => Some(service.start(runner, how)),
         _ => None,
     }
 }
 
 /// `atem runtime restart` with no runtime running: moves a usable service to
-/// this build without a start through it.
-pub fn follow(lookup: Option<&Lookup>, runner: &impl Runner) -> Result<(), String> {
+/// this build without a start through it. `true`: the service manager
+/// started the runtime as it read the new file (launchd runs the job when
+/// `bootstrap` loads it; systemd's `daemon-reload` starts nothing).
+pub fn follow(lookup: Option<&Lookup>, runner: &impl Runner) -> Result<bool, String> {
     match lookup {
         Some(Lookup::Here(service)) if service.usable() && service.follow_this_build()? => {
-            run_all(runner, &service.reload_commands())
+            run_all(runner, &service.reload_commands())?;
+            Ok(service.platform == Platform::Macos)
         }
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
@@ -275,10 +304,12 @@ pub fn status_line(lookup: Option<&Lookup>) -> Option<String> {
         "not installed: run atem pair again".into()
     } else if linux && !service.enabled() {
         "not installed: run atem pair again (the unit isn't enabled)".into()
-    } else if linux && !service.lingering() {
-        "not installed: run atem pair again (lingering is off)".into()
     } else if service.program_missing() {
         "installed, but its program is missing: run atem runtime restart".into()
+    } else if linux && !service.lingering() {
+        // Enabled, so the user's systemd manager starts it, but that
+        // manager runs only while the user is logged in.
+        "installed (starts only at login: lingering is off; run atem pair again)".into()
     } else if linux {
         "installed (starts at boot)".into()
     } else {
@@ -338,6 +369,13 @@ impl Service {
         {
             return Err("a path or PATH holds a control character".into());
         }
+        // systemd runs no program whose path holds one of these, however
+        // it is escaped ("Executable name contains special characters").
+        if self.platform == Platform::Linux && exe.contains(['"', '\'', '\\']) {
+            return Err(format!(
+                "systemd runs no program whose path holds a quote or a backslash: {exe}"
+            ));
+        }
         Ok(match self.platform {
             Platform::Linux => unit(&exe, &home, &self.path_env, &log),
             Platform::Macos => plist(&exe, &home, &self.path_env, &log),
@@ -371,7 +409,7 @@ impl Service {
     pub fn start_commands(&self) -> Vec<Cmd> {
         match self.platform {
             Platform::Linux => vec![systemctl(&["start", UNIT])],
-            Platform::Macos => vec![Cmd::new("launchctl", &["kickstart", &self.target()])],
+            Platform::Macos => vec![self.kickstart(false)],
         }
     }
 
@@ -398,10 +436,24 @@ impl Service {
             Platform::Macos if rewritten => vec![
                 self.bootout().may_fail(),
                 self.bootstrap(),
-                Cmd::new("launchctl", &["kickstart", &self.target()]),
+                self.kickstart(false),
             ],
-            Platform::Macos => vec![Cmd::new("launchctl", &["kickstart", "-k", &self.target()])],
+            Platform::Macos => vec![self.kickstart(true)],
         }
+    }
+
+    /// `launchctl kickstart` (`kill`: of a job that may still run). It
+    /// fails when launchd holds no such job (a `bootstrap` right after a
+    /// `bootout` can fail and leave nothing loaded): `bootstrap` then loads
+    /// the file again, which starts it (`RunAtLoad`).
+    fn kickstart(&self, kill: bool) -> Cmd {
+        let target = self.target();
+        let args: &[&str] = if kill {
+            &["kickstart", "-k", &target]
+        } else {
+            &["kickstart", &target]
+        };
+        Cmd::new("launchctl", args).or_else(self.bootstrap())
     }
 
     fn target(&self) -> String {
@@ -441,13 +493,19 @@ impl Service {
     }
 
     fn install(&self, runner: &impl Runner) -> String {
+        // An install over a service that works: its file stays unless the
+        // new one is in place.
+        let old = std::fs::read(&self.file).ok();
         let installed = self.definition().and_then(|content| {
             self.create_log();
             self.write(&content)
                 .map_err(|error| format!("{}: {error}", self.file.display()))?;
             run_all(runner, &self.install_commands()).inspect_err(|_| {
                 // Nothing half installed: `atem status` goes by the file.
-                let _ = std::fs::remove_file(&self.file);
+                let _ = match &old {
+                    Some(old) => crate::daemon::write_private(&self.file, old),
+                    None => std::fs::remove_file(&self.file),
+                };
                 if self.platform == Platform::Linux {
                     let _ = runner.run(&systemctl(&["daemon-reload"]));
                 }
@@ -513,7 +571,8 @@ impl Service {
     }
 
     /// Rewrites the unit when the program it names isn't this build's, on
-    /// every start and restart through the service; whether it did.
+    /// every start and restart through the service but a frontend's
+    /// reconnect ([`Start::Installed`]); whether it did.
     fn follow_this_build(&self) -> Result<bool, String> {
         let current = std::fs::read_to_string(&self.file)
             .map_err(|error| format!("{}: {error}", self.file.display()))?;
@@ -527,10 +586,10 @@ impl Service {
         Ok(true)
     }
 
-    fn start(&self, runner: &impl Runner, restart: bool) -> Result<(), String> {
+    fn start(&self, runner: &impl Runner, how: Start) -> Result<(), String> {
         self.create_log();
-        let rewritten = self.follow_this_build()?;
-        let commands = if restart || rewritten {
+        let rewritten = how != Start::Installed && self.follow_this_build()?;
+        let commands = if how == Start::Restart || rewritten {
             self.restart_commands(rewritten)
         } else {
             self.start_commands()
@@ -545,7 +604,8 @@ fn systemctl(args: &[&str]) -> Cmd {
     cmd
 }
 
-/// A value inside systemd's double quotes; `%` starts a specifier.
+/// A value inside systemd's double quotes; `%` starts a specifier. (The
+/// program's path never holds a quote or a backslash: `definition`.)
 fn quoted(value: &str) -> String {
     let value = value
         .replace('\\', "\\\\")
@@ -654,16 +714,7 @@ fn program_of(platform: Platform, content: &str) -> Option<PathBuf> {
                 .trim_start_matches(':')
                 .strip_prefix('"')?
                 .strip_suffix("\" runtime")?;
-            let mut path = String::new();
-            let mut chars = quoted.chars();
-            while let Some(c) = chars.next() {
-                match c {
-                    '\\' => path.push(chars.next()?),
-                    '%' => path.push(chars.next()?),
-                    c => path.push(c),
-                }
-            }
-            Some(path.into())
+            Some(quoted.replace("%%", "%").into())
         }
         Platform::Macos => {
             let value = line
@@ -693,4 +744,4 @@ fn with_program(platform: Platform, current: &str, fresh: &str) -> String {
 
 #[cfg(test)]
 #[path = "service_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -26,7 +26,7 @@ impl CredPaths {
 /// `in_dir` a profile directory (tests).
 #[derive(Debug, Clone)]
 pub struct Sources {
-    /// Connection settings (`pair` and `pair verify` connect with them).
+    /// Connection settings (`pair` connects with them).
     pub config: AtemConfig,
     /// Every file of the profile.
     pub paths: ProfilePaths,

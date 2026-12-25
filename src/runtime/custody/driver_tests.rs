@@ -1690,22 +1690,6 @@ fn a_removed_host_says_the_agents_rotation_is_left_as_it_is() {
     assert!(!said.iter().any(|l| l.contains("abandons")), "{said:?}");
 }
 
-/// Row 9's review, M1/M2: custody holds the runtime's idle exit (for a
-/// bounded time, the server's) only with the agent unlocked and a rotation
-/// running or due.
-#[test]
-fn custody_holds_an_idle_runtime_only_with_work_to_do() {
-    let f = facts(0, 5, &[MAC]);
-    let d = looked(status(5, &[MAC], Some(held(1, KID, D0, &[MAC]))), &f);
-    assert!(!d.wants_runtime(&f), "nothing due");
-    let mut d = looked(status(5, &[MAC], None), &f);
-    assert!(d.wants_runtime(&f), "the first rotation due");
-    begin(&mut d, &f, 1, KID, &[MAC]);
-    assert!(d.wants_runtime(&f), "running");
-    d.on_done(look_of(Seen::Absent), &f);
-    assert!(!d.wants_runtime(&f), "locked: nothing can go on");
-}
-
 /// Row 9's re-review, N2: a rotation taken up after a runtime restart with
 /// no custodian done keeps its 24-hour clock from its own `created_at` (a
 /// `D` reading), so restarts don't hold back its supersession; one with a

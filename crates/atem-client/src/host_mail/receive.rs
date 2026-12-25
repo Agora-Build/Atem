@@ -259,7 +259,7 @@ pub struct Recipient {
     pub host_id: String,
     /// This host's current trust generation: its own, from its pairing
     /// (`pairing/trust_gen`), never one read from its device list, which may
-    /// lag behind its own new `add_host` (after `atem pair verify`): every
+    /// lag behind its own new `add_host` (after a new verification): every
     /// mail sent to its new generation would be refused
     /// `recipient_generation_not_current` for good.
     pub host_trust_gen: u64,
@@ -1684,7 +1684,7 @@ mod tests {
         let object = w.envelope(&f, &w.request(&f));
         let me = w.recipient("host-b", true);
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
-        // A re-verified (`atem pair verify`): its newest add_host is gen 2,
+        // A re-verified (a new verification): its newest add_host is gen 2,
         // and the old key's envelopes are refused.
         w.add_host("host-a", 2);
         assert_eq!(
