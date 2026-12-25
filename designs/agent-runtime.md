@@ -216,7 +216,10 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
 
 ### Local frontends
 
-- `atem agent launch <provider> [args…]` = launch + attach.
+- `atem agent launch [--project <address>] <provider> [args…]` = launch +
+  attach. `--project` names the session's project when several match its
+  directory ([projects.md](projects.md) §4); it stands before the provider,
+  since everything after goes to the agent.
   `atem agent attach <id>`, `atem agent list`, `atem agent stop <id>`.
 - A frontend sends keys, paste and resize; the runtime sends a restore
   snapshot followed by output (the canonical-screen frames terminal-v1 uses).

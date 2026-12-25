@@ -161,6 +161,14 @@ pub enum Request {
         astation_id: String,
         ops: Vec<CryptOp>,
     },
+    /// Project `project_id`'s repos document (designs/projects.md §3), opened
+    /// from its sealed `e1.` text with the account's `K` under what counts
+    /// at the committed head (`KeyStatus::may_open`): its plaintext, which
+    /// the caller accepts or refuses. No reply carries `K`.
+    ProjectRepos {
+        project_id: String,
+        text: String,
+    },
     /// This host's migration report under the counting `enabling` state of
     /// `kid` (it replaces `atem-migration-complete-v1`), saying the pass
     /// left `remaining` rows (under projects the host can't name): its
@@ -321,6 +329,10 @@ pub enum Reply {
     },
     CredNames {
         names: Vec<String>,
+    },
+    /// An opened repos document's bytes, base64.
+    ProjectRepos {
+        document: String,
     },
     CustodyCopies(custody::Copies),
     CustodyAnswered(custody::Answered),
@@ -1593,6 +1605,7 @@ impl CredAgent {
                 Ok(Reply::KeyStatus(Box::new(self.report_of(&now).to_wire())))
             }
             Request::Crypt { astation_id, ops } => self.crypt(&astation_id, ops),
+            Request::ProjectRepos { project_id, text } => self.project_repos(&project_id, &text),
             Request::MigrationReport { kid, remaining } => self.migration_report(&kid, remaining),
             Request::CredHmacs {
                 grant,
@@ -1868,6 +1881,27 @@ impl CredAgent {
             .accounts
             .crypt(now.list().account_id(), &status, ops)?;
         Ok(Reply::Crypted { results })
+    }
+
+    /// `ProjectRepos`: the document `text` seals for `project_id`, opened
+    /// (`atem_client::project_repos::open`) with the key of its kid while
+    /// that may open; `cred_locked`, or the core's refusal by its code.
+    fn project_repos(&mut self, project_id: &str, text: &str) -> Result<Reply> {
+        if self.unlocked.is_none() {
+            return Err(Coded::locked());
+        }
+        let now = self.key_now()?;
+        let status = self.status_of(&now);
+        let accounts = &self.unlocked()?.accounts;
+        let key_of = |kid: &str| {
+            let key = accounts.key(now.list().account_id(), kid)?;
+            status.may_open(kid).then_some(&*key.key)
+        };
+        let document = atem_client::project_repos::open(key_of, project_id, text)
+            .map_err(|refusal| Coded::error(refusal.code(), refusal.to_string()))?;
+        Ok(Reply::ProjectRepos {
+            document: STANDARD.encode(&*document),
+        })
     }
 
     /// Writes the sealed file this agent holds the storage key for (and a
@@ -2251,6 +2285,20 @@ pub trait CredAgentApi: Send + Sync {
             rows,
         })? {
             Reply::CredNames { names } => Ok(names),
+            _ => unexpected(),
+        }
+    }
+
+    /// Project `project_id`'s repos document, opened from its sealed text
+    /// (`Request::ProjectRepos`): its bytes, not yet accepted.
+    fn project_repos(&self, project_id: &str, text: &str) -> Result<Vec<u8>> {
+        match self.call(Request::ProjectRepos {
+            project_id: project_id.into(),
+            text: text.into(),
+        })? {
+            Reply::ProjectRepos { document } => STANDARD
+                .decode(document)
+                .map_err(|_| anyhow!("the cred agent sent a document that isn't base64")),
             _ => unexpected(),
         }
     }

@@ -37,7 +37,7 @@ use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord, may_send_task};
-use crate::runtime::session_project::recorded_project;
+use crate::runtime::session_project::Projects;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
 use crate::session_protocol::wire::Target;
@@ -90,7 +90,9 @@ pub enum Event {
     Deferred,
     /// Host-work's effects of the device list's entries aren't written up
     /// to its committed head yet (`StartView::host_effects_at`): a host
-    /// sender's task or launch waits, as for a deferred entry. A
+    /// sender's task or launch waits, as for a deferred entry. So does a
+    /// service's whose `projects` scope may hold the session once a repos
+    /// document this host lacks is read (`Projects::untold`). A
     /// withdrawal of an attempt for it isn't counted (design I.6.4, as a
     /// hold's: host-work's own lag, not the sender's).
     EffectsPending,
@@ -162,6 +164,8 @@ pub struct StartTask {
     /// What it was accepted under: its route and profile, for a message's
     /// task (condition 4).
     pub accepted: Accepted,
+    /// The project its session's launch named (`WorkRecord::named`).
+    pub named: Option<String>,
     /// Its host sender's `cancel` reached it while its attempt waited
     /// (`WorkRecord::cancel_id`, review N1): it never starts.
     pub cancelled: bool,
@@ -180,6 +184,7 @@ impl StartTask {
             deadline: r.task.expires_at,
             target: r.task.target.clone(),
             accepted: r.accepted(),
+            named: r.named.clone(),
             cancelled: r.cancel_id.is_some(),
             list_stop: r.list_stop.map(|stop| stop.event),
         })
@@ -220,6 +225,9 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
+    /// The repos documents held (`project_documents`): with the committed
+    /// list, what a session's project is judged by (designs/projects.md §4).
+    pub repos: Arc<atem_client::session_project::ProjectRepos>,
     /// Host-work's applied device-list `seq` (design II.3.1) with the
     /// genesis of the list it counts in, as host senders' pass last wrote
     /// or read it (`host_senders_pass`): a host sender's task starts only
@@ -256,6 +264,7 @@ impl StartView {
             gates: Gates::default(),
             fetch: None,
             host_id: host_id.to_string(),
+            repos: Default::default(),
             host_applied: None,
             now_d_ms: None,
             now_boot: None,
@@ -357,7 +366,9 @@ impl StartView {
 /// 5. the journal halted (2a), a control state that doesn't read (5), the
 ///    sender held (2), a deferred entry or the list held at an unknown
 ///    action (2), the gate closed (5), a native's gate open but for the
-///    native mailbox's part (5, designs/offline-tasks.md §3.7): `blocked`.
+///    native mailbox's part (5, designs/offline-tasks.md §3.7), or a repos
+///    document this host lacks that decides whether the grant covers the
+///    session (3): `blocked`.
 ///
 /// Expiry alone is ignored: a lapsed grant is judged as it stood (3).
 /// Before all of them, a task its host sender cancelled while its attempt
@@ -379,15 +390,16 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
         return Err(Event::RouteChanged);
     }
     let authority = sender.authority(view)?;
-    let project = recorded_project(&task.accepted.project);
     let session = &task.target.session_id;
-    if !may_send_task(&authority, &view.host_id, session, project.as_deref()) {
-        return Err(Event::Narrowed);
-    }
+    let (repo_key, named) = (&task.accepted.project, task.named.as_deref());
+    let untold = project_in_scope(view, repo_key, named, |project| {
+        may_send_task(&authority, &view.host_id, session, project)
+    })?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
     }
-    waits(view, sender.list, &sender.standing, adm, false)
+    waits(view, sender.list, &sender.standing, adm, false)?;
+    untold
 }
 
 /// [`may_start`] for a host sender's task (designs/projects.md §6), in the
@@ -524,6 +536,32 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
     })
 }
 
+/// Condition 3's scope for a session of this host with the recorded repo
+/// key `repo_key` (the task's record's, or the launch's workspace's; `""`
+/// for none), its launch having named `named`: the project it belongs to
+/// (designs/projects.md §4, §7) is `in_scope`, else `Narrowed`. While that
+/// project can't be told (`Projects::untold`), the inner wait,
+/// `EffectsPending`: the caller's last, after its deadline.
+fn project_in_scope(
+    view: &StartView,
+    repo_key: &str,
+    named: Option<&str>,
+    in_scope: impl Fn(Option<&str>) -> bool,
+) -> Result<Result<(), Event>, Event> {
+    let projects = Projects {
+        list: view.list.as_ref().map(|list| &*list.membership),
+        repos: &view.repos,
+        host_id: &view.host_id,
+    };
+    if in_scope(projects.of(repo_key, named).as_deref()) {
+        Ok(Ok(()))
+    } else if projects.untold(repo_key, named, |id| in_scope(Some(id))) {
+        Ok(Err(Event::EffectsPending))
+    } else {
+        Err(Event::Narrowed)
+    }
+}
+
 /// What makes it wait: the journal halted (2a), a control state that
 /// doesn't read (5), the sender held (2), a deferred entry or the list
 /// held at an unknown action (2), the gate closed (5: its Station's part
@@ -615,6 +653,8 @@ pub struct StartLaunch {
     pub profile: Profile,
     /// Where it runs (designs/agent-workspaces.md §5).
     pub workspace: crate::runtime::workspace_launch::ResolvedWorkspace,
+    /// The project it names (`host_launch`'s `project_id`).
+    pub named: Option<String>,
     /// `expires_at`, compared with the delegated clock.
     pub expires_at: u64,
 }
@@ -661,14 +701,15 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     }
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
-    let project = recorded_project(launch.workspace.project.as_deref().unwrap_or_default());
-    if !authority.session_in_scope(&view.host_id, "", project.as_deref()) {
-        return Err(Event::Narrowed);
-    }
+    let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
+    let untold = project_in_scope(view, repo_key, launch.named.as_deref(), |project| {
+        authority.session_in_scope(&view.host_id, "", project)
+    })?;
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }
-    waits(view, sender.list, &sender.standing, adm, true)
+    waits(view, sender.list, &sender.standing, adm, true)?;
+    untold
 }
 
 /// Host-work's start check in the session host (session-v1 R9.14 item 3):

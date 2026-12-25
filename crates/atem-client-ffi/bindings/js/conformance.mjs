@@ -3364,10 +3364,11 @@ check("items: work_cancel, work_query, message_query and work_interrupt, answere
 // designs/protocol/fixtures/session/descriptors-v1.json (session-v1 §4): each
 // descriptor refused (null), or read with its optional fields as the case
 // says (model, models, signIn and lastMessage, session.last_message): a value
-// the core doesn't know reads as absent, never a refused descriptor.
+// the core doesn't know reads as absent, never a refused descriptor; projectId
+// (projects.md §4) in another form than a UUID v4 refuses it.
 const descriptors = JSON.parse(readFileSync(join(fixturesDir, "session", "descriptors-v1.json"), "utf8"));
 check("session descriptors: each read as the vectors say", () => {
-  eq(descriptors.cases.length, 49);
+  eq(descriptors.cases.length, 56);
   for (const c of descriptors.cases) {
     let text = c.raw;
     if (text === undefined) {
@@ -3386,7 +3387,7 @@ check("session descriptors: each read as the vectors say", () => {
       at: info.lastMessage.at,
       preview: info.lastMessage.preview,
     };
-    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last }, c.read, c.name);
+    same({ model: info.model ?? null, models: info.models, sign_in: info.signIn ?? null, last_message: last, project_id: info.projectId ?? null }, c.read, c.name);
   }
 });
 
@@ -5052,6 +5053,21 @@ check("project repos: an opened document accepted for its entry, in order", () =
     else eq(refusal("repos", accept), [c.code, c.reason], c.name);
   }
   eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
+});
+
+// session_projects of host-work/requests-v1.json (projects.md §4): which
+// projects match a session, and which one it belongs to.
+check("session projects: the matches and the session's project", () => {
+  const { projects: list, documents: texts, cases } = requests.session_projects;
+  const projects = list.map(({ repos_hash: reposHash, ...p }) => ({ ...p, reposHash }));
+  const documents = texts.map((t) => utf8(t));
+  eq(cases.length, 17);
+  for (const c of cases) {
+    const matches = m.matchingProjects(projects, documents, c.host_id, c.repo_key ?? undefined);
+    eq(matches.map((p) => p.id), c.matches, c.name);
+    eq(m.sessionProject(matches, c.named ?? undefined)?.id ?? null, c.project_id, c.name);
+  }
+  eq(refusal("repos", () => m.matchingProjects(projects, [utf8("{}")], "h", undefined))[0], "malformed");
 });
 
 // ---------------------------------------------- memory, skill and vault rows

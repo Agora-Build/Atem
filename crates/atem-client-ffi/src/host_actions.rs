@@ -39,7 +39,7 @@ use crate::types::{
 /// The core's project of `info`. A `repos_hash` that isn't 64 lowercase
 /// hex characters is `Membership` `bad_project`, as the verifier refuses
 /// it; every other field goes to the verifier's own parse as given.
-fn project_of(info: ProjectInfo) -> Result<Project> {
+pub(crate) fn project_of(info: ProjectInfo) -> Result<Project> {
     let repos_hash = info
         .repos_hash
         .map(|hex| {
@@ -57,7 +57,7 @@ fn project_of(info: ProjectInfo) -> Result<Project> {
     })
 }
 
-fn project_info(project: &Project) -> ProjectInfo {
+pub(crate) fn project_info(project: &Project) -> ProjectInfo {
     ProjectInfo {
         id: project.id.clone(),
         name: project.name.clone(),

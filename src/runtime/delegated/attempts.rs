@@ -416,6 +416,7 @@ mod tests {
             control_gen: 1,
             route: None,
             project: "local:project".into(),
+            named: None,
             digest: hw::digest(task_id.as_bytes()),
             task: WorkTask {
                 task_id: task_id.clone(),

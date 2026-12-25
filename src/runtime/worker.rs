@@ -158,7 +158,7 @@ pub fn private_dir(dir: &Path) -> std::io::Result<()> {
 
 /// Reads a small private JSON file: a regular file of this user, never
 /// through a symlink.
-fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -847,6 +847,7 @@ pub async fn serve(spec: WorkerSpec, listener: UnixListener, options: WorkerOpti
         agent_start_time: agent_pid.and_then(process_start_time),
         exited: None,
         project_key: spec.project_key.clone(),
+        project_id: spec.project_id.clone(),
         workspace_id: spec.workspace_id.clone(),
         model: spec.model.clone(),
         models: spec.models.clone(),
@@ -2358,6 +2359,7 @@ mod approval_settings_tests {
 
     fn spec(provider: &str) -> WorkerSpec {
         WorkerSpec {
+            project_id: None,
             session_id: SessionId::new().to_string(),
             process_gen: uuid::Uuid::new_v4().to_string(),
             provider: provider.into(),

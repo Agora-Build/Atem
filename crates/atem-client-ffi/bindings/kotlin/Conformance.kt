@@ -3967,11 +3967,12 @@ fun main(args: Array<String>) {
     // each descriptor refused (null), or read with its optional fields as
     // the case says (model, models, signIn and lastMessage,
     // session.last_message): a value the core doesn't know reads as absent,
-    // never a refused descriptor.
+    // never a refused descriptor; projectId (projects.md §4) in another form
+    // than a UUID v4 refuses it.
     val descriptors = Json.parse(File(File(dir, "session"), "descriptors-v1.json").readText())
     check("session descriptors: each read as the vectors say") {
         val cases = descriptors["cases"].arr()
-        eq(cases.size, 49)
+        eq(cases.size, 56)
         for (c in cases) {
             val name = c["name"].s()
             val text = if (c.obj().containsKey("raw")) c["raw"].s() else {
@@ -3993,6 +3994,7 @@ fun main(args: Array<String>) {
                 mapOf("message_id" to it.messageId, "role" to it.role, "at" to it.at.toLong(), "preview" to it.preview)
             }
             eq(last, read["last_message"], "$name: last_message")
+            eq(info.projectId, read["project_id"], "$name: project_id")
         }
     }
 
@@ -5837,6 +5839,24 @@ fun main(args: Array<String>) {
             else eq(reposRefusal { accept() }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         throwsCode("malformed") { projectReposAccept(utf8("{}"), "AB", "") }
+    }
+
+    // session_projects of host-work/requests-v1.json (projects.md §4): which
+    // projects match a session, and which one it belongs to.
+    check("session projects: the matches and the session's project") {
+        val group = requests["session_projects"]
+        val projects = group["projects"].arr().map { p ->
+            ProjectInfo(p["id"].s(), p["name"].s(), p["address"].s(), prStrings(p["hosts"]), p["messaging"] == true, p.obj()["repos_hash"]?.s())
+        }
+        val documents = prStrings(group["documents"]).map { utf8(it) }
+        val cases = group["cases"].arr()
+        eq(cases.size, 17)
+        for (c in cases) {
+            val matches = matchingProjects(projects, documents, c["host_id"].s(), c["repo_key"]?.s())
+            eq(matches.map { it.id }, prStrings(c["matches"]), c["name"].s())
+            eq(sessionProject(matches, c["named"]?.s())?.id, c["project_id"], c["name"].s())
+        }
+        eq(reposRefusal { matchingProjects(projects, listOf(utf8("{}")), "h", null) }.first, "malformed")
     }
 
     // ------------------------------------------ memory, skill and vault rows

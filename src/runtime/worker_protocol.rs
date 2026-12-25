@@ -100,6 +100,9 @@ pub struct WorkerSpec {
     /// changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The project the launch named (its id; designs/projects.md §4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// The workspace `cwd` is (designs/agent-workspaces.md §5): its
     /// record's id; none for a local launch outside every root.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +155,7 @@ impl WorkerSpec {
             cols: request.cols,
             socket,
             project_key,
+            project_id: request.project_id.clone(),
             workspace_id: request.workspace.as_ref().map(|w| w.id.clone()),
             dir_id: request.workspace.as_ref().map(|w| w.dir_id),
             no_repo_config: request.no_repo_config,
@@ -186,6 +190,9 @@ pub struct WorkerRecord {
     /// spec is removed once the worker read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
+    /// The spec's named project, which outlives a runtime restart with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// The session's workspace from the spec (designs/agent-workspaces.md
     /// §5): what the runtime's session registry knows it by.
     #[serde(default, skip_serializing_if = "Option::is_none")]

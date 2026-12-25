@@ -281,6 +281,15 @@ Descriptor:
   don't know, and read a value of these three they don't know (an unknown
   `sign_in`, a name that isn't a model name, `null`) as absent: the client
   core never refuses a descriptor for them.
+- And `project_id`: the id (a lowercase UUID v4) of the project the
+  session belongs to ([projects.md](../projects.md) §4), judged by the host
+  against its committed list. Omitted when it belongs to none, never `null`:
+  a reader refuses the descriptor for any other form, as for a required
+  field's. No feature gates it. A change is a `session_changed`.
+
+  ```json
+  "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+  ```
 - And `last_message` (feature `session.last_message`): the session's newest
   message with text as this viewer's chat history shows it, for a chat
   list's preview and unread state. The contract (Astation, #120 comment
@@ -377,7 +386,7 @@ Descriptor:
     `null`; its unknown fields are left out; the descriptor is never refused
     for it. Vectors:
     [fixtures/session/descriptors-v1.json](fixtures/session/descriptors-v1.json)
-    (with `model`, `models` and `sign_in`).
+    (with `model`, `models`, `sign_in` and `project_id`).
 - `state`: `running`, `exited`, `interrupted`, `recovery_required`, `closed`,
   `removed`. `activity`: `ready`, `working`, `waiting`, `unknown`.
 - **Runtime fencing.** `runtime_epoch` is a host-persisted counter incremented
@@ -3579,10 +3588,7 @@ present; which project a session belongs to is projects.md §4, judged by
 the host against its committed list at each use) and its id is listed
 (when `sessions` is present). A service whose scope has `projects`
 launches only a session that belongs to one of them. Nothing in a scope
-depends on the account key or on the host being unlocked. A host doesn't
-read the repos documents yet, so a session belongs to no project there
-(`runtime/session_project.rs`): a service whose scope has `projects`
-reaches no session. Out-of-scope
+depends on the account key or on the host being unlocked. Out-of-scope
 sessions are `unknown_session` in registry, chat, terminal and receipts
 alike, and their changes spend no registry `seq` (§4). Services never
 sign entries, never issue grants, never hold `manage`; approvals only

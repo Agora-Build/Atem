@@ -158,9 +158,15 @@ async fn open_session(
             (_, Some(sid)) => sid,
             (Some(provider), None) => {
                 let size = frontend::viewport_size(terminal.size()?);
-                crate::runtime::commands::launch_session(&mut client, provider, Vec::new(), size)
-                    .await?
-                    .id
+                crate::runtime::commands::launch_session(
+                    &mut client,
+                    provider,
+                    Vec::new(),
+                    None,
+                    size,
+                )
+                .await?
+                .id
             }
             (None, None) => anyhow::bail!("Nothing to open"),
         };

@@ -239,6 +239,9 @@ atem --version                          # This atem, and the runtime, cred agent
 `claude` or `codex` CLI, unchanged, in a full-screen Atem terminal. It uses
 your working directory and your own login for that CLI. Nothing here replaces
 the CLI with an API conversation. It works without Astation.
+In a folder that several of your Astation projects hold, `--project
+<address>` before the agent type (`atem agent launch --project truck-genie
+claude`) says which one the session belongs to.
 
 Sessions belong to a background `atem runtime` (started on demand, one per
 profile; on a paired machine it never exits when idle, on one that isn't paired it exits after 10 minutes with no sessions and no frontends), and each agent runs in its own `atem

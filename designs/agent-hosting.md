@@ -420,12 +420,9 @@ use any profile.
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
 - A service restricted to `projects` (project ids, [projects.md](projects.md)
-  §7) launches only into workspaces whose sessions belong to a listed
-  project (§4), and lists, browses and deletes only those and the repos of
-  such a project. A host reads no repos document yet, so no session
-  belongs to a project: such a service launches nothing and sees no
-  workspace, repo or subdirectory. One restricted to `sessions` can't
-  launch at all.
+  §7) launches only a session that belongs to a listed project (§4), and
+  lists, browses and deletes only workspaces and repos a listed project
+  holds. One restricted to `sessions` can't launch at all.
 - Before launch and before each dispatch the runtime checks again: membership
   not held, frozen or faulted, journal healthy, channel not expired, the
   caller's key unchanged, its `control_gen` unchanged, scope and local consent
@@ -531,8 +528,9 @@ use any profile.
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
    its project off its pass: a directory not read in the last minute answers
    `busy`, "reading the workspace's project", first, and the client asks
-   again. A scoped caller's `projects` must list the project a session
-   there belongs to ([projects.md](projects.md) §4). It records
+   again. It judges the project the session would belong to
+   ([projects.md](projects.md) §4): with several matches the launch names
+   one (`project_id`), and a scoped caller's `projects` must list it. It records
    the directory as a workspace the first time, reserves the request id, a
    new session id and a process generation in its database, then replies
    `starting`.
@@ -635,8 +633,8 @@ at or under one of them). A session outside every root, or in a root
 itself, has no workspace, and no route reaches it. A session whose
 workspace's project couldn't be read (a native's launch there; host-work-v1
 §3, "Workspaces") matches routes as any
-other for callers not scoped to `projects`; no session is in a `projects`
-scope while a host reads no repos document ([projects.md](projects.md) §4). The runtime renders the prompt with the task and workflow ids and each
+other for callers not scoped to `projects`; it belongs to no project, so it
+is in no `projects` scope. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
 **Scheduling.** The runtime checks the queue every 100 ms; no model call or

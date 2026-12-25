@@ -102,6 +102,36 @@ fn a_held_host_makes_only_the_device_list_fetch() {
     });
 }
 
+/// One carriage changes a project's repos and then has an entry this build
+/// doesn't know: the host commits the first and asks its Station for no
+/// document while it is held, whatever makes one due; one it kept is read.
+#[test]
+fn a_held_host_fetches_no_repos_document() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut s = fed_host(&mut rig, root, &os);
+        let station = document_station(&mut rig, root);
+        station.serve(&build_repos(&mut rig, &mut s, "kept", &["github.com/a/b"]));
+        rig.until(|r| !r.bridge.projects().matching("github.com/a/b").is_empty())
+            .await;
+        let asked = station.asked.load(Ordering::SeqCst);
+        station.serve(&build_repos(&mut rig, &mut s, "build", &[BUILD_REPO]));
+        nu_hold(&mut rig, &s.log);
+        // A new runtime's documents: the kept one is read from its file.
+        let again = document_station(&mut rig, root);
+        idle(&mut rig, 300).await;
+        assert_eq!(station.asked.load(Ordering::SeqCst), asked);
+        assert_eq!(again.asked.load(Ordering::SeqCst), 0);
+        assert!(!rig.bridge.projects().matching("github.com/a/b").is_empty());
+        let status = rig.bridge.projects_status().unwrap();
+        assert!(
+            status.contains("build (no repos: not fetched: being read)"),
+            "{status}"
+        );
+    });
+}
+
 /// One carriage brings host B's removal and, after it, an entry this
 /// build doesn't know. The host commits the removal and holds at the
 /// other; host-work's next pass applies the removal to B's tasks (its

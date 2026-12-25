@@ -4606,11 +4606,12 @@ final class ConformanceTests: XCTestCase {
         // descriptor refused (nil), or read with its optional fields as the
         // case says (model, models, signIn and lastMessage,
         // session.last_message): a value the core doesn't know reads as
-        // absent, never a refused descriptor.
+        // absent, never a refused descriptor; projectId (projects.md §4) in
+        // another form than a UUID v4 refuses it.
         let descriptors = o(try decodeVectors(Data(contentsOf: dir.appendingPathComponent("session").appendingPathComponent("descriptors-v1.json"))))
         check("session descriptors: each read as the vectors say") {
             let cases = a(descriptors["cases"]).map(o)
-            try eq(cases.count, 49)
+            try eq(cases.count, 56)
             for c in cases {
                 let name = s(c["name"])
                 let text: String
@@ -4638,6 +4639,7 @@ final class ConformanceTests: XCTestCase {
                 } else {
                     try eq(info.lastMessage, nil as LastMessageInfo?, "\(name): last_message")
                 }
+                try eq(info.projectId, read["project_id"] as? String, "\(name): project_id")
             }
         }
 
@@ -6888,6 +6890,26 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("malformed") { _ = try projectReposAccept(document: utf8("{}"), reposHash: "AB", projectId: "") }
         }
 
+        // session_projects of host-work/requests-v1.json (projects.md §4):
+        // which projects match a session, and which one it belongs to.
+        check("session projects: the matches and the session's project") {
+            let group = o(requests["session_projects"])
+            let projects = a(group["projects"]).map(o).map { p in
+                ProjectInfo(id: s(p["id"]), name: s(p["name"]), address: s(p["address"]), hosts: prStrings(p["hosts"]),
+                    messaging: p["messaging"] as? Bool == true, reposHash: p["repos_hash"] as? String)
+            }
+            let documents = prStrings(group["documents"]).map { utf8($0) }
+            let cases = a(group["cases"]).map(o)
+            try eq(cases.count, 17)
+            for c in cases {
+                let matches = try matchingProjects(projects: projects, documents: documents, hostId: s(c["host_id"]), repoKey: c["repo_key"] as? String)
+                try eq(matches.map { $0.id }, prStrings(c["matches"]), s(c["name"]))
+                let project = try sessionProject(matches: matches, named: c["named"] as? String)
+                try eq(project?.id, c["project_id"] as? String, s(c["name"]))
+            }
+            try eq(try reposRefusal { _ = try matchingProjects(projects: projects, documents: [utf8("{}")], hostId: "h", repoKey: nil) }[0], "malformed")
+        }
+
         // -------------------------------------- memory, skill and vault rows
         let rw = try load("rows/rows-v1")
         let rwKeys = o(o(rw["inputs"])["k"])
@@ -7015,7 +7037,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 246)
+        XCTAssertEqual(passed, 247)
     }
 }
 

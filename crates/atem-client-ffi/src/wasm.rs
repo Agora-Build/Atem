@@ -2682,6 +2682,15 @@ pub fn service_set_roles_action(
 /// any order; `reposHash` absent, `undefined` or `null` for no repos).
 #[wasm_bindgen(js_name = projectSetAction)]
 pub fn project_set_action(project: JsValue, signed_at: f64) -> JsResult<String> {
+    err(crate::host_actions::project_set_action(
+        js_project(project)?,
+        ms(signed_at)?,
+    ))
+}
+
+/// A project as `projectSetAction` takes one and `MembershipLog.projects`
+/// gives one.
+fn js_project(project: JsValue) -> JsResult<crate::types::ProjectInfo> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct P {
@@ -2700,16 +2709,49 @@ pub fn project_set_action(project: JsValue, signed_at: f64) -> JsResult<String> 
     )?;
     let p: P = serde_wasm_bindgen::from_value(project)
         .map_err(|_| bad("project {id, name, address, hosts, messaging, reposHash?}"))?;
-    err(crate::host_actions::project_set_action(
-        crate::types::ProjectInfo {
-            id: p.id,
-            name: p.name,
-            address: p.address,
-            hosts: p.hosts,
-            messaging: p.messaging,
-            repos_hash: p.repos_hash,
-        },
-        ms(signed_at)?,
+    Ok(crate::types::ProjectInfo {
+        id: p.id,
+        name: p.name,
+        address: p.address,
+        hosts: p.hosts,
+        messaging: p.messaging,
+        repos_hash: p.repos_hash,
+    })
+}
+
+/// The projects that match a session on `hostId` whose workspace has
+/// `repoKey` (`undefined`: none): `projects` as `MembershipLog.projects`
+/// gives them, `documents` the accepted repos documents' bytes
+/// (`Uint8Array[]`).
+#[wasm_bindgen(js_name = matchingProjects)]
+pub fn matching_projects(
+    projects: Vec<JsValue>,
+    documents: Vec<js_sys::Uint8Array>,
+    host_id: String,
+    repo_key: Option<String>,
+) -> JsResult<JsValue> {
+    ok(crate::session_project::matching_projects(
+        projects
+            .into_iter()
+            .map(js_project)
+            .collect::<JsResult<_>>()?,
+        documents.iter().map(js_sys::Uint8Array::to_vec).collect(),
+        host_id,
+        repo_key,
+    ))
+}
+
+/// The session's project among its `matches` (`matchingProjects`), its
+/// launch having `named` a project's id or none; `undefined` or `null`:
+/// none.
+#[wasm_bindgen(js_name = sessionProject)]
+pub fn session_project(matches: Vec<JsValue>, named: Option<String>) -> JsResult<JsValue> {
+    ok(crate::session_project::session_project(
+        matches
+            .into_iter()
+            .map(js_project)
+            .collect::<JsResult<_>>()?,
+        named,
     ))
 }
 

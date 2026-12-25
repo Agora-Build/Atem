@@ -340,6 +340,15 @@ impl Keys {
         self.next_refresh = 0;
     }
 
+    /// The listed kids whose `K` the cred agent held at the last read (none
+    /// while it is locked or can't be read).
+    pub fn held(&self) -> &[String] {
+        match &self.report {
+            Some(report) if self.unreadable.is_none() => &report.status.held,
+            _ => &[],
+        }
+    }
+
     pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {
         Keys {
             carrier: carrier::Carrier::new(source),

@@ -174,6 +174,7 @@ impl Runtime {
             ]),
             rows: 24,
             cols: 80,
+            project: None,
         }
     }
 }
@@ -1356,6 +1357,7 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         let pid = child.id();
         child.wait().unwrap();
         let record = super::worker_protocol::WorkerRecord {
+            project_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,
@@ -1493,6 +1495,7 @@ impl FakeWorker {
         let pid = std::process::id();
         let start_time = super::adopt::process_start_time(pid).unwrap();
         let record = WorkerRecord {
+            project_id: None,
             model: None,
             models: Vec::new(),
             sign_in: false,

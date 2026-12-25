@@ -388,6 +388,7 @@ pub async fn launch_session(
     client: &mut RuntimeClient,
     agent: &str,
     args: Vec<String>,
+    project: Option<String>,
     size: (u16, u16),
 ) -> Result<SessionSummary> {
     let cwd = std::env::current_dir().context("no current directory")?;
@@ -399,6 +400,7 @@ pub async fn launch_session(
             env: LaunchEnv::current(),
             rows: size.0,
             cols: size.1,
+            project,
         })
         .await?;
     reply(client, "launch", |m| match m {
@@ -420,8 +422,8 @@ fn terminal_size() -> (u16, u16) {
         .unwrap_or((24, 80))
 }
 
-/// `atem agent launch <provider> [args…]`.
-pub async fn launch(agent: &str, args: Vec<String>) -> Result<()> {
+/// `atem agent launch [--project <address>] <provider> [args…]`.
+pub async fn launch(agent: &str, args: Vec<String>, project: Option<String>) -> Result<()> {
     check_provider(agent)?;
     require_terminal("launch")?;
     if agent == "codex" {
@@ -430,7 +432,7 @@ pub async fn launch(agent: &str, args: Vec<String>) -> Result<()> {
         crate::chat::codex::setup_on_launch();
     }
     let mut client = RuntimeClient::connect_or_start().await?;
-    let session = launch_session(&mut client, agent, args, terminal_size()).await?;
+    let session = launch_session(&mut client, agent, args, project, terminal_size()).await?;
     crate::tui::frontend::run_frontend(client, &session.id).await?;
     Ok(())
 }

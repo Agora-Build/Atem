@@ -1216,6 +1216,7 @@ impl Profile {
         let env = self.launch_env(mode)?;
         Ok((
             SpawnRequest {
+                project_id: None,
                 session_id: crate::session::SessionId::parse(&session_id)
                     .ok_or_else(|| anyhow!("invalid reserved session id"))?,
                 process_gen,
@@ -1249,6 +1250,9 @@ pub struct LaunchRecord {
     /// The workspace it launches in, as resolved when it was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
+    /// The project it names (`host_launch`'s `project_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Its mode, model and latest check (designs/agent-auth.md §3,
     /// `host_launch_report`); none in a record from before them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1337,7 +1341,15 @@ pub struct WorkRecord {
     /// native's `task`, a rollback task).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<AcceptedRoute>,
+    /// The repo key of its session's workspace, fixed at that session's
+    /// launch (`""`: none).
     pub project: String,
+    /// The project its session's launch named, by id (designs/projects.md
+    /// §4): with `project`, what the task's project is judged by at each
+    /// use, once the session is gone too. None for a result's delivery,
+    /// `local`'s, which no scope bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
     pub digest: String,
     pub task: WorkTask,
     pub status: WorkStatus,
@@ -3421,6 +3433,7 @@ mod tests {
     }
     fn launch() -> LaunchRecord {
         LaunchRecord {
+            project_id: None,
             principal: "member:phone".into(),
             profile_id: "backend".into(),
             profile_revision: 1,
@@ -3461,6 +3474,7 @@ mod tests {
                 profile_revision: 1,
             }),
             project: "local:home".into(),
+            named: None,
             digest: digest(b"task"),
             task: WorkTask {
                 attachments: vec![],

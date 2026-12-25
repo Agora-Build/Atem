@@ -126,6 +126,7 @@ impl RemoteLaunch {
             self.model.as_deref(),
         )?;
         request.workspace = Some(workspace);
+        request.project_id = self.named.clone();
         // Its status check and login may run in a private directory: a
         // relative credential location means the workspace's, as for the
         // agent.

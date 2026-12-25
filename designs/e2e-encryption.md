@@ -527,7 +527,9 @@ v1's `InstallGrant`, `CheckGrant`, `HeldKid` and `MigrationComplete`.
 `Crypt` seals and hashes only under the current kid while it may seal and
 opens only what `KeyStatus::may_open` allows, else refuses with why
 (`no key yet`, `missing key`, `waiting for state`, `key retired`) and the
-write queues. A pending item, or a key put while the agent is locked,
+write queues. `ProjectRepos` (a project's id and its `e1.` text) opens a
+project's repos document under the same rule and returns the plaintext
+([projects.md](projects.md) §3). A pending item, or a key put while the agent is locked,
 waits (at most 8, 24 h): the next unlock or committed head judges it again.
 **Retired kids stay retired** (PR A's re-review A-M1): besides the book,
 `cred/retired_kids.json` keeps the kids an applied `on` retired, per

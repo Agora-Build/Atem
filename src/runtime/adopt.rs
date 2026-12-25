@@ -194,6 +194,8 @@ pub struct SpawnRequest {
     /// The workspace `cwd` is (designs/agent-workspaces.md §5); none for a
     /// local launch outside every root.
     pub workspace: Option<SpawnWorkspace>,
+    /// The project the launch named (its id; designs/projects.md §4).
+    pub project_id: Option<String>,
     /// The repo's own agent configuration stays out (§5).
     pub no_repo_config: bool,
     /// The model it launches with (in `args` already) and the models its
