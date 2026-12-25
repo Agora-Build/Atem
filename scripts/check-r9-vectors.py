@@ -11218,7 +11218,7 @@ def workspace_request_ok(text):
     if op == "host_launch":
         required = base | {"request_id", "profile_id", "profile_revision", "expires_at", "workspace"}
         return (
-            required <= keys <= required | {"auth", "model"}
+            required <= keys <= required | {"auth", "model", "project_id"}
             and is_uuid(d["request_id"], 4)
             and isinstance(d["profile_id"], str) and re.fullmatch(OPAQUE_ID, d["profile_id"]) is not None
             and safe_int(d["profile_revision"], 1)
@@ -11226,6 +11226,7 @@ def workspace_request_ok(text):
             and workspace_spec_ok(d["workspace"])
             and ("auth" not in d or auth_mode_ok(d["auth"]))
             and ("model" not in d or model_name_ok(d["model"]))
+            and ("project_id" not in d or is_uuid(d["project_id"], 4))
         )
     if op == "workspace_list":
         return (
@@ -11848,6 +11849,69 @@ def check_host_work_agent_options(file, data, report):
                 f"{c['name']}: its result reads",
             )
             case.equal(agent_options_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
+
+
+# ------------------------------- host-work/requests-v1 (session projects)
+
+# The two contract texts of a refused `host_launch` (designs/projects.md §4),
+# each `forbidden`.
+NAME_A_PROJECT = "the workspace is in several projects; name one"
+NOT_IN_THAT_PROJECT = "the workspace isn't in that project"
+
+
+def check_host_work_launch_digests(file, data, report):
+    """host-work/requests-v1's `host_launch` cases with a `digest`: the
+    SHA-256 of the JCS of the request's data without v, op, id and
+    request_id (host-work-v1 §3), `project_id` in it when there is one."""
+    with report.case(file, "launch digests") as case:
+        launches = [c for c in data["cases"] if "digest" in c and c.get("message", {}).get("data", {}).get("op") == "host_launch"]
+        for c in launches:
+            asked = {k: v for k, v in c["message"]["data"].items() if k not in ("v", "op", "id", "request_id")}
+            case.check(c["valid"], f"{c['name']}: a valid launch")
+            case.equal(hashlib.sha256(jcs(asked).encode()).hexdigest(), c["digest"], f"{c['name']}: digest")
+        case.check(any("project_id" in c["message"]["data"] for c in launches), "a launch naming a project")
+        case.check(any("project_id" not in c["message"]["data"] for c in launches), "a launch naming none")
+        case.equal(len({c["digest"] for c in launches}), len(launches), "every digest another")
+
+
+def check_session_projects(file, data, report):
+    """host-work/requests-v1's `session_projects` (designs/projects.md §4):
+    each case's matches, project and launch verdict derived from the
+    projects and the documents, whose digests are computed here."""
+    with report.case(file, "session projects") as case:
+        group = data["session_projects"]
+        documents = {}
+        for text in group["documents"]:
+            document = json.loads(text, object_pairs_hook=_no_duplicates)
+            case.equal(sorted(document), ["project_id", "repos", "salt", "v"], "a document's fields")
+            case.equal(document["repos"], sorted(set(document["repos"])), "its repos sorted, each once")
+            documents[hashlib.sha256(text.encode()).hexdigest()] = document
+
+        def repos_of(project):
+            document = documents.get(project.get("repos_hash"))
+            return document["repos"] if document and document["project_id"] == project["id"] else []
+
+        seen = set()
+        for c in group["cases"]:
+            matches = [p["id"] for p in group["projects"] if c["host_id"] in p["hosts"] and c["repo_key"] in repos_of(p)]
+            named = c["named"]
+            if len(matches) == 1:
+                project = matches[0]
+            else:
+                project = named if named in matches else None
+            if named is not None and named not in matches:
+                launch = {"code": "forbidden", "detail": NOT_IN_THAT_PROJECT}
+            elif named is None and len(matches) > 1:
+                launch = {"code": "forbidden", "detail": NAME_A_PROJECT}
+            else:
+                launch = {"project_id": project}
+            case.equal(c["matches"], matches, f"{c['name']}: matches")
+            case.equal(c["project_id"], project, f"{c['name']}: the session's project")
+            case.equal(c["launch"], launch, f"{c['name']}: a launch")
+            seen.add(launch.get("detail", "refused by none"))
+        case.equal(seen, {NAME_A_PROJECT, NOT_IN_THAT_PROJECT, "refused by none"}, "both refusals and a launch")
+        case.check(any(p.get("repos_hash") and p["repos_hash"] not in documents for p in group["projects"]), "a document not held")
+        case.check(any("repos_hash" not in p for p in group["projects"]), "a project without repos")
 
 
 # ------------------------------------------------------ host-work/items-v1
@@ -12656,7 +12720,8 @@ def has_lone_surrogate(v):
 def descriptor_read(text):
     """A descriptor's text as a client reads it: None when it is refused (not
     strict JSON: a duplicate key, a lone surrogate or an unsafe integer
-    literal anywhere, checked first; a v1 field missing or broken), else its
+    literal anywhere, checked first; a v1 field missing or broken, or a
+    project_id that is no lowercase UUID v4, null included), else its
     optional fields as read, a value the reader doesn't know read as
     absent."""
     try:
@@ -12694,6 +12759,8 @@ def descriptor_read(text):
         and isinstance(d["capabilities"], list)
         and all(isinstance(c, str) for c in d["capabilities"])
     )
+    if "project_id" in d:
+        ok = ok and isinstance(d["project_id"], str) and re.fullmatch(UUID_V4, d["project_id"]) is not None
     if not ok:
         return None
     models = d.get("models")
@@ -12702,6 +12769,7 @@ def descriptor_read(text):
         "models": models if distinct_strings(models, model_name_ok) and len(models) <= MAX_MODELS else [],
         "sign_in": "needed" if d.get("sign_in") == "needed" else None,
         "last_message": last_message_read(d.get("last_message")),
+        "project_id": d.get("project_id"),
     }
 
 
@@ -12737,6 +12805,8 @@ def check_session_descriptors(file, data, report):
         case.check(any(c["set"]["last_message"] is None for c in absent), "null: absent")
         case.check(any("raw" in c and c["valid"] for c in cases), "a fraction at: absent")
         case.check(any(not c["valid"] for c in cases), "a broken v1 field refused")
+        case.check(any(c["valid"] and c["read"]["project_id"] for c in cases), "a project_id read")
+        case.check(any(not c["valid"] and "project_id" in c.get("set", {}) and c["set"]["project_id"] is None for c in cases), "a project_id null refused")
         for what in ("\\ud800", '"preview":"Run","preview"', "9007199254740992"):
             case.check(any(not c["valid"] and what in c.get("raw", "") for c in cases), f"strict JSON first: {what} refused")
 
@@ -13356,6 +13426,8 @@ def main(argv):
     check_host_work_workspaces(requests, requests_data, report)
     check_host_work_agent_options(requests, requests_data, report)
     check_host_work_gates(requests, requests_data, report)
+    check_host_work_launch_digests(requests, requests_data, report)
+    check_session_projects(requests, requests_data, report)
     items = "host-work/items-v1"
     check_items(items, load_strict(fixtures / f"{items}.json"), report)
     descriptors = "session/descriptors-v1"

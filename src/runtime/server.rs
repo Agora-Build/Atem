@@ -1307,6 +1307,7 @@ impl Server {
                 env,
                 rows,
                 cols,
+                project,
             } => {
                 let provider = match provider.as_str() {
                     "claude-code" => Some(Provider::Claude),
@@ -1358,6 +1359,7 @@ impl Server {
                 #[cfg(not(debug_assertions))]
                 let session_id = SessionId::new();
                 let mut request = SpawnRequest {
+                    project_id: None,
                     model: None,
                     models: Vec::new(),
                     session_id,
@@ -1373,6 +1375,8 @@ impl Server {
                     cred_rows: Default::default(),
                     profile_id: None,
                 };
+                // What its project is judged by (designs/projects.md §4).
+                let projects = self.bridge.as_ref().map(HostBridge::local_projects);
                 self.launching += 1;
                 let launcher = self.options.launcher.clone();
                 let (tx, wake) = (self.launches.clone(), self.wake.clone());
@@ -1413,17 +1417,36 @@ impl Server {
                                     cwd: cwd.clone(),
                                 })
                             });
-                            (local, held)
+                            let named = projects.unwrap_or_default().launch(
+                                || match &local.workspace {
+                                    Some(workspace) => workspace.project.clone(),
+                                    None => Some(crate::memory::project::project_key_for(&cwd)),
+                                },
+                                project.as_deref(),
+                            );
+                            (local, held, named)
                         })
                         .await;
-                        let held = joined.as_ref().is_ok_and(|(_, held)| *held);
+                        let held = joined.as_ref().is_ok_and(|(_, held, _)| *held);
+                        let named = match &joined {
+                            Ok((_, _, named)) => named.clone(),
+                            Err(_) => Ok(None),
+                        };
                         // A check that didn't end (it panicked) starts
                         // nothing: a clone's own configuration never loads
                         // for a check that failed.
                         let local = super::workspace_launch::local_launch_checked(
-                            joined.map(|(local, _)| local),
+                            joined.map(|(local, _, _)| local),
                         );
-                        let result = match local {
+                        let result = match (local, named) {
+                            (Ok(_), Err(refused)) => Err(anyhow::anyhow!("{refused}")),
+                            (Ok(local), Ok(named)) => {
+                                request.project_id = named;
+                                Ok(local)
+                            }
+                            (Err(error), _) => Err(error),
+                        };
+                        let result = match result {
                             Ok(_) if held => Err(anyhow::anyhow!("{}", lifecycle::BEING_DELETED)),
                             // Codex in a clone whose repo's configuration is
                             // off (owner decision 2026-12-12): refused.
@@ -1933,6 +1956,7 @@ impl Server {
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
+            projects: self.bridge.as_ref().and_then(HostBridge::projects_status),
             host_config: self
                 .bridge
                 .as_ref()
@@ -2313,6 +2337,7 @@ impl Server {
             let provider =
                 Provider::from_alias(&launch.profile.provider).expect("validated provider");
             let request = SpawnRequest {
+                project_id: launch.named.clone(),
                 model: None,
                 models: Vec::new(),
                 session_id: SessionId::parse(&launch.session_id).expect("reserved session id"),

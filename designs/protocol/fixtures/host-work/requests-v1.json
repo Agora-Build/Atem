@@ -3005,7 +3005,8 @@
             "path": "atem"
           }
         }
-      }
+      },
+      "digest": "410171da100ecb3181b51a55259c1e574be7571298a7223d3198ba0df331a821"
     },
     {
       "name": "approved_profile_launch_workspace_create",
@@ -8093,7 +8094,8 @@
           "auth": "oauth",
           "model": "claude-sonnet-4-5@20250929"
         }
-      }
+      },
+      "digest": "a3c13da4b5e01b4803deb5eb1f36d9fd4596c87ef9336c0c1e7fe018e7bf27b9"
     },
     {
       "name": "launch_model_128_bytes",
@@ -8492,6 +8494,246 @@
           },
           "model": [
             "opus"
+          ]
+        }
+      }
+    },
+    {
+      "name": "launch_naming_a_project",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        }
+      },
+      "digest": "a832624a81638ec5a16cfbcf7d3b97bce228daee062269b5bb00b0414e538cc9"
+    },
+    {
+      "name": "launch_naming_another_project",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        }
+      },
+      "digest": "0494f144c1481e23eeab3aa41e33c767e555db7f163da565ad34759d37e7c18e"
+    },
+    {
+      "name": "launch_naming_a_project_with_auth_and_model",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "id": "ws-aaaaaaaaaaaa"
+          },
+          "auth": "oauth",
+          "model": "claude-sonnet-4-5@20250929",
+          "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        }
+      },
+      "digest": "00831876af2f1a6c2133712361de7dd1bb697fa93c1cbe7f92a641c2923ac983"
+    },
+    {
+      "name": "launch_project_id_null",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": null
+        }
+      }
+    },
+    {
+      "name": "launch_project_id_empty",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": ""
+        }
+      }
+    },
+    {
+      "name": "launch_project_id_upper_case",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3"
+        }
+      }
+    },
+    {
+      "name": "launch_project_id_version_5",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": "005c9723-949b-57f6-bfb1-db9b896dcfed"
+        }
+      }
+    },
+    {
+      "name": "launch_project_id_an_address",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": "truck-genie"
+        }
+      }
+    },
+    {
+      "name": "launch_project_id_a_list",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "root": "~/Dev",
+            "path": "atem"
+          },
+          "project_id": [
+            "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
           ]
         }
       }
@@ -56333,5 +56575,296 @@
       "detail": "rollback task refused:forbidden",
       "rollback_refused": false
     }
-  ]
+  ],
+  "session_projects": {
+    "projects": [
+      {
+        "id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "name": "truck-genie",
+        "address": "truck-genie",
+        "hosts": [
+          "Genie-dc1649f-956631ec",
+          "Truck-a81c3e0-4f2b9d17"
+        ],
+        "messaging": false,
+        "repos_hash": "fdd50ce315fe51b4e6aa0fbdf21a2b11024594178574b495db059f093084d4ee"
+      },
+      {
+        "id": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15",
+        "name": "atem-core",
+        "address": "atem-core",
+        "hosts": [
+          "Genie-dc1649f-956631ec"
+        ],
+        "messaging": false,
+        "repos_hash": "723e0b0513bf57bcc17b2a39131e3e02d52587ba687f0c8fccd24a6bb54a26ac"
+      },
+      {
+        "id": "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34",
+        "name": "on-truck",
+        "address": "on-truck",
+        "hosts": [
+          "Truck-a81c3e0-4f2b9d17"
+        ],
+        "messaging": false,
+        "repos_hash": "fe6192befb3ad06835aa867fb3840cc11f228b6b3e81fa3ab55d3b23564c5be5"
+      },
+      {
+        "id": "c2d4e6f8-1a3b-4c5d-8e7f-90a1b2c3d4e5",
+        "name": "no-repos",
+        "address": "no-repos",
+        "hosts": [
+          "Genie-dc1649f-956631ec",
+          "Truck-a81c3e0-4f2b9d17"
+        ],
+        "messaging": false
+      },
+      {
+        "id": "7f6e5d4c-3b2a-4190-8f7e-6d5c4b3a2918",
+        "name": "not-held",
+        "address": "not-held",
+        "hosts": [
+          "Genie-dc1649f-956631ec"
+        ],
+        "messaging": false,
+        "repos_hash": "e319bff96e6098d27e083afb8e28ef651100a376a70d869af9770c1a78342eca"
+      },
+      {
+        "id": "e1f2a3b4-c5d6-4e7f-9a8b-7c6d5e4f3a2b",
+        "name": "borrowed",
+        "address": "borrowed",
+        "hosts": [
+          "Genie-dc1649f-956631ec"
+        ],
+        "messaging": false,
+        "repos_hash": "fdd50ce315fe51b4e6aa0fbdf21a2b11024594178574b495db059f093084d4ee"
+      }
+    ],
+    "documents": [
+      "{\"project_id\":\"3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3\",\"repos\":[\"github.com/agora-build/astation\",\"github.com/agora-build/atem\"],\"salt\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"v\":1}",
+      "{\"project_id\":\"9b1d6c04-52af-4e37-8d20-c7f3a86e4b15\",\"repos\":[\"github.com/agora-build/atem\"],\"salt\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"v\":1}",
+      "{\"project_id\":\"5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34\",\"repos\":[\"github.com/agora-build/atem\",\"github.com/agora-build/chisel\"],\"salt\":\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM\",\"v\":1}"
+    ],
+    "cases": [
+      {
+        "name": "no_repo_key",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": null,
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      },
+      {
+        "name": "no_repo_key_naming_one",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": null,
+        "named": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace isn't in that project"
+        }
+      },
+      {
+        "name": "a_folder_without_a_remote",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "local:atem",
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      },
+      {
+        "name": "a_repo_of_no_project",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/portal",
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      },
+      {
+        "name": "one_match",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/astation",
+        "named": null,
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        ],
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "launch": {
+          "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        }
+      },
+      {
+        "name": "one_match_named",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/astation",
+        "named": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        ],
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "launch": {
+          "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        }
+      },
+      {
+        "name": "one_match_naming_another",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/astation",
+        "named": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        ],
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace isn't in that project"
+        }
+      },
+      {
+        "name": "several_none_named",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/atem",
+        "named": null,
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        ],
+        "project_id": null,
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace is in several projects; name one"
+        }
+      },
+      {
+        "name": "several_the_first_named",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/atem",
+        "named": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        ],
+        "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "launch": {
+          "project_id": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
+        }
+      },
+      {
+        "name": "several_the_second_named",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/atem",
+        "named": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        ],
+        "project_id": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15",
+        "launch": {
+          "project_id": "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        }
+      },
+      {
+        "name": "several_naming_one_of_another_host",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/atem",
+        "named": "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        ],
+        "project_id": null,
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace isn't in that project"
+        }
+      },
+      {
+        "name": "several_naming_an_unknown_project",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/atem",
+        "named": "11111111-1111-4111-8111-111111111111",
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "9b1d6c04-52af-4e37-8d20-c7f3a86e4b15"
+        ],
+        "project_id": null,
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace isn't in that project"
+        }
+      },
+      {
+        "name": "another_host",
+        "host_id": "Truck-a81c3e0-4f2b9d17",
+        "repo_key": "github.com/agora-build/atem",
+        "named": null,
+        "matches": [
+          "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+          "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34"
+        ],
+        "project_id": null,
+        "launch": {
+          "code": "forbidden",
+          "detail": "the workspace is in several projects; name one"
+        }
+      },
+      {
+        "name": "only_the_hosts_projects",
+        "host_id": "Truck-a81c3e0-4f2b9d17",
+        "repo_key": "github.com/agora-build/chisel",
+        "named": null,
+        "matches": [
+          "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34"
+        ],
+        "project_id": "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34",
+        "launch": {
+          "project_id": "5a7e1f30-0c4d-4e6b-a1f2-8b9c0d1e2f34"
+        }
+      },
+      {
+        "name": "a_document_not_held",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/agora-build/chisel",
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      },
+      {
+        "name": "a_host_in_no_project",
+        "host_id": "Mac-0000000-aabbccdd",
+        "repo_key": "github.com/agora-build/atem",
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      },
+      {
+        "name": "a_repo_key_in_another_case",
+        "host_id": "Genie-dc1649f-956631ec",
+        "repo_key": "github.com/Agora-Build/astation",
+        "named": null,
+        "matches": [],
+        "project_id": null,
+        "launch": {
+          "project_id": null
+        }
+      }
+    ]
+  }
 }

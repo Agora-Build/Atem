@@ -74,6 +74,9 @@ pub enum ClientMsg {
         env: LaunchEnv,
         rows: u16,
         cols: u16,
+        /// The project it names, by address (`atem agent launch --project`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// → `attached` (a restore snapshot), then `output`
     Attach {
@@ -498,6 +501,11 @@ pub struct RuntimeStatus {
     /// host waits for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<String>,
+    /// The projects this host is in (`HostBridge::projects_status`,
+    /// designs/projects.md §3, §4): each by address, with its repos or why
+    /// it has none here; only while a list is pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<String>,
     /// `runtime.toml` as the runtime uses it (`HostBridge::
     /// host_config_status`): the folders in use and what its last read
     /// skipped; none before its first read.
@@ -930,6 +938,7 @@ mod tests {
                 env: LaunchEnv(vec![("PATH".into(), "/bin".into())]),
                 rows: 24,
                 cols: 80,
+                project: None,
             },
             ClientMsg::Attach {
                 session_id: "ses-abcdefghijkl".into(),
@@ -1136,6 +1145,7 @@ mod tests {
             env: LaunchEnv(env),
             rows: 24,
             cols: 80,
+            project: None,
         };
         let many = (0..513).map(|i| (format!("K{i}"), "v".into())).collect();
         assert!(decode_client(&encode_client(&launch(many))).is_err());
@@ -1150,6 +1160,7 @@ mod tests {
             env: LaunchEnv::default(),
             rows: 24,
             cols: 80,
+            project: None,
         };
         assert!(decode_client(&encode_client(&args)).is_err());
     }
@@ -1163,6 +1174,7 @@ mod tests {
             env: LaunchEnv(vec![("ANTHROPIC_API_KEY".into(), "sk-secret".into())]),
             rows: 24,
             cols: 80,
+            project: None,
         };
         let debug = format!("{message:?}");
         assert!(

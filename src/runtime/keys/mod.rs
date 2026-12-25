@@ -345,6 +345,11 @@ impl Keys {
         self.next_refresh = 0;
     }
 
+    /// Whether the cred agent was unlocked at the last read.
+    pub fn unlocked(&self) -> bool {
+        self.unreadable.is_none() && self.report.as_ref().is_some_and(|r| !r.status.locked)
+    }
+
     pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {
         Keys {
             carrier: carrier::Carrier::new(source),

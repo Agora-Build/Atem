@@ -22,6 +22,7 @@ pub mod key_proxy;
 pub mod keys;
 pub mod op_client;
 pub mod ops;
+pub mod project_documents;
 pub mod prompt_tags;
 pub mod protocol;
 pub mod refusal_log;

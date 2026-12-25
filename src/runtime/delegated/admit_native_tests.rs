@@ -612,7 +612,7 @@ fn an_a_target_session_that_ended_closes_the_task() {
             rig.bridge.work.native_admit_failures.is_empty(),
             "no failure"
         );
-        rig.bridge.repos.session(&sid, key);
+        rig.bridge.repos.session(&sid, key, None);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
         assert_eq!(
@@ -1884,7 +1884,7 @@ fn an_a_fault_in_the_rollback_check_waits_and_is_tried_again() {
         rig.bridge.clock.skip(61_000);
         an_admit(&mut rig);
         waits(&rig, &row, &rb, &[]);
-        rig.bridge.repos.session(&sid, key);
+        rig.bridge.repos.session(&sid, key, None);
         an_admit(&mut rig);
         assert_eq!(an_inbox_rows(&rig), 0);
         assert!(rollback_record(&rig, &rb).is_some());

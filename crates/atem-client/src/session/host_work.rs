@@ -125,6 +125,15 @@ pub fn rollback_refused(detail: &str) -> bool {
 pub fn rollback_refusal(why: &str) -> String {
     format!("{ROLLBACK_REFUSED_PREFIX}{why}")
 }
+/// The `detail` of a `host_launch` refused `forbidden` (contract text,
+/// designs/projects.md §4): several projects match the workspace and the
+/// launch names none.
+pub const NAME_A_PROJECT: &str = "the workspace is in several projects; name one";
+/// The `detail` of a `host_launch` refused `forbidden` (contract text,
+/// designs/projects.md §4): the project it names doesn't match the
+/// workspace.
+pub const NOT_IN_THAT_PROJECT: &str = "the workspace isn't in that project";
+
 /// `alert_list`: the host's alerts. Planned: no host advertises it yet.
 pub const ALERTS_FEATURE: &str = "host.alerts";
 /// Host senders (with `host_enc_key_get` and `host_enc_key_new`, which
@@ -411,7 +420,8 @@ pub enum Request {
     /// directory under a root, or one to create. `workspace` is required.
     /// `auth` and `model` (designs/agent-auth.md §3) are omitted when
     /// absent; a launch carrying either also needs `host.agent_options`
-    /// ([`launch_options_allowed`]).
+    /// ([`launch_options_allowed`]). `project_id` names the session's
+    /// project (designs/projects.md §4), omitted when absent.
     #[serde(rename = "host_launch")]
     Launch {
         v: u8,
@@ -426,6 +436,8 @@ pub enum Request {
         auth: Option<AuthMode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
     },
     /// Each launchable profile's modes and models (`host.agent_options`). A
     /// read under the `launch` op.
@@ -770,6 +782,22 @@ impl Request {
             && (!self.asks_interrupt_rollback() || interrupt_rollback_allowed(features))
     }
 
+    /// What a `host_launch` asks for, whatever message carries it: the hex
+    /// SHA-256 of `jcs` of its data without `v`, `op`, `id` and
+    /// `request_id`. A host answers a `request_id` it knows only for the
+    /// same digest. `None` for another request.
+    pub fn launch_digest(&self) -> Option<String> {
+        if !matches!(self, Self::Launch { .. }) {
+            return None;
+        }
+        let mut data = serde_json::to_value(self).ok()?;
+        let fields = data.as_object_mut()?;
+        for field in ["v", "op", "id", "request_id"] {
+            fields.remove(field);
+        }
+        crate::canonical::payload_digest(&data).ok()
+    }
+
     pub fn is_launch(&self) -> bool {
         matches!(
             self,
@@ -855,9 +883,11 @@ impl Request {
                     expires_at,
                     workspace,
                     model,
+                    project_id,
                     ..
                 } => {
                     is_uuid_v4(request_id)
+                        && project_id.as_deref().is_none_or(is_uuid_v4)
                         && is_opaque_id(profile_id)
                         && *profile_revision > 0
                         && *profile_revision <= MAX_SAFE_INTEGER
@@ -2089,6 +2119,10 @@ mod tests {
             ("launch_auth_null", false),
             ("launch_auth_native", false),
             ("launch_auth_default", false),
+            ("launch_naming_a_project", true),
+            ("launch_naming_a_project_with_auth_and_model", true),
+            ("launch_project_id_null", false),
+            ("launch_project_id_version_5", false),
             ("launch_model_null", false),
             ("launch_model_empty", false),
             ("launch_model_bad_character", false),
@@ -2134,11 +2168,12 @@ mod tests {
                 case["name"]
             );
             if let Some(expected) = case["digest"].as_str() {
-                let Request::Publish { message, .. } = Request::decode(raw.as_bytes()).unwrap()
-                else {
-                    panic!("message digest fixture")
+                let request = Request::decode(raw.as_bytes()).unwrap();
+                let digest = match &request {
+                    Request::Publish { message, .. } => message.digest(),
+                    _ => request.launch_digest().expect("a digest fixture"),
                 };
-                assert_eq!(message.digest(), expected, "{}", case["name"]);
+                assert_eq!(digest, expected, "{}", case["name"]);
             }
         }
     }
@@ -3191,6 +3226,7 @@ mod tests {
             },
             auth: None,
             model: None,
+            project_id: None,
         };
         let mut data = request.to_json()["data"].clone();
         assert_eq!(Request::from_data(&data), Ok(request));
@@ -5053,6 +5089,7 @@ mod tests {
             workspace,
             auth: None,
             model: None,
+            project_id: None,
         }
     }
 

@@ -834,8 +834,8 @@ fn the_macs_link_drops_and_the_phone_goes_on_over_the_relay() {
 }
 
 /// §R9.6 in the real runtime (designs/projects.md §7): a service whose
-/// scope names a project, one that holds this host, sees no session (a
-/// session belongs to no project), and its requests about the session are
+/// scope names a project, one that holds this host and no repo, sees no
+/// session (none belongs to it), and its requests about the session are
 /// `unknown_session`, while an unscoped service sees the session.
 #[test]
 fn a_project_scoped_bot_sees_no_session() {

@@ -37,7 +37,7 @@ use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
 use super::{Admission, DelegatedSender, SenderStanding};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord};
-use crate::runtime::session_project::recorded_project;
+use crate::runtime::session_project::Projects;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
 use crate::session_protocol::membership::ListState;
 use crate::session_protocol::wire::Target;
@@ -219,6 +219,11 @@ pub struct StartView {
     /// This host's id (a service scope's `hosts`; a host sender's
     /// receiving host, design II.2.3).
     pub host_id: String,
+    /// The repos documents held (`project_documents`) and the project each
+    /// session's launch named, by session: with the committed list, what a
+    /// session's project is judged by (designs/projects.md §4).
+    pub repos: Arc<atem_client::session_project::ProjectRepos>,
+    pub named: BTreeMap<String, String>,
     /// Host-work's applied device-list `seq` (design II.3.1) with the
     /// genesis of the list it counts in, as host senders' pass last wrote
     /// or read it (`host_senders_pass`): a host sender's task starts only
@@ -255,6 +260,8 @@ impl StartView {
             gates: Gates::default(),
             fetch: None,
             host_id: host_id.to_string(),
+            repos: Default::default(),
+            named: BTreeMap::new(),
             host_applied: None,
             now_d_ms: None,
             now_boot: None,
@@ -386,6 +393,7 @@ pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> R
         &authority,
         &task.target.session_id,
         &task.accepted.project,
+        view.named.get(&task.target.session_id).map(String::as_str),
     )?;
     if now_d_ms.is_some_and(|d| d >= task.deadline) {
         return Err(Event::Expired);
@@ -530,14 +538,21 @@ fn in_effect<'v>(view: &'v StartView, adm: &Admission) -> Result<InEffect<'v>, E
 /// Condition 3's scope: whether `authority` covers `session` on this
 /// host, a session whose recorded repo key is `repo_key` (the task's
 /// record's, or the launch's workspace's; `""` for none), by the project
-/// such a session belongs to (designs/projects.md §4, §7): else `Narrowed`.
+/// such a session belongs to, its launch having named `named`
+/// (designs/projects.md §4, §7): else `Narrowed`.
 fn in_scope(
     view: &StartView,
     authority: &Authority,
     session: &str,
     repo_key: &str,
+    named: Option<&str>,
 ) -> Result<(), Event> {
-    let project = recorded_project(repo_key);
+    let project = Projects {
+        list: view.list.as_ref().map(|list| &*list.membership),
+        repos: &view.repos,
+        host_id: &view.host_id,
+    }
+    .of(repo_key, named);
     match authority.session_in_scope(&view.host_id, session, project.as_deref()) {
         true => Ok(()),
         false => Err(Event::Narrowed),
@@ -635,6 +650,8 @@ pub struct StartLaunch {
     pub profile: Profile,
     /// Where it runs (designs/agent-workspaces.md §5).
     pub workspace: crate::runtime::workspace_launch::ResolvedWorkspace,
+    /// The project it names (`host_launch`'s `project_id`).
+    pub named: Option<String>,
     /// `expires_at`, compared with the delegated clock.
     pub expires_at: u64,
 }
@@ -682,7 +699,7 @@ fn launch_event(view: &StartView, launch: &StartLaunch, now_d_ms: u64) -> Result
     // None when the launch couldn't read it (ruling R10): a `projects`
     // scope never holds it. A launch names no session.
     let repo_key = launch.workspace.project.as_deref().unwrap_or_default();
-    in_scope(view, &authority, "", repo_key)?;
+    in_scope(view, &authority, "", repo_key, launch.named.as_deref())?;
     if now_d_ms >= launch.expires_at {
         return Err(Event::Expired);
     }

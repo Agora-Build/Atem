@@ -11,6 +11,7 @@ pub mod delegated;
 pub mod host_clock;
 pub mod phone;
 pub mod profile;
+pub mod project_repos;
 pub mod r9;
 pub mod r9log;
 pub mod sender;

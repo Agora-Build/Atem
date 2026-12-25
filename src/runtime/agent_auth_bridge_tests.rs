@@ -138,6 +138,7 @@ fn aa_launch_req(
     model: Option<&str>,
 ) -> hw::Request {
     hw::Request::Launch {
+        project_id: None,
         v: 1,
         id: aa_id(),
         host: rig.bridge.work_host(),

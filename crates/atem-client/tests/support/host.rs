@@ -333,6 +333,7 @@ impl HostCore {
             models: vec![],
             sign_in: None,
             last_message: None,
+            project_id: None,
         }
     }
 

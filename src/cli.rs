@@ -243,6 +243,10 @@ pub enum AgentCommands {
     /// Start the original interactive CLI as a runtime session and open it
     /// here; detaching (prefix, then h) leaves it running
     Launch {
+        /// The project the session belongs to, by address (org/Project),
+        /// when its workspace is in several; before the agent type
+        #[arg(long, value_name = "ADDRESS")]
+        project: Option<String>,
         /// Agent type to launch (claude, claude-code or codex)
         #[arg(default_value = "claude-code")]
         agent_type: String,
@@ -1104,9 +1108,10 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         Commands::Task { command } => crate::runtime::commands::task(command).await,
         Commands::Agent { agent_command } => match agent_command {
             AgentCommands::Launch {
+                project,
                 agent_type,
                 agent_args,
-            } => crate::runtime::commands::launch(&agent_type, agent_args).await,
+            } => crate::runtime::commands::launch(&agent_type, agent_args, project).await,
             AgentCommands::Attach { session_id } => {
                 crate::runtime::commands::attach(&session_id).await
             }
@@ -1855,6 +1860,7 @@ mod tests {
             agent_command: AgentCommands::Launch {
                 agent_type,
                 agent_args,
+                ..
             },
         }) = cli.command
         else {
@@ -1920,6 +1926,7 @@ mod tests {
                 agent_command: AgentCommands::Launch {
                     agent_type,
                     agent_args,
+                    ..
                 },
             }) = cli.command
             else {
@@ -1928,6 +1935,30 @@ mod tests {
             assert_eq!(agent_type, "codex");
             assert_eq!(agent_args, ["--profile", "oss"]);
         }
+    }
+
+    /// `--project` is Atem's before the agent type; after it, the agent's.
+    #[test]
+    fn cli_agent_launch_takes_a_project_before_the_agent_type() {
+        let launch = |args: &[&str]| {
+            let args = ["atem", "agent", "launch"].iter().chain(args);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Agent {
+                    agent_command: AgentCommands::Launch { project, agent_type, agent_args },
+                }) => (project, agent_type, agent_args),
+                _ => panic!("expected agent launch"),
+            }
+        };
+        let web = Some("acme/Web".to_string());
+        assert_eq!(launch(&["--project", "acme/Web"]), (web.clone(), "claude-code".into(), vec![]));
+        assert_eq!(
+            launch(&["--project", "acme/Web", "codex", "--profile", "oss"]),
+            (web, "codex".into(), vec!["--profile".into(), "oss".into()])
+        );
+        assert_eq!(
+            launch(&["codex", "--", "--project", "x"]),
+            (None, "codex".into(), vec!["--project".into(), "x".into()])
+        );
     }
 
     #[test]
@@ -1947,6 +1978,7 @@ mod tests {
             agent_command: AgentCommands::Launch {
                 agent_type,
                 agent_args,
+                ..
             },
         }) = cli.command
         else {

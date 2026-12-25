@@ -2455,10 +2455,11 @@ fn a_project_scoped_bot_sees_only_the_sessions_of_its_projects() {
 /// another is sent one `sessions` snapshot, unsolicited (no `re`), at its
 /// next `seq`, listing what it sees now, the gained one included with no
 /// change of its own (agreed with Astation, #120 7689564172); the phone,
-/// which sees every session, is sent nothing. A change that only brings a
-/// session into its scope sends that session's descriptor; one that
-/// changes nothing it sees sends nothing. Its registry client takes each
-/// in sequence and never wants a list.
+/// which sees every session, is sent each one's descriptor. A change that
+/// only brings a session into its scope, or moves it to another of its
+/// projects, sends that session's descriptor; one of a session it doesn't
+/// see sends nothing. Its registry client takes each in sequence and never
+/// wants a list.
 #[test]
 fn a_scope_change_of_several_sessions_sends_one_snapshot() {
     let (h1, h2, h3) = (
@@ -2523,6 +2524,15 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         vec![SID.to_string(), SID_B.to_string()]
     );
     let seq = rig.attached("ch-proj").registry().seq().unwrap();
+    let phone_seq = rig.attached("ch-phone").registry().seq().unwrap();
+    let changed = |sid: &str, seq: u64| {
+        (
+            "session_changed",
+            None::<String>,
+            seq,
+            vec![sid.to_string()],
+        )
+    };
 
     // `SID` leaves its scope (a project it doesn't name) as `SID_B` comes in:
     // one snapshot, listing `SID_B`.
@@ -2531,7 +2541,10 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         sent(&mut rig, "ch-proj"),
         vec![("sessions", None, seq + 1, vec![SID_B.to_string()])]
     );
-    assert_eq!(sent(&mut rig, "ch-phone"), vec![]);
+    assert_eq!(
+        sent(&mut rig, "ch-phone"),
+        vec![changed(SID, phone_seq + 1), changed(SID_B, phone_seq + 2)]
+    );
 
     // `SID` only comes back: its descriptor.
     rescope(&mut rig, vec![(SID, &h1)]);
@@ -2539,10 +2552,16 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
         sent(&mut rig, "ch-proj"),
         vec![("session_changed", None, seq + 2, vec![SID.to_string()])]
     );
-    // `SID_B` stays in scope by another of its projects: nothing.
+    // `SID_B` stays in scope by another of its projects: its descriptor.
+    rescope(&mut rig, vec![(SID_B, &h1)]);
+    assert_eq!(sent(&mut rig, "ch-proj"), vec![changed(SID_B, seq + 3)]);
+    assert_eq!(
+        sent(&mut rig, "ch-phone"),
+        vec![changed(SID, phone_seq + 3), changed(SID_B, phone_seq + 4)]
+    );
+    // The same again: nothing.
     rescope(&mut rig, vec![(SID_B, &h1)]);
     assert_eq!(sent(&mut rig, "ch-proj"), vec![]);
-    assert_eq!(sent(&mut rig, "ch-phone"), vec![]);
 
     let registry = rig.attached("ch-proj").registry();
     assert_eq!(
@@ -2551,7 +2570,7 @@ fn a_scope_change_of_several_sessions_sends_one_snapshot() {
             registry.seq(),
             registry.lists_requested()
         ),
-        (vec![SID.to_string(), SID_B.to_string()], Some(seq + 2), 0)
+        (vec![SID.to_string(), SID_B.to_string()], Some(seq + 3), 0)
     );
 }
 
@@ -2724,7 +2743,10 @@ fn a_session_back_in_sight_brings_back_its_pending_approvals() {
 ///   sent one unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 ///   which leaves `SID` out: its registry client takes it with no list
 ///   wanted, and its next change applies (agreed with Astation, #120
-///   7689564172). The phone, which sees every session, is sent nothing.
+///   7689564172). The phone, which sees every session, is sent `SID`'s
+///   descriptor, without a `project_id`.
+/// - `SID_B` moves to the scope's other project: the bot still sees it, and
+///   is sent its descriptor with the new `project_id`.
 /// - `SID_B`'s removal reaches it at its next `seq`, before the runtime
 ///   forgets the session's project.
 #[test]
@@ -2826,7 +2848,8 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
 
     // `SID` leaves its project, so the scope. The bot is sent one
     // snapshot, unsolicited, at its next `seq`, without `SID`; `SID_B`,
-    // still in scope, gets no change of its own, and the phone nothing.
+    // still in scope, gets no change of its own, and the phone is told
+    // `SID`'s descriptor.
     rig.pump();
     rig.events("ch-phone");
     let lists = rig.attached("ch-proj").registry().lists_requested();
@@ -2860,8 +2883,22 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     assert_eq!(registry.seq(), Some(s1 + 2));
     assert_eq!(registry.lists_requested(), lists, "no gap: no list wanted");
     rig.pump();
-    let phone: Vec<CEvent> = rig.events("ch-phone");
-    assert!(phone.is_empty(), "{phone:?}");
+    let projects_told = |events: Vec<CEvent>| -> Vec<(String, Option<String>)> {
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                CEvent::Session(m) => match m.op {
+                    R8Op::SessionChanged { descriptor, .. } => {
+                        Some((descriptor.session_id, descriptor.project_id))
+                    }
+                    other => panic!("{other:?}"),
+                },
+                _ => None,
+            })
+            .collect()
+    };
+    let phone = projects_told(rig.events("ch-phone"));
+    assert_eq!(phone, vec![(SID.to_string(), None)]);
     activity(&mut rig, SID_B, r8::Activity::Working);
     assert_eq!(changes(&mut rig), vec![(SID_B.to_string(), s1 + 3)]);
     let registry = rig.attached("ch-proj").registry();
@@ -2873,6 +2910,13 @@ fn a_projects_scope_spends_no_seq_out_of_scope_and_a_session_it_loses_leaves_its
     // A list of its own still works.
     let (s2, listed) = snapshot(&mut rig);
     assert_eq!((s2, listed), (s1 + 4, vec![SID_B.to_string()]));
+
+    // `SID_B` in the scope's other project: its descriptor says so.
+    rescope(&mut rig, SID_B, Some(&mine));
+    rig.pump();
+    let told = projects_told(rig.events("ch-proj"));
+    assert_eq!(told, vec![(SID_B.to_string(), Some(mine.clone()))]);
+    let s2 = s2 + 1;
 
     // `SID_B` removed: at the bot's next `seq`, then its project forgotten.
     let fx = rig.rt.host.remove_session(SID_B);

@@ -253,6 +253,17 @@ impl TestLog {
     /// whose address and name are `address`, its id [`project_id`] of it,
     /// with `hosts` and `messaging`, no repos. Its id.
     pub fn set_project(&mut self, address: &str, hosts: &[&str], messaging: bool) -> String {
+        self.set_project_repos(address, hosts, messaging, None)
+    }
+
+    /// [`TestLog::set_project`] naming the repos document `repos_hash`.
+    pub fn set_project_repos(
+        &mut self,
+        address: &str,
+        hosts: &[&str],
+        messaging: bool,
+        repos_hash: Option<atem_client::encoding::Hash32>,
+    ) -> String {
         let id = project_id(address);
         let project = atem_client::membership::Project {
             id: id.clone(),
@@ -260,7 +271,7 @@ impl TestLog {
             address: address.to_owned(),
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             messaging,
-            repos_hash: None,
+            repos_hash,
         };
         self.append(
             MAC,

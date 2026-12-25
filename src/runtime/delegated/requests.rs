@@ -159,7 +159,7 @@ impl HostBridge {
         let session = r.task.target.session_id.as_str();
         // The project its session belongs to, by the repo key its record
         // keeps (which outlives the session).
-        let project = crate::runtime::session_project::recorded_project(&r.project);
+        let project = self.task_project(session, &r.project);
         rule(
             &authority.name(),
             authority.key.as_bytes(),

@@ -641,6 +641,7 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
         (
             "host_launch",
             hw::Request::Launch {
+                project_id: None,
                 v: 1,
                 id: id(),
                 host: host.clone(),

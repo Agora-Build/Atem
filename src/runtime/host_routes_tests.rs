@@ -800,7 +800,7 @@ fn host_routes_lists_direct_with_every_live_session_in_scope() {
             enqueue(&mut rig, &c.phone, "direct", 1),
             Err("forbidden".into())
         );
-        rig.bridge.repos.session(&sid, key);
+        rig.bridge.repos.session(&sid, key, None);
         assert_eq!(direct(&mut rig, named), ours);
     });
 }

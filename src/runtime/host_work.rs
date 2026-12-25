@@ -1268,6 +1268,7 @@ impl Profile {
         let env = self.launch_env(mode)?;
         Ok((
             SpawnRequest {
+                project_id: None,
                 session_id: crate::session::SessionId::parse(&session_id)
                     .ok_or_else(|| anyhow!("invalid reserved session id"))?,
                 process_gen,
@@ -1301,6 +1302,9 @@ pub struct LaunchRecord {
     /// The workspace it launches in, as resolved when it was reserved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<super::workspace_launch::LaunchedWorkspace>,
+    /// The project it names (`host_launch`'s `project_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// Its mode, model and latest check (designs/agent-auth.md §3,
     /// `host_launch_report`); none in a record from before them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3529,6 +3533,7 @@ mod tests {
     }
     fn launch() -> LaunchRecord {
         LaunchRecord {
+            project_id: None,
             principal: "member:phone".into(),
             profile_id: "backend".into(),
             profile_revision: 1,

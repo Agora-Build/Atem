@@ -126,7 +126,9 @@
 //! - [`field_seal`]: the `e1.` field seal, the one definition the host's
 //!   cred agent and the apps use;
 //! - [`project_repos`]: a project's repos document (designs/projects.md
-//!   §3), its `repos_hash`, seal and a host's acceptance.
+//!   §3), its `repos_hash`, seal and a host's acceptance;
+//! - [`session_project`]: which project a session belongs to (§4), from the
+//!   list's projects and the accepted documents.
 //!
 //! Delegated host work:
 //!
@@ -174,6 +176,7 @@ pub mod push;
 pub mod repo;
 pub mod restore;
 pub mod session;
+pub mod session_project;
 pub mod signed;
 #[cfg(feature = "software-keys")]
 pub mod software;
