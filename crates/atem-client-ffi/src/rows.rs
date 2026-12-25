@@ -20,7 +20,8 @@
 //! The `Vec` a key arrives in and every plain argument are wiped before the
 //! call returns; an opened text is the app's to wipe. Every refusal is
 //! `AtemError::Field{code, detail}`: the field seal's own codes
-//! ([`crate::field_seal`]), or `bad_row` for a row that is malformed.
+//! ([`crate::field_seal`]), `bad_row` for a row that is malformed, or a
+//! reseal's `key_conflict`: a kid given twice with different keys.
 use std::collections::HashMap;
 
 use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
@@ -31,6 +32,7 @@ use zeroize::Zeroizing;
 
 use crate::error::{AtemError, Result};
 use crate::field_seal::account_key;
+use crate::types::AccountKey;
 
 impl From<RowRefusal> for AtemError {
     fn from(refused: RowRefusal) -> Self {
@@ -400,55 +402,59 @@ impl From<Resealed> for ResealedRowData {
     }
 }
 
-/// The two account keys of a reseal, each with its kid.
-struct KeyChange {
-    old_kid: String,
-    old: Zeroizing<[u8; 32]>,
-    kid: String,
-    key: Zeroizing<[u8; 32]>,
-}
+/// The account keys an app holds. Each stays in the `Vec` it came in, which is
+/// wiped when this is dropped.
+struct HeldKeys(Vec<(String, Zeroizing<Vec<u8>>)>);
 
-impl KeyChange {
-    fn read(
-        old_kid: String,
-        old_account_key: Vec<u8>,
-        kid: String,
-        account_key: Vec<u8>,
-    ) -> Result<Self> {
-        // Both are taken, and so wiped, before either is refused.
-        let old = self::account_key(old_account_key);
-        let key = self::account_key(account_key);
-        Ok(KeyChange {
-            old_kid,
-            old: old?,
-            kid,
-            key: key?,
-        })
+impl HeldKeys {
+    fn read(keys: Vec<AccountKey>) -> Result<Self> {
+        // All are taken, and so wiped, before one is refused.
+        let keys = keys.into_iter().map(|key| (key.kid, Zeroizing::new(key.k)));
+        let held = HeldKeys(keys.collect());
+        if held.0.iter().any(|(_, key)| key.len() != 32) {
+            return Err(refused("bad_key", "an account key is 32 bytes"));
+        }
+        for (kid, key) in &held.0 {
+            if held.key_of(kid).is_some_and(|first| first[..] != key[..]) {
+                return Err(refused("key_conflict", "one kid names two account keys"));
+            }
+        }
+        Ok(held)
     }
 
     fn key_of(&self, kid: &str) -> Option<&[u8; 32]> {
-        if kid == self.kid {
-            return Some(&self.key);
-        }
-        (kid == self.old_kid).then_some(&*self.old)
+        let (_, key) = self.0.iter().find(|(held, _)| held == kid)?;
+        key.as_slice().try_into().ok()
+    }
+
+    /// The key to seal under.
+    fn new_key(&self, kid: &str) -> Result<&[u8; 32]> {
+        let none = || refused("unavailable_kid", "`kid` names none of the account keys");
+        self.key_of(kid).ok_or_else(none)
     }
 }
 
-/// Seals the stored fact `row` again: from the account key `old_kid` names to
-/// the one `kid` names. `body` is an op of `POST /api/memory/batch`
-/// (`{"ops": […]}`). `repo_keys` are the names of the directory of repo names
-/// (`repo_directory_read` under each of the two keys).
+fn refused(code: &str, detail: &str) -> AtemError {
+    AtemError::Field {
+        code: code.into(),
+        detail: detail.into(),
+    }
+}
+
+/// Seals the stored fact `row` again under the account key `kid` names, one of
+/// `keys`: every account key the app holds. `body` is an op of
+/// `POST /api/memory/batch` (`{"ops": […]}`). `repo_keys` are the names of the
+/// directory of repo names (`repo_directory_read` under each of `keys`).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn fact_reseal(
-    old_kid: String,
-    old_account_key: Vec<u8>,
+    keys: Vec<AccountKey>,
     kid: String,
-    account_key: Vec<u8>,
     repo_keys: Vec<String>,
     row: StoredFactData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let keys = HeldKeys::read(keys)?;
+    let key = keys.new_key(&kid)?;
     let row = FactRow {
         id: &row.id,
         scope: &row.scope.read()?,
@@ -456,22 +462,21 @@ pub fn fact_reseal(
         content_hash: &row.content_hash,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::fact(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
+    Ok(reseal::fact(key_of, &kid, key, &repo_keys, &row)?.into())
 }
 
 /// Seals the stored skill version `row` again, as `fact_reseal`. `body` is an
 /// op of `POST /api/skills/batch`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn skill_reseal(
-    old_kid: String,
-    old_account_key: Vec<u8>,
+    keys: Vec<AccountKey>,
     kid: String,
-    account_key: Vec<u8>,
     repo_keys: Vec<String>,
     row: StoredSkillData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let keys = HeldKeys::read(keys)?;
+    let key = keys.new_key(&kid)?;
     let row = SkillRow {
         scope: &row.scope.read()?,
         name: &row.name,
@@ -480,7 +485,7 @@ pub fn skill_reseal(
         content_hash: &row.content_hash,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::skill(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
+    Ok(reseal::skill(key_of, &kid, key, &repo_keys, &row)?.into())
 }
 
 /// Seals the stored vault `row` again, as `fact_reseal`: its summary, and
@@ -489,15 +494,14 @@ pub fn skill_reseal(
 /// names is a vault as any other.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn vault_reseal(
-    old_kid: String,
-    old_account_key: Vec<u8>,
+    keys: Vec<AccountKey>,
     kid: String,
-    account_key: Vec<u8>,
     repo_keys: Vec<String>,
     row: StoredVaultData,
 ) -> Result<ResealedRowData> {
     let repo_keys = Zeroizing::new(repo_keys);
-    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let keys = HeldKeys::read(keys)?;
+    let key = keys.new_key(&kid)?;
     let entries: Vec<EntryRow> = row
         .entries
         .iter()
@@ -514,5 +518,5 @@ pub fn vault_reseal(
         entries: &entries,
     };
     let key_of = |kid: &str| keys.key_of(kid);
-    Ok(reseal::vault(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
+    Ok(reseal::vault(key_of, &kid, key, &repo_keys, &row)?.into())
 }

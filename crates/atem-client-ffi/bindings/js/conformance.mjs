@@ -5170,13 +5170,14 @@ check("rows: a vault and the directory of repo names", () => {
   for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });
 check("rows: a stored row, sealed again under a new account key", () => {
-  const { old_kid: oldKid, repo_keys: repoKeys } = rw.reseal;
+  const { kids, repo_keys: repoKeys } = rw.reseal;
+  const held = kids.map((kid) => ({ kid, k: rwK(kid) }));
   const reseal = {
-    facts: (keys, { content_hash: contentHash, ...row }) => m.factReseal(...keys, repoKeys, { ...row, contentHash }),
+    facts: (keys, { content_hash: contentHash, ...row }) => m.factReseal(keys, rwKid, repoKeys, { ...row, contentHash }),
     skills: (keys, { content_hash: contentHash, skill: name, ...row }) =>
-      m.skillReseal(...keys, repoKeys, { ...row, name, contentHash }),
+      m.skillReseal(keys, rwKid, repoKeys, { ...row, name, contentHash }),
     vaults: (keys, { entries, ...row }) =>
-      m.vaultReseal(...keys, repoKeys, { ...row, entries: entries.map(({ entry_no: entryNo, ...e }) => ({ entryNo, ...e })) }),
+      m.vaultReseal(keys, rwKid, repoKeys, { ...row, entries: entries.map(({ entry_no: entryNo, ...e }) => ({ entryNo, ...e })) }),
   };
   // A body's sealed texts, opened, in place of them.
   const opened = {
@@ -5194,7 +5195,7 @@ check("rows: a stored row, sealed again under a new account key", () => {
   };
   for (const kind of ["facts", "skills", "vaults"]) {
     for (const c of rw.reseal[kind]) {
-      const run = () => reseal[kind]([oldKid, rwK(oldKid), rwKid, rwK()], c.row);
+      const run = () => reseal[kind](held, c.row);
       if (c.gives === "refused") {
         rowRefused(run, c.code, c.name);
         continue;
@@ -5203,8 +5204,13 @@ check("rows: a stored row, sealed again under a new account key", () => {
       eq(got.type, c.gives, c.name);
       if (c.body) same(opened[kind](c.row, JSON.parse(got.body)), opened[kind](c.row, c.body), c.name);
     }
-    const short = [oldKid, new Uint8Array(31), rwKid, rwK()];
-    rowRefused(() => reseal[kind](short, rw.reseal[kind][0].row), "bad_key", kind);
+    for (const [keys, code] of [
+      [[...held, { kid: "0123abcd", k: new Uint8Array(31) }], "bad_key"],
+      [[...held, { kid: kids[0], k: new Uint8Array(32) }], "key_conflict"],
+      [held.filter(({ kid }) => kid !== rwKid), "unavailable_kid"],
+    ]) {
+      rowRefused(() => reseal[kind](keys, rw.reseal[kind][0].row), code, kind);
+    }
   }
 });
 

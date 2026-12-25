@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use atem_client_ffi::AtemError;
 use atem_client_ffi::field_seal::field_open;
 use atem_client_ffi::rows::*;
+use atem_client_ffi::types::AccountKey;
 use serde_json::{Value, json};
 
 fn file() -> Value {
@@ -277,11 +278,12 @@ fn stored_rows_are_sealed_again_under_a_new_key() {
     let file = file();
     let current = Key::of(&file);
     let cases = &file["reseal"];
-    let old_kid = s(&cases["old_kid"]);
-    let old_key = k(&file, &old_kid);
+    let account_key = |kid: &str, k: Vec<u8>| AccountKey { kid: kid.into(), k };
+    let kids = list(&cases["kids"]).iter().map(s);
+    let held: Vec<AccountKey> = kids.map(|kid| account_key(&kid, k(&file, &kid))).collect();
     let repo_keys: Vec<String> = list(&cases["repo_keys"]).iter().map(s).collect();
-    let reseal = |kind: &str, row: &Value, old_key: Vec<u8>, key: Vec<u8>| {
-        let (old_kid, kid, repo_keys) = (old_kid.clone(), current.kid.clone(), repo_keys.clone());
+    let reseal = |kind: &str, row: &Value, keys: Vec<AccountKey>| {
+        let (kid, repo_keys) = (current.kid.clone(), repo_keys.clone());
         let scope = scope(&row["scope"]);
         match kind {
             "facts" => {
@@ -291,7 +293,7 @@ fn stored_rows_are_sealed_again_under_a_new_key() {
                     content: s(&row["content"]),
                     content_hash: s(&row["content_hash"]),
                 };
-                fact_reseal(old_kid, old_key, kid, key, repo_keys, row)
+                fact_reseal(keys, kid, repo_keys, row)
             }
             "skills" => {
                 let row = StoredSkillData {
@@ -301,7 +303,7 @@ fn stored_rows_are_sealed_again_under_a_new_key() {
                     files: sealed_files(&row["files"]),
                     content_hash: s(&row["content_hash"]),
                 };
-                skill_reseal(old_kid, old_key, kid, key, repo_keys, row)
+                skill_reseal(keys, kid, repo_keys, row)
             }
             _ => {
                 let number = |v: &Value| v.as_u64().unwrap() as u32;
@@ -318,14 +320,14 @@ fn stored_rows_are_sealed_again_under_a_new_key() {
                         })
                         .collect(),
                 };
-                vault_reseal(old_kid, old_key, kid, key, repo_keys, row)
+                vault_reseal(keys, kid, repo_keys, row)
             }
         }
     };
     for kind in ["facts", "skills", "vaults"] {
         for c in list(&cases[kind]) {
             let (row, name) = (&c["row"], &c["name"]);
-            let got = reseal(kind, row, old_key.clone(), current.key.clone());
+            let got = reseal(kind, row, held.clone());
             match &*s(&c["gives"]) {
                 "refused" => assert_refused(got, &s(&c["code"]), name),
                 "unchanged" => assert_eq!(got.unwrap(), ResealedRowData::Unchanged, "{name}"),
@@ -344,11 +346,18 @@ fn stored_rows_are_sealed_again_under_a_new_key() {
             }
         }
         let row = &list(&cases[kind])[0]["row"];
-        for (old_key, key) in [
-            (vec![7; 31], current.key.clone()),
-            (old_key.clone(), vec![7; 33]),
+        let and = |key: AccountKey| [held.clone(), vec![key]].concat();
+        let (older, new) = (&held[0], &held[2]);
+        assert!(reseal(kind, row, and(older.clone())).is_ok(), "{kind}");
+        for (keys, code) in [
+            (and(account_key("0123abcd", vec![7; 31])), "bad_key"),
+            (and(account_key("0123abcd", vec![7; 33])), "bad_key"),
+            (and(account_key(&older.kid, vec![7; 32])), "key_conflict"),
+            (and(account_key(&new.kid, vec![7; 32])), "key_conflict"),
+            (held[..2].to_vec(), "unavailable_kid"),
+            (vec![], "unavailable_kid"),
         ] {
-            assert_refused(reseal(kind, row, old_key, key), "bad_key", &kind.into());
+            assert_refused(reseal(kind, row, keys), code, &kind.into());
         }
     }
 }

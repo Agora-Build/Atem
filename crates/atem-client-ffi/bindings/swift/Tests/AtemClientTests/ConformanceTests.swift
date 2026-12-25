@@ -7058,24 +7058,24 @@ final class ConformanceTests: XCTestCase {
         }
         check("rows: a stored row, sealed again under a new account key") {
             let cases = o(rw["reseal"])
-            let oldKid = s(cases["old_kid"])
+            let held = a(cases["kids"]).map { AccountKey(kid: s($0), k: rwK(s($0))) }
             let repoKeys = a(cases["repo_keys"]).map { s($0) }
-            func reseal(_ kind: String, _ row: [String: Any], _ oldKey: Data) throws -> ResealedRowData {
+            func reseal(_ kind: String, _ row: [String: Any], _ keys: [AccountKey]) throws -> ResealedRowData {
                 let scope = rowScope(row["scope"])
                 switch kind {
                 case "facts":
                     let fact = StoredFactData(id: s(row["id"]), scope: scope, content: s(row["content"]), contentHash: s(row["content_hash"]))
-                    return try factReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: fact)
+                    return try factReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: fact)
                 case "skills":
                     let files = row["files"] as! [String: String]
                     let skill = StoredSkillData(scope: scope, name: s(row["skill"]), version: u(row["version"]), files: files, contentHash: s(row["content_hash"]))
-                    return try skillReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: skill)
+                    return try skillReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: skill)
                 default:
                     let entries = a(row["entries"]).map(o).map {
                         StoredVaultEntryData(entryNo: UInt32(u($0["entry_no"])), version: UInt32(u($0["version"])), content: s($0["content"]))
                     }
                     let vault = StoredVaultData(id: s(row["id"]), scope: scope, summary: s(row["summary"]), entries: entries)
-                    return try vaultReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: vault)
+                    return try vaultReseal(keys: keys, kid: rwKid, repoKeys: repoKeys, row: vault)
                 }
             }
             // A body with its sealed texts opened in place of them.
@@ -7105,10 +7105,10 @@ final class ConformanceTests: XCTestCase {
                 for c in list {
                     let (row, name, gives) = (o(c["row"]), s(c["name"]), s(c["gives"]))
                     if gives == "refused" {
-                        try eq(try fieldCode { _ = try reseal(kind, row, rwK(oldKid)) }, s(c["code"]), name)
+                        try eq(try fieldCode { _ = try reseal(kind, row, held) }, s(c["code"]), name)
                         continue
                     }
-                    switch try reseal(kind, row, rwK(oldKid)) {
+                    switch try reseal(kind, row, held) {
                     case .unchanged: try eq("unchanged", gives, name)
                     case .unnamedRepo: try eq("unnamed_repo", gives, name)
                     case .rewrite(let body):
@@ -7117,7 +7117,13 @@ final class ConformanceTests: XCTestCase {
                         try eq(try opened(kind, row, got), try opened(kind, row, o(c["body"])), name)
                     }
                 }
-                try eq(try fieldCode { _ = try reseal(kind, o(list[0]["row"]), Data(count: 31)) }, "bad_key", kind)
+                for (keys, code) in [
+                    (held + [AccountKey(kid: "0123abcd", k: Data(count: 31))], "bad_key"),
+                    (held + [AccountKey(kid: held[0].kid, k: Data(count: 32))], "key_conflict"),
+                    (held.filter { $0.kid != rwKid }, "unavailable_kid"),
+                ] {
+                    try eq(try fieldCode { _ = try reseal(kind, o(list[0]["row"]), keys) }, code, kind)
+                }
             }
         }
 

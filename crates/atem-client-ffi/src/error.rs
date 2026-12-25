@@ -150,8 +150,9 @@ pub enum AtemError {
     /// (`field_seal`, `rows`): `code` the core's (`malformed`,
     /// `unavailable_kid`, `invalid`, `too_short`, `auth_failed`; a seal's
     /// `bad_kid`, `seal_failed`; `project_repos_open`'s `too_long`; a
-    /// malformed row's `bad_row`), or `bad_key` for a key that isn't 32
-    /// bytes. A new variant: an exhaustive switch needs a source change.
+    /// malformed row's `bad_row`), `bad_key` for a key that isn't 32 bytes,
+    /// or a reseal's `key_conflict` (one kid with two keys). A new variant:
+    /// an exhaustive switch needs a source change.
     Field { code: String, detail: String },
     /// A project's repos document refused (`project_repos`): `code` the
     /// step's (`digest_mismatch`, `malformed`, `unsupported_version`,

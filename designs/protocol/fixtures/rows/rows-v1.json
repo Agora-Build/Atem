@@ -1,5 +1,5 @@
 {
-  "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` with `old_kid`'s key at hand too: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
+  "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` by an app that holds the keys of `kids`: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
   "inputs": {
     "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
     "k": {
@@ -10,6 +10,10 @@
       "b982533d": {
         "label": "K-gen-2",
         "secret": "b4de934ef65d84d7d59aaa8ac52cae52637309d16a45d3deacf1d65f9960ff1c"
+      },
+      "5d1f0c24": {
+        "label": "K-gen-4",
+        "secret": "bd84f61bb457df43328392061c9853bddf60d589b41eedafa6f326548de085e1"
       }
     },
     "kid": "7a3c9e10"
@@ -737,7 +741,11 @@
     }
   ],
   "reseal": {
-    "old_kid": "b982533d",
+    "kids": [
+      "5d1f0c24",
+      "b982533d",
+      "7a3c9e10"
+    ],
     "repo_keys": [
       "gitlab.example/tools/build",
       "github.com/agora-build/atem"
@@ -855,7 +863,7 @@
         "gives": "unnamed_repo"
       },
       {
-        "name": "under_a_third_key",
+        "name": "under_a_key_not_held",
         "row": {
           "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
           "scope": {
@@ -871,7 +879,7 @@
         "code": "unavailable_kid"
       },
       {
-        "name": "of_a_repo_under_a_third_key",
+        "name": "of_a_repo_under_a_key_not_held",
         "row": {
           "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
           "scope": {
@@ -1440,6 +1448,110 @@
         },
         "gives": "refused",
         "code": "auth_failed"
+      },
+      {
+        "name": "of_a_repo_hashed_under_an_older_key",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.5d1f0c24.bd885b037a0331780d688d0c4fb6027c1eacaf85c14f6a4fda54174c8d28ab5c"
+          },
+          "summary": "e1.b982533d.bJqztVS6txeT+n9wWoWgbYAw0ZPs6Wi9o+4BhgXTC/ihlmHCzk30A3mYIXVO1uGUIjDAAHk=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.b982533d.YUtXpXfijL/hSxu+0wYYOi3AqzpFO0u5m5GoD+5VycDdvfsD3VvQ8CxEYSjmEDsSb3bdwVmDWjF2v/+Q8FCZZDbB"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.ZZwMxtyICFKdDbaF6Em4PUbg8rgR6b2MkHy36MYJALQkrrcmt9nZ8RTQ6Ds86/qMQFuzA1Rm+g=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.gq+rxJxleoMLdJ1yt3RF5K4/XjEU4hVlBx4CaEMeUW8aZ/l/maMe4KaKZbKhRfQjw9hsjV8Bw4Pq8HOdEQEV4Lp/z50hecaQ"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.8MO4tvI6prepnkIxcA4nSNWVNFY11V5k+kuUFF+6/5yej3s+cFhc0ZSJv9ijiagUu9/sAVo=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.AVJHxSnv11MaGS9ji54vFYF27cgHNAC0Vo3K3gy0uVrIejBYBWCA4wTwbYTUSH4o8ZP9cF9PCS7tQkxk6SRrXhbS"
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.t4PazUW0w4SIN6hNg0DVDNp2VKsDViwIST5HAmZxYBa+oR4uwF+5eUijJAFz4g3QPr7H4/Ym0A=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.nACHTl0K9AeqrQHCKH3z/Nr9wlOQ+c6NBvhGgr9ifItCPhMTFveaPFVfhfJPnVxdj2/szbjX4Z4yLl+2whdehFmFMY2JQGNK"
+            }
+          ]
+        }
+      },
+      {
+        "name": "with_entries_under_two_older_keys",
+        "row": {
+          "id": "v-8ut37j7X",
+          "scope": {
+            "scope": "repo",
+            "host": "",
+            "project": "",
+            "repo": "h1.b982533d.fbfaf3cea2338d71a27c6cf250281fcb03e2019ac299179d0fb1c16b02392293"
+          },
+          "summary": "e1.b982533d.rEoa9FfEmK+z3q9joKNVTDRiiVN0cQk9CO2BVkbvwc1516kA8AWt02BZIFwtGAGP8ArlMLE=",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.5d1f0c24.B9i5nppgFxv3eChhJS3jdVMGZUPJwBN8oBtAA9TezSuHG3BnMEA4mBhhe94JbGLQeEr9uYzgKJ4="
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.b982533d.+NgT6/hElxP5jcK9/PYj+pr8gX8G3r+cf2KjYedm5xXZgWi3PPGT1380/MVrYGPgbn9t+zjyjg=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.b982533d.lbInCEuXHfJkwEDUfhJNoDstqnVQfQXXi5zwfCWSuNSczhzk5+OYooYHvfU569sJUmIptIDzuKkpI8Jqw0s6j18DL8NioVvX"
+            }
+          ]
+        },
+        "gives": "rewrite",
+        "body": {
+          "summary": "e1.7a3c9e10.UN2FW30oJ2j1453Xscgz5d/1rH9U28VghyzoHnSrV0MmihsCJZU7X3hhO6CCBs5SVW/5thM=",
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "entries": [
+            {
+              "entry_no": 1,
+              "version": 1,
+              "content": "e1.7a3c9e10.U43SYWurG3qeePXOd9KxvOvDEwsW7U4ZP+/8uQiKui4V20H2UTXTgd0fjVZ9TMWaJRuBO7xEMDc="
+            },
+            {
+              "entry_no": 2,
+              "version": 1,
+              "content": "e1.7a3c9e10.BS+FG0ojrnvyMXigZp97gC55+O72AxsLqDsE/Ha+166/o6IOvH4me9q0RxvhjWZLotavB6OG5g=="
+            },
+            {
+              "entry_no": 1,
+              "version": 2,
+              "content": "e1.7a3c9e10.T+GSk972ENrxYwwDw+lly/8VSezlXH5obcBX8KOAyNo8nul2um+MnFmc19t6brCbuVODWsM7zfCHvoTF6cI8o/IzjVHyujLn"
+            }
+          ]
+        }
       }
     ]
   }

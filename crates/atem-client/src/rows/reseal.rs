@@ -4,7 +4,7 @@
 //!
 //! [`fact_body`], [`skill_body`] and [`vault_body`] are the one definition of
 //! those bodies. A host seals through its cred agent and calls them with what
-//! it got; an app that holds both keys calls [`fact`], [`skill`] and
+//! it got; an app that holds the keys calls [`fact`], [`skill`] and
 //! [`vault`], which open the row, seal it and give the body.
 use serde::Serialize;
 use serde_json::{Value, json};

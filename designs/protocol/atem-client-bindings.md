@@ -2041,24 +2041,31 @@ account key"). It hands in each stored row and sends what it gets back:
 
 | Call | A `Rewrite`'s `body` |
 |---|---|
-| `fact_reseal(old_kid, old_account_key, kid, account_key, repo_keys, row)`, `row` a `StoredFactData{id, scope, content, content_hash}` | one op for `POST /api/memory/batch`'s `{"ops": […]}` |
+| `fact_reseal(keys, kid, repo_keys, row)`, `row` a `StoredFactData{id, scope, content, content_hash}` | one op for `POST /api/memory/batch`'s `{"ops": […]}` |
 | `skill_reseal(…, row)`, `row` a `StoredSkillData{scope, name, version, files, content_hash}` (a deleted version has no files) | one op for `POST /api/skills/batch` |
 | `vault_reseal(…, row)`, `row` a `StoredVaultData{id, scope, summary, entries}`, `entries` of `StoredVaultEntryData{entry_no, version, content}` from the vault's history | the whole body of `POST /api/vault/<id>/encryption` |
 
+- `keys` is every account key the app holds, a list of `AccountKey{kid, k}`
+  (JS `[{kid, k}]`), and `kid` the one of them to seal under. A row may name
+  several older keys: a host may have sealed only a part of a vault again when
+  the key changed once more.
 - Each gives a `ResealedRowData`: `Unchanged` (the row is under the new key:
   nothing to send), `Rewrite{body}` (`body` is JSON text) or `UnnamedRepo`:
   no repo key has the row's repo hash, so it can't be hashed again. The app
   counts it.
 - `repo_keys` are the directory's names: the values of `names` from
-  `repo_directory_read` under each of the two keys, since a host may have
-  sealed some of its entries again already. The directory itself goes through
-  `vault_reseal`.
+  `repo_directory_read`, called once with each of `keys`, since the
+  directory's entries may be under any of them. The directory itself goes
+  through `vault_reseal`.
 - `vault_reseal` seals the summary and only the entry versions that aren't
   under the new key. The Station keeps the versions a body doesn't list, so a
   vault too large for one call is handed in with some of its `entries` at a
   time. A text sealed again is as long as before.
 - A row that doesn't open is refused as `fact_open`, `skill_open` and
-  `vault_entry_open` refuse it: `unavailable_kid` when it names neither key.
+  `vault_entry_open` refuse it: `unavailable_kid` when it names a kid that
+  isn't in `keys`. The keys are refused before the row is read: `bad_key` (one
+  isn't 32 bytes), `key_conflict` (a kid is listed twice with different keys)
+  or `unavailable_kid` (`kid` isn't in the list).
 
 Tests: `rows/rows-v1.json` (written by `scripts/gen-row-vectors.py`) runs in
 the core's and the FFI's `tests/rows.rs` and in five checks of each
@@ -2515,7 +2522,7 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
 | `Credential{code, detail}` | an account Credentials statement, value, grant, floor or read refused (§2 "Account Credentials"): the reader's classes in its order, `malformed`, `list_frozen` (exit 5), `signer_unknown`, `signer_not_manager`, `signer_not_p256`, `bad_signature`, `mismatch`; a read's `no_grant` and `not_listed`; a manager's `signer_mismatch`, `counter_refused`, `too_large`, `signing_failed`; `detail` the reason in the vectors' words; `cred_refusal_exit(code)` its `atem cred get` exit code (JS `kind: "credential"`; a new variant: a source change for an exhaustive switch) |
 | `Custody{code, detail, denied}` | unlock custody refused (§2 "Unlock custody (#234)"): a custodian's read and the bridge (`malformed`, `binding`, `list_behind`, `host_not_current`, `host_trust_gen_not_current`, `bad_signature`, `head_mismatch`, `not_for_this_device`, `not_a_custodian`, `not_for_this_key`, `bad_sealed`, `created_in_future`, `stale`, `conflict`, `open_failed`, `key_check_mismatch`, and `unavailable`: the key store failed, nothing decided); a custodian's checks of an unlock request and its grant's builder (`not_a_custodian`, `bad_request`, `no_custody`, `storage_kid_not_current`, `time`, `copy_too_old`), each with `denied`, the `UnlockDenied` to answer with as it is; the host's check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`); a grant's signing (`cancelled`: the owner declined, answer nothing; `signing_failed`: the provider failed; `confirmations`, `bad_signature`); `denied` none but for a custodian's refusal (JS `kind: "custody"` with `denied`; a new variant: a source change for an exhaustive switch) |
 | `Keys{code, detail}` | K rotation v2 refused (§2 "K rotation v2 (#234)"): a statement, grant, report or `host.keys` message read or judged (a reader given JSON that isn't strict answers `Invalid{not_strict_json}` first, as every reader of the bindings does; `Keys{malformed}` is a shape it refuses), in the host's order (`malformed`, `signer_unknown`, `signer_not_p256`, `signer_not_manager`, `bad_signature`, `mismatch`, `kid_not_listed`, `not_current_kid`, `locked`, `open_failed`, `key_conflict`; `signer_unknown`, `kid_not_listed` and `locked` are what a host keeps pending), a manager's builder refusing before any signature as a host would at the signer's head, and the signer's `signing_failed` (the provider declined or failed); `detail` the reason (JS `kind: "keys"`; a new variant: a source change for an exhaustive switch) |
-| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); `project_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
+| `Field{code, detail}` | a field sealed under the account key (§2 "The field seal and a project's repos document"): an open's, in its order, `malformed`, `unavailable_kid` (the text is under another kid), `invalid` (not base64), `too_short`, `auth_failed`; a seal's `bad_kid`, `seal_failed`; `bad_key` (not 32 bytes); a reseal's `key_conflict` (one kid with two keys); `project_repos_open`'s `too_long`; `bad_row`, a memory, skill or vault row that is malformed (§2 "Memory, skill and vault rows") (JS `kind: "field"`; a new variant: a source change for an exhaustive switch) |
 | `Repos{code, detail}` | a project's repos document refused (the same section): `digest_mismatch`, `malformed` (the builder's only code; in a reader, not strict JSON or no integer `v`, and in version 1 a field outside its rule), `unsupported_version` (any other integer `v`), `wrong_project`; `detail` the reason in the vectors' words (JS `kind: "repos"`; a new variant: a source change for an exhaustive switch) |
 | `State{detail}` | `state` (a call out of order: `already started`, `not waiting for accept`, `no signature pending`, …; or the object changed while the provider was signing) |
 
@@ -2738,7 +2745,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty), a vault and the directory of repo names, each
   listed text opened, and each freshly sealed one opened as the listed record
-  and field; the keyed hashes; every refusal with its code; and 26 stored
+  and field; the keyed hashes; every refusal with its code; and 28 stored
   facts, skill versions and vaults sealed again under a new account key, each
   body compared member by member with its texts opened.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;

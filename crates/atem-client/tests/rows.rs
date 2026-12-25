@@ -4,6 +4,8 @@
 //! of `skills-wire/` through the same reader and writer.
 #![cfg(feature = "test-vectors")]
 
+use std::collections::HashMap;
+
 use atem_client::canonical::sha256_hex;
 use atem_client::field_seal::{open_field, seal_field_with_nonce};
 use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
@@ -315,13 +317,9 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
     let file = file();
     let (kid, key) = current(&file);
     let cases = &file["reseal"];
-    let old_kid = s(&cases["old_kid"]);
-    let old = k(&file, old_kid);
-    let key_of = |k: &str| match k {
-        k if k == kid => Some(&key),
-        k if k == old_kid => Some(&old),
-        _ => None,
-    };
+    let kids = list(&cases["kids"]).iter().map(s);
+    let held: HashMap<&str, [u8; 32]> = kids.map(|kid| (kid, k(&file, kid))).collect();
+    let key_of = |kid: &str| held.get(kid);
     let repo_keys: Vec<&str> = list(&cases["repo_keys"]).iter().map(s).collect();
     let mut given = Vec::new();
     for kind in ["facts", "skills", "vaults"] {
@@ -383,15 +381,16 @@ fn a_stored_row_is_sealed_again_under_a_new_key() {
                         opened(&file, kind, row, &c["body"]),
                     );
                     assert_eq!(got, want, "{}", c["name"]);
-                    // Nothing of the older key is left in it.
-                    assert!(!body.to_string().contains(&format!("e1.{old_kid}")));
+                    // Nothing sealed under an older key is left in it.
+                    let sealed = body.to_string().replace(&format!("e1.{kid}."), "");
+                    assert!(!sealed.contains("e1."), "{}", c["name"]);
                 }
             }
         }
     }
     let count = |gives: &str| given.iter().filter(|given| **given == gives).count();
     let counts = ["rewrite", "unchanged", "unnamed_repo", "refused"].map(count);
-    assert_eq!(counts, [12, 5, 3, 6]);
+    assert_eq!(counts, [14, 5, 3, 6]);
 
     // The new kid is one a sealed text can name.
     let row = &list(&cases["facts"])[1]["row"];

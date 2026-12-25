@@ -5978,25 +5978,25 @@ fun main(args: Array<String>) {
     }
     check("rows: a stored row, sealed again under a new account key") {
         val cases = rw["reseal"]
-        val oldKid = cases["old_kid"].s()
+        val held = cases["kids"].arr().map { AccountKey(it.s(), rwK(it.s())) }
         val repoKeys = cases["repo_keys"].arr().map { it.s() }
-        fun reseal(kind: String, row: Any?, oldKey: ByteArray): ResealedRowData {
+        fun reseal(kind: String, row: Any?, keys: List<AccountKey>): ResealedRowData {
             val scope = rowScope(row["scope"])
             return when (kind) {
                 "facts" -> {
                     val fact = StoredFactData(row["id"].s(), scope, row["content"].s(), row["content_hash"].s())
-                    factReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, fact)
+                    factReseal(keys, rwKid, repoKeys, fact)
                 }
                 "skills" -> {
                     val version = row["version"].l().toULong()
                     val skill = StoredSkillData(scope, row["skill"].s(), version, textMap(row["files"]), row["content_hash"].s())
-                    skillReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, skill)
+                    skillReseal(keys, rwKid, repoKeys, skill)
                 }
                 else -> {
                     val entries = row["entries"].arr().map {
                         StoredVaultEntryData(it["entry_no"].l().toUInt(), it["version"].l().toUInt(), it["content"].s())
                     }
-                    vaultReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, StoredVaultData(row["id"].s(), scope, row["summary"].s(), entries))
+                    vaultReseal(keys, rwKid, repoKeys, StoredVaultData(row["id"].s(), scope, row["summary"].s(), entries))
                 }
             }
         }
@@ -6019,10 +6019,10 @@ fun main(args: Array<String>) {
             for (c in cases[kind].arr()) {
                 val name = c["name"].s()
                 if (c["gives"] == "refused") {
-                    eq(fieldCode { reseal(kind, c["row"], rwK(oldKid)) }, c["code"], name)
+                    eq(fieldCode { reseal(kind, c["row"], held) }, c["code"], name)
                     continue
                 }
-                when (val got = reseal(kind, c["row"], rwK(oldKid))) {
+                when (val got = reseal(kind, c["row"], held)) {
                     is ResealedRowData.Unchanged -> eq("unchanged", c["gives"], name)
                     is ResealedRowData.UnnamedRepo -> eq("unnamed_repo", c["gives"], name)
                     is ResealedRowData.Rewrite -> {
@@ -6031,7 +6031,13 @@ fun main(args: Array<String>) {
                     }
                 }
             }
-            eq(fieldCode { reseal(kind, cases[kind].arr()[0]["row"], ByteArray(31)) }, "bad_key", kind)
+            for ((keys, code) in listOf(
+                held + AccountKey("0123abcd", ByteArray(31)) to "bad_key",
+                held + AccountKey(held[0].kid, ByteArray(32)) to "key_conflict",
+                held.filter { it.kid != rwKid } to "unavailable_kid",
+            )) {
+                eq(fieldCode { reseal(kind, cases[kind].arr()[0]["row"], keys) }, code, kind)
+            }
         }
     }
 

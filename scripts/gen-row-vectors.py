@@ -275,14 +275,14 @@ def names_only(kid, texts):
 
 
 class Resealer:
-    """A stored row under `OLD_KID` (in part, maybe) sealed again under
-    `KID`: the body that replaces it, or why there is none."""
+    """A stored row, all or some of it under the older `HELD_KIDS`, sealed
+    again under `KID`: the body that replaces it, or why there is none."""
 
     def __init__(self, name, repo_keys):
         self.name, self.repo_keys, self.count = name, repo_keys, 0
 
     def key(self, kid):
-        if kid not in (OLD_KID, KID):
+        if kid not in HELD_KIDS:
             raise Refused("unavailable_kid")
         return K[kid]
 
@@ -360,16 +360,19 @@ def resealed(kind, name, gives, row, repo_keys):
 
 # --------------------------------------------------------------- the cases
 
-K_LABELS = {"b982533d": "K-gen-2", "7a3c9e10": "K-gen-3"}
+K_LABELS = {"b982533d": "K-gen-2", "7a3c9e10": "K-gen-3", "5d1f0c24": "K-gen-4"}
 K_PUBLISHED = {
     "b982533d": "b4de934ef65d84d7d59aaa8ac52cae52637309d16a45d3deacf1d65f9960ff1c",
     "7a3c9e10": "44f6bf2c49660d8025954e67cd0921095e9f17f6f754f0860127d0cdc3a8c3ae",
+    "5d1f0c24": "bd84f61bb457df43328392061c9853bddf60d589b41eedafa6f326548de085e1",
 }
 K = {kid: sha256(enc([b"atem-r9-test-key", label.encode()])) for kid, label in K_LABELS.items()}
 KID, OTHER_KID = "7a3c9e10", "b982533d"
 KEY = K[KID]
-# What the rows sealed again were under. No case holds the key of THIRD_KID.
-OLD_KID, THIRD_KID = OTHER_KID, "0123abcd"
+# What the rows sealed again were under (a kid tells no order). An app holds the
+# keys of HELD_KIDS; no case holds the one of LOST_KID.
+OLD_KID, OLDEST_KID, LOST_KID = OTHER_KID, "5d1f0c24", "0123abcd"
+HELD_KIDS = [OLDEST_KID, OLD_KID, KID]
 
 HOST = "Genie-dc1649f-956631ec"
 PROJECT = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
@@ -421,12 +424,13 @@ def reseal_cases():
     old = K[OLD_KID]
     repo_keys = ["gitlab.example/tools/build", ATEM]
     a_repo = repo_scope(OLD_KID, old, ATEM)
+    oldest_repo = repo_scope(OLDEST_KID, K[OLDEST_KID], ATEM)
     the_repo = repo_scope(KID, KEY, ATEM)
     unnamed = repo_scope(OLD_KID, old, "github.com/agora-build/astation")
     a_project, everywhere = scope_of("project", PROJECT), scope_of("global")
 
-    def under_third(text):
-        return text.replace(OLD_KID, THIRD_KID)
+    def under_lost(text):
+        return text.replace(OLD_KID, LOST_KID)
 
     content = "Run the checks before a release \u2192 always."
 
@@ -444,8 +448,8 @@ def reseal_cases():
         ("deleted_of_a_project", "unchanged", fact("fact/4", a_project, "")),
         ("under_the_new_key", "unchanged", fact("fact/5", the_repo, kid=KID)),
         ("of_a_repo_no_key_names", "unnamed_repo", fact("fact/6", unnamed)),
-        ("under_a_third_key", "unavailable_kid", {**fact("fact/7", everywhere), "content": under_third(fact("fact/7", everywhere)["content"])}),
-        ("of_a_repo_under_a_third_key", "unavailable_kid", fact("fact/8", {**a_repo, "repo": under_third(a_repo["repo"])})),
+        ("under_a_key_not_held", "unavailable_kid", {**fact("fact/7", everywhere), "content": under_lost(fact("fact/7", everywhere)["content"])}),
+        ("of_a_repo_under_a_key_not_held", "unavailable_kid", fact("fact/8", {**a_repo, "repo": under_lost(a_repo["repo"])})),
         ("of_another_id", "auth_failed", {**fact("fact/9", everywhere), "id": OTHER_FACT}),
         ("not_sealed", "malformed", {**fact("fact/10", everywhere), "content": content}),
     ]
@@ -489,10 +493,13 @@ def reseal_cases():
         ("under_the_new_key", "unchanged", vault("vault/7", the_repo, "Release notes", [(1, 1, "New.", KID)], summary_kid=KID)),
         ("of_a_repo_no_key_names", "unnamed_repo", vault("vault/8", unnamed, "Release notes", history)),
         ("of_another_id", "auth_failed", {**vault("vault/9", everywhere, "", history), "id": OTHER_VAULT}),
+        # The key changed again before the vault was all under OLD_KID.
+        ("of_a_repo_hashed_under_an_older_key", "rewrite", vault("vault/10", oldest_repo, "Release notes", history)),
+        ("with_entries_under_two_older_keys", "rewrite", vault("vault/11", a_repo, "Release notes", [(1, 1, "First: the apps.", OLDEST_KID), *history[1:]])),
     ]
     cases = {"fact": facts, "skill": skills, "vault": vaults}
     return {
-        "old_kid": OLD_KID,
+        "kids": HELD_KIDS,
         "repo_keys": repo_keys,
         **{f"{kind}s": [resealed(kind, name, gives, row, repo_keys) for name, gives, row in rows] for kind, rows in cases.items()},
     }
@@ -646,10 +653,10 @@ def make(out):
         texts_refused.append({"name": name, "row": row_kind, "kid": kid, "id": record, "text": text, "code": code})
 
     return {
-        "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` with `old_kid`'s key at hand too: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
+        "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` by an app that holds the keys of `kids`: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
         "inputs": {
             "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
-            "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (KID, OTHER_KID)},
+            "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (KID, OTHER_KID, OLDEST_KID)},
             "kid": KID,
         },
         "scopes": scopes,
