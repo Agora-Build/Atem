@@ -3125,7 +3125,7 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
             EncryptionMode::Off => ASTATION_ID.to_string(),
             _ => context(&device).data_account,
         };
-        let (sealed, names) = (recorder.clone(), device.paths.project_names.clone());
+        let (sealed, names) = (recorder.clone(), device.paths.repo_names.clone());
         let (other_writer, hash, first) = (db.clone(), named.clone(), AtomicBool::new(true));
         let (base, log) = stub_relay(Box::new(move |m, p, body| {
             if m == "POST" && first.swap(false, Ordering::SeqCst) {
@@ -3136,7 +3136,7 @@ async fn an_op_whose_project_hash_is_named_after_it_was_sealed_is_sealed_again()
                     assert!(wait_for(Duration::from_secs(2), || sealed.calls().len() == 2));
                 }
                 let resolved = [(hash.clone(), ELSEWHERE.to_string())];
-                crate::memory::project_names::remember(&names, &account, resolved.clone()).unwrap();
+                crate::memory::repo_names::remember(&names, &account, resolved.clone()).unwrap();
                 Store::open(&other_writer)
                     .unwrap()
                     .resolve_projects(&resolved, &[], &[])

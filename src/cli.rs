@@ -551,17 +551,41 @@ pub enum CredCommands {
     Lock,
 }
 
+/// The scope of a memory, a skill or a vault
+/// (designs/memory-and-vault-scopes.md "Adding").
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeArgs {
+    /// The repo or the project it runs in, this host, or every host
+    #[arg(long, value_parser = ["repo", "project", "host", "global"])]
+    pub scope: Option<String>,
+    /// The repo of this Git remote
+    #[arg(long, value_name = "REMOTE", conflicts_with = "scope")]
+    pub repo: Option<String>,
+    /// The project with this address (this host must be in it)
+    #[arg(long, value_name = "ADDRESS", conflicts_with_all = ["scope", "repo"])]
+    pub project: Option<String>,
+}
+
+impl ScopeArgs {
+    /// Whether none is named.
+    pub fn is_none(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(clap::Subcommand, Debug)]
 pub enum VaultCommands {
-    /// Create a new vault in the current work session
+    /// Create a vault (default scope: the project it runs in, else this host)
     New {
         /// Human/agent description of the vault
         #[arg(long)]
         summary: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
     },
-    /// List vaults you can read
+    /// List the vaults whose scope applies where it runs
     List {
-        /// Also list Atem's own project-name directory (`atem.projects`)
+        /// Every vault this host can read, Atem's own directory of repo names (`atem.repos`) included
         #[arg(long)]
         all: bool,
     },
@@ -597,16 +621,12 @@ pub enum VaultCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum MemoryCommands {
-    /// Add a memory (a short, durable fact)
+    /// Add a memory, a short, durable fact (default scope: the project it runs in, else this host)
     Add {
         /// The fact to remember
         content: String,
-        /// global | project | machine (default: project inside a git repo, else global)
-        #[arg(long)]
-        scope: Option<String>,
-        /// Project key (default: the current repo's normalized git remote)
-        #[arg(long)]
-        project: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
         /// high | medium | low
         #[arg(long, default_value = "medium")]
         confidence: String,
@@ -620,14 +640,12 @@ pub enum MemoryCommands {
         #[arg(long)]
         valid_at: Option<String>,
     },
-    /// List valid memories (global, this machine, and the current project unless --all)
+    /// List valid memories (default: every scope that applies where it runs)
     List {
-        #[arg(long)]
-        scope: Option<String>,
-        #[arg(long)]
-        project: Option<String>,
-        /// List memories from every project and machine, not just this one
-        #[arg(long)]
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Every memory this host has, whatever its scope
+        #[arg(long, conflicts_with_all = ["scope", "repo", "project"])]
         all: bool,
         /// Include outdated facts and show replacement chains, oldest first
         /// (with an id: just the chain containing it)
@@ -637,15 +655,11 @@ pub enum MemoryCommands {
         #[arg(long)]
         full: bool,
     },
-    /// Search memories on this machine (FTS5 + BM25; works for CJK; offline)
+    /// Search the memories on this host (FTS5 + BM25; works for CJK; offline; default: every scope)
     Search {
         text: String,
-        /// global | project | machine (default: any)
-        #[arg(long)]
-        scope: Option<String>,
-        /// Only this project key
-        #[arg(long)]
-        project: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
         /// Include outdated facts
         #[arg(long)]
         history: bool,
@@ -687,23 +701,23 @@ pub enum MemoryCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum SkillCommands {
-    /// Add (or update) a skill from a directory containing SKILL.md
+    /// Add (or update) a skill from a directory containing SKILL.md (default
+    /// scope: that of the skill Atem installed there, else the project it runs in, else this host)
     Add {
         dir: String,
-        /// global (default) | project
-        #[arg(long)]
-        scope: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
         /// Skill name (default: the directory name)
         #[arg(long)]
         name: Option<String>,
     },
     /// List skills
     List,
-    /// Remove a skill everywhere
+    /// Remove a skill everywhere (default scope: the project it runs in, else this host)
     Rm {
         name: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
         /// Erase skill versions that contained a credential (--version or --all-versions; asks first)
         #[arg(long)]
         purge: bool,
@@ -717,19 +731,19 @@ pub enum SkillCommands {
         #[arg(short, long, requires = "purge")]
         yes: bool,
     },
-    /// Every version of a skill, newest first (asks the relay)
+    /// Every version of a skill, newest first (asks the relay; default scope: the project it runs in, else this host)
     History {
         name: String,
-        #[arg(long, default_value = "global")]
-        scope: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
     },
-    /// Re-push an old version's files as a new version (history is kept)
+    /// Re-push an old version's files as a new version (history is kept; default scope: the project it runs in, else this host)
     Restore {
         name: String,
         #[arg(long)]
         version: i64,
-        #[arg(long, default_value = "global")]
-        scope: String,
+        #[command(flatten)]
+        scope: ScopeArgs,
     },
 }
 
@@ -1253,13 +1267,13 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
     }
 }
 
-/// Whether `command` gives a vault the project-name directory's reserved
-/// summary (`atem.projects`): a user's vault would then be read as Atem's.
+/// Whether `command` gives a vault the reserved summary of the directory of
+/// repo names (`atem.repos`): a user's vault would then be read as Atem's.
 fn gives_reserved_summary(command: &VaultCommands) -> bool {
     matches!(
         command,
-        VaultCommands::New { summary } | VaultCommands::Write { summary: Some(summary), .. }
-            if summary == crate::memory::project_directory::NAME
+        VaultCommands::New { summary, .. } | VaultCommands::Write { summary: Some(summary), .. }
+            if summary == crate::memory::repo_directory::NAME
     )
 }
 
@@ -1270,39 +1284,44 @@ async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     // pairing session. Also resolves relay base + client id + session.
     let paired = crate::auth::require_pairing("Atem Vault")?;
     // An unverified device syncs nothing, the vault included.
-    crate::memory::crypto::require_verified(
+    let client_id = crate::memory::crypto::require_verified(
         &crate::paths::CredPaths::default_paths(),
         &paired.astation_id,
     )?;
-    let client_id = crate::config::AtemConfig::ensure_instance_id();
     let client = VaultClient::new(
         paired.relay_base,
         client_id,
         paired.session_id,
         paired.astation_id,
     );
-    // Atem's project-name directory isn't the user's (or an agent's) to read
+    // Atem's directory of repo names isn't the user's (or an agent's) to read
     // or write, and its summary is no user vault's.
     if gives_reserved_summary(&command) {
-        anyhow::bail!(crate::memory::project_directory::RESERVED_SUMMARY);
+        anyhow::bail!(crate::memory::repo_directory::RESERVED_SUMMARY);
     }
     if let VaultCommands::Read { vault_id, .. }
     | VaultCommands::Write { vault_id, .. } = &command
-        && crate::memory::project_directory::is_reserved(&client, vault_id).await?
+        && crate::memory::repo_directory::is_reserved(&client, vault_id).await?
     {
-        anyhow::bail!(crate::memory::project_directory::NOT_A_VAULT_COMMAND);
+        anyhow::bail!(crate::memory::repo_directory::NOT_A_VAULT_COMMAND);
     }
 
     match command {
-        VaultCommands::New { summary } => {
-            let v = client.create(&summary).await?;
-            println!("Created vault {}", v.vault_id);
+        VaultCommands::New { summary, scope } => {
+            let here = crate::memory::place::Here::current(false)?;
+            let scope = here.scope(&scope).await?;
+            let v = client.create(&scope, &summary).await?;
+            println!("Created vault {} ({})", v.vault_id, here.ctx.label(&scope));
         }
         VaultCommands::List { all } => {
-            for item in client.list().await? {
-                // Atem's project-name directory, unless asked for.
-                if all || !crate::memory::project_directory::is_directory(&item) {
-                    println!("{}  {}", item.vault_id, item.summary);
+            let here = crate::memory::place::Here::current(false)?;
+            let items = client.list().await?;
+            let repo = here.ctx.repo.as_ref().and_then(|repo| repo.repo_key());
+            let scopes = client.scopes(&items, repo.map(str::to_string)).await?;
+            for (item, scope) in items.into_iter().zip(scopes) {
+                // Atem's directory of repo names, unless asked for.
+                if all || (here.ctx.applies(&scope) && !crate::memory::repo_directory::is_directory(&item)) {
+                    println!("{}  {:<24}  {}", item.vault_id, here.ctx.label(&scope), item.summary);
                 }
             }
         }
@@ -2935,10 +2954,10 @@ mod tests {
         paired_profile(dir.path());
         trust_file(dir.path(), false);
         std::fs::write(dir.path().join("knowledge.db"), b"memories").unwrap();
-        crate::paths::write_test_file(&crate::paths::CredPaths::in_dir(dir.path()).project_names, b"{}");
+        crate::paths::write_test_file(&crate::paths::CredPaths::in_dir(dir.path()).repo_names, b"{}");
         let src = crate::profile::Sources::in_dir(dir.path());
         let cred = crate::paths::CredPaths::in_dir(dir.path());
-        let kept = [cred.trust, cred.device_keys_sealed, dir.path().join("knowledge.db"), cred.project_names]
+        let kept = [cred.trust, cred.device_keys_sealed, dir.path().join("knowledge.db"), cred.repo_names]
             .map(|path| { let contents = std::fs::read(&path).unwrap(); (path, contents) });
         assert!(unpair_profile(&src, None).unwrap().is_empty());
         for (path, contents) in kept {

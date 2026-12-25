@@ -122,9 +122,9 @@ impl PairingPaths {
 pub struct CredPaths {
     /// `<profile>/cred`.
     pub dir: PathBuf,
-    /// `project_names.json`: `h1.` project hash → readable project key
-    /// (its lock: `project_names.lock`).
-    pub project_names: PathBuf,
+    /// `repo_names.json`: `h1.` project hash → readable project key
+    /// (its lock: `repo_names.lock`).
+    pub repo_names: PathBuf,
     /// `state.json`: pinned Astations, the signed account state (its lock:
     /// `state.lock`).
     pub trust: PathBuf,
@@ -179,7 +179,7 @@ impl CredPaths {
     pub fn in_dir(profile: &Path) -> Self {
         let dir = profile.join("cred");
         Self {
-            project_names: dir.join("project_names.json"),
+            repo_names: dir.join("repo_names.json"),
             trust: dir.join("state.json"),
             cred_floors: dir.join("cred_floors.json"),
             device_keys: dir.join("device_keys"),
@@ -271,7 +271,7 @@ mod tests {
         for (path, name) in [
             (&paths.trust, "state.json"),
             (&paths.cred_floors, "cred_floors.json"),
-            (&paths.project_names, "project_names.json"),
+            (&paths.repo_names, "repo_names.json"),
             (&paths.device_keys, "device_keys"),
             (&paths.device_keys_sealed, "device_keys.sealed"),
             (&paths.device_keys_next, "device_keys.sealed.next"),

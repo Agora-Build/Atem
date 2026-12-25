@@ -5,29 +5,28 @@
 //! agent's `KeyStatus` at its committed device list) and asks the agent to
 //! seal, open and hash. Also: private atomic file writes for every key file.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, Result};
 use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::memory::account_keys::{CryptOp, CryptOut};
 use atem_client::account_key::KeyMode;
+use atem_client::rows::scope::RowScope;
+use atem_client::rows::skill::SkillFile;
+use zeroize::Zeroizing;
+
 use crate::memory::cred_agent::CredAgentApi;
-use crate::memory::model::{content_hash, is_unresolved_project, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
-use crate::memory::project_names::ProjectNames;
+use crate::memory::model::{content_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
+use crate::memory::repo_names::RepoNames;
+use crate::memory::row_ops::{open_len, seal_len, CryptOp, CryptOut, VaultField};
+use crate::memory::skill_wire::WireSkill;
 use crate::paths::CredPaths;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EncryptionMode {
-    /// The tests' plain baseline only (`EncryptionContext::plain_for_test`):
-    /// plain, never the cred agent. Not in a production build: a verified
-    /// host always seals, and an unverified device gets no context
-    /// (`NOT_VERIFIED`).
-    #[cfg(test)]
-    Off,
     /// The counting state is `enabling` (a migration under its kid).
     Enabling,
     /// The counting state is `on`, or none counts yet (sealed writes wait).
@@ -218,33 +217,32 @@ pub(crate) fn valid_kid(kid: &str) -> bool {
 }
 
 /// Most bytes and operations one `Crypt` request carries; bigger batches are
-/// split. One skill (at most `MAX_SKILL_BYTES`, 1 MiB) always fits. The
-/// agent's frames are bounded by the same numbers (agent_frame.rs).
+/// split. The agent's frames are bounded by the same numbers
+/// (agent_frame.rs).
 pub(crate) const CRYPT_BATCH_BYTES: usize = 2 << 20;
 pub(crate) const CRYPT_BATCH_OPS: usize = 1024;
 /// Most bytes one op may carry (`wire_len`, request and reply): well below
 /// the agent's 8 MiB line limit, so a field never makes the agent hang up.
 pub(crate) const CRYPT_OP_MAX_BYTES: usize = 6 << 20;
 
-const UNKNOWN_PROJECT: &str = "encrypted project name is unknown on this Atem";
-const UNKNOWN_PROJECT_ADVICE: &str = "sync from a device that used it first";
-const MALFORMED_PROJECT: &str = "relay sent a malformed project hash; refusing it";
+const UNKNOWN_REPO: &str = "encrypted repo name is unknown on this Atem";
+const UNKNOWN_REPO_ADVICE: &str = "sync from a device that used it first";
 
-/// What `EncryptionContext::learn_project_names` found for pulled project
-/// hashes this Atem couldn't name.
+/// What `EncryptionContext::learn_repos` found for pulled repo hashes this
+/// Atem couldn't name.
 #[derive(Debug, Default, PartialEq)]
-pub struct ProjectNaming {
-    /// `(hash, name)` for the hashes it can name now.
+pub struct RepoNaming {
+    /// `(hash, repo key)` for the hashes it can name now.
     pub named: Vec<(String, String)>,
-    /// Unnamed hashes it can never name: another kid's (a rotation), or any
-    /// while not encrypting. A migration delivers what is still live under
-    /// them again, with a fresh seq, under the current key or in plain.
+    /// Unnamed hashes it can never name: another kid's (a rotation). A
+    /// migration delivers what is still live under them again, with a fresh
+    /// seq, under the current key.
     pub stale: Vec<String>,
     /// Of `stale`, those under a kid this host drops (unlisted, or retired
     /// by an applied `on`: `EncryptionContext::drops_kid`): no migration of
     /// this host's moves their rows, and a pull drops them
-    /// (`drops_project`), so the memories a store keeps under them go too
-    /// (`Store::resolve_projects`); a host that names the project migrates
+    /// (`drops_repo`), so the memories a store keeps under them go too
+    /// (`Store::resolve_repos`); a host that names the repo migrates
     /// them, and the pull brings them back under the new hash.
     pub dropped: Vec<String>,
 }
@@ -264,39 +262,19 @@ impl Cost {
     fn one(bytes: usize) -> Self {
         Self { ops: 1, bytes, largest: bytes }
     }
-
-    fn seal(record: &str, field: usize, plain: usize) -> Self {
-        if plain == 0 { return Self::default(); }
-        Self::one(CryptOp::seal_wire_len(record.len(), field, plain))
-    }
-
-    fn open(record: &str, field: usize, value: usize) -> Self {
-        if value == 0 { return Self::default(); }
-        Self::one(CryptOp::open_wire_len(record.len(), field, value))
-    }
-
-    fn hash(value: usize) -> Self {
-        Self::one(CryptOp::keyed_hash_wire_len(value))
-    }
-}
-
-impl std::ops::Add for Cost {
-    type Output = Self;
-    fn add(self, other: Self) -> Self {
-        Self { ops: self.ops + other.ops, bytes: self.bytes + other.bytes, largest: self.largest.max(other.largest) }
-    }
 }
 
 impl std::ops::AddAssign for Cost {
     fn add_assign(&mut self, other: Self) {
-        *self = *self + other;
+        self.ops += other.ops;
+        self.bytes += other.bytes;
+        self.largest = self.largest.max(other.largest);
     }
 }
 
 /// An item's cost in each dependent `Crypt` step of its batch, in order:
-/// opening, then sealing (paths and hashes), then a skill's files (sealed
-/// under their sealed paths, so after the paths).
-pub(crate) type Steps = [Cost; 3];
+/// opening (a migration's), then sealing.
+pub(crate) type Steps = [Cost; 2];
 
 /// Most `Crypt` requests' worth a planned group holds per step: what a
 /// group of relay chunks may be sealed or opened together in (and so how
@@ -412,59 +390,36 @@ pub(crate) fn plan_groups<T>(items: &[T], chunk: usize, cost: impl Fn(&T) -> Ste
     groups
 }
 
-/// What `encrypt_memories` asks the agent for `memory`.
+/// What `seal_memories` asks the agent for `memory`.
 pub(crate) fn memory_seal_cost(memory: &Memory) -> Cost {
-    let mut cost = project_hash_cost(&memory.project);
-    if !memory.content.is_empty() {
-        cost += Cost::hash(memory.content.len()) + Cost::seal(&memory.id, "content".len(), memory.content.len());
+    Cost::one(seal_len([memory.content.len()]))
+}
+
+/// What `seal_skills` asks the agent for `skill`.
+pub(crate) fn skill_seal_cost(skill: &Skill) -> Cost {
+    Cost::one(seal_len(skill.files.iter().flat_map(|(path, bytes)| [path.len(), bytes.len()])))
+}
+
+/// What a skill's scope alone costs (a delete, a purge): the hash of a repo.
+pub(crate) fn scope_cost(scope: &Scope) -> Cost {
+    match scope {
+        Scope::Repo(repo) if !scope.is_unnamed() => Cost::one(open_len([repo.len()])),
+        _ => Cost::default(),
     }
-    cost
 }
 
-/// What `decrypt_memories` asks the agent for `memory`.
-pub(crate) fn memory_open_cost(memory: &Memory) -> Cost {
-    if !memory.content.starts_with("e1.") { return Cost::default(); }
-    Cost::open(&memory.id, "content".len(), memory.content.len())
+/// What a migration asks the agent for a fact: opened, then sealed again
+/// (as many bytes each way).
+pub(crate) fn memory_rewrite_cost(memory: &WireMemory) -> Steps {
+    [Cost::one(open_len([memory.content.len()])); 2]
 }
 
-/// A skill's content hash: hex SHA-256 (`skill_hash`).
-const SKILL_HASH_LEN: usize = 64;
-
-/// What `encrypt_skills` asks the agent for `skill`, in its two requests:
-/// paths and hashes, then the files.
-pub(crate) fn skill_seal_cost(skill: &Skill) -> [Cost; 2] {
-    let record = skill_record(skill);
-    let mut first = Cost::hash(SKILL_HASH_LEN) + project_hash_cost(&skill.project);
-    let mut files = Cost::default();
-    for (path, bytes) in &skill.files {
-        first += Cost::seal(&record, "path".len(), path.len());
-        files += Cost::seal(&record, "file:".len() + crate::memory::account_keys::sealed_len(path.len()), bytes.len());
-    }
-    [first, files]
+/// [`memory_rewrite_cost`] of a skill version.
+pub(crate) fn skill_rewrite_cost(skill: &WireSkill) -> Steps {
+    [Cost::one(open_len(skill.files.iter().flat_map(|(path, file)| [path.len(), file.len()]))); 2]
 }
 
-/// What `decrypt_skills` asks the agent for `skill`.
-pub(crate) fn skill_open_cost(skill: &Skill) -> Cost {
-    if !skill.files.keys().any(|path| path.starts_with("e1.")) { return Cost::default(); }
-    let record = skill_record(skill);
-    skill.files.iter()
-        .map(|(path, bytes)| Cost::open(&record, "path".len(), path.len()) + Cost::open(&record, "file:".len() + path.len(), bytes.len()))
-        .fold(Cost::default(), |sum, cost| sum + cost)
-}
-
-/// What `wire_projects` asks the agent for `project`.
-pub(crate) fn project_hash_cost(project: &str) -> Cost {
-    if hashed_project(project) { Cost::hash(project.len()) } else { Cost::default() }
-}
-
-/// Whether `project` goes to the relay as its keyed hash while encrypting:
-/// not empty, and not a hash this Atem can't name (`is_unresolved_project`),
-/// which goes out as it came.
-fn hashed_project(project: &str) -> bool {
-    !project.is_empty() && !is_unresolved_project(project)
-}
-
-/// One Astation's encryption mode, and a handle on the cred agent, which
+/// One Astation's encryption state, and a handle on the cred agent, which
 /// holds `K` and does every seal, open and keyed hash: this process never
 /// sees `K`. Mode and kid come from what counts on the host (K rotation v2,
 /// the agent's `KeyStatus`: the counting state of the current kid, `kids[0]`
@@ -473,9 +428,8 @@ fn hashed_project(project: &str) -> bool {
 /// `on` with no kid: nothing goes out or is read in plain text, and every
 /// seal is refused by the agent (`NO_KEY_YET`, `MISSING_KEY`,
 /// `WAITING_FOR_STATE`), so sealed writes queue. An unverified device gets
-/// no context ([`NOT_VERIFIED`]: it syncs nothing); `off` is the tests'
-/// plain baseline only (`plain_for_test`). Methods that reach the agent
-/// block on its socket: from async code run them inside `blocking`.
+/// no context ([`NOT_VERIFIED`]: it syncs nothing). Methods that reach the
+/// agent block on its socket: from async code run them inside `blocking`.
 #[derive(Clone)]
 pub struct EncryptionContext {
     pub mode: EncryptionMode,
@@ -484,12 +438,8 @@ pub struct EncryptionContext {
     /// The agent was locked when this context read what counts.
     locked: bool,
     astation_id: String,
-    /// `None` while encryption is off.
-    agent: Option<Arc<dyn CredAgentApi>>,
+    agent: Arc<dyn CredAgentApi>,
     names_path: PathBuf,
-    /// This device is verified with the Astation (what counts comes from
-    /// the cred agent's key book); only the tests' plain baseline isn't.
-    verified: bool,
     /// The kids the newest `k_backup` lists, and those an applied `on`
     /// retired (`KeyReport::retired_by_on`: never what the agent retires
     /// failing closed), as the agent gave them: what a verified host drops
@@ -497,9 +447,8 @@ pub struct EncryptionContext {
     listed: Vec<String>,
     retired_by_on: Vec<String>,
     /// The kids whose `K` the agent holds and hasn't retired (failing
-    /// closed included): what it hashes a named kid under
-    /// (`CryptOp::keyed_hash_under`), to name a project hash under an older
-    /// kid (`learn_names`).
+    /// closed included): what it hashes a repo key under by name, to name
+    /// a hash under an older kid (`learn_names`).
     hashable: Vec<String>,
 }
 
@@ -513,17 +462,9 @@ impl std::fmt::Debug for EncryptionContext {
     }
 }
 
-fn next_text(results: &mut impl Iterator<Item = CryptOut>) -> Result<String> {
-    results.next().ok_or_else(|| anyhow!("the cred agent answered too few operations"))?.into_text()
-}
-
-fn next_plain(results: &mut impl Iterator<Item = CryptOut>) -> Result<Vec<u8>> {
-    Ok(results.next().ok_or_else(|| anyhow!("the cred agent answered too few operations"))?.into_plain()?.to_vec())
-}
-
-#[cfg(test)]
-fn one<T>(items: Vec<T>) -> Result<T> {
-    items.into_iter().next().ok_or_else(|| anyhow!("encryption returned nothing"))
+/// The cred agent answered an op with another kind of result.
+fn unexpected() -> anyhow::Error {
+    anyhow!("the cred agent answered another operation than the one asked")
 }
 
 /// What counts on this host, as the cred agent last said it, remembered per
@@ -630,11 +571,11 @@ pub enum Unreadable {
     /// 2026-12-21): no more trustworthy than plain text once `on` counts,
     /// since a removed device may hold that key, and never opened again.
     Kid,
-    /// A memory row's or skill version's project hash this host can't name
-    /// under such a kid (`EncryptionContext::drops_project`): a name is
-    /// learned only by hashing under a kid it holds and hasn't retired, so
-    /// it never will. A host that recorded the name keeps the row.
-    Project,
+    /// A row's repo hash this host can't name under such a kid
+    /// (`EncryptionContext::drops_repo`): a name is learned only by hashing
+    /// under a kid it holds and hasn't retired, so it never will. A host
+    /// that recorded the name keeps the row.
+    Repo,
 }
 
 impl Unreadable {
@@ -642,8 +583,8 @@ impl Unreadable {
         match self {
             Unreadable::Plain => "the relay served in plain text",
             Unreadable::Kid => "sealed under a key this host doesn't list or that an `on` retired",
-            Unreadable::Project => {
-                "under a project this host can't name, hashed under a key it doesn't list or that an `on` retired"
+            Unreadable::Repo => {
+                "under a repo this host can't name, hashed under a key it doesn't list or that an `on` retired"
             }
         }
     }
@@ -654,7 +595,7 @@ impl Unreadable {
             Unreadable::Plain | Unreadable::Kid => {
                 "a verified host never reads them: encryption is the only mode"
             }
-            Unreadable::Project => {
+            Unreadable::Repo => {
                 "it can never learn that name; a host that recorded it keeps them"
             }
         }
@@ -728,32 +669,16 @@ fn field_kid<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
 pub const NOT_VERIFIED: &str = "This device isn't verified. Run `atem pair` first.";
 
 /// The one gate for relay data: `Err(NOT_VERIFIED)` unless this profile
-/// (`paths`) is verified with `astation_id`. Every encryption context is
-/// built through it, and the CLI asks it before a sync or a vault command.
-pub fn require_verified(paths: &CredPaths, astation_id: &str) -> Result<()> {
+/// (`paths`) is verified with `astation_id`; else this host's `atem_id` as
+/// that verification bound it, which every relay call names as `?id=`
+/// (memory-and-vault-scopes.md "Who calls"). Every encryption context is
+/// built through the same check.
+pub fn require_verified(paths: &CredPaths, astation_id: &str) -> Result<String> {
     let trust = crate::memory::trust::TrustStore::load_from(&paths.trust)?;
-    if trust.verified(astation_id).is_none() {
-        bail!(NOT_VERIFIED);
+    match trust.verified(astation_id) {
+        Some(entry) => Ok(entry.device_id.clone()),
+        None => bail!(NOT_VERIFIED),
     }
-    Ok(())
-}
-
-/// A protected field the relay sent in plain text: not empty and without
-/// its sealed prefix (`e1.`, `h1.`).
-fn plain_field(value: &str, prefix: &str) -> bool {
-    !value.is_empty() && !value.starts_with(prefix)
-}
-
-/// A memory row with a protected field in plain text (its content or
-/// project).
-pub fn plain_memory(memory: &Memory) -> bool {
-    plain_field(&memory.content, "e1.") || plain_field(&memory.project, "h1.")
-}
-
-/// A skill row with a protected field in plain text (its project or a file
-/// path).
-pub fn plain_skill(skill: &Skill) -> bool {
-    plain_field(&skill.project, "h1.") || skill.files.keys().any(|path| plain_field(path, "e1."))
 }
 
 /// A protected field already under `kid` (empty, or `<prefix>.<kid>.`):
@@ -761,30 +686,62 @@ pub fn plain_skill(skill: &Skill) -> bool {
 /// leaves it as it is (re-review 2 of PR B, I-1 (a)). The relay can't forge
 /// a seal under a kid it holds no key for; the read-back still opens it.
 pub(crate) fn under_kid(value: &str, prefix: &str, kid: &str) -> bool {
-    value.is_empty()
-        || value
-            .strip_prefix(prefix)
-            .and_then(|rest| rest.strip_prefix('.'))
-            .and_then(|rest| rest.strip_prefix(kid))
-            .is_some_and(|rest| rest.starts_with('.'))
+    value.is_empty() || field_kid(value, prefix) == Some(kid)
 }
 
-/// A memory row whose protected fields are all under `kid`.
-pub fn memory_under_kid(memory: &Memory, kid: &str) -> bool {
-    under_kid(&memory.content, "e1", kid)
-        && under_kid(&memory.project, "h1", kid)
-        && under_kid(&memory.content_hash, "h1", kid)
+/// A memory or skill row as the relay keeps it.
+pub trait WireRow: Send + 'static {
+    /// The kind of row, for a log line.
+    const WHAT: &'static str;
+    fn scope(&self) -> &RowScope;
+    fn content_hash(&self) -> &str;
+    /// Every text of it that is opened.
+    fn texts(&self) -> Vec<&str>;
+    fn seq(&self) -> i64;
+
+    /// Its protected fields, each with its prefix.
+    fn fields(&self) -> Vec<(&str, &'static str)> {
+        let hashes = [(self.scope().repo(), "h1"), (self.content_hash(), "h1")];
+        let texts = self.texts().into_iter().map(|text| (text, "e1"));
+        hashes.into_iter().chain(texts).collect()
+    }
+
+    /// Whether every one of them is under `kid`.
+    fn is_under(&self, kid: &str) -> bool {
+        self.fields().iter().all(|(value, prefix)| under_kid(value, prefix, kid))
+    }
 }
 
-/// A skill version whose protected fields are all under `kid`: its project
-/// and hash, every file's path and content.
-pub fn skill_under_kid(skill: &Skill, kid: &str) -> bool {
-    under_kid(&skill.project, "h1", kid)
-        && under_kid(&skill.content_hash, "h1", kid)
-        && skill.files.iter().all(|(path, content)| {
-            under_kid(path, "e1", kid)
-                && std::str::from_utf8(content).is_ok_and(|text| under_kid(text, "e1", kid))
-        })
+impl WireRow for WireMemory {
+    const WHAT: &'static str = "memory rows";
+    fn scope(&self) -> &RowScope {
+        &self.scope
+    }
+    fn content_hash(&self) -> &str {
+        &self.content_hash
+    }
+    fn texts(&self) -> Vec<&str> {
+        vec![&self.content]
+    }
+    fn seq(&self) -> i64 {
+        self.seq
+    }
+}
+
+impl WireRow for WireSkill {
+    const WHAT: &'static str = "skill versions";
+    fn scope(&self) -> &RowScope {
+        &self.scope
+    }
+    fn content_hash(&self) -> &str {
+        &self.content_hash
+    }
+    fn texts(&self) -> Vec<&str> {
+        self.files.iter().flat_map(|(path, file)| [path, file]).collect()
+    }
+    fn seq(&self) -> i64 {
+        self.seq
+    }
 }
 
 impl EncryptionContext {
@@ -841,9 +798,8 @@ impl EncryptionContext {
             kid,
             locked: status.locked,
             astation_id: astation_id.into(),
-            agent: Some(agent),
-            names_path: paths.project_names.clone(),
-            verified: true,
+            agent,
+            names_path: paths.repo_names.clone(),
             listed: status.listed.clone(),
             retired_by_on: report.retired_by_on.clone(),
             hashable: status
@@ -853,25 +809,6 @@ impl EncryptionContext {
                 .cloned()
                 .collect(),
         })
-    }
-
-    /// The tests' plain baseline: `off`, never the agent. No build makes
-    /// one; an unverified device gets [`NOT_VERIFIED`].
-    #[cfg(test)]
-    pub(crate) fn plain_for_test(astation_id: &str, paths: &CredPaths) -> Self {
-        Self {
-            mode: EncryptionMode::Off,
-            data_account: astation_id.into(),
-            kid: None,
-            locked: false,
-            astation_id: astation_id.into(),
-            agent: None,
-            names_path: paths.project_names.clone(),
-            verified: false,
-            listed: Vec::new(),
-            retired_by_on: Vec::new(),
-            hashable: Vec::new(),
-        }
     }
 
     /// The kids the newest `k_backup` lists at the committed head, as this
@@ -899,122 +836,49 @@ impl EncryptionContext {
         })
     }
 
-    /// Why this context drops `memory` unread by what it would open, if it
-    /// does: a verified host never reads, applies or seals a row the relay
-    /// served with a protected field in plain text (encryption is the only
-    /// mode, #130; C1 of review 1 of PR B), or whose content is sealed under
-    /// a kid it drops (`drops_kid`). It is dropped: not applied, never
-    /// migrated, and the pull's cursor passes it. Only what is opened counts
-    /// for the kid here. The project hash is a lookup in project_names.json,
-    /// which keeps every kid's hashes: judged with those names
-    /// ([`EncryptionContext::unreadable_memory_named`], what pulls, a
-    /// migration pass and its read-back use). The content hash is computed
-    /// again from the opened content, so its kid doesn't count.
-    pub fn unreadable_memory(&self, memory: &Memory) -> Option<Unreadable> {
-        if !self.should_encrypt() {
-            return None;
-        }
-        if plain_memory(memory) {
+    /// Why this context never reads `value`, a text a row or a vault
+    /// carries sealed: the relay served it in plain text (encryption is the
+    /// only mode, #130; C1 of review 1 of PR B), or it is sealed under a kid
+    /// it drops (`drops_kid`).
+    pub fn unreadable_text(&self, value: &str) -> Option<Unreadable> {
+        if !value.is_empty() && !value.starts_with("e1.") {
             return Some(Unreadable::Plain);
         }
-        self.drops_kid(&memory.content, "e1")
-            .then_some(Unreadable::Kid)
+        self.drops_kid(value, "e1").then_some(Unreadable::Kid)
     }
 
-    /// [`EncryptionContext::unreadable_memory`] for a skill version (what is
-    /// opened: every file's path and content).
-    pub fn unreadable_skill(&self, skill: &Skill) -> Option<Unreadable> {
-        if !self.should_encrypt() {
-            return None;
-        }
-        if plain_skill(skill) {
-            return Some(Unreadable::Plain);
-        }
-        let kid = skill.files.iter().any(|(path, content)| {
-            self.drops_kid(path, "e1")
-                || std::str::from_utf8(content)
-                    .is_ok_and(|text| self.drops_kid(text, "e1"))
-        });
-        kid.then_some(Unreadable::Kid)
+    /// Whether a row under the repo `scope` names is dropped unread by its
+    /// hash: one `names` (repo_names.json) can't name, under a kid this host
+    /// drops (`drops_kid`: unlisted, or retired by an applied `on`). Naming
+    /// is a lookup, and repo_names.json keeps every kid's hashes (never
+    /// pruned at an `on`), so a host that recorded the name keeps the row: a
+    /// pull applies it, a migration moves it under the new kid. One that
+    /// didn't can never learn it, since names are learned only by hashing
+    /// under a kid it holds and hasn't retired (`learn_names`), so it is
+    /// never left or counted in `remaining` either.
+    pub fn drops_repo(&self, names: &RepoNames, scope: &RowScope) -> bool {
+        !self.names_repo(names, scope) && self.drops_kid(scope.repo(), "h1")
     }
 
-    /// Whether a row whose project is `project` is dropped unread by its
-    /// project hash: one `names` (project_names.json) can't name, under a
-    /// kid this host drops (`drops_kid`: unlisted, or retired by an applied
-    /// `on`). Naming is a lookup, and project_names.json keeps every kid's
-    /// hashes (never pruned at an `on`), so a host that recorded the name
-    /// names it still and keeps the row: a pull applies it, a migration
-    /// moves it under the new kid. One that didn't can never learn it, since
-    /// names are learned only by hashing under a kid it holds and hasn't
-    /// retired (`learn_names`), so it is never left or counted in
-    /// `remaining` either; also when the hash is the row's only sealed field
-    /// (a fact with empty content, a skill version with no files). A
-    /// malformed `h1.<x>.<y>` whose `<x>` isn't listed is dropped the same
-    /// way. Not while not encrypting, nor while the agent is locked.
-    pub fn drops_project(&self, names: &ProjectNames, project: &str) -> bool {
-        self.should_encrypt()
-            && !self.names_project(names, project)
-            && self.drops_kid(project, "h1")
-    }
-
-    /// What pulls, a migration pass and its read-back drop of `memory`:
-    /// [`EncryptionContext::unreadable_memory`], else its project hash
-    /// judged with `names` ([`EncryptionContext::drops_project`]).
-    pub fn unreadable_memory_named(&self, names: &ProjectNames, memory: &Memory) -> Option<Unreadable> {
-        self.unreadable_memory(memory).or_else(|| {
-            self.drops_project(names, &memory.project)
-                .then_some(Unreadable::Project)
+    /// Why this context drops `row` unread, if it does: one of its texts
+    /// (`unreadable_text`), or its repo (`drops_repo`). It is dropped: not
+    /// applied, never migrated, and the pull's cursor passes it. Only what
+    /// is opened counts for the kid: the content hash is computed again from
+    /// the opened content.
+    pub fn unreadable(&self, names: &RepoNames, row: &impl WireRow) -> Option<Unreadable> {
+        let mut texts = row.texts().into_iter();
+        texts.find_map(|text| self.unreadable_text(text)).or_else(|| {
+            self.drops_repo(names, row.scope())
+                .then_some(Unreadable::Repo)
         })
     }
 
-    /// [`EncryptionContext::unreadable_memory_named`] for a skill version.
-    pub fn unreadable_skill_named(&self, names: &ProjectNames, skill: &Skill) -> Option<Unreadable> {
-        self.unreadable_skill(skill).or_else(|| {
-            self.drops_project(names, &skill.project)
-                .then_some(Unreadable::Project)
-        })
-    }
-
-    /// [`EncryptionContext::unreadable_memory`] for one vault field (its
-    /// summary, or one entry version's content).
-    pub fn unreadable_vault_field(&self, value: &str) -> Option<Unreadable> {
-        if !self.should_encrypt() {
-            return None;
-        }
-        if plain_field(value, "e1.") {
-            return Some(Unreadable::Plain);
-        }
-        self.drops_kid(value, "e1")
-            .then_some(Unreadable::Kid)
-    }
-
-    /// Whether a migration (or its read-back) leaves `memory` out unread
-    /// (`unreadable_memory_named`, with `names`).
-    pub fn skips_memory(&self, names: &ProjectNames, memory: &Memory) -> bool {
-        self.unreadable_memory_named(names, memory).is_some()
-    }
-
-    /// [`EncryptionContext::skips_memory`] for a skill version.
-    pub fn skips_skill(&self, names: &ProjectNames, skill: &Skill) -> bool {
-        self.unreadable_skill_named(names, skill).is_some()
-    }
-
-    /// [`EncryptionContext::skips_memory`] for one vault field.
-    pub fn skips_vault_field(&self, value: &str) -> bool {
-        self.unreadable_vault_field(value)
-            .is_some()
-    }
-
-    /// Runs `work` on a blocking thread when it may reach the cred agent
-    /// (socket I/O and autostart must not stall the runtime); inline
-    /// when encryption is off.
+    /// Runs `work` on a blocking thread: it may reach the cred agent (socket
+    /// I/O and autostart must not stall the runtime).
     pub async fn blocking<T: Send + 'static>(
         &self,
         work: impl FnOnce(&Self) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        if self.agent.is_none() {
-            return work(self);
-        }
         let context = self.clone();
         crate::memory::cred_agent::blocking(move || work(&context)).await
     }
@@ -1024,9 +888,8 @@ impl EncryptionContext {
         if ops.is_empty() {
             return Ok(Vec::new());
         }
-        let agent = self.agent.as_deref().ok_or_else(|| anyhow!(crate::memory::account_keys::ENCRYPTION_OFF))?;
-        if let Some(op) = ops.iter().find(|op| op.wire_len() > CRYPT_OP_MAX_BYTES) {
-            bail!("a field is too large to encrypt ({} bytes)", op.field_len());
+        if let Some(bytes) = ops.iter().map(CryptOp::wire_len).find(|len| *len > CRYPT_OP_MAX_BYTES) {
+            bail!("a row is too large to encrypt ({bytes} bytes sealed)");
         }
         let mut results = Vec::with_capacity(ops.len());
         let mut batch = Vec::new();
@@ -1034,13 +897,13 @@ impl EncryptionContext {
         for op in ops {
             let size = op.wire_len();
             if !batch.is_empty() && (bytes + size > CRYPT_BATCH_BYTES || batch.len() >= CRYPT_BATCH_OPS) {
-                results.extend(agent.crypt(&self.astation_id, std::mem::take(&mut batch))?);
+                results.extend(self.agent.crypt(&self.astation_id, std::mem::take(&mut batch))?);
                 bytes = 0;
             }
             bytes += size;
             batch.push(op);
         }
-        results.extend(agent.crypt(&self.astation_id, batch)?);
+        results.extend(self.agent.crypt(&self.astation_id, batch)?);
         Ok(results)
     }
 
@@ -1048,11 +911,8 @@ impl EncryptionContext {
     /// `mode` and `kid` go out: fails as a locked agent's `Crypt` does while
     /// the cred agent is locked; `false` when the current kid or its state
     /// moved since (K rotation v2: they are sealed again, never sent under
-    /// an older kid). Nothing to confirm without an agent (encryption off).
+    /// an older kid).
     pub fn confirm_sealed_under(&self, mode: EncryptionMode, kid: Option<&str>) -> Result<bool> {
-        if self.agent.is_none() {
-            return Ok(true);
-        }
         if self.locked {
             bail!(crate::memory::cred_agent::LOCKED);
         }
@@ -1063,10 +923,9 @@ impl EncryptionContext {
     /// that holds this context throughout (a migration): it is still
     /// unlocked, and the current kid is still this context's, else the
     /// pass stops (K rotation v2: a migration under a replaced kid reports
-    /// nothing). Nothing to confirm without an agent (encryption off).
+    /// nothing).
     pub fn confirm_current(&self) -> Result<()> {
-        let Some(agent) = &self.agent else { return Ok(()) };
-        let status = agent.key_status()?.status;
+        let status = self.agent.key_status()?.status;
         if status.locked {
             bail!(crate::memory::cred_agent::LOCKED);
         }
@@ -1082,316 +941,278 @@ impl EncryptionContext {
         self.mode == EncryptionMode::On && self.kid.is_some()
     }
 
-    pub fn should_encrypt(&self) -> bool {
-        matches!(self.mode, EncryptionMode::Enabling | EncryptionMode::On)
-    }
-
     /// Whether the agent seals under the current kid now: a state counts
     /// (`enabling` or `on`), the agent is unlocked and holds that kid's `K`,
-    /// not retired. The project-name directory is written only then.
+    /// not retired. The directory of repo names is written only then.
     pub fn can_seal(&self) -> bool {
-        self.should_encrypt()
-            && !self.locked
+        !self.locked
             && self
                 .kid
                 .as_ref()
                 .is_some_and(|kid| self.hashable.contains(kid))
     }
 
-    /// Whether this device is verified with the Astation (its mode comes
-    /// from what counts in the cred agent's key book); only the tests'
-    /// plain baseline isn't.
-    pub(crate) fn verified(&self) -> bool {
-        self.verified
-    }
-
-    pub fn wire_project(&self, project: &str) -> Result<String> {
-        if project.is_empty() { return Ok(project.to_string()); }
-        Ok(self.wire_projects(&[project.to_string()])?.remove(0))
-    }
-
-    /// Project keys as the relay sees them (`h1.` hashes while encrypting),
-    /// remembered in project_names.json. Empty stays empty, and a project
-    /// this Atem can't name (`is_unresolved_project`) stays the hash it came as.
-    pub fn wire_projects(&self, projects: &[String]) -> Result<Vec<String>> {
-        if !self.should_encrypt() {
-            // The tests' plain baseline: plain, nothing remembered (K
-            // rotation v2: no production context is `off`).
-            return Ok(projects.to_vec());
-        }
-        let ops = projects.iter()
-            .filter(|project| !project.is_empty() && !is_unresolved_project(project))
-            .map(|project| CryptOp::keyed_hash(project.as_bytes()))
+    /// `scopes` as rows carry them: a repo by its hash under the current
+    /// kid, which the agent makes (remembered in repo_names.json).
+    pub fn row_scopes(&self, scopes: Vec<Scope>) -> Result<Vec<RowScope>> {
+        let ops = scopes
+            .iter()
+            .filter(|scope| matches!(scope, Scope::Repo(_)) && !scope.is_unnamed())
+            .map(|scope| CryptOp::RowScope { scope: scope.clone(), kid: None })
             .collect();
-        let mut results = self.run(ops)?.into_iter();
-        let mut names = Vec::new();
-        let wire = projects.iter()
-            .map(|project| {
-                if project.is_empty() || is_unresolved_project(project) { return Ok(project.clone()); }
-                let hash = next_text(&mut results)?;
-                names.push((hash.clone(), project.clone()));
-                Ok(hash)
+        let mut hashed = self.sealed(ops, |out| match out {
+            CryptOut::RowScope { scope } => Some(scope),
+            _ => None,
+        }, |scope| scope)?.into_iter();
+        scopes.iter().map(|scope| scope.row(|_| hashed.next().ok_or_else(unexpected))).collect()
+    }
+
+    /// Runs `ops`, each sealing under a scope, reads each result (`read`),
+    /// and remembers the hash each named repo got (`scope`: the result's).
+    fn sealed<T>(
+        &self,
+        ops: Vec<CryptOp>,
+        read: impl Fn(CryptOut) -> Option<T>,
+        scope: impl Fn(&T) -> &RowScope,
+    ) -> Result<Vec<T>> {
+        let repos: Vec<Option<String>> = ops
+            .iter()
+            .map(|op| match op {
+                CryptOp::SealFact { scope, .. }
+                | CryptOp::SealSkill { scope, .. }
+                | CryptOp::RowScope { scope, .. } => match scope {
+                    Scope::Repo(repo) if !scope.is_unnamed() => Some(repo.clone()),
+                    _ => None,
+                },
+                _ => None,
             })
-            .collect::<Result<Vec<_>>>()?;
-        self.remember(names)?;
-        Ok(wire)
-    }
-
-    pub fn seal(&self, record: &str, field: &str, plain: &[u8]) -> Result<String> {
-        Ok(self.seal_many(&[(record, field, plain)])?.remove(0))
-    }
-
-    /// `e1.` fields for `(record, field, plain)`; empty plain text stays empty.
-    pub fn seal_many(&self, items: &[(&str, &str, &[u8])]) -> Result<Vec<String>> {
-        let ops = items.iter()
-            .filter(|(_, _, plain)| !plain.is_empty())
-            .map(|(record, field, plain)| CryptOp::seal(record, field, plain))
             .collect();
-        let mut results = self.run(ops)?.into_iter();
-        items.iter()
-            .map(|(_, _, plain)| if plain.is_empty() { Ok(String::new()) } else { next_text(&mut results) })
-            .collect()
+        let results = self
+            .run(ops)?
+            .into_iter()
+            .map(|out| read(out).ok_or_else(unexpected))
+            .collect::<Result<Vec<T>>>()?;
+        self.remember(
+            repos
+                .into_iter()
+                .zip(&results)
+                .filter_map(|(repo, sealed)| Some((scope(sealed).repo().to_string(), repo?)))
+                .collect(),
+        )?;
+        Ok(results)
     }
 
-    #[cfg(test)]
-    pub fn open(&self, record: &str, field: &str, value: &str) -> Result<Vec<u8>> {
-        Ok(self.open_many(&[(record, field, value)])?.remove(0))
-    }
-
-    /// The bytes of `(record, field, e1. value)`; an empty value stays empty.
-    pub fn open_many(&self, items: &[(&str, &str, &str)]) -> Result<Vec<Vec<u8>>> {
-        let ops = items.iter()
-            .filter(|(_, _, value)| !value.is_empty())
-            .map(|(record, field, value)| CryptOp::open(record, field, value))
+    /// Every memory sealed for the relay, in one batch of agent requests. A
+    /// deleted one has no text: only its scope is hashed.
+    pub fn seal_memories(&self, memories: Vec<Memory>) -> Result<Vec<WireMemory>> {
+        let ops = memories
+            .iter()
+            .map(|memory| {
+                let scope = memory.scope.clone();
+                match memory.content.as_str() {
+                    "" => CryptOp::RowScope { scope, kid: None },
+                    content => CryptOp::SealFact {
+                        id: memory.id.clone(),
+                        scope,
+                        content: Zeroizing::new(content.into()),
+                    },
+                }
+            })
             .collect();
-        let mut results = self.run(ops)?.into_iter();
-        items.iter()
-            .map(|(_, _, value)| if value.is_empty() { Ok(Vec::new()) } else { next_plain(&mut results) })
-            .collect()
+        let sealed = self.sealed(
+            ops,
+            |out| match out {
+                CryptOut::Fact { scope, content, content_hash } => Some((scope, content, content_hash)),
+                CryptOut::RowScope { scope } => Some((scope, String::new(), String::new())),
+                _ => None,
+            },
+            |(scope, ..)| scope,
+        )?;
+        Ok(memories
+            .into_iter()
+            .zip(sealed)
+            .map(|(memory, (scope, content, hash))| memory.with(scope, content, hash))
+            .collect())
     }
 
-    #[cfg(test)]
-    pub fn keyed_hash(&self, value: &[u8]) -> Result<String> {
-        let mut results = self.run(vec![CryptOp::keyed_hash(value)])?.into_iter();
-        next_text(&mut results)
-    }
-
-    #[cfg(test)]
-    pub fn encrypt_memory(&self, memory: Memory) -> Result<Memory> {
-        one(self.encrypt_memories(vec![memory])?)
-    }
-
-    /// Every memory's project and content hash and sealed content, in one
-    /// batch of agent requests. A project this Atem can't name (a fact pulled
-    /// for a project never used here) goes back as the hash it came as.
-    pub fn encrypt_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
-        if !self.should_encrypt() { return Ok(memories); }
-        let hashed = |memory: &Memory| !memory.project.is_empty() && !memory.has_unresolved_project();
-        let mut ops = Vec::new();
-        for memory in &memories {
-            if hashed(memory) { ops.push(CryptOp::keyed_hash(memory.project.as_bytes())); }
-            if !memory.content.is_empty() {
-                ops.push(CryptOp::keyed_hash(memory.content.as_bytes()));
-                ops.push(CryptOp::seal(&memory.id, "content", memory.content.as_bytes()));
-            }
-        }
-        let mut results = self.run(ops)?.into_iter();
-        let mut names = Vec::new();
-        let mut encrypted = Vec::with_capacity(memories.len());
-        for mut memory in memories {
-            if hashed(&memory) {
-                let hash = next_text(&mut results)?;
-                names.push((hash.clone(), std::mem::replace(&mut memory.project, hash)));
-            }
-            if memory.content.is_empty() {
-                memory.content_hash = String::new();
-            } else {
-                memory.content_hash = next_text(&mut results)?;
-                memory.content = next_text(&mut results)?;
-            }
-            encrypted.push(memory);
-        }
-        self.remember(names)?;
-        Ok(encrypted)
+    /// Every skill version sealed for the relay, in one batch of agent
+    /// requests.
+    pub fn seal_skills(&self, skills: Vec<Skill>) -> Result<Vec<WireSkill>> {
+        let ops = skills
+            .iter()
+            .map(|skill| {
+                Ok(CryptOp::SealSkill {
+                    scope: skill.scope.clone(),
+                    name: skill.name.clone(),
+                    version: u64::try_from(skill.version)?,
+                    files: skill
+                        .files
+                        .iter()
+                        .map(|(path, bytes)| SkillFile {
+                            path: Zeroizing::new(path.clone()),
+                            bytes: Zeroizing::new(bytes.clone()),
+                        })
+                        .collect(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let sealed = self.sealed(
+            ops,
+            |out| match out {
+                CryptOut::Skill { scope, files, content_hash } => Some((scope, files, content_hash)),
+                _ => None,
+            },
+            |(scope, ..)| scope,
+        )?;
+        Ok(skills
+            .into_iter()
+            .zip(sealed)
+            .map(|(skill, (scope, files, hash))| WireSkill::sealed(skill, scope, files, hash))
+            .collect())
     }
 
     /// `rows` without those this context drops unread (`judge`: plain text,
-    /// a retired or unlisted kid, or a project hash it can't name under
-    /// one), with one runtime.log line for `what`
-    /// and each reason at most once a minute (`skipped`): plain text would
-    /// let the relay inject instructions into the managed blocks agents
-    /// read, so a verified host drops it before any agent call.
+    /// a retired or unlisted kid, or a repo it can't name under one), with
+    /// one runtime.log line for `what` and each reason at most once a minute
+    /// (`skipped`): plain text would let the relay inject instructions into
+    /// the managed blocks agents read, so a verified host drops it before
+    /// any agent call.
     pub fn without_unreadable<T>(
         &self,
         rows: Vec<T>,
         what: &'static str,
         judge: impl Fn(&Self, &T) -> Option<Unreadable>,
     ) -> Vec<T> {
-        let (mut plain, mut kid, mut project) = (0, 0, 0);
+        let mut counts = std::collections::HashMap::new();
         let kept: Vec<T> = rows
             .into_iter()
             .filter(|row| match judge(self, row) {
                 None => true,
-                Some(Unreadable::Plain) => {
-                    plain += 1;
-                    false
-                }
-                Some(Unreadable::Kid) => {
-                    kid += 1;
-                    false
-                }
-                Some(Unreadable::Project) => {
-                    project += 1;
+                Some(why) => {
+                    *counts.entry(why).or_insert(0) += 1;
                     false
                 }
             })
             .collect();
-        skipped(what, Unreadable::Plain, plain);
-        skipped(what, Unreadable::Kid, kid);
-        skipped(what, Unreadable::Project, project);
+        for (why, count) in counts {
+            skipped(what, why, count);
+        }
         kept
     }
 
-    #[cfg(test)]
-    pub fn decrypt_memory(&self, memory: Memory) -> Result<Memory> {
-        one(self.decrypt_memories(vec![memory])?)
+    /// `rows` this context reads (`unreadable`), and repo_names.json, read
+    /// only when one of them is under a repo.
+    fn readable<R: WireRow>(&self, rows: Vec<R>) -> Result<(Vec<R>, RepoNames)> {
+        let names = if rows.iter().any(|row| !row.scope().repo().is_empty()) {
+            self.repo_names()?
+        } else {
+            RepoNames::default()
+        };
+        let rows = self.without_unreadable(rows, R::WHAT, |context, row| context.unreadable(&names, row));
+        Ok((rows, names))
     }
 
-    /// Plain memories from relay rows; every project must have a name here
-    /// (the rows a migration writes back under their project).
-    pub fn decrypt_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
-        self.open_memories(memories, false)
+    /// `row` as this host keeps it: a repo by its key. One it has no name
+    /// for stays the hash when `keep_unnamed` (a pull keeps such a row, never
+    /// applies it, and names it once this Atem learns the repo), else is an
+    /// error (`unknown_repo`: a migration writes the row back under its
+    /// repo).
+    fn scope_of(&self, names: &RepoNames, row: &RowScope, keep_unnamed: bool) -> Result<Scope> {
+        match names.name(&self.data_account, row.repo()) {
+            Some(repo) => Ok(Scope::Repo(repo.into())),
+            None if !keep_unnamed && !row.repo().is_empty() => bail!(self.unknown_repo(row.repo())),
+            None => Ok(Scope::from(row)),
+        }
     }
 
-    /// A pulled page: like `decrypt_memories`, except that a well-formed
-    /// project hash this Atem has no name for stays as it is (unresolved:
-    /// kept, never applied, named once this Atem learns it), so one fact
-    /// from a project never used here can't stop the pull. One under a kid
-    /// it drops goes with its row (`drops_project`: it never learns it).
-    pub fn decrypt_pulled_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
-        self.open_memories(memories, true)
-    }
-
-    fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
-        #[cfg(test)]
-        if self.mode == EncryptionMode::Off { return Ok(memories); }
-        let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
-        // Without a hash among them, no project is judged.
-        let memories = self.without_unreadable(memories, "memory rows", |context, memory| match &names {
-            Some(names) => context.unreadable_memory_named(names, memory),
-            None => context.unreadable_memory(memory),
-        });
-        let ops = memories.iter()
-            .filter(|memory| memory.content.starts_with("e1."))
-            .map(|memory| CryptOp::open(&memory.id, "content", &memory.content))
+    /// Plain memories from relay rows, without those it drops unread. One
+    /// that doesn't open fails them all.
+    pub fn open_memories(&self, rows: Vec<WireMemory>, keep_unnamed: bool) -> Result<Vec<Memory>> {
+        let (rows, names) = self.readable(rows)?;
+        let ops = rows
+            .iter()
+            .map(|row| CryptOp::OpenFact { id: row.id.clone(), content: row.content.clone() })
             .collect();
-        let mut results = self.run(ops)?.into_iter();
-        memories.into_iter()
-            .map(|mut memory| {
-                if memory.project.starts_with("h1.") {
-                    memory.project = self.project_name(names.as_ref(), memory.project, keep_unresolved)?;
-                }
-                if memory.content.starts_with("e1.") {
-                    memory.content = String::from_utf8(next_plain(&mut results)?)
-                        .context("memory content is not UTF-8")?;
-                }
-                if memory.content_hash.starts_with("h1.") {
-                    memory.content_hash = content_hash(&memory.content);
-                }
-                Ok(memory)
+        let opened = self.run(ops)?;
+        rows.into_iter()
+            .zip(opened)
+            .map(|(row, out)| {
+                let content = match out {
+                    CryptOut::Opened { mut text } => std::mem::take(&mut *text),
+                    CryptOut::Unopened { why } => bail!("memory {} doesn't open: {why}", row.id),
+                    _ => return Err(unexpected()),
+                };
+                let hash = if content.is_empty() { String::new() } else { content_hash(&content) };
+                let scope = self.scope_of(&names, &row.scope, keep_unnamed)?;
+                Ok(row.with(scope, content, hash))
             })
             .collect()
     }
 
-    #[cfg(test)]
-    pub fn encrypt_skill(&self, skill: Skill) -> Result<Skill> {
-        one(self.encrypt_skills(vec![skill])?)
-    }
-
-    /// Two batches: every file path with the project and content hashes,
-    /// then every file's bytes bound to its encrypted path. A project this
-    /// Atem can't name goes back as the hash it came as.
-    pub fn encrypt_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
-        Ok(self.encrypt_skills_with_projects(skills, &[])?.0)
-    }
-
-    /// `encrypt_skills`, and `projects` as `wire_projects` makes them, with
-    /// their hashes in the skills' first batch: a push of skills with their
-    /// deletes and purges is two agent requests, not three.
-    pub fn encrypt_skills_with_projects(&self, skills: Vec<Skill>, projects: &[String]) -> Result<(Vec<Skill>, Vec<String>)> {
-        if !self.should_encrypt() { return Ok((skills, self.wire_projects(projects)?)); }
-        let hashed = |skill: &Skill| hashed_project(&skill.project);
-        let mut ops = Vec::new();
-        for skill in &skills {
-            let record = skill_record(skill);
-            for path in skill.files.keys() {
-                if !path.is_empty() { ops.push(CryptOp::seal(&record, "path", path.as_bytes())); }
-            }
-            if hashed(skill) { ops.push(CryptOp::keyed_hash(skill.project.as_bytes())); }
-            ops.push(CryptOp::keyed_hash(skill_hash(&skill.files).as_bytes()));
-        }
-        ops.extend(projects.iter().filter(|project| hashed_project(project)).map(|project| CryptOp::keyed_hash(project.as_bytes())));
-        let mut results = self.run(ops)?.into_iter();
-        let mut names = Vec::new();
-        let mut staged = Vec::with_capacity(skills.len());
-        for skill in skills {
-            let paths = skill.files.keys()
-                .map(|path| if path.is_empty() { Ok(String::new()) } else { next_text(&mut results) })
-                .collect::<Result<Vec<_>>>()?;
-            let project = if !hashed(&skill) {
-                skill.project.clone()
-            } else {
-                let hash = next_text(&mut results)?;
-                names.push((hash.clone(), skill.project.clone()));
-                hash
-            };
-            let hash = next_text(&mut results)?;
-            staged.push((skill, paths, project, hash));
-        }
-        let wire = projects.iter()
-            .map(|project| {
-                if !hashed_project(project) { return Ok(project.clone()); }
-                let hash = next_text(&mut results)?;
-                names.push((hash.clone(), project.clone()));
-                Ok(hash)
+    /// Plain skill versions from relay rows, without those it drops unread.
+    /// One whose files don't open on any device (they fail to authenticate,
+    /// or are malformed inside a well-formed row) is held, not the page. Any
+    /// other failure fails the page: a locked agent, or a listed kid whose
+    /// `K` this device doesn't hold yet (it stops, with the way to get the
+    /// key, rather than skip rows it could read later).
+    pub fn open_skills(&self, rows: Vec<WireSkill>, keep_unnamed: bool) -> Result<Vec<PulledSkill>> {
+        let (rows, names) = self.readable(rows)?;
+        let ops = rows
+            .iter()
+            .map(|row| {
+                Ok(CryptOp::OpenSkill {
+                    scope: row.scope.clone(),
+                    name: row.name.clone(),
+                    version: u64::try_from(row.version)?,
+                    files: row.files.clone(),
+                })
             })
-            .collect::<Result<Vec<_>>>()?;
-        let mut ops = Vec::new();
-        for (skill, paths, _, _) in &staged {
-            let record = skill_record(skill);
-            for ((_, bytes), path) in skill.files.iter().zip(paths) {
-                if !bytes.is_empty() { ops.push(CryptOp::seal(&record, &format!("file:{path}"), bytes)); }
-            }
-        }
-        let mut results = self.run(ops)?.into_iter();
-        let mut encrypted = Vec::with_capacity(staged.len());
-        for (mut skill, paths, project, hash) in staged {
-            let mut files = std::collections::BTreeMap::new();
-            for ((_, bytes), path) in skill.files.iter().zip(paths) {
-                let sealed = if bytes.is_empty() { String::new() } else { next_text(&mut results)? };
-                files.insert(path, sealed.into_bytes());
-            }
-            skill.files = files;
-            skill.project = project;
-            skill.content_hash = hash;
-            encrypted.push(skill);
-        }
-        self.remember(names)?;
-        Ok((encrypted, wire))
+            .collect::<Result<_>>()?;
+        let opened = self.run(ops).map_err(with_key_guidance)?;
+        rows.into_iter()
+            .zip(opened)
+            .map(|(row, out)| {
+                let scope = self.scope_of(&names, &row.scope, keep_unnamed)?;
+                Ok(match out {
+                    CryptOut::Files { files } => {
+                        let files = files.into_iter().map(|mut file| {
+                            (std::mem::take(&mut *file.path), std::mem::take(&mut *file.bytes))
+                        });
+                        PulledSkill::Row(row.opened(scope, files.collect()))
+                    }
+                    CryptOut::Unopened { why } => PulledSkill::Held(HeldSkill {
+                        scope,
+                        name: row.name,
+                        version: row.version,
+                        seq: row.seq,
+                        reason: why,
+                    }),
+                    _ => return Err(unexpected()),
+                })
+            })
+            .collect()
     }
 
-    /// One version (`atem skill restore`, `skill_version`). One the relay
-    /// served in plain text, or under a retired or unlisted kid (its files,
-    /// or a project hash this host can't name), is never read: an error
-    /// saying so.
-    pub fn decrypt_skill(&self, skill: Skill) -> Result<Skill> {
-        let names = std::sync::OnceLock::new();
-        let why = if skill.project.starts_with("h1.") {
-            self.unreadable_skill_named(self.cached_names(&names)?, &skill)
-        } else {
-            self.unreadable_skill(&skill)
-        };
-        if let Some(why) = why {
+    /// [`EncryptionContext::open_skills`] outside a pull (the migration, its
+    /// read-back, a restored version): a version that doesn't open is an
+    /// error naming it, with the way to remove it.
+    pub fn open_every_skill(&self, rows: Vec<WireSkill>, keep_unnamed: bool) -> Result<Vec<Skill>> {
+        self.open_skills(rows, keep_unnamed)?
+            .into_iter()
+            .map(|row| match row {
+                PulledSkill::Row(skill) => Ok(skill),
+                PulledSkill::Held(held) => bail!(
+                    "skill {} v{} ({}) can't be opened on this device ({}), so this can't finish. Remove that version with `atem skill rm {} --purge --version {} {}`, then try again.",
+                    held.name, held.version, held.scope.name(), held.reason, held.name, held.version, held.scope.flag()
+                ),
+            })
+            .collect()
+    }
+
+    /// One version (`atem skill restore`, `skill_version`). One this context
+    /// drops unread is an error saying so.
+    pub fn open_skill(&self, skill: WireSkill) -> Result<Skill> {
+        if let Some(why) = self.unreadable(&self.repo_names()?, &skill) {
             bail!(
                 "skill {} v{} is {}, which a verified host never reads",
                 skill.name,
@@ -1399,256 +1220,106 @@ impl EncryptionContext {
                 why.why()
             );
         }
-        self.decrypt_skills(vec![skill])?.into_iter().next().ok_or_else(|| anyhow!("decryption returned nothing"))
+        self.open_every_skill(vec![skill], false)?
+            .pop()
+            .ok_or_else(|| anyhow!("decryption returned nothing"))
     }
 
-    /// Plain skills from relay rows; every project must have a name here
-    /// (the rows a migration writes back, and a restored version).
-    pub fn decrypt_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
-        self.open_skills(skills, false)
-    }
-
-    /// A pulled page, or a migration's read-back of rows already under its
-    /// kid: a well-formed project hash this Atem has no name for stays as it
-    /// is (see `decrypt_pulled_memories`). Sync uses `open_pulled_skills`,
-    /// which also holds rows that don't open.
-    pub fn decrypt_pulled_skills(&self, skills: Vec<Skill>) -> Result<Vec<Skill>> {
-        self.open_skills(skills, true)
-    }
-
-    fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
-        #[cfg(test)]
-        if self.mode == EncryptionMode::Off { return Ok(skills); }
-        let names = std::sync::OnceLock::new();
-        let skills = self.readable_skills(skills, &names)?;
-        let opened = self.open_skill_rows(&skills, keep_unresolved, &names)
-            .map_err(|e| self.explain_unreadable(&skills, e))?;
-        Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
-    }
-
-    /// `skills` without those this context drops unread
-    /// (`unreadable_skill_named`), project_names.json read into `names` only
-    /// when a row's project is a hash (without one, no project is judged).
-    fn readable_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<Skill>> {
-        let names = if skills.iter().any(|skill| skill.project.starts_with("h1.")) { Some(self.cached_names(names)?) } else { None };
-        Ok(self.without_unreadable(skills, "skill versions", |context, skill| match names {
-            Some(names) => context.unreadable_skill_named(names, skill),
-            None => context.unreadable_skill(skill),
-        }))
-    }
-
-    /// `error` from opening `skills` outside a pull (the migration, its
-    /// read-back, a restored version), made actionable. A row whose files
-    /// don't open is named, with the way to remove it (the migration can't
-    /// finish over it; its completion rules are unchanged). A key this
-    /// device doesn't hold says how to get it. Anything else is as it was.
-    fn explain_unreadable(&self, skills: &[Skill], error: anyhow::Error) -> anyhow::Error {
-        if content_failure(&error).is_none() {
-            return with_key_guidance(error);
-        }
-        let Ok(opened) = self.open_or_hold(skills, &std::sync::OnceLock::new()) else { return error };
-        let Some((skill, reason)) = skills.iter().zip(&opened).find_map(|(skill, opened)| opened.as_ref().err().map(|reason| (skill, *reason))) else {
-            return error;
-        };
-        let (flag, where_) = if skill.scope == Scope::Project { (" --scope project", " in that project's checkout") } else { ("", "") };
-        anyhow!(
-            "skill {} v{} ({}) can't be opened on this device ({reason}), so this can't finish. Remove that version with `atem skill rm {} --purge --version {}{flag}`{where_}, then try again.",
-            skill.name, skill.version, skill.scope.as_str(), skill.name, skill.version
-        )
-    }
-
-    /// A pulled page's skill rows opened (`decrypt_pulled_skills`), with any
-    /// row whose files don't open here held instead (`PulledSkill::Held`):
-    /// they fail to authenticate or are malformed inside a well-formed row
-    /// (`content_failure`). The page is one `Crypt` request; only when it
-    /// fails that way is it bisected (`open_or_hold`) to find the rows to
-    /// hold. Rows the relay served in plain text, or under a retired or
-    /// unlisted kid (their files, or a project hash this host can't name),
-    /// are dropped first (`readable_skills`). Any other
-    /// failure fails the page: a locked agent, or a listed kid whose `K`
-    /// this device doesn't hold yet (it stops, with the way to get the key,
-    /// rather than skip rows it could read later). `names` is
-    /// project_names.json, read once for the pull.
-    pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
-        #[cfg(test)]
-        if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
-        let skills = self.readable_skills(skills, names)?;
-        let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
-        skills.into_iter().zip(opened)
-            .map(|(skill, opened)| Ok(match opened {
-                Ok(opened) => PulledSkill::Row(opened.apply(skill)),
-                Err(reason) => {
-                    let project = self.pulled_project(skill.project, names)?;
-                    PulledSkill::Held(HeldSkill {
-                        scope: skill.scope, project, name: skill.name, version: skill.version, seq: skill.seq,
-                        reason: reason.to_string(),
-                    })
-                }
-            }))
-            .collect()
-    }
-
-    /// `skills` opened, or for each row whose files don't open here the
-    /// reason (`content_failure`). One `Crypt` request; a request that fails
-    /// because of a row's content is split in two and each half tried
-    /// again, so one bad row among n costs about 2·log₂(n) requests more,
-    /// and only after a failure. Any other failure stops it.
-    fn open_or_hold(&self, skills: &[Skill], names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<std::result::Result<OpenedSkill, &'static str>>> {
-        match self.open_skill_rows(skills, true, names) {
-            Ok(opened) => Ok(opened.into_iter().map(Ok).collect()),
-            Err(e) => match content_failure(&e) {
-                Some(reason) if skills.len() == 1 => Ok(vec![Err(reason)]),
-                Some(_) => {
-                    let (first, second) = skills.split_at(skills.len() / 2);
-                    let mut opened = self.open_or_hold(first, names)?;
-                    opened.extend(self.open_or_hold(second, names)?);
-                    Ok(opened)
-                }
-                None => Err(e),
-            },
-        }
-    }
-
-    /// The project of a held row as its readable versions would be stored:
-    /// its name if this Atem has one, else the hash (see `project_name`).
-    fn pulled_project(&self, project: String, names: &std::sync::OnceLock<ProjectNames>) -> Result<String> {
-        if !project.starts_with("h1.") { return Ok(project); }
-        self.project_name(Some(self.cached_names(names)?), project, true)
-    }
-
-    /// project_names.json from `cache`, read into it the first time.
-    fn cached_names<'a>(&self, cache: &'a std::sync::OnceLock<ProjectNames>) -> Result<&'a ProjectNames> {
-        if let Some(names) = cache.get() { return Ok(names); }
-        let names = self.names()?;
-        Ok(cache.get_or_init(|| names))
-    }
-
-    /// What opening `skills` changes in each row (its project named, its
-    /// files opened, its content hash made plain), from references, so a
-    /// page that fails is still whole for `open_pulled_skills`.
-    fn open_skill_rows(&self, skills: &[Skill], keep_unresolved: bool, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<OpenedSkill>> {
-        if self.should_encrypt() && skills.iter().any(plain_skill) {
-            bail!(
-                "a skill version the relay served in plain text reached the opening; it is never read"
-            );
-        }
-        let names = if skills.iter().any(|skill| skill.project.starts_with("h1.")) { Some(self.cached_names(names)?) } else { None };
-        let sealed = |skill: &Skill| skill.files.keys().any(|path| path.starts_with("e1."));
-        let mut ops = Vec::new();
-        for skill in skills.iter().filter(|skill| sealed(skill)) {
-            let record = skill_record(skill);
-            for (path, bytes) in &skill.files {
-                if !path.is_empty() { ops.push(CryptOp::open(&record, "path", path)); }
-                let envelope = std::str::from_utf8(bytes).map_err(|_| MalformedSkillField(SKILL_CIPHERTEXT_NOT_UTF8))?;
-                if !envelope.is_empty() { ops.push(CryptOp::open(&record, &format!("file:{path}"), envelope)); }
-            }
-        }
-        let mut results = self.run(ops)?.into_iter();
-        skills.iter()
-            .map(|skill| {
-                let project = if skill.project.starts_with("h1.") {
-                    Some(self.project_name(names, skill.project.clone(), keep_unresolved)?)
-                } else {
-                    None
-                };
-                let files = if sealed(skill) {
-                    let mut files = std::collections::BTreeMap::new();
-                    for (path, bytes) in &skill.files {
-                        let plain_path = if path.is_empty() { Vec::new() } else { next_plain(&mut results)? };
-                        let plain_path = String::from_utf8(plain_path).map_err(|_| MalformedSkillField(SKILL_PATH_NOT_UTF8))?;
-                        let plain = if bytes.is_empty() { Vec::new() } else { next_plain(&mut results)? };
-                        files.insert(plain_path, plain);
-                    }
-                    Some(files)
-                } else {
-                    None
-                };
-                let content_hash = skill.content_hash.starts_with("h1.")
-                    .then(|| skill_hash(files.as_ref().unwrap_or(&skill.files)));
-                Ok(OpenedSkill { project, files, content_hash })
+    /// Vault texts sealed, each for its vault's id and field.
+    pub fn seal_vault(&self, texts: &[(&str, VaultField, &str)]) -> Result<Vec<String>> {
+        let ops = texts
+            .iter()
+            .map(|(id, field, text)| CryptOp::SealVault {
+                id: (*id).into(),
+                field: *field,
+                text: Zeroizing::new((*text).into()),
+            })
+            .collect();
+        self.run(ops)?
+            .into_iter()
+            .map(|out| match out {
+                CryptOut::Sealed { text } => Ok(text),
+                _ => Err(unexpected()),
             })
             .collect()
     }
 
-    /// The name of the `h1.` project `hash` from `names`. Without one, a
-    /// well-formed hash stays as it is when `keep_unresolved`; anything else
-    /// fails the page (`unknown_project`).
-    fn project_name(&self, names: Option<&crate::memory::project_names::ProjectNames>, hash: String, keep_unresolved: bool) -> Result<String> {
-        match names.and_then(|names| names.name(&self.data_account, &hash)) {
-            Some(name) => Ok(name.to_string()),
-            None if !keep_unresolved => bail!(self.unknown_project(&hash)),
-            None if !is_unresolved_project(&hash) => bail!(MALFORMED_PROJECT),
-            None => Ok(hash),
-        }
+    /// Vault texts opened, each for its vault's id and field; `None` for one
+    /// that doesn't open whatever key this host gets.
+    pub fn open_vault(&self, texts: &[(&str, VaultField, &str)]) -> Result<Vec<Option<String>>> {
+        let ops = texts
+            .iter()
+            .map(|(id, field, text)| CryptOp::OpenVault {
+                id: (*id).into(),
+                field: *field,
+                text: (*text).into(),
+            })
+            .collect();
+        self.run(ops)?
+            .into_iter()
+            .map(|out| match out {
+                CryptOut::Opened { mut text } => Ok(Some(std::mem::take(&mut *text))),
+                CryptOut::Unopened { .. } => Ok(None),
+                _ => Err(unexpected()),
+            })
+            .collect()
     }
 
     /// The error of a strict open (a migration's rewrite, a restored
-    /// version) that meets the project hash `hash` it can't name. It names
-    /// the hash's kid when the hash is well formed (nothing else of the
-    /// relay's text), so a failing pass says which key's rows it was. Under
-    /// a kid this host holds and hasn't retired (or while the agent is
-    /// locked): the name is unknown here, and a device that used it records
-    /// it. Under one it lacks (listed but its `K` not held, or retired only
-    /// failing closed): no name can be learned until it holds the key, so
-    /// it says so. Under one it drops: never learned here (a row like that
-    /// is dropped before the opening, `drops_project`).
-    fn unknown_project(&self, hash: &str) -> String {
-        let Some(kid) = atem_client::repo::kid_of_repo_key_hash(hash) else {
-            return format!("{UNKNOWN_PROJECT}; {UNKNOWN_PROJECT_ADVICE}");
-        };
+    /// version) that meets the repo hash `hash` it can't name. It names
+    /// the hash's kid (nothing else of the relay's text), so a failing pass
+    /// says which key's rows it was. Under a kid this host holds and hasn't
+    /// retired (or while the agent is locked): the name is unknown here, and
+    /// a device that used it records it. Under one it lacks (listed but its
+    /// `K` not held, or retired only failing closed): no name can be learned
+    /// until it holds the key, so it says so. Under one it drops: never
+    /// learned here (a row like that is dropped before the opening,
+    /// `drops_repo`).
+    fn unknown_repo(&self, hash: &str) -> String {
+        let kid = atem_client::repo::kid_of_repo_key_hash(hash).unwrap_or_default();
         if self.locked || self.hashable.iter().any(|held| held == kid) {
-            format!("{UNKNOWN_PROJECT} (a project hash under {kid}); {UNKNOWN_PROJECT_ADVICE}")
+            format!("{UNKNOWN_REPO} (a repo hash under {kid}); {UNKNOWN_REPO_ADVICE}")
         } else if self.drops_kid(hash, "h1") {
             format!(
-                "{UNKNOWN_PROJECT} (a project hash under {kid}, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
+                "{UNKNOWN_REPO} (a repo hash under {kid}, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
             )
         } else {
             format!(
-                "this host lacks key {kid} (or can't use it now), which an encrypted project name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again"
+                "this host lacks key {kid} (or can't use it now), which an encrypted repo name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again"
             )
         }
     }
 
-    /// Names what it can of the pulled project hashes `hashes`, learning
-    /// first: every project key it knows and those of the project-name
-    /// directory (`known`) hashed under each kid an unnamed hash names that
+    /// Names what it can of the pulled repo hashes `hashes`, learning
+    /// first: every repo key it knows and those of the directory of repo
+    /// names (`known`) hashed under each kid an unnamed hash names that
     /// the agent holds (`learn_names`), and, when one under the current kid
     /// still has no name, it hashes under that kid, and records in
-    /// project_names.json (which also feeds the credential-project reports),
-    /// `current` (the checkout a sync runs in) and every project key it
+    /// repo_names.json (which also feeds the credential-project reports),
+    /// `current` (the checkout a sync runs in) and every repo key it
     /// knows only under another kid (after a rotation). Best effort: a
-    /// locked agent leaves them for a later sync. While not encrypting
-    /// nothing is hashed.
-    pub fn learn_project_names(&self, hashes: &[String], current: Option<&str>, known: &[String]) -> Result<ProjectNaming> {
-        let mut names = if self.should_encrypt() {
-            self.learn_names(hashes.iter().map(String::as_str), known)?
-        } else {
-            self.names()?
-        };
+    /// locked agent leaves them for a later sync.
+    pub fn learn_repos(&self, hashes: &[String], current: Option<&str>, known: &[String]) -> Result<RepoNaming> {
+        let mut names = self.learn_names(hashes.iter().map(String::as_str), known)?;
         let account = self.data_account.as_str();
-        let unnamed_current = hashes.iter().any(|hash| {
-            names.name(account, hash).is_none()
-                && self.kid.is_some()
-                && atem_client::repo::kid_of_repo_key_hash(hash) == self.kid.as_deref()
-        });
+        let kid_of = atem_client::repo::kid_of_repo_key_hash;
         if let Some(kid) = self.kid.as_deref()
-            && self.should_encrypt()
-            && unnamed_current {
-            let learn: std::collections::BTreeSet<String> = names.projects(account).into_iter()
+            && hashes.iter().any(|hash| names.name(account, hash).is_none() && kid_of(hash) == Some(kid))
+        {
+            let learn: std::collections::BTreeSet<String> = names.repos(account).into_iter()
                 .chain(current.map(str::to_string))
-                .filter(|project| !project.is_empty() && !is_unresolved_project(project) && !names.hashed_under(account, kid, project))
+                .filter(|repo| atem_client::repo::is_repo_key(repo) && !names.hashed_under(account, kid, repo))
                 .collect();
-            if !learn.is_empty() && self.wire_projects(&learn.into_iter().collect::<Vec<_>>()).is_ok() {
-                names = self.names()?;
+            if !learn.is_empty() && self.row_scopes(learn.into_iter().map(Scope::Repo).collect()).is_ok() {
+                names = self.repo_names()?;
             }
         }
-        let mut naming = ProjectNaming::default();
+        let mut naming = RepoNaming::default();
         for hash in hashes {
             match names.name(account, hash) {
                 Some(name) => naming.named.push((hash.clone(), name.to_string())),
-                None if !self.should_encrypt()
-                    || atem_client::repo::kid_of_repo_key_hash(hash) != self.kid.as_deref() => {
-                    if self.drops_project(&names, hash) {
+                None if kid_of(hash) != self.kid.as_deref() => {
+                    if self.drops_kid(hash, "h1") {
                         naming.dropped.push(hash.clone());
                     }
                     naming.stale.push(hash.clone())
@@ -1659,37 +1330,36 @@ impl EncryptionContext {
         Ok(naming)
     }
 
-    /// Puts every project that is a hash this Atem has named since it was
+    /// Puts every repo that is a hash this Atem has named since it was
     /// pulled back under its name, so a push sends it like any other (hashed
-    /// under the current kid while encrypting, plain while not). One it
-    /// still can't name stays the hash it came as.
-    pub fn name_hashes<'a>(&self, projects: impl IntoIterator<Item = &'a mut String>) -> Result<()> {
-        let hashes: Vec<&mut String> = projects.into_iter().filter(|project| is_unresolved_project(project)).collect();
-        if hashes.is_empty() { return Ok(()); }
-        let names = self.names()?;
-        for project in hashes {
-            if let Some(name) = names.name(&self.data_account, project) {
-                *project = name.to_string();
+    /// under the current kid). One it still can't name stays the hash it
+    /// came as.
+    pub fn name_scopes<'a>(&self, scopes: impl IntoIterator<Item = &'a mut Scope>) -> Result<()> {
+        let unnamed: Vec<&mut Scope> = scopes.into_iter().filter(|scope| scope.is_unnamed()).collect();
+        if unnamed.is_empty() { return Ok(()); }
+        let names = self.repo_names()?;
+        for scope in unnamed {
+            if let Some(name) = names.name(&self.data_account, scope.id()) {
+                *scope = Scope::Repo(name.to_string());
             }
         }
         Ok(())
     }
 
-    /// Learns the names of the `h1.` project hashes among `hashes` that
-    /// project_names.json has none for: every project key it records for the
-    /// account, and those in `known` (the project-name directory's), hashed
-    /// under each kid those hashes name that the agent holds and hasn't
-    /// retired (`CryptOp::keyed_hash_under`), and recorded. So a host that
-    /// used a project under one key names its rows under another (a
-    /// migration's older kid), and one that never used it names it from the
-    /// directory. project_names.json as it is then. A hash under a kid the
-    /// agent doesn't hold stays unnamed.
+    /// Learns the names of the `h1.` repo hashes among `hashes` that
+    /// repo_names.json has none for: every repo key it records for the
+    /// account, and those in `known` (the directory's), hashed under each
+    /// kid those hashes name that the agent holds and hasn't retired, and
+    /// recorded. So a host that used a repo under one key names its rows
+    /// under another (a migration's older kid), and one that never used it
+    /// names it from the directory. repo_names.json as it is then. A hash
+    /// under a kid the agent doesn't hold stays unnamed.
     pub fn learn_names<'a>(
         &self,
         hashes: impl IntoIterator<Item = &'a str>,
         known: &[String],
-    ) -> Result<ProjectNames> {
-        let names = self.names()?;
+    ) -> Result<RepoNames> {
+        let names = self.repo_names()?;
         let account = self.data_account.as_str();
         let kids: std::collections::BTreeSet<&str> = hashes
             .into_iter()
@@ -1697,152 +1367,85 @@ impl EncryptionContext {
             .filter_map(atem_client::repo::kid_of_repo_key_hash)
             .filter(|kid| self.hashable.iter().any(|held| held == kid))
             .collect();
-        if kids.is_empty() || self.agent.is_none() {
+        if kids.is_empty() {
             return Ok(names);
         }
-        let projects: std::collections::BTreeSet<String> = names
-            .projects(account)
+        let repos: std::collections::BTreeSet<String> = names
+            .repos(account)
             .into_iter()
             .chain(known.iter().cloned())
-            .filter(|project| !project.is_empty() && !is_unresolved_project(project))
+            .filter(|repo| atem_client::repo::is_repo_key(repo))
             .collect();
         let hashed = names.hashed(account);
-        let pairs: Vec<(&str, &String)> = kids
+        let ops: Vec<CryptOp> = kids
             .iter()
-            .flat_map(|kid| projects.iter().map(move |project| (*kid, project)))
-            .filter(|(kid, project)| !hashed.contains(&((*kid).to_owned(), (*project).clone())))
+            .flat_map(|kid| repos.iter().map(move |repo| (kid.to_string(), repo.clone())))
+            .filter(|pair| !hashed.contains(pair))
+            .map(|(kid, repo)| CryptOp::RowScope {
+                scope: Scope::Repo(repo),
+                kid: Some(kid),
+            })
             .collect();
-        if pairs.is_empty() {
+        if ops.is_empty() {
             return Ok(names);
         }
-        let ops = pairs
-            .iter()
-            .map(|(kid, project)| CryptOp::keyed_hash_under(project.as_bytes(), kid))
-            .collect();
-        let mut results = self.run(ops)?.into_iter();
-        let learned = pairs
-            .into_iter()
-            .map(|(_, project)| Ok((next_text(&mut results)?, project.clone())))
-            .collect::<Result<Vec<_>>>()?;
-        self.remember(learned)?;
-        self.names()
+        self.sealed(ops, |out| match out {
+            CryptOut::RowScope { scope } => Some(scope),
+            _ => None,
+        }, |scope| scope)?;
+        self.repo_names()
     }
 
-    /// Whether `names` (project_names.json) lets this host name `project`:
-    /// not an `h1.` hash, or one it records a name for.
-    pub fn names_project(&self, names: &ProjectNames, project: &str) -> bool {
-        !project.starts_with("h1.") || names.name(&self.data_account, project).is_some()
+    /// Whether `names` (repo_names.json) lets this host name the repo
+    /// `scope` carries: none, or one it records a name for.
+    pub fn names_repo(&self, names: &RepoNames, scope: &RowScope) -> bool {
+        scope.repo().is_empty() || names.name(&self.data_account, scope.repo()).is_some()
     }
 
-    /// Whether a migration leaves a row whose project is `project` as it is
-    /// (counted in `remaining`): a project hash `names` can't name, under a
-    /// kid this host holds (it could hash a name under it) or a malformed
-    /// one. A hash under a listed kid this host doesn't hold isn't left: the
-    /// row fails the pass as any row under that kid does (its content can't
-    /// be opened either), with the way to get the key, never counted as a
-    /// project this host never used. Nor is a hash `names` can't name under
-    /// a kid this host drops (unlisted, or retired by an applied `on`): this
-    /// host can never learn its name, so its row is dropped unread before
-    /// this is asked (`drops_project`), never counted; a host that recorded
-    /// the name migrates it.
-    pub fn leaves(&self, names: &ProjectNames, project: &str) -> bool {
-        !self.names_project(names, project)
-            && atem_client::repo::kid_of_repo_key_hash(project)
-                .is_none_or(|kid| self.hashable.iter().any(|held| held == kid))
+    /// Whether a migration leaves a row under `scope` as it is (counted in
+    /// `remaining`): a repo `names` can't name, under a kid this host holds
+    /// (it could hash a name under it). A hash under a listed kid this host
+    /// doesn't hold isn't left: the row fails the pass as any row under that
+    /// kid does (its content can't be opened either), with the way to get
+    /// the key, never counted as a repo this host never used. Nor is one
+    /// under a kid this host drops (unlisted, or retired by an applied
+    /// `on`): this host can never learn its name, so its row is dropped
+    /// unread before this is asked (`drops_repo`), never counted; a host
+    /// that recorded the name migrates it.
+    pub fn leaves(&self, names: &RepoNames, scope: &RowScope) -> bool {
+        !self.names_repo(names, scope)
+            && atem_client::repo::kid_of_repo_key_hash(scope.repo())
+                .is_some_and(|kid| self.hashable.iter().any(|held| held == kid))
     }
 
-    /// The digest of the project names project_names.json records for this
+    /// The digest of the repo names repo_names.json records for this
     /// account (`names`): what a later pass compares to tell whether it
     /// could name more (`migration::PassInputs`).
-    pub fn names_digest(&self, names: &ProjectNames) -> atem_client::encoding::Hash32 {
-        let projects = names.projects(&self.data_account);
-        crate::memory::migration::names_digest(projects.iter().map(String::as_str))
+    pub fn names_digest(&self, names: &RepoNames) -> atem_client::encoding::Hash32 {
+        let repos = names.repos(&self.data_account);
+        crate::memory::migration::names_digest(repos.iter().map(String::as_str))
     }
 
-    /// project_names.json (a migration's read-back judges each page by it).
-    pub fn project_names(&self) -> Result<ProjectNames> {
-        self.names()
+    /// repo_names.json.
+    pub fn repo_names(&self) -> Result<RepoNames> {
+        RepoNames::load_from(&self.names_path)
     }
 
-    /// The project keys project_names.json records for this account (never
-    /// the labels): what a sync adds to the project-name directory.
-    pub fn recorded_projects(&self) -> Result<Vec<String>> {
-        Ok(self.names()?.projects(&self.data_account))
+    /// The repo keys repo_names.json records for this account (never the
+    /// labels): what a sync adds to the directory of repo names.
+    pub fn recorded_repos(&self) -> Result<Vec<String>> {
+        Ok(self.repo_names()?.repos(&self.data_account))
     }
 
-    /// The digest of those project keys (`names_digest`): what a sync's
+    /// The digest of those repo keys (`names_digest`): what a sync's
     /// mark of the directory compares.
     pub fn recorded_digest(&self) -> Result<atem_client::encoding::Hash32> {
-        Ok(self.names_digest(&self.names()?))
+        Ok(self.names_digest(&self.repo_names()?))
     }
 
     fn remember(&self, names: Vec<(String, String)>) -> Result<()> {
-        crate::memory::project_names::remember(&self.names_path, &self.data_account, names)
+        crate::memory::repo_names::remember(&self.names_path, &self.data_account, names)
     }
-
-    fn names(&self) -> Result<crate::memory::project_names::ProjectNames> {
-        crate::memory::project_names::ProjectNames::load_from(&self.names_path)
-    }
-}
-
-/// What opening one skill row changes (`open_skill_rows`); `None` keeps
-/// the row's own value.
-struct OpenedSkill {
-    project: Option<String>,
-    files: Option<std::collections::BTreeMap<String, Vec<u8>>>,
-    content_hash: Option<String>,
-}
-
-impl OpenedSkill {
-    fn apply(self, mut skill: Skill) -> Skill {
-        if let Some(project) = self.project { skill.project = project; }
-        if let Some(files) = self.files { skill.files = files; }
-        if let Some(content_hash) = self.content_hash { skill.content_hash = content_hash; }
-        skill
-    }
-}
-
-const SKILL_CIPHERTEXT_NOT_UTF8: &str = "skill ciphertext is not UTF-8";
-const SKILL_PATH_NOT_UTF8: &str = "skill path is not UTF-8";
-
-/// A skill field this side finds malformed (its ciphertext or its opened
-/// path isn't UTF-8): a content failure by kind (`content_failure`).
-#[derive(Debug)]
-struct MalformedSkillField(&'static str);
-
-impl std::fmt::Display for MalformedSkillField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
-    }
-}
-
-impl std::error::Error for MalformedSkillField {}
-
-/// The errors that say a field's content doesn't open here: it fails to
-/// authenticate, or is malformed inside a well-formed row. The two this
-/// side finds have a kind (`MalformedSkillField`). The cred agent gives no
-/// error kind, only text, so its failures are matched against the shared
-/// constants it uses itself (`account_keys::FIELD_CONTENT_FAILURES`), and
-/// anything else (another build's wording, a locked agent, a key this
-/// device doesn't hold) is not a content failure: the caller stops.
-fn content_failure(error: &anyhow::Error) -> Option<&'static str> {
-    content_failure_of(error)
-}
-
-/// Whether `error` says a field's content doesn't open here
-/// (`content_failure`): the project-name directory skips such an entry.
-pub(crate) fn is_content_failure(error: &anyhow::Error) -> bool {
-    content_failure_of(error).is_some()
-}
-
-fn content_failure_of(error: &anyhow::Error) -> Option<&'static str> {
-    if let Some(local) = error.downcast_ref::<MalformedSkillField>() {
-        return Some(local.0);
-    }
-    let text = format!("{error:#}");
-    crate::memory::account_keys::FIELD_CONTENT_FAILURES.iter()
-        .find(|failure| text.contains(**failure))
-        .copied()
 }
 
 /// A pass held one context while the account's current kid moved (a
@@ -1851,19 +1454,15 @@ fn content_failure_of(error: &anyhow::Error) -> Option<&'static str> {
 pub const KEY_CHANGED: &str = "the account's current key changed during this pass; it stops (the next sync seals under the new key)";
 
 /// A field under a key id this device doesn't hold (a device lagging a key
-/// rotation, `FIELD_UNAVAILABLE_KID`): the way to get the key.
+/// rotation, `row_ops::UNAVAILABLE_KID`): the way to get the key.
 pub(crate) const KEY_NOT_HELD: &str = "a skill is sealed under a key id this device doesn't hold; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the current key from Astation, then sync again (if every device reports this, the row is under a key no device keeps)";
 
 fn with_key_guidance(error: anyhow::Error) -> anyhow::Error {
-    if format!("{error:#}").contains(crate::memory::account_keys::FIELD_UNAVAILABLE_KID) {
+    if format!("{error:#}").contains(crate::memory::row_ops::UNAVAILABLE_KID) {
         error.context(KEY_NOT_HELD)
     } else {
         error
     }
-}
-
-fn skill_record(skill: &Skill) -> String {
-    format!("{}:{}:{}", skill.scope.as_str(), skill.name, skill.version)
 }
 
 /// What counts now, read live (never the memo).
@@ -1889,17 +1488,16 @@ async fn live_context(
 /// sealed again under the counting kid, a row already under it is left as
 /// it is, and a row the relay served in plain text is skipped (never read
 /// or sealed: encryption is the only mode); then everything is read back.
-/// A memory row or skill version under a project this host can't name is
+/// A memory row or skill version under a repo this host can't name is
 /// left as it is (never rewritten or dropped) and counted: the rows left,
-/// the report's `remaining` (a host that can name them, or the
-/// project-name directory, finishes them; a later pass after this host
-/// learns the names too). One whose project hash it can't name and is
-/// under a kid this host drops (unlisted, or retired by an applied `on`)
-/// is dropped unread instead, never counted: this host can never learn
-/// that name (`EncryptionContext::drops_project`), and a host that recorded
-/// it migrates the row. It reads the project-name directory first
-/// (`project_directory`), whose names it hashes under the rows' kids. Vault
-/// fields carry no project, so a vault (the directory too) migrates whole.
+/// the report's `remaining` (a host that can name them, or the directory
+/// of repo names, finishes them; a later pass after this host learns the
+/// names too). One whose repo hash it can't name and is under a kid this
+/// host drops (unlisted, or retired by an applied `on`) is dropped unread
+/// instead, never counted: this host can never learn that name
+/// (`EncryptionContext::drops_repo`), and a host that recorded it migrates
+/// the row. It reads the directory first (`repo_directory`), whose names it
+/// hashes under the rows' kids.
 /// `None` when no `enabling` state counts. A kid that
 /// moves during the pass stops it (`KEY_CHANGED`). Callers run it through
 /// `migration::migrate_and_report`.
@@ -1915,24 +1513,24 @@ pub async fn migrate_account_in(
         return Ok(None);
     }
     let (knowledge, vault) = relay_clients(astation_id, src, &agent)?;
-    let log = crate::memory::project_directory::log_hourly;
-    // The project-name directory first: this host's names published (every
+    let log = crate::memory::repo_directory::log_hourly;
+    // The directory of repo names first: this host's names published (every
     // v2 host's pass runs, whatever its owner and agents do; only while it
     // can seal under the current kid), then the pass names what any host
     // recorded there. One that doesn't read leaves those rows for a later
     // pass.
-    let (known, directory) = match crate::memory::project_directory::Directory::load(&vault).await {
+    let (known, directory) = match crate::memory::repo_directory::Directory::load(&vault).await {
         Ok(mut directory) => {
             for (key, line) in directory.log_lines() {
                 log(&key, &line);
             }
             let recorded = encryption
-                .blocking(|encryption| encryption.recorded_projects())
+                .blocking(|encryption| encryption.recorded_repos())
                 .await?;
             if let Err(error) = directory.add(&vault, recorded).await {
                 log(
                     "directory-publish",
-                    &format!("atem: the project-name directory wasn't updated ({error:#}); the migration goes on"),
+                    &format!("atem: the directory of repo names wasn't updated ({error:#}); the migration goes on"),
                 );
             }
             let known = directory.known();
@@ -1942,14 +1540,14 @@ pub async fn migrate_account_in(
         Err(error) => {
             log(
                 "directory-read",
-                &format!("atem: the project-name directory wasn't read ({error:#}); the migration names what this host knows"),
+                &format!("atem: the directory of repo names wasn't read ({error:#}); the migration names what this host knows"),
             );
             (Vec::new(), None)
         }
     };
     if let Some(last) = unchanged {
         let names = encryption
-            .blocking(|encryption| Ok(encryption.names_digest(&encryption.project_names()?)))
+            .blocking(|encryption| encryption.recorded_digest())
             .await?;
         // A directory that didn't read tells nothing: the hourly pass goes.
         if names == last.names && directory.is_none_or(|digest| Some(digest) == last.directory) {
@@ -2006,12 +1604,7 @@ fn relay_clients(
     if paired.astation_id != astation_id {
         bail!("the active pairing does not match the encryption account");
     }
-    let client_id = src
-        .config
-        .instance_id
-        .clone()
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(crate::config::AtemConfig::ensure_instance_id);
+    let client_id = require_verified(&src.paths.cred, astation_id)?;
     let knowledge = crate::memory::api::KnowledgeClient::new(
         paired.relay_base.clone(),
         client_id.clone(),
@@ -2020,9 +1613,7 @@ fn relay_clients(
     )
     .with_encryption(src.paths.cred.clone(), agent.clone());
     // The same HTTP client (one built per pass, not two).
-    let vault = knowledge
-        .vault()
-        .ok_or_else(|| anyhow!("the vault client wasn't made"))?;
+    let vault = knowledge.vault();
     Ok((knowledge, vault))
 }
 
@@ -2170,7 +1761,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (device, context) = device(dir.path(), EncryptionMode::On);
         let wire = context.wire_project("github.com/agora/atem").unwrap();
-        let names = crate::memory::project_names::ProjectNames::load_from(&device.paths.project_names).unwrap();
+        let names = crate::memory::repo_names::RepoNames::load_from(&device.paths.repo_names).unwrap();
         assert_eq!(names.name("acct", &wire), Some("github.com/agora/atem"));
         let unknown = Memory { id: "mem-9".into(), project: "h1.0123abcd.ff".into(), ..Memory::default() };
         let error = context.decrypt_memory(unknown).unwrap_err().to_string();
@@ -2333,7 +1924,7 @@ mod tests {
     /// name or one an applied `on` retired. A kid retired only failing
     /// closed (the floor not reading) is never dropped: its rows don't open,
     /// and the pull stops or the pass fails. A project hash is judged with
-    /// project_names.json (`unreadable_memory_named`): one this host can't
+    /// repo_names.json (`unreadable_memory_named`): one this host can't
     /// name under a kid `on` retired or the list doesn't name drops its
     /// row, also when it is the row's only sealed field (it can never learn
     /// that name), and so does a malformed one whose "kid" isn't listed;
@@ -2365,14 +1956,14 @@ mod tests {
             ..memory("mem-1", "", "x")
         };
         // No name recorded, and the name recorded under the retired kid.
-        let none = ProjectNames::default();
-        crate::memory::project_names::remember(
-            &device.paths.project_names,
+        let none = RepoNames::default();
+        crate::memory::repo_names::remember(
+            &device.paths.repo_names,
             &context.data_account,
             vec![(hash("00112233"), "github.com/agora/known".into())],
         )
         .unwrap();
-        let known = context.project_names().unwrap();
+        let known = context.repo_names().unwrap();
         assert_eq!(
             context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
             None
@@ -2514,7 +2105,7 @@ mod tests {
             "its files under the current kid change nothing"
         );
         assert!(context.skips_skill(&none, &bare(hash("00112233"))));
-        // project_names.json records the name of `hash("00112233")` only.
+        // repo_names.json records the name of `hash("00112233")` only.
         let unrecorded = format!("h1.00112233.{}", "cd".repeat(32));
         assert!(context.decrypt_skill(bare(hash("00112233"))).is_ok(), "named: read");
         let error = context.decrypt_skill(bare(unrecorded)).unwrap_err().to_string();
@@ -2618,7 +2209,7 @@ mod tests {
                 .to_string(),
             NOT_VERIFIED
         );
-        assert!(!paths.project_names.exists());
+        assert!(!paths.repo_names.exists());
         let plain = memory("mem-1", "github.com/agora/atem", "fact");
         let device = UnlockedDevice::new(dir.path());
         let keyless =

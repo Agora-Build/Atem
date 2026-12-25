@@ -1,12 +1,14 @@
 //! Cross-agent apply: one canonical store, written into each agent's native
 //! locations. Agents only declare paths and instruction lines; one shared
 //! code path does the writing and the safety checks.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use atem_client::rows::scope::RowScope;
 use crate::memory::block::{self, CODEX_CAPTURE_INSTRUCTION, CODEX_REPLACE_INSTRUCTION, CREDENTIAL_INSTRUCTION};
 use crate::memory::gitguard;
 use crate::memory::model::{Memory, Scope, Skill};
-use crate::memory::project::RepoInfo;
-use crate::memory::skills_fs::{self, DirState};
+use crate::memory::repo::{repo_name, RepoInfo};
+use crate::memory::skills_fs::{self, DirState, SkillMarker};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mark {
@@ -38,12 +40,64 @@ impl ReportLine {
     }
 }
 
+/// This host, where on it a command runs, and which scopes apply there.
 #[derive(Debug, Clone)]
 pub struct Ctx {
     pub home: PathBuf,
+    /// The checkout it runs in.
     pub repo: Option<RepoInfo>,
+    /// This host's `atem_id`.
     pub atem_id: String,
     pub allow_tracked: bool,
+    /// This host's projects at its committed device list: address by id.
+    pub projects: BTreeMap<String, String>,
+    /// The scopes that apply where it runs, the closest first
+    /// (memory-and-vault-scopes.md "What a host applies").
+    pub applied: Vec<Scope>,
+}
+
+impl Ctx {
+    /// Whether this host may keep a row in `scope`: never another host's, nor
+    /// one of a project it isn't in.
+    pub fn sent(&self, scope: &RowScope) -> bool {
+        match scope.scope() {
+            "host" => scope.host() == self.atem_id,
+            "project" => self.projects.contains_key(scope.project()),
+            _ => true,
+        }
+    }
+
+    pub fn applies(&self, scope: &Scope) -> bool {
+        self.applied.contains(scope)
+    }
+
+    /// `scope` as it is shown: a project by its address.
+    pub fn label(&self, scope: &Scope) -> String {
+        match scope {
+            Scope::Global => "global".into(),
+            Scope::Host(id) if *id == self.atem_id => "host".into(),
+            Scope::Host(id) => format!("host {id}"),
+            Scope::Project(id) => format!("project {}", self.projects.get(id).unwrap_or(id)),
+            Scope::Repo(repo) => format!("repo {}", repo_name(repo, self.repo.as_ref())),
+        }
+    }
+}
+
+/// Where a scope's facts and skills are written: a repo's and a project's in
+/// the checkout, a host's and the global ones in the user's own files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    User,
+    Checkout,
+}
+
+impl Level {
+    fn of(scope: &Scope) -> Level {
+        match scope {
+            Scope::Repo(_) | Scope::Project(_) => Level::Checkout,
+            Scope::Host(_) | Scope::Global => Level::User,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,23 +125,34 @@ impl Agent {
         }
     }
 
-    pub fn project_memory_file(&self, repo_root: &Path) -> PathBuf {
+    pub fn checkout_memory_file(&self, repo_root: &Path) -> PathBuf {
         match self {
             Agent::Claude => repo_root.join("CLAUDE.local.md"),
             Agent::Codex => repo_root.join("AGENTS.md"),
         }
     }
 
-    pub fn skills_root(&self, ctx: &Ctx, scope: Scope) -> Option<PathBuf> {
+    /// Where the skills of `scope` are installed, and the checkout that is in.
+    pub fn skills_root<'a>(&self, ctx: &'a Ctx, scope: &Scope) -> Option<(PathBuf, Option<&'a Path>)> {
+        self.skills_dir(ctx, Level::of(scope))
+    }
+
+    /// Every directory Atem installs skills in from here.
+    pub fn skills_roots(&self, ctx: &Ctx) -> Vec<PathBuf> {
+        let levels = [Level::User, Level::Checkout];
+        levels.into_iter().filter_map(|level| self.skills_dir(ctx, level)).map(|(root, _)| root).collect()
+    }
+
+    fn skills_dir<'a>(&self, ctx: &'a Ctx, level: Level) -> Option<(PathBuf, Option<&'a Path>)> {
+        let checkout = match level {
+            Level::User => None,
+            Level::Checkout => Some(ctx.repo.as_ref()?.root.as_path()),
+        };
         let dot = match self {
             Agent::Claude => ".claude",
             Agent::Codex => ".agents",
         };
-        match scope {
-            Scope::Global => Some(ctx.home.join(dot).join("skills")),
-            Scope::Project => ctx.repo.as_ref().map(|r| r.root.join(dot).join("skills")),
-            Scope::Machine => None,
-        }
+        Some((checkout.unwrap_or(&ctx.home).join(dot).join("skills"), checkout))
     }
 
     pub fn instructions(&self) -> Vec<&'static str> {
@@ -102,12 +167,12 @@ impl Agent {
         *self == Agent::Codex
     }
 
-    /// Claude already has the project memories it harvested itself on this
-    /// machine (they live in its per-project memory dir). Global and machine
-    /// memories it harvested are still written to ~/.claude/CLAUDE.md, since
-    /// that per-project dir isn't loaded in other projects.
+    /// Claude already has the repo's memories it saved itself on this host
+    /// (they live in its own memory directory of that checkout). Those it
+    /// saved that got another scope are still written, since that directory
+    /// isn't loaded in other checkouts.
     pub fn skips_echo(&self, m: &Memory, ctx: &Ctx) -> bool {
-        *self == Agent::Claude && m.scope == Scope::Project
+        *self == Agent::Claude && matches!(m.scope, Scope::Repo(_))
             && m.source_agent == "claude" && m.source_machine == ctx.atem_id
     }
 }
@@ -117,9 +182,62 @@ pub fn valid_skill_name(n: &str) -> bool {
         && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// How close a scope is to the agent: when skills share a name, the closest
+/// one's keeps it.
+fn distance(scope: &Scope) -> usize {
+    match scope {
+        Scope::Repo(_) => 0,
+        Scope::Project(_) => 1,
+        Scope::Host(_) => 2,
+        Scope::Global => 3,
+    }
+}
+
+/// The skills installed at `level`, each with its directory's name: its own,
+/// or `<name>-<scope>` when a closer scope's skill has that name, or
+/// `<name>-<project address>` when another project's has it. The user's own
+/// skills directory serves every checkout, so there a skill gives way to a
+/// closer one of any repo or project of this host.
+fn installs<'a>(ctx: &Ctx, skills: &'a [Skill], level: Level) -> Vec<(String, &'a Skill)> {
+    let here = |s: &&Skill| !s.deleted && ctx.applies(&s.scope);
+    let on_host = |s: &&Skill| {
+        !s.deleted && match &s.scope {
+            Scope::Repo(_) => !s.scope.is_unnamed(),
+            Scope::Project(id) => ctx.projects.contains_key(id),
+            _ => ctx.applies(&s.scope),
+        }
+    };
+    let rivals: Vec<&Skill> = match level {
+        Level::User => skills.iter().filter(on_host).collect(),
+        Level::Checkout => skills.iter().filter(here).collect(),
+    };
+    skills.iter()
+        .filter(|s| here(s) && Level::of(&s.scope) == level)
+        .map(|s| {
+            let mut same = rivals.iter().filter(|r| r.name == s.name && r.scope != s.scope);
+            let name = match &s.scope {
+                Scope::Project(id) if same.clone().any(|r| matches!(r.scope, Scope::Project(_))) => {
+                    format!("{}-{}", s.name, ctx.projects.get(id).unwrap_or(id))
+                }
+                scope if same.any(|r| distance(&r.scope) < distance(scope)) => format!("{}-{}", s.name, scope.name()),
+                _ => s.name.clone(),
+            };
+            (name, s)
+        })
+        .collect()
+}
+
 /// The report targets `apply_skills` uses for this skill (one per agent).
-pub fn skill_targets(ctx: &Ctx, scope: Scope, name: &str) -> Vec<String> {
-    Agent::all().iter().filter_map(|a| a.skills_root(ctx, scope)).map(|r| display_path(&r.join(name), ctx)).collect()
+pub fn skill_targets(ctx: &Ctx, skills: &[Skill], scope: &Scope, name: &str) -> Vec<String> {
+    let installed: Vec<String> = installs(ctx, skills, Level::of(scope)).into_iter()
+        .filter(|(_, s)| s.scope == *scope && s.name == name)
+        .map(|(installed, _)| installed)
+        .collect();
+    Agent::all().iter()
+        .filter_map(|a| a.skills_root(ctx, scope))
+        .flat_map(|(root, _)| installed.iter().map(move |name| root.join(name)))
+        .map(|dir| display_path(&dir, ctx))
+        .collect()
 }
 
 fn display_path(p: &Path, ctx: &Ctx) -> String {
@@ -133,21 +251,17 @@ fn line(mark: Mark, target: String, detail: impl Into<String>) -> ReportLine {
     ReportLine { mark, target, detail: detail.into() }
 }
 
-/// Facts of a project this Atem can't name (`Memory::has_unresolved_project`)
-/// are never written anywhere, whatever their scope.
+/// Every fact whose scope applies here (`Ctx::applied`): never one of a repo
+/// this host can't name.
 pub fn apply_memory(agent: Agent, ctx: &Ctx, mems: &[Memory]) -> Vec<ReportLine> {
-    let visible: Vec<Memory> = mems.iter()
-        .filter(|m| m.is_valid() && !m.has_unresolved_project() && !agent.skips_echo(m, ctx))
-        .cloned().collect();
-    let global: Vec<Memory> = visible.iter()
-        .filter(|m| m.scope == Scope::Global || (m.scope == Scope::Machine && m.machine == ctx.atem_id))
-        .cloned().collect();
-    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &global, agent, ctx)];
+    let at = |level: Level| -> Vec<Memory> {
+        mems.iter()
+            .filter(|m| Level::of(&m.scope) == level && m.is_valid() && ctx.applies(&m.scope) && !agent.skips_echo(m, ctx))
+            .cloned().collect()
+    };
+    let mut report = vec![write_block(&agent.global_memory_file(ctx), None, &at(Level::User), agent, ctx)];
     if let Some(repo) = &ctx.repo {
-        let proj: Vec<Memory> = visible.iter()
-            .filter(|m| m.scope == Scope::Project && m.project == repo.key)
-            .cloned().collect();
-        report.push(write_block(&agent.project_memory_file(&repo.root), Some(&repo.root), &proj, agent, ctx));
+        report.push(write_block(&agent.checkout_memory_file(&repo.root), Some(&repo.root), &at(Level::Checkout), agent, ctx));
     }
     report
 }
@@ -191,8 +305,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 
 fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Agent, ctx: &Ctx) -> ReportLine {
     let target = display_path(path, ctx);
-    if let Some(root) = repo_root
-        && !ctx.allow_tracked && gitguard::is_tracked(root, path) {
+    if tracked(path, repo_root, ctx) {
         return line(Mark::Skipped, target, "skipped: tracked by git");
     }
     let existed = path.exists();
@@ -204,7 +317,7 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     } else {
         String::new()
     };
-    let sel = block::select_entries(mems, agent.shows_ids());
+    let sel = block::select_entries(mems, |scope| ctx.label(scope), agent.shows_ids());
     let rendered = block::render_block(&sel, &agent.instructions());
     let next = match block::splice(&current, &rendered) {
         Ok(n) => n,
@@ -225,71 +338,89 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     line(Mark::Applied, target, format!("{} memories", sel.entries.len()))
 }
 
-/// Like facts, a skill of a project this Atem can't name is never installed.
+/// Every skill whose scope applies here, installed under its name here
+/// (`installs`). A directory Atem wrote for a skill that has no such name any
+/// more (deleted, no longer applied, renamed) is removed.
 pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill]) -> Vec<ReportLine> {
     let mut report = Vec::new();
-    for s in skills {
-        if s.has_unresolved_project()
-            || (s.scope == Scope::Project && ctx.repo.as_ref().map(|r| r.key != s.project).unwrap_or(true)) {
-            continue;
-        }
-        let Some(root) = agent.skills_root(ctx, s.scope) else { continue };
-        if !valid_skill_name(&s.name) {
-            report.push(line(Mark::Clash, display_path(&root, ctx), format!("skipped: invalid skill name {:?}", s.name)));
-            continue;
-        }
-        let dir = root.join(&s.name);
-        let repo_root = if s.scope == Scope::Project { ctx.repo.as_ref().map(|r| r.root.clone()) } else { None };
-        if let Some(l) = apply_one_skill(&dir, repo_root.as_deref(), s, ctx) {
-            report.push(l);
+    for level in [Level::User, Level::Checkout] {
+        let Some((root, checkout)) = agent.skills_dir(ctx, level) else { continue };
+        let installs = installs(ctx, skills, level);
+        report.extend(remove_left(&root, checkout, level, &installs, skills, ctx));
+        for (name, s) in installs {
+            report.push(if valid_skill_name(&s.name) {
+                apply_one_skill(&root.join(name), checkout, s, ctx)
+            } else {
+                line(Mark::Clash, display_path(&root, ctx), format!("skipped: invalid skill name {:?}", s.name))
+            });
         }
     }
     report
 }
 
-fn apply_one_skill(dir: &Path, repo_root: Option<&Path>, s: &Skill, ctx: &Ctx) -> Option<ReportLine> {
-    let target = display_path(dir, ctx);
-    if let Some(root) = repo_root
-        && !ctx.allow_tracked && gitguard::is_tracked(root, dir) {
-        return Some(line(Mark::Skipped, target, "skipped: tracked by git"));
-    }
-    match skills_fs::dir_state(dir) {
-        DirState::Unmanaged => Some(line(Mark::Clash, target, "skipped: unmanaged skill with same name")),
-        DirState::Managed(marker) => {
-            if skills_fs::is_drifted(dir, &marker) {
-                return Some(line(Mark::Skipped, target,
-                    format!("skipped: edited locally — run `atem skill add {} --scope {}` to push the edit",
-                        dir.display(), s.scope.as_str())));
-            }
-            if s.deleted {
-                return Some(match std::fs::remove_dir_all(dir) {
-                    Ok(()) => line(Mark::Applied, target, "removed"),
-                    Err(e) => line(Mark::Skipped, target, format!("skipped: {}", e)),
-                });
-            }
-            if marker.hash == s.content_hash && marker.version == s.version {
-                return Some(line(Mark::Applied, target, format!("v{} (unchanged)", s.version)));
-            }
-            Some(match skills_fs::write_skill_dir(dir, s) {
-                Ok(()) => line(Mark::Applied, target, format!("v{}", s.version)),
-                Err(e) => line(Mark::Skipped, target, format!("skipped: {}", e)),
-            })
-        }
-        DirState::Missing => {
-            if s.deleted {
+/// Removes the directories in `root` that hold a skill of `skills` and
+/// aren't in `installs`. One of a skill this store doesn't have is left.
+fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(String, &Skill)], skills: &[Skill], ctx: &Ctx) -> Vec<ReportLine> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.iter()
+        .filter(|dir| !installs.iter().any(|(name, _)| dir.file_name().is_some_and(|at| at == name.as_str())))
+        .filter_map(|dir| {
+            let DirState::Managed(marker) = skills_fs::dir_state(dir) else { return None };
+            let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
+            if !known || Level::of(&marker.scope) != level {
                 return None;
             }
-            Some(match skills_fs::write_skill_dir(dir, s) {
-                Ok(()) => {
-                    if let Some(root) = repo_root {
-                        let _ = gitguard::exclude_locally(root, dir);
-                    }
-                    line(Mark::Applied, target, format!("v{}", s.version))
-                }
-                Err(e) => line(Mark::Skipped, target, format!("skipped: {}", e)),
+            Some(match kept(dir, checkout, &marker, ctx) {
+                Some(kept) => kept,
+                None => match std::fs::remove_dir_all(dir) {
+                    Ok(()) => line(Mark::Applied, display_path(dir, ctx), "removed"),
+                    Err(e) => line(Mark::Skipped, display_path(dir, ctx), format!("skipped: {}", e)),
+                },
             })
-        }
+        })
+        .collect()
+}
+
+/// Why the skill directory `dir` Atem wrote stays as it is, if it does:
+/// tracked by Git, or edited by hand.
+fn kept(dir: &Path, checkout: Option<&Path>, marker: &SkillMarker, ctx: &Ctx) -> Option<ReportLine> {
+    let target = display_path(dir, ctx);
+    if tracked(dir, checkout, ctx) {
+        return Some(line(Mark::Skipped, target, "skipped: tracked by git"));
     }
+    skills_fs::is_drifted(dir, marker).then(|| {
+        line(Mark::Skipped, target, format!("skipped: edited locally — run `atem skill add {}` to push the edit", dir.display()))
+    })
+}
+
+fn tracked(path: &Path, checkout: Option<&Path>, ctx: &Ctx) -> bool {
+    !ctx.allow_tracked && checkout.is_some_and(|root| gitguard::is_tracked(root, path))
+}
+
+fn apply_one_skill(dir: &Path, checkout: Option<&Path>, s: &Skill, ctx: &Ctx) -> ReportLine {
+    let target = display_path(dir, ctx);
+    let state = skills_fs::dir_state(dir);
+    match &state {
+        DirState::Unmanaged => return line(Mark::Clash, target, "skipped: unmanaged skill with same name"),
+        DirState::Managed(marker) => {
+            if let Some(kept) = kept(dir, checkout, marker, ctx) {
+                return kept;
+            }
+            if *marker == SkillMarker::of(s) {
+                return line(Mark::Applied, target, format!("v{} (unchanged)", s.version));
+            }
+        }
+        DirState::Missing if tracked(dir, checkout, ctx) => return line(Mark::Skipped, target, "skipped: tracked by git"),
+        DirState::Missing => {}
+    }
+    if let Err(e) = skills_fs::write_skill_dir(dir, s) {
+        return line(Mark::Skipped, target, format!("skipped: {}", e));
+    }
+    if let (Some(root), DirState::Missing) = (checkout, state) {
+        let _ = gitguard::exclude_locally(root, dir);
+    }
+    line(Mark::Applied, target, format!("v{}", s.version))
 }
 
 #[cfg(test)]

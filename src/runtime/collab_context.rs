@@ -203,10 +203,7 @@ impl RelayPublisher {
         {
             bail!("context profile changed");
         }
-        let id = src
-            .config
-            .instance_id
-            .ok_or_else(|| anyhow!("context profile changed"))?;
+        let id = verified.device_id.clone();
         Ok((
             KnowledgeClient::new(
                 paired.relay_base.clone(),
@@ -270,8 +267,8 @@ impl RelayPublisher {
     /// the account's key.
     async fn read_vault(&self, reference: &VaultRef) -> Result<ContextSnapshot> {
         let (_, client) = self.clients()?;
-        // Atem's project-name directory is never an agent's context.
-        crate::memory::project_directory::refuse_as_context(&client, &reference.id).await?;
+        // Atem's directory of repo names is never an agent's context.
+        crate::memory::repo_directory::refuse_as_context(&client, &reference.id).await?;
         let versions = client.read(&reference.id, None, true).await?;
         let mut matches = versions.iter().filter(|e| {
             e.kind == "content"

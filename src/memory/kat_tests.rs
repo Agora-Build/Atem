@@ -565,7 +565,7 @@ fn the_shared_cores_rows_open_here_and_these_open_there() {
         };
         assert_eq!(*opened.unwrap(), plain);
     }
-    assert!(crate::memory::project_directory::valid_name(repo_key));
+    assert!(crate::memory::repo_directory::valid_name(repo_key));
     let ours = host.seal("v-1", "content", repo_key.as_bytes()).unwrap();
     let read = directory::read(key_of, kid, &key, "v-1", &[ours]).unwrap();
     let hash = host.wire_project(repo_key).unwrap();

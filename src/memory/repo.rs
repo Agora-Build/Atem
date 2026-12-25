@@ -1,4 +1,4 @@
-//! Project identity = the normalized git `origin` URL, so two repos that
+//! A repo's identity is the normalized Git `origin` URL, so two repos that
 //! share a folder name never collide. Credentials in the URL are dropped.
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -7,7 +7,7 @@ use std::process::Command;
 pub struct RepoInfo {
     pub root: PathBuf,
     /// Lowercased match key (`github.com/agora-build/atem`): clones whose
-    /// remotes differ only in case still share one project.
+    /// remotes differ only in case still share one repo.
     pub key: String,
     /// The same path as the remote spells it (`github.com/Agora-Build/Atem`),
     /// for display only.
@@ -15,7 +15,13 @@ pub struct RepoInfo {
 }
 
 impl RepoInfo {
-    /// Short display name for a project key: this repo's own spelling when the
+    /// The key when it names a repo: a folder with no usable remote
+    /// (`local:`) has no repo scope.
+    pub fn repo_key(&self) -> Option<&str> {
+        atem_client::repo::is_repo_key(&self.key).then_some(self.key.as_str())
+    }
+
+    /// Short display name for a repo key: this repo's own spelling when the
     /// key is this repo, else the stored (lowercase) key's last segment.
     pub fn name_for(&self, key: &str) -> String {
         if key == self.key { display_name(&self.label) } else { display_name(key) }.to_string()
@@ -23,7 +29,7 @@ impl RepoInfo {
 }
 
 /// Short display name for `key`, using `repo`'s spelling when it is that repo.
-pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
+pub fn repo_name(key: &str, repo: Option<&RepoInfo>) -> String {
     match repo {
         Some(r) => r.name_for(key),
         None => display_name(key).to_string(),
@@ -33,21 +39,21 @@ pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
 /// The remote as `<host>/<path>` with its own capitalization
 /// (`github.com/Agora-Build/Atem`); credentials, port, outer `/` and `.git` dropped.
 /// None for a remote no repo key can be made of (one that would hold `@`,
-/// `:`, `?` or `#` included): its folder is a `local:` project.
+/// `:`, `?` or `#` included): its folder gets a `local:` key.
 pub fn remote_label(url: &str) -> Option<String> {
     atem_client::repo::remote_label(url)
 }
 
-/// What listings show for a project this Atem can't name yet (an `h1.`
-/// hash pulled from the relay; `model::is_unresolved_project`), also from
-/// inside its checkout until a sync runs there.
-pub const UNRESOLVED_PROJECT: &str = "(not known here yet)";
+/// What listings show for a repo this Atem can't name yet (an `h1.` hash
+/// pulled from the relay; `Scope::is_unnamed`), also from inside its
+/// checkout until a sync runs there.
+pub const UNNAMED_REPO: &str = "(not known here yet)";
 
 /// Short name for display: the last path segment (`atem`, `scratch`), or
-/// `UNRESOLVED_PROJECT`.
+/// `UNNAMED_REPO`.
 pub fn display_name(key: &str) -> &str {
-    if crate::memory::model::is_unresolved_project(key) {
-        return UNRESOLVED_PROJECT;
+    if atem_client::repo::is_repo_key_hash(key) {
+        return UNNAMED_REPO;
     }
     key.rsplit('/').next().unwrap_or(key).trim_start_matches("local:")
 }
@@ -75,10 +81,10 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
     Some(RepoInfo { root, key, label })
 }
 
-/// The project key of a working directory: its repository's (normalized
-/// remote), else `local:<folder>`. Also the launch project of an agent
-/// session (atem-session-v1.md §R9.6 service `projects` scopes).
-pub fn project_key_for(cwd: &Path) -> String {
+/// The repo key of a working directory: its repository's (normalized
+/// remote), else `local:<folder>`. Also the repo an agent session is
+/// launched in (atem-session-v1.md §R9.6 service `projects` scopes).
+pub fn repo_key_for(cwd: &Path) -> String {
     detect_repo(cwd)
         .map(|r| r.key)
         .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(cwd)))
@@ -123,10 +129,10 @@ mod tests {
 
     /// A repo key holds none of `@`, `:`, `?` and `#` (designs/projects.md
     /// §3): an `origin` that would give one has no repo key, nothing of it
-    /// is stripped or guessed, and its folder is a `local:` project, as a
+    /// is stripped or guessed, and its folder gets a `local:` key, as a
     /// repository with no usable `origin` is.
     #[test]
-    fn an_origin_whose_key_would_hold_one_of_the_four_is_a_local_project() {
+    fn an_origin_whose_key_would_hold_one_of_the_four_names_no_repo() {
         for origin in [
             "user:TOKEN@github.com/org/repo.git",
             "https://github.com/org/repo.git?x=1#frag",
@@ -150,7 +156,8 @@ mod tests {
                 .to_string();
             assert_eq!(info.key, format!("local:{folder}"), "{origin}");
             assert_eq!(info.label, info.key, "{origin}");
-            assert_eq!(project_key_for(td.path()), info.key, "{origin}");
+            assert_eq!(repo_key_for(td.path()), info.key, "{origin}");
+            assert_eq!(info.repo_key(), None, "{origin}");
         }
         // Credentials before the host were always dropped: still a repo key.
         let td = tempfile::tempdir().unwrap();
@@ -166,19 +173,20 @@ mod tests {
         );
         let info = detect_repo(td.path()).unwrap();
         assert_eq!(info.key, "github.com/org/repo");
+        assert_eq!(info.repo_key(), Some("github.com/org/repo"));
         assert_eq!(info.label, "github.com/org/repo");
     }
 
     #[test]
-    fn project_name_uses_this_repos_spelling_only_for_this_repo() {
+    fn repo_name_uses_this_repos_spelling_only_for_this_repo() {
         let repo = RepoInfo {
             root: PathBuf::from("/r"),
             key: "github.com/agora-build/atem".into(),
             label: "github.com/Agora-Build/Atem".into(),
         };
-        assert_eq!(project_name("github.com/agora-build/atem", Some(&repo)), "Atem");
-        assert_eq!(project_name("github.com/agora-build/astation", Some(&repo)), "astation");
-        assert_eq!(project_name("github.com/agora-build/atem", None), "atem");
+        assert_eq!(repo_name("github.com/agora-build/atem", Some(&repo)), "Atem");
+        assert_eq!(repo_name("github.com/agora-build/astation", Some(&repo)), "astation");
+        assert_eq!(repo_name("github.com/agora-build/atem", None), "atem");
     }
 
     #[test]
@@ -195,6 +203,6 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         assert!(detect_repo(td.path()).is_none());
         let name = td.path().file_name().unwrap().to_string_lossy().to_string();
-        assert_eq!(project_key_for(td.path()), format!("local:{}", name));
+        assert_eq!(repo_key_for(td.path()), format!("local:{}", name));
     }
 }

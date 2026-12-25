@@ -17,7 +17,7 @@ use atem_client::account_key::{
 use atem_client::membership::{Head, Membership};
 use atem_client::session::keys::ItemResult;
 
-use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, MISSING_KEY};
+use crate::memory::account_keys::{AccountKeys, MISSING_KEY};
 use crate::memory::cred_keys::{
     CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder, LIST_UNAVAILABLE,
 };
@@ -25,6 +25,7 @@ use crate::memory::custody;
 use crate::memory::custody_grant;
 use crate::memory::device_keys::{DeviceKeys, UnlockAuthKey, decode32};
 use crate::memory::grant::GrantWire;
+use crate::memory::row_ops::{CryptOp, CryptOut};
 use crate::memory::statements::{SignedWire, UnlockRequest};
 use crate::memory::storage_key::{
     SealedDeviceKeys, StorageKey, UnlockGrantWire, new_storage_key, new_storage_kid,
@@ -155,8 +156,10 @@ pub enum Request {
     /// (the runtime asks it when the head moved and after an unlock; any
     /// request does it when it finds the head moved). Served while locked.
     KeyReconcile,
-    /// Field operations with the account's `K` (account_keys.rs), in order,
-    /// under what counts at the committed head (`KeyStatus`).
+    /// Rows sealed and opened with the account's `K` (row_ops.rs), in order,
+    /// under what counts at the committed head (`KeyStatus`). It and its
+    /// reply travel as a frame, never as JSON.
+    #[serde(skip)]
     Crypt {
         astation_id: String,
         ops: Vec<CryptOp>,
@@ -310,6 +313,7 @@ pub enum Reply {
     KeyPut(Box<KeyPutWire>),
     /// `key_status` and `key_reconcile`.
     KeyStatus(Box<KeyReportWire>),
+    #[serde(skip)]
     Crypted {
         results: Vec<CryptOut>,
     },
@@ -794,7 +798,7 @@ impl CredAgent {
             &paths.device_keys_prev,
             &paths.unlock_auth_key,
             &paths.agent_socket,
-            &paths.project_names,
+            &paths.repo_names,
             &paths.retired_kids,
         ] {
             crate::memory::crypto::sweep_stale_temps(path);
@@ -1547,20 +1551,20 @@ impl CredAgent {
                     bail!("project report identity changed");
                 }
                 if let Some(label) = current_project.as_deref() {
-                    super::project_names::remember_label(
-                        &self.paths.project_names,
+                    super::repo_names::remember_label(
+                        &self.paths.repo_names,
                         &entry.data_account,
                         label,
                     )?;
                 }
                 let names =
-                    super::project_names::ProjectNames::load_from(&self.paths.project_names)?;
+                    super::repo_names::RepoNames::load_from(&self.paths.repo_names)?;
                 let report = super::credential_projects::seal_report(
                     &unlocked.keys,
                     &entry.data_account,
                     &entry.device_id,
                     &*decode32(&entry.astation_enc_pub, "Astation encryption key")?,
-                    names.project_labels(&entry.data_account),
+                    names.labels(&entry.data_account),
                     current_project.as_deref(),
                 )?;
                 Ok(Reply::CredentialProjects { report })

@@ -925,18 +925,18 @@ impl Elsewhere {
     }
 
     /// A git checkout of `project` (created the first time).
-    fn checkout(&self, project: &str) -> crate::memory::project::RepoInfo {
+    fn checkout(&self, project: &str) -> crate::memory::repo::RepoInfo {
         let root = self.path(project.rsplit('/').next().unwrap());
         if !root.exists() {
             std::fs::create_dir_all(&root).unwrap();
             let init = std::process::Command::new("git").arg("-C").arg(&root).args(["init", "-q"]).status();
             assert!(init.unwrap().success());
         }
-        crate::memory::project::RepoInfo { root, key: project.into(), label: project.into() }
+        crate::memory::repo::RepoInfo { root, key: project.into(), label: project.into() }
     }
 
     /// One `atem sync`, from `repo` (or outside any checkout).
-    async fn sync(&self, repo: Option<crate::memory::project::RepoInfo>) -> crate::memory::sync::SyncOutcome {
+    async fn sync(&self, repo: Option<crate::memory::repo::RepoInfo>) -> crate::memory::sync::SyncOutcome {
         let ctx = Ctx { home: self.path("home"), repo, atem_id: "this-mac".into(), allow_tracked: false };
         run_sync(&self.store, Some(&self.knowledge), &ctx, &SyncOptions { harvest: false, directory: false }).await.unwrap()
     }
@@ -953,7 +953,7 @@ impl Elsewhere {
         device: &UnlockedDevice,
         store: &Store,
         home: &str,
-        repo: Option<crate::memory::project::RepoInfo>,
+        repo: Option<crate::memory::repo::RepoInfo>,
     ) -> crate::memory::sync::SyncOutcome {
         std::fs::create_dir_all(self.path(home).join(".claude")).unwrap();
         let (knowledge, _) = clients(&self.base, device);
@@ -1241,7 +1241,7 @@ async fn a_migration_leaves_rows_of_projects_it_cant_name_and_reports_them() {
 /// after it.
 #[tokio::test]
 async fn a_host_that_never_used_a_project_migrates_it_from_the_directory() {
-    use crate::memory::project_directory::Directory;
+    use crate::memory::repo_directory::Directory;
     let mut world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
@@ -1287,7 +1287,7 @@ async fn a_host_that_never_used_a_project_migrates_it_from_the_directory() {
 /// it at once) read as one set of names; a writer appends to the first.
 #[tokio::test]
 async fn the_directory_dedupes() {
-    use crate::memory::project_directory::{Directory, NAME};
+    use crate::memory::repo_directory::{Directory, NAME};
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
@@ -1324,7 +1324,7 @@ async fn the_directory_dedupes() {
 /// another name.
 #[tokio::test]
 async fn a_sync_reads_the_directory_only_when_it_can_serve() {
-    use crate::memory::project_directory::MAX_ADD;
+    use crate::memory::repo_directory::MAX_ADD;
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     let many: Vec<String> = (0..70).map(|i| format!("github.com/agora/p{i:02}")).collect();
@@ -1521,7 +1521,7 @@ async fn this_device_passes_dropping_what_it_cant_name(world: &Elsewhere) {
 }
 
 /// `other`'s pass under THIRD_KID: it names ELSEWHERE (its
-/// project_names.json still records OLD_KID's hash: naming is a lookup), so
+/// repo_names.json still records OLD_KID's hash: naming is a lookup), so
 /// it moves the row this device dropped under THIRD_KID (`moved`: a fact's
 /// id) instead of dropping it, leaving nothing; its pull reads it under its
 /// name. This device's pull then keeps it, unresolved under THIRD_KID's
@@ -1598,7 +1598,7 @@ async fn a_skill_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_th
 /// A fact this device replaced while it was unresolved keeps its old
 /// project hash, its content under the newer kid (`replace_memory`). After
 /// an `on` retired that hash's kid, this device drops it (in its pass and a
-/// pull); `other`, whose project_names.json still names the hash, keeps it
+/// pull); `other`, whose repo_names.json still names the hash, keeps it
 /// and moves it under THIRD_KID, so the user's fact isn't lost. This
 /// device's next sync drops the facts it stored under that hash
 /// (`Store::resolve_projects`: no hourly directory read for it for good),
@@ -1631,7 +1631,7 @@ async fn a_fact_replaced_under_a_retired_kids_hash_is_kept_by_the_host_that_name
 /// it doesn't hold yet, nothing; once it holds it, under that key.
 #[tokio::test]
 async fn the_directory_is_written_only_while_the_host_can_seal() {
-    use crate::memory::project_directory::Directory;
+    use crate::memory::repo_directory::Directory;
     let mut world = Elsewhere::new().await;
     world.other.state(EncryptionMode::Enabling, Some(NEW_KID));
     let vault = world.vault(&world.other);
@@ -1651,7 +1651,7 @@ async fn the_directory_is_written_only_while_the_host_can_seal() {
 /// still names its rows.
 #[tokio::test]
 async fn a_damaged_directory_entry_is_skipped() {
-    use crate::memory::project_directory::Directory;
+    use crate::memory::repo_directory::Directory;
     let world = Elsewhere::new().await;
     let theirs = Store::open_in_memory().unwrap();
     world.sync_with_directory(&world.other, &theirs, "other-home", None).await;
@@ -1828,7 +1828,7 @@ fn a_copied_config_directory_yields_no_k() {
             std::fs::copy(entry.path(), paths.dir.join(entry.file_name())).unwrap();
         }
     }
-    assert!(paths.device_keys_sealed.exists() && paths.project_names.exists() && paths.trust.exists());
+    assert!(paths.device_keys_sealed.exists() && paths.repo_names.exists() && paths.trust.exists());
     assert!(!paths.device_keys.exists());
     // No file holds K in any encoding.
     let k = [42u8; 32];

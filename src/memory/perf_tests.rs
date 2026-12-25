@@ -1692,7 +1692,7 @@ async fn perf_2d_the_project_name_directory() {
             // Those, and the facts' own project: at most `MAX_ADD`, so one
             // sync publishes them all.
             let names = context.recorded_projects().unwrap().len();
-            assert!(names <= crate::memory::project_directory::MAX_ADD);
+            assert!(names <= crate::memory::repo_directory::MAX_ADD);
             let mut rows: BTreeMap<&str, Vec<DirectoryRun>> = BTreeMap::new();
             for rep in 0..reps {
                 relay.reset();
@@ -2082,7 +2082,7 @@ async fn perf_4_migration() {
     real.rotate();
     // The seed's project names, as the device that sealed them first knows
     // them (a rotation's read-back opens each project's hash by its name).
-    std::fs::copy(&device.paths.project_names, &real.paths.project_names).unwrap();
+    std::fs::copy(&device.paths.repo_names, &real.paths.repo_names).unwrap();
     println!(
         "\n## 4. Migration (a rotation, enabling a new kid over rows sealed under the old one): rewrite every row, then the read-back pass; median of 3"
     );
@@ -3213,12 +3213,12 @@ fn perf_z_pull_page_client_costs() {
     });
     let names = bench(21, || {
         std::hint::black_box(
-            crate::memory::project_names::ProjectNames::load_from(&device.paths.project_names)
+            crate::memory::repo_names::RepoNames::load_from(&device.paths.repo_names)
                 .unwrap(),
         );
     });
     println!(
-        "\n200-row page: JSON parse {:.2} ms plain vs {:.2} ms sealed ({} vs {} B); decrypt_memories {:.2} ms of which agent {:.2} ms; content_hash recompute {:.2} ms; project_names load {:.3} ms",
+        "\n200-row page: JSON parse {:.2} ms plain vs {:.2} ms sealed ({} vs {} B); decrypt_memories {:.2} ms of which agent {:.2} ms; content_hash recompute {:.2} ms; repo_names load {:.3} ms",
         ms(parse_plain),
         ms(parse_sealed),
         plain_json.len(),

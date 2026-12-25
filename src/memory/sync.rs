@@ -7,15 +7,14 @@ use std::future::Future;
 use std::sync::Arc;
 use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, StoredVersion, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
-use crate::memory::crypto::{total, Planner};
-use crate::memory::project_directory::Directory;
+use crate::memory::crypto::{total, Planner, WireRow};
+use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
-use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested};
-use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill};
+use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
+use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::secrets::{find_secrets, skill_file_problems};
+use crate::memory::skill_wire::WireSkill;
 use crate::memory::store::{memory_cursor_key, skill_cursor_key, HarvestEntry, HarvestStatus, PendingOp, RefusedRun, Store, LAST_SYNC_AT, SYNC_RUNS};
-#[cfg(test)]
-use crate::memory::store::{MEMORY_CURSOR, SKILL_CURSOR};
 
 const MEMORY_PUSH_CHUNK: usize = 50;
 const SKILL_PUSH_CHUNK: usize = 8;
@@ -83,7 +82,7 @@ pub fn invalidate_and_queue(store: &Store, id: &str, invalid_at: i64, successor:
     Ok(true)
 }
 
-/// Replace `old` with `content`: same scope/project/machine/confidence. An
+/// Replace `old` with `content`: same scope and confidence. An
 /// existing valid fact with the same text becomes the successor; otherwise
 /// a new memory is added. The add is queued before the invalidate (same
 /// batch unless a chunk boundary splits them). `old` stops being true when
@@ -98,11 +97,11 @@ pub fn replace_memory(store: &Store, old: &Memory, content: &str, valid_at: Opti
         bail!("That is the same fact as {}; nothing to replace.", old.id);
     }
     store.in_transaction(|| {
-        let successor = match store.find_live_by_hash(old.scope, &old.project, &old.machine, &hash)? {
+        let successor = match store.find_live_by_hash(&old.scope, &hash)? {
             Some(existing) => existing.id,
             None => {
                 let m = Memory {
-                    id: new_memory_id(), scope: old.scope, project: old.project.clone(), machine: old.machine.clone(),
+                    id: new_memory_id(), scope: old.scope.clone(),
                     content: content.to_string(), content_hash: hash.clone(), confidence: old.confidence.clone(),
                     source_agent: source_agent.to_string(), source_machine: source_machine.to_string(),
                     created_at: now_secs(), valid_at, ..Default::default()
@@ -122,7 +121,7 @@ pub fn replace_memory(store: &Store, old: &Memory, content: &str, valid_at: Opti
 /// An edited file replaces its memory (the new fact is added, the old one
 /// invalidated with `superseded_by`). A deleted file invalidates it. The
 /// history is kept either way.
-pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, project_key: &str, atem_id: &str) -> Result<HarvestSummary> {
+pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, atem_id: &str) -> Result<HarvestSummary> {
     let mut sum = HarvestSummary::default();
     let seen: HashSet<&str> = items.iter().map(|h| h.origin.as_str()).collect();
     for h in items {
@@ -130,6 +129,7 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, proj
         if prev.as_ref().is_some_and(|p| p.content_hash == h.hash) {
             continue; // unchanged (synced, held back, or excluded)
         }
+        let Some(scope) = &h.scope else { continue };
         // The file changed: the memory it used to yield (if harvest owns it) is outdated.
         let outdated = match &prev {
             Some(p) if p.status == HarvestStatus::Synced && !p.memory_id.is_empty()
@@ -152,12 +152,11 @@ pub fn harvest_into_store(store: &Store, items: &[Harvested], prefix: &str, proj
             sum.held_back.push(format!("{} — {}", h.origin, why));
             continue;
         }
-        let project = if h.scope == Scope::Project { project_key.to_string() } else { String::new() };
-        let id = match store.find_live_by_hash(h.scope, &project, "", &h.hash)? {
+        let id = match store.find_live_by_hash(scope, &h.hash)? {
             Some(existing) => existing.id,
             None => {
                 let m = Memory {
-                    id: new_memory_id(), scope: h.scope, project, machine: String::new(),
+                    id: new_memory_id(), scope: scope.clone(),
                     content: h.content.clone(), content_hash: h.hash.clone(), confidence: "medium".into(),
                     source_agent: "claude".into(), source_machine: atem_id.to_string(),
                     created_at: now_secs(), seq: 0, ..Default::default()
@@ -361,7 +360,7 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
                     }
                 }
                 PendingOp::PushSkill { skill, .. } => {
-                    if let (Some(v), Some(cur)) = (r.version, store.get_skill(skill.scope, &skill.project, &skill.name)?)
+                    if let (Some(v), Some(cur)) = (r.version, store.get_skill(&skill.scope, &skill.name)?)
                         && cur.version == skill.version && v != skill.version {
                         let mut s = cur.clone();
                         s.version = v;
@@ -443,10 +442,9 @@ fn excerpt(content: &str) -> String {
 /// The note for a concurrent edit where this machine's edit already
 /// landed as `version` (the latest now).
 fn concurrent_note(skill: &Skill, version: i64) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
     format!(
-        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest. See them with `atem skill history {}{}`.",
-        skill.name, version, skill.name, scope_flag
+        "skill {}: another machine pushed an edit at the same time; both versions are kept and v{} is now the latest. See them with `atem skill history {} {}`.",
+        skill.name, version, skill.name, skill.scope.flag()
     )
 }
 
@@ -454,10 +452,9 @@ fn concurrent_note(skill: &Skill, version: i64) -> String {
 /// is that the other machine's `current` is the latest, and this machine's
 /// edit goes on top as `next` at the next sync.
 fn concurrent_pending_note(skill: &Skill, current: i64, next: i64) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
     format!(
-        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept: see them with `atem skill history {}{}`.",
-        skill.name, skill.name, scope_flag
+        "skill {}: another machine pushed an edit at the same time; its v{current} is the latest for now, and this machine's edit will be pushed on top as v{next} at the next sync. Both versions are kept: see them with `atem skill history {} {}`.",
+        skill.name, skill.name, skill.scope.flag()
     )
 }
 
@@ -480,22 +477,23 @@ enum Settled {
     Unchecked,
 }
 
-type SkillKey = (Scope, String, String);
+/// A skill: its scope and name.
+type SkillKey = (Scope, String);
 
-fn skill_key(skill: &Skill) -> (Scope, &str, &str) {
-    (skill.scope, skill.project.as_str(), skill.name.as_str())
+fn skill_key(skill: &Skill) -> (&Scope, &str) {
+    (&skill.scope, skill.name.as_str())
 }
 
 fn owned_key(skill: &Skill) -> SkillKey {
-    (skill.scope, skill.project.clone(), skill.name.clone())
+    (skill.scope.clone(), skill.name.clone())
 }
 
 /// The skill an op writes (its push, delete or purge), if any.
 fn op_skill_key(op: &PendingOp) -> Option<SkillKey> {
     match op {
         PendingOp::PushSkill { skill, .. } => Some(owned_key(skill)),
-        PendingOp::DeleteSkill { scope, project, name } | PendingOp::PurgeSkill { scope, project, name, .. } => {
-            Some((*scope, project.clone(), name.clone()))
+        PendingOp::DeleteSkill { scope, name } | PendingOp::PurgeSkill { scope, name, .. } => {
+            Some((scope.clone(), name.clone()))
         }
         _ => None,
     }
@@ -554,11 +552,11 @@ fn settle_conflicts(sent: &[(i64, PendingOp)], results: &[OpResult]) -> BTreeMap
 fn moots_push(later: &PendingOp, skill: &Skill) -> Option<Settled> {
     match later {
         PendingOp::PushSkill { skill: later, .. } if skill_key(later) == skill_key(skill) => Some(Settled::Superseded),
-        PendingOp::DeleteSkill { scope, project, name } if (*scope, project.as_str(), name.as_str()) == skill_key(skill) => {
+        PendingOp::DeleteSkill { scope, name } if (scope, name.as_str()) == skill_key(skill) => {
             Some(Settled::Withdrawn)
         }
-        PendingOp::PurgeSkill { scope, project, name, versions }
-            if (*scope, project.as_str(), name.as_str()) == skill_key(skill)
+        PendingOp::PurgeSkill { scope, name, versions }
+            if (scope, name.as_str()) == skill_key(skill)
                 && versions.as_ref().is_none_or(|versions| versions.contains(&skill.version)) => Some(Settled::Withdrawn),
         _ => None,
     }
@@ -647,50 +645,39 @@ fn refused_for_now_notes(sent: &[(i64, PendingOp)], results: &[OpResult], deferr
 }
 
 /// Judges the batch's refusals in `TEMPORARY_REFUSALS` (`ModeRefusal`)
-/// against each op as it went out (`wire`; the chunk sealed under `state`).
-fn judge_mode_refusals(wire: &[Value], state: &SealState, posted: std::result::Result<Vec<OpResult>, ApiError>) -> std::result::Result<Vec<OpResult>, ApiError> {
+/// against each op as it went out (`wire`).
+fn judge_mode_refusals(wire: &[Value], posted: std::result::Result<Vec<OpResult>, ApiError>) -> std::result::Result<Vec<OpResult>, ApiError> {
     let mut results = posted?;
     if results.len() != wire.len() {
         return Ok(results);
     }
     for (sent, result) in wire.iter().zip(results.iter_mut()) {
         if !result.ok && result.error.as_deref().is_some_and(|error| TEMPORARY_REFUSALS.contains(&error)) {
-            result.mode_refusal = mode_refusal(sent, state);
+            result.mode_refusal = mode_refusal(sent);
         }
     }
     Ok(results)
 }
 
 /// What a mode refusal of `sent` (an op's wire form) means. The Station
-/// accepts a field only as its mode allows: while it encrypts, an envelope
-/// or keyed hash under its current key (Astation `knowledge_routes.rs`
-/// `allowed_field` at 9eb5320). A sealed op (a keyed `content_hash`) is
-/// refused for good when its project is a hash under another key than the
-/// rest of it (a project this machine can't name, kept as an earlier key's
-/// hash), which never passes under the current key; else the Station's key
-/// or mode isn't the one it was sealed under (for now). A verified host
-/// sends nothing plain, and an unverified device sends nothing.
-fn mode_refusal(sent: &Value, state: &SealState) -> ModeRefusal {
+/// accepts only fields sealed under its current key. An op is refused for
+/// good when its repo is a hash under another key than the rest of it (a repo
+/// this machine can't name, kept as an earlier key's hash), which never passes
+/// under the current key; else the Station's key or mode isn't the one it was
+/// sealed under (for now).
+fn mode_refusal(sent: &Value) -> ModeRefusal {
     let row = match sent["op"].as_str() {
         Some("add") => &sent["memory"],
         Some("push") => &sent["skill"],
         _ => return ModeRefusal::Changing,
     };
-    let field = |name: &str| row[name].as_str().unwrap_or_default();
-    let (project, content_hash) = (field("project"), field("content_hash"));
-    let kid = atem_client::repo::kid_of_repo_key_hash;
-    if content_hash.starts_with("h1.") || state.encrypts() {
-        if kid(project).is_some() && kid(content_hash).is_some() && kid(project) != kid(content_hash) {
-            return ModeRefusal::Own(
-                "its project is kept as an earlier key's hash, a project this machine can't name, which the account's current key doesn't accept".into(),
-            );
-        }
-        return ModeRefusal::Changing;
+    let kid = |name: &str| atem_client::repo::kid_of_repo_key_hash(row[name].as_str().unwrap_or_default());
+    match (kid("repo"), kid("content_hash")) {
+        (Some(repo), Some(content)) if repo != content => ModeRefusal::Own(
+            "its repo is kept as an earlier key's hash, a repo this machine can't name, which the account's current key doesn't accept".into(),
+        ),
+        _ => ModeRefusal::Changing,
     }
-    // K rotation v2: a verified host always encrypts (no `off` state), and
-    // an unverified device sends nothing: only the tests' plain baseline
-    // gets here.
-    ModeRefusal::Changing
 }
 
 /// The skills a batch's results coalesced past a concurrent edit: no later
@@ -735,7 +722,7 @@ fn settle_skills(store: &Store, sent: &[(i64, PendingOp)], results: &[OpResult],
                     .filter_map(|(j, _)| results[*j].current_version)
                     .max()
                     .unwrap_or(0);
-                let latest = coalesce_pushes(store, skill.scope, &skill.project, &skill.name, current)?;
+                let latest = coalesce_pushes(store, &skill.scope, &skill.name, current)?;
                 let ahead = conflicts.iter()
                     .filter(|(j, s)| **s == Settled::Rebased && same(j))
                     .all(|(j, _)| results[*j].check == ConflictCheck::Ahead);
@@ -796,11 +783,11 @@ fn unsettled_note(skill: &Skill, (check, current): (ConflictCheck, Option<i64>))
 /// next sync, since `push_group` holds the skill back for the rest of this
 /// one. The local copy moves with it when it is that edit, as the
 /// concurrent-edit handling renumbers it. Returns the version it takes.
-fn coalesce_pushes(store: &Store, scope: Scope, project: &str, name: &str, current: i64) -> Result<i64> {
+fn coalesce_pushes(store: &Store, scope: &Scope, name: &str, current: i64) -> Result<i64> {
     let version = current.checked_add(1).ok_or_else(|| anyhow!("skill version {current} is out of range"))?;
     let pushes: Vec<(i64, Skill)> = store.pending()?.into_iter()
         .filter_map(|(n, op)| match op {
-            PendingOp::PushSkill { skill, .. } if skill_key(&skill) == (scope, project, name) => Some((n, skill)),
+            PendingOp::PushSkill { skill, .. } if skill_key(&skill) == (scope, name) => Some((n, skill)),
             _ => None,
         })
         .collect();
@@ -810,7 +797,7 @@ fn coalesce_pushes(store: &Store, scope: Scope, project: &str, name: &str, curre
     }
     let original = newest.version;
     store.replace_pending(*newest_n, &PendingOp::PushSkill { skill: Skill { version, ..newest.clone() }, base_version: current })?;
-    if let Some(mut local) = store.get_skill(scope, project, name)?
+    if let Some(mut local) = store.get_skill(scope, name)?
         && local.version == original {
         local.version = version;
         store.put_skill(&local)?;
@@ -847,7 +834,7 @@ pub fn apply_pulled_skills(store: &Store, items: &[Skill]) -> Result<i64> {
     let mut max = 0;
     for s in items {
         max = max.max(s.seq);
-        match store.get_skill(s.scope, &s.project, &s.name)? {
+        match store.get_skill(&s.scope, &s.name)? {
             Some(cur) if s.version < cur.version => {}
             _ => store.put_skill(s)?,
         }
@@ -875,12 +862,12 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
         max = max.max(item.seq());
         match item {
             PulledSkill::Row(skill) => {
-                store.clear_held_skills(skill.scope, &skill.project, &skill.name, skill.version)?;
+                store.clear_held_skills(&skill.scope, &skill.name, skill.version)?;
                 // Read in this page's transaction, so another atem process
                 // queuing an edit or acking a push meanwhile is seen.
-                if let Some(local) = store.get_skill(skill.scope, &skill.project, &skill.name)?
+                if let Some(local) = store.get_skill(&skill.scope, &skill.name)?
                     && skill.version >= local.version
-                    && store.has_queued_push(skill.scope, &skill.project, &skill.name)? {
+                    && store.has_queued_push(&skill.scope, &skill.name)? {
                     // Its own push, applied but not acknowledged yet, comes
                     // back with the same content: nothing to say.
                     if skill.content_hash != local.content_hash {
@@ -891,7 +878,7 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
                 apply_pulled_skills(store, std::slice::from_ref(skill))?;
             }
             PulledSkill::Held(held) => {
-                let replaced = store.get_skill(held.scope, &held.project, &held.name)?
+                let replaced = store.get_skill(&held.scope, &held.name)?
                     .is_some_and(|read| read.seq > 0 && read.version > held.version);
                 if !replaced {
                     store.hold_skill(held)?;
@@ -905,10 +892,9 @@ pub fn apply_pulled_skill_rows(store: &Store, items: &[PulledSkill]) -> Result<(
 /// The note for a pulled version kept out of the local copy because an
 /// edit of that skill here still waits to sync.
 fn shadowed_note(skill: &Skill) -> String {
-    let scope_flag = if skill.scope == Scope::Project { " --scope project" } else { "" };
     format!(
-        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept. See them with `atem skill history {}{}`.",
-        skill.name, skill.version, skill.name, scope_flag
+        "skill {}: another machine pushed an edit (v{}) while this machine's edit waits to sync; this machine's edit stays here and goes out after it, and both versions are kept. See them with `atem skill history {} {}`.",
+        skill.name, skill.version, skill.name, skill.scope.flag()
     )
 }
 
@@ -927,8 +913,9 @@ pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
 
 #[derive(Debug, Clone)]
 pub struct SyncOptions {
-    pub harvest: bool,
-    /// The project-name directory (`project_directory`), once the pull is
+    /// Take in what Claude saved in this checkout, in these scopes.
+    pub harvest: Option<NoteScopes>,
+    /// The directory of repo names (`repo_directory`), once the pull is
     /// over: read when the pull met a hash this host can't name (its names
     /// name it) or this host records names not marked published, then given
     /// those names. Best effort; no request otherwise (`DirectorySync`).
@@ -1071,7 +1058,7 @@ fn group_failed(store: &Store, e: ApiError, sent: &[(i64, PendingOp)], is_mem: b
 }
 
 /// One push group's ops sealed ahead of their POST (F2), by queue `n`: each
-/// with the op as it was sealed (as read, with a project hash named since put
+/// with the op as it was sealed (as read, with a repo hash named since put
 /// under its name: `seal_ops`) and the state its group was sealed under.
 struct ReadAhead {
     sealed: BTreeMap<i64, (PendingOp, Value, Arc<SealState>)>,
@@ -1083,8 +1070,8 @@ struct ReadAhead {
 /// would be sealed now (`KnowledgeClient::seal_state`), is still exactly the
 /// op that was sealed, under the same state (mode, key, data account). An
 /// earlier chunk's results or another writer may have changed the op, and a
-/// project pulled as a hash may have been named since (resolution, or this
-/// Atem hashing that project): either counts as a change, so the op is
+/// repo pulled as a hash may have been named since (resolution, or this
+/// Atem hashing that repo): either counts as a change, so the op is
 /// sealed again, never sent under the hash it was sealed with.
 fn reusable(sealed: &PendingOp, sealed_under: &SealState, op: &PendingOp, state: &SealState) -> bool {
     sealed == op && sealed_under == state
@@ -1145,20 +1132,19 @@ fn read_group(store: &Store, after: i64, is_mem: bool, chunk: usize, first: bool
     }
 }
 
-/// Whether sealing `op` under `state` asked the cred agent: an op with a
-/// protected field (a memory's content or project, a skill, a project-scoped
-/// skill's delete or purge) while the account encrypts. Deletes and
-/// invalidations of memories and a global skill's delete or purge never do,
-/// so they never wait for the unlocked check and never start the agent.
-fn sealed_by_agent(op: &PendingOp, state: &SealState) -> bool {
-    state.encrypts() && seal_cost(op).iter().any(|step| step.ops > 0)
+/// Whether sealing `op` asked the cred agent: a memory, a skill, or the
+/// delete or purge of a repo's skill (its hash). Deletes and invalidations
+/// of memories, and another skill's delete or purge, never do, so they never
+/// wait for the unlocked check and never start the agent.
+fn sealed_by_agent(op: &PendingOp) -> bool {
+    seal_cost(op).iter().any(|step| step.ops > 0)
 }
 
-/// Whether some of `sealed` (as `seal_ops` returned them, under `state`)
-/// asked the cred agent: a `Crypt` request that succeeded, which shows the
-/// agent unlocked when it was answered.
-fn asked_agent(state: &SealState, sealed: &[(PendingOp, Value)]) -> bool {
-    sealed.iter().any(|(op, _)| sealed_by_agent(op, state))
+/// Whether some of `sealed` (as `seal_ops` returned them) asked the cred
+/// agent: a `Crypt` request that succeeded, which shows the agent unlocked
+/// when it was answered.
+fn asked_agent(sealed: &[(PendingOp, Value)]) -> bool {
+    sealed.iter().any(|(op, _)| sealed_by_agent(op))
 }
 
 /// Seals `group` into the read-ahead: whether that asked the cred agent
@@ -1166,7 +1152,7 @@ fn asked_agent(state: &SealState, sealed: &[(PendingOp, Value)]) -> bool {
 async fn seal_ahead(client: &KnowledgeClient, ahead: &mut ReadAhead, group: Vec<(i64, PendingOp)>) -> std::result::Result<bool, ApiError> {
     let (ns, ops): (Vec<i64>, Vec<PendingOp>) = group.into_iter().unzip();
     let (state, sealed) = client.seal_ops(ops).await?;
-    let asked = asked_agent(&state, &sealed);
+    let asked = asked_agent(&sealed);
     ahead.add(state, &ns, sealed);
     Ok(asked)
 }
@@ -1180,11 +1166,11 @@ async fn seal_ahead(client: &KnowledgeClient, ahead: &mut ReadAhead, group: Vec<
 /// now) showed the agent unlocked.
 async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i64, PendingOp)], state: &SealState, mut asked: bool) -> std::result::Result<(Vec<Value>, bool), ApiError> {
     let mut wire = ahead.take(chunk, state);
-    let sealed_earlier = chunk.iter().zip(&wire).any(|((_, op), value)| value.is_some() && sealed_by_agent(op, state));
+    let sealed_earlier = chunk.iter().zip(&wire).any(|((_, op), value)| value.is_some() && sealed_by_agent(op));
     let stale: Vec<usize> = (0..chunk.len()).filter(|&i| wire[i].is_none()).collect();
     if !stale.is_empty() {
-        let (now, sealed) = client.seal_ops(stale.iter().map(|&i| chunk[i].1.clone()).collect()).await?;
-        asked |= asked_agent(&now, &sealed);
+        let (_, sealed) = client.seal_ops(stale.iter().map(|&i| chunk[i].1.clone()).collect()).await?;
+        asked |= asked_agent(&sealed);
         for (&i, (_, value)) in stale.iter().zip(sealed) {
             wire[i] = Some(value);
         }
@@ -1214,7 +1200,7 @@ async fn chunk_wire(client: &KnowledgeClient, ahead: &mut ReadAhead, chunk: &[(i
 /// agent must still be unlocked (a status, unless a `Crypt` request since
 /// showed it), so a lock stops the push within one POST, as when each chunk
 /// was sealed just before it. Ops sealed without the agent (deletes,
-/// invalidations, a global skill's delete or purge) go out while it is
+/// invalidations, the delete or purge of a skill in no repo) go out while it is
 /// locked, as before read-ahead. A group that fails to seal stops the push
 /// with that error (after the chunk in flight, whose results are applied
 /// first); nothing is retried. A chunk's results are applied in their own
@@ -1241,7 +1227,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
             continue;
         }
         // The state ops are sealed under now, and the chunk's ops as they
-        // would be sealed now (a project hash named since under its name):
+        // would be sealed now (a repo hash named since under its name):
         // what an op sealed ahead must still be to go out as sealed.
         // One context for the group's steps (review 1 of PR B: what counts
         // read once per group, not per step); the check before a POST of
@@ -1312,7 +1298,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
         } else {
             client.post_ops(&wire, is_mem).await
         };
-        let posted = judge_mode_refusals(&wire, &state, check_conflicts(client, &chunk, &wire, posted).await);
+        let posted = judge_mode_refusals(&wire, check_conflicts(client, &chunk, &wire, posted).await);
         let unsettled = has_unchecked_conflict(&chunk, &posted);
         held.skills.extend(rebased_skills(&chunk, &posted));
         match finish_chunk(store, &chunk, posted, &state, &mut held, out)? {
@@ -1332,7 +1318,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         // sealed waits for the unlocked check, so a lock
                         // while the chunk was in flight stops it.
                         Ok((now, renamed)) if reusable(sent, &state, &renamed[0], &now) => {
-                            let current = if sealed_by_agent(sent, &state) {
+                            let current = if sealed_by_agent(sent) {
                                 client.confirm_sealed(&state).await
                             } else {
                                 Ok(true)
@@ -1357,7 +1343,7 @@ async fn push_group(store: &Store, client: &KnowledgeClient, is_mem: bool, chunk
                         Err(e) => return group_failed(store, e, &one, is_mem, out),
                     };
                     let posted = check_conflicts(client, &one, &single, client.post_ops(&single, is_mem).await).await;
-                    let posted = judge_mode_refusals(&single, &single_state, posted);
+                    let posted = judge_mode_refusals(&single, posted);
                     let unsettled = has_unchecked_conflict(&one, &posted);
                     held.skills.extend(rebased_skills(&one, &posted));
                     match finish_chunk(store, &one, posted, &single_state, &mut held, out)? {
@@ -1409,10 +1395,7 @@ async fn check_conflicts(
         if !result.is_version_conflict() || !matches!(op, PendingOp::PushSkill { .. }) {
             continue;
         }
-        let skill = &sent["skill"];
-        let scope = skill["scope"].as_str().and_then(|scope| Scope::parse(scope).ok());
-        let (Some(scope), Some(project), Some(name), Some(version)) =
-            (scope, skill["project"].as_str(), skill["name"].as_str(), skill["version"].as_i64()) else { continue };
+        let Ok(skill) = serde_json::from_value::<WireSkill>(sent["skill"].clone()) else { continue };
         let Some(current) = result.current_version else {
             result.check = ConflictCheck::NoCurrentVersion;
             continue;
@@ -1428,12 +1411,12 @@ async fn check_conflicts(
         }
         // Above the Station's latest version (its base is too): it was never
         // stored, and the local copy is ahead of the Station.
-        if version > current {
+        if skill.version > current {
             result.check = ConflictCheck::Ahead;
             continue;
         }
-        result.check = match client.stored_skill(scope, project, name, version).await {
-            Ok(StoredVersion::Row(stored)) if same_write(skill, &stored) => {
+        result.check = match client.stored_skill(&skill.scope, &skill.name, skill.version).await {
+            Ok(StoredVersion::Row(stored)) if same_write(&skill, &stored) => {
                 *result = OpResult { ok: true, version: Some(stored.version), seq: Some(stored.seq), ..Default::default() };
                 continue;
             }
@@ -1449,16 +1432,12 @@ async fn check_conflicts(
 /// Whether `stored` is the write `sent` (a push's skill as it went out):
 /// the same content hash and metadata. The files aren't compared: every
 /// seal has fresh nonces.
-fn same_write(sent: &Value, stored: &Skill) -> bool {
-    sent["scope"] == stored.scope.as_str()
-        && sent["project"] == stored.project.as_str()
-        && sent["name"] == stored.name.as_str()
-        && sent["version"] == stored.version
-        && sent["content_hash"] == stored.content_hash.as_str()
-        && sent["deleted"] == stored.deleted
-        && sent["source_agent"] == stored.source_agent.as_str()
-        && sent["source_machine"] == stored.source_machine.as_str()
-        && sent["created_at"] == stored.created_at
+fn same_write(sent: &WireSkill, stored: &WireSkill) -> bool {
+    let write = |skill: &WireSkill| {
+        let WireSkill { scope, name, version, content_hash, deleted, source_agent, source_machine, created_at, .. } = skill.clone();
+        (scope, name, version, content_hash, deleted, source_agent, source_machine, created_at)
+    };
+    write(sent) == write(stored)
 }
 
 /// Whether the batch has a conflict that stays unsettled (`Settled::Unchecked`).
@@ -1486,38 +1465,41 @@ async fn push_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome
 /// `memory_cursor_key`. A kid the committed list names for the first time
 /// starts them over (`Store::cursors_for_kids`); a context that can't be
 /// read leaves them, and the pull's own reads report why.
-async fn pull_all(store: &Store, client: &KnowledgeClient, out: &mut SyncOutcome) -> Result<()> {
+///
+/// A `project` row of a project this host isn't in, or another host's `host`
+/// row, is dropped unopened (`Ctx::sent`).
+async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
+    let ctx = Arc::new(ctx.clone());
     if let Ok(context) = client.context().await {
         store.cursors_for_kids(client.account(), context.listed_kids())?;
     }
     let memories = {
-        let (fetching, opening) = (client.clone(), client.clone());
+        let (fetching, opening, ctx) = (client.clone(), client.clone(), ctx.clone());
         pull_pages(store, out, &memory_cursor_key(client.account()),
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_memories(since).await }
             },
-            move |rows| {
+            move |mut rows: Vec<WireMemory>| {
                 let client = opening.clone();
+                rows.retain(|row| ctx.sent(&row.scope));
                 async move { client.open_memories(rows).await }
             },
-            |store: &Store, rows: &[Memory]| Ok((apply_pulled_memories(store, rows)?, Vec::new())), |m: &Memory| m.seq).await?
+            |store: &Store, rows: &[Memory]| Ok((apply_pulled_memories(store, rows)?, Vec::new()))).await?
     };
     if memories {
         let (fetching, opening) = (client.clone(), client.clone());
-        // project_names.json, read once for the whole pull (only the agent's
-        // pushes and the resolve step after the pull write it).
-        let names = std::sync::Arc::new(std::sync::OnceLock::new());
         pull_pages(store, out, &skill_cursor_key(client.account()),
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_skills(since).await }
             },
-            move |rows: Vec<Skill>| {
-                let (client, names) = (opening.clone(), names.clone());
-                async move { client.open_skills(rows, names).await }
+            move |mut rows: Vec<WireSkill>| {
+                let client = opening.clone();
+                rows.retain(|row| ctx.sent(&row.scope));
+                async move { client.open_skills(rows).await }
             },
-            apply_pulled_skill_rows, |s: &Skill| s.seq).await?;
+            apply_pulled_skill_rows).await?;
         let held = store.take_new_held_skills()?;
         if !held.is_empty() {
             out.note(held_note(&held));
@@ -1582,9 +1564,9 @@ struct PagesInFlight<R> {
 impl<R: Send + 'static> PagesInFlight<R> {
     /// `fetch` gives a page's rows as the relay sent them (`Raw`, whose
     /// `seq` moves the cursor); `open` turns them into the rows applied.
-    fn start<Raw, F, FF, O, OF>(since: i64, fetch: F, open: O, seq: fn(&Raw) -> i64) -> Self
+    fn start<Raw, F, FF, O, OF>(since: i64, fetch: F, open: O) -> Self
     where
-        Raw: Send + 'static,
+        Raw: WireRow,
         F: Fn(i64) -> FF + Send + 'static,
         FF: Future<Output = std::result::Result<Vec<Raw>, ApiError>> + Send + 'static,
         O: Fn(Vec<Raw>) -> OF + Send + 'static,
@@ -1600,7 +1582,7 @@ impl<R: Send + 'static> PagesInFlight<R> {
                 permit.forget();
                 let (page, next) = match fetch(since).await {
                     Ok(rows) => {
-                        let (len, max) = (rows.len(), rows.iter().map(seq).fold(0, i64::max));
+                        let (len, max) = (rows.len(), rows.iter().map(Raw::seq).fold(0, i64::max));
                         // The next page starts where this one ends; none after
                         // a short page or one that doesn't move the cursor.
                         let next = (len >= PULL_LIMIT as usize && max > since).then_some(max);
@@ -1624,8 +1606,8 @@ impl<R: Send + 'static> PagesInFlight<R> {
 
 /// Pulls one kind's pages from its committed cursor `key`. Each page's rows
 /// and its cursor commit in one transaction, before the page is counted: the
-/// cursor never passes a row that isn't stored, but for one the relay served
-/// in plain text, which a verified host drops unread, and a page cut short
+/// cursor never passes a row that isn't stored, but for one the host drops
+/// unread (plain text, a scope that isn't this host's), and a page cut short
 /// (an error, a crash) is pulled again whole (upserts are idempotent).
 ///
 /// The next page is fetched and opened while this one is applied
@@ -1644,10 +1626,9 @@ async fn pull_pages<Raw, R, F, FF, O, OF, A>(
     fetch: F,
     open: O,
     apply: A,
-    seq: fn(&Raw) -> i64,
 ) -> Result<bool>
 where
-    Raw: Send + 'static,
+    Raw: WireRow,
     R: Send + 'static,
     A: Fn(&Store, &[R]) -> Result<(i64, Vec<String>)>,
     F: Fn(i64) -> FF + Clone + Send + 'static,
@@ -1656,7 +1637,7 @@ where
     OF: Future<Output = std::result::Result<Vec<R>, ApiError>> + Send + 'static,
 {
     let mut since = store.get_state(key)?;
-    let mut in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
+    let mut in_flight = PagesInFlight::start(since, fetch.clone(), open.clone());
     loop {
         let page = match in_flight.pages.recv().await {
             Some(Ok(page)) => page,
@@ -1675,7 +1656,7 @@ where
         }
         if page.since != since {
             // Another writer moved the cursor: start again from it.
-            in_flight = PagesInFlight::start(since, fetch.clone(), open.clone(), seq);
+            in_flight = PagesInFlight::start(since, fetch.clone(), open.clone());
             continue;
         }
         let (len, raw_max) = (page.len, page.max);
@@ -1712,31 +1693,31 @@ where
     }
 }
 
-/// Names the projects of rows pulled as hashes this Atem had no name for
-/// (`model::is_unresolved_project`), once it has one: recorded since in
-/// project_names.json, or learned now (the checkout this sync runs in, and
-/// after a rotation the projects it already knows). Skills under a hash it
+/// Names the repos of rows pulled as hashes this Atem had no name for
+/// (`Scope::is_unnamed`), once it has one: recorded since in
+/// repo_names.json, or learned now (the checkout this sync runs in, and
+/// after a rotation the repos it already knows). Skills under a hash it
 /// can never name are dropped, and so are the pulled memories under one of
-/// a kid it drops (see `Store::resolve_projects`). Rows it still can't name
-/// stay unresolved: kept, listed, never applied.
+/// a kid it drops (see `Store::resolve_repos`). Rows it still can't name
+/// stay as they are: kept, listed, never applied.
 ///
 /// Runs once the pull is over (`pull_all` returns after its last page
 /// committed, the pages fetched or opened beyond it discarded), never inside
 /// a page's transaction: the agent's work comes first, then one transaction
-/// of its own. `known`: the project-name directory's names, hashed under
-/// the unnamed hashes' kids too.
-async fn resolve_projects(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
-    let hashes = store.unresolved_projects()?;
+/// of its own. `known`: the names of the directory of repo names, hashed
+/// under the unnamed hashes' kids too.
+async fn resolve_repos(store: &Store, client: &KnowledgeClient, ctx: &Ctx, known: Vec<String>) -> Result<()> {
+    let hashes = store.unnamed_repos()?;
     if hashes.is_empty() {
         return Ok(());
     }
-    let current = ctx.repo.as_ref().map(|repo| repo.key.clone());
-    let naming = client.learn_project_names(hashes, current, known).await?;
-    store.resolve_projects(&naming.named, &naming.stale, &naming.dropped)
+    let current = ctx.repo.as_ref().and_then(|repo| repo.repo_key()).map(str::to_string);
+    let naming = client.learn_repos(hashes, current, known).await?;
+    store.resolve_repos(&naming.named, &naming.stale, &naming.dropped)
 }
 
-/// A store's mark that this host's recorded project names were all in the
-/// project-name directory: `directory_mark:<account>:<kid>` their digest
+/// A store's mark that this host's recorded repo names were all in the
+/// directory of repo names: `directory_mark:<account>:<kid>` their digest
 /// (`migration::names_digest`, its first 8 bytes), and `…_at:…` when (unix
 /// seconds). A sync whose names match a mark less than a day old, and whose
 /// pull met no hash it can't name, reads no directory.
@@ -1746,23 +1727,23 @@ const DIRECTORY_MARK: &str = "directory_mark";
 /// removed or rolled back is found again.
 const DIRECTORY_MARK_SECS: i64 = 24 * 60 * 60;
 
-/// How long an unchanged set of unresolved project hashes is spared the
-/// directory read after one: an hour. A hash no host can name stays unresolved
+/// How long an unchanged set of unnamed repo hashes is spared the
+/// directory read after one: an hour. A hash no host can name stays unnamed
 /// for good, and would otherwise cost every sync the read.
-const DIRECTORY_UNRESOLVED_SECS: i64 = 60 * 60;
+const DIRECTORY_UNNAMED_SECS: i64 = 60 * 60;
 
-/// The store's keys for the last directory read made for an unresolved set:
-/// its digest and when (`directory_unresolved:<account>:<kid>`, `…_at:…`).
-fn directory_unresolved_keys(account: &str, kid: &str) -> (String, String) {
+/// The store's keys for the last directory read made for an unnamed set:
+/// its digest and when (`directory_unnamed:<account>:<kid>`, `…_at:…`).
+fn directory_unnamed_keys(account: &str, kid: &str) -> (String, String) {
     (
-        format!("directory_unresolved:{account}:{kid}"),
-        format!("directory_unresolved_at:{account}:{kid}"),
+        format!("directory_unnamed:{account}:{kid}"),
+        format!("directory_unnamed_at:{account}:{kid}"),
     )
 }
 
-/// An unresolved set as the store keeps it: the first 8 bytes of the digest
+/// An unnamed set as the store keeps it: the first 8 bytes of the digest
 /// of its sorted hashes, never 0.
-fn unresolved_value(hashes: &[String]) -> i64 {
+fn unnamed_value(hashes: &[String]) -> i64 {
     use sha2::{Digest, Sha256};
     let mut sorted: Vec<&str> = hashes.iter().map(String::as_str).collect();
     sorted.sort_unstable();
@@ -1814,7 +1795,7 @@ fn within(store: &Store, key: &str, secs: i64) -> bool {
         .is_some_and(|age| (0..secs).contains(&age))
 }
 
-/// The project-name directory in one sync (`SyncOptions::directory`).
+/// The directory of repo names in one sync (`SyncOptions::directory`).
 struct DirectorySync {
     vault: crate::vault_client::VaultClient,
     directory: Directory,
@@ -1824,23 +1805,23 @@ struct DirectorySync {
 
 impl DirectorySync {
     /// The directory, read only when it can serve this sync: the pull met a
-    /// project hash this host can't name (`unresolved`: its names may name
-    /// it), or this host can seal and records names its store's mark
-    /// doesn't show published (`directory_mark`). Otherwise none, at no
-    /// request (the tests' plain baseline, a state that seals nothing, a
-    /// read that failed: logged, and the sync goes on, as always too).
-    async fn start(store: &Store, client: &KnowledgeClient, unresolved: Vec<String>) -> Option<DirectorySync> {
-        let vault = client.vault()?;
+    /// repo hash this host can't name (`unnamed`: its names may name it), or
+    /// this host can seal and records names its store's mark doesn't show
+    /// published (`directory_mark`). Otherwise none, at no request (a state
+    /// that seals nothing, a read that failed: logged, and the sync goes on,
+    /// as always too).
+    async fn start(store: &Store, client: &KnowledgeClient, unnamed: Vec<String>) -> Option<DirectorySync> {
+        let vault = client.vault();
         let context = vault.context().await.ok()?;
-        let kid = context.kid.clone().filter(|_| context.should_encrypt())?;
-        // An unresolved set the directory was read for less than an hour ago
+        let kid = context.kid.clone()?;
+        // An unnamed set the directory was read for less than an hour ago
         // and that hasn't changed since doesn't read it again (a changed set
         // reads at once); the publish rule below still applies.
-        let (set, set_at) = directory_unresolved_keys(&context.data_account, &kid);
-        let set_value = unresolved_value(&unresolved);
-        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNRESOLVED_SECS);
-        let unresolved = !unresolved.is_empty() && !spared;
-        if !unresolved {
+        let (set, set_at) = directory_unnamed_keys(&context.data_account, &kid);
+        let set_value = unnamed_value(&unnamed);
+        let spared = store.get_state(&set).unwrap_or(0) == set_value && within(store, &set_at, DIRECTORY_UNNAMED_SECS);
+        let unnamed = !unnamed.is_empty() && !spared;
+        if !unnamed {
             if !context.can_seal() {
                 return None;
             }
@@ -1853,7 +1834,7 @@ impl DirectorySync {
         }
         match Directory::load(&vault).await {
             Ok(directory) => {
-                if unresolved {
+                if unnamed {
                     let _ = store.set_state(&set, set_value);
                     let _ = store.set_state(&set_at, now_secs());
                 }
@@ -1863,14 +1844,14 @@ impl DirectorySync {
                 Some(DirectorySync { vault, directory, account: context.data_account.clone(), kid })
             }
             Err(error) => {
-                log_hourly(store, "read", &format!("atem: the project-name directory wasn't read ({error:#}); the sync goes on without it"));
+                log_hourly(store, "read", &format!("atem: the directory of repo names wasn't read ({error:#}); the sync goes on without it"));
                 None
             }
         }
     }
 
-    /// Adds the project names this host records (project_names.json's
-    /// project keys, never the labels) that the directory lacks, and marks
+    /// Adds the repo names this host records (repo_names.json's repo
+    /// keys, never the labels) that the directory lacks, and marks
     /// them published once it holds them all (or is full). Best effort: a
     /// failure is logged and the sync goes on.
     async fn publish(&mut self, store: &Store) {
@@ -1880,7 +1861,7 @@ impl DirectorySync {
                 return Ok(());
             }
             let (names, digest) = context
-                .blocking(|context| Ok((context.recorded_projects()?, context.recorded_digest()?)))
+                .blocking(|context| Ok((context.recorded_repos()?, context.recorded_digest()?)))
                 .await?;
             self.directory.add(&self.vault, names.clone()).await?;
             if self.directory.full() || self.directory.holds_all(&names) {
@@ -1892,7 +1873,7 @@ impl DirectorySync {
         }
         .await;
         if let Err(error) = added {
-            log_hourly(store, "publish", &format!("atem: the project-name directory wasn't updated ({error:#}); the sync goes on"));
+            log_hourly(store, "publish", &format!("atem: the directory of repo names wasn't updated ({error:#}); the sync goes on"));
         }
     }
 }
@@ -1910,29 +1891,28 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     // Every run counts, offline too: a refusal for now is "in a row" only
     // across consecutive runs (`apply_batch`).
     store.set_state(SYNC_RUNS, store.get_state(SYNC_RUNS)? + 1)?;
-    if opts.harvest
+    if let Some(scopes) = &opts.harvest
         && let Some(repo) = &ctx.repo {
         let dir = claude_memory_dir(&ctx.home, &repo.root);
-        let items = harvest_dir(&dir, &ctx.atem_id)?;
-        out.harvest = Some(harvest_into_store(store, &items, &origin_prefix(&ctx.atem_id, &dir), &repo.key, &ctx.atem_id)?);
+        let items = harvest_dir(&dir, &ctx.atem_id, scopes)?;
+        out.harvest = Some(harvest_into_store(store, &items, &origin_prefix(&ctx.atem_id, &dir), &ctx.atem_id)?);
     }
     match client {
         Some(c) => {
-            // Never from sealed to plain text within this sync.
             let c = &c.for_sync().await;
             push_all(store, c, &mut out).await?;
             if !out.offline {
-                pull_all(store, c, &mut out).await?;
+                pull_all(store, c, ctx, &mut out).await?;
             }
             let mut directory = if opts.directory && !out.offline {
-                DirectorySync::start(store, c, store.unresolved_projects()?).await
+                DirectorySync::start(store, c, store.unnamed_repos()?).await
             } else {
                 None
             };
             let known = directory.as_ref().map(|d| d.directory.known()).unwrap_or_default();
-            // A failure only leaves those rows unresolved.
-            if let Err(e) = resolve_projects(store, c, ctx, known).await {
-                out.note(format!("rows of projects this machine doesn't know yet stay unapplied: {:#}", e));
+            // A failure only leaves those rows unnamed.
+            if let Err(e) = resolve_repos(store, c, ctx, known).await {
+                out.note(format!("rows of repos this host doesn't know yet stay unapplied: {:#}", e));
             }
             if let Some(directory) = &mut directory {
                 directory.publish(store).await;
@@ -1957,13 +1937,13 @@ pub const SKILL_HISTORY_UNAVAILABLE: &str = "The relay is temporarily unavailabl
 /// is the Station's own "no such skill version" means the version is
 /// missing; any other 404 (a route the relay doesn't have) is reported as
 /// the error it is.
-pub fn skill_history_error(e: ApiError, name: &str, version: Option<i64>) -> anyhow::Error {
+pub fn skill_history_error(e: ApiError, scope: &Scope, name: &str, version: Option<i64>) -> anyhow::Error {
     match (e, version) {
         (ApiError::Offline(_), _) => anyhow!(SKILL_HISTORY_OFFLINE),
         (ApiError::Http(401, _), _) => anyhow!(SKILL_HISTORY_UNAUTHORIZED),
         (ApiError::Http(503, _), _) => anyhow!(SKILL_HISTORY_UNAVAILABLE),
         (ApiError::Http(404, body), Some(v)) if crate::memory::api::is_missing_version(&body) => {
-            anyhow!("Skill {} has no version {}. See `atem skill history {}`.", name, v, name)
+            anyhow!("Skill {name} has no version {v}. See `atem skill history {name} {}`.", scope.flag())
         }
         (ApiError::Http(410, _), Some(v)) => anyhow!("v{} of skill {} was purged: its files were erased, so it can't be restored.", v, name),
         (e, _) => anyhow!("{}", e),
@@ -1978,13 +1958,13 @@ pub fn skill_history_error(e: ApiError, name: &str, version: Option<i64>) -> any
 /// another machine's version and leave the one meant, maybe a leaked
 /// credential, in place. Purging every version needs no number and always
 /// goes.
-pub fn check_purge(store: &Store, scope: Scope, project: &str, name: &str, versions: Option<&[i64]>) -> Result<()> {
-    if versions.is_none() || !store.has_queued_push(scope, project, name)? {
+pub fn check_purge(store: &Store, scope: &Scope, name: &str, versions: Option<&[i64]>) -> Result<()> {
+    if versions.is_none() || !store.has_queued_push(scope, name)? {
         return Ok(());
     }
-    let scope_flag = if scope == Scope::Project { " --scope project" } else { "" };
+    let scope_flag = scope.flag();
     bail!(
-        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history {name}{scope_flag}` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+        "Skill {name} has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history {name} {scope_flag}` before purging a version. Nothing was purged; `--all-versions` purges every version now."
     )
 }
 
@@ -1993,11 +1973,11 @@ pub fn check_purge(store: &Store, scope: Scope, project: &str, name: &str, versi
 /// unpushed newer one). History is never rewritten. Refuses purged versions
 /// and delete markers, and re-runs the secret check like `skill add`. Queues
 /// the push; the caller syncs.
-pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &str, scope: Scope, project: &str, name: &str, version: i64) -> Result<Skill> {
-    let old = client.skill_version(scope, project, name, version).await
-        .map_err(|e| skill_history_error(e, name, Some(version)))?;
+pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &str, scope: &Scope, name: &str, version: i64) -> Result<Skill> {
+    let old = client.skill_version(scope, name, version).await
+        .map_err(|e| skill_history_error(e, scope, name, Some(version)))?;
     if old.deleted {
-        bail!("v{} of skill {} is a delete marker; it has no files to restore. See `atem skill history {}`.", version, name, name);
+        bail!("v{} of skill {} is a delete marker; it has no files to restore. See `atem skill history {} {}`.", version, name, name, scope.flag());
     }
     let problems = skill_file_problems(&old.files);
     if !problems.is_empty() {
@@ -2006,14 +1986,14 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
             version, name, problems.join("\n  ")
         );
     }
-    let relay_latest = client.skill_versions(scope, project, name).await
-        .map_err(|e| skill_history_error(e, name, None))?
+    let relay_latest = client.skill_versions(scope, name).await
+        .map_err(|e| skill_history_error(e, scope, name, None))?
         .iter().map(|v| v.version).max().unwrap_or(0);
-    let local_latest = store.get_skill(scope, project, name)?.map(|s| s.version).unwrap_or(0);
+    let local_latest = store.get_skill(scope, name)?.map(|s| s.version).unwrap_or(0);
     let base_version = relay_latest.max(local_latest);
     let files = old.files;
     let skill = Skill {
-        scope, project: project.to_string(), name: name.to_string(), version: base_version + 1,
+        scope: scope.clone(), name: name.to_string(), version: base_version + 1,
         content_hash: skill_hash(&files), files,
         source_agent: "cli".into(), source_machine: atem_id.to_string(), created_at: now_secs(), deleted: false, seq: 0,
     };

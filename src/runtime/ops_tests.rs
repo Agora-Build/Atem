@@ -3014,7 +3014,7 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
 }
 
 /// The runtime's migrator on a host that never used the account's project
-/// (its project_names.json forgotten, as on a freshly paired host): the
+/// (its repo_names.json forgotten, as on a freshly paired host): the
 /// pass doesn't fail; it migrates the vault and leaves the fact and both
 /// skill versions under that project as they are, and the agent keeps a
 /// report that says so (`remaining`, which `key_info` serves). Once the
@@ -3034,8 +3034,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(
-            &device.paths.project_names,
+        crate::memory::repo_names::forget_account_at(
+            &device.paths.repo_names,
             &context.data_account,
         )
         .unwrap();
@@ -3080,7 +3080,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
             Migrated::Unchanged
         );
         assert_eq!(relay.lock().unwrap().next_seq, seq);
-        // project_names.json changed (a name of another project): a pass,
+        // repo_names.json changed (a name of another project): a pass,
         // which still can't name these rows.
         let wire = |context: crate::memory::crypto::EncryptionContext, project: &'static str| {
             let carried = crate::test_profile::carry();
@@ -3115,7 +3115,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
                     .seal(
                         "v-9",
                         "summary",
-                        crate::memory::project_directory::NAME.as_bytes(),
+                        crate::memory::repo_directory::NAME.as_bytes(),
                     )
                     .unwrap(),
                 sealer
@@ -3216,13 +3216,13 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
 }
 
 /// The runtime's migrator reads the project-name directory first: a host
-/// that never used the account's project (its project_names.json
+/// that never used the account's project (its repo_names.json
 /// forgotten) names it from the directory another host wrote, and migrates
 /// every row (nothing left).
 #[test]
 fn the_runtimes_migrator_names_projects_from_the_directory() {
     local(async {
-        use crate::memory::project_directory::NAME;
+        use crate::memory::repo_directory::NAME;
         let dir = short_dir();
         let profile = dir.path().join("profile");
         let (device, relay) = migrating_device(&profile, false).await;
@@ -3244,7 +3244,7 @@ fn the_runtimes_migrator_names_projects_from_the_directory() {
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(&device.paths.project_names, &account)
+        crate::memory::repo_names::forget_account_at(&device.paths.repo_names, &account)
             .unwrap();
         // Another host's directory, as the relay keeps it.
         relay.lock().unwrap().vaults.insert(

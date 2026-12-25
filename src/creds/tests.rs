@@ -1029,8 +1029,8 @@ fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
     }
     assert_eq!(key("local:scratch").unwrap(), "local:scratch");
     assert_eq!(key("dialf").unwrap_err().exit, 1);
-    crate::memory::project_names::remember(
-        &local.cred.project_names,
+    crate::memory::repo_names::remember(
+        &local.cred.repo_names,
         "acct-1",
         [(
             "h1.0123abcd.aa".to_string(),
@@ -1039,8 +1039,8 @@ fn a_project_is_named_by_its_key_a_remote_or_a_short_name() {
     )
     .unwrap();
     assert_eq!(key("DialF").unwrap(), "github.com/agora-build/dialf");
-    crate::memory::project_names::remember(
-        &local.cred.project_names,
+    crate::memory::repo_names::remember(
+        &local.cred.repo_names,
         "acct-1",
         [(
             "h1.0123abcd.bb".to_string(),

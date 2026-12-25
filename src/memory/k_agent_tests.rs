@@ -23,7 +23,7 @@ use crate::memory::fake_astation::{
 use crate::memory::trust::TrustStore;
 use crate::session_protocol::membership::r9log::auth;
 
-use crate::memory::project_names::ProjectNames;
+use crate::memory::repo_names::RepoNames;
 
 const A: &str = "0123abcd";
 const B: &str = "89abcdef";
@@ -32,14 +32,14 @@ const B: &str = "89abcdef";
 fn credential_projects_are_account_scoped_encrypted_and_require_current_unlocked_pins() {
     let dir = tempfile::tempdir().unwrap();
     let device = UnlockedDevice::new(dir.path());
-    crate::memory::project_names::remember(
-        &device.paths.project_names,
+    crate::memory::repo_names::remember(
+        &device.paths.repo_names,
         ACCOUNT,
         [("hash-a".into(), "github.com/org/known".into())],
     )
     .unwrap();
-    crate::memory::project_names::remember(
-        &device.paths.project_names,
+    crate::memory::repo_names::remember(
+        &device.paths.repo_names,
         "other-account",
         [("hash-b".into(), "github.com/private/other".into())],
     )
@@ -90,9 +90,9 @@ fn credential_projects_are_account_scoped_encrypted_and_require_current_unlocked
     assert_eq!(entries[0].label, "github.com/Org/Current");
     assert_eq!(entries.len(), 2);
     assert_eq!(
-        ProjectNames::load_from(&device.paths.project_names)
+        RepoNames::load_from(&device.paths.repo_names)
             .unwrap()
-            .project_labels(ACCOUNT),
+            .labels(ACCOUNT),
         ["github.com/Org/Current", "github.com/org/known"]
     );
     assert!(

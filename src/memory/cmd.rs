@@ -2,13 +2,13 @@
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
 use crate::auth::PairingProblem;
-use crate::cli::{MemoryCommands, SkillCommands};
+use crate::cli::{MemoryCommands, ScopeArgs, SkillCommands};
 use crate::memory::adapters::{skill_targets, valid_skill_name, Agent, Ctx, ReportLine};
 use crate::memory::api::KnowledgeClient;
 use crate::memory::block::{contains_reserved, one_line};
-use crate::memory::harvest::claude_memory_dir;
+use crate::memory::harvest::{claude_memory_dir, NoteScopes};
 use crate::memory::model::{content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
-use crate::memory::project::{detect_repo, project_name, RepoInfo};
+use crate::memory::place::Here;
 use crate::memory::secrets::{find_secrets, SecretFinding};
 use crate::memory::skills_fs::{self, DirState, SkillMarker};
 use crate::memory::store::{HarvestStatus, PendingOp, SearchQuery, Store, LAST_SYNC_AT};
@@ -23,14 +23,6 @@ fn check_history_name(name: &str) -> Result<()> {
         bail!("Invalid skill name {:?}: use letters, digits, '-', '_' or '.'", name);
     }
     Ok(())
-}
-
-fn skill_scope(s: &str) -> Result<Scope> {
-    let scope = Scope::parse(s)?;
-    if scope == Scope::Machine {
-        bail!("Skills support --scope global or project.");
-    }
-    Ok(scope)
 }
 
 /// One line per version, newest first (times in UTC).
@@ -51,10 +43,6 @@ fn render_skill_history(versions: &[crate::memory::api::SkillVersionInfo]) -> Ve
 
 pub fn store_path() -> PathBuf {
     crate::config::AtemConfig::config_dir().join("knowledge.db")
-}
-
-fn default_scope(in_repo: bool) -> Scope {
-    if in_repo { Scope::Project } else { Scope::Global }
 }
 
 fn findings_message(findings: &[SecretFinding]) -> String {
@@ -104,20 +92,6 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", s.chars().take(max - 1).collect::<String>())
 }
 
-fn build_ctx(allow_tracked: bool) -> Result<Ctx> {
-    #[cfg(test)]
-    let home = crate::test_profile::dir().join("home");
-    #[cfg(not(test))]
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot find the home directory"))?;
-    let cwd = std::env::current_dir()?;
-    Ok(Ctx {
-        home,
-        repo: detect_repo(&cwd),
-        atem_id: crate::identity::atem_id(&crate::auth::get_hostname()),
-        allow_tracked,
-    })
-}
-
 const NOT_CONFIGURED_MSG: &str = "Not paired with an Astation — run `atem pair`; changes stay queued.";
 const NOT_PAIRED_MSG: &str = "Not paired with your Astation — run `atem pair`; changes stay queued.";
 
@@ -156,18 +130,15 @@ fn not_paired_history_msg(paired: bool) -> String {
 /// is found out later, when a request actually goes out.
 async fn client() -> Result<KnowledgeClient, PairingProblem> {
     let paired = crate::auth::pairing_session()?;
-    // The one gate for relay data: an unverified device syncs nothing
-    // (`crypto::require_verified`; a trust store that doesn't read is left
-    // to the context, which reports it).
-    let trust = crate::memory::trust::TrustStore::load_from(
-        &crate::paths::CredPaths::default_paths().trust,
-    );
-    if trust.is_ok_and(|trust| trust.verified(&paired.astation_id).is_none()) {
-        return Err(PairingProblem::NotVerified);
-    }
+    // The one gate for relay data: an unverified device syncs nothing.
+    let host = crate::memory::crypto::require_verified(
+        &crate::paths::CredPaths::default_paths(),
+        &paired.astation_id,
+    )
+    .map_err(|_| PairingProblem::NotVerified)?;
     Ok(KnowledgeClient::new(
         paired.relay_base,
-        crate::config::AtemConfig::ensure_instance_id(),
+        host,
         paired.session_id,
         paired.astation_id,
     ))
@@ -227,7 +198,7 @@ async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
     if let Err(PairingProblem::NotVerified) = &c {
         eprintln!("note: {}", crate::memory::crypto::NOT_VERIFIED);
     }
-    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: false, directory: true }).await {
+    match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: None, directory: true }).await {
         Ok(out) => {
             for n in &out.notes {
                 eprintln!("note: {}", n);
@@ -242,18 +213,9 @@ async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
 }
 
 /// The apply-report lines about one skill (e.g. "skipped: edited locally").
-fn skill_report_lines(report: &[ReportLine], ctx: &Ctx, scope: Scope, name: &str) -> Vec<String> {
-    let targets = skill_targets(ctx, scope, name);
+fn skill_report_lines(report: &[ReportLine], ctx: &Ctx, skills: &[Skill], scope: &Scope, name: &str) -> Vec<String> {
+    let targets = skill_targets(ctx, skills, scope, name);
     report.iter().filter(|l| targets.contains(&l.target)).map(|l| l.render()).collect()
-}
-
-fn project_for_scope(scope: Scope, ctx: &Ctx, explicit: Option<String>) -> Result<String> {
-    if scope != Scope::Project {
-        return Ok(String::new());
-    }
-    explicit
-        .or_else(|| ctx.repo.as_ref().map(|r| r.key.clone()))
-        .ok_or_else(|| anyhow!("--scope project needs a git repo (or --project <key>)"))
 }
 
 /// What `atem skill add <dir>` publishes, and whether `dir` should carry
@@ -261,7 +223,6 @@ fn project_for_scope(scope: Scope, ctx: &Ctx, explicit: Option<String>) -> Resul
 #[derive(Debug, PartialEq)]
 struct SkillAddTarget {
     scope: Scope,
-    project: String,
     name: String,
     /// True when `dir` is the managed copy of exactly this skill (accept the
     /// edit), or an unmanaged dir sitting where atem would write this skill
@@ -269,52 +230,42 @@ struct SkillAddTarget {
     write_marker: bool,
 }
 
-fn resolve_skill_add_target(dir: &Path, scope: Option<Scope>, name: Option<String>, ctx: &Ctx) -> Result<SkillAddTarget> {
+/// The scope a skill directory's marker names: a managed directory already
+/// knows which skill it holds.
+fn marked_scope(dir: &Path) -> Option<Scope> {
+    match skills_fs::dir_state(dir) {
+        DirState::Managed(marker) => Some(marker.scope),
+        _ => None,
+    }
+}
+
+fn resolve_skill_add_target(dir: &Path, scope: Scope, name: Option<String>, ctx: &Ctx) -> Result<SkillAddTarget> {
     let state = skills_fs::dir_state(dir);
-    let marker = match &state {
-        DirState::Managed(m) => Some(m),
+    let marked = match &state {
+        // Its directory may be named after its scope too (`adapters::installs`).
+        DirState::Managed(m) if m.scope == scope => Some(m.name.clone()),
         _ => None,
     };
-    // A managed dir already knows which skill it holds.
-    let (scope, marker_project) = match (scope, marker) {
-        (Some(s), _) => (s, None),
-        (None, Some(m)) => (m.scope, Some(m.project.clone())),
-        (None, None) => (Scope::Global, None),
-    };
-    if scope == Scope::Machine {
-        bail!("Skills support --scope global or project.");
-    }
-    let project = match marker_project {
-        Some(p) if scope != Scope::Project || !p.is_empty() => p,
-        _ => project_for_scope(scope, ctx, None)?,
-    };
     let name = name
+        .or(marked)
         .or_else(|| dir.canonicalize().ok().and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string())))
         .ok_or_else(|| anyhow!("Could not determine the skill name; pass --name"))?;
     if !valid_skill_name(&name) {
         bail!("Invalid skill name {:?}: use letters, digits, '-', '_' or '.'", name);
     }
     let write_marker = match &state {
-        DirState::Managed(m) => m.scope == scope && m.project == project && m.name == name,
+        DirState::Managed(m) => m.scope == scope && m.name == name,
         DirState::Unmanaged => match dir.canonicalize() {
             Ok(here) => Agent::all().iter().any(|a| {
-                a.skills_root(ctx, scope)
-                    .and_then(|root| root.join(&name).canonicalize().ok())
+                a.skills_root(ctx, &scope)
+                    .and_then(|(root, _)| root.join(&name).canonicalize().ok())
                     .is_some_and(|target| target == here)
             }),
             Err(_) => false,
         },
         DirState::Missing => false,
     };
-    Ok(SkillAddTarget { scope, project, name, write_marker })
-}
-
-fn where_label(m: &Memory, repo: Option<&RepoInfo>) -> String {
-    match m.scope {
-        Scope::Global => "global".into(),
-        Scope::Machine => format!("machine:{}", m.machine),
-        Scope::Project => format!("project:{}", project_name(&m.project, repo)),
-    }
+    Ok(SkillAddTarget { scope, name, write_marker })
 }
 
 fn status(m: &Memory) -> &'static str {
@@ -326,11 +277,11 @@ fn status(m: &Memory) -> &'static str {
 }
 
 /// `--full`: every field of one memory, the content whole (line breaks kept).
-fn full_record(m: &Memory, repo: Option<&RepoInfo>) -> Vec<String> {
+fn full_record(m: &Memory, ctx: &Ctx) -> Vec<String> {
     let mut out = vec![
         m.id.clone(),
         format!("  status:       {}", status(m)),
-        format!("  where:        {}", where_label(m, repo)),
+        format!("  scope:        {}", ctx.label(&m.scope)),
         format!("  confidence:   {}", m.confidence),
         format!("  source:       {} @ {}", m.source_agent, m.source_machine),
         format!("  created_at:   {}", format_datetime(m.created_at)),
@@ -347,7 +298,7 @@ fn full_record(m: &Memory, repo: Option<&RepoInfo>) -> Vec<String> {
     out
 }
 
-fn print_memories(ms: &[Memory], repo: Option<&RepoInfo>, full: bool) {
+fn print_memories(ms: &[Memory], ctx: &Ctx, full: bool) {
     if ms.is_empty() {
         println!("(no memories)");
     }
@@ -356,34 +307,25 @@ fn print_memories(ms: &[Memory], repo: Option<&RepoInfo>, full: bool) {
             if i > 0 {
                 println!();
             }
-            for l in full_record(m, repo) {
+            for l in full_record(m, ctx) {
                 println!("{}", l);
             }
             continue;
         }
         let note = m.invalid_at.map(|t| format!("  (outdated since {})", format_date(t))).unwrap_or_default();
-        println!("{:<13}  {:<24} {:<6} {}{}", display_id(&m.id), where_label(m, repo), m.confidence, truncate(&one_line(&m.content), 90), note);
+        println!("{:<13}  {:<24} {:<6} {}{}", display_id(&m.id), ctx.label(&m.scope), m.confidence, truncate(&one_line(&m.content), 90), note);
     }
 }
 
-/// `memory list`'s default view: global, this machine, and the current
-/// project (or exactly `--scope` / `--project`; everything with `--all`).
-fn in_view(m: &Memory, scope: Option<Scope>, project: Option<&str>, all: bool, ctx: &Ctx) -> bool {
-    if let Some(sf) = scope
-        && m.scope != sf {
-        return false;
-    }
-    if let Some(p) = project {
-        return m.project == p;
-    }
-    if all {
-        return true;
-    }
-    match m.scope {
-        Scope::Global => true,
-        Scope::Machine => m.machine == ctx.atem_id,
-        Scope::Project => ctx.repo.as_ref().is_some_and(|r| r.key == m.project),
-    }
+/// What `memory list` shows: the scopes that apply where it runs, the one
+/// `told` names, or every one (`all`).
+async fn view(here: &Here, told: &ScopeArgs, all: bool) -> Result<impl Fn(&Memory) -> bool> {
+    let shown = match (all, told.is_none()) {
+        (true, _) => None,
+        (false, true) => Some(here.ctx.applied.clone()),
+        (false, false) => Some(vec![here.scope(told).await?]),
+    };
+    Ok(move |m: &Memory| shown.as_ref().is_none_or(|shown| shown.contains(&m.scope)))
 }
 
 /// A fact can't stop being true before it started: `end` must not be
@@ -441,7 +383,7 @@ fn validity_span(m: &Memory) -> String {
 }
 
 /// One numbered block per chain; later links indented under the first.
-fn render_history(chains: &[Vec<Memory>], repo: Option<&RepoInfo>, full: bool) -> Vec<String> {
+fn render_history(chains: &[Vec<Memory>], ctx: &Ctx, full: bool) -> Vec<String> {
     if chains.is_empty() {
         return vec!["(no memories)".into()];
     }
@@ -451,12 +393,12 @@ fn render_history(chains: &[Vec<Memory>], repo: Option<&RepoInfo>, full: bool) -
             let lead = if j == 0 { format!("{:>3}. ", i + 1) } else { "     ".to_string() };
             if full {
                 // The chain number, then each link's record indented under it.
-                let rec = full_record(m, repo);
+                let rec = full_record(m, ctx);
                 out.push(format!("{}{}", lead, rec[0]));
                 out.extend(rec[1..].iter().map(|l| format!("     {}", l)));
                 continue;
             }
-            out.push(format!("{}{:<13}  {:<24} {:<25} {}", lead, display_id(&m.id), where_label(m, repo), validity_span(m), truncate(&one_line(&m.content), 80)));
+            out.push(format!("{}{:<13}  {:<24} {:<25} {}", lead, display_id(&m.id), ctx.label(&m.scope), validity_span(m), truncate(&one_line(&m.content), 80)));
         }
     }
     out
@@ -486,12 +428,10 @@ fn credential_findings(ctx: &Ctx) -> Vec<String> {
         }
         files.push(agent.global_memory_file(ctx));
         if let Some(r) = &ctx.repo {
-            files.push(agent.project_memory_file(&r.root));
+            files.push(agent.checkout_memory_file(&r.root));
         }
-        for scope in [Scope::Global, Scope::Project] {
-            if let Some(root) = agent.skills_root(ctx, scope) {
-                files_under(&root, 4, &mut files);
-            }
+        for root in agent.skills_roots(ctx) {
+            files_under(&root, 4, &mut files);
         }
     }
     if let Some(r) = &ctx.repo {
@@ -512,27 +452,39 @@ fn credential_findings(ctx: &Ctx) -> Vec<String> {
     out
 }
 
+/// Where what Claude saved here goes. While the default scope can't be told,
+/// its notes of that scope wait for a later sync.
+async fn note_scopes(here: &Here) -> NoteScopes {
+    let (scopes, unknown) = here.note_scopes().await;
+    if let Some(why) = unknown {
+        eprintln!("note: Claude's user and feedback notes are left for a later sync: {why:#}");
+    }
+    scopes
+}
+
 pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     crate::auth::require_pairing("Atem Memory")?;
-    let ctx = build_ctx(allow_tracked)?;
+    let here = Here::current(allow_tracked)?;
+    let ctx = &here.ctx;
     let store = Store::open(&store_path())?;
     let c = client().await;
     if let Err(PairingProblem::NotVerified) = &c {
-        print_apply(&store, &ctx);
-        print_credential_findings(&ctx);
+        print_apply(&store, ctx);
+        print_credential_findings(ctx);
         bail!(crate::memory::crypto::NOT_VERIFIED);
     }
-    let opts = SyncOptions { harvest: !no_harvest && harvest_enabled(), directory: true };
-    let out = match sync::run_sync(&store, c.as_ref().ok(), &ctx, &opts).await {
+    let harvest = if no_harvest || !harvest_enabled() { None } else { Some(note_scopes(&here).await) };
+    let opts = SyncOptions { harvest, directory: true };
+    let out = match sync::run_sync(&store, c.as_ref().ok(), ctx, &opts).await {
         Ok(out) => out,
         Err(error) => {
-            print_apply(&store, &ctx);
-            print_credential_findings(&ctx);
+            print_apply(&store, ctx);
+            print_credential_findings(ctx);
             return Err(error);
         }
     };
     print_outcome(&out, c.as_ref().err(), crate::status::current_profile_paired());
-    print_credential_findings(&ctx);
+    print_credential_findings(ctx);
     Ok(())
 }
 
@@ -588,8 +540,9 @@ fn purge_memory(store: &Store, input: &str) -> Result<String> {
 pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
     crate::auth::require_pairing("Atem Memory")?;
     match command {
-        MemoryCommands::Add { content, scope, project, confidence, agent, force, valid_at } => {
-            let ctx = build_ctx(false)?;
+        MemoryCommands::Add { content, scope, confidence, agent, force, valid_at } => {
+            let here = Here::current(false)?;
+            let ctx = &here.ctx;
             let valid_at = valid_at.as_deref().map(parse_date).transpose()?;
             if contains_reserved(&content) {
                 bail!("The text contains the reserved token `atem:memory:`.");
@@ -599,46 +552,40 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             if plan == AddPlan::Refuse {
                 bail!(findings_message(&findings));
             }
-            let scope = match scope {
-                Some(s) => Scope::parse(&s)?,
-                None => default_scope(ctx.repo.is_some()),
-            };
-            let project = project_for_scope(scope, &ctx, project)?;
-            let machine = if scope == Scope::Machine { ctx.atem_id.clone() } else { String::new() };
+            let scope = here.scope(&scope).await?;
             let confidence = parse_confidence(&confidence)?;
             let store = Store::open(&store_path())?;
             let hash = content_hash(&content);
-            if let Some(existing) = store.find_live_by_hash(scope, &project, &machine, &hash)? {
+            if let Some(existing) = store.find_live_by_hash(&scope, &hash)? {
                 println!("Already stored as {}", existing.id);
                 return Ok(());
             }
             let m = Memory {
-                id: new_memory_id(), scope, project, machine, content, content_hash: hash, confidence,
+                id: new_memory_id(), scope, content, content_hash: hash, confidence,
                 source_agent: agent, source_machine: ctx.atem_id.clone(), created_at: now_secs(), valid_at, seq: 0, ..Default::default()
             };
             store.upsert_memory(&m)?;
-            println!("Added {} ({})", m.id, where_label(&m, ctx.repo.as_ref()));
+            println!("Added {} ({})", m.id, ctx.label(&m.scope));
             if plan == AddPlan::LocalOnly {
                 println!("{}", LOCAL_ONLY_MSG);
                 return Ok(());
             }
             store.enqueue(&PendingOp::AddMemory { memory: m.clone() })?;
-            best_effort_sync(&store, &ctx).await;
+            best_effort_sync(&store, ctx).await;
         }
-        MemoryCommands::List { scope, project, all, history, full } => {
-            let ctx = build_ctx(false)?;
+        MemoryCommands::List { scope, all, history, full } => {
+            let here = Here::current(false)?;
+            let ctx = &here.ctx;
+            let in_view = view(&here, &scope, all).await?;
             let store = Store::open(&store_path())?;
-            let scope_f = scope.map(|s| Scope::parse(&s)).transpose()?;
             match history {
                 None => {
-                    let shown: Vec<Memory> = store.live_memories()?.into_iter()
-                        .filter(|m| in_view(m, scope_f, project.as_deref(), all, &ctx)).collect();
-                    print_memories(&shown, ctx.repo.as_ref(), full);
+                    let shown: Vec<Memory> = store.live_memories()?.into_iter().filter(&in_view).collect();
+                    print_memories(&shown, ctx, full);
                 }
                 Some(None) => {
-                    let shown: Vec<Memory> = store.history_memories()?.into_iter()
-                        .filter(|m| in_view(m, scope_f, project.as_deref(), all, &ctx)).collect();
-                    for l in render_history(&history_chains(&shown), ctx.repo.as_ref(), full) {
+                    let shown: Vec<Memory> = store.history_memories()?.into_iter().filter(&in_view).collect();
+                    for l in render_history(&history_chains(&shown), ctx, full) {
                         println!("{}", l);
                     }
                 }
@@ -646,28 +593,28 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
                     let id = store.resolve_memory_id(&id)?;
                     let chains: Vec<Vec<Memory>> = history_chains(&store.history_memories()?)
                         .into_iter().filter(|c| c.iter().any(|m| m.id == id)).collect();
-                    for l in render_history(&chains, ctx.repo.as_ref(), full) {
+                    for l in render_history(&chains, ctx, full) {
                         println!("{}", l);
                     }
                 }
             }
         }
-        MemoryCommands::Search { text, scope, project, history, limit, full } => {
+        MemoryCommands::Search { text, scope, history, limit, full } => {
+            let here = Here::current(false)?;
+            let scope = if scope.is_none() { None } else { Some(here.scope(&scope).await?) };
             let store = Store::open(&store_path())?;
-            let scope = scope.map(|s| Scope::parse(&s)).transpose()?;
-            let hits = store.search_memories(&SearchQuery { text, scope, project, history, limit })?;
-            let repo = std::env::current_dir().ok().and_then(|d| detect_repo(&d));
-            print_memories(&hits, repo.as_ref(), full);
+            let hits = store.search_memories(&SearchQuery { text, scope, history, limit })?;
+            print_memories(&hits, &here.ctx, full);
         }
         MemoryCommands::Rm { id, purge: true, yes } => {
-            let ctx = build_ctx(false)?;
+            let ctx = Here::current(false)?.ctx;
             let store = Store::open(&store_path())?;
             // The id and scope only: a purged memory may hold a credential.
             let (full_id, scope) = match store.get_memory(id.trim())? {
-                Some(m) => (m.id, m.scope.as_str().to_string()),
+                Some(m) => (m.id, m.scope.name().to_string()),
                 None => {
                     let full = store.resolve_memory_id(&id)?;
-                    let scope = store.get_memory(&full)?.map(|m| m.scope.as_str().to_string()).unwrap_or_default();
+                    let scope = store.get_memory(&full)?.map(|m| m.scope.name().to_string()).unwrap_or_default();
                     (full, scope)
                 }
             };
@@ -685,14 +632,14 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             best_effort_sync(&store, &ctx).await;
         }
         MemoryCommands::Rm { id, purge: false, .. } => {
-            let ctx = build_ctx(false)?;
+            let ctx = Here::current(false)?.ctx;
             let store = Store::open(&store_path())?;
             let id = remove_memory(&store, &id)?;
             println!("Removed {}", id);
             best_effort_sync(&store, &ctx).await;
         }
         MemoryCommands::Replace { id, content, valid_at } => {
-            let ctx = build_ctx(false)?;
+            let ctx = Here::current(false)?.ctx;
             if contains_reserved(&content) {
                 bail!("The text contains the reserved token `atem:memory:`.");
             }
@@ -718,7 +665,7 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
             best_effort_sync(&store, &ctx).await;
         }
         MemoryCommands::Invalidate { id, at } => {
-            let ctx = build_ctx(false)?;
+            let ctx = Here::current(false)?.ctx;
             let given = at.as_deref().map(parse_date).transpose()?;
             let at = given.unwrap_or_else(now_secs);
             let store = Store::open(&store_path())?;
@@ -740,7 +687,8 @@ pub async fn handle_memory(command: MemoryCommands) -> Result<()> {
 
 pub async fn handle_skill(command: SkillCommands) -> Result<()> {
     crate::auth::require_pairing("Atem Memory")?;
-    let ctx = build_ctx(false)?;
+    let here = Here::current(false)?;
+    let ctx = &here.ctx;
     let store = Store::open(&store_path())?;
     match command {
         SkillCommands::Add { dir, scope, name } => {
@@ -753,12 +701,14 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                     problems.join("\n  ")
                 );
             }
-            let scope = scope.map(|s| Scope::parse(&s)).transpose()?;
-            let SkillAddTarget { scope, project, name, write_marker } = resolve_skill_add_target(&dir, scope, name, &ctx)?;
-            let base_version = store.get_skill(scope, &project, &name)?.map(|s| s.version).unwrap_or(0);
-            let hash = skill_hash(&files);
+            let scope = match marked_scope(&dir).filter(|_| scope.is_none()) {
+                Some(marked) => marked,
+                None => here.scope(&scope).await?,
+            };
+            let SkillAddTarget { scope, name, write_marker } = resolve_skill_add_target(&dir, scope, name, ctx)?;
+            let base_version = store.get_skill(&scope, &name)?.map(|s| s.version).unwrap_or(0);
             let skill = Skill {
-                scope, project: project.clone(), name: name.clone(), version: base_version + 1, content_hash: hash.clone(), files,
+                scope, name, version: base_version + 1, content_hash: skill_hash(&files), files,
                 source_agent: "cli".into(), source_machine: ctx.atem_id.clone(), created_at: now_secs(), deleted: false, seq: 0,
             };
             store.put_skill(&skill)?;
@@ -766,10 +716,10 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             // An edit made in this skill's own managed dir (accept it there), or
             // a hand-made dir at this skill's location (adopt it).
             if write_marker {
-                skills_fs::write_marker(&dir, &SkillMarker { name, version: skill.version, hash, scope, project })?;
+                skills_fs::write_marker(&dir, &SkillMarker::of(&skill))?;
             }
-            println!("Added skill {} v{} ({})", skill.name, skill.version, scope.as_str());
-            best_effort_sync(&store, &ctx).await;
+            println!("Added skill {} v{} ({})", skill.name, skill.version, ctx.label(&skill.scope));
+            best_effort_sync(&store, ctx).await;
         }
         SkillCommands::List => {
             let skills = store.live_skills()?;
@@ -777,13 +727,11 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                 println!("(no skills)");
             }
             for s in skills {
-                let where_ = if s.scope == Scope::Project { format!("project:{}", project_name(&s.project, ctx.repo.as_ref())) } else { "global".into() };
-                println!("{:<28} v{:<4} {:<24} {} file(s)", s.name, s.version, where_, s.files.len());
+                println!("{:<28} v{:<4} {:<24} {} file(s)", s.name, s.version, ctx.label(&s.scope), s.files.len());
             }
         }
         SkillCommands::Rm { name, scope, purge: true, version, all_versions, yes } => {
-            let scope = Scope::parse(&scope)?;
-            let project = project_for_scope(scope, &ctx, None)?;
+            let scope = here.scope(&scope).await?;
             let versions = if all_versions {
                 None
             } else {
@@ -797,43 +745,41 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
                     return None;
                 }
                 match client().await {
-                    Ok(c) => c.skill_versions(scope, &project, &name).await.ok(),
+                    Ok(c) => c.skill_versions(&scope, &name).await.ok(),
                     Err(_) => None,
                 }
             };
             let confirm = |question: &str| crate::cli::confirm_destructive(question, yes);
-            if !purge_skill(&store, scope, &project, &name, versions, history, confirm).await? {
+            if !purge_skill(&store, &scope, &ctx.label(&scope), &name, versions, history, confirm).await? {
                 println!("Cancelled; nothing was purged.");
                 return Ok(());
             }
             println!("Purged skill {}. Other machines remove it at their next sync (locally edited copies are reported, not deleted).", name);
             println!("{}", ROTATE_WARNING);
-            best_effort_sync(&store, &ctx).await;
+            best_effort_sync(&store, ctx).await;
         }
         SkillCommands::Rm { name, scope, purge: false, .. } => {
-            let scope = Scope::parse(&scope)?;
-            let project = project_for_scope(scope, &ctx, None)?;
-            let cur = store.get_skill(scope, &project, &name)?.filter(|s| !s.deleted)
-                .ok_or_else(|| anyhow!("No skill {} ({})", name, scope.as_str()))?;
+            let scope = here.scope(&scope).await?;
+            let cur = store.get_skill(&scope, &name)?.filter(|s| !s.deleted)
+                .ok_or_else(|| anyhow!("No skill {} ({})", name, ctx.label(&scope)))?;
             let mut t = cur.clone();
             t.deleted = true;
             t.version += 1;
             t.files.clear();
             t.content_hash.clear();
             store.put_skill(&t)?;
-            store.enqueue(&PendingOp::DeleteSkill { scope, project, name: name.clone() })?;
+            store.enqueue(&PendingOp::DeleteSkill { scope, name: name.clone() })?;
             println!("Removed skill {}", name);
-            best_effort_sync(&store, &ctx).await;
+            best_effort_sync(&store, ctx).await;
         }
         SkillCommands::History { name, scope } => {
             check_history_name(&name)?;
-            let scope = skill_scope(&scope)?;
-            let project = project_for_scope(scope, &ctx, None)?;
+            let scope = here.scope(&scope).await?;
             let c = client().await.map_err(history_client_error)?;
-            let versions = c.skill_versions(scope, &project, &name).await
-                .map_err(|e| sync::skill_history_error(e, &name, None))?;
+            let versions = c.skill_versions(&scope, &name).await
+                .map_err(|e| sync::skill_history_error(e, &scope, &name, None))?;
             if versions.is_empty() {
-                println!("No history for skill {} ({}).", name, scope.as_str());
+                println!("No history for skill {} ({}).", name, ctx.label(&scope));
             }
             for l in render_skill_history(&versions) {
                 println!("{}", l);
@@ -841,13 +787,12 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
         }
         SkillCommands::Restore { name, version, scope } => {
             check_history_name(&name)?;
-            let scope = skill_scope(&scope)?;
-            let project = project_for_scope(scope, &ctx, None)?;
+            let scope = here.scope(&scope).await?;
             let c = client().await.map_err(history_client_error)?;
-            let restored = sync::restore_skill(&store, &c, &ctx.atem_id, scope, &project, &name, version).await?;
+            let restored = sync::restore_skill(&store, &c, &ctx.atem_id, &scope, &name, version).await?;
             println!("Restored {} v{} as v{}.", name, version, restored.version);
-            let report = best_effort_sync_report(&store, &ctx).await;
-            for l in skill_report_lines(&report, &ctx, scope, &name) {
+            let report = best_effort_sync_report(&store, ctx).await;
+            for l in skill_report_lines(&report, ctx, &store.live_skills()?, &scope, &name) {
                 println!("{}", l);
             }
         }
@@ -864,8 +809,8 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
 /// copy's version); `Ok(false)` when it was declined.
 async fn purge_skill<H, HF>(
     store: &Store,
-    scope: Scope,
-    project: &str,
+    scope: &Scope,
+    label: &str,
     name: &str,
     versions: Option<Vec<i64>>,
     history: H,
@@ -875,17 +820,17 @@ where
     H: FnOnce() -> HF,
     HF: std::future::Future<Output = Option<Vec<crate::memory::api::SkillVersionInfo>>>,
 {
-    sync::check_purge(store, scope, project, name, versions.as_deref())?;
+    sync::check_purge(store, scope, name, versions.as_deref())?;
     let which = match &versions {
         None => "every version".to_string(),
         Some(v) => purged_version_label(v[0], history().await.as_deref()),
     };
-    if !confirm(&format!("Erase {which} of skill '{name}' ({}) from the relay and every machine? This can't be undone.", scope.as_str()))? {
+    if !confirm(&format!("Erase {which} of skill '{name}' ({}) from the relay and every machine? This can't be undone.", label))? {
         return Ok(false);
     }
     store.in_transaction(|| {
-        sync::check_purge(store, scope, project, name, versions.as_deref())?;
-        if let Some(cur) = store.get_skill(scope, project, name)? {
+        sync::check_purge(store, scope, name, versions.as_deref())?;
+        if let Some(cur) = store.get_skill(scope, name)? {
             let hits_latest = versions.as_ref().map(|v| v.contains(&cur.version)).unwrap_or(true);
             if hits_latest {
                 let mut t = cur.clone();
@@ -895,7 +840,7 @@ where
                 store.put_skill(&t)?;
             }
         }
-        store.enqueue(&PendingOp::PurgeSkill { scope, project: project.to_string(), name: name.to_string(), versions: versions.clone() })
+        store.enqueue(&PendingOp::PurgeSkill { scope: scope.clone(), name: name.to_string(), versions: versions.clone() })
     })?;
     Ok(true)
 }
@@ -938,19 +883,19 @@ fn store_status(store: &Store, now: i64) -> Result<Vec<String>> {
         live.len(), outdated, skills.len(), store.pending_count()?, last
     )];
     let unknown = (
-        live.iter().filter(|m| m.has_unresolved_project()).count(),
-        skills.iter().filter(|s| s.has_unresolved_project()).count(),
+        live.iter().filter(|m| m.scope.is_unnamed()).count(),
+        skills.iter().filter(|s| s.scope.is_unnamed()).count(),
     );
     if unknown != (0, 0) {
         out.push(format!(
-            "not known: {} memories, {} skills of projects this machine doesn't know yet (kept, not applied; `atem sync` in a project's checkout applies its own)",
+            "not known: {} memories, {} skills of repos this host doesn't know yet (kept, not applied; `atem sync` in a repo's checkout applies its own)",
             unknown.0, unknown.1
         ));
     }
     out.extend(held_skills_line(&store.held_skills()?));
     let local_only = store.local_only_count()?;
     if local_only > 0 {
-        out.push(format!("local only: {local_only} memories never synced (refused by the relay, or added with --force); kept on this machine"));
+        out.push(format!("local only: {local_only} memories never synced (refused by the relay, or added with --force); kept on this host"));
     }
     let held_back = store.held_back_count()?;
     if held_back > 0 {
@@ -972,7 +917,7 @@ pub fn held_skills_line(held: &[HeldSkill]) -> Option<String> {
     }
     let which: Vec<String> = held.iter().map(|h| format!("{} v{}", h.name, h.version)).collect();
     Some(format!(
-        "unreadable: {} skill version(s) that don't open on this machine ({}); held, never installed, until a later version replaces them",
+        "unreadable: {} skill version(s) that don't open on this host ({}); held, never installed, until a later version replaces them",
         held.len(), which.join(", ")
     ))
 }
@@ -1190,7 +1135,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let ctx = Ctx {
             home,
-            repo: Some(crate::memory::project::RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
+            repo: Some(crate::memory::repo::RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
         };

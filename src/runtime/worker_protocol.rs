@@ -93,7 +93,7 @@ pub struct WorkerSpec {
     /// The worker's socket.
     pub socket: PathBuf,
     /// The repo key of `cwd` (its workspace's, `workspaces::project_key`;
-    /// outside every root `memory::project::project_key_for`), recorded at
+    /// outside every root `memory::repo::repo_key_for`), recorded at
     /// launch: the project the session belongs to is decided from it
     /// (`session_project`, designs/projects.md §4), and a scope's
     /// `projects` are compared with that project's id; a later `cd` never

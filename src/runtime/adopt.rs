@@ -694,7 +694,7 @@ pub async fn launch_project(request: &SpawnRequest) -> Option<String> {
         return workspace.project.clone();
     }
     let cwd = request.cwd.clone();
-    tokio::task::spawn_blocking(move || crate::memory::project::project_key_for(&cwd))
+    tokio::task::spawn_blocking(move || crate::memory::repo::repo_key_for(&cwd))
         .await
         .ok()
 }

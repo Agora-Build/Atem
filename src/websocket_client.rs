@@ -2527,7 +2527,7 @@ impl AstationClient {
         let report = blocking(move || {
             let agent = crate::pairing::BoundAgent::new(capture, agent)?;
             if !agent.status()?.unlocked { return Err(anyhow!("cred agent is locked")); }
-            let project = cwd.and_then(|cwd| crate::memory::project::detect_repo(&cwd)).map(|repo| repo.label);
+            let project = cwd.and_then(|cwd| crate::memory::repo::detect_repo(&cwd)).map(|repo| repo.label);
             agent.credential_projects(&astation_id, project)
         }).await?;
         self.send_message_flushed(AstationMessage::CredentialProjectListResponse { report }).await

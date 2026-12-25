@@ -1,7 +1,7 @@
 //! The atem-managed block inside CLAUDE.md / AGENTS.md / CLAUDE.local.md.
 //! Text outside the markers is never touched; broken markers are refused.
 use anyhow::{anyhow, Result};
-use crate::memory::model::{confidence_rank, short_id, Memory};
+use crate::memory::model::{confidence_rank, short_id, Memory, Scope};
 use crate::memory::secrets::find_secrets;
 
 pub const BEGIN_PREFIX: &str = "<!-- atem:memory:begin";
@@ -65,8 +65,9 @@ pub fn one_line(content: &str) -> String {
 /// and MAX_BYTES. An entry that doesn't fit is skipped (and counted in
 /// `omitted`), so one huge memory can't crowd out the rest. Pulled content
 /// that could forge markers or carries a credential is never written (and
-/// not counted). `with_ids` prefixes each entry with `[<short id>] `.
-pub fn select_entries(mems: &[Memory], with_ids: bool) -> Selection {
+/// not counted). Each entry begins with its scope (`label`) in parentheses,
+/// after its `[<short id>]` when `with_ids`.
+pub fn select_entries(mems: &[Memory], label: impl Fn(&Scope) -> String, with_ids: bool) -> Selection {
     let mut sorted: Vec<&Memory> = mems.iter()
         .filter(|m| m.is_valid() && !contains_reserved(&m.content) && find_secrets(&m.content).is_empty())
         .collect();
@@ -82,7 +83,7 @@ pub fn select_entries(mems: &[Memory], with_ids: bool) -> Selection {
         if out.len() >= MAX_ENTRIES {
             break;
         }
-        let text = one_line(&m.content);
+        let text = format!("({}) {}", label(&m.scope), one_line(&m.content));
         let line = if with_ids { format!("[{}] {}", short_id(&m.id), text) } else { text };
         let cost = line.len() + 3; // "- " + "\n"
         if bytes + cost > MAX_BYTES {

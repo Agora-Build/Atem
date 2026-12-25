@@ -16,12 +16,21 @@ pub struct SkillMarker {
     pub version: i64,
     /// skill_hash of the files atem last wrote (or accepted) here.
     pub hash: String,
-    /// Which skill this dir holds. Markers written before these fields
-    /// existed parse as global / no project.
-    #[serde(default)]
+    /// The scope of the skill this dir holds.
+    #[serde(flatten)]
     pub scope: Scope,
-    #[serde(default)]
-    pub project: String,
+}
+
+impl SkillMarker {
+    /// The marker of `skill` as Atem writes it.
+    pub fn of(skill: &Skill) -> SkillMarker {
+        SkillMarker {
+            name: skill.name.clone(),
+            version: skill.version,
+            hash: skill_hash(&skill.files),
+            scope: skill.scope.clone(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,10 +156,7 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
             }
         }
-        write_marker(&tmp, &SkillMarker {
-            name: skill.name.clone(), version: skill.version, hash: skill_hash(&skill.files),
-            scope: skill.scope, project: skill.project.clone(),
-        })?;
+        write_marker(&tmp, &SkillMarker::of(skill))?;
         Ok(())
     };
 

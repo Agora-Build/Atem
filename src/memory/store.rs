@@ -6,22 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use crate::memory::model::{HeldSkill, Memory, Scope, Skill};
 
-/// Legacy, unkeyed cursor names. Only the per-account keys below are read;
-/// a cursor stored under these bare names is ignored.
-pub const MEMORY_CURSOR: &str = "memory_cursor";
-pub const SKILL_CURSOR: &str = "skill_cursor";
 pub const LAST_SYNC_AT: &str = "last_sync_at";
 
 /// The memory pull cursor for `account` (the paired Astation id). Cursors are
 /// per account: a relay seq means nothing under another account, so switching
 /// Astations starts that account's pull from 0.
 pub fn memory_cursor_key(account: &str) -> String {
-    format!("{}:{}", MEMORY_CURSOR, account)
+    format!("memory_cursor:{account}")
 }
-
-/// Set once `knowledge.db` dropped what earlier builds pulled
-/// (`Store::reset_relay_rows`).
-pub const RELAY_ROWS_RESET: &str = "relay_rows_reset_v2";
 
 /// The `sync_state` key recording that the committed list named `kid` at a
 /// pull for `account` (`Store::cursors_for_kids`).
@@ -31,7 +23,7 @@ fn listed_kid_key(account: &str, kid: &str) -> String {
 
 /// The skill pull cursor for `account`; see `memory_cursor_key`.
 pub fn skill_cursor_key(account: &str) -> String {
-    format!("{}:{}", SKILL_CURSOR, account)
+    format!("skill_cursor:{account}")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,8 +33,8 @@ pub enum PendingOp {
     DeleteMemory { id: String },
     InvalidateMemory { id: String, invalid_at: i64, superseded_by: Option<String> },
     PushSkill { skill: Skill, base_version: i64 },
-    DeleteSkill { scope: Scope, project: String, name: String },
-    PurgeSkill { scope: Scope, project: String, name: String, versions: Option<Vec<i64>> },
+    DeleteSkill { #[serde(flatten)] scope: Scope, name: String },
+    PurgeSkill { #[serde(flatten)] scope: Scope, name: String, versions: Option<Vec<i64>> },
 }
 
 impl PendingOp {
@@ -83,13 +75,12 @@ pub struct HarvestEntry {
     pub status: HarvestStatus,
 }
 
-/// `atem memory search`. `scope`/`project` = `None` means any; valid facts
-/// only unless `history`.
+/// `atem memory search`. `scope` = `None` means any; valid facts only unless
+/// `history`.
 #[derive(Debug, Clone, Default)]
 pub struct SearchQuery {
     pub text: String,
     pub scope: Option<Scope>,
-    pub project: Option<String>,
     pub history: bool,
     pub limit: usize,
 }
@@ -111,15 +102,15 @@ fn prefixed_mem_cols(prefix: &str) -> String {
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS memories (
-  id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, machine TEXT NOT NULL,
+  id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT NOT NULL,
   content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
   source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
   deleted_at INTEGER, valid_at INTEGER, invalid_at INTEGER, superseded_by TEXT,
   seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS skills (
-  scope TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
+  scope TEXT NOT NULL, scope_id TEXT NOT NULL, name TEXT NOT NULL,
   version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL,
-  PRIMARY KEY (scope, project, name));
+  PRIMARY KEY (scope, scope_id, name));
 CREATE TABLE IF NOT EXISTS pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL,
   refused_for_now INTEGER NOT NULL DEFAULT 0, refused_since INTEGER, refused_run INTEGER, refused_state TEXT);
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
@@ -127,17 +118,14 @@ CREATE TABLE IF NOT EXISTS harvest_map (
   origin TEXT PRIMARY KEY, memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replacements (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
 CREATE TABLE IF NOT EXISTS held_skills (
-  scope TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL,
+  scope TEXT NOT NULL, scope_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL,
   seq INTEGER NOT NULL, reason TEXT NOT NULL, noted INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (scope, project, name, version));
-";
-
-/// Full-text index over `memories.content`: external content, and trigram
-/// so it matches inside CJK text too. Kept in step by triggers. `memories` is
-/// a rowid table (TEXT PRIMARY KEY, not WITHOUT ROWID). Never VACUUM this
-/// database without `INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')`
-/// afterwards: VACUUM may renumber those rowids.
-const FTS_SCHEMA: &str = "
+  PRIMARY KEY (scope, scope_id, name, version));
+-- Full-text index over memories.content: external content, and trigram so
+-- it matches inside CJK text too. Kept in step by triggers. memories is a
+-- rowid table (TEXT PRIMARY KEY, not WITHOUT ROWID). Never VACUUM this
+-- database without INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')
+-- afterwards: VACUUM may renumber those rowids.
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
   content, content='memories', content_rowid='rowid', tokenize='trigram');
 CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
@@ -152,167 +140,31 @@ CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories
 END;
 ";
 
-fn memory_columns(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("PRAGMA table_info(memories)")?;
-    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
-    Ok(cols.collect::<rusqlite::Result<Vec<_>>>()?)
-}
-
-fn memories_current(cols: &[String]) -> bool {
-    let has = |c: &str| cols.iter().any(|x| x == c);
-    !has("deleted") && ["deleted_at", "valid_at", "invalid_at", "superseded_by"].iter().all(|c| has(c))
-}
-
-/// Bring a pre-1.1 `memories` table to the current shape: `deleted` →
-/// `deleted_at` (deleted rows get "now"; the real time was never stored),
-/// plus the validity columns. Idempotent; one IMMEDIATE transaction that
-/// re-reads the columns, so a second atem opening the same legacy DB waits
-/// for the first and then finds nothing to do.
-fn migrate_memories(conn: &Connection) -> Result<()> {
-    if memories_current(&memory_columns(conn)?) {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let cols = memory_columns(&tx)?;
-    if memories_current(&cols) {
-        return Ok(());
-    }
-    let has = |c: &str| cols.iter().any(|x| x == c);
-    if !has("deleted_at") {
-        tx.execute_batch("ALTER TABLE memories ADD COLUMN deleted_at INTEGER")?;
-        if has("deleted") {
-            tx.execute("UPDATE memories SET deleted_at = ?1 WHERE deleted != 0", params![crate::memory::model::now_secs()])?;
-        }
-    }
-    for (c, ty) in [("valid_at", "INTEGER"), ("invalid_at", "INTEGER"), ("superseded_by", "TEXT")] {
-        if !has(c) {
-            tx.execute_batch(&format!("ALTER TABLE memories ADD COLUMN {} {}", c, ty))?;
-        }
-    }
-    if has("deleted") {
-        tx.execute_batch("ALTER TABLE memories DROP COLUMN deleted")?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// The columns of a run of refusals for now (`Store::refused_for_now`).
-const REFUSED_COLUMNS: [(&str, &str); 4] = [
-    ("refused_for_now", "INTEGER NOT NULL DEFAULT 0"),
-    ("refused_since", "INTEGER"),
-    ("refused_run", "INTEGER"),
-    ("refused_state", "TEXT"),
-];
-
-fn pending_ops_columns(conn: &Connection) -> Result<Vec<String>> {
-    let mut stmt = conn.prepare("PRAGMA table_info(pending_ops)")?;
-    let cols = stmt.query_map([], |r| r.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(cols)
-}
-
-fn pending_ops_current(conn: &Connection) -> Result<bool> {
-    let cols = pending_ops_columns(conn)?;
-    Ok(REFUSED_COLUMNS.iter().all(|(c, _)| cols.iter().any(|x| x == c)))
-}
-
-/// Add the columns of a run of refusals for now (`Store::refused_for_now`)
-/// to an older `pending_ops`. Same IMMEDIATE pattern as `migrate_memories`.
-/// An older atem still reads and writes the table (it names its columns).
-fn migrate_pending_ops(conn: &Connection) -> Result<()> {
-    if pending_ops_current(conn)? {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let cols = pending_ops_columns(&tx)?;
-    for (c, ty) in REFUSED_COLUMNS {
-        if !cols.iter().any(|x| x == c) {
-            tx.execute_batch(&format!("ALTER TABLE pending_ops ADD COLUMN {c} {ty}"))?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether `replacements` is keyed on (new_id, old_id). The first 1.1 build
-/// keyed it on new_id alone, which dropped a link when a successor was reused.
-fn replacements_current(conn: &Connection) -> Result<bool> {
-    let mut stmt = conn.prepare("PRAGMA table_info(replacements)")?;
-    let pk = stmt.query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(5)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(pk.iter().any(|(c, k)| c == "old_id" && *k > 0))
-}
-
-/// Re-key an old `replacements` table on (new_id, old_id). Same IMMEDIATE
-/// pattern as `migrate_memories`.
-fn migrate_replacements(conn: &Connection) -> Result<()> {
-    if replacements_current(conn)? {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    if replacements_current(&tx)? {
-        return Ok(());
-    }
-    tx.execute_batch(
-        "CREATE TABLE replacements_new (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
-         INSERT OR IGNORE INTO replacements_new (new_id, old_id) SELECT new_id, old_id FROM replacements;
-         DROP TABLE replacements;
-         ALTER TABLE replacements_new RENAME TO replacements;",
-    )?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// (index exists, update trigger is the current content-only one)
-fn fts_state(conn: &Connection) -> Result<(bool, bool)> {
-    let had_fts: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'memories_fts')", [], |r| r.get(0))?;
-    let au: Option<String> = conn.query_row(
-        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_fts_au'", [], |r| r.get(0)).optional()?;
-    Ok((had_fts, au.is_some_and(|s| s.contains("UPDATE OF content"))))
-}
-
-/// Create the FTS index and triggers, indexing existing rows the first
-/// time. An update trigger from an earlier build (fired on every update) is
-/// replaced by the content-only one. Same IMMEDIATE pattern as
-/// `migrate_memories`.
-fn setup_fts(conn: &Connection) -> Result<()> {
-    if fts_state(conn)? == (true, true) {
-        return Ok(());
-    }
-    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let (had_fts, trigger_current) = fts_state(&tx)?;
-    if !trigger_current {
-        tx.execute_batch("DROP TRIGGER IF EXISTS memories_fts_au")?;
-    }
-    tx.execute_batch(FTS_SCHEMA)?;
-    if !had_fts {
-        // Index the rows that existed before the index did.
-        tx.execute_batch("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')")?;
-    }
-    tx.commit()?;
-    Ok(())
-}
-
-const MEM_COLS: &str = "id, scope, project, machine, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq";
+const MEM_COLS: &str = "id, scope, scope_id, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq";
 
 fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
-    let scope: String = r.get(1)?;
     Ok(Memory {
         id: r.get(0)?,
-        scope: Scope::parse(&scope).unwrap_or(Scope::Global),
-        project: r.get(2)?,
-        machine: r.get(3)?,
-        content: r.get(4)?,
-        content_hash: r.get(5)?,
-        confidence: r.get(6)?,
-        source_agent: r.get(7)?,
-        source_machine: r.get(8)?,
-        created_at: r.get(9)?,
-        deleted_at: r.get(10)?,
-        valid_at: r.get(11)?,
-        invalid_at: r.get(12)?,
-        superseded_by: r.get(13)?,
-        seq: r.get(14)?,
+        scope: row_scope(r, 1)?,
+        content: r.get(3)?,
+        content_hash: r.get(4)?,
+        confidence: r.get(5)?,
+        source_agent: r.get(6)?,
+        source_machine: r.get(7)?,
+        created_at: r.get(8)?,
+        deleted_at: r.get(9)?,
+        valid_at: r.get(10)?,
+        invalid_at: r.get(11)?,
+        superseded_by: r.get(12)?,
+        seq: r.get(13)?,
+    })
+}
+
+/// The scope in columns `at` (`scope`) and the next (`scope_id`).
+fn row_scope(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Scope> {
+    let (name, id): (String, String) = (r.get(at)?, r.get(at + 1)?);
+    Scope::of(&name, &id).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(at, rusqlite::types::Type::Text, e.into())
     })
 }
 
@@ -370,7 +222,7 @@ impl Store {
     }
 
     /// The store as it is, for a reader that must write nothing (`atem
-    /// status`): never made, migrated or repaired. `None` without a file.
+    /// status`): never made or repaired. `None` without a file.
     pub fn open_read_only(path: &Path) -> Result<Option<Store>> {
         if !path.exists() {
             return Ok(None);
@@ -388,133 +240,7 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Store> {
         conn.execute_batch(SCHEMA)?;
-        migrate_memories(&conn)?;
-        migrate_replacements(&conn)?;
-        migrate_pending_ops(&conn)?;
-        setup_fts(&conn)?;
-        let store = Store { conn };
-        // Read before the write lock, and again inside it: after the reset a
-        // read-only open never waits for a writer.
-        if store.get_state(RELAY_ROWS_RESET)? == 0
-            && let Some((memories, skills)) = store.reset_relay_rows()?
-        {
-            eprintln!(
-                "atem: dropped what earlier builds pulled from the relay ({memories} memory rows, {skills} skill versions) and reset the pull cursors, once: encryption is the only mode, so everything is pulled again and plain text is never read (what exists only on this machine is kept)"
-            );
-        }
-        Ok(store)
-    }
-
-    /// What earlier builds pulled, dropped once (K rotation v2, owner
-    /// decision 2026-12-21: a host never reads plain text, so nothing an
-    /// earlier build pulled in plain text stays applied). Dropped: a memory
-    /// row or skill version with a relay `seq` that no queued change names,
-    /// the held skills and the pull cursors; the next sync pulls everything
-    /// again under the new rules. Kept: everything only this machine has,
-    /// the relay never stored (`seq` 0: a fact refused for good, one added
-    /// with `--force`, a skill version this machine wrote), the unsent queue
-    /// and every row it names, and a harvested fact whose text is still
-    /// exactly what this machine took from its Claude memory file (local
-    /// data, which harvest needs to replace when the file changes). A
-    /// harvest link whose fact is dropped is removed, so harvest takes its
-    /// file again. A dropped skill is left as a tombstone (version 0, no
-    /// files), so the next apply removes the directory Atem wrote for it
-    /// unless the user edited it (the `.atem-skill` marker), and any version
-    /// pulled again replaces it. A relay-served row an earlier build stored
-    /// with `seq` 0 is kept (a pull didn't check that a row's `seq` moved):
-    /// a small residual. Once per store (`RELAY_ROWS_RESET`), in one
-    /// transaction. `Some((memory rows, skill versions))` dropped when
-    /// anything was (the caller's one log line), `None` when the store was
-    /// reset already or had nothing to drop.
-    pub(crate) fn reset_relay_rows(&self) -> Result<Option<(usize, usize)>> {
-        use std::collections::HashSet;
-        self.in_transaction(|| {
-            if self.get_state(RELAY_ROWS_RESET)? != 0 {
-                return Ok(None);
-            }
-            let mut memory_ids: HashSet<String> = HashSet::new();
-            let mut skill_keys: HashSet<(String, String, String)> = HashSet::new();
-            let mut skill = |scope: &Scope, project: &str, name: &str| {
-                skill_keys.insert((scope.as_str().to_string(), project.to_string(), name.to_string()))
-            };
-            let pending = self.pending().context(
-                "knowledge.db's queue of unsent changes doesn't read (a change that doesn't decode), so the one-time reset of what earlier builds pulled can't run",
-            )?;
-            for (_, op) in pending {
-                match op {
-                    PendingOp::AddMemory { memory } => {
-                        memory_ids.insert(memory.id);
-                    }
-                    PendingOp::DeleteMemory { id } => {
-                        memory_ids.insert(id);
-                    }
-                    PendingOp::InvalidateMemory { id, superseded_by, .. } => {
-                        memory_ids.insert(id);
-                        memory_ids.extend(superseded_by);
-                    }
-                    PendingOp::PushSkill { skill: pushed, .. } => {
-                        skill(&pushed.scope, &pushed.project, &pushed.name);
-                    }
-                    PendingOp::DeleteSkill { scope, project, name }
-                    | PendingOp::PurgeSkill { scope, project, name, .. } => {
-                        skill(&scope, &project, &name);
-                    }
-                }
-            }
-            // Harvested facts this machine still has its own text for.
-            let harvested: Vec<(String, String, String)> = {
-                let mut stmt = self.conn.prepare(
-                    "SELECT origin, memory_id, content_hash FROM harvest_map WHERE status = 'synced' AND memory_id != ''",
-                )?;
-                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-                rows.collect::<rusqlite::Result<_>>()?
-            };
-            for (_, id, hash) in &harvested {
-                if self
-                    .get_memory(id)?
-                    .is_some_and(|row| crate::memory::model::content_hash(&row.content) == *hash)
-                {
-                    memory_ids.insert(id.clone());
-                }
-            }
-            let ids: Vec<String> = {
-                let mut stmt = self.conn.prepare("SELECT id FROM memories WHERE seq != 0")?;
-                let ids = stmt.query_map([], |r| r.get::<_, String>(0))?;
-                ids.collect::<rusqlite::Result<_>>()?
-            };
-            let mut memories = 0;
-            for id in ids.iter().filter(|id| !memory_ids.contains(*id)) {
-                memories += self.conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
-            }
-            for (origin, id, _) in &harvested {
-                if self.get_memory(id)?.is_none() {
-                    self.harvest_remove(origin)?;
-                }
-            }
-            let mut skills = 0;
-            for row in self.all_skills()? {
-                let key = (row.scope.as_str().to_string(), row.project.clone(), row.name.clone());
-                if row.seq == 0 || skill_keys.contains(&key) {
-                    continue;
-                }
-                self.put_skill(&Skill {
-                    version: 0,
-                    deleted: true,
-                    files: Default::default(),
-                    content_hash: String::new(),
-                    seq: 0,
-                    ..row
-                })?;
-                skills += 1;
-            }
-            let held = self.conn.execute("DELETE FROM held_skills", [])?;
-            let cursors = self.conn.execute(
-                "DELETE FROM sync_state WHERE key LIKE 'memory_cursor%' OR key LIKE 'skill_cursor%' OR key LIKE 'listed_kid:%'",
-                [],
-            )?;
-            self.set_state(RELAY_ROWS_RESET, 1)?;
-            Ok((memories + skills + held + cursors > 0).then_some((memories, skills)))
-        })
+        Ok(Store { conn })
     }
 
     /// A pull's start for `account` (owner decision 2026-12-21): a row
@@ -523,8 +249,7 @@ impl Store {
     /// rotation drops the new kid's rows too. When `listed` (the kids the
     /// list names now) holds one no earlier pull saw, both pull cursors
     /// start over, and what was dropped is read again. Returns whether they
-    /// did. Nothing with no kid listed (no key yet, or the tests' plain
-    /// baseline).
+    /// did. Nothing with no kid listed (no key yet).
     pub fn cursors_for_kids(&self, account: &str, listed: &[String]) -> Result<bool> {
         if listed.is_empty() {
             return Ok(false);
@@ -566,20 +291,19 @@ impl Store {
     // ── memories ────────────────────────────────────────────────────────
     /// Insert or overwrite (the relay is authoritative), except that a local
     /// invalidation the incoming row doesn't have yet is kept. Invalidation
-    /// is final, so it can only be "not yet pulled", never undone. `valid_at`
-    /// is set once at add, so a row without it (an older relay) keeps ours.
+    /// is final, so it can only be "not yet pulled", never undone.
     pub fn upsert_memory(&self, m: &Memory) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO memories (id, scope, project, machine, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-             ON CONFLICT(id) DO UPDATE SET scope=excluded.scope, project=excluded.project, machine=excluded.machine,
+            "INSERT INTO memories (id, scope, scope_id, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(id) DO UPDATE SET scope=excluded.scope, scope_id=excluded.scope_id,
                content=excluded.content, content_hash=excluded.content_hash, confidence=excluded.confidence,
                source_agent=excluded.source_agent, source_machine=excluded.source_machine,
-               created_at=excluded.created_at, deleted_at=excluded.deleted_at, valid_at=COALESCE(excluded.valid_at, memories.valid_at),
+               created_at=excluded.created_at, deleted_at=excluded.deleted_at, valid_at=excluded.valid_at,
                invalid_at=COALESCE(excluded.invalid_at, memories.invalid_at),
                superseded_by=CASE WHEN excluded.invalid_at IS NOT NULL THEN excluded.superseded_by ELSE memories.superseded_by END,
                seq=excluded.seq",
-            params![m.id, m.scope.as_str(), m.project, m.machine, m.content, m.content_hash, m.confidence,
+            params![m.id, m.scope.name(), m.scope.id(), m.content, m.content_hash, m.confidence,
                     m.source_agent, m.source_machine, m.created_at, m.deleted_at, m.valid_at, m.invalid_at,
                     m.superseded_by, m.seq],
         )?;
@@ -615,7 +339,7 @@ impl Store {
             return Ok(Vec::new());
         }
         let validity = if q.history { "" } else { " AND m.invalid_at IS NULL" };
-        let filters = format!("m.deleted_at IS NULL{} AND (?2 IS NULL OR m.scope = ?2) AND (?3 IS NULL OR m.project = ?3)", validity);
+        let filters = format!("m.deleted_at IS NULL{} AND (?2 IS NULL OR m.scope = ?2) AND (?3 IS NULL OR m.scope_id = ?3)", validity);
         let cols = prefixed_mem_cols("m.");
         let short = text.chars().count() < 3;
         let (sql, arg) = if short {
@@ -626,17 +350,18 @@ impl Store {
              fts_phrase(text))
         };
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![arg, q.scope.map(|s| s.as_str()), q.project, q.limit as i64], row_to_memory)?;
+        let scope = q.scope.as_ref();
+        let rows = stmt.query_map(params![arg, scope.map(Scope::name), scope.map(Scope::id), q.limit as i64], row_to_memory)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// A valid fact with this dedup key. Invalid facts never match, so a fact
     /// that becomes true again is added as a new memory.
-    pub fn find_live_by_hash(&self, scope: Scope, project: &str, machine: &str, hash: &str) -> Result<Option<Memory>> {
+    pub fn find_live_by_hash(&self, scope: &Scope, hash: &str) -> Result<Option<Memory>> {
         Ok(self.conn
             .query_row(
-                &format!("SELECT {} FROM memories WHERE deleted_at IS NULL AND invalid_at IS NULL AND scope = ?1 AND project = ?2 AND machine = ?3 AND content_hash = ?4 LIMIT 1", MEM_COLS),
-                params![scope.as_str(), project, machine, hash],
+                &format!("SELECT {} FROM memories WHERE deleted_at IS NULL AND invalid_at IS NULL AND scope = ?1 AND scope_id = ?2 AND content_hash = ?3 LIMIT 1", MEM_COLS),
+                params![scope.name(), scope.id(), hash],
                 row_to_memory,
             )
             .optional()?)
@@ -778,28 +503,28 @@ impl Store {
         Ok(())
     }
 
-    // ── skills (latest version per scope/project/name) ─────────────────
+    // ── skills (latest version per scope and name) ─────────────────────
     pub fn put_skill(&self, s: &Skill) -> Result<()> {
         let data = serde_json::to_string(s)?;
         self.conn.execute(
-            "INSERT INTO skills (scope, project, name, version, deleted, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(scope, project, name) DO UPDATE SET version=excluded.version, deleted=excluded.deleted, data=excluded.data",
-            params![s.scope.as_str(), s.project, s.name, s.version, s.deleted as i64, data],
+            "INSERT INTO skills (scope, scope_id, name, version, deleted, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope, scope_id, name) DO UPDATE SET version=excluded.version, deleted=excluded.deleted, data=excluded.data",
+            params![s.scope.name(), s.scope.id(), s.name, s.version, s.deleted as i64, data],
         )?;
         Ok(())
     }
 
-    pub fn get_skill(&self, scope: Scope, project: &str, name: &str) -> Result<Option<Skill>> {
+    pub fn get_skill(&self, scope: &Scope, name: &str) -> Result<Option<Skill>> {
         let data: Option<String> = self.conn
-            .query_row("SELECT data FROM skills WHERE scope = ?1 AND project = ?2 AND name = ?3",
-                       params![scope.as_str(), project, name], |r| r.get(0))
+            .query_row("SELECT data FROM skills WHERE scope = ?1 AND scope_id = ?2 AND name = ?3",
+                       params![scope.name(), scope.id(), name], |r| r.get(0))
             .optional()?;
         data.map(|d| serde_json::from_str(&d).map_err(anyhow::Error::from)).transpose()
     }
 
     /// Includes deleted skills (apply uses them to remove directories).
     pub fn all_skills(&self) -> Result<Vec<Skill>> {
-        let mut stmt = self.conn.prepare("SELECT data FROM skills ORDER BY scope, project, name")?;
+        let mut stmt = self.conn.prepare("SELECT data FROM skills ORDER BY scope, scope_id, name")?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
@@ -812,19 +537,19 @@ impl Store {
         Ok(self.all_skills()?.into_iter().filter(|s| !s.deleted).collect())
     }
 
-    // ── projects not known here yet (`model::is_unresolved_project`) ──────
-    /// The project hashes memories and skills are stored under because this
+    // ── repos not known here yet (`Scope::is_unnamed`) ──────────────────
+    /// The repo hashes memories and skills are stored under because this
     /// Atem had no name for them when they were pulled.
-    pub fn unresolved_projects(&self) -> Result<Vec<String>> {
+    pub fn unnamed_repos(&self) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT project FROM memories WHERE project LIKE 'h1.%' UNION SELECT project FROM skills WHERE project LIKE 'h1.%' ORDER BY 1",
+            "SELECT scope_id FROM memories WHERE scope = 'repo' UNION SELECT scope_id FROM skills WHERE scope = 'repo' ORDER BY 1",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let projects = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(projects.into_iter().filter(|p| crate::memory::model::is_unresolved_project(p)).collect())
+        let repos = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(repos.into_iter().filter(|repo| atem_client::repo::is_repo_key_hash(repo)).collect())
     }
 
-    /// Applies what `EncryptionContext::learn_project_names` found, in one
+    /// Applies what `EncryptionContext::learn_repos` found, in one
     /// transaction. Each named hash's memories and skills move to its name,
     /// like rows pulled with it. A skill already stored under the name stays
     /// unless the moved one is later: a higher version, or the same version
@@ -834,41 +559,42 @@ impl Store {
     /// delivers what is still live again. Memories are kept: the migration
     /// rewrites each one by id. But those the relay gave it (seq > 0) under a
     /// `dropped` hash go too (a kid this host drops: no migration of its own
-    /// moves them, and a pull drops them, so they would stay unresolved for
-    /// good and keep `unresolved_projects` asking the directory hourly); a
-    /// host that names the project migrates them under a fresh seq, and the
+    /// moves them, and a pull drops them, so they would stay unnamed for
+    /// good and keep `unnamed_repos` asking the directory hourly); a
+    /// host that names the repo migrates them under a fresh seq, and the
     /// pull brings them back. A local write still queued (seq 0) stays until
     /// it is pushed. Held skill versions move and go the same way.
-    pub fn resolve_projects(&self, named: &[(String, String)], stale: &[String], dropped: &[String]) -> Result<()> {
+    pub fn resolve_repos(&self, named: &[(String, String)], stale: &[String], dropped: &[String]) -> Result<()> {
         self.in_transaction(|| {
             for (hash, name) in named {
-                self.conn.execute("UPDATE memories SET project = ?2 WHERE project = ?1", params![hash, name])?;
+                let repo = Scope::Repo(name.clone());
+                self.conn.execute("UPDATE memories SET scope_id = ?2 WHERE scope = 'repo' AND scope_id = ?1", params![hash, name])?;
                 for mut s in self.skills_under(hash)? {
-                    match self.get_skill(s.scope, name, &s.name)? {
+                    match self.get_skill(&repo, &s.name)? {
                         Some(cur) if (s.version, s.seq) <= (cur.version, cur.seq) => {}
                         _ => {
-                            s.project = name.clone();
+                            s.scope = repo.clone();
                             self.put_skill(&s)?;
                         }
                     }
                 }
-                self.conn.execute("DELETE FROM skills WHERE project = ?1", params![hash])?;
-                self.conn.execute("UPDATE OR REPLACE held_skills SET project = ?2 WHERE project = ?1", params![hash, name])?;
+                self.conn.execute("DELETE FROM skills WHERE scope = 'repo' AND scope_id = ?1", params![hash])?;
+                self.conn.execute("UPDATE OR REPLACE held_skills SET scope_id = ?2 WHERE scope = 'repo' AND scope_id = ?1", params![hash, name])?;
             }
             for hash in stale {
-                self.conn.execute("DELETE FROM skills WHERE project = ?1", params![hash])?;
-                self.conn.execute("DELETE FROM held_skills WHERE project = ?1", params![hash])?;
+                self.conn.execute("DELETE FROM skills WHERE scope = 'repo' AND scope_id = ?1", params![hash])?;
+                self.conn.execute("DELETE FROM held_skills WHERE scope = 'repo' AND scope_id = ?1", params![hash])?;
             }
             for hash in dropped {
-                self.conn.execute("DELETE FROM memories WHERE project = ?1 AND seq > 0", params![hash])?;
+                self.conn.execute("DELETE FROM memories WHERE scope = 'repo' AND scope_id = ?1 AND seq > 0", params![hash])?;
             }
             Ok(())
         })
     }
 
-    fn skills_under(&self, project: &str) -> Result<Vec<Skill>> {
-        let mut stmt = self.conn.prepare("SELECT data FROM skills WHERE project = ?1")?;
-        let rows = stmt.query_map(params![project], |r| r.get::<_, String>(0))?;
+    fn skills_under(&self, repo: &str) -> Result<Vec<Skill>> {
+        let mut stmt = self.conn.prepare("SELECT data FROM skills WHERE scope = 'repo' AND scope_id = ?1")?;
+        let rows = stmt.query_map(params![repo], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(serde_json::from_str(&row?)?);
@@ -1049,15 +775,15 @@ impl Store {
         Ok(n as usize)
     }
 
-    /// Whether a push of the skill (scope, project, name) is queued. Reads
+    /// Whether a push of the skill `name` in `scope` is queued. Reads
     /// only the queued pushes' keys (`json_extract`), never their files.
-    pub fn has_queued_push(&self, scope: Scope, project: &str, name: &str) -> Result<bool> {
+    pub fn has_queued_push(&self, scope: &Scope, name: &str) -> Result<bool> {
         let found: Option<i64> = self.conn.query_row(
             "SELECT 1 FROM pending_ops WHERE json_extract(payload, '$.op') = 'push_skill'
                AND json_extract(payload, '$.skill.scope') = ?1
-               AND json_extract(payload, '$.skill.project') = ?2
+               AND IFNULL(json_extract(payload, '$.skill.scope_id'), '') = ?2
                AND json_extract(payload, '$.skill.name') = ?3 LIMIT 1",
-            params![scope.as_str(), project, name],
+            params![scope.name(), scope.id(), name],
             |r| r.get(0),
         ).optional()?;
         Ok(found.is_some())
@@ -1068,9 +794,9 @@ impl Store {
     /// fetched twice), it stays reported once.
     pub fn hold_skill(&self, held: &HeldSkill) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO held_skills (scope, project, name, version, seq, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(scope, project, name, version) DO UPDATE SET seq = excluded.seq, reason = excluded.reason",
-            params![held.scope.as_str(), held.project, held.name, held.version, held.seq, held.reason],
+            "INSERT INTO held_skills (scope, scope_id, name, version, seq, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(scope, scope_id, name, version) DO UPDATE SET seq = excluded.seq, reason = excluded.reason",
+            params![held.scope.name(), held.scope.id(), held.name, held.version, held.seq, held.reason],
         )?;
         Ok(())
     }
@@ -1078,22 +804,22 @@ impl Store {
     /// A readable version `through` of the skill arrived (a later version, a
     /// tombstone, or the held version itself purged or rewritten): the holds
     /// it replaces go.
-    pub fn clear_held_skills(&self, scope: Scope, project: &str, name: &str, through: i64) -> Result<()> {
+    pub fn clear_held_skills(&self, scope: &Scope, name: &str, through: i64) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM held_skills WHERE scope = ?1 AND project = ?2 AND name = ?3 AND version <= ?4",
-            params![scope.as_str(), project, name, through],
+            "DELETE FROM held_skills WHERE scope = ?1 AND scope_id = ?2 AND name = ?3 AND version <= ?4",
+            params![scope.name(), scope.id(), name, through],
         )?;
         Ok(())
     }
 
     pub fn held_skills(&self) -> Result<Vec<HeldSkill>> {
-        self.select_held("SELECT scope, project, name, version, seq, reason FROM held_skills ORDER BY scope, project, name, version")
+        self.select_held("SELECT scope, scope_id, name, version, seq, reason FROM held_skills ORDER BY scope, scope_id, name, version")
     }
 
     /// The holds not reported yet, now marked reported (one sync note each).
     pub fn take_new_held_skills(&self) -> Result<Vec<HeldSkill>> {
         let held = self.select_held(
-            "SELECT scope, project, name, version, seq, reason FROM held_skills WHERE noted = 0 ORDER BY scope, project, name, version",
+            "SELECT scope, scope_id, name, version, seq, reason FROM held_skills WHERE noted = 0 ORDER BY scope, scope_id, name, version",
         )?;
         self.conn.execute("UPDATE held_skills SET noted = 1 WHERE noted = 0", [])?;
         Ok(held)
@@ -1102,13 +828,15 @@ impl Store {
     fn select_held(&self, sql: &str) -> Result<Vec<HeldSkill>> {
         let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok(HeldSkill {
+                scope: row_scope(r, 0)?,
+                name: r.get(2)?,
+                version: r.get(3)?,
+                seq: r.get(4)?,
+                reason: r.get(5)?,
+            })
         })?;
-        rows.map(|row| {
-            let (scope, project, name, version, seq, reason) = row?;
-            Ok(HeldSkill { scope: Scope::parse(&scope)?, project, name, version, seq, reason })
-        })
-        .collect()
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 

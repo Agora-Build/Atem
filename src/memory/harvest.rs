@@ -9,7 +9,8 @@ use crate::memory::model::{content_hash, Scope};
 pub struct Harvested {
     /// "<atem_id>:<absolute file path>" — stable per file per machine.
     pub origin: String,
-    pub scope: Scope,
+    /// None: its scope isn't known here (`NoteScopes`), so it isn't saved.
+    pub scope: Option<Scope>,
     pub content: String,
     pub hash: String,
 }
@@ -49,15 +50,29 @@ pub fn parse_memory_file(text: &str) -> Option<(String, String)> {
     Some((ty, body.to_string()))
 }
 
-pub fn type_to_scope(t: &str) -> Option<Scope> {
-    match t {
-        "user" | "feedback" => Some(Scope::Global),
-        "project" | "reference" => Some(Scope::Project),
-        _ => None,
+/// The scopes of what Claude saves by itself (memory-and-vault-scopes.md
+/// "Adding").
+#[derive(Debug, Clone, Default)]
+pub struct NoteScopes {
+    /// Of `project` and `reference` notes: the checkout's repo, if it has a
+    /// repo key.
+    pub repo: Option<Scope>,
+    /// Of `user` and `feedback` notes: the default scope, once it is known.
+    pub default: Option<Scope>,
+}
+
+impl NoteScopes {
+    /// A `note_type` note's scope; none for a type Atem doesn't take in.
+    fn of(&self, note_type: &str) -> Option<Option<Scope>> {
+        match note_type {
+            "user" | "feedback" => Some(self.default.clone()),
+            "project" | "reference" => Some(self.repo.clone()),
+            _ => None,
+        }
     }
 }
 
-pub fn harvest_dir(dir: &Path, atem_id: &str) -> Result<Vec<Harvested>> {
+pub fn harvest_dir(dir: &Path, atem_id: &str, scopes: &NoteScopes) -> Result<Vec<Harvested>> {
     let mut out = Vec::new();
     let rd = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
@@ -72,7 +87,7 @@ pub fn harvest_dir(dir: &Path, atem_id: &str) -> Result<Vec<Harvested>> {
         }
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Some((ty, body)) = parse_memory_file(&text) else { continue };
-        let Some(scope) = type_to_scope(&ty) else { continue };
+        let Some(scope) = scopes.of(&ty) else { continue };
         out.push(Harvested {
             origin: format!("{}:{}", atem_id, p.display()),
             scope,

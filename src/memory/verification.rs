@@ -351,10 +351,10 @@ pub fn complete_verification(
             // Project names stored for this account before it was verified
             // are dropped, not trusted, unless another verified Astation
             // names that account. Lock order: cred/state.json's lock (held)
-            // before project_names.lock.
+            // before repo_names.lock.
             if !named_elsewhere.contains(&entry.data_account) {
-                crate::memory::project_names::forget_account_at(
-                    &paths.project_names,
+                crate::memory::repo_names::forget_account_at(
+                    &paths.repo_names,
                     &entry.data_account,
                 )?;
             }
@@ -1582,8 +1582,8 @@ mod ceremony_tests {
             dir.path(),
             1,
             |paths| {
-                crate::memory::project_names::remember(
-                    &paths.project_names,
+                crate::memory::repo_names::remember(
+                    &paths.repo_names,
                     "acct",
                     [(
                         "h1.11112222.aa".to_string(),
@@ -1596,7 +1596,7 @@ mod ceremony_tests {
         );
         result.unwrap();
         assert_eq!(
-            crate::memory::project_names::ProjectNames::load_from(&paths.project_names)
+            crate::memory::repo_names::RepoNames::load_from(&paths.repo_names)
                 .unwrap()
                 .len("acct"),
             0
@@ -1682,7 +1682,7 @@ mod ceremony_tests {
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
         let (certificate, outcome) =
-            verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+            verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         let sealed = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
             .unwrap()
             .unwrap();
@@ -1729,7 +1729,7 @@ mod ceremony_tests {
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
         let (certificate, _outcome) =
-            verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+            verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         let first_kid = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
             .unwrap()
             .unwrap()
@@ -1802,7 +1802,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         let sealed_before = std::fs::read(&paths.device_keys_sealed).unwrap();
         // Leftovers of a rotation and a plain file: all set aside too.
@@ -1813,7 +1813,7 @@ mod ceremony_tests {
         ] {
             std::fs::write(path, b"old").unwrap();
         }
-        crate::paths::write_test_file(&paths.project_names, b"{}");
+        crate::paths::write_test_file(&paths.repo_names, b"{}");
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked(ASTATION_ID, 1_700_000_000);
             Ok(())
@@ -1849,7 +1849,7 @@ mod ceremony_tests {
             sealed_before,
             "renamed, not rewritten"
         );
-        assert_eq!(std::fs::read(&paths.project_names).unwrap(), b"{}");
+        assert_eq!(std::fs::read(&paths.repo_names).unwrap(), b"{}");
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert!(trust.verified(ASTATION_ID).is_none());
         assert!(!trust.home_is_set());
@@ -1862,7 +1862,7 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &state(&fake, EncryptionMode::Off, None, 4),
+            &state(&fake, EncryptionMode::On, None, 4),
             &[],
         )
         .unwrap();
@@ -1919,7 +1919,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         let old_kid = SealedDeviceKeys::load_from(&paths.device_keys_sealed)
             .unwrap()
@@ -1944,7 +1944,7 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &state(&fake, EncryptionMode::Off, None, 4),
+            &state(&fake, EncryptionMode::On, None, 4),
             &[],
         )
         .unwrap();
@@ -2039,7 +2039,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         let other = FakeAstation::new();
         let keys = DeviceKeys::generate();
@@ -2050,7 +2050,7 @@ mod ceremony_tests {
             "astation-2",
             handshake.into_keys(),
             &other.sign(&second.encode()),
-            &state(&other, EncryptionMode::Off, None, 2),
+            &state(&other, EncryptionMode::On, None, 2),
             &[],
         )
         .unwrap();
@@ -2074,7 +2074,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         let old = old_key_files(&paths);
         let trust_before = TrustStore::load_from(&paths.trust).unwrap();
@@ -2088,7 +2088,7 @@ mod ceremony_tests {
                 ASTATION_ID,
                 handshake.into_keys(),
                 &fake.sign(&certificate.encode()),
-                &state(&fake, EncryptionMode::Off, None, 4),
+                &state(&fake, EncryptionMode::On, None, 4),
                 &[],
             )
             .is_err()
@@ -2135,7 +2135,7 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &state(&fake, EncryptionMode::Off, None, 2),
+            &state(&fake, EncryptionMode::On, None, 2),
             &[],
         )
         .unwrap();
@@ -2179,7 +2179,7 @@ mod ceremony_tests {
                         ASTATION_ID,
                         handshake.into_keys(),
                         &fake.sign(&certificate.encode()),
-                        &state(&fake, EncryptionMode::Off, None, 4),
+                        &state(&fake, EncryptionMode::On, None, 4),
                         &[],
                     )
                 }));
@@ -2218,7 +2218,7 @@ mod ceremony_tests {
             let paths = CredPaths::in_dir(dir.path());
             let agent = test_agent(&paths);
             let fake = FakeAstation::new();
-            let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+            let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
             first_rotation_done(&paths);
             let old = old_key_files(&paths);
             let keys = DeviceKeys::generate();
@@ -2234,7 +2234,7 @@ mod ceremony_tests {
                 ASTATION_ID,
                 handshake.into_keys(),
                 &fake.sign(&certificate.encode()),
-                &state(&fake, EncryptionMode::Off, None, 4),
+                &state(&fake, EncryptionMode::On, None, 4),
                 &[],
             ));
             assert!(error.contains("injected"), "{at}: {error}");
@@ -2283,7 +2283,7 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &state(&fake, EncryptionMode::Off, None, 2),
+            &state(&fake, EncryptionMode::On, None, 2),
             &[],
         )
         .unwrap();
@@ -2312,7 +2312,7 @@ mod ceremony_tests {
     /// The project names remembered for the account `acct` (`h1.` hashes
     /// stay valid under the regranted `K`).
     fn names_of_acct(paths: &CredPaths) -> usize {
-        crate::memory::project_names::ProjectNames::load_from(&paths.project_names)
+        crate::memory::repo_names::RepoNames::load_from(&paths.repo_names)
             .unwrap()
             .len("acct")
     }
@@ -2328,8 +2328,8 @@ mod ceremony_tests {
         for crash in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (paths, agent, fake, _) = old_device_unlocked(dir.path());
-            crate::memory::project_names::remember(
-                &paths.project_names,
+            crate::memory::repo_names::remember(
+                &paths.repo_names,
                 "acct",
                 [(
                     "h1.11112222.aa".to_string(),
@@ -2351,7 +2351,7 @@ mod ceremony_tests {
                     ASTATION_ID,
                     retry.into_keys(),
                     &fake.sign(&again.encode()),
-                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &state(&fake, EncryptionMode::On, None, 4),
                     &[],
                 )
                 .unwrap();
@@ -2362,7 +2362,7 @@ mod ceremony_tests {
                     ASTATION_ID,
                     handshake.into_keys(),
                     &fake.sign(&certificate.encode()),
-                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &state(&fake, EncryptionMode::On, None, 4),
                     &[],
                 )
                 .unwrap();
@@ -2393,7 +2393,7 @@ mod ceremony_tests {
             ASTATION_ID,
             handshake.into_keys(),
             &fake.sign(&certificate.encode()),
-            &state(&fake, EncryptionMode::Off, None, 4),
+            &state(&fake, EncryptionMode::On, None, 4),
             &[],
         )
         .unwrap();
@@ -2427,7 +2427,7 @@ mod ceremony_tests {
                     ASTATION_ID,
                     handshake.into_keys(),
                     &fake.sign(&certificate.encode()),
-                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &state(&fake, EncryptionMode::On, None, 4),
                     &[],
                 )
             }));
@@ -2454,7 +2454,7 @@ mod ceremony_tests {
                     ASTATION_ID,
                     handshake.into_keys(),
                     &fake.sign(&certificate.encode()),
-                    &state(&fake, EncryptionMode::Off, None, 4),
+                    &state(&fake, EncryptionMode::On, None, 4),
                     &[],
                 )
                 .unwrap();
@@ -2519,7 +2519,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         let older = OtherBuild::new();
         forget_old_keys_before_pin(&paths, &older).unwrap();
         assert_eq!(older.asked(), ["status", "lock stop=true"]);
@@ -2540,7 +2540,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         TrustStore::update(&paths.trust, |store| {
             store.record_revoked(ASTATION_ID, 1_700_000_000);
@@ -2562,7 +2562,7 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        let _ = verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         first_rotation_done(&paths);
         let rebooted = test_agent(&paths);
         assert_eq!(
@@ -2601,10 +2601,10 @@ mod ceremony_tests {
         let paths = CredPaths::in_dir(dir.path());
         let agent = test_agent(&paths);
         let fake = FakeAstation::new();
-        verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         // Names of "acct", which astation-1 (verified) names.
-        crate::memory::project_names::remember(
-            &paths.project_names,
+        crate::memory::repo_names::remember(
+            &paths.repo_names,
             "acct",
             [("h1.0123abcd.aa".to_string(), "p".to_string())],
         )
@@ -2647,12 +2647,12 @@ mod ceremony_tests {
             "astation-2",
             handshake.into_keys(),
             &other.sign(&second.encode()),
-            &state(&other, EncryptionMode::Off, None, 2),
+            &state(&other, EncryptionMode::On, None, 2),
             &[],
         )
         .unwrap();
         assert_eq!(
-            crate::memory::project_names::ProjectNames::load_from(&paths.project_names)
+            crate::memory::repo_names::RepoNames::load_from(&paths.repo_names)
                 .unwrap()
                 .len("acct"),
             1,
@@ -2766,7 +2766,7 @@ mod ceremony_tests {
                 ASTATION_ID,
                 handshake.into_keys(),
                 &fake.sign(&certificate.encode()),
-                &state(&fake, EncryptionMode::Off, None, 2),
+                &state(&fake, EncryptionMode::On, None, 2),
                 &[],
             )
             .is_err()
@@ -2886,7 +2886,7 @@ mod ceremony_tests {
             paths: paths.clone(),
         };
         let fake = FakeAstation::new();
-        verified_device(&paths, &agent, &fake, EncryptionMode::Off, None);
+        verified_device(&paths, &agent, &fake, EncryptionMode::On, None);
         let trust = TrustStore::load_from(&paths.trust).unwrap();
         assert!(trust.verified(ASTATION_ID).is_some());
         assert_eq!(trust.home(), Some(ASTATION_ID));
@@ -2919,7 +2919,7 @@ mod ceremony_tests {
                 ASTATION_ID,
                 handshake.into_keys(),
                 &fake.sign(&certificate.encode()),
-                &state(&fake, EncryptionMode::Off, None, 2),
+                &state(&fake, EncryptionMode::On, None, 2),
                 &[],
             )
             .is_err()

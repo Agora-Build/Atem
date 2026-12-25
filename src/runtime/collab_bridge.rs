@@ -118,7 +118,7 @@ fn publication_refused(detail: &str) -> bool {
             | "request_id_reused"
             | collab_context::VAULT_NEEDS_E2E
             | collab_context::VAULT_CREDENTIAL
-            | crate::memory::project_directory::NOT_CONTEXT
+            | crate::memory::repo_directory::NOT_CONTEXT
     ) || collab::TASK_PROBLEMS.contains(&detail)
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
@@ -1893,7 +1893,7 @@ mod publication_tests {
     #[test]
     fn the_directory_as_context_is_refused_not_retried() {
         assert!(super::publication_refused(
-            crate::memory::project_directory::NOT_CONTEXT
+            crate::memory::repo_directory::NOT_CONTEXT
         ));
         assert!(!super::publication_refused("relay unreachable"));
     }

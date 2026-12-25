@@ -1416,7 +1416,7 @@ impl Server {
                             let named = projects.unwrap_or_default().launch(
                                 || match &local.workspace {
                                     Some(workspace) => workspace.project.clone(),
-                                    None => Some(crate::memory::project::project_key_for(&cwd)),
+                                    None => Some(crate::memory::repo::repo_key_for(&cwd)),
                                 },
                                 project.as_deref(),
                             );

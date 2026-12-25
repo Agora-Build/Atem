@@ -55,7 +55,7 @@ pub struct Local {
     pub device: Device,
     /// The cred directory: the floor (`cred/cred_floors.json`, under
     /// `state.lock`) and the project keys this host can name
-    /// (`cred/project_names.json`).
+    /// (`cred/repo_names.json`).
     pub cred: crate::paths::CredPaths,
 }
 
@@ -124,7 +124,7 @@ fn usage(detail: impl Into<String>) -> Failure {
 /// a remote (`git@…`, `https://…`), a key (`host/owner/repo`, matched
 /// case-insensitively: only its lowercase canonical form is ever hashed),
 /// or a short name (`dialf`) that exactly one project this host knows ends
-/// with (`cred/project_names.json`'s, and the current repository's).
+/// with (`cred/repo_names.json`'s, and the current repository's).
 pub fn project_key(raw: &str, local: &Local, cwd: Option<&Path>) -> Result<String, Failure> {
     let raw = raw.trim();
     if raw.starts_with("local:") {
@@ -137,17 +137,17 @@ pub fn project_key(raw: &str, local: &Local, cwd: Option<&Path>) -> Result<Strin
         return crate::memory::credential_projects::canonical_project(raw)
             .ok_or_else(|| usage(format!("{raw:?} isn't a project key (host/owner/repo)")));
     }
-    let names = crate::memory::project_names::ProjectNames::load_from(&local.cred.project_names)
-        .map(|n| n.projects(local.list.account_id()))
+    let names = crate::memory::repo_names::RepoNames::load_from(&local.cred.repo_names)
+        .map(|n| n.repos(local.list.account_id()))
         .unwrap_or_default();
     let mut known: Vec<String> = names
         .into_iter()
         .chain(
-            cwd.and_then(crate::memory::project::detect_repo)
+            cwd.and_then(crate::memory::repo::detect_repo)
                 .map(|r| r.key),
         )
         .filter(|key| !key.starts_with("local:"))
-        .filter(|key| crate::memory::project::display_name(key).eq_ignore_ascii_case(raw))
+        .filter(|key| crate::memory::repo::display_name(key).eq_ignore_ascii_case(raw))
         .collect();
     known.sort();
     known.dedup();
@@ -168,7 +168,7 @@ pub fn order(choice: &Choice, local: &Local, cwd: Option<&Path>) -> Result<Vec<S
     let project = match choice {
         Choice::Global => return Ok(vec![Scope::Global]),
         Choice::Current => cwd
-            .and_then(crate::memory::project::detect_repo)
+            .and_then(crate::memory::repo::detect_repo)
             .map(|repo| repo.key),
         Choice::Project(raw) => Some(project_key(raw, local, cwd)?),
     };
@@ -504,8 +504,8 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
             }
             let mut known = vec![Scope::Global];
             let names =
-                crate::memory::project_names::ProjectNames::load_from(&local.cred.project_names)
-                    .map(|n| n.projects(local.list.account_id()))
+                crate::memory::repo_names::RepoNames::load_from(&local.cred.repo_names)
+                    .map(|n| n.repos(local.list.account_id()))
                     .unwrap_or_default();
             for key in order.iter().filter_map(repo_of).chain(names) {
                 if let Ok(scope) = Scope::repo(&key)

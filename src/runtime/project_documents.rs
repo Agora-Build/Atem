@@ -72,7 +72,8 @@ impl DocumentSource for StationDocuments {
         let src = crate::profile::Sources::current().map_err(|e| format!("{e:#}"))?;
         let paired = crate::auth::pairing_session_in(&src)
             .map_err(|_| "no usable Astation session".to_string())?;
-        let id = src.config.instance_id.ok_or("this host has no id yet")?;
+        let id = crate::memory::crypto::require_verified(&src.paths.cred, &paired.astation_id)
+            .map_err(|e| format!("{e:#}"))?;
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
