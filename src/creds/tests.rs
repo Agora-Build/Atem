@@ -228,7 +228,7 @@ fn the_vectors_cred_get_cases() {
                     .find(|(k, _)| k.eq_ignore_ascii_case(s(&case["name"])))
                     .unwrap()
                     .1;
-                assert_eq!(value(&found), s(want), "{name}");
+                assert_eq!(value(found), s(want), "{name}");
                 assert_eq!(found.version, 1);
             }
             Err(failure) => {

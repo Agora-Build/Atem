@@ -259,6 +259,10 @@ impl CredSession {
     }
 }
 
+/// Where a session's key is looked up from now, or why that can't be told
+/// yet; none for a session no longer allowed a key.
+pub type PlaceOf<'a> = dyn Fn(&SessionId, &CredSession) -> Option<Result<Place, String>> + 'a;
+
 /// Each `credentials` session's refresh its worker asked for, resolved by
 /// `resolver` from its `place` now on a blocking thread and answered on the
 /// worker's socket (`credential` or `credential_refused`, the same `seq`);
@@ -272,7 +276,7 @@ impl CredSession {
 pub fn refresh_pass(
     sessions: &mut BTreeMap<SessionId, BrokerSession>,
     resolver: &Resolver,
-    place: &dyn Fn(&SessionId, &CredSession) -> Option<Result<Place, String>>,
+    place: &PlaceOf<'_>,
 ) {
     use std::sync::atomic::Ordering;
     for (sid, session) in sessions.iter_mut() {
