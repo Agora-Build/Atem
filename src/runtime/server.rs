@@ -183,9 +183,8 @@ struct Client {
     /// Input waiting for room in its session's PTY queue; nothing more is
     /// read from this client until it's written.
     pending: Option<ClientMsg>,
-    /// A message that waits until the workers found at start are adopted
-    /// (`list`, `attach`, `stop`, a protocol refusal); nothing more is read
-    /// from this client meanwhile.
+    /// A message that waits for the sessions ([`Server::waits`]); nothing
+    /// more is read from this client meanwhile.
     held: Option<Incoming>,
     closing: bool,
     /// A copy of its socket's descriptor, polled (never read) to tell
@@ -553,9 +552,10 @@ pub(super) fn caller_of(
     Caller::Owner
 }
 
-/// Waits until the workers found at start are adopted, so its answer
-/// includes them.
-fn waits_for_adoption(incoming: &Incoming) -> bool {
+/// Judged by the sessions, or by which of them asks: it waits until the
+/// workers found at start are adopted, and one from an agent whose launch
+/// isn't finished until it is ([`Server::waits`]).
+fn needs_sessions(incoming: &Incoming) -> bool {
     matches!(
         incoming,
         Incoming::Message(
@@ -570,6 +570,13 @@ fn waits_for_adoption(incoming: &Incoming) -> bool {
                 | ClientMsg::TaskList { .. }
                 | ClientMsg::TaskResolve { .. }
                 | ClientMsg::Caller
+                | ClientMsg::AstationOp {
+                    options: super::protocol::OpOptions {
+                        owner_only: true,
+                        ..
+                    },
+                    ..
+                }
         ) | Incoming::Bad(DecodeError::Version(_))
     )
 }
@@ -741,18 +748,35 @@ impl Server {
             .iter()
             .filter_map(|(sid, session)| Some((sid.clone(), session.agent_pid()?)))
             .collect();
-        let unverified: Vec<u32> = self
+        let mut unverified: Vec<u32> = self
             .sessions
             .values()
             .filter_map(BrokerSession::unverified_agent_pid)
             .collect();
+        let peer = self.clients.get(&client).and_then(|c| c.peer);
+        // A worker is a child of the runtime that started it: a process
+        // under this one with no agent known on the way is under an agent
+        // whose launch isn't finished, never the owner. (In unit tests the
+        // peer is this process itself.)
+        let own = std::process::id();
+        if peer.is_some_and(|(pid, _)| pid != own) {
+            unverified.push(own);
+        }
         caller_of(
-            self.clients.get(&client).and_then(|c| c.peer),
+            peer,
             super::adopt::process_start_time,
             |pid| super::adopt::ancestors(pid, 64),
             &agents,
             &unverified,
         )
+    }
+
+    /// Whether `client`'s request waits ([`needs_sessions`]): an agent runs
+    /// before its worker's `hello` names it, so its first command can come
+    /// before its launch is finished here.
+    fn waits(&self, client: u64, incoming: &Incoming) -> bool {
+        needs_sessions(incoming)
+            && (self.adopting || (self.launching > 0 && self.caller(client) == Caller::Unverified))
     }
 
     /// The calling session, for a command only an agent runs.
@@ -1175,17 +1199,9 @@ impl Server {
                 if client.closing {
                     break;
                 }
-                if let Some(incoming) = client.held.take() {
-                    if self.adopting {
-                        client.held = Some(incoming);
-                        break;
-                    }
-                    if !self.handle_caught(id, incoming).await {
-                        break;
-                    }
-                    continue;
-                }
-                if let Some(message) = client.pending.take() {
+                if client.held.is_none()
+                    && let Some(message) = client.pending.take()
+                {
                     if let Some(message) = self.input(id, message) {
                         if let Some(client) = self.clients.get_mut(&id) {
                             client.pending = Some(message);
@@ -1194,7 +1210,7 @@ impl Server {
                     }
                     continue;
                 }
-                let incoming = match client.rx.try_recv() {
+                let incoming = match client.held.take().map_or_else(|| client.rx.try_recv(), Ok) {
                     Ok(incoming) => incoming,
                     Err(mpsc::error::TryRecvError::Empty) => break,
                     Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -1202,7 +1218,7 @@ impl Server {
                         break;
                     }
                 };
-                if self.adopting && waits_for_adoption(&incoming) {
+                if self.waits(id, &incoming) {
                     if let Some(client) = self.clients.get_mut(&id) {
                         client.held = Some(incoming);
                     }

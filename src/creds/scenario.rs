@@ -129,7 +129,7 @@ fn grant_hex(g: &Value) -> Value {
     })
 }
 
-/// The Station's answers for one of the vectors' 13 whole reads (`reads`):
+/// The Station's answers for one of the vectors' whole reads (`reads`):
 /// its grants, its directory (and the one fetched again), its manifest
 /// served for the scope it reads (and the vectors' global manifest), its
 /// row of the name it reads.

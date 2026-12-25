@@ -5123,7 +5123,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let grants = a(cred["grants"]).map { credSigned($0) }
             let reads = a(cred["reads"]).map(o)
-            try eq(reads.count, 13)
+            try eq(reads.count, 15)
             for c in reads {
                 let outcome = try credCheckRead(log: log, input: CredReadInput(device: credDevice, floor: credFloor(c["floor"]),
                     grants: a(c["grant_refs"]).map { grants[Int(u($0))] }, directory: credSigned(c["directory"]),
@@ -5277,6 +5277,7 @@ final class ConformanceTests: XCTestCase {
             case "add_scope": return .addScope(scope: scope!, key: credKeyOf(j))
             case "delete_scope": return .deleteScope(scope: scope!)
             case "new_key": return .newKey(scope: scope!, key: credKeyOf(j))
+            case "new_index_key": return .newIndexKey(key: credKeyOf(j))
             case "names": return .names(list: credListOf(j["content"]))
             default: return .removeSessions(scope: scope!, reference: s(j["ref"]), sessions: credStrings(j["sessions"]))
             }
@@ -5293,7 +5294,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let managers = try credManagers()
             let cases = a(o(cred["commits"])["cases"]).map(o)
-            try eq(cases.count, 19)
+            try eq(cases.count, 21)
             var routine: [String] = []
             for c in cases {
                 let name = s(c["name"])
@@ -5323,6 +5324,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(hex(commit.directory()), s(o(e["directory"])["statement"]), name)
                 let expectGrants: [CredKeyToGrant] = a(e["grants"]).map { credKeyToGrantOf($0) }
                 try eq(commit.grants(), expectGrants, name)
+                try eq(UInt64(commit.size()), u(e["size"]), name)
                 // What the signer's key is asked: one request per statement,
                 // in the commit's order, its purpose the commit's
                 // confirmation.
@@ -5402,7 +5404,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let commits = o(cred["commits"])
             let refused = a(commits["refused"]).map(o)
-            try eq(refused.count, 38)
+            try eq(refused.count, 42)
             // A manifest that isn't the directory's pin, or isn't its
             // scope's, is refused by the binding's own check of the state,
             // in the reader's words.
@@ -5440,6 +5442,29 @@ final class ConformanceTests: XCTestCase {
             try eq((first["directory"] as? [String: Any]) == nil, true, "the account's first commit")
             try eq(try credRefusal { _ = try build(first) { $0.floor = CredFloor(counter: 3, hash: nil) } }.0, "counter_refused")
             try eq(try credRefusal { _ = try build(first) { $0.index.key = Data($0.index.key.dropFirst()) } }.0, "malformed", "a short index key")
+        }
+        check("credentials: a commit at its size is taken, one over it refused") {
+            let z = o(o(cred["commits"])["size"])
+            let scope = credScopeOf(z["scope"])
+            let rows = Int(u(z["rows"]))
+            func put(_ i: Int, _ length: UInt64) -> CredChange {
+                let number = String(repeating: "0", count: 3 - String(i).count) + String(i)
+                let value = String(repeating: "x", count: Int(length))
+                return .put(scope: scope, reference: "LARGE_" + number, content: .value(value: value, sessions: [s(z["session"])]))
+            }
+            func build(_ last: UInt64) throws -> CredCommit {
+                let input = CredCommitInput(signer: "mgr-1", index: credKeyOf(o(cred["commits"])["index"]), floor: credStartFloor,
+                    directory: nil, scopes: [])
+                var changes: [CredChange] = [.addScope(scope: scope, key: credKeyOf(z))]
+                for i in 0..<rows { changes.append(put(i, i == rows - 1 ? last : u(z["largest"]))) }
+                return try CredCommit(log: try credLog(), input: input, changes: changes, keyId: "mgr-1")
+            }
+            let cases = a(z["cases"]).map(o)
+            try eq(u(cases[0]["size"]), u(z["max"]))
+            try eq(UInt64(try build(u(cases[0]["last"])).size()), u(cases[0]["size"]))
+            let over = try credRefusal { _ = try build(u(cases[1]["last"])) }
+            try eq(over.0, s(cases[1]["class"]))
+            try eq(over.1, s(cases[1]["reason"]))
         }
         check("credentials: a commit's keys, granted to current hosts") {
             #if canImport(CryptoKit)
@@ -7035,7 +7060,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 247)
+        XCTAssertEqual(passed, 248)
     }
 }
 
