@@ -4596,8 +4596,12 @@ atem's signature check anyway.
 Astation, #236 7671136081; #236 review I2, I5, M1, M3):
 - **One statement per counter.** A manager never signs two different
   statements at one counter (a directory counter, or a scope's manifest
-  counter). A retry after a lost answer resends the same bytes it signed;
-  anything else takes the next counter.
+  counter) that a Station took or may have taken. A retry after a lost
+  answer resends the same bytes it signed. A commit a Station refused
+  outright, with the directory unmoved, is outside the rule: the manager
+  reads the directory again, drops the refused bytes and builds the next
+  commit at the same counters (agreed with Astation, #320 8053786038).
+  Anything else takes the next counter.
 - **Counters never restart.** A scope's manifest counter goes on from its
   highest, also after the scope is removed and made again under the same
   `scope_hmac`; the directory counter goes on for the account.
