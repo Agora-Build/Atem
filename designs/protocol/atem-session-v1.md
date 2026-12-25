@@ -3530,7 +3530,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`: the release opt-ins `[host_senders] enabled = true` or `[delegated] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes and route principals only | — |
@@ -4524,8 +4524,7 @@ readers of its own.
   it doesn't list; **Atem's choice of code, agreed with Astation (2026-11-11,
   #120 comment 6810116314)**):
   `host_enc_key_get` and `host_enc_key_new` on a host that lists neither
-  `host.senders` nor `host.native_mail` (which `[delegated] enabled = true`
-  brings too, designs/offline-tasks.md §3.1)
+  `host.senders` nor `host.native_mail`
   (detail `host.senders is not advertised`), and `unlock_get` and
   `unlock_answer` on one that doesn't list `host.unlock` (detail
   `host.unlock is not advertised`; R9.15), and `key_get` and `key_put` on

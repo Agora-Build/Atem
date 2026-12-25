@@ -98,8 +98,7 @@ Listed by every paired host, with hosting on: `host.senders`'s session op
 `host_enc_key_get` goes through `send_json` the same way
 (session-v1 R9.8, R9.14). It (and `host_enc_key_new`,
 below) also goes to a host listing `host.native_mail`, which brings the
-host encryption key (designs/offline-tasks.md §3.1: `[delegated] enabled =
-true` alone lists it). The core refuses it without either feature
+host encryption key (designs/offline-tasks.md §3.1). The core refuses it without either feature
 (`session::r9::host_enc_key_allowed`), reads it
 as the host does and tracks each request, and its answer arrives as
 `ClientEvent::Family` with `op` `host_enc_key`. A
