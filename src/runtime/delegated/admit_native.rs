@@ -656,7 +656,7 @@ impl HostBridge {
         let Some(repo) = self.repos.repo_of(session.id.as_str()) else {
             return Target::Reading;
         };
-        let project = repo.as_deref().and_then(recorded_project);
+        let project = repo.and_then(recorded_project);
         let (host, sid) = (&task.target.atem_device_id, session.id.as_str());
         if a.remote()
             .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()))
