@@ -4147,6 +4147,7 @@ mod local_tests {
         include!("delegated/owner_ops_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
+        include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1.12), v1
         // and delegated, on the helpers above.
         include!("turn_results_tests.rs");
