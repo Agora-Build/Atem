@@ -5022,7 +5022,7 @@ the host (owner choice 13; changed agreed meaning, agreed with Astation (2026-11
 6903887341) with the mailbox calls' rule 9):**
 mailbox calls (design II.4.3: put, stored, sync, done) carry one object
 each and may be up to 524,288 bytes (512 KiB) as sent, so a host sender's
-Message keeps host-work-v1 §5's 240 KiB bound; the drop-unread rule
+plaintext keeps its 240 KiB bound (host-work-v1 §11.5); the drop-unread rule
 exempts them up to that bound, and drops a larger one unread as any other.
 Every other relay message, the Station calls of host-work-v1 §11.4
 included, keeps the 256 KiB bound. (Their wire, `mailbox_*` relay

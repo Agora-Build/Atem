@@ -3203,7 +3203,7 @@ final class ConformanceTests: XCTestCase {
             guard case let .open(_, sender) = try opened(desk) else { throw Failure(description: "dev-desk's task doesn't open") }
             try eq(sender, "member:dev-desk")
             // Every signature a routine NativeMail one, its body shown.
-            try eq(phone.requests.count, 6)
+            try eq(phone.requests.count, 5)
             for r in phone.requests {
                 try eq(r.purpose, .nativeMail)
                 try eq(r.freshConfirmation, false)

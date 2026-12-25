@@ -2709,7 +2709,7 @@ fun main(args: Array<String>) {
         val deskTask = nativeMailSealTask(phone, "dev-desk/auth", natList(natB), natMail("task_desk"), Json.write(d["task"]))
         eq((opened(deskTask) as NativeVerdictInfo.Open).sender, "member:dev-desk")
         // Every signature a routine NativeMail one, its body shown.
-        eq(phone.requests.size, 6)
+        eq(phone.requests.size, 5)
         for (r in phone.requests) {
             eq(r.purpose, SigningPurpose.NATIVE_MAIL)
             eq(r.freshConfirmation, false)

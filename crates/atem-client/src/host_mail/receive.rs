@@ -113,7 +113,7 @@ use crate::session::host_work::{MAX_LIFETIME_MS, result_id};
 use crate::signed::SignedObject;
 
 /// `created_at` may be at most this far ahead of the host's clock at first
-/// acceptance (host-work-v1 §5).
+/// acceptance (host-work-v1 §11.5).
 pub const MAX_CREATED_AHEAD_MS: u64 = 60_000;
 
 /// The reasons a verdict names: short, snake_case and stable, except
