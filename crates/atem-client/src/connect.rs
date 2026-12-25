@@ -10,7 +10,8 @@
 //! AwaitWelcome::on_frame ◀── rec 0 ─────── welcome | session error
 //! Attached: list / acquire / submit / receipt_query / approval_seen /
 //!           revoke_grant / membership / host_enc_key_get /
-//!           unlock_get / unlock_answer, and on_frame → events
+//!           unlock_get / unlock_answer / cred_requests / cred_answer /
+//!           host_lock / unlock_begin, and on_frame → events
 //! ```
 //!
 //! Sans-I/O like the channel: the caller moves frames, passes the monotonic
@@ -42,6 +43,7 @@ use crate::session::client::{
     ChatClient, LeaseClient, LeaseRequest, RegistryClient, RegistryOutcome, ReplyOutcome,
     RequestRefused,
 };
+use crate::session::creds::{CredAnswer, CredsRequest};
 use crate::session::new_id;
 use crate::session::r9::{Incoming, PendingRecovery, REVISION, SessionError, Welcome, code};
 use crate::session::wire::{
@@ -462,6 +464,7 @@ impl AwaitWelcome {
             host_enc_key: HashSet::new(),
             host_enc_key_new: HashMap::new(),
             unlock: HashMap::new(),
+            creds: HashMap::new(),
             keys: HashMap::new(),
             items: HashMap::new(),
             activity: false,
@@ -606,6 +609,8 @@ pub struct Attached {
     unlock: HashMap<String, UnlockAsked>,
     /// `key_get` and `key_put` requests awaiting their answers, by `id`.
     keys: HashMap<String, KeysAsked>,
+    /// The `host.creds` requests awaiting their answers, by `id`.
+    creds: HashMap<String, CredsRequest>,
     /// `work_resume`, `work_done` and `activity_list` requests, and the
     /// `work_cancel`, `work_query`, `message_query` and `work_interrupt`
     /// sent by their own methods, awaiting their answers, by `id`
@@ -759,9 +764,9 @@ impl Attached {
 
     /// Any session-family message the app built (terminal-v1, chat-v1). Host
     /// work ops, `host_enc_key_get`, `host_enc_key_new`,
-    /// `unlock_get` and `unlock_answer`, and `work_resume`, `work_done` and
-    /// `activity_list`, are checked first, as their own
-    /// methods check them: against the features the host advertised, with
+    /// `unlock_get` and `unlock_answer`, `key_get` and `key_put`, the
+    /// `host.creds` requests, and `work_resume`, `work_done` and
+    /// `activity_list`, are checked first, as their own methods check them: against the features the host advertised, with
     /// their request tracked until the host answers. A `work_cancel`,
     /// `work_query`, `message_query` or `work_interrupt` sent here is host
     /// work's request, its answer read in host work's shape; their own
@@ -783,6 +788,14 @@ impl Attached {
             && matches!(data["op"].as_str(), Some("key_get" | "key_put"))
         {
             return self.send_keys_message(message, now_ms);
+        }
+        if message["type"] == "session"
+            && matches!(
+                data["op"].as_str(),
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin")
+            )
+        {
+            return self.send_creds_message(message, now_ms);
         }
         if message["type"] == "session" && data["op"] == "host_enc_key_get" {
             return self.send_host_enc_key_get_message(message, now_ms);
@@ -880,14 +893,15 @@ impl Attached {
 
     /// Whether `id` names a request still waiting for its answer, in any of
     /// the request maps (host work, `host_enc_key_get`,
-    /// `host_enc_key_new`, the unlock ops): one id is one pending request,
-    /// so an `error{re}` can only ever name one.
+    /// `host_enc_key_new`, the unlock, key and `host.creds` ops): one id is
+    /// one pending request, so an `error{re}` can only ever name one.
     fn id_pending(&self, id: &str) -> bool {
         self.host_work.contains_key(id)
             || self.host_enc_key.contains(id)
             || self.host_enc_key_new.contains_key(id)
             || self.unlock.contains_key(id)
             || self.keys.contains_key(id)
+            || self.creds.contains_key(id)
             || self.items.contains_key(id)
     }
 
@@ -1412,6 +1426,100 @@ impl Attached {
         Ok(frame)
     }
 
+    /// `cred_requests`: the access requests open on the host
+    /// ([`crate::session::creds`]; designs/credentials.md "Requests"). Only
+    /// to a host that advertised `host.creds` ("host feature not available"
+    /// otherwise: nothing is sealed). The answer, a `cred_requests_result`
+    /// echoing this request's `id`, arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::creds::CredRequestsResult::from_data`]).
+    pub fn send_cred_requests(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        self.send_creds(|id| CredsRequest::Requests { id }, now_ms)
+    }
+
+    /// `cred_answer`: the owner's answer to the access request
+    /// `request_id`. On an approval the manager commits its write to the
+    /// Station first. Only to a host that advertised `host.creds`. The
+    /// answer, a `cred_answer_result` echoing this request's `id` and
+    /// `request_id`, arrives as a `session` [`Event::Family`] message (read
+    /// it with [`crate::session::creds::CredAnswerResult::from_data`]).
+    pub fn send_cred_answer(
+        &mut self,
+        request_id: &str,
+        answer: CredAnswer,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let request_id = request_id.to_owned();
+        self.send_creds(
+            |id| CredsRequest::Answer {
+                id,
+                request_id,
+                answer,
+            },
+            now_ms,
+        )
+    }
+
+    /// `host_lock`: a signed lock statement for the host
+    /// ([`crate::credentials::host_lock`]; designs/credentials.md "Unlock",
+    /// "Lock by hand, and the off switch"). Only to a host that advertised
+    /// `host.creds`. The answer, a `host_lock_result` echoing this request's
+    /// `id`, arrives as a `session` [`Event::Family`] message (read it with
+    /// [`crate::session::creds::HostLockResult::from_data`]).
+    pub fn send_host_lock(
+        &mut self,
+        lock: &crate::account_key::SignedStatement,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let lock = lock.clone();
+        self.send_creds(|id| CredsRequest::HostLock { id, lock }, now_ms)
+    }
+
+    /// `unlock_begin`: the host opens an unlock of the whole host for a
+    /// person, or returns the one that is open (designs/credentials.md
+    /// "Unlock"). Only to a host that advertised `host.creds`. The answer,
+    /// an `unlock_pending` echoing this request's `id`, arrives as a
+    /// `session` [`Event::Family`] message, as `unlock_get`'s does; no hint
+    /// names its request, so the core matches it with none.
+    pub fn send_unlock_begin(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
+        self.send_creds(|id| CredsRequest::UnlockBegin { id }, now_ms)
+    }
+
+    fn send_creds(
+        &mut self,
+        request: impl FnOnce(String) -> CredsRequest,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        let request = request(new_id());
+        let frame = self.send_creds_message(&request.to_json(), now_ms)?;
+        Ok((request.id().to_owned(), frame))
+    }
+
+    /// A `host.creds` request, however it was built: read as the host reads
+    /// it, sent only to a host that advertised `host.creds` and tracked
+    /// until its answer comes ([`Attached::on_frame`] takes no answer nobody
+    /// asked for). At most 64 wait at once.
+    fn send_creds_message(
+        &mut self,
+        message: &Value,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, ConnectError> {
+        if !crate::session::creds::creds_allowed(&self.welcome.features) {
+            return Err(ConnectError::Request("host feature not available"));
+        }
+        let request =
+            CredsRequest::decode(message.to_string().as_bytes()).map_err(ConnectError::Request)?;
+        if self.id_pending(request.id()) {
+            return Err(ConnectError::Request("duplicate host.creds request id"));
+        }
+        if self.creds.len() >= 64 {
+            return Err(ConnectError::Request("too many host.creds requests"));
+        }
+        let frame = self.seal(message, now_ms)?;
+        self.creds.insert(request.id().to_owned(), request);
+        Ok(frame)
+    }
+
     /// `work_resume`: the decision to resume a task Paused with its turn
     /// over ([`crate::session::items::Request::WorkResume`];
     /// designs/messages-and-tasks.md §9). `request_id` is the decision's
@@ -1720,15 +1828,20 @@ impl Attached {
                 })]);
             }
             Incoming::UnlockPending(pending) => {
-                let hinted = match self.unlock.get(&pending.re) {
-                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => hinted,
+                // An `unlock_get`'s: the request the hint announced, or
+                // nothing: a custodian never shows the owner, or grants,
+                // another (e2e-encryption.md "The fetch and the answer"). An
+                // `unlock_begin`'s: no hint names it.
+                let begun = self.creds.get(&pending.re);
+                let matches = match self.unlock.get(&pending.re) {
+                    Some(UnlockAsked::Get(get, hinted)) if pending.answers(get) => {
+                        pending.matches(hinted)
+                    }
+                    None if begun.is_some_and(|begin| pending.answers_begin(begin)) => true,
                     _ => return Err(ConnectError::Malformed("unbound unlock answer")),
                 };
-                // The request the hint announced, or nothing: a custodian
-                // never shows the owner, or grants, another (e2e-encryption.md
-                // "The fetch and the answer").
-                let matches = pending.matches(hinted);
                 self.unlock.remove(&pending.re);
+                self.creds.remove(&pending.re);
                 if !matches {
                     return Err(ConnectError::Malformed("not the hinted request"));
                 }
@@ -1791,6 +1904,18 @@ impl Attached {
                     request: None,
                 })]);
             }
+            Incoming::CredRequestsResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::CredAnswerResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::HostLockResult(result) => {
+                let data = result.to_json()["data"].clone();
+                return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {
                     self.host_work.remove(re);
@@ -1798,6 +1923,7 @@ impl Attached {
                     self.host_enc_key_new.remove(re);
                     self.unlock.remove(re);
                     self.keys.remove(re);
+                    self.creds.remove(re);
                     self.items.remove(re);
                     if self.host_senders_status.as_ref() == Some(re) {
                         self.host_senders_status = None;
@@ -1847,6 +1973,26 @@ impl Attached {
             Err(_) => return Err(ConnectError::Malformed("not a session-family message")),
         }
         Ok(events)
+    }
+
+    /// The answer `re` to a `host.creds` request that waits for it, and
+    /// `answers` it: handed up as a `session` message.
+    fn creds_answer(
+        &mut self,
+        re: &str,
+        answers: impl FnOnce(&CredsRequest) -> bool,
+        data: Value,
+    ) -> Result<Vec<Event>, ConnectError> {
+        if !self.creds.get(re).is_some_and(answers) {
+            return Err(ConnectError::Malformed("unbound host.creds answer"));
+        }
+        self.creds.remove(re);
+        Ok(vec![Event::Family(FamilyMessage {
+            family: "session".into(),
+            data: Some(data),
+            binding: None,
+            request: None,
+        })])
     }
 
     fn session_message(&mut self, msg: &SessionMessage, now_ms: u64, events: &mut Vec<Event>) {

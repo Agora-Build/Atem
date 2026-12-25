@@ -93,12 +93,12 @@ pub fn may_keys(list: &Membership, principal: &Principal) -> bool {
     crate::session::unlock::may_unlock(list, principal)
 }
 
-fn session(data: Value) -> Value {
+pub(super) fn session(data: Value) -> Value {
     json!({"type": "session", "data": data})
 }
 
 /// `data` has `v` 1, this `op` and exactly `keys` besides.
-fn exact(data: &Map<String, Value>, op: &str, keys: &[&str]) -> Option<()> {
+pub(super) fn exact(data: &Map<String, Value>, op: &str, keys: &[&str]) -> Option<()> {
     (data.len() == keys.len() + 2
         && data.get("v").and_then(Value::as_u64) == Some(1)
         && data.get("op").and_then(Value::as_str) == Some(op)
@@ -106,7 +106,7 @@ fn exact(data: &Map<String, Value>, op: &str, keys: &[&str]) -> Option<()> {
     .then_some(())
 }
 
-fn uuid(data: &Map<String, Value>, k: &'static str) -> Result<String, &'static str> {
+pub(super) fn uuid(data: &Map<String, Value>, k: &'static str) -> Result<String, &'static str> {
     data.get(k)
         .and_then(Value::as_str)
         .filter(|s| is_uuid_v4(s))
@@ -116,7 +116,10 @@ fn uuid(data: &Map<String, Value>, k: &'static str) -> Result<String, &'static s
 
 /// A received session message's `data`, strictly (I-JSON, no duplicate
 /// keys): `{"type":"session","data":{…}}`.
-fn read_data(plain: &[u8], shape: &'static str) -> Result<Map<String, Value>, &'static str> {
+pub(super) fn read_data(
+    plain: &[u8],
+    shape: &'static str,
+) -> Result<Map<String, Value>, &'static str> {
     let root = StrictValue::parse(plain, MAX_PLAINTEXT).map_err(|_| "not strict JSON")?;
     let value = root.value();
     value

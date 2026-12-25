@@ -27,6 +27,8 @@
 //! - [`keys`]: K delivery's ops (`key_get`, `key_info`, `key_put`,
 //!   `key_put_result`; e2e-encryption.md "K rotation v2 (#234)",
 //!   `host.keys`) and who may call them;
+//! - [`creds`]: a host's credentials' ops (`cred_requests`, `cred_answer`,
+//!   `host_lock`, `unlock_begin`; designs/credentials.md, `host.creds`);
 //! - [`items`]: v0.20.0's items (designs/messages-and-tasks.md): kinds,
 //!   statuses, reasons, the status shape and the receipt, addresses, the
 //!   channel target, `work_resume`, `work_done` and the activity list. The
@@ -38,6 +40,7 @@ pub mod alerts;
 pub mod attachments;
 pub mod chat;
 pub mod client;
+pub mod creds;
 pub mod framing;
 pub mod host_senders_status;
 pub mod host_work;

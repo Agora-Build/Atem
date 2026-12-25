@@ -121,12 +121,30 @@ pub struct HostCore {
     pub key_agent: Option<StandInKeys>,
     /// A misbehaving host for client tests: rewrites its `key_info`.
     pub key_info_override: Option<fn(&mut atem_client::session::keys::KeyInfo)>,
+    /// The `host.creds` ops: a stand-in's state (none: the host doesn't serve
+    /// them; a test lists the feature in the welcome too).
+    pub creds: Option<StandInCreds>,
+    /// A misbehaving host for client tests: rewrites the `data` of its answer
+    /// to a `host.creds` request.
+    pub creds_answer_override: Option<fn(&mut Value)>,
     /// v0.20.0's item requests (`work_resume`, `work_done`, `activity_list`;
     /// designs/messages-and-tasks.md §9, §12). The host's side is a later
     /// step, so a test gives the answers itself: from the request's `data`
     /// and the attachment's `attachment_gen` and `channel_id`, the `session`
     /// messages to send, in order. None: refused as any op it doesn't know.
     pub items: Option<fn(&Value, &str, &str) -> Vec<Value>>,
+}
+
+/// The stand-in host's side of the `host.creds` ops: the access requests it
+/// has open, the first answer of each, the counter of the newest lock
+/// statement it applied, and the unlock `unlock_begin` answers with (none:
+/// the host is `unlocked`).
+#[derive(Debug, Clone, Default)]
+pub struct StandInCreds {
+    pub open: Vec<atem_client::credentials::CredRequest>,
+    pub answered: Vec<(String, atem_client::session::creds::CredAnswer)>,
+    pub lock: u64,
+    pub unlock: Option<(String, StandInUnlock)>,
 }
 
 /// The stand-in host's cred agent for K delivery: its book, the keys it
@@ -220,6 +238,8 @@ impl HostCore {
             keys_listed: false,
             key_agent: None,
             key_info_override: None,
+            creds: None,
+            creds_answer_override: None,
             items: None,
         }
     }
@@ -1056,6 +1076,88 @@ impl HostConn {
                         rewrite(&mut result);
                     }
                     return vec![result.to_json().to_string().into_bytes()];
+                }
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin") => {
+                    // A stand-in for the real host (a later step): the
+                    // refusals in the core's order, then its state.
+                    use atem_client::credentials::{RefusalClass, verify_host_lock_for_host};
+                    use atem_client::session::creds::{
+                        CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsError,
+                        CredsRequest, HostLockResult,
+                    };
+                    use atem_client::session::unlock::{UnlockPending, may_unlock};
+                    let refuse = |e: CredsError| vec![e.to_error(Some(&id)).to_bytes()];
+                    let (list, host_id) = (core.log.clone(), core.host_id.clone());
+                    let Some(creds) = core.creds.as_mut() else {
+                        return refuse(CredsError::UnsupportedVersion);
+                    };
+                    let request = match CredsRequest::decode(plain) {
+                        Ok(request) => request,
+                        Err(why) => return refuse(CredsError::InvalidRequest(why.into())),
+                    };
+                    if !may_unlock(&list, &authority.principal) {
+                        return refuse(CredsError::Forbidden);
+                    }
+                    let mut answer = match &request {
+                        CredsRequest::Requests { id } => {
+                            CredRequestsResult::new(id, creds.open.clone())
+                                .unwrap()
+                                .to_json()
+                        }
+                        CredsRequest::Answer {
+                            id,
+                            request_id,
+                            answer,
+                        } => {
+                            let open = creds.open.iter().position(|r| r.request_id == *request_id);
+                            let outcome = match open {
+                                Some(at) => {
+                                    creds.open.remove(at);
+                                    creds.answered.push((request_id.clone(), *answer));
+                                    CredAnswerOutcome::Recorded
+                                }
+                                None => CredAnswerOutcome::Ended,
+                            };
+                            CredAnswerResult::new(id, request_id, outcome)
+                                .unwrap()
+                                .to_json()
+                        }
+                        CredsRequest::HostLock { id, lock } => {
+                            match verify_host_lock_for_host(
+                                &list,
+                                &lock.statement,
+                                &lock.signature,
+                                &host_id,
+                                creds.lock,
+                            ) {
+                                Ok(applied) => creds.lock = applied.counter,
+                                // One it applied, or an older one: the
+                                // answer names the newest.
+                                Err(why) if why.class == RefusalClass::CounterRefused => {}
+                                Err(why) => {
+                                    return refuse(CredsError::InvalidRequest(why.to_string()));
+                                }
+                            }
+                            HostLockResult::new(id, creds.lock).unwrap().to_json()
+                        }
+                        CredsRequest::UnlockBegin { id } => match &creds.unlock {
+                            Some((unlock_id, unlock)) => UnlockPending::new(
+                                id,
+                                unlock_id,
+                                &unlock.request,
+                                &unlock.signature,
+                            )
+                            .unwrap()
+                            .to_json(),
+                            None => {
+                                return refuse(CredsError::StaleTarget("the host is unlocked"));
+                            }
+                        },
+                    };
+                    if let Some(rewrite) = core.creds_answer_override {
+                        rewrite(&mut answer["data"]);
+                    }
+                    return vec![answer.to_string().into_bytes()];
                 }
                 Some(op @ ("key_get" | "key_put")) => {
                     // A stand-in for the real host's carrier (PR B's): the

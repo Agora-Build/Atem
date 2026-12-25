@@ -954,7 +954,7 @@ pub enum Incoming {
     /// `host_enc_key_new`.
     HostEncKey(Box<HostEncKey>),
     /// An `unlock_pending` (H→C), the answer to `unlock_get` (unlock
-    /// custody, feature `host.unlock`).
+    /// custody, feature `host.unlock`) or `unlock_begin` (`host.creds`).
     UnlockPending(Box<crate::session::unlock::UnlockPending>),
     /// An `unlock_result` (H→C), the answer to `unlock_answer`.
     UnlockResult(crate::session::unlock::UnlockResult),
@@ -963,6 +963,13 @@ pub enum Incoming {
     KeyInfo(Box<crate::session::keys::KeyInfo>),
     /// A `key_put_result` (H→C), the answer to `key_put`.
     KeyPutResult(crate::session::keys::KeyPutResult),
+    /// A `cred_requests_result` (H→C), the answer to `cred_requests`
+    /// (feature `host.creds`).
+    CredRequestsResult(Box<crate::session::creds::CredRequestsResult>),
+    /// A `cred_answer_result` (H→C), the answer to `cred_answer`.
+    CredAnswerResult(crate::session::creds::CredAnswerResult),
+    /// A `host_lock_result` (H→C), the answer to `host_lock`.
+    HostLockResult(crate::session::creds::HostLockResult),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1017,6 +1024,15 @@ impl Incoming {
             }
             "key_put_result" => {
                 Incoming::KeyPutResult(crate::session::keys::KeyPutResult::from_data(data)?)
+            }
+            "cred_requests_result" => Incoming::CredRequestsResult(Box::new(
+                crate::session::creds::CredRequestsResult::from_data(data)?,
+            )),
+            "cred_answer_result" => Incoming::CredAnswerResult(
+                crate::session::creds::CredAnswerResult::from_data(data)?,
+            ),
+            "host_lock_result" => {
+                Incoming::HostLockResult(crate::session::creds::HostLockResult::from_data(data)?)
             }
             _ => Incoming::Other,
         })
