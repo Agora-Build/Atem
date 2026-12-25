@@ -476,8 +476,6 @@ struct Conn {
     rx: mpsc::Receiver<Result<BrokerMsg, String>>,
     /// Output was skipped: send a fresh `screen` once the broker caught up.
     resync: bool,
-    /// The agent's exit was queued on this connection.
-    exit_sent: bool,
 }
 
 impl Conn {
@@ -518,7 +516,6 @@ impl Conn {
             pending,
             rx,
             resync: false,
-            exit_sent: false,
         }
     }
 
@@ -1103,9 +1100,6 @@ impl Worker {
         }
         if let Some(status) = self.exited.clone() {
             self.send(&WorkerMsg::Exited { status });
-            if let Some(conn) = &mut self.conn {
-                conn.exit_sent = true;
-            }
         }
     }
 
@@ -1150,10 +1144,7 @@ impl Worker {
                             if let Some(cred) = self.cred.as_mut() {
                                 cred.refreshes.disconnected();
                             }
-                            let heard = self.conn.take().is_some_and(|c| c.exit_sent);
-                            if heard {
-                                return true;
-                            }
+                            self.conn = None;
                         }
                     }
                 }
@@ -1210,7 +1201,8 @@ impl Worker {
                     if let Some(cred) = self.cred.as_mut() {
                         cred.refreshes.disconnected();
                     }
-                    return self.conn.take().is_some_and(|c| c.exit_sent);
+                    self.conn = None;
+                    return false;
                 }
             }
         }
@@ -1373,10 +1365,7 @@ impl Worker {
         if let Err(error) = write_record(&self.options.state, &self.record) {
             eprintln!("atem worker: could not record the exit: {error}");
         }
-        if let Some(conn) = &mut self.conn {
-            conn.send(&WorkerMsg::Exited { status });
-            conn.exit_sent = true;
-        }
+        self.send(&WorkerMsg::Exited { status });
     }
 
     /// Handles one broker message; true when the worker should end now.
@@ -1515,8 +1504,9 @@ impl Worker {
             }
             BrokerMsg::Stop => {
                 if self.exited.is_some() {
-                    // The broker heard the exit and releases the worker.
-                    return self.conn.as_ref().is_some_and(|c| c.exit_sent);
+                    // The broker heard the exit and releases the worker. One
+                    // that closed without this didn't: the next one hears it.
+                    return true;
                 }
                 let _ = self.handle.stop();
             }

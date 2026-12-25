@@ -426,6 +426,38 @@ async fn an_exit_nobody_heard_stays_in_the_record() {
     assert!(record.exited.is_some());
 }
 
+/// A broker that closed after the exit was sent to it, and before it released
+/// the worker, didn't hear it: the next broker does.
+#[tokio::test]
+async fn an_exit_sent_to_a_closing_broker_is_told_to_the_next() {
+    let (running, mut handle) = start().await;
+    until(&mut handle, has_output("ready")).await;
+    let agent = handle.info.agent_pid.unwrap();
+    unsafe { libc::kill(agent as libc::pid_t, libc::SIGKILL) };
+    tokio::time::timeout(WAIT, async {
+        while running.record().exited.is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the exit is recorded");
+    drop(handle);
+    let mut adopted = adopt(&running.state()).await;
+    assert_eq!(adopted.len(), 1, "the worker and its record stay");
+    let Adoption::Adopted(mut next, _) = adopted.remove(0) else {
+        panic!("not adopted")
+    };
+    until(&mut next, |m| matches!(m, WorkerMsg::Exited { .. })).await;
+    next.stop().unwrap();
+    let record = record_path(&running.state(), &running.spec.session_id);
+    tokio::time::timeout(WAIT, running.served)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!record.exists(), "a heard exit removes the record");
+}
+
 /// A record of a worker that is gone (a reaped child's pid).
 fn gone_record(state: &Path) -> WorkerRecord {
     let mut child = std::process::Command::new("true").spawn().unwrap();
