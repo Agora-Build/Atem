@@ -4,9 +4,10 @@
 //! [`Holder`] or to the runtime's unlock; the Station's newest lock
 //! statement asked for when Atem's link to it came up, and again until it
 //! answered (after the pause of the other reads there); the projects the
-//! host left; the holder's turn; and what that changed: the unlocks that
-//! end, the key proxies that drop what they hold, the state the r9 host
-//! gives its native members.
+//! host left, and what it stores and may not hold any more
+//! (`memory::may_hold`); the holder's turn; and what that changed: the
+//! unlocks that end, the key proxies that drop what they hold, the state the
+//! r9 host gives its native members.
 use super::*;
 use crate::runtime::cred_launch;
 use crate::runtime::custody::carrier::pending_bytes;
@@ -70,6 +71,10 @@ pub struct Locks {
     /// This host's projects at the head they were last read at; none since
     /// the runtime started.
     projects: Option<(Head, BTreeSet<String>)>,
+    /// The head changed since the stored memory and skills were last
+    /// compared with the list (`memory::may_hold`).
+    compare: bool,
+    paths: Option<crate::paths::CredPaths>,
     /// `unlock_begin`s waiting for the unlock's request: the attachment and
     /// the `id` of each.
     begins: Vec<(String, String)>,
@@ -86,7 +91,7 @@ impl Locks {
         paths: Option<crate::paths::CredPaths>,
     ) -> Locks {
         Locks {
-            holder: Holder::new(agent, paths, host_now().wall_ms),
+            holder: Holder::new(agent, paths.clone(), host_now().wall_ms),
             station,
             link: None,
             ask: None,
@@ -94,6 +99,8 @@ impl Locks {
             asking: None,
             refused: false,
             projects: None,
+            compare: false,
+            paths,
             begins: Vec::new(),
             wanted: false,
             heeded: Vec::new(),
@@ -113,6 +120,7 @@ impl Locks {
             .into_iter()
             .map(|project| project.id.clone())
             .collect();
+        self.compare = true;
         let before = self.projects.replace((head, now.clone()));
         before.map(|(_, before)| !before.is_subset(&now))
     }
@@ -179,6 +187,20 @@ impl HostBridge {
         let left = self.locks.left_project(list, &host_id);
         if left != Some(false) {
             self.locks.holder.left_project();
+        }
+        // While a pairing waits for the account's recovery the list doesn't
+        // say what this host may hold: compared once it does.
+        if !waits
+            && std::mem::take(&mut self.locks.compare)
+            && let Some(paths) = self.locks.paths.clone()
+        {
+            std::thread::spawn(move || {
+                if let Err(error) = crate::memory::may_hold::settle(&paths) {
+                    eprintln!(
+                        "atem runtime: memory: what this host may not hold stays until the next start: {error:#}"
+                    );
+                }
+            });
         }
 
         let link = self.station.as_ref().and_then(|station| {

@@ -13,6 +13,7 @@ pub mod api;
 pub mod sync;
 pub mod cmd;
 pub mod place;
+pub mod may_hold;
 pub mod crypto;
 pub mod encoding;
 pub mod statements;

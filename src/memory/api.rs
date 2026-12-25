@@ -490,11 +490,20 @@ impl KnowledgeClient {
     /// The one gate for relay data (`crypto::require_verified`) for this
     /// client's profile: an unverified device syncs nothing.
     pub fn require_verified(&self) -> anyhow::Result<()> {
-        let paths = match &self.encryption_with {
+        crate::memory::crypto::require_verified(&self.paths(), &self.astation_id).map(|_| ())
+    }
+
+    /// The cred directory of this client's profile.
+    fn paths(&self) -> crate::paths::CredPaths {
+        match &self.encryption_with {
             Some((paths, _)) => paths.clone(),
             None => crate::paths::CredPaths::default_paths(),
-        };
-        crate::memory::crypto::require_verified(&paths, &self.astation_id).map(|_| ())
+        }
+    }
+
+    /// Where this client's profile keeps its device list.
+    pub fn pairing(&self) -> crate::paths::PairingPaths {
+        crate::paths::ProfilePaths::in_dir(self.paths().profile_dir()).pairing
     }
 
     /// This client for one sync, which seals for one data account: once it

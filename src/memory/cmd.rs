@@ -42,7 +42,7 @@ fn render_skill_history(versions: &[crate::memory::api::SkillVersionInfo]) -> Ve
 }
 
 pub fn store_path() -> PathBuf {
-    crate::config::AtemConfig::config_dir().join("knowledge.db")
+    crate::paths::ProfilePaths::default_paths().knowledge
 }
 
 fn findings_message(findings: &[SecretFinding]) -> String {

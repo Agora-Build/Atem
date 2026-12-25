@@ -666,10 +666,10 @@ fn gather_report(
 
 /// `Memory:`: Atem Memory's local store, read only (`cmd::status_lines`).
 fn memory_lines(src: &Sources) -> Vec<Line> {
-    let Some(dir) = src.paths.config.parent().filter(|_| profile_paired(src)) else {
+    if !profile_paired(src) {
         return Vec::new();
-    };
-    crate::memory::cmd::status_lines(&dir.join("knowledge.db"))
+    }
+    crate::memory::cmd::status_lines(&src.paths.knowledge)
         .into_iter()
         .map(Line::new)
         .collect()

@@ -18,6 +18,7 @@ use crate::profile::Sources;
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::project_documents::kept_documents;
 use crate::runtime::session_project::{Caller, Projects};
+use crate::session_protocol::membership::{committed_head, host_projects};
 
 /// `--scope project` on a host in no project.
 pub const NO_PROJECT: &str =
@@ -44,7 +45,7 @@ impl Here {
         #[cfg(not(test))]
         let home = dirs::home_dir().ok_or_else(|| anyhow!("cannot find the home directory"))?;
         let atem_id = crate::identity::atem_id(&crate::auth::get_hostname());
-        let list = match crate::session_protocol::membership::committed_head(&src.paths.pairing) {
+        let list = match committed_head(&src.paths.pairing) {
             Ok((list, _)) => Some(list),
             Err(refused) if refused.state == "not_pinned" => None,
             Err(refused) => bail!(refused.text),
@@ -59,10 +60,9 @@ impl Here {
                 home,
                 repo: detect_repo(cwd),
                 projects: list
-                    .iter()
-                    .flat_map(|list| list.host_projects(&atem_id))
-                    .map(|p| (p.id.clone(), p.address.clone()))
-                    .collect(),
+                    .as_ref()
+                    .map(|list| host_projects(list, &atem_id))
+                    .unwrap_or_default(),
                 applied: Vec::new(),
                 atem_id,
                 allow_tracked,

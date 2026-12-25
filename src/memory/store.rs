@@ -273,6 +273,29 @@ impl Store {
         })
     }
 
+    /// Deletes every row of a project outside `stay`, with its unsent
+    /// changes: those in its scope, and those that name one of its facts by
+    /// id. In the caller's transaction (`may_hold::compare`).
+    pub fn leave_projects<'a>(&self, stay: impl Iterator<Item = &'a String>) -> Result<()> {
+        let stay = serde_json::to_string(&stay.collect::<Vec<_>>())?;
+        let left = "scope = 'project' AND scope_id NOT IN (SELECT value FROM json_each(?1))";
+        let of = |field: &str| {
+            let places = ["$", "$.memory", "$.skill"].map(|at| format!("json_extract(payload, '{at}.{field}')"));
+            format!("COALESCE({}) AS {field}", places.join(", "))
+        };
+        let ops = format!("SELECT n, {}, {} FROM pending_ops", of("scope"), of("scope_id"));
+        for delete in [
+            format!("DELETE FROM pending_ops WHERE n IN (SELECT n FROM ({ops}) WHERE {left})"),
+            format!("DELETE FROM pending_ops WHERE json_extract(payload, '$.id') IN (SELECT id FROM memories WHERE {left})"),
+            format!("DELETE FROM memories WHERE {left}"),
+            format!("DELETE FROM skills WHERE {left}"),
+            format!("DELETE FROM held_skills WHERE {left}"),
+        ] {
+            self.conn.execute(&delete, params![stay])?;
+        }
+        Ok(())
+    }
+
     /// Run `f` in one IMMEDIATE transaction on this store: everything it
     /// writes commits together, or (on an error) not at all. Not nestable.
     pub fn in_transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {

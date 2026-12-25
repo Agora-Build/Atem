@@ -742,7 +742,12 @@ atem status                         # its Memory: lines: pending ops, last sync,
    "Last sync" is recorded only when push and pull both finish with no
    network or HTTP error. Pulled invalidations set `invalid_at` and
    `superseded_by` locally (a local invalidation not yet on the relay is
-   kept); the search index follows through triggers. A row in another
+   kept); the search index follows through triggers. The pull begins by
+   deleting what this host may not hold any more
+   ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "When things
+   change"), and so does each page's transaction. When this host's projects
+   changed since the pull began, or its cursor went back, the page isn't
+   stored, and the next sync goes on. A row in another
    host's scope, or of a project this host isn't in, is dropped. A row of a
    repo this machine can't name is kept unnamed (see "Repos not known here
    yet"); it never stops the pull, and neither does a skill version

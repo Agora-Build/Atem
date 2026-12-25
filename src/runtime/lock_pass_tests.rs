@@ -2,6 +2,7 @@
 // with the cred agent of `custody/bridge_tests.rs`: included after it. The
 // requests of `host.creds` end to end are `tests/custody_unlock_binary.rs`'s.
 
+use crate::memory::may_hold::test_store::{names, open, put};
 use crate::runtime::host_bridge::host_work_bridge::lock_pass::{LockSource, Locks};
 use atem_client::account_key::SignedStatement;
 use atem_client::session::creds::{CredCause, CredState, LockState};
@@ -64,6 +65,21 @@ fn open_agent(
 
 fn cred(rig: &LocalRig) -> CredState {
     rig.bridge.locks.holder.cred(&|_| false)
+}
+
+/// The store of the profile `root` has, with rows and unsent changes of
+/// each project in `projects`, of this host (`own`) and of the account
+/// (`global`).
+fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
+    use crate::memory::model::Scope;
+    use crate::session_protocol::membership::r9log::project_id;
+    let store = open(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+    for project in projects {
+        put(&store, &Scope::Project(project_id(project)), project);
+    }
+    put(&store, &Scope::Host("host".into()), "own");
+    put(&store, &Scope::Global, "global");
+    store
 }
 
 /// Passes until the lock state is `state`, begun by `cause`.
@@ -166,7 +182,8 @@ fn a_station_that_does_not_answer_is_asked_for_the_statement_again() {
 
 /// A host that was removed, and is paired again while the account's recovery
 /// is pending, isn't removed: the committed list still ends in the earlier
-/// removal, and its new `add_host` is held behind the recovery.
+/// removal, and its new `add_host` is held behind the recovery. What it
+/// stores stays too.
 #[test]
 fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
@@ -207,9 +224,11 @@ fn a_host_paired_again_during_a_recovery_keeps_its_new_keys() {
         let status = rig.bridge.device_list_status().expect("a pinned list");
         assert_eq!(status.state, "waiting");
 
+        let store = stored(root, &["app"]);
         let (agent, _) = open_agent(&mut rig, root);
         pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
         assert!(agent.status().unwrap().unlocked);
+        assert_eq!(names(&store), ["app", "global", "own"]);
         let profile = root.join("profile");
         for kept in [
             "cred/device_keys.sealed",
@@ -287,6 +306,39 @@ fn a_host_that_leaves_a_project_is_told_once() {
         assert_eq!(locks.left_project(&log.log, "host"), Some(false));
         log.remove_project("web");
         assert_eq!(locks.left_project(&log.log, "host"), Some(true));
+    });
+}
+
+/// The runtime deletes what the host stores of a project when it commits the
+/// entry that takes the host out of it, and at its first look, as it may
+/// have stopped in between; never because Station refuses the host.
+#[test]
+fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
+    use crate::app::retry::Failure;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut log = TestLog::genesis("acct", &secret("delegated astation"));
+        log.add_host("host", 1, &secret("delegated host"));
+        log.set_project("app", &["host"], false);
+        log.set_project("web", &["host"], false);
+        rig.pin(&root.join("profile"), &log, "delegated host");
+        let store = stored(root, &["app", "web", "left"]);
+        let _agent = open_agent(&mut rig, root);
+        pass_until(&mut rig, "the first look", |_| {
+            names(&store) == ["app", "global", "own", "web"]
+        });
+
+        let known = log.entries.len();
+        log.set_project("app", &[], false);
+        rig.app.connect_retry.failed(Failure::UnknownHost);
+        pass_until_state(&mut rig, LockState::Locked, CredCause::Removed);
+        assert_eq!(names(&store), ["app", "global", "own", "web"], "refused");
+
+        let pages = log.entries[known..].iter();
+        rig.app.removal = pages.map(|e| vec![e.object().clone()]).collect();
+        pass_until(&mut rig, "the entry", |_| {
+            names(&store) == ["global", "own", "web"]
+        });
     });
 }
 

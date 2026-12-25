@@ -10,6 +10,7 @@ use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, Mo
 use crate::memory::crypto::{total, Planner, WireRow};
 use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
+use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::secrets::{find_secrets, skill_file_problems};
@@ -823,6 +824,9 @@ pub fn cursor_advances(page_max: i64, since: i64, page_len: usize) -> bool {
     page_len < PULL_LIMIT as usize || page_max > since
 }
 
+/// A pull stopped at a page (`pull_pages`): the device list changed this
+/// host's projects, or its store was emptied.
+const PROJECTS_CHANGED_NOTE: &str = "this host's projects changed during the sync; the next sync goes on with the rest";
 const STUCK_CURSOR_NOTE: &str = "relay returned a page that doesn't advance the cursor; stopping pull";
 
 /// Returns the highest seq seen (the next cursor).
@@ -1485,16 +1489,26 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 /// starts them over (`Store::cursors_for_kids`); a context that can't be
 /// read leaves them, and the pull's own reads report why.
 ///
-/// A `project` row of a project this host isn't in, or another host's `host`
-/// row, is dropped unopened (`Ctx::sent`).
+/// It begins with what this host may not hold any more
+/// (`may_hold::compare`), and so does each page. A `project` row of a project
+/// this host isn't in then, or another host's `host` row, is dropped
+/// unopened (`Ctx::sent`).
 async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
-    let ctx = Arc::new(ctx.clone());
+    let pairing = client.pairing();
+    let compare = |store: &Store| Ok(may_hold::compare(store, &pairing)?.map(|host| host.projects()));
+    let projects: Option<BTreeMap<String, String>> = store.in_transaction(|| compare(store))?;
+    let still = |store: &Store| -> Result<bool> { Ok(compare(store)? == projects) };
+    let mut ctx = ctx.clone();
+    if let Some(projects) = &projects {
+        ctx.projects = projects.clone();
+    }
+    let ctx = Arc::new(ctx);
     if let Ok(context) = client.context().await {
         store.cursors_for_kids(client.account(), context.listed_kids())?;
     }
     let memories = {
         let (fetching, opening, ctx) = (client.clone(), client.clone(), ctx.clone());
-        pull_pages(store, out, &memory_cursor_key(client.account()),
+        pull_pages(store, out, &memory_cursor_key(client.account()), &still,
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_memories(since).await }
@@ -1508,7 +1522,7 @@ async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
     };
     if memories {
         let (fetching, opening, pulling) = (client.clone(), client.clone(), ctx.clone());
-        pull_pages(store, out, &skill_cursor_key(client.account()),
+        pull_pages(store, out, &skill_cursor_key(client.account()), &still,
             move |since| {
                 let client = fetching.clone();
                 async move { client.fetch_skills(since).await }
@@ -1635,13 +1649,16 @@ impl<R: Send + 'static> PagesInFlight<R> {
 /// one before it committed, from the committed cursor, and a page that
 /// fails to open or apply discards the page after it unapplied (the next
 /// sync starts from the committed cursor). `Ok(false)`: a request failed
-/// (noted); stop pulling.
+/// (noted); stop pulling. So does a page once `still` says that this host's
+/// projects aren't those the pull began with, or its cursor went back (it
+/// was started over): nothing of it is stored.
 /// `apply` applies a page's rows in its transaction and returns the highest
 /// seq (the next cursor) and the notes to give once it committed.
 async fn pull_pages<Raw, R, F, FF, O, OF, A>(
     store: &Store,
     out: &mut SyncOutcome,
     key: &str,
+    still: &impl Fn(&Store) -> Result<bool>,
     fetch: F,
     open: O,
     apply: A,
@@ -1689,12 +1706,20 @@ where
         // The cursor passes a row the opening dropped (one the relay served
         // in plain text: a verified host never reads it), so it never stops
         // the pull.
-        let (max, notes) = store.in_transaction(|| {
+        let applied = store.in_transaction(|| {
+            if !still(store)? || store.get_state(key)? < since {
+                return Ok(None);
+            }
             let (max, notes) = apply(store, &opened)?;
             let max = max.max(raw_max);
             store.set_state(key, max.max(since))?;
-            Ok((max, notes))
+            Ok(Some((max, notes)))
         })?;
+        let Some((max, notes)) = applied else {
+            out.relay_error = true;
+            out.note(PROJECTS_CHANGED_NOTE.into());
+            return Ok(false);
+        };
         // Only once the page committed.
         for note in notes {
             out.note(note);

@@ -89,6 +89,7 @@ use atem_client::membership::{
     Membership, RECOVERY_WAIT_MS, RecoveryState, Stop, UnknownAction,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use store::{DlFile, Store, WriteError};
 
@@ -616,13 +617,19 @@ pub fn host_removed_at(m: &Membership, host_id: &str) -> Option<HostRemoved> {
     if m.host(host_id).is_some() {
         return None;
     }
-    let seq = (1..=m.head().seq).rev().find(|seq| {
+    let seq = last_removal(m, host_id);
+    Some(HostRemoved { seq })
+}
+
+/// The `seq` of the latest `remove_host` in `m` naming `host_id`; the host
+/// may have been added again since.
+pub fn last_removal(m: &Membership, host_id: &str) -> Option<u64> {
+    (1..=m.head().seq).rev().find(|seq| {
         matches!(
             m.entry(*seq).map(|e| &e.action),
             Some(Action::RemoveHost { host_id: removed }) if removed == host_id
         )
-    });
-    Some(HostRemoved { seq })
+    })
 }
 
 /// The `Device list:` text of a removed host ([`host_removed_at`]): the
@@ -3452,6 +3459,56 @@ pub fn committed_list(pairing: &PairingPaths) -> Result<Membership, ListRefused>
 pub fn committed_head(
     pairing: &PairingPaths,
 ) -> Result<(Membership, Option<ListRefused>), ListRefused> {
+    let (m, unreconciled, _) = read_committed(pairing)?;
+    Ok((m, unreconciled))
+}
+
+/// This host at its committed device list, for a reader outside the runtime
+/// that deletes by it (`memory::may_hold`).
+pub struct CommittedHost {
+    pub list: Membership,
+    pub host_id: String,
+    /// Whether `list` says what this host may hold: not while a pairing
+    /// waits for the account's recovery, as in [`MembershipHost::removed`].
+    pub settled: bool,
+}
+
+impl CommittedHost {
+    /// The projects this host is in: address by id.
+    pub fn projects(&self) -> BTreeMap<String, String> {
+        host_projects(&self.list, &self.host_id)
+    }
+}
+
+/// The projects `list` has the host `host_id` in: address by id.
+pub fn host_projects(list: &Membership, host_id: &str) -> BTreeMap<String, String> {
+    let projects = list.host_projects(host_id).into_iter();
+    projects
+        .map(|project| (project.id.clone(), project.address.clone()))
+        .collect()
+}
+
+/// [`committed_head`]'s files with what they say of this host, in one read
+/// of `membership.json`. Refused as it is.
+pub fn committed_host(pairing: &PairingPaths) -> Result<CommittedHost, ListRefused> {
+    let (list, _, value) = read_committed(pairing)?;
+    let host_id = value["host"]["host_id"].as_str().unwrap_or_default();
+    let waits = match parse_held(&value) {
+        Some(held) => recovery_wait_of(&list, held.as_ref(), &host_now()).is_some(),
+        None => true,
+    };
+    Ok(CommittedHost {
+        host_id: host_id.into(),
+        settled: !waits && !host_id.is_empty(),
+        list,
+    })
+}
+
+/// The committed list, why it isn't reconciled, and `membership.json` as it
+/// was read.
+fn read_committed(
+    pairing: &PairingPaths,
+) -> Result<(Membership, Option<ListRefused>, Value), ListRefused> {
     const REPAIR: &str = "re-pair this host: atem unpair, then atem pair";
     if !store::present(&pairing.membership) {
         return Err(ListRefused {
@@ -3488,16 +3545,16 @@ pub fn committed_head(
             state: "frozen",
             text: format!("the device list is frozen (conflicting signed history); {REPAIR}"),
         };
-        return Ok((m, Some(frozen)));
+        return Ok((m, Some(frozen), value));
     }
     if fault_recorded(&Store::new(pairing, &journal_of(pairing))) {
         let held = ListRefused {
             state: "held",
             text: "the device list is held (a device-list write fault is recorded); a managing device reconciles it when it connects".into(),
         };
-        return Ok((m, Some(held)));
+        return Ok((m, Some(held), value));
     }
-    Ok((m, None))
+    Ok((m, None, value))
 }
 
 /// The latest wall time a pinned device list vouches for (§R9.6): its

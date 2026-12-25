@@ -10,10 +10,14 @@ use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
 use crate::memory::crypto::{
     CRYPT_BATCH_BYTES, CRYPT_BATCH_OPS, EncryptionContext, EncryptionMode,
 };
-use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice, unlock_with};
+use crate::memory::fake_astation::{
+    ASTATION_ID, DEVICE_ID, UnlockedDevice, commit_list, manager_log, unlock_with,
+};
 use crate::memory::row_ops::{CryptOp, VaultField};
 use crate::memory::skill_wire::WireSkill;
 use crate::memory::test_rows::{repo_hash, seal_memory, seal_skill};
+use crate::paths::CredPaths;
+use crate::session_protocol::membership::r9log::{TestLog, project_id};
 use atem_client::rows::scope::RowScope;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -4435,4 +4439,140 @@ fn a_time_ahead_of_the_clock_is_stale() {
     store.set_state("t", now + 7200).unwrap();
     assert!(!super::within(&store, "t", 3600));
     assert!(!super::within(&store, "missing", 3600));
+}
+
+// ─────────────── the device list changes what this host is sent ───────────────
+
+/// Changes the committed list of the profile `paths` is in, as a manager does.
+fn commit(
+    paths: &CredPaths,
+    astation: &crate::memory::statements::FakeAstation,
+    change: impl FnOnce(&mut TestLog),
+) {
+    let mut log = manager_log(paths, astation);
+    change(&mut log);
+    commit_list(paths, &log.log, DEVICE_ID);
+}
+
+/// `n` facts of the project `label`, from another device, on the relay.
+fn seed_project(relay: &Mutex<KeepingRelay>, device: &UnlockedDevice, label: &str, n: usize) {
+    let facts = (0..n).map(|i| {
+        let mut m = valid(&format!("mem_{label}{i:04}"), &format!("{label}: fact {i}"));
+        m.scope = Scope::Project(project_id(label));
+        m
+    });
+    let sealed = context(device).seal_memories(facts.collect()).unwrap();
+    let mut r = relay.lock().unwrap();
+    for m in sealed {
+        r.put(m);
+    }
+}
+
+fn of_project(s: &Store, label: &str) -> usize {
+    let scope = Scope::Project(project_id(label));
+    let rows = s.history_memories().unwrap();
+    rows.iter().filter(|m| m.scope == scope).count()
+}
+
+/// A host taken out of a project while it pulls stores nothing more of it,
+/// and what the pull stored before goes: each page begins with the
+/// comparison. The pull stops there, and the next sync goes on, the
+/// project's rows dropped.
+#[tokio::test]
+async fn a_project_left_during_a_pull_is_stored_no_further() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    commit(&paths, &astation, |log| {
+        log.set_project("app", &[DEVICE_ID], false);
+    });
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_project(&relay, &device, "app", 300);
+    let answer = keeping_relay(relay.clone());
+    let left = AtomicBool::new(false);
+    let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+        let page_two = m == "GET" && p.starts_with("/api/memory?") && since(p) == 200;
+        if page_two && !left.swap(true, Ordering::SeqCst) {
+            commit(&paths, &astation, |log| {
+                log.set_project("app", &[], false);
+            });
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert_eq!(of_project(&s, "app"), 0);
+    assert!(out.relay_error, "not a whole sync: {:?}", out.notes);
+    assert_eq!(out.notes, [PROJECTS_CHANGED_NOTE]);
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+    assert_eq!(of_project(&s, "app"), 0);
+    assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+}
+
+/// A pull begins with the comparison, whatever it is then sent: what the
+/// runtime hasn't deleted yet goes.
+#[tokio::test]
+async fn a_pull_begins_by_deleting_what_this_host_may_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (base, _log) = stub_relay(keeping_relay(a_relay())).await;
+    let s = Store::open_in_memory().unwrap();
+    let mut m = valid("mem_app", "of a project this host isn't in");
+    m.scope = Scope::Project(project_id("app"));
+    s.upsert_memory(&m).unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert_eq!(of_project(&s, "app"), 0);
+}
+
+/// A cursor another process started over while a pull is under way is never
+/// moved past what is to be pulled again.
+#[tokio::test]
+async fn a_cursor_started_over_during_a_pull_isnt_moved_past() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_sealed(&relay, &device, 600);
+    let key = memory_cursor_key(ASTATION_ID);
+    let db = dir.path().join("knowledge.db");
+    let s = Store::open(&db).unwrap();
+    let (answer, started_over) = (keeping_relay(relay.clone()), key.clone());
+    let once = AtomicBool::new(false);
+    // Page 3 is asked for once page 1 committed.
+    let (base, log) = stub_relay(Box::new(move |m, p, body| {
+        let page_three = m == "GET" && p.starts_with("/api/memory?") && since(p) == 400;
+        if page_three && !once.swap(true, Ordering::SeqCst) {
+            let other = Store::open(&db).unwrap();
+            other.set_state(&started_over, 0).unwrap();
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    // It stops, or saw the new cursor in time and began again itself.
+    let begun = memory_gets(&log)
+        .iter()
+        .filter(|since| **since == 0)
+        .count();
+    let cursor = s.get_state(&key).unwrap();
+    assert!(
+        (out.relay_error && begun == 1 && cursor == 0) || (begun == 2 && cursor == 600),
+        "{cursor} after {begun}: {:?}",
+        out.notes
+    );
 }
