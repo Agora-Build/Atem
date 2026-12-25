@@ -594,10 +594,14 @@ fn ws_a_launch_has_its_workspaces_project() {
         idle(&mut rig, 1).await;
         assert_eq!(rig.bridge.host.session_project(sid), Some(a.as_str()));
         assert_eq!(rig.bridge.credential_place(sid), Ok(place(&a)));
-        // A project whose repos aren't here may hold its repo too: where to
-        // look can't be told.
+        // A project whose repos aren't here changes nothing while one holds
+        // its repo; with none, where to look can't be told.
         let unread = Some(atem_client::encoding::Hash32::of(b"unread"));
         log.set_project_repos("proj-c", &["host"], false, unread);
+        ws_carry(&mut rig, &log);
+        idle(&mut rig, 1).await;
+        assert_eq!(rig.bridge.credential_place(sid), Ok(place(&a)));
+        ws_project(&rig, &mut log, "proj-a", &[one]);
         ws_carry(&mut rig, &log);
         idle(&mut rig, 1).await;
         let refused = rig.bridge.credential_place(sid).unwrap_err();

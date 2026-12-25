@@ -708,11 +708,9 @@ pub enum RuntimeMsg {
     },
     /// The answer to `caller`: its session with the repo key of its
     /// workspace, when this host is in a live project that holds it, and the
-    /// id of its project; none for a caller in no session.
-    Caller {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        place: Option<crate::creds::place::Place>,
-    },
+    /// id of its project, or `untold`, why those two can't be told yet;
+    /// nothing for a caller in no session.
+    Caller(crate::creds::place::Caller),
     /// The answer to `status`.
     Status {
         status: RuntimeStatus,
@@ -1051,14 +1049,19 @@ mod tests {
             },
             RuntimeMsg::Session { session: summary() },
             RuntimeMsg::Astation { connected: false },
-            RuntimeMsg::Caller { place: None },
-            RuntimeMsg::Caller {
-                place: Some(crate::creds::place::Place {
-                    session: Some("ses-abcdefghijkl".into()),
+            RuntimeMsg::Caller(Default::default()),
+            RuntimeMsg::Caller(crate::creds::place::Caller::in_session(
+                "ses-abcdefghijkl",
+                Ok(crate::creds::place::Place {
+                    session: None,
                     repo: Some("github.com/agora-build/atem".into()),
                     project: None,
                 }),
-            },
+            )),
+            RuntimeMsg::Caller(crate::creds::place::Caller::in_session(
+                "ses-abcdefghijkl",
+                Err("why".into()),
+            )),
             RuntimeMsg::Notice { text: "n".into() },
             RuntimeMsg::Print {
                 request_id: "r".into(),

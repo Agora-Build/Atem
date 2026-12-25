@@ -1887,14 +1887,14 @@ impl Server {
                 let Ok(caller) = self.session_or_owner(id, "caller") else {
                     return;
                 };
-                let place = caller.map(|sid| match &self.bridge {
-                    Some(bridge) => bridge.credential_place(sid.as_str()),
-                    None => Err("this host's session host isn't running".to_string()),
+                let caller = caller.map(|sid| {
+                    let place = match &self.bridge {
+                        Some(bridge) => bridge.credential_place(sid.as_str()),
+                        None => Err("this host's session host isn't running".to_string()),
+                    };
+                    crate::creds::place::Caller::in_session(sid.as_str(), place)
                 });
-                match place.transpose() {
-                    Ok(place) => self.send(id, &RuntimeMsg::Caller { place }),
-                    Err(why) => self.error(id, why, "caller"),
-                }
+                self.send(id, &RuntimeMsg::Caller(caller.unwrap_or_default()));
             }
             ClientMsg::Status => {
                 let status = self.status();

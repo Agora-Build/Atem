@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use atem_client::membership::Membership;
 use atem_client::membership::projects::Project;
+use atem_client::repo::is_repo_key;
 use atem_client::session_project::{
     ProjectRepos, launch_project, matching_projects, session_project,
 };
@@ -41,26 +42,28 @@ impl<'a> Projects<'a> {
         session_project(&self.matching(repo_key), named).map(|project| project.id.clone())
     }
 
-    /// Whether a session there may belong to a project `in_scope` once a
-    /// document this host lacks is read: a live project of this host whose
-    /// entry names a document that isn't held, which would be the session's
-    /// if it had `repo_key` (nothing matches now, or the launch named it).
-    /// Its project can't be told yet, so work it decides waits
-    /// (designs/projects.md §4) and isn't out of scope.
+    /// A project `in_scope` a session there may belong to once a document
+    /// this host lacks is read: a live project of this host whose entry
+    /// names a document that isn't held, which would be the session's if it
+    /// had `repo_key` (nothing matches now, or the launch named it). Its
+    /// project can't be told yet, so work it decides waits
+    /// (designs/projects.md §4) and isn't out of scope, and a credential
+    /// lookup is refused ([`Projects::place`]). None for what no document
+    /// holds: no repo key, or a folder's.
     pub fn untold(
         &self,
         repo_key: &str,
         named: Option<&str>,
         in_scope: impl Fn(&str) -> bool,
-    ) -> bool {
-        if repo_key.is_empty() {
-            return false;
+    ) -> Option<&'a Project> {
+        if !is_repo_key(repo_key) {
+            return None;
         }
         let matched = !self.matching(repo_key).is_empty();
         self.list
             .into_iter()
             .flat_map(|list| list.host_projects(self.host_id))
-            .any(|project| {
+            .find(|project| {
                 project.repos_hash.is_some()
                     && self.repos.of(project).is_none()
                     && (!matched || named == Some(project.id.as_str()))
@@ -70,27 +73,15 @@ impl<'a> Projects<'a> {
 
     /// Where a credential is looked up from there (designs/credentials.md
     /// "Lookup"): the repo, when a live project of this host holds it, and
-    /// the project. Refused while a live project of this host names a
-    /// document that isn't held and that could change either: a lookup
-    /// never uses a scope that may not be the session's.
+    /// the project. Refused while the project is [`Projects::untold`].
     pub fn place(&self, repo_key: &str, named: Option<&str>) -> Result<Place, String> {
-        if !atem_client::repo::is_repo_key(repo_key) {
-            return Ok(Place::default());
-        }
-        let matches = self.matching(repo_key);
-        let named_here = matches.iter().any(|p| Some(p.id.as_str()) == named);
-        let unread = self
-            .list
-            .into_iter()
-            .flat_map(|list| list.host_projects(self.host_id))
-            .filter(|p| p.repos_hash.is_some() && self.repos.of(p).is_none())
-            .find(|p| matches.len() < 2 || named == Some(p.id.as_str()));
-        if !named_here && let Some(project) = unread {
+        if let Some(project) = self.untold(repo_key, named, |_| true) {
             return Err(format!(
                 "the repos of project {} aren't read on this host yet, so the project here can't be told; `atem status` says why",
                 project.address
             ));
         }
+        let matches = self.matching(repo_key);
         Ok(Place {
             session: None,
             repo: (!matches.is_empty()).then(|| repo_key.to_string()),

@@ -6,7 +6,8 @@
 //! Station (`station_over_http`, on the crate's own fake HTTP server,
 //! `src/creds/fake_http.rs`), and a host profile set up for them: paired,
 //! verified as the vectors' device `dev-1`, the vectors' device list
-//! pinned, and a real `atem cred-agent` unlocked with `dev-1`'s keys.
+//! pinned, a real `atem cred-agent` unlocked with `dev-1`'s keys, and a real
+//! `atem runtime` listening (`atem cred` would start its own otherwise).
 #![allow(dead_code)]
 
 #[path = "../../src/creds/scenario.rs"]
@@ -91,7 +92,7 @@ pub fn write_list(config: &Path) {
     pin_list(config, &scenario::device_list());
 }
 
-/// [`write_list`] of `list`, whose host `dev-1` has [`HOST_SEED`]'s key.
+/// The same of `list`, whose host `dev-1` has [`HOST_SEED`]'s key.
 fn pin_list(config: &Path, list: &atem_client::membership::Membership) {
     let pairing = super::profile::ProfilePaths::in_dir(config).pairing;
     let host_pub = ed25519_dalek::SigningKey::from_bytes(&HOST_SEED)
@@ -131,10 +132,10 @@ pub const CHECKOUT: &str = "dialf";
 
 /// A host profile as [`ready_host`]'s whose device list has a project on it,
 /// [`PROJECT`], that holds the repo of the home's [`CHECKOUT`], its repos
-/// kept; and the books its manager writes credentials in.
-pub fn project_host(sandbox: &Sandbox) -> (Agent, scenario::Books) {
+/// read by the host or not (`read`); and the books its manager writes
+/// credentials in.
+pub fn project_host(sandbox: &Sandbox, read: bool) -> ([Process; 2], scenario::Books) {
     use super::r9log::{MAC, TestLog, project_id, secret};
-    let agent = ready_host(sandbox);
     let repo = super::project_repos::checkout(&sandbox.home.join(CHECKOUT), "dialf");
     let document =
         atem_client::project_repos::ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
@@ -142,11 +143,13 @@ pub fn project_host(sandbox: &Sandbox) -> (Agent, scenario::Books) {
     let mut log = TestLog::genesis("acct-1", &mac);
     log.add_host("dev-1", 1, &HOST_SEED);
     log.set_project_repos(PROJECT, &["dev-1"], false, Some(document.repos_hash()));
-    pin_list(&sandbox.config(), &log.log);
-    super::project_repos::keep(&sandbox.config(), &document);
+    if read {
+        super::project_repos::keep(&sandbox.config(), &document);
+    }
+    let host = host_with(sandbox, &log.log);
     let device = scenario::device();
     let account = scenario::Account::for_list(log.log.clone(), "acct-1", MAC, &mac, device);
-    (agent, scenario::Books::new(account))
+    (host, scenario::Books::new(account))
 }
 
 /// The Station's answers for the global named value `OPENAI_API_KEY` =
@@ -159,10 +162,25 @@ pub fn openai_doc() -> (Value, u64) {
     (books.doc(), books.counter())
 }
 
-/// A real `atem cred-agent` of the sandbox, killed when dropped.
-pub struct Agent(Child);
+/// An `atem` process of the sandbox, killed when dropped.
+pub struct Process(Child);
 
-impl Drop for Agent {
+impl Process {
+    fn start(sandbox: &Sandbox, command: &str) -> Self {
+        let child = Command::new(super::atem_bin())
+            .arg(command)
+            .env_clear()
+            .envs(sandbox.env())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        Self(child)
+    }
+}
+
+impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
@@ -182,23 +200,24 @@ fn ask(socket: &Path, line: &str) -> Option<Value> {
 }
 
 /// Starts the sandbox's cred agent (locked).
-pub fn start_agent(sandbox: &Sandbox) -> Agent {
-    let child = Command::new(super::atem_bin())
-        .arg("cred-agent")
-        .env_clear()
-        .envs(sandbox.env())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let agent = Agent(child);
+pub fn start_agent(sandbox: &Sandbox) -> Process {
+    let agent = Process::start(sandbox, "cred-agent");
     let socket = super::profile::agent_sock(&sandbox.run);
     super::within("the cred agent to answer", || {
         ask(&socket, r#"{"op":"status","v":2}"#).is_some()
     });
     sandbox.track();
     agent
+}
+
+/// Starts the sandbox's runtime, once its profile is written: `atem cred`
+/// finds it listening and starts none.
+pub fn start_runtime(sandbox: &Sandbox) -> Process {
+    let runtime = Process::start(sandbox, "runtime");
+    let socket = sandbox.config().join("runtime.socket");
+    super::within("the runtime to listen", || socket.exists());
+    sandbox.track();
+    runtime
 }
 
 /// Unlocks the sandbox's agent with the vectors' device key (`dev-1`), as
@@ -237,14 +256,18 @@ pub fn agent_status(sandbox: &Sandbox) -> Value {
 }
 
 /// A host profile ready to read: paired, verified, the list pinned, the
-/// agent unlocked.
-pub fn ready_host(sandbox: &Sandbox) -> Agent {
+/// agent unlocked, the runtime listening.
+pub fn ready_host(sandbox: &Sandbox) -> [Process; 2] {
+    host_with(sandbox, &scenario::device_list())
+}
+
+fn host_with(sandbox: &Sandbox, list: &atem_client::membership::Membership) -> [Process; 2] {
     super::profile::write_pairing(&sandbox.config(), ASTATION, 1);
     write_trust(&sandbox.config(), None);
-    write_list(&sandbox.config());
+    pin_list(&sandbox.config(), list);
     let agent = start_agent(sandbox);
     unlock_agent(sandbox);
-    agent
+    [agent, start_runtime(sandbox)]
 }
 
 /// What one `atem cred …` gave: its exit code, stdout and stderr.

@@ -11,7 +11,7 @@ use atem_client::credentials::{Change, Scope};
 
 use super::cmd::{self, Here, Local};
 use super::names::{self, HostDefault, Level, Target};
-use super::place::{self, Place, Told};
+use super::place::{self, Caller, Place, Told};
 use super::read::{Failure, Found, KeyFamily, Listing};
 use super::scenario::{
     self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
@@ -765,7 +765,7 @@ impl Folders {
     /// The place and the scopes, as `<kind>` words, of a command told `told`
     /// in `cwd`; or its exit and message.
     fn told(&self, told: &Told, cwd: Option<&Path>) -> Result<(Place, Vec<Scope>), (u8, String)> {
-        place::of_command(None, told, &self.local, &self.state(), cwd)
+        place::of_command(Caller::default(), told, &self.local, &self.state(), cwd)
             .map(|lookup| (lookup.place, lookup.order))
             .map_err(|failure| (failure.exit, cmd::message(&failure)))
     }
@@ -863,9 +863,10 @@ fn a_commands_scopes() {
     );
 }
 
-/// Which project the folder is in can't be told while the repos of a live
-/// project of this host aren't read: refused (exit 1), never a guess. A
-/// project already named, and `--global`, don't need it.
+/// Which project the folder is in can't be told while no project holds its
+/// repo and the repos of a live project of this host aren't read: refused
+/// (exit 1), never a guess. Once one holds it, the project is that one. A
+/// folder with no remote, and `--global`, need neither.
 #[test]
 fn a_place_that_cant_be_told_is_refused() {
     const ATEM: &str = "github.com/agora-build/atem";
@@ -873,45 +874,56 @@ fn a_place_that_cant_be_told_is_refused() {
     let folder = tempfile::tempdir().unwrap();
     git_repo(folder.path(), "https://github.com/agora-build/atem");
     let cwd = Some(folder.path());
-    at.project("atem", HOST, &[ATEM], true);
     at.project("unread", HOST, &[ATEM], false);
-    let (exit, words) = at.told(&Told::default(), cwd).unwrap_err();
-    assert_eq!(exit, 1);
-    assert_eq!(
-        words,
-        "the repos of project unread aren't read on this host yet, so the project here can't be told; `atem status` says why"
-    );
-    // Not in a repo: no project either way.
-    assert!(at.told(&Told::default(), None).is_ok());
-    let named = Told {
-        project: Some("atem".into()),
+    at.project("other", HOST, &["github.com/agora-build/other"], true);
+    let named = |address: &str| Told {
+        project: Some(address.into()),
         ..Told::default()
     };
-    let (place, _) = at.told(&named, cwd).unwrap();
-    assert_eq!(place.project, Some(project_id("atem")));
+    let untold = "the repos of project unread aren't read on this host yet, so the project here can't be told; `atem status` says why";
+    // Whichever project is named, the repo's scope can't be told.
+    for told in [Told::default(), named("other"), named("unread")] {
+        assert_eq!(at.told(&told, cwd), Err((1, untold.into())), "{told:?}");
+    }
+    assert!(at.told(&Told::default(), None).is_ok());
+    let bare = tempfile::tempdir().unwrap();
+    git_repo(bare.path(), "/srv/atem");
+    assert!(at.told(&Told::default(), Some(bare.path())).is_ok());
     let global = Told {
         global: true,
         ..Told::default()
     };
     assert!(at.told(&global, cwd).is_ok());
+
+    at.project("atem", HOST, &[ATEM], true);
+    let project = |told: &Told| at.told(told, cwd).unwrap().0;
+    for (told, address) in [
+        (Told::default(), "atem"),
+        (named("other"), "other"),
+        (named("unread"), "unread"),
+    ] {
+        let place = project(&told);
+        assert_eq!(place.repo.as_deref(), Some(ATEM), "{told:?}");
+        assert_eq!(place.project, Some(project_id(address)), "{told:?}");
+    }
     // Another host's project says nothing about this one's.
     let mut at = Folders::new();
-    at.project("atem", HOST, &[ATEM], true);
     at.project("there", "dev-2", &[ATEM], false);
     let (place, _) = at.told(&Told::default(), cwd).unwrap();
-    assert_eq!(place.project, Some(project_id("atem")));
+    assert_eq!(place, Place::default());
 }
 
 /// Inside a session the scopes are the session's, whatever the folder, and
-/// a flag that names others is refused.
+/// a flag that names others is refused. While its place can't be told, its
+/// id is, which its own defaults need.
 #[test]
 fn a_session_looks_in_its_own_scopes() {
     let at = Folders::new();
-    let of = |told: &Told| {
-        let session = Some(in_session(SESSION));
-        place::of_command(session, told, &at.local, &at.state(), None)
+    let caller = Caller::in_session(SESSION, Ok(in_repo()));
+    let of = |caller: &Caller, told: &Told| {
+        place::of_command(caller.clone(), told, &at.local, &at.state(), None)
     };
-    let lookup = of(&Told::default()).unwrap();
+    let lookup = of(&caller, &Told::default()).unwrap();
     assert_eq!(lookup.place, in_session(SESSION));
     assert_eq!(lookup.order, [repo(), project(), host(), Scope::Global]);
     for told in [
@@ -928,11 +940,16 @@ fn a_session_looks_in_its_own_scopes() {
             ..Told::default()
         },
     ] {
-        let failure = of(&told).unwrap_err();
+        let failure = of(&caller, &told).unwrap_err();
         assert_eq!(failure.exit, 1);
         assert!(
             failure.detail.contains("outside any session"),
             "{failure:?}"
         );
     }
+    let caller = Caller::in_session(SESSION, Err("why".into()));
+    let failure = of(&caller, &Told::default()).unwrap_err();
+    assert_eq!(failure, Failure::new(1, place::UNTOLD, "why"));
+    let place = caller.place.unwrap();
+    assert_eq!(Target::at(&place), Target::Session(SESSION.into()));
 }

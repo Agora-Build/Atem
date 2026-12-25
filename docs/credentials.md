@@ -203,7 +203,7 @@ code says what happened:
 | Exit | |
 |---|---|
 | 0 | Found |
-| 1 | Anything else: the Station can't be reached or refuses, a service has no default here, the repos of one of this host's projects aren't read yet |
+| 1 | Anything else: the Station can't be reached or refuses, a service has no default here, the repos of one of this host's projects aren't read yet, Atem's runtime can't be started |
 | 2 | `No such credential`: not in the account's list |
 | 3 | `No access here`: it is for other repos, projects or hosts (named), or a scope on the way to it has a key this host hasn't been given |
 | 4 | `Locked`: from a terminal outside an agent session it asks for the unlock first |

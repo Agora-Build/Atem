@@ -35,13 +35,14 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
-use super::place::{self, Lookup, Place, Told, UNTOLD, Words};
+use super::place::{self, Caller, Lookup, Place, Told, UNTOLD, Words};
 use super::read::{Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved};
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
+use crate::runtime::client::RuntimeClient;
 
 /// What a read needs from this host, all local (step 1 of "Reading").
 pub struct Local {
@@ -339,30 +340,34 @@ fn exit(failure: Failure) -> anyhow::Error {
     .into()
 }
 
-/// Step 1, and where the command looks from, told `told`: refused
-/// ([`UNTOLD`]) while that can't be told.
-async fn started(
-    told: Told,
-) -> Result<(crate::profile::Sources, Arc<Local>, Result<Lookup, Failure>), Failure> {
+/// Step 1, then which session the command is in, as the runtime says: the
+/// running one, else one started here (`place::of_session`).
+async fn started() -> Result<(crate::profile::Sources, Arc<Local>, Caller), Failure> {
     let src = crate::profile::Sources::current()
         .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
     let local = {
         let src = src.clone();
         Arc::new(off_runtime(move || local(&src)).await?)
     };
-    let lookup = match place::of_session(src.runtime.as_ref()).await {
-        Err(untold) => Err(untold),
-        Ok(session) => {
-            let local = local.clone();
-            off_runtime(move || {
-                let cwd = std::env::current_dir().ok();
-                let state = local.runtime_state();
-                place::of_command(session, &told, &local, &state, cwd.as_deref())
-            })
-            .await
-        }
-    };
-    Ok((src, local, lookup))
+    let caller = place::of_session(RuntimeClient::connect_or_start().await).await?;
+    Ok((src, local, caller))
+}
+
+/// Where a command told `told` looks from (`place::of_command`), in the
+/// current folder.
+async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Lookup, Failure> {
+    let (local, caller, told) = (local.clone(), caller.clone(), told.clone());
+    off_runtime(move || {
+        let cwd = std::env::current_dir().ok();
+        place::of_command(
+            caller,
+            &told,
+            &local,
+            &local.runtime_state(),
+            cwd.as_deref(),
+        )
+    })
+    .await
 }
 
 /// `atem cred get NAME [--repo …] [--project …] [--global]`: a named
@@ -420,14 +425,12 @@ fn print_value(value: &str) -> anyhow::Result<()> {
 
 /// `get`'s read (`Reader::find`).
 async fn find(word: String, told: Told) -> Result<Found, Failure> {
-    let (src, local, lookup) = started(told).await?;
-    let lookup = match lookup {
-        // A locked host can't read what tells the place either.
-        Err(untold) if untold.code == UNTOLD => {
-            off_runtime(|| ready(running_agent())).await?;
-            return Err(untold);
-        }
-        lookup => lookup?,
+    let (src, local, caller) = started().await?;
+    let lookup = match looked(&local, &caller, &told).await {
+        // Judged again once the keys are unlocked: a locked host may not be
+        // able to read what tells it.
+        Err(untold) if untold.code == UNTOLD => None,
+        lookup => Some(lookup?),
     };
     let station = {
         let (src, local) = (src.clone(), local.clone());
@@ -450,6 +453,10 @@ async fn find(word: String, told: Told) -> Result<Found, Failure> {
             off_runtime(|| ready(running_agent())).await?
         }
         other => other?,
+    };
+    let lookup = match lookup {
+        Some(lookup) => lookup,
+        None => looked(&local, &caller, &told).await?,
     };
     off_runtime(move || {
         let defaults = held_defaults(&local)?;
@@ -500,14 +507,14 @@ fn names_from(
 /// `atem cred list [NAME or Service]`: what the list of names says, whether
 /// each can be used from here, and the defaults; never a value.
 pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
-    let (src, local, lookup) = started(told).await.map_err(exit)?;
-    let lookup = match lookup {
+    let (src, local, caller) = started().await.map_err(exit)?;
+    let lookup = match looked(&local, &caller, &told).await {
         Err(untold) if untold.code == UNTOLD => {
             eprintln!(
                 "atem cred: {}; only this host's and every host's credentials are shown as usable",
                 message(&untold)
             );
-            Lookup::from(Place::default(), &local)
+            Lookup::from(caller.place.unwrap_or_default(), &local)
         }
         lookup => lookup,
     }
@@ -645,19 +652,26 @@ fn table(entries: &[&Entry], here: &Here<'_>) -> String {
 }
 
 /// `atem cred default Service[:name] [--clear]`: sets what `Service` alone
-/// means, for the session it runs in, else the project, else this host;
-/// with the service alone, its credentials and the default in force.
+/// means, for the session it runs in (its id is all that needs), else the
+/// project, else this host; with the service alone, its credentials and the
+/// default in force.
 pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
-    let (src, local, lookup) = started(Told::default()).await.map_err(exit)?;
-    let lookup = lookup.map_err(exit)?;
+    let (src, local, caller) = started().await.map_err(exit)?;
+    let lookup = looked(&local, &caller, &Told::default()).await;
+    let at = match caller.place {
+        Some(session) => Lookup::from(session, &local),
+        None => lookup.clone(),
+    }
+    .map_err(exit)?;
     let out = off_runtime(move || {
         if clear {
-            return cleared(&local, &lookup.place, &word);
+            return cleared(&local, &at.place, &word);
         }
-        let (list, usable) = names_from(&src, &local, &lookup)?;
+        let (list, usable) = names_from(&src, &local, &at)?;
         if word.contains(':') || list.has_name(&word) {
-            return set(&local, &lookup.place, &list, &word);
+            return set(&local, &at.place, &list, &word);
         }
+        let lookup = lookup?;
         let here = Here {
             words: local.words(&lookup.place),
             order: &lookup.order,

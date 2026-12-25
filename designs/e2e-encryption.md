@@ -4879,21 +4879,28 @@ text above leaves a case open, for Astation's confirmation):
   credential is kept to other sessions. `both_kinds` and `base_url_only`
   come first, then the key's form (`key_invalid`) and the base URL's
   (`base_url_invalid`).
-- **Where a lookup is from** (`creds::place`). A command asks the running
-  runtime (`caller`, a request of its local protocol) for the session it is
-  in, by its verified process ancestry: the answer is that session's id,
-  repo and project, or that it is in none. With no runtime running it is in
-  none. In a session, those are the scopes, and `--repo`, `--project` and
-  `--global` are refused (exit 1). Outside one, the repo is the current
-  folder's (`atem_client::repo::repo_key_of_remote`'s canonical key) or
-  `--repo`'s, and the project is judged from it by the sessions' own rule
+- **Where a lookup is from** (`creds::place`). Once it knows this host is
+  paired, a command asks the runtime (`caller`, a request of its local
+  protocol; one that is restarting is waited for, one that isn't running is
+  started) for the session it is in, by its verified process ancestry: the
+  answer is that session's id, repo and project (or why those two can't be
+  told yet), or that it is in none. A runtime that can't be asked is exit 1:
+  no answer never means no session. In a session, those are the scopes, and
+  `--repo`, `--project` and `--global` are refused (exit 1). Outside one,
+  the repo is the current folder's
+  (`atem_client::repo::repo_key_of_remote`'s canonical key) or `--repo`'s,
+  and the project is judged from it by the sessions' own rule
   (`projects.md`) on the device list and the repos documents the runtime
   keeps, or is `--project`'s, which this host must be in (else exit 3).
-- **A place that can't be told.** While a live project of this host names a
-  repos document this host doesn't hold yet, and it could change the repo or
-  the project, a lookup is refused (exit 1, the launch mode's
-  `cred_unavailable`): a scope is never guessed or passed over. `atem cred
-  list` still shows the list, with a line on stderr.
+- **A place that can't be told.** By the one rule for a session's project
+  (`Projects::untold`): a live project of this host names a repos document
+  this host doesn't hold yet, and no project is known to hold the repo, or
+  that one is what the session's launch named. A lookup there is refused
+  (exit 1, the launch mode's `cred_unavailable`): a scope is never guessed or
+  passed over. A locked host may not be able to read the document, so `atem
+  cred get` at a terminal asks for the unlock first. `atem cred list` still
+  shows the list, with a line on stderr, and in a session `atem cred
+  default` still sets and clears that session's own default.
 - **The list of names** is kept as last read, in the clear, in
   `cred/cred_names.json` with its directory's counter: a read of the same or
   an older directory never replaces it. `atem cred list` and `atem cred
@@ -5203,7 +5210,7 @@ the same case ("The `credentials` launch mode"):
 | Code | Meaning | Launch refusal |
 |---|---|---|
 | 0 | Found; the value is on stdout | (the launch goes on) |
-| 1 | Anything else, no value printed, and never a fallback: the Station unreachable or refusing; a granted scope's manifest, or a listed name's row, that doesn't come; a running cred agent that doesn't answer or is from an older build; a signer absent from this host's committed device list; a service with several credentials and no default; a connection asked for a value it doesn't have; a place that can't be told yet (Atem's reading: #236 lists 0 and 2–6, which leave these out) | `cred_unavailable` |
+| 1 | Anything else, no value printed, and never a fallback: the Station unreachable or refusing; a granted scope's manifest, or a listed name's row, that doesn't come; a running cred agent that doesn't answer or is from an older build; a signer absent from this host's committed device list; a service with several credentials and no default; a connection asked for a value it doesn't have; a runtime that can't be asked, or a place that can't be told yet (Atem's reading: #236 lists 0 and 2–6, which leave these out) | `cred_unavailable` |
 | 2 | Not in the list of names | `no_key`: no scope holds a key |
 | 3 | In the list, but in none of the caller's scopes; `--project` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
 | 4 | The cred agent is locked or not running, and the unlock was denied, timed out, or not asked (outside a terminal) | `cred_locked` (refused at once, no unlock asked: question 5). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |

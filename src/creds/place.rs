@@ -3,12 +3,13 @@
 //! ([`Place::order`]), for `atem cred` ([`of_command`]) and for the
 //! `credentials` launch mode (`HostBridge::credential_place`).
 //!
-//! Inside a session the runtime answers the session's own place, by the
-//! caller's verified process ancestry; with no runtime running the caller
-//! is in no session. Outside one it is the current folder's, judged by the
-//! same rule (`runtime::session_project`) on the pinned device list and the
-//! repos documents the runtime keeps. A place that can't be told yet is
-//! refused ([`UNTOLD`]), never guessed.
+//! The runtime says which session a command is in, by the caller's verified
+//! process ancestry, and that session's place ([`Caller`]). Outside one it
+//! is the current folder's, judged by the same rule
+//! (`runtime::session_project`) on the pinned device list and the repos
+//! documents the runtime keeps. A place that can't be told yet is refused
+//! ([`UNTOLD`]), never guessed; so is every place when the runtime can't
+//! say whether the command is in a session.
 use std::path::Path;
 
 use atem_client::credentials::Scope;
@@ -18,11 +19,11 @@ use serde::{Deserialize, Serialize};
 
 use super::cmd::Local;
 use super::read::Failure;
-use crate::runtime::client::{Locator, RuntimeClient};
+use crate::runtime::client::RuntimeClient;
 use crate::runtime::session_project::Projects;
 
-/// `Failure.code`: which repo or project a lookup is from can't be told
-/// yet (exit 1).
+/// `Failure.code`: which session, repo or project a lookup is from can't be
+/// told yet (exit 1).
 pub const UNTOLD: &str = "place_untold";
 
 /// Where a lookup is made from.
@@ -46,6 +47,35 @@ impl Place {
     pub fn order(&self, host_id: &str) -> Result<Vec<Scope>, Failure> {
         Scope::read_order(self.repo.as_deref(), self.project.as_deref(), Some(host_id))
             .map_err(Failure::refusal)
+    }
+}
+
+/// Which session a command is in, as the runtime says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caller {
+    /// Its session's place; none in no session. With `untold`, the session
+    /// alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    /// Why the session's repo and project can't be told yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
+}
+
+impl Caller {
+    /// In session `sid`, whose place is `place`, or why that can't be told.
+    pub fn in_session(sid: &str, place: Result<Place, String>) -> Self {
+        let (place, untold) = match place {
+            Ok(place) => (place, None),
+            Err(why) => (Place::default(), Some(why)),
+        };
+        Self {
+            place: Some(Place {
+                session: Some(sid.into()),
+                ..place
+            }),
+            untold,
+        }
     }
 }
 
@@ -83,41 +113,37 @@ fn untold(why: String) -> Failure {
     Failure::new(1, UNTOLD, why)
 }
 
-/// The place of the caller's session, asked of the runtime at `locator`
-/// (none running: in no session).
-pub async fn of_session(locator: Option<&Locator>) -> Result<Option<Place>, Failure> {
+/// Which session this command is in, asked of `runtime`
+/// (`RuntimeClient::connect_or_start`): one that can't be asked is never "in
+/// no session".
+pub async fn of_session(runtime: anyhow::Result<RuntimeClient>) -> Result<Caller, Failure> {
     let failed = |e: anyhow::Error| untold(format!("{e:#}"));
-    let Some(locator) = locator else {
-        return Ok(None);
-    };
-    match RuntimeClient::existing_at(locator, true)
+    let mut runtime = runtime.map_err(failed)?;
+    crate::runtime::commands::caller(&mut runtime)
         .await
-        .map_err(failed)?
-    {
-        Some(mut runtime) => crate::runtime::commands::caller(&mut runtime)
-            .await
-            .map_err(failed),
-        None => Ok(None),
-    }
+        .map_err(failed)
 }
 
-/// The lookup of a command told `told`: its session's, `session` being that
-/// one's place, else the folder `cwd`'s. `state` is the runtime's state
+/// The lookup of a command told `told`: its session's when `caller` is in
+/// one, else the folder `cwd`'s. `state` is the runtime's state
 /// directory, where the repos documents are kept. Blocking.
 pub fn of_command(
-    session: Option<Place>,
+    caller: Caller,
     told: &Told,
     local: &Local,
     state: &Path,
     cwd: Option<&Path>,
 ) -> Result<Lookup, Failure> {
-    if let Some(place) = session {
+    if let Some(place) = caller.place {
         if *told != Told::default() {
             return Err(usage(
                 "--repo, --project and --global are for a terminal outside any session; a session looks in its own scopes",
             ));
         }
-        return Lookup::from(place, local);
+        return match caller.untold {
+            Some(why) => Err(untold(why)),
+            None => Lookup::from(place, local),
+        };
     }
     if told.global {
         return Ok(Lookup {
@@ -157,7 +183,7 @@ pub fn of_command(
         repos: &documents,
         host_id,
     };
-    let mut place = projects.place(&repo, named.as_deref()).map_err(untold)?;
+    let mut place = projects.place(&repo, None).map_err(untold)?;
     if named.is_some() {
         place.project = named;
     }
