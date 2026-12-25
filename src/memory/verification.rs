@@ -360,8 +360,6 @@ pub fn complete_verification(
             }
         }
         current.clear_retired_accounts();
-        // The owner just paired this host: no earlier lock holds it.
-        crate::memory::host_lock::forget(paths)?;
         current.save_to(&paths.trust)?;
         Ok(())
     };
@@ -896,9 +894,11 @@ fn restore_retired(moved: &[(std::path::PathBuf, std::path::PathBuf)]) {
 /// forgotten, durably. So no crash after the pin can pair the new
 /// generation with the old keys: `custody_begin` finds this device
 /// unverified until the new pins are saved, and an agent restarted from an
-/// old plain `device_keys` finds no pins to take it under. A ceremony that
-/// is cancelled never gets here; one that fails after it keeps the old key
-/// files, its agent locked. Blocking.
+/// old plain `device_keys` finds no pins to take it under. The host's lock
+/// goes with the old keys, and here: the lock state's holder looks at the
+/// agent from the pin on, and a lock still kept then would shut the fresh
+/// keys as they open. A ceremony that is cancelled never gets here; one that
+/// fails after it keeps the old key files, its agent locked. Blocking.
 pub(crate) fn forget_old_keys_before_pin(
     paths: &CredPaths,
     agent: &dyn CredAgentApi,
@@ -916,7 +916,8 @@ pub(crate) fn forget_old_keys_before_pin(
     TrustStore::update(&paths.trust, |trust| {
         trust.forget_retired_keys();
         Ok(())
-    })
+    })?;
+    crate::memory::host_lock::forget(paths)
 }
 
 /// The crash points of custody's fresh keys (tests only, keyed by the cred
@@ -2144,6 +2145,20 @@ mod ceremony_tests {
         old.save_to(&paths.device_keys).unwrap();
         assert!(agent.status().unwrap().unlocked);
         (paths, agent, fake, old)
+    }
+
+    /// The lock of the keys a pairing retires goes before the new list is
+    /// pinned, so before the fresh keys open: no look at the agent in
+    /// between finds a lock for them.
+    #[test]
+    fn an_earlier_lock_is_gone_before_the_fresh_keys_open() {
+        use crate::memory::host_lock;
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, agent, _, _) = old_device_unlocked(dir.path());
+        host_lock::update(&paths, |kept| kept.command_since = Some(7)).unwrap();
+        forget_old_keys_before_pin(&paths, &agent).unwrap();
+        assert!(!agent.status().unwrap().unlocked);
+        assert_eq!(host_lock::load(&paths), host_lock::KeptLock::default());
     }
 
     /// The review's I1: under the gate the old keys' pins and the agent's

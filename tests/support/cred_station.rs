@@ -231,7 +231,8 @@ pub fn start_runtime_with(sandbox: &Sandbox, envs: &[(&str, &Path)]) -> Process 
 }
 
 /// Unlocks the sandbox's agent with the vectors' device key (`dev-1`), as
-/// a verification hands keys over (`load_unlocked`).
+/// a pairing hands keys over: no earlier lock any more, then
+/// `load_unlocked`.
 pub fn unlock_agent(sandbox: &Sandbox) {
     unlock_agent_as(sandbox, "dev-1");
 }
@@ -239,6 +240,7 @@ pub fn unlock_agent(sandbox: &Sandbox) {
 /// [`unlock_agent`] as the device `device_id` (the vectors' device key all
 /// the same).
 pub fn unlock_agent_as(sandbox: &Sandbox, device_id: &str) {
+    let _ = std::fs::remove_file(sandbox.config().join("cred/host_lock.json"));
     let request = json!({
         "op": "load_unlocked", "v": 2, "device_id": device_id,
         "device": STANDARD.encode(scenario::device_secret()),
