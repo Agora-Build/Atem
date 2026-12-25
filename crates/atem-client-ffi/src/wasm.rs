@@ -6892,3 +6892,245 @@ pub fn project_repos_accept(
         document, repos_hash, project_id,
     ))
 }
+
+// ------------------------------------------ memory, skill and vault rows
+
+fn row_scope(v: JsValue) -> JsResult<crate::rows::RowScopeData> {
+    io_js(v, &["scope", "host", "project", "repo"], "scope")
+}
+
+/// The scope every host reads: `{scope, host, project, repo}`.
+#[wasm_bindgen(js_name = rowScopeGlobal)]
+pub fn row_scope_global() -> JsResult<JsValue> {
+    to_js(&crate::rows::row_scope_global())
+}
+
+/// One host's scope, by its `atem_id`.
+#[wasm_bindgen(js_name = rowScopeHost)]
+pub fn row_scope_host(atem_id: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_host(atem_id))
+}
+
+/// One project's scope, by its id.
+#[wasm_bindgen(js_name = rowScopeProject)]
+pub fn row_scope_project(project_id: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_project(project_id))
+}
+
+/// One repo's scope, by its repo key hashed under the account key.
+#[wasm_bindgen(js_name = rowScopeRepo)]
+pub fn row_scope_repo(kid: String, account_key: Vec<u8>, repo_key: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_repo(kid, account_key, repo_key))
+}
+
+/// One repo's scope, by its hash.
+#[wasm_bindgen(js_name = rowScopeRepoHash)]
+pub fn row_scope_repo_hash(repo: String) -> JsResult<JsValue> {
+    ok(crate::rows::row_scope_repo_hash(repo))
+}
+
+/// Reads a row's four scope fields strictly.
+#[wasm_bindgen(js_name = rowScopeCheck)]
+pub fn row_scope_check(scope: JsValue) -> JsResult<()> {
+    err(crate::rows::row_scope_check(row_scope(scope)?))
+}
+
+/// Seals and hashes a fact's text: `{scope, content, contentHash}`.
+#[wasm_bindgen(js_name = factSeal)]
+pub fn fact_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    scope: JsValue,
+    content: String,
+) -> JsResult<JsValue> {
+    ok(crate::rows::fact_seal(
+        kid,
+        account_key,
+        id,
+        row_scope(scope)?,
+        content,
+    ))
+}
+
+/// Opens a fact's sealed `content`.
+#[wasm_bindgen(js_name = factOpen)]
+pub fn fact_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    content: String,
+) -> JsResult<String> {
+    err(crate::rows::fact_open(kid, account_key, id, content))
+}
+
+/// Whether a row's `contentHash` is its own plain `content`'s.
+#[wasm_bindgen(js_name = factHashMatches)]
+pub fn fact_hash_matches(
+    kid: String,
+    account_key: Vec<u8>,
+    content: String,
+    content_hash: String,
+) -> JsResult<bool> {
+    err(crate::rows::fact_hash_matches(
+        kid,
+        account_key,
+        content,
+        content_hash,
+    ))
+}
+
+/// Whether two facts' rows are the same fact.
+#[wasm_bindgen(js_name = sameFact)]
+pub fn same_fact(
+    scope: JsValue,
+    content_hash: String,
+    other_scope: JsValue,
+    other_content_hash: String,
+) -> JsResult<bool> {
+    err(crate::rows::same_fact(
+        row_scope(scope)?,
+        content_hash,
+        row_scope(other_scope)?,
+        other_content_hash,
+    ))
+}
+
+/// Seals and hashes a skill version's `files` (`[{path, bytes}]`):
+/// `{files, contentHash}`, `files` the `e1-text` row's object.
+#[wasm_bindgen(js_name = skillSeal)]
+pub fn skill_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    scope: JsValue,
+    name: String,
+    version: f64,
+    files: JsValue,
+) -> JsResult<JsValue> {
+    let files = serde_wasm_bindgen::from_value(files)
+        .map_err(|_| bad("a skill's files are [{path, bytes}]"))?;
+    ok(crate::rows::skill_seal(
+        kid,
+        account_key,
+        row_scope(scope)?,
+        name,
+        count(version, "a skill's version")?,
+        files,
+    ))
+}
+
+/// Opens the `files` object of an `e1-text` row: `[{path, bytes}]`, by path.
+#[wasm_bindgen(js_name = skillOpen)]
+pub fn skill_open(
+    kid: String,
+    account_key: Vec<u8>,
+    scope: JsValue,
+    name: String,
+    version: f64,
+    files: JsValue,
+) -> JsResult<JsValue> {
+    let files = serde_wasm_bindgen::from_value(files)
+        .map_err(|_| bad("an e1-text row's files are {<sealed path>: <sealed file>}"))?;
+    ok(crate::rows::skill_open(
+        kid,
+        account_key,
+        row_scope(scope)?,
+        name,
+        count(version, "a skill's version")?,
+        files,
+    ))
+}
+
+/// Seals the summary of the vault `id`.
+#[wasm_bindgen(js_name = vaultSummarySeal)]
+pub fn vault_summary_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    summary: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_summary_seal(
+        kid,
+        account_key,
+        id,
+        summary,
+    ))
+}
+
+/// Opens the sealed summary of the vault `id`.
+#[wasm_bindgen(js_name = vaultSummaryOpen)]
+pub fn vault_summary_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    text: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_summary_open(kid, account_key, id, text))
+}
+
+/// Seals the content of an entry of the vault `id`.
+#[wasm_bindgen(js_name = vaultEntrySeal)]
+pub fn vault_entry_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    content: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_entry_seal(kid, account_key, id, content))
+}
+
+/// Opens the sealed content of an entry of the vault `id`.
+#[wasm_bindgen(js_name = vaultEntryOpen)]
+pub fn vault_entry_open(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    text: String,
+) -> JsResult<String> {
+    err(crate::rows::vault_entry_open(kid, account_key, id, text))
+}
+
+/// The summary of the directory of repo names.
+#[wasm_bindgen(js_name = repoDirectorySummary)]
+pub fn repo_directory_summary() -> String {
+    crate::rows::repo_directory_summary()
+}
+
+/// Whether an opened `summary` is the directory's.
+#[wasm_bindgen(js_name = isRepoDirectory)]
+pub fn is_repo_directory(summary: String) -> bool {
+    crate::rows::is_repo_directory(summary)
+}
+
+/// Seals the directory's entry for one repo key.
+#[wasm_bindgen(js_name = repoDirectoryEntrySeal)]
+pub fn repo_directory_entry_seal(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    repo_key: String,
+) -> JsResult<String> {
+    err(crate::rows::repo_directory_entry_seal(
+        kid,
+        account_key,
+        id,
+        repo_key,
+    ))
+}
+
+/// Reads the directory's sealed `entries`: `{names, skipped}`, `names` each
+/// repo key by its hash.
+#[wasm_bindgen(js_name = repoDirectoryRead)]
+pub fn repo_directory_read(
+    kid: String,
+    account_key: Vec<u8>,
+    id: String,
+    entries: Vec<String>,
+) -> JsResult<JsValue> {
+    ok(crate::rows::repo_directory_read(
+        kid,
+        account_key,
+        id,
+        entries,
+    ))
+}

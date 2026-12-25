@@ -146,10 +146,11 @@ pub enum AtemError {
     /// exhaustively needs a source change.
     Keys { code: String, detail: String },
     /// A field sealed under the account key doesn't seal or open
-    /// (`field_seal`): `code` the core's (`malformed`, `unavailable_kid`,
-    /// `invalid`, `too_short`, `auth_failed`; a seal's `bad_kid`,
-    /// `seal_failed`; `project_repos_open`'s `too_long`), or `bad_key` for a key that isn't 32 bytes. A new
-    /// variant: an exhaustive switch needs a source change.
+    /// (`field_seal`, `rows`): `code` the core's (`malformed`,
+    /// `unavailable_kid`, `invalid`, `too_short`, `auth_failed`; a seal's
+    /// `bad_kid`, `seal_failed`; `project_repos_open`'s `too_long`; a
+    /// malformed row's `bad_row`), or `bad_key` for a key that isn't 32
+    /// bytes. A new variant: an exhaustive switch needs a source change.
     Field { code: String, detail: String },
     /// A project's repos document refused (`project_repos`): `code` the
     /// step's (`digest_mismatch`, `malformed`, `unsupported_version`,
