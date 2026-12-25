@@ -152,8 +152,8 @@ A project's repos are a document that only the account's devices can read.
   opens the copy (its `project_repos` request), so the account key never
   leaves it. An accepted plaintext is kept in
   `<config>/runtime/project-repos/<repos_hash>` (0600), checked against its
-  name when read, never fetched again, and removed once no live project of
-  this host names it. A missing one is tried again when the committed head
+  name when read, never fetched again, and removed once no live project
+  names it. A missing one is tried again when the committed head
   moves, when the cred agent is unlocked, and every 10 minutes. `atem
   status`'s `Projects:` line lists the running runtime's projects:
   `truck-genie (2 repos)`, `(no repos)` without a `repos_hash`, and `(no

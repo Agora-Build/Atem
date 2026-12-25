@@ -30,15 +30,6 @@ impl ProjectRepos {
         self.by_digest.insert(document.repos_hash().0, document);
     }
 
-    /// Keeps only the documents `projects` name.
-    pub fn retain_named<'a>(&mut self, projects: impl IntoIterator<Item = &'a Project>) {
-        let named: Vec<[u8; 32]> = projects
-            .into_iter()
-            .filter_map(|p| p.repos_hash.map(|h| h.0))
-            .collect();
-        self.by_digest.retain(|digest, _| named.contains(digest));
-    }
-
     /// `project`'s document: the one its entry's `repos_hash` names, if it
     /// is held and is that project's.
     pub fn of(&self, project: &Project) -> Option<&ReposDocument> {

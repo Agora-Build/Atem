@@ -76,16 +76,3 @@ fn a_session_belongs_to_the_project_the_vectors_say() {
         assert_eq!(launch, case["launch"], "{name}");
     }
 }
-
-/// Only documents a listed project names are kept.
-#[test]
-fn documents_no_project_names_are_dropped() {
-    let group = group();
-    let first = project(&group["projects"][0]);
-    let read =
-        |i: usize| ReposDocument::read(group["documents"][i].as_str().unwrap().as_bytes()).unwrap();
-    let mut repos: ProjectRepos = [read(0), read(1)].into_iter().collect();
-    repos.retain_named([&first]);
-    assert_eq!(repos, [read(0)].into_iter().collect());
-    assert!(repos.of(&first).is_some());
-}
