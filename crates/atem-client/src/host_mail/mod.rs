@@ -1,8 +1,9 @@
 //! The mailbox's two signed, sealed objects between hosts (delegated
 //! host-work design II.4.2, II.4.4, III.1; designs/messages-and-tasks.md
 //! §4.1): **`atem-envelope`**, which a host signs and seals to the receiving
-//! host (an item, or a decision about one), and **`atem-result`**, which the host that ran the work sends
-//! back (a status, a refusal or a result). They follow R9.9's push hint: a
+//! host (an item, or a decision about one), and **`atem-result`**, with
+//! which that host tells the sender the item's status there (a receipt,
+//! [`crate::session::items::Receipt`]). They follow R9.9's push hint: a
 //! signed body that names both hosts and the hash of the sealed part, with
 //! the sealed part (`enc`, `ct`) beside it.
 //!
@@ -20,10 +21,8 @@
 //!
 //! - [`body`]: [`MailBody`] (the signed body and its strict reader),
 //!   [`MailFields`] (the body before the seal names its `sealed_hash`),
-//!   [`HostRef`], [`MailItem`], and the plaintexts that are sealed:
-//!   [`EnvelopePlain`] and [`ResultPlain`] (canonical JSON, read back
-//!   exactly);
-//! - [`status`]: what a result's status says of an item;
+//!   [`HostRef`], [`MailItem`], and the plaintext an envelope seals:
+//!   [`EnvelopePlain`] (canonical JSON, read back exactly);
 //! - [`seal`]: [`seal_envelope`] and [`seal_result`] (HPKE base mode with
 //!   R9.9's suite and empty AAD, `info` binding both hosts and the ids, then
 //!   Ed25519 by the sender's `host_key`), their inverse [`unseal_envelope`]
@@ -74,14 +73,12 @@ pub mod native;
 pub mod receive;
 pub mod reference;
 pub mod seal;
-pub mod status;
 #[cfg(test)]
 mod test_support;
 pub mod verified;
 
 pub use body::{
-    EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind, REFUSAL_CODES,
-    ResultPlain, SealedTarget,
+    EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind, SealedTarget,
 };
 pub use mailbox::object_hash;
 #[cfg(feature = "test-vectors")]
@@ -94,7 +91,7 @@ pub use native::{
 };
 pub use receive::{
     AmongVerdict, EnvelopeVerdict, ExpectedResult, Recipient, ResultVerdict, accept_result,
-    accept_result_among, evidence_hash, open_envelope,
+    accept_result_among, cancelled, evidence_hash, open_envelope,
 };
 pub use reference::{
     CurrentHosts, MailboxTransition, Quota, Quotas, ReferenceMailbox, Reset, Usage,

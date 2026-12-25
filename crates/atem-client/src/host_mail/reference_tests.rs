@@ -8,7 +8,7 @@ use crate::host_mail::mailbox::{
     MAX_MAILBOX_MESSAGE_BYTES, MAX_SERVED_OBJECT_BYTES, MailboxSyncResult, MailboxToHost,
 };
 use crate::host_mail::test_support::{CREATED_AT, EXPIRES_AT, Rig};
-use crate::host_mail::{EnvelopePlain, MailFields, seal_envelope_with_ikm};
+use crate::host_mail::{EnvelopePlain, MailBody, MailFields, seal_envelope_with_ikm};
 use crate::membership::Head;
 use crate::session::wire::is_uuid_v4;
 
@@ -22,6 +22,17 @@ const NOW: u64 = CREATED_AT + 60_000;
 /// A lowercase UUID v4 numbered `n`.
 fn uuid(n: u64) -> String {
     format!("00000000-0000-4000-8000-{n:012x}")
+}
+
+/// The answer to a stored put.
+fn stored(request_id: &str, id: &str, online: bool) -> Value {
+    MailboxStored {
+        request_id: request_id.into(),
+        id: id.into(),
+        online,
+    }
+    .to_json()
+    .unwrap()
 }
 
 /// The link of `host_id` at `host_trust_gen`, of this device list.
@@ -155,7 +166,7 @@ impl Station {
             .unwrap();
         let want = match &outcome {
             Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
-                Some(MailboxStored { request_id, id }.to_json().unwrap())
+                Some(stored(&request_id, &id, false))
             }
             Outcome::PutRefused(code) => Some(
                 MailboxPutRefused {
@@ -353,21 +364,30 @@ fn the_same_object_again_is_answered_stored_and_charged_once() {
     );
     let (answer, outcome) = st.send(&a(), text.as_bytes());
     assert_eq!(outcome, Outcome::AlreadyStored { position: 1 });
-    assert_eq!(
-        answer,
-        Some(
-            MailboxStored {
-                request_id,
-                id: uuid(1)
-            }
-            .to_json()
-            .unwrap()
-        )
-    );
+    assert_eq!(answer, Some(stored(&request_id, &uuid(1), false)));
     assert_eq!(st.m.sender_usage("host-a"), usage);
     assert_eq!(st.m.receiver_usage("host-b", 3), usage);
     assert_eq!(st.m.account_usage(), usage);
     assert_eq!(st.mailbox_of(&b()).head, 1);
+}
+
+/// `online` says whether the put's recipient has a link to the Station now
+/// (designs/messages-and-tasks.md §6, `<host> is offline`): of a new object
+/// and of one it already holds.
+#[test]
+fn a_stored_put_says_whether_its_recipient_is_online() {
+    let mut st = Station::new();
+    let (request_id, bytes) = st.put_bytes(&object(1));
+    let (offline, _) = st.send(&a(), &bytes);
+    assert_eq!(offline, Some(stored(&request_id, &uuid(1), false)));
+    st.m = st.m.links_moved(["host-a".to_owned(), "host-b".to_owned()]);
+    let (online, outcome) = st.send(&a(), &bytes);
+    assert_eq!(outcome, Outcome::AlreadyStored { position: 1 });
+    assert_eq!(online, Some(stored(&request_id, &uuid(1), true)));
+    // Another host's link says nothing of host-b's.
+    st.m = st.m.links_moved(["host-a".to_owned()]);
+    let (gone, _) = st.send(&a(), &bytes);
+    assert_eq!(gone, offline);
 }
 
 #[test]
@@ -895,12 +915,7 @@ fn a_call_the_station_cant_read_is_dropped_unanswered_and_counted() {
     short_ct["object"]["ct"] = json!(crate::encoding::b64u(&[0u8; 15]));
     let mut upper = good.clone();
     upper["request_id"] = json!("55AA5BAB-E253-4B6C-A83F-C86E6B028AA1");
-    let answer = MailboxStored {
-        request_id: uuid(1),
-        id: uuid(1),
-    }
-    .to_json()
-    .unwrap();
+    let answer = stored(&uuid(1), &uuid(1), false);
     let texts = [
         b"not json".to_vec(),
         no_id.to_string().into_bytes(),
@@ -1530,7 +1545,7 @@ impl Station {
             .unwrap();
         let want = match &t.outcome {
             Outcome::Stored { .. } | Outcome::AlreadyStored { .. } => {
-                Some(MailboxStored { request_id, id }.to_json().unwrap())
+                Some(stored(&request_id, &id, false))
             }
             Outcome::PutRefused(code) => Some(
                 MailboxPutRefused {

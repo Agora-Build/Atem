@@ -3,6 +3,7 @@
 
 use super::{MAX_AGENTS, Status};
 use crate::identity::atem_id_ok;
+use crate::membership::projects::Project;
 use crate::session::wire::is_session_id;
 
 /// A reason's bound: the `task_status` hint detail's.
@@ -166,6 +167,17 @@ impl Reason {
             | Reason::AnswerNotRead => Some(true),
             _ => None,
         }
+    }
+
+    /// Why the hosts `a` and `b` may not send to each other under
+    /// `project`, a project as a device list holds it (none: it is
+    /// removed); none when they may (§2, §10).
+    pub fn of_project(project: Option<&Project>, a: &str, b: &str) -> Option<Reason> {
+        let Some(project) = project.filter(|p| p.messaging) else {
+            return Some(Reason::MessagingOff);
+        };
+        let holds = |host: &str| project.hosts.iter().any(|h| h == host);
+        (!holds(a) || !holds(b)).then_some(Reason::SenderLeftTheProject)
     }
 
     const fn fixed_text(&self) -> &'static str {

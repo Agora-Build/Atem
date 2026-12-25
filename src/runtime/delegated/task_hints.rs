@@ -10,21 +10,17 @@
 //!   id: the hint names it in the clear, so the task id stays sealed. Every
 //!   other task's is null.
 //! - **Owed** at its admission (its insert, [`Store::enqueue`] and
-//!   [`Store::insert_closed`]) and at each settling (a write that moves it
-//!   into `completed`, `failed`, `expired` or `cancelled`: a resolved unknown
-//!   outcome included; `outcome_unknown` keeps its own alert hint). In
-//!   memory for one run of the store, as the alerts' hints are
-//!   (`alerts::HintWatch`): a broker restart ends the hints, and what was
-//!   owed before it is never hinted.
+//!   [`Store::insert_closed`]) and at each change into Paused with its turn
+//!   over, Completed or Cancelled (the store's one write of a status). In
+//!   memory for one run of the store: a broker restart ends the hints, and
+//!   what was owed before it is never hinted.
 //! - **Read** by the bridge's pass ([`Store::task_hint_changes`]) from the
 //!   committed rows only (durable before visible): a task whose insert or
-//!   settling rolled back tells nothing; an admission tells the task's state
-//!   when it is read (a task that settled meanwhile is hinted once, settled);
-//!   a task of unknown outcome tells nothing.
-use crate::runtime::host_work::{Store, WorkRecord};
+//!   change rolled back tells nothing; an admission tells the task's status
+//!   when it is read (a task that settled meanwhile is hinted once, settled).
+use crate::runtime::host_work::{State, Store, WorkRecord};
 use crate::session_protocol::r9::push::TaskStatusFact;
 use anyhow::Result;
-use atem_client::session::host_work::WorkState;
 use rusqlite::OptionalExtension;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -34,8 +30,8 @@ use std::collections::BTreeMap;
 enum Owed {
     /// Admitted in this run: its hint tells whatever state it is in.
     Admitted,
-    /// Settled in this run: its hint tells it settled (nothing if that
-    /// write rolled back).
+    /// Its turn over, or it is finished, in this run: its hint tells that
+    /// (nothing if that write rolled back).
     Settled,
 }
 
@@ -58,13 +54,10 @@ impl TaskHintWatch {
     }
 }
 
-/// The settling states a `task_status` hint tells of (designs/offline-tasks.md
-/// §4.4: `completed`, `failed`, `expired`, `cancelled`).
-pub fn settles(state: WorkState) -> bool {
-    matches!(
-        state,
-        WorkState::Completed | WorkState::Failed | WorkState::Expired | WorkState::Cancelled
-    )
+/// Whether a `task_status` hint tells of `state` (designs/offline-tasks.md
+/// §4.4): finished, or Paused with its turn over.
+fn settled(state: &State) -> bool {
+    state.finished() || state.undecided()
 }
 
 /// The sender device of a native's task: a native member's (`member:<id>`).
@@ -87,29 +80,12 @@ impl Store {
         }
     }
 
-    /// Whether writing `record` settles it (a native's task moving
-    /// into a settling state, read against its row before the write): its
-    /// settling's hint is owed once the write is done
-    /// ([`Store::owe_settling_hint`]).
-    pub(crate) fn settles_on_write(&self, record: &WorkRecord) -> Result<bool> {
-        if native_sender(record).is_none() || !settles(record.status.state) {
-            return Ok(false);
-        }
-        let state = serde_json::to_value(record.status.state)?;
-        let before: Option<String> = self
-            .db
-            .query_row(
-                "SELECT state FROM work WHERE id=?1",
-                [&record.task.task_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        Ok(before.as_deref() != state.as_str())
-    }
-
-    /// `record` was just written settled (see [`Store::settles_on_write`]).
+    /// `record`'s status was just written changed: a native's task whose turn
+    /// is over, or that is finished, owes its sender a hint.
     pub(crate) fn owe_settling_hint(&self, record: &WorkRecord) {
-        self.task_hints.owe(&record.task.task_id, Owed::Settled);
+        if native_sender(record).is_some() && settled(&record.state) {
+            self.task_hints.owe(&record.task.task_id, Owed::Settled);
+        }
     }
 
     /// The task `task_id`'s `hint_id`, if it has one (tests).
@@ -141,33 +117,32 @@ impl Store {
         }
         let mut facts = Vec::new();
         for (task_id, why) in &owed {
-            let row: Option<(String, Option<String>)> = self
+            let hint_id: Option<String> = self
                 .db
-                .query_row(
-                    "SELECT record,hint_id FROM work WHERE id=?1",
-                    [task_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            let Some((record, Some(hint_id))) = row else {
+                .query_row("SELECT hint_id FROM work WHERE id=?1", [task_id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+                .flatten();
+            let Some(hint_id) = hint_id else {
                 continue;
             };
-            let Ok(record) = serde_json::from_str::<WorkRecord>(&record) else {
+            // A record that no longer reads tells nothing.
+            let Ok(Some(record)) = self.work(task_id) else {
                 continue;
             };
             let Some(device_id) = native_sender(&record) else {
                 continue;
             };
-            let state = record.status.state;
-            if state == WorkState::OutcomeUnknown || (*why == Owed::Settled && !settles(state)) {
+            if *why == Owed::Settled && !settled(&record.state) {
                 continue;
             }
             facts.push(TaskStatusFact {
                 hint_id,
                 device_id: device_id.to_owned(),
                 task_id: task_id.clone(),
-                state,
-                detail: record.status.detail.clone(),
+                status: record.state.status,
+                reason: record.state.reason,
             });
         }
         let mut now_owed = self.task_hints.owed.borrow_mut();

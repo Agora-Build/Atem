@@ -3,10 +3,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::agent_options;
 use atem_client::session::host_work::{
-    ContextKind, ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
-    WorkStatus, WorkTask,
+    ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkTask,
 };
-use atem_client::session::items::{Aim, Target};
+use atem_client::session::items::{Aim, Reason, Status, Target};
 use atem_client::session::wire;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -17,7 +16,6 @@ use std::path::{Path, PathBuf};
 
 use super::adopt::SpawnRequest;
 use super::agent_auth::{AuthMode, ModeEnv};
-use super::delegated::details::DEADLINE_PASSED_OUTCOME_UNKNOWN;
 use super::protocol::LaunchEnv;
 
 pub const CONFIG_FILE: &str = "runtime.toml";
@@ -25,17 +23,17 @@ pub const CONFIG_FILE: &str = "runtime.toml";
 /// record closed a day after it settled past its deadline
 /// (`Store::drop_payloads`) is kept but no longer counts.
 pub const MAX_RECORDS: usize = 4096;
-/// Unfinished tasks (`UNFINISHED`): those that hold, or wait for, a place in
-/// their session's queue. A task awaiting its result or with an unknown
-/// outcome is not counted: `MAX_RECORDS` and its expiry bound it.
+/// Unfinished tasks (`UNFINISHED`): Delivered, Consumed or Working
+/// (designs/messages-and-tasks.md §13).
 pub const MAX_QUEUED: usize = 256;
 const UNFINISHED: &str =
-    "SELECT count(*) FROM work WHERE state IN ('queued','blocked','submitting','submitted')";
-/// The detail of a task that was still awaiting its result at its deadline.
-pub const EXPIRED_AWAITING: &str = "expired awaiting a result";
-/// The detail of a task completed with an explicit result: a `done`
-/// resolution (`work_resolve`, design I.4.6).
-pub const RESULT_PUBLISHED: &str = "explicit correlated result published";
+    "SELECT count(*) FROM work WHERE status IN ('delivered','consumed','working')";
+/// The tasks that hold, or wait for, their agent (`Store::active_tasks`):
+/// not finished, and not Paused with the turn over ([`Reason::turn_over`]).
+const ACTIVE: &str = "SELECT id,record,status,reason,n,at_ms FROM work
+    WHERE status IN ('delivered','consumed','working')
+    OR (status='paused' AND reason IN ('waiting for approval','waiting for an answer'))
+    ORDER BY rowid";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it was creating) never got ready: nothing was spawned.
 pub const NEVER_READY: &str = "its workspace was never ready; nothing was started";
@@ -48,10 +46,6 @@ const SIGN_IN_ENDED_AT_START: &str = "the agent's sign-in ended (sign_in_failed)
 /// it created) was ready but which was never handed to the launcher (it
 /// waited for its sender or the control state): nothing was spawned.
 pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
-/// The detail of a task whose record this build can't read
-/// (`Store::fail_unreadable`).
-pub const RECORD_UNREADABLE: &str = "record unreadable";
-
 /// The host's configuration: `runtime.toml` as [`Config::load`] read it,
 /// only the entries that hold. With no file it is the default: the built-in
 /// profiles and no folder.
@@ -1040,6 +1034,114 @@ impl LaunchRecord {
     }
 }
 
+/// A task's status on this host (designs/messages-and-tasks.md §5 to §7):
+/// the status, its reason, the host's counter `n` and when they last
+/// changed, wall ms. A row of `work` holds them in columns of their own;
+/// `n` and `at` are the store's ([`Store::save_work`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub status: Status,
+    pub reason: Option<Reason>,
+    pub n: u64,
+    pub at: u64,
+}
+
+impl Default for State {
+    /// A task just taken: Delivered, `n` 1.
+    fn default() -> Self {
+        Self {
+            status: Status::Delivered,
+            reason: None,
+            n: 1,
+            at: crate::session_protocol::membership::host_now().wall_ms,
+        }
+    }
+}
+
+impl State {
+    /// Columns `status`, `reason`, `n` and `at_ms` of a row, from column
+    /// `i` on.
+    pub(super) fn read(row: &rusqlite::Row, i: usize) -> rusqlite::Result<Self> {
+        let unreadable = |i: usize| {
+            rusqlite::Error::InvalidColumnType(i, "status".into(), rusqlite::types::Type::Text)
+        };
+        let status = Status::parse(&row.get::<_, String>(i)?).ok_or_else(|| unreadable(i))?;
+        let reason = match row.get::<_, Option<String>>(i + 1)? {
+            None => None,
+            Some(text) => Some(Reason::parse(status, &text).ok_or_else(|| unreadable(i + 1))?),
+        };
+        Ok(Self {
+            status,
+            reason,
+            n: row.get(i + 2)?,
+            at: row.get(i + 3)?,
+        })
+    }
+
+    /// `reason`, with the status §6 ties it to.
+    pub fn set(&mut self, reason: Reason) {
+        if let Some(status) = reason.status() {
+            self.status = status;
+            self.reason = Some(reason);
+        }
+    }
+
+    /// `status`, which carries no reason.
+    pub fn enter(&mut self, status: Status) {
+        self.status = status;
+        self.reason = None;
+    }
+
+    /// Completed or Cancelled: final.
+    pub fn finished(&self) -> bool {
+        self.status
+            .finished(atem_client::session::items::Kind::Task)
+    }
+
+    /// Paused with its turn over: a person decides (§9).
+    pub fn undecided(&self) -> bool {
+        self.reason.as_ref().and_then(Reason::turn_over) == Some(true)
+    }
+
+    /// An agent took it and its turn isn't over: Consumed, Working, or
+    /// Paused with its turn alive.
+    pub fn in_turn(&self) -> bool {
+        match self.status {
+            Status::Consumed | Status::Working => true,
+            Status::Paused => !self.undecided(),
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for State {
+    /// Its status, and its reason in brackets.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.status.as_str())?;
+        match &self.reason {
+            Some(reason) => write!(f, " ({})", reason.as_text()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A Cancelled reason in a record, as its text.
+mod ending {
+    use super::{Reason, Status};
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(reason: &Option<Reason>, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&reason.as_ref().map(Reason::as_text).unwrap_or_default())
+    }
+
+    pub fn deserialize<'d, D: Deserializer<'d>>(d: D) -> Result<Option<Reason>, D::Error> {
+        let text = String::deserialize(d)?;
+        Reason::parse(Status::Cancelled, &text)
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("no reason"))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkRecord {
     pub principal: String,
@@ -1066,7 +1168,13 @@ pub struct WorkRecord {
     pub named: Option<String>,
     pub digest: String,
     pub task: WorkTask,
-    pub status: WorkStatus,
+    /// Its status: the row's columns, never part of the record's text.
+    #[serde(skip)]
+    pub state: State,
+    /// Its latest attempt (`delegated::attempts`): the session host's
+    /// receipt of its prompt has this id. None before its first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
     /// The provider turn the task's prompt became, stored once the runtime
     /// saw the prompt accepted: a reply is bound to it, after a restart too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1081,40 +1189,13 @@ pub struct WorkRecord {
     /// Who sent the task and what it was admitted under (design I.1.3,
     /// I.4.1), frozen before the enqueue was answered.
     pub delegated: crate::runtime::delegated::Admission,
-    /// A task of unknown outcome whose deadline passed unresolved (design
-    /// I.4.6, host-work-v1 §11.6 "Unknown outcomes"): it stays
-    /// `outcome_unknown`, with its alert, until it is resolved (no reply moves
-    /// it any more: `apply_reply`, and a reply then is refused `expired`), and
-    /// no longer holds its session (`work_waits` has no row for it, so no pass
-    /// reads it again). Set once, by `Store::settle_due`, and kept as a fact of
-    /// its history once the task is resolved (the triggers read it only with
-    /// `outcome_unknown`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub deadline_passed: bool,
-    /// A host sender's or a native's mailbox `cancel` that reached the
-    /// task while its attempt waited `accepted` (design II.8; review N1;
-    /// designs/offline-tasks.md §3.5): the cancel's object id, written in
-    /// the admission's transaction. The start check refuses the
-    /// task (`Event::Cancelled`), so the attempt's withdrawal, whoever makes
-    /// it (the admission's followup, the dispatch, the start's recovery),
-    /// settles it `cancelled`; an attempt found started instead runs, and
-    /// the cancel is answered `busy` by this id, the mark cleared. None on
-    /// every other task, whose record is as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancel_id: Option<String>,
-    /// A device-list entry's stop of a host sender's task whose attempt
-    /// was live when the entry reached it (review H1; the owner's decision
-    /// 2026-11-22, per entry): the first stopping entry's event and `seq`,
-    /// written in host-work's device-list effects' transaction
-    /// (`host_senders::list_effects`). The start check refuses the task
-    /// with it, after a host sender's own cancel, whatever the head shows,
-    /// so the attempt's withdrawal, whoever makes it (the effects'
-    /// followup, the dispatch, the start's recovery), settles the task with
-    /// that event, across a crash, a receipt-database fault or a halted
-    /// journal; an attempt found started instead runs, and the mark goes.
-    /// None on every other task, whose record is as before.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub list_stop: Option<crate::runtime::delegated::host_senders::ListStop>,
+    /// Why the task is Cancelled once its attempt is stopped: the first of
+    /// its sender's or its owner's cancel, its expiry, a control record's
+    /// revoke and a device-list entry that reached it while its attempt was
+    /// live or its turn ran, written before anything acts on it. The start
+    /// check refuses a task that has it. None on every other task.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "ending")]
+    pub ending: Option<Reason>,
     /// A rollback task (`work_interrupt` with `rollback`, feature
     /// `host.interrupt_rollback`; owner decision 2026-12-15, for Astation's
     /// agreement): the interrupted task it undoes. The same request again
@@ -1171,7 +1252,7 @@ pub struct RollbackOf {
 }
 
 impl WorkRecord {
-    /// A record of `task`, queued, admitted under `admission`: from
+    /// A record of `task`, Delivered, admitted under `admission`: from
     /// `from_session`, at the session its target names, if it names one.
     pub fn new(
         admission: crate::runtime::delegated::Admission,
@@ -1179,7 +1260,6 @@ impl WorkRecord {
         from_session: Option<String>,
         task: WorkTask,
         digest: String,
-        detail: &str,
     ) -> Self {
         Self {
             principal: admission.principal.clone(),
@@ -1189,26 +1269,18 @@ impl WorkRecord {
             project: String::new(),
             named: None,
             digest,
-            status: WorkStatus {
-                task_id: task.task_id.clone(),
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state: WorkState::Queued,
-                detail: detail.to_owned(),
-                result: None,
-                resolved: None,
-            },
+            state: State::default(),
+            attempt_id: None,
             task,
             turn_id: None,
             user_message_id: None,
             delegated: admission,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
+            ending: None,
             rollback_of: None,
         }
     }
 
-    /// A test's queued task of `admission`'s sender, for a session of host
+    /// A test's task of `admission`'s sender, for a session of host
     /// `host` of `acct`.
     #[cfg(test)]
     pub fn for_test(admission: crate::runtime::delegated::Admission) -> Self {
@@ -1233,14 +1305,7 @@ impl WorkRecord {
         let digest = atem_client::session::host_work::digest(task.task_id.as_bytes());
         Self {
             project: "local:project".into(),
-            ..Self::new(
-                admission,
-                String::new(),
-                None,
-                task,
-                digest,
-                "waiting for a ready agent",
-            )
+            ..Self::new(admission, String::new(), None, task, digest)
         }
     }
 
@@ -1249,6 +1314,13 @@ impl WorkRecord {
         self.agent
             .clone()
             .ok_or_else(|| anyhow::anyhow!("task {} has no agent", self.task.task_id))
+    }
+
+    /// Its turn is over without the task being finished: Cancelled for what
+    /// stopped it ([`WorkRecord::ending`]), else Paused for `reason`, for a
+    /// person to decide.
+    pub fn turn_over(&mut self, reason: Reason) {
+        self.state.set(self.ending.clone().unwrap_or(reason));
     }
 
     /// The session it runs on; `""` while no agent matched its address.
@@ -1271,27 +1343,13 @@ impl WorkRecord {
     }
 
     /// Drops what the task carried (`Store::drop_payloads`): its prompt,
-    /// its context's text, its mark, and the copy of a reply a result
-    /// delivery's result is. Every id, digest, state and detail stays, the
-    /// attachment descriptors too, a resolution's explicit result
-    /// (`work_resolve`), which `work_query` answers whole, and the snapshot
-    /// naming the task's own reply (`ContextSnapshot::naming_reply`: ids and
-    /// a digest, nobody's text), without which a reader refuses the
-    /// completed status (`WorkStatus::valid`).
+    /// its context's text and its mark. Every id, digest and the attachment
+    /// descriptors stay.
     fn drop_payload(&mut self) {
         self.task.prompt.clear();
         drop_context(&mut self.task.context);
         // A mark's URL, title and annotations are the sender's text too.
         self.task.mark = None;
-        let task_id = &self.task.task_id;
-        if let Some(result) = self
-            .status
-            .result
-            .as_mut()
-            .filter(|r| r.kind == ContextKind::Result && !r.names_reply_of(task_id))
-        {
-            result.text.clear();
-        }
     }
 }
 
@@ -1371,26 +1429,23 @@ const OPEN_COUNT: &str = "SELECT count(*) FROM open_records WHERE kind=?1";
 // (`CROSS JOIN` keeps that order) and the record tables only by their
 // primary key, so what is closed is never read again.
 
-/// Settled tasks past the cutoff whose reply is no longer publishing and
+/// Finished tasks past the cutoff whose reply is no longer publishing and
 /// whose reply's carrier (the task delivering it to its local sender), if
-/// any, settled too. A record that isn't JSON is due at once (it is closed
-/// as it is, `Store::fail_unreadable`). A task of unknown outcome counts as
-/// settled here, the carrier too (design I.4.6, "Capacity"): unresolved, it
-/// never expires, and drops its payloads a day after its deadline all the
-/// same.
+/// any, finished too. A record that isn't JSON is due at once (it is closed
+/// as it is, `Store::fail_unreadable`). A Paused task is never due: its
+/// request is what it is decided on.
 const DUE_TASKS: &str = "SELECT w.id FROM open_records o CROSS JOIN work w ON w.id=o.id
-    WHERE o.kind='work'
-    AND w.state IN ('completed','failed','cancelled','expired','outcome_unknown')
+    WHERE o.kind='work' AND w.status IN ('completed','cancelled')
     AND CASE WHEN json_valid(w.record) THEN json_extract(w.record,'$.task.expires_at')
         ELSE 0 END<=?1
     AND NOT EXISTS(SELECT 1 FROM results r LEFT JOIN work c ON c.id=r.work_id
         WHERE r.task_id=w.id AND (r.state='publishing'
-        OR c.state NOT IN ('completed','failed','cancelled','expired','outcome_unknown')))
+        OR c.status NOT IN ('completed','cancelled')))
     ORDER BY w.rowid";
 
 /// Items sent from here past the cutoff, whatever became of them.
 const DUE_SENDS: &str = "SELECT x.id FROM open_records o CROSS JOIN outbox x ON x.id=o.id
-    WHERE o.kind='outbox' AND x.state!='publishing'
+    WHERE o.kind='outbox' AND NOT x.publishing
     AND json_extract(x.record,'$.expires_at')<=?1
     ORDER BY x.rowid";
 
@@ -1413,13 +1468,10 @@ const KEPT_TOTAL: &str = "SELECT coalesce((SELECT bytes FROM kept_replies WHERE 
 const KEPT_OLDEST: &str = "SELECT task_id,kept_bytes FROM results
     WHERE kept_bytes IS NOT NULL ORDER BY retain_until_ms,rowid LIMIT 1";
 
-/// The waiting tasks due (`Store::settle_due`), through the due index.
-const DUE_WAITS: &str = "SELECT id FROM work_waits WHERE due_ms<=?1";
-
 /// The open launches and tasks (`Store::open_launches`, `open_tasks`).
 const OPEN_LAUNCHES: &str = "SELECT l.record FROM open_records o
     CROSS JOIN launches l ON l.id=o.id WHERE o.kind='launches' ORDER BY l.rowid";
-const OPEN_TASKS: &str = "SELECT w.id,w.record FROM open_records o
+const OPEN_TASKS: &str = "SELECT w.id,w.record,w.status,w.reason,w.n,w.at_ms FROM open_records o
     CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY w.rowid";
 
 /// An open task names upload `?2` of owner `?1`, among its attachments or as
@@ -1477,6 +1529,13 @@ pub(super) fn kept_table_scans(db: &Connection, sql: &str) -> (Vec<String>, Vec<
         .cloned()
         .collect();
     (steps, scans)
+}
+
+/// A task's record from its text, with its row's `state`.
+fn read_work(text: &str, state: State) -> Option<WorkRecord> {
+    let mut record: WorkRecord = serde_json::from_str(text).ok()?;
+    record.state = state;
+    Some(record)
 }
 
 pub struct Store {
@@ -1542,56 +1601,22 @@ fn record_text(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
     Ok(row.get_ref(i)?.as_str().unwrap_or_default().to_string())
 }
 
-/// `work_waits` holds one row per task awaiting its result or of unknown
-/// outcome: when it is next due (`due_ms`: its deadline, compared with the
-/// delegated clock; a record that isn't JSON is due at once) and the session
-/// it ran on. Triggers on `work` keep it, so the scheduling passes read these
-/// columns through their indexes and never a task's record
-/// (`Store::settle_due`, `holds_unknown_outcome`).
-///
-/// A task of unknown outcome whose deadline passed
-/// (`WorkRecord::deadline_passed`, design I.4.6) has no row: it is due for
-/// nothing and holds no session, so no pass reads it again.
-fn track_waits(db: &Connection) -> Result<()> {
-    let waiting = "('awaiting_result','outcome_unknown')";
-    let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
-    let new = "NEW.id,NEW.state,coalesce(json_extract(r,'$.task.expires_at'),0),
-        json_extract(r,'$.agent.session_id')";
-    let held = "NOT (NEW.state='outcome_unknown' AND json_extract(r,'$.deadline_passed') IS 1)";
-    db.execute_batch(&format!(
-        "CREATE TABLE IF NOT EXISTS work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL,
-            due_ms INTEGER NOT NULL, session_id TEXT) WITHOUT ROWID;
-        CREATE INDEX IF NOT EXISTS work_waits_due ON work_waits(due_ms);
-        CREATE INDEX IF NOT EXISTS work_waits_session ON work_waits(session_id, state);
-        CREATE TRIGGER IF NOT EXISTS work_waits_deleted AFTER DELETE ON work BEGIN
-            DELETE FROM work_waits WHERE id=OLD.id;
-        END;
-        CREATE TRIGGER IF NOT EXISTS work_waits_opened AFTER INSERT ON work
-            WHEN NEW.state IN {waiting} BEGIN
-            INSERT OR REPLACE INTO work_waits SELECT {new} FROM {checked} WHERE {held};
-        END;
-        CREATE TRIGGER IF NOT EXISTS work_waits_changed AFTER UPDATE ON work BEGIN
-            DELETE FROM work_waits WHERE id=OLD.id;
-            INSERT INTO work_waits SELECT {new} FROM {checked}
-                WHERE NEW.state IN {waiting} AND {held};
-        END;"
-    ))?;
-    Ok(())
-}
-
 /// The store's own tables; each other part keeps its text beside its code
 /// ([`make_tables`]).
 const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL,
+    CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL,
+        status TEXT NOT NULL, reason TEXT, n INTEGER NOT NULL, at_ms INTEGER NOT NULL,
         hint_id TEXT);
-    CREATE INDEX IF NOT EXISTS work_state ON work(state);
+    CREATE INDEX IF NOT EXISTS work_status ON work(status, reason);
     CREATE TABLE IF NOT EXISTS outbox (
-        id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL,
-        detail TEXT NOT NULL, next_try_ms INTEGER NOT NULL,
+        id TEXT PRIMARY KEY, record TEXT NOT NULL,
+        status TEXT, reason TEXT, n INTEGER NOT NULL DEFAULT 0, at_ms INTEGER NOT NULL,
+        publishing INTEGER NOT NULL, next_try_ms INTEGER NOT NULL DEFAULT 0,
         attempts INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
-    CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state);
+    CREATE INDEX IF NOT EXISTS outbox_status ON outbox(status);
+    CREATE INDEX IF NOT EXISTS outbox_publishing ON outbox(created_ms) WHERE publishing;
     CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
     CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'open');
@@ -1616,17 +1641,13 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT);
     CREATE TABLE IF NOT EXISTS clock_aside (at_ms INTEGER NOT NULL, state);
     CREATE TABLE IF NOT EXISTS attempts (
-        task_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY, n INTEGER NOT NULL,
-        \"end\" TEXT, counted INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+        task_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY,
+        \"end\" TEXT, created_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task_id);
     CREATE UNIQUE INDEX IF NOT EXISTS attempts_live ON attempts(task_id)
         WHERE \"end\" IS NULL;
     CREATE TABLE IF NOT EXISTS intents (
-        task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, reason TEXT NOT NULL,
-        revocation TEXT, created_ms INTEGER NOT NULL, done_ms INTEGER,
-        delivered_turn TEXT, delivered_by TEXT);
-    CREATE UNIQUE INDEX IF NOT EXISTS intents_one
-        ON intents(attempt_id, reason, ifnull(revocation, ''));
+        task_id TEXT NOT NULL, attempt_id TEXT NOT NULL UNIQUE, done_ms INTEGER);
     CREATE INDEX IF NOT EXISTS intents_pending ON intents(task_id)
         WHERE done_ms IS NULL;
     CREATE TABLE IF NOT EXISTS task_turns (
@@ -1643,10 +1664,8 @@ fn make_tables(db: &Connection) -> Result<()> {
     tx.execute_batch(TABLES)?;
     tx.execute_batch(KEPT_REPLIES)?;
     track_open_records(&tx)?;
-    track_waits(&tx)?;
     d::feeds::make_tables(&tx)?;
     for tables in [
-        d::alerts::TABLES,
         d::acks::TABLES,
         d::mailbox_store::TABLES,
         d::native_mail_store::TABLES,
@@ -1931,16 +1950,18 @@ impl Store {
     }
 
     /// Task `id`'s record; none when there is no such task, or its record
-    /// can't be read (an earlier build's, say: `fail_unreadable` settles it
-    /// when a pass reads the tasks), so one such record stops nothing else.
+    /// can't be read (damage, say: `fail_unreadable` settles it when a pass
+    /// reads the tasks), so one such record stops nothing else.
     pub fn work(&self, id: &str) -> Result<Option<WorkRecord>> {
-        let text: Option<String> = self
+        let row = self
             .db
-            .query_row("SELECT record FROM work WHERE id=?1", [id], |r| {
-                record_text(r, 0)
-            })
+            .query_row(
+                "SELECT record,status,reason,n,at_ms FROM work WHERE id=?1",
+                [id],
+                |r| Ok((record_text(r, 0)?, State::read(r, 1)?)),
+            )
             .optional()?;
-        Ok(text.and_then(|s| serde_json::from_str(&s).ok()))
+        Ok(row.and_then(|(text, state)| read_work(&text, state)))
     }
 
     /// The task turns of `session_id`'s process `process_gen` as the work
@@ -1986,73 +2007,55 @@ impl Store {
         self.records(OPEN_LAUNCHES, [])
     }
 
-    /// The tasks `sql` reads (an `id` and a `record` column; `params`), in
-    /// its order. One whose record can't be read is left out
-    /// (`fail_unreadable`).
+    /// The tasks `sql` reads (columns `id`, `record`, `status`, `reason`,
+    /// `n` and `at_ms`; `params`), in its order. One whose record can't be
+    /// read is left out (`fail_unreadable`).
     fn tasks(&self, sql: &str, params: impl rusqlite::Params) -> Result<Vec<WorkRecord>> {
-        let rows: Vec<(String, String)> = {
+        let rows: Vec<(String, String, State)> = {
             let mut q = self.db.prepare(sql)?;
-            q.query_map(params, |r| Ok((r.get(0)?, record_text(r, 1)?)))?
-                .collect::<rusqlite::Result<_>>()?
+            q.query_map(params, |r| {
+                Ok((r.get(0)?, record_text(r, 1)?, State::read(r, 2)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?
         };
         let mut tasks = Vec::with_capacity(rows.len());
-        for (id, text) in rows {
-            match serde_json::from_str(&text) {
-                Ok(task) => tasks.push(task),
-                Err(_) => self.fail_unreadable(&id)?,
+        for (id, text, state) in rows {
+            match read_work(&text, state) {
+                Some(task) => tasks.push(task),
+                None => self.fail_unreadable(&id)?,
             }
         }
         Ok(tasks)
     }
 
-    /// Task `id`'s record; `None` when it can't be read
-    /// (`fail_unreadable`).
-    fn readable_work(&self, id: &str) -> Result<Option<WorkRecord>> {
-        let text = self
-            .db
-            .query_row("SELECT record FROM work WHERE id=?1", [id], |r| {
-                record_text(r, 0)
-            })
-            .optional()?
-            .ok_or_else(|| anyhow!("missing work record"))?;
-        match serde_json::from_str(&text) {
-            Ok(task) => Ok(Some(task)),
-            Err(_) => {
-                self.fail_unreadable(id)?;
-                Ok(None)
-            }
-        }
-    }
-
     /// A task whose record this build can't read (not JSON, or not a task
-    /// it knows: damage, or another build's record) never fails a pass.
-    /// Unsettled, it fails (`RECORD_UNREADABLE`, in its record's `status`
-    /// when the record is a JSON object; other bytes stay as they are) and
-    /// its return grant ends. Settled or not, it is closed at once
-    /// (`open_records`), so no pass reads it again, and its row stays.
-    /// One runtime.log line names it.
+    /// it knows: damage) never fails a pass. Unfinished, it is Cancelled,
+    /// `not accepted`, its bytes as they are, and its return grant ends.
+    /// Finished or not, it is closed at once (`open_records`), so no pass
+    /// reads it again, and its row stays. One runtime.log line names it.
     pub(super) fn fail_unreadable(&self, id: &str) -> Result<()> {
         let tx = self
             .db
             .is_autocommit()
             .then(|| self.db.unchecked_transaction())
             .transpose()?;
-        let failed = self.db.execute(
-            "UPDATE work SET state='failed', record=CASE
-                WHEN json_valid(record) AND json_type(record)='object'
-                THEN json_set(record,'$.status.state','failed','$.status.detail',?2)
-                ELSE record END
-            WHERE id=?1 AND state IN
-            ('queued','blocked','submitting','submitted','awaiting_result','outcome_unknown')",
-            params![id, RECORD_UNREADABLE],
-        )? == 1;
-        if failed {
+        let mut state = self
+            .db
+            .query_row(
+                "SELECT status,reason,n,at_ms FROM work WHERE id=?1",
+                [id],
+                |r| State::read(r, 0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("missing work record"))?;
+        let cancelled = !state.finished();
+        if cancelled {
+            state.set(Reason::NotAccepted);
+            self.write_row(id, None, &mut state)?;
             self.db.execute(
                 "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state IN ('open','consumed')",
                 [id],
             )?;
-            // Its alert ends with it (`failed`).
-            self.end_alert(&self.db, id)?;
         }
         self.db
             .execute("DELETE FROM grant_dues WHERE task_id=?1", [id])?;
@@ -2063,11 +2066,11 @@ impl Store {
         if let Some(tx) = tx {
             tx.commit()?;
         }
-        if failed || closed {
+        if cancelled || closed {
             eprintln!(
                 "atem runtime: host work: task {id}: its record can't be read; {} (record kept)",
-                if failed {
-                    "failed, \"record unreadable\""
+                if cancelled {
+                    "cancelled, \"not accepted\""
                 } else {
                     "closed"
                 }
@@ -2077,46 +2080,31 @@ impl Store {
     }
 
     /// The tasks still open (`open_records`), oldest first: every one not
-    /// settled, and those settled less than a day past their deadline.
+    /// finished, and those finished less than a day past their deadline.
     pub fn open_tasks(&self) -> Result<Vec<WorkRecord>> {
         self.tasks(OPEN_TASKS, [])
     }
 
-    /// The tasks that hold, or wait for, a place in their session's queue
-    /// (`UNFINISHED`, at most `MAX_QUEUED`), oldest first. A task of unknown
-    /// outcome holds its session's queue too, but isn't read here: there may
-    /// be thousands (`holds_unknown_outcome`).
+    /// The tasks that hold, or wait for, their agent (`ACTIVE`), oldest
+    /// first.
     pub fn active_tasks(&self) -> Result<Vec<WorkRecord>> {
-        self.tasks(
-            "SELECT id,record FROM work WHERE state IN ('queued','blocked','submitting','submitted') ORDER BY rowid",
-            [],
-        )
+        self.tasks(ACTIVE, [])
     }
 
-    /// The tasks of `principal` that wait or run (`queued`, `blocked`,
-    /// `submitting`, `submitted`), oldest first: what a control record's
-    /// effects act on (`delegated::effects::act`), the principal filtered in
-    /// SQL so no other sender's record is parsed. A row whose record isn't
-    /// JSON is left out here (the passes that read every task settle it,
-    /// `fail_unreadable`).
-    pub fn active_of(&self, principal: &str) -> Result<Vec<WorkRecord>> {
+    /// The unfinished tasks, `principal`'s or everyone's, oldest first: what
+    /// a control record's and a device-list entry's effects act on, the
+    /// principal filtered in SQL so no other sender's record is parsed. A row
+    /// whose record isn't JSON is left out here (the passes that read every
+    /// task settle it, `fail_unreadable`).
+    pub fn unfinished(&self, principal: Option<&str>) -> Result<Vec<WorkRecord>> {
         self.tasks(
-            "SELECT id,record FROM work WHERE state IN ('queued','blocked','submitting','submitted')
-            AND CASE WHEN json_valid(record) THEN json_extract(record,'$.principal') END=?1
+            "SELECT id,record,status,reason,n,at_ms FROM work
+            WHERE status IN ('delivered','consumed','working','paused') AND json_valid(record)
+            AND (?1 IS NULL
+                OR CASE WHEN json_valid(record) THEN json_extract(record,'$.principal') END=?1)
             ORDER BY rowid",
             [principal],
         )
-    }
-
-    /// A task of unknown outcome holds `session_id`'s queue (until its
-    /// deadline, or a reply or a resolution settles it, design I.4.6),
-    /// through `work_waits`.
-    pub fn holds_unknown_outcome(&self, session_id: &str) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM work_waits WHERE session_id=?1 AND state='outcome_unknown')",
-            [session_id],
-            |r| r.get(0),
-        )?)
     }
 
     fn capacity(&self, table: &str) -> Result<()> {
@@ -2152,18 +2140,9 @@ impl Store {
         Ok(())
     }
 
-    /// Another task fits: within the record and the active queue capacity.
-    pub fn has_room(&self) -> Result<bool> {
-        let tasks = open_records(&self.db, "work")?;
-        let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
-        Ok(tasks < MAX_RECORDS && active < MAX_QUEUED)
-    }
-
     /// Whether [`Store::enqueue`] has room for one more task now: the open
-    /// records' capacity and the unfinished tasks' bound. A request that
-    /// stores its task after acting (`work_interrupt` with `rollback`, whose
-    /// Esc goes first) asks before acting, so neither bound refuses it
-    /// after. `Err` only when the store can't be read.
+    /// records' capacity and the unfinished tasks' bound. `Err` only when
+    /// the store can't be read.
     pub fn work_room(&self) -> Result<bool> {
         if open_records(&self.db, "work")? >= MAX_RECORDS {
             return Ok(false);
@@ -2195,110 +2174,64 @@ impl Store {
             }
             return Ok(false);
         }
-        self.capacity("work")?;
-        let active: usize = self.db.query_row(UNFINISHED, [], |r| r.get(0))?;
-        if active >= MAX_QUEUED {
+        if !self.work_room()? {
             bail!("task queue is full");
         }
-        let state = serde_json::to_value(record.status.state)?;
-        // A native's task's `hint_id`, drawn at its admission
-        // (designs/offline-tasks.md §4.4).
-        self.db.execute(
-            "INSERT INTO work(id,record,state,hint_id) VALUES(?1,?2,?3,?4)",
-            params![
-                record.task.task_id,
-                serde_json::to_string(record)?,
-                state.as_str().unwrap(),
-                crate::runtime::delegated::task_hints::hint_id_for(record)
-            ],
-        )?;
-        self.owe_admission_hint(record);
+        self.insert(record)?;
         Ok(true)
     }
 
-    /// A closed record (designs/offline-tasks.md §3.4): a task the host took
-    /// from a native's mailbox and couldn't admit, inserted settled
-    /// (`failed` or `expired`, with why), in the caller's transaction. It
-    /// takes no queue slot, and is stored whatever the open records'
-    /// capacity (`the host is at capacity` is one of its reasons): it is
-    /// what its sender reads of the task, their number is bounded by the
-    /// native mailbox (each one a claimed object of a native holding
-    /// `control`), and it closes as any settled record does, a day past its
-    /// deadline. A record of its id there already is `request_id_reused`
+    /// A task that came with its sender's decision and is Cancelled as it is
+    /// recorded, inserted in the caller's transaction, so its sender reads
+    /// why. It takes no queue slot and is stored whatever the open records'
+    /// capacity. A record of its id there already is `request_id_reused`
     /// (the caller deduplicated first).
     pub fn insert_closed(&self, record: &WorkRecord) -> Result<()> {
-        if !matches!(record.status.state, WorkState::Failed | WorkState::Expired) {
-            bail!("a closed record is failed or expired");
+        if record.state.status != Status::Cancelled {
+            bail!("a closed record is cancelled");
         }
         if self.work(&record.task.task_id)?.is_some() {
             bail!("request_id_reused");
         }
-        let state = serde_json::to_value(record.status.state)?;
+        self.insert(record)
+    }
+
+    /// A task's row: its status at `n` 1, and a native's `hint_id`, drawn
+    /// here (designs/offline-tasks.md §4.4).
+    fn insert(&self, record: &WorkRecord) -> Result<()> {
+        let id = &record.task.task_id;
         self.db.execute(
-            "INSERT INTO work(id,record,state,hint_id) VALUES(?1,?2,?3,?4)",
+            "INSERT INTO work(id,record,status,reason,n,at_ms,hint_id)
+            VALUES(?1,?2,?3,?4,1,?5,?6)",
             params![
-                record.task.task_id,
+                id,
                 serde_json::to_string(record)?,
-                state.as_str().unwrap(),
+                record.state.status.as_str(),
+                record.state.reason.as_ref().map(Reason::as_text),
+                record.state.at,
                 crate::runtime::delegated::task_hints::hint_id_for(record)
             ],
         )?;
-        // Its one hint tells it settled (designs/offline-tasks.md §4.4).
         self.owe_admission_hint(record);
-        Ok(())
-    }
-
-    /// The deadlines, on the delegated clock `d` (§11.6 "Deadline
-    /// comparisons"), of tasks whose turn ended or can't be known: one
-    /// awaiting its result expires, whatever became of its reply or return
-    /// grant (spec section 10); one of unknown outcome doesn't (design
-    /// I.4.6, §11.6 "Unknown outcomes"): it stops holding its session, its
-    /// detail `deadline passed; outcome unknown`, and stays
-    /// `outcome_unknown`, unresolved, with its alert, until it is resolved
-    /// (`deadline_passed`). The open return grant of either ends. So none
-    /// waits, or holds its session's queue, forever. Read by `work_waits`'
-    /// due time, so a pass reads only what is due. A record that can't be
-    /// read is settled as such (`fail_unreadable`). The tasks it expired.
-    pub fn settle_due(&self, d: u64) -> Result<Vec<String>> {
-        let due: Vec<String> = {
-            let mut q = self.db.prepare(DUE_WAITS)?;
-            q.query_map([d], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
-        };
-        let mut expired = Vec::new();
-        if due.is_empty() {
-            return Ok(expired);
-        }
-        let tx = self.db.unchecked_transaction()?;
-        for id in due {
-            let Some(mut record) = self.readable_work(&id)? else {
-                continue;
-            };
-            let unknown = record.status.state == WorkState::OutcomeUnknown;
-            if unknown {
-                record.deadline_passed = true;
-                record.status.detail = DEADLINE_PASSED_OUTCOME_UNKNOWN.into();
-            } else {
-                record.status.state = WorkState::Expired;
-                record.status.detail = EXPIRED_AWAITING.into();
-            }
-            self.save_work(&record)?;
-            tx.execute(
-                "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state='open'",
-                [&id],
-            )?;
-            if !unknown {
-                expired.push(id);
-            }
-        }
-        tx.commit()?;
-        Ok(expired)
+        self.owe_receipt(record)
     }
 
     /// Whether the store holds an open task: it then needs the delegated
     /// clock, a device list pinned or not (step 4, Decision 10).
     pub fn has_open_tasks(&self) -> Result<bool> {
         Ok(open_records(&self.db, "work")? > 0)
+    }
+
+    /// How many tasks are Paused with their turn over ([`State::undecided`]):
+    /// each waits for a decision.
+    pub fn undecided_tasks(&self) -> Result<u32> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM open_records o CROSS JOIN work w ON w.id=o.id
+            WHERE o.kind='work' AND w.status='paused'
+            AND w.reason NOT IN ('waiting for approval','waiting for an answer')",
+            [],
+            |r| r.get(0),
+        )?)
     }
 
     /// The delegated clock's record in the store at `state`, read only (none
@@ -2326,9 +2259,9 @@ impl Store {
     }
 
     /// The open records due to close at `cutoff` (`open_records`; a closed
-    /// one is never read again): tasks completed, failed, cancelled or
-    /// expired whose reply is no longer publishing and whose reply's
-    /// carrier (the task delivering it to its local sender) settled too;
+    /// one is never read again): finished tasks whose reply is no longer
+    /// publishing and whose reply's carrier (the task delivering it to its
+    /// local sender) finished too;
     /// items sent from here; launches no longer starting. A reply's carrier
     /// has its task's deadline.
     fn payloads_due(&self, cutoff: u64) -> Result<Due> {
@@ -2378,7 +2311,8 @@ impl Store {
         let mut task_sessions = BTreeSet::new();
         for id in &due.tasks {
             // One that can't be read is closed as it is.
-            let Some(mut record) = self.readable_work(id)? else {
+            let Some(mut record) = self.work(id)? else {
+                self.fail_unreadable(id)?;
                 continue;
             };
             if let Some(agent) = &record.agent {
@@ -2388,7 +2322,7 @@ impl Store {
                 uploads.insert((record.attachment_owner.clone(), a.attachment_id.clone()));
             }
             record.drop_payload();
-            self.save_work(&record)?;
+            self.save_work(&mut record)?;
             let reply = tx
                 .query_row(
                     "SELECT record,retain_until_ms FROM results WHERE task_id=?1",
@@ -2513,15 +2447,14 @@ impl Store {
         })
     }
 
-    /// Writes the task. Its return grant, if it has one the change may
-    /// concern (open or consumed, or ended while the task waits for its
-    /// result), is due at once (`grant_dues`: `collab_result_pass` takes it
-    /// on its next pass), so no pass has to read grants nothing happened to.
-    /// The task's alert follows its state in the same transaction
-    /// (`track_alert`: raised when it becomes `outcome_unknown`, ended when
-    /// it leaves it or is resolved; host-work-v1 §11.3), in the caller's
-    /// transaction or, without one, in its own.
-    pub fn save_work(&self, record: &WorkRecord) -> Result<()> {
+    /// Writes the task: its record, its status and its reason
+    /// ([`Store::write_row`]), in the caller's transaction or, without one,
+    /// in its own; `record.state` then has the row's `n` and `at`. A change
+    /// owes a host sender its receipt and a native its hint. Its return
+    /// grant, if it has one the change may concern, is due at once
+    /// (`grant_dues`: `collab_result_pass` takes it on its next pass), so no
+    /// pass has to read grants nothing happened to.
+    pub fn save_work(&self, record: &mut WorkRecord) -> Result<()> {
         let tx = self
             .db
             .is_autocommit()
@@ -2545,7 +2478,7 @@ impl Store {
     /// so the reply gets its 30 days as the task settles (`write_work`).
     pub fn complete_task(
         &self,
-        record: &WorkRecord,
+        record: &mut WorkRecord,
         reply: Option<&super::collab::results::ResultRow>,
     ) -> Result<()> {
         let tx = self.immediate()?;
@@ -2559,7 +2492,7 @@ impl Store {
     pub fn write_completed(
         &self,
         tx: &rusqlite::Transaction<'_>,
-        record: &WorkRecord,
+        record: &mut WorkRecord,
         reply: Option<&super::collab::results::ResultRow>,
     ) -> Result<()> {
         match reply {
@@ -2574,21 +2507,39 @@ impl Store {
         self.write_work(record)
     }
 
-    fn write_work(&self, record: &WorkRecord) -> Result<()> {
-        let state = serde_json::to_value(record.status.state)?;
-        // A native's task settling owes its sender a hint
-        // (designs/offline-tasks.md §4.4), read before the write.
-        let settles = self.settles_on_write(record)?;
-        if self.db.execute(
-            "UPDATE work SET record=?2,state=?3 WHERE id=?1",
+    /// The one write of a task's row after its insert: its record (none: its
+    /// bytes stay), its status and its reason in one statement, which alone
+    /// raises `n`: by one, and moves `at_ms`, when the status or the reason
+    /// is another. `state` gets the row's `n` and `at`. Whether it changed.
+    fn write_row(&self, id: &str, record: Option<&str>, state: &mut State) -> Result<bool> {
+        let before: u64 = self
+            .db
+            .query_row("SELECT n FROM work WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("missing work reservation"))?;
+        (state.n, state.at) = self.db.query_row(
+            "UPDATE work SET record=coalesce(?2,record), status=?3, reason=?4,
+                n=n+(status IS NOT ?3 OR reason IS NOT ?4),
+                at_ms=CASE WHEN status IS NOT ?3 OR reason IS NOT ?4 THEN ?5 ELSE at_ms END
+            WHERE id=?1 RETURNING n,at_ms",
             params![
-                record.task.task_id,
-                serde_json::to_string(record)?,
-                state.as_str().unwrap()
+                id,
+                record,
+                state.status.as_str(),
+                state.reason.as_ref().map(Reason::as_text),
+                crate::session_protocol::membership::host_now().wall_ms
             ],
-        )? != 1
-        {
-            bail!("missing work reservation");
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok(state.n != before)
+    }
+
+    fn write_work(&self, record: &mut WorkRecord) -> Result<()> {
+        let text = serde_json::to_string(record)?;
+        let id = record.task.task_id.clone();
+        if self.write_row(&id, Some(&text), &mut record.state)? {
+            self.owe_settling_hint(record);
+            self.owe_receipt(record)?;
         }
         // Where its turn is found again by its session's process
         // (`task_turns`; designs/task-results.md §3.2).
@@ -2604,22 +2555,14 @@ impl Store {
                 ],
             )?;
         }
-        let waits = matches!(
-            record.status.state,
-            WorkState::AwaitingResult | WorkState::OutcomeUnknown
-        );
         self.db.execute(
             "INSERT OR REPLACE INTO grant_dues(task_id,due_ms) SELECT task_id,0 FROM return_grants
-            WHERE task_id=?1 AND (state IN ('open','consumed') OR ?2)",
-            params![record.task.task_id, waits],
+            WHERE task_id=?1 AND state='open'",
+            [&record.task.task_id],
         )?;
-        // Settled: its reply, if it has one (or once it has: a reply after a
-        // `failed` resolution is written with its task), is kept 30 days
-        // from now (design I.4.7). Once only.
-        if matches!(
-            record.status.state,
-            WorkState::Completed | WorkState::Failed | WorkState::Cancelled | WorkState::Expired
-        ) {
+        // Finished: its reply, if it has one, is kept 30 days from now
+        // (design I.4.7). Once only.
+        if record.state.finished() {
             self.db.execute(
                 "UPDATE results SET retain_until_ms=?2 WHERE task_id=?1 AND retain_until_ms IS NULL",
                 params![
@@ -2630,10 +2573,7 @@ impl Store {
                 ],
             )?;
         }
-        if settles {
-            self.owe_settling_hint(record);
-        }
-        self.track_alert(&self.db, record)
+        Ok(())
     }
 
     /// At a start: a launch still starting is started (its worker is

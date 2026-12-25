@@ -31,7 +31,7 @@ and the request correlation applied to every result, a duplicate key
 refused; not the channel binding of `attachment_gen` and `channel_id`,
 which only the connection has),
 `host_work_interrupt_rollback_allowed(features)` (true only when the
-welcome's features list both `host.delegated` and
+welcome's features list both `host.work` and
 `host.interrupt_rollback`: `send_json` refuses a `work_interrupt` with
 `rollback` otherwise, `host feature not available`; for an app deciding
 whether to offer "stop and roll back") and
@@ -40,31 +40,17 @@ feature check of a request: false when the reader refuses it, else its
 op's feature listed and each gated form's own, `rollback` among them);
 the conformance suites run `requests-v1.json`'s `cases`, `gates`,
 `answers`, `reply` results (each as the answer to its
-`reply_query`) and `work` results (each as the answer to
-the `work_query` of its own task) through them. Apps still inspect errors and each result state.
+`reply_query`) and `item` results (each as the answer to
+the `work_query` of its own task) through them. Apps still inspect errors and each item's status.
 
-A `completed` `work` status's `result` is a `memory` or `vault` snapshot,
-or the `result` snapshot naming the task's own reply (kind `result`, id
-`result:<result_id>` of the status's task, version 1, its text exactly
-`jcs({"digest","result_id","task_id"})`, or without `digest` when it names
-no reply; host-work-v1 §4 "Status"). The core takes it (the reader change
-of the task-results design, `designs/task-results.md` §1.2, **agreed with
-Astation, #120 7689758065**) and it reaches the app unchanged in the Family
-JSON; read the reply itself with `reply_query`, whose `digest` the naming
-carries. A host writes it for a task completed at its turn's end
-(`host.turn_results`, `host_work::TURN_RESULTS_FEATURE`). An SDK before this change refuses such a status and the
-connection drops the channel (Astation's pin `atem-client-sdk-600b421abbbb`
-among them), so apps move to this pin before any host sends it. Requests
-don't change: `work_resolve` still carries a `memory` or `vault` snapshot
-only. The Rust core also names (a constant, not exported by
-the bindings) the session feature
-`chat.task_turns` (`revision::CHAT_TASK_TURNS`, now in the host's feature
-lists: below).
+The Rust core also names (a constant, not exported by the bindings) the
+session feature `chat.task_turns` (`revision::CHAT_TASK_TURNS`, now in the
+host's feature lists: below).
 
 | Feature | Operations | Contract |
 |---|---|---|
 | `host.launch` | `host_profiles`, `host_launch_query`; `host_launch` is gated on `host.workspaces` (below), its `workspace` being required | [Host work](atem-host-work-v1.md) |
-| `host.work` | `work_enqueue` (its task's `target` one session or a project's address, its optional `mark`), `work_query`, `work_cancel` | [Host work](atem-host-work-v1.md) |
+| `host.work` | `work_enqueue` (its task's `target` one session or a project's address, its optional `mark`), `work_query`, `work_cancel`, `work_interrupt`: each answered with the task's status, an `item` (`item_result_read`; "Items" below) | [Host work](atem-host-work-v1.md), [Messages and tasks](../messages-and-tasks.md) |
 | `host.reply` | `reply_query` | [Host work](atem-host-work-v1.md#reply) |
 | `host.messages` (no host lists it yet) | `message_publish`, `message_query` | [Messages and tasks](../messages-and-tasks.md) |
 | `host.workspaces` (listed with hosting on; the Stage 1 wire agreed with Astation, #120 comment 7476817767) | `workspace_list`, `workspace_browse`, `workspace_delete`, and `host_launch` (its required `workspace`: the core sends it only with this feature listed) | [Host work §3](atem-host-work-v1.md#workspaces-hostworkspaces) |
@@ -74,16 +60,8 @@ lists: below).
 | `chat.force_send` (session-v1 §6; every host lists it; the contract, #120 comment 7669873033, confirmed by Astation, #120 comments 7670129358 and 7670006426; the refusal texts and where the message shows in history are Atem's readings, for Astation's agreement) | `submit_prompt(session_id, request_id, text, deliver, now)` (WASM `submitPrompt(sessionId, requestId, text, nowMs, deliver)`, `deliver` last, the string `"force_send"` or `undefined`, so a four-argument caller is unchanged) with `deliver` `Deliver::ForceSend` marks the prompt `deliver: "force_send"`; refused (`Request` "host feature not available", nothing sealed) when the welcome doesn't list the feature (the rule for every mode: send `deliver: "X"` only when the welcome lists `chat.X`; `queue` is reserved for a future `chat.queue`), and so is a hand-built submit carrying `deliver` through `send_json`. An app sends the mark only to a host listing it and a plain prompt (`None`) otherwise; a host from before the feature would read the mark as a plain prompt (its decoder ignores unknown fields), never as a force send. Its receipt: a ready agent runs it as any prompt (`completed`, `done`/`interrupted`, with its `result`); a working one gets it written at once, `completed` with `detail` `delivered while busy` and no `result` (Astation shows **Delivered**), or `outcome_unknown` when the write's fate isn't known. Refused `busy` with its own `detail` at admission, nothing recorded and the lease untouched: an approval waiting or the agent's own dialog on screen, a question on screen, a task's turn running | [session-v1 §6](atem-session-v1.md#6-submissions-and-receipts) |
 | `chat.task_turns` (session-v1 r8 §B "Task turns"; every host lists it; agreed with Astation, #120 7689758065) | nothing to send: the chat-v1 user message of a task's prompt carries `task: {task_id, prompt}` (the task's id, the sender's own text), and the core hands chat-v1 host messages to the app as they came (`ClientEvent::Family`), so the app reads it by key; no reader change, no new export. Render a message carrying it as a task bubble from `task.prompt` (the framed text when it is absent) and link it to the task by `task_id` | [session-v1 §B](atem-session-v1.md#b-history-pages-in-the-ordered-conversation-stream) |
 | `session.model` (session-v1 §6; every host lists it) | `submit_model(session_id, request_id, model, now)` → `Outgoing{id, frame}` (WASM `submitModel`): a `model` submission under the held lease; a name that isn't a model name is refused before sealing. `send_json` refuses a hand-built one without the feature. The descriptor's `model` is the one Atem typed: the CLI may have turned it down, or a switch at the terminal, Codex's `-c model=…` or a settings file may have chosen another | [agent-auth §5](../agent-auth.md#5-session-v1-feature-sessionmodel) |
-| `host.interrupt_rollback` (listed wherever `host.delegated` is; **owner decision 2026-12-15, agreed with Astation, #120 7808168877**) | `work_interrupt`'s optional `rollback: {task_id}` (a fresh lowercase UUID v4, never the interrupted task's): a task that started gets a rollback task of that id, from the app's principal, which runs next on its session, right after the stopped turn and ahead of the tasks queued there, a done task's too (no Esc then); one that never started gets nothing (`not running`; use `work_cancel`). The answer is what the request without `rollback` answers, and doesn't say whether the rollback task was queued: follow it with `work_query` on its id (missing after an error: send the request again). The same request again is a plain `work_interrupt` (the task's current status), nothing queued twice; another request naming the id is `request_id_reused`; a rollback task can't be rolled back (`forbidden`, `rollback task refused: a rollback task can't be rolled back`), and a task gets one rollback task (another rollback id for it: `forbidden`, `rollback task refused: the task already has a rollback task`); while hosting is paused it is `busy`, `rollback task refused: hosting is paused`. Any refusal of the rollback part refuses the whole request, no Esc, `detail` `rollback task refused: <why>`: send the stop alone then. These texts are contract (**agreed with Astation, #120 7808168877**): `host_work_rollback_refused(detail)` is true exactly for them (a refusal of the stop itself never starts with the prefix), and `host_work_rollback_refusal_texts()` gives the prefix and the host's three reasons; vectors `requests-v1.json`'s `rollback_refusals`. Sent only with both features listed (`host_work_interrupt_rollback_allowed`); an older host refuses it `invalid_request`, nothing done | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve), [task-delete](../task-delete.md) |
-| `host.delegated` (every paired host lists it, with hosting on) | `work_interrupt`, `work_resolve` | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt-and-work_resolve) |
-| `host.alerts` (no host lists it yet) | `alert_list` | [Host work §11.3](atem-host-work-v1.md#113-alert_list-hostalerts) |
+| `host.interrupt_rollback` (every paired host lists it; **owner decision 2026-12-15, agreed with Astation, #120 7808168877**) | `work_interrupt`'s optional `rollback: {task_id}` (a fresh lowercase UUID v4, never the interrupted task's): a task that started gets a rollback task of that id, from the app's principal, which runs next on its session, right after the stopped turn and ahead of the tasks queued there, a done task's too (no Esc then); one that never started gets nothing (`not running`; use `work_cancel`). The answer is what the request without `rollback` answers, and doesn't say whether the rollback task was queued: follow it with `work_query` on its id (missing after an error: send the request again). The same request again is a plain `work_interrupt` (the task's current status), nothing queued twice; another request naming the id is `request_id_reused`; a rollback task can't be rolled back (`forbidden`, `rollback task refused: a rollback task can't be rolled back`), and a task gets one rollback task (another rollback id for it: `forbidden`, `rollback task refused: the task already has a rollback task`); while hosting is paused it is `busy`, `rollback task refused: hosting is paused`. Any refusal of the rollback part refuses the whole request, no Esc, `detail` `rollback task refused: <why>`: send the stop alone then. These texts are contract (**agreed with Astation, #120 7808168877**): `host_work_rollback_refused(detail)` is true exactly for them (a refusal of the stop itself never starts with the prefix), and `host_work_rollback_refusal_texts()` gives the prefix and the host's three reasons; vectors `requests-v1.json`'s `rollback_refusals`. Sent only with both features listed (`host_work_interrupt_rollback_allowed`); an older host refuses it `invalid_request`, nothing done | [Host work §11.2](atem-host-work-v1.md#112-work_interrupt), [task-delete](../task-delete.md) |
 | `host.unlock` (unlock custody, e2e-encryption.md "Unlock custody (#234)"; built in the core; a host lists it on a pinned list, every build since the cutover; the wire agreed with Astation, #234 7777373284) | `unlock_get` → `unlock_pending`, `unlock_answer` → `unlock_result` (session-v1 R9.15), sent only to a host listing the feature, by an unlock custodian (a native manager in effect with a P-256 `auth_key`; the host refuses anyone else `forbidden`). The core's `Attached::send_unlock_get` (with what the custodian opened from its hint: an `unlock_pending` whose request isn't the hinted one is refused, so no app has to check it; a hand-built `unlock_get` through `send_json` is refused) and `send_unlock_answer` track each request until its answer; the bindings export both (`ClientConnection::send_unlock_get` with the hint's `UnlockPlain`, `send_unlock_answer`), the messages' readers and builders, and the `unlock_requested` hint's verifier and opener (§2 "Unlock custody (#234)") | [session-v1 R9.15](atem-session-v1.md#r915-unlock-custodys-carrier-hostunlock-built), [R9.9](atem-session-v1.md#r99-push-hints-seen-and-the-relays-schedule) |
-
-These two features' results are host-work results too:
-- `alert_list` answers with an `alerts` result kind, and `work_resolve` with
-  a `work` result that carries `resolved`.
-- Released readers reject both, so Atem and Astation enable these features
-  together (host-work-v1 §11.2, "Compatibility").
 
 Listed by every paired host, with hosting on: `host.senders`'s session op
 `host_enc_key_get` goes through `send_json` the same way
@@ -120,8 +98,7 @@ get a different key, and a retry after promotion can still read
 Persist launch request IDs and immutable message/task identities before sending.
 Recover uncertain results with their query operations; a retry uses a fresh
 exchange `id` and preserves the original request or envelope. A `started` launch
-does not mean chat is ready, and `awaiting_result` work does not mean the task
-is complete. The client tracks at most 64 outstanding host-work exchanges;
+does not mean chat is ready, and a `working` task isn't `completed`. The client tracks at most 64 outstanding host-work exchanges;
 reconnect and query after a lost response rather than filling that bound.
 
 Upgrade every participating strict membership verifier before signing grants
@@ -214,8 +191,8 @@ from `fixtures/host-work/framing-host-result-v1.json` (another host's reply,
 naming that host and no session, rendered byte for byte, with the inputs
 never rendered; host-work-v1 §11.5, "The delivery"), the control records' vectors from
 `fixtures/r9-vectors-host-work-control.json` (§9), the push hints' vectors
-from `fixtures/r9-vectors-push-hint.json` (approvals, `outcome_unknown`
-alerts and `task_status` hints, R9.9), the delegated wire shapes and the r9 welcome's `verifier`
+from `fixtures/r9-vectors-push-hint.json` (approvals
+and `task_status` hints, R9.9), the delegated wire shapes and the r9 welcome's `verifier`
 from `fixtures/r9-vectors-delegated-wire.json` (session-v1 R9.14; R9.2 and
 R9.8), the
 envelopes' and results' vectors from `fixtures/r9-vectors-host-envelope.json`
@@ -757,65 +734,35 @@ A phone receiving a hint (APNs/FCM payload):
    `idempotent` → already shown, `ignored_after_resolved`, or refused
    `duplicate`/`bad_sealed`); a resolved hint replaces the notification;
 3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an approval
-   hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
-   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a `task_status`
-   hint's `TaskStatus{task_id, state, detail}` (HPKE open by the provider;
-   refused for another device or `enc_key` before anything is opened). Facts
-   that name no sender's task (§11.3) are refused `malformed` at open
-   (`r9-vectors-push-hint`'s `outcome_unknown_invalid_facts`). A `reason`
-   that is blank (nothing but White_Space) or carries a control or Cf
-   character is refused `malformed` at open too, and one over 256 bytes is
-   refused (amended for step 4, **agreed with Astation (2026-11-13, #120
-   comment 6848326392)**: a blank one is new;
-   `outcome_unknown_invalid_facts` carries one, a delegated task's reason of
-   a space, a no-break space and an ideographic space, with no control or
-   format character, so only the blank rule refuses it: the deferred vector
-   Astation asked for). A locked device shows a generic hint instead.
+   hint's `Approval{tool, summary}`, or a `task_status` hint's
+   `TaskStatus{task_id, status, reason}` (HPKE open by the provider; refused
+   for another device or `enc_key` before anything is opened). A locked
+   device shows a generic hint instead.
 
-`verify_push_hint` takes both kinds of hint (the body's `kind`, which only
-the planned `outcome_unknown` hint of `host.alerts` has, tells them apart;
-session-v1 R9.9, host-work-v1 §11.3). `hint.state()` is `Open`, `Resolved`
-or `OutcomeUnknown{device_id, enc_kid, sealed_hash}`; `hint.approval()` and
-`hint.alert()` (an `AlertRef`: the account, genesis, host, trust generation
-and `alert_id`) each fail `malformed` for the other kind; `book.offer`,
-`ack_json`, `json`, `check_sealed`, `created_at` and `expires_at` serve both.
-An `outcome_unknown` hint has no resolved hint and no seen.
+`verify_push_hint` takes both kinds of hint (a `task_status` hint has a
+`kind`; session-v1 R9.9). `hint.state()` is `Open` or `Resolved` for an
+approval's; `book.offer`, `ack_json`, `json`, `check_sealed`, `created_at`
+and `expires_at` serve both.
 
 **The `task_status` hint** (designs/offline-tasks.md §4.4, feature
-`host.task_hints`; session-v1 R9.9; sent by every host listing it,
-wherever `host.delegated` is): one entry point still, `verify_push_hint`, which
-tells it by its `kind` (any other `kind` stays the alert verifier's
-`malformed`). `hint.state()` is `TaskStatus{device_id, enc_kid,
+`host.task_hints`; session-v1 R9.9; every paired host lists it): one entry
+point still, `verify_push_hint`, which tells it by its `kind` (any other
+`kind` is `malformed`). `hint.state()` is `TaskStatus{device_id, enc_kid,
 sealed_hash}` (the recipient is the task's sender); `hint.task()` is a
 `TaskHintRef` (the account, genesis, host, trust generation and the
 task's `hint_id`, never its task id, which only the sealed part names),
-and `approval()` and `alert()` fail `malformed` for it, as `task()` does
-for the other kinds; `open` gives `TaskStatus{task_id, state, detail}`:
-the task (a UUID v4), its state when the host signed the hint (`queued` …
-`expired`, never `outcome_unknown`, whose alert hint is its own) and its
-detail (at most 256 bytes, perhaps empty, no control or format
-character); facts outside those rules are refused `malformed` at open
+and `approval()` fails `malformed` for it, as `task()` does for an
+approval's; `open` gives `TaskStatus{task_id, status, reason}`: the task (a
+UUID v4), its status when the host signed the hint (an `ItemStatus`) and
+the reason beside it (an `ItemReason`, none when the status has none;
+designs/messages-and-tasks.md §5, §6), read from the wire's `state` and
+`detail`; facts outside those rules are refused `malformed` at open
 (`task_status_invalid_facts`). One task's hints share its `hint_id` and
 differ by `created_at`, and `book.offer` lets a later one dominate an
 earlier one of the same task to the same device, whatever order they
 arrive in (`ignored_after_resolved`: show only the later; Atem's reading,
 for Astation's agreement); their notifications collapse on the
 `hint_id`. `ack_json` names the hint's `created_at` too (eight fields).
-**Binding API change:** `HintStateInfo` and `HintContent` gain the case
-`TaskStatus` (every exhaustive Swift `switch` and Kotlin `when` over them
-must handle it; in JS the `type` is `"task_status"`), and `PushHint`
-gains `task()`.
-
-**Binding API change** (reviewed by Astation with #149's contract sign-off,
-2026-11-11, #120 comment 6810116314). No host sends the new kind
-until `host.alerts` is advertised. What changes:
-- `HintContent` was a record `{tool, summary}`; it is now an enum.
-- `approval()` can now fail.
-- `HintStateInfo` gains the case `OutcomeUnknown`. That breaks every
-  exhaustive Swift `switch` and Kotlin `when` over it, which must handle the
-  new case.
-- In JS, `open()` now returns an object with a `type` tag (`"approval"` or
-  `"outcome_unknown"`), and `state()` has the `outcome_unknown` type.
 
 The relay: `verify_push_hint(…, Relay)`, its book, `push_stages(created_at,
 recipient)`, `push_send_now(…)`, `push_next_due(…)`, `push_guard(expires_at)`
@@ -2245,8 +2192,8 @@ is a source change for an exhaustive `switch`/`when` over them;
 ### Mail between hosts (delegated host work; host role, used only by a host running host senders)
 
 The `atem-envelope` a host sender seals to another host of the account (a
-request or a cancel) and the `atem-result` the host that ran the
-work sends back (a status, a refusal or a result): host-work-v1 §11.5, the
+request or a cancel) and the `atem-result` the receiving host sends back,
+a receipt (designs/messages-and-tasks.md §7): host-work-v1 §11.5, the
 objects, seals, plaintexts, the receiver's checks and their verdicts. **Host
 role only** (feature `host`, never in an app build, like `sign_seen`):
 only an Atem host sends them, through the Rust core, not
@@ -2260,7 +2207,7 @@ The bindings carry them so the Swift, Kotlin and WASM suites run
 | `seal_envelope(provider, host_key_id, fields, plain_json, recipient_enc)`, `seal_result(…)` | the object's wire JSON (canonical): `plain_json` (one plaintext shape, read by the receiver's own strict parse: no `null`, exactly its fields; its canonical form is what is sealed; within its bound) sealed to the recipient host's X25519 encryption key, whose `enc_kid` must be `fields.enc_kid` (`malformed` otherwise), and the body signed with the Ed25519 `host_key_id` (purpose `HostSigning`). `fields` is `MailFieldsData{account_id, genesis_hash, sender, recipient, enc_kid, id, created_at, expires_at, signed_at_head, item}`, its `item` an envelope's `MailItemData{kind, project_id}` (none for a result; designs/messages-and-tasks.md §4.1), its `sender` and `recipient` each a `MailHostData{host_id, host_trust_gen}` |
 | `seal_envelope_with_ikm(…, ikm_e)`, `seal_result_with_ikm(…, ikm_e)` | the same with the ephemeral `DeriveKeyPair(ikm_e)`: the vectors' objects byte for byte (feature `test-vectors`) |
 | `open_envelope(object_json, log, me, provider, now_ms)` | the receiver's checks 1 to 6 against its device list (amended for step 4, **agreed with Astation (2026-11-13, #120 comment 6848326392)**: `RefusedAuthenticated` gains `sender_host`, `MailRecipientData` gains `generated`, and `Pending` is for a key this host made but hasn't applied): `EnvelopeVerdictInfo` `Open{plain_json, sender}`, `Pending{host_id, host_trust_gen}`, `Refused{reason, evidence}`, `RefusedAuthenticated{object_id, reason, sender_host}` or `Unavailable{code, detail}`. `Pending` may also mean the object is sealed to a key this host made but hasn't applied yet (signed at a head beyond its own): judge it again after each device-list advance and each change of `me.keys`. `Refused` (any refusal before the copy is shown to be the sender's, signed and intact: steps 1 to 4, for example a bad signature or a sealed part its `sealed_hash` doesn't name) claims no id and is never reported; the ids `Open` and `RefusedAuthenticated` claim are the authenticated sender's, `(sender_host.host_id, id)`, and `RefusedAuthenticated.sender_host` is that sender, a `MailHostData{host_id, host_trust_gen}` (its `host_trust_gen` says which `add_host` key verified the copy; it is no part of the claim; named apart from `Open`'s `sender`, the principal string, so one field name has one type; the `sender` of host-work-v1 §11.5 and of the host-envelope vectors' `expect` is this field). `me` is `MailRecipientData{host_id, host_trust_gen, keys, generated}`: the host's own trust generation from its pairing (never one read from its device list), the keys it accepts now (`MailKeyData{key_id, enc_kid}`) and the `enc_kid` (16 hex) of every key it made in that generation, from its own record, each written durably before the key was handed out (design II.4.1); a key in `keys` counts as made, listed here or not (a key id in neither is refused `enc_key_not_accepted` even beyond its head, for good; one only in `generated` waits there) |
-| `accept_result(object_json, log, me, outbox, provider, now_ms)` | the sending host's check of a result against its row `MailOutboxData{recipient, item_id, cancel_ids}`: `ResultVerdictInfo` `Accepted`, `NotDelivered{plain_json, sender, reason}` (kept as data, never delivered: the result of a host the list removed, `reason` `result not delivered: sender removed`, or of a current host no live project with `messaging` holds with this one, `result not delivered: no project with messaging holds both hosts`; designs/projects.md §6), and the same `Pending`, `Refused`, `RefusedAuthenticated`, `Unavailable` |
+| `accept_result(object_json, log, me, outbox, provider, now_ms)` | the sending host's check of a receipt against its row `MailOutboxData{recipient, item_id}`: `ResultVerdictInfo` `Accepted{plain_json, sender}` (the receipt's canonical JSON), `NotDelivered{plain_json, sender, reason}` (kept as data, never delivered: the result of a host the list removed, `reason` `result not delivered: sender removed`, or of a current host no live project with `messaging` holds with this one, `result not delivered: no project with messaging holds both hosts`; designs/projects.md §6), and the same `Pending`, `Refused`, `RefusedAuthenticated`, `Unavailable` |
 
 The verdict functions throw only for bytes that don't parse as a signed
 object: for example not strict JSON (a duplicate key, a float, a `null`),
@@ -2649,7 +2596,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (246 checks in JS, 248 in Kotlin and in Swift: the same 246
+- **Conformance** (244 checks in JS, 246 in Kotlin and in Swift: the same 244
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2673,7 +2620,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 246 and 248 above): `custody/custody-v1.json`'s
+  language, of the 244 and 246 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2683,12 +2630,12 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   its `ikm_e`), the file's own `unlock_hints` (both verifiers at head 7,
   opened by their custodians, kept by a book); `r9-vectors-station-calls`'
   `custody` frames;
-  `r9-vectors-push-hint`'s unlock hints (both verifiers, open, acks, the 34
+  `r9-vectors-push-hint`'s unlock hints (both verifiers, open, acks, the 33
   refusals with the book, sequences, other kinds) and ops (every message
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 244 and 246 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2701,19 +2648,19 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 246 and 248
+  core and the FFI; five conformance checks per language, of the 244 and 246
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  four conformance checks per language, of the 246 and 248 above):
+  four conformance checks per language, of the 244 and 246 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty), a vault and the directory of repo names, each
   listed text opened, and each freshly sealed one opened as the listed record
   and field; the keyed hashes; and every refusal with its code.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fifteen conformance checks per language, of the 246 and 248 above):
+  fifteen conformance checks per language, of the 244 and 246 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
@@ -2737,7 +2684,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 246 and 248 above):
+  FFI; five conformance checks per language, of the 244 and 246 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2757,7 +2704,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 244 and 246 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2783,7 +2730,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 246 and 248 above): every
+  checks in JS, nine in Kotlin and Swift, of the 244 and 246 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2864,7 +2811,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 246 and 248 above).
+  check per language, of the 244 and 246 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
@@ -3305,7 +3252,7 @@ never a value serialized again.
 | call | what it does |
 |---|---|
 | `relay_mailbox_decode_to_station(message)` | a host's call: `MailboxPut{request_id, object_json, object_hash, body}`, `MailboxSync{request_id, mailbox_id, after}` (`after` the host's cursor) or `MailboxDone{request_id, mailbox_id, position}`. A put's object is read as the Station reads it (rule 3): an `atem-envelope` or `atem-result` whose body reads, with a sealed part of the right shape, at most 524,013 bytes as received (`too_large`); otherwise the put is `malformed` and the Station drops it unanswered. `body` (`MailBodyData{kind, account_id, genesis_hash, sender, recipient, enc_kid, id, created_at, expires_at, signed_at_head, sealed_hash}`, hosts as `MailHostData{host_id, host_trust_gen}`) is what the Station routes, checks against the calling host and charges, never authority; `object_hash` the put's idempotency key under the calling host and `body.id`. Nothing is verified or opened. Another relay message is `Invalid{wrong_message}` |
-| `relay_mailbox_decode_to_host(message)` | a Station's answer: `MailboxStored{request_id, id}`, `MailboxPutRefused{request_id, id, code}` (`RelayPutRefusal`: `Quota`, `IdReused`, `Expired`, `Forbidden`), `MailboxSyncResult{request_id, mailbox_id, after, head, through, objects}` (at most one `RelayMailboxEntry{position, object_json}` in `after + 1 ..= through`, `through` the page's scan boundary, each object of any JSON type, judged by the receiving host alone; a `head` below `after` is a reset, with no objects and `through` equal to `head`), `MailboxDoneResult{request_id, mailbox_id, position}`; or a refusal, `MailboxSyncRefused{code, mailbox_id}` or `MailboxDoneRefused{code, mailbox_id}` (exactly `forbidden`, naming no request: a sync refusal retires the live sync, a done refusal every live done on the link; `mailbox_id`, optional, the refused call's mailbox when the Station echoes it, a lowercase UUID v4: echoed only toward a host that announced `host.native_mail`, agreed with Astation, #120 7808168877). Another relay message (`heads` included: `relay_decode_to_host_with`) is `Invalid{wrong_message}` |
+| `relay_mailbox_decode_to_host(message)` | a Station's answer: `MailboxStored{request_id, id, online}` (`online`: the target host has a link to Station then), `MailboxPutRefused{request_id, id, code}` (`RelayPutRefusal`: `Quota`, `IdReused`, `Expired`, `Forbidden`), `MailboxSyncResult{request_id, mailbox_id, after, head, through, objects}` (at most one `RelayMailboxEntry{position, object_json}` in `after + 1 ..= through`, `through` the page's scan boundary, each object of any JSON type, judged by the receiving host alone; a `head` below `after` is a reset, with no objects and `through` equal to `head`), `MailboxDoneResult{request_id, mailbox_id, position}`; or a refusal, `MailboxSyncRefused{code, mailbox_id}` or `MailboxDoneRefused{code, mailbox_id}` (exactly `forbidden`, naming no request: a sync refusal retires the live sync, a done refusal every live done on the link; `mailbox_id`, optional, the refused call's mailbox when the Station echoes it, a lowercase UUID v4: echoed only toward a host that announced `host.native_mail`, agreed with Astation, #120 7808168877). Another relay message (`heads` included: `relay_decode_to_host_with`) is `Invalid{wrong_message}` |
 | `relay_mailbox_answers(call, answer)` | whether the Station's `answer` text answers the host's `call` text (each read strictly by its reader, the call first): `RelayMailboxVerdict::Answers`, else the first echoed field that differs (rule 8): `RequestId`, then `Id` for a `mailbox_stored` or `mailbox_put_refused` against a `mailbox_put`, `MailboxId` then `After` for a `mailbox_sync_result` against a `mailbox_sync`, `MailboxId` then `Position` for a `mailbox_done_result` against a `mailbox_done`. An answer of another call's kind, and a refusal, is `Invalid{wrong_message}`: it answers no call. The caller compares the link generation, account and genesis it captured with the call and keeps which calls are live; an id is a correlation value, never authorization |
 | `mailbox_object_hash(object_json)` | an object's identity in its mailbox, lowercase hex: `SHA-256(enc([jcs(body), sig, enc, ct]))` of the parsed object (a copy serialized again is the same object), read as a mailbox object (`Invalid{code}` otherwise). The function the Station and the hosts share |
 

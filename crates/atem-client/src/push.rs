@@ -22,17 +22,7 @@
 //!   [`RelayLedger`] is a reference relay over a shared store (the real
 //!   relay is Astation's: its HTTP shapes and storage are its own).
 //!
-//! A second kind of hint, **`outcome_unknown`** (delegated host-work design
-//! I.4.6, feature `host.alerts`), tells the owner's devices that a task's
-//! outcome is unknown: [`alert_hint`] builds one per recipient (the task,
-//! session, sender and reason sealed to its `enc_key`), [`AlertHint::verify`]
-//! reads it as strictly as an open approval hint, [`AlertHint::open`] opens
-//! it; [`HintBook`], [`Outbox`] and [`RelayLedger`] carry it like an open
-//! hint, under its own identity ([`AlertKey`], [`Identity::Alert`]). It is a
-//! body of the same `type`, told apart by a `kind` field no approval hint
-//! has; no host sends it while `host.alerts` is unadvertised.
-//!
-//! A third kind, **`unlock_requested`** (e2e-encryption.md "Unlock custody
+//! A second kind of hint, **`unlock_requested`** (e2e-encryption.md "Unlock custody
 //! (#234)", "Unlock requests: the carrier"; agreed with Astation, #120
 //! 7727695614, its ack and resolutions #234 7777373284), asks every unlock
 //! custodian at the host's committed head to answer one unlock request: an
@@ -47,16 +37,16 @@
 //! approval's does. [`HostUnlock`] is the host's record of one unlock (its
 //! hints to each custodian once, a custodian promoted while it is open
 //! included, and its resolved hint once), and [`close_unlocks`] resolves
-//! every unlock of a run when it ends. The approval and alert verifiers
-//! refuse it `malformed`; no host sends it while `host.unlock` is
+//! every unlock of a run when it ends. The approval verifier
+//! refuses it `malformed`; no host sends it while `host.unlock` is
 //! unadvertised.
 //!
-//! A fourth kind, **`task_status`** (designs/offline-tasks.md §4.4, feature
+//! A third kind, **`task_status`** (designs/offline-tasks.md §4.4, feature
 //! `host.task_hints`; agreed in principle with Astation, #120 7689760742
 //! item 11), tells a native task's sender device that its task was taken or
 //! settled: [`task_hint`] builds the one hint, the task's id, state and
 //! detail sealed to that device's `enc_key` ([`TaskPlain`]);
-//! [`TaskHint::verify`] reads it as strictly as an alert's hint,
+//! [`TaskHint::verify`] reads it as strictly as an open approval hint,
 //! [`TaskHint::open`] opens it. Its identity is the task's `hint_id` (a
 //! UUID v4 the host draws at admission, never the task id) with the hint's
 //! `created_at` and its device ([`TaskHintKey`], [`Identity::Task`]): a task
@@ -66,7 +56,7 @@
 //! `malformed`, and its verifier theirs; no host sends it while
 //! `host.task_hints` is unadvertised.
 //!
-//! A fifth kind, **`key_needed`** (e2e-encryption.md "K rotation v2
+//! A fourth kind, **`key_needed`** (e2e-encryption.md "K rotation v2
 //! (#234)", "The `key_needed` push hint"; feature `host.keys`), tells every
 //! custodian at the host's committed head that the host lacks its current
 //! key, a counting state, or `on` after its migration: an open hint per
@@ -86,7 +76,7 @@
 //! one answers over the host's channel (`key_get`, `key_put`,
 //! [`crate::session::keys`]): there is no Station grant store.
 //!
-//! A sixth kind, **`astation_message`** (designs/messages-and-tasks.md
+//! A fifth kind, **`astation_message`** (designs/messages-and-tasks.md
 //! §4.3), tells every native member holding `manage` at the host's
 //! committed head that an agent sent a message to the people in Astation:
 //! [`astation_message_hint`] builds one per recipient
@@ -103,7 +93,7 @@
 //! duplicate. The other verifiers refuse it `malformed`, and its verifier
 //! theirs.
 //!
-//! A seventh kind, **`cred_requested`** (designs/credentials.md "Requests",
+//! A sixth kind, **`cred_requested`** (designs/credentials.md "Requests",
 //! feature `host.creds`), tells every custodian at the host's committed head
 //! that an agent asks for access to a credential: an open hint per custodian
 //! ([`cred_request_hint`], the request itself sealed to its `enc_key`) and
@@ -140,7 +130,7 @@ use crate::hpke::{self, Sealed};
 use crate::keys::{PublicKey, enc_kid};
 use crate::membership::{MemberKind, MemberStatus, Membership, Role};
 use crate::provider::{KeyId, KeyProvider};
-use crate::session::alerts;
+use crate::session::items;
 use crate::session::wire::is_uuid_v4;
 use crate::signed::SealedPart;
 
@@ -167,8 +157,6 @@ pub const RESEND_MS: u64 = 10_000;
 /// The sealed summary and tool bounds (§1, r8's approval bounds).
 pub const MAX_TOOL_BYTES: usize = 128;
 pub const MAX_SUMMARY_BYTES: usize = 512;
-/// The `kind` of the `outcome_unknown` hint (and of its ack entry).
-pub const ALERT_KIND: &str = "outcome_unknown";
 /// The `kind` of the `unlock_requested` hint, open and resolved (and of
 /// their ack entries).
 pub const UNLOCK_KIND: &str = "unlock_requested";
@@ -182,9 +170,9 @@ pub const ASTATION_MESSAGE_KIND: &str = "astation_message";
 /// The `kind` of the `cred_requested` hint, open and resolved (and of their
 /// ack entries).
 pub const CRED_REQUEST_KIND: &str = "cred_requested";
-/// A `task_status` hint's sealed `detail` is at most this long: an alert's
-/// reason's bound, so the hint stays a small push payload. The host cuts a
-/// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
+/// A `task_status` hint's sealed `detail`, an item's reason and an
+/// `astation_message` hint's text are each at most this long, so a hint
+/// stays a small push payload.
 pub const MAX_TASK_DETAIL_BYTES: usize = 256;
 
 // -------------------------------------------------------------- identity
@@ -254,68 +242,6 @@ impl ApprovalKey {
             session_id: s("session_id")?,
             process_gen: s("process_gen")?,
             approval_id: s("approval_id")?,
-        })
-    }
-}
-
-/// The alert an `outcome_unknown` hint is about: the host's alert id
-/// within the host's account, genesis and trust generation.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AlertKey {
-    pub account_id: String,
-    /// Lowercase hex (a public value: ordered for maps).
-    pub genesis_hash: String,
-    pub host_id: String,
-    pub host_trust_gen: u64,
-    /// The alert's UUID v4 (`alert_list`'s `alert_id`).
-    pub alert_id: String,
-}
-
-impl AlertKey {
-    /// The alert `alert_id` of host `host_id` (at `host_trust_gen`) of the
-    /// account `log` names.
-    pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, alert_id: &str) -> Self {
-        AlertKey {
-            account_id: log.account_id().into(),
-            genesis_hash: log.genesis_hash().to_hex(),
-            host_id: host_id.into(),
-            host_trust_gen,
-            alert_id: alert_id.into(),
-        }
-    }
-
-    fn fields(&self, out: &mut Map<String, Value>) {
-        out.insert("account_id".into(), json!(self.account_id));
-        out.insert("genesis_hash".into(), json!(self.genesis_hash));
-        out.insert("host_id".into(), json!(self.host_id));
-        out.insert("host_trust_gen".into(), json!(self.host_trust_gen));
-        out.insert("alert_id".into(), json!(self.alert_id));
-    }
-
-    fn read(o: &Map<String, Value>) -> Result<AlertKey> {
-        let s = |k: &'static str| -> Result<String> {
-            o.get(k)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or(Error::Malformed(k))
-        };
-        Ok(AlertKey {
-            account_id: s("account_id")?,
-            genesis_hash: Hash32::from_hex(&s("genesis_hash")?)?.to_hex(),
-            host_id: s("host_id")?,
-            host_trust_gen: o
-                .get("host_trust_gen")
-                .and_then(Value::as_u64)
-                .filter(|g| *g >= 1)
-                .ok_or(Error::Malformed("host_trust_gen"))?,
-            alert_id: s("alert_id").and_then(|id| {
-                if is_uuid_v4(&id) {
-                    Ok(id)
-                } else {
-                    Err(Error::Malformed("alert_id"))
-                }
-            })?,
         })
     }
 }
@@ -602,11 +528,6 @@ pub enum Identity {
         key: ApprovalKey,
         device_id: String,
     },
-    /// An `outcome_unknown` hint for one recipient.
-    Alert {
-        key: AlertKey,
-        device_id: String,
-    },
     /// An `unlock_requested` hint for one custodian.
     UnlockOpen {
         key: UnlockKey,
@@ -657,8 +578,7 @@ impl Identity {
             Identity::Open { key, .. }
             | Identity::Resolved { key }
             | Identity::Seen { key, .. } => Some(key),
-            Identity::Alert { .. }
-            | Identity::UnlockOpen { .. }
+            Identity::UnlockOpen { .. }
             | Identity::UnlockResolved { .. }
             | Identity::Task { .. }
             | Identity::KeyOpen { .. }
@@ -720,11 +640,6 @@ impl Identity {
             }
             Identity::Seen { key, device_id } => {
                 o.insert("kind".into(), json!("seen"));
-                key.fields(&mut o);
-                o.insert("device_id".into(), json!(device_id));
-            }
-            Identity::Alert { key, device_id } => {
-                o.insert("kind".into(), json!(ALERT_KIND));
                 key.fields(&mut o);
                 o.insert("device_id".into(), json!(device_id));
             }
@@ -794,16 +709,6 @@ impl Identity {
                 .map(str::to_owned)
                 .ok_or(Error::Malformed("device_id"))
         };
-        // An alert's ack: `kind`, its five identity fields and the device.
-        if o.get("kind").and_then(Value::as_str) == Some(ALERT_KIND) {
-            if o.len() != 7 {
-                return Err(Error::Malformed("unknown field in an ack"));
-            }
-            return Ok(Identity::Alert {
-                key: AlertKey::read(o)?,
-                device_id: device()?,
-            });
-        }
         // An unlock's ack (agreed with Astation, #234 7777373284): `kind`,
         // its five identity fields and `state`, and `device_id` on an open
         // only.
@@ -1646,394 +1551,6 @@ impl Seen {
     }
 }
 
-// ------------------------------------------- the outcome_unknown hint
-
-/// The sealed plaintext of an `outcome_unknown` hint:
-/// `jcs({"reason":…, "sender":…, "session_id":…, "task_id":…})`. Every field
-/// is bounded as `alert_list`'s alert is ([`alerts::valid_task_id`],
-/// [`alerts::valid_sender`], [`alerts::valid_reason`], a session id).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertPlain {
-    pub task_id: String,
-    pub session_id: String,
-    pub sender: String,
-    pub reason: String,
-}
-
-impl AlertPlain {
-    fn check(&self) -> Result<()> {
-        if self.reason.len() > alerts::MAX_REASON_BYTES {
-            return Err(Error::TooLarge);
-        }
-        if !alerts::valid_task_id(&self.task_id) {
-            return Err(Error::Malformed("task_id"));
-        }
-        if !crate::session::wire::is_session_id(&self.session_id) {
-            return Err(Error::Malformed("session_id"));
-        }
-        if !alerts::valid_sender(&self.sender) {
-            return Err(Error::Malformed("sender"));
-        }
-        if !alerts::valid_reason(&self.reason) {
-            return Err(Error::Malformed("reason"));
-        }
-        Ok(())
-    }
-
-    fn bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
-        self.check()?;
-        Ok(Zeroizing::new(
-            jcs(&json!({
-                "reason": self.reason,
-                "sender": self.sender,
-                "session_id": self.session_id,
-                "task_id": self.task_id,
-            }))?
-            .into_bytes(),
-        ))
-    }
-
-    /// Exactly the canonical four fields (anything else refused).
-    fn parse(plain: &[u8]) -> Result<AlertPlain> {
-        let value =
-            crate::canonical::parse_strict(plain, 4096, crate::canonical::Numbers::IntegersOnly)?;
-        let o = value.as_object().ok_or(Error::Malformed("plaintext"))?;
-        if o.len() != 4 {
-            return Err(Error::Malformed("plaintext fields"));
-        }
-        let field = |k: &'static str| -> Result<String> {
-            o.get(k)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or(Error::Malformed(k))
-        };
-        let parsed = AlertPlain {
-            task_id: field("task_id")?,
-            session_id: field("session_id")?,
-            sender: field("sender")?,
-            reason: field("reason")?,
-        };
-        if *parsed.bytes()? != plain {
-            return Err(Error::Malformed("plaintext not canonical"));
-        }
-        Ok(parsed)
-    }
-}
-
-/// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
-/// u64(host_trust_gen), "outcome_unknown", alert_id, u64(created_at),
-/// u64(expires_at), device_id, enc_kid])`: the approval seal's label with
-/// 11 fields (an approval's has 12) and the kind in the place of its
-/// `approval_id`, so neither kind's seal opens as the other's.
-pub fn alert_seal_info(
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: &str,
-    enc_kid: &str,
-) -> Result<Vec<u8>> {
-    let genesis = Hash32::from_hex(&key.genesis_hash)?;
-    Ok(enc(&[
-        domain::PUSH_SEAL.as_bytes(),
-        key.account_id.as_bytes(),
-        genesis.as_bytes(),
-        key.host_id.as_bytes(),
-        &u64_field(key.host_trust_gen),
-        ALERT_KIND.as_bytes(),
-        key.alert_id.as_bytes(),
-        &u64_field(created_at),
-        &u64_field(expires_at),
-        device_id.as_bytes(),
-        enc_kid.as_bytes(),
-    ]))
-}
-
-fn alert_body(
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: &str,
-    kid: &str,
-    sealed: &Sealed,
-) -> Value {
-    let mut o = Map::new();
-    o.insert("type".into(), json!("atem-push-hint"));
-    o.insert("v".into(), json!(1));
-    o.insert("kind".into(), json!(ALERT_KIND));
-    key.fields(&mut o);
-    o.insert("created_at".into(), json!(created_at));
-    o.insert("expires_at".into(), json!(expires_at));
-    o.insert(
-        "recipient".into(),
-        json!({"device_id": device_id, "enc_kid": kid}),
-    );
-    o.insert("sealed_hash".into(), json!(sealed.hash().to_hex()));
-    Value::Object(o)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_alert(
-    provider: &dyn KeyProvider,
-    host_key: &KeyId,
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: &str,
-    kid: &str,
-    sealed: Sealed,
-) -> Result<SignedObject> {
-    let body = alert_body(key, created_at, expires_at, device_id, kid, &sealed);
-    Ok(
-        SignedObject::sign(provider, host_key, body)?.with_sealed(SealedPart {
-            enc: sealed.enc.to_vec(),
-            ct: sealed.ct,
-        }),
-    )
-}
-
-/// The host signs one `outcome_unknown` hint for `device_id`, the task,
-/// session, sender and reason sealed to its `enc_key` (with
-/// `host_channel_key` behind `provider`). Like an open approval hint it
-/// lives at most 15 minutes (`expires_at − created_at`).
-#[allow(clippy::too_many_arguments)]
-pub fn alert_hint(
-    provider: &dyn KeyProvider,
-    host_key: &KeyId,
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: &str,
-    enc_key: &PublicKey,
-    plain: &AlertPlain,
-) -> Result<SignedObject> {
-    if !is_uuid_v4(&key.alert_id) {
-        return Err(Error::Malformed("alert_id"));
-    }
-    let kid = enc_kid(enc_key)?;
-    let info = alert_seal_info(key, created_at, expires_at, device_id, &kid)?;
-    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
-    let sealed = hpke::seal(recipient, &info, b"", &plain.bytes()?)?;
-    sign_alert(
-        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
-    )
-}
-
-/// `alert_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)` (known-answer
-/// vectors only).
-#[cfg(feature = "test-vectors")]
-#[allow(clippy::too_many_arguments)]
-pub fn alert_hint_with_ikm(
-    provider: &dyn KeyProvider,
-    host_key: &KeyId,
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: &str,
-    enc_key: &PublicKey,
-    plain: &AlertPlain,
-    ikm_e: &[u8; 32],
-) -> Result<SignedObject> {
-    if !is_uuid_v4(&key.alert_id) {
-        return Err(Error::Malformed("alert_id"));
-    }
-    let kid = enc_kid(enc_key)?;
-    let info = alert_seal_info(key, created_at, expires_at, device_id, &kid)?;
-    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
-    let sealed = hpke::seal_with_ikm(recipient, &info, b"", &plain.bytes()?, ikm_e)?;
-    sign_alert(
-        provider, host_key, key, created_at, expires_at, device_id, &kid, sealed,
-    )
-}
-
-/// The hints of one alert: one per recipient of `log` ([`recipients`]),
-/// every native member with `control` at its head.
-pub fn alert_hints(
-    provider: &dyn KeyProvider,
-    host_key: &KeyId,
-    log: &Membership,
-    key: &AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    plain: &AlertPlain,
-) -> Result<Vec<SignedObject>> {
-    recipients(log)
-        .iter()
-        .map(|(device, enc_key)| {
-            alert_hint(
-                provider, host_key, key, created_at, expires_at, device, enc_key, plain,
-            )
-        })
-        .collect()
-}
-
-/// A verified `outcome_unknown` hint. Its fields are private: only
-/// [`AlertHint::verify`] makes one, so a hint can only be opened (its
-/// decryption `info` built from its fields) after its signature verified.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertHint {
-    object: SignedObject,
-    key: AlertKey,
-    created_at: u64,
-    expires_at: u64,
-    device_id: String,
-    enc_kid: String,
-    sealed_hash: Hash32,
-}
-
-const ALERT_FIELDS: [&str; 12] = [
-    "type",
-    "v",
-    "kind",
-    "account_id",
-    "genesis_hash",
-    "host_id",
-    "host_trust_gen",
-    "alert_id",
-    "created_at",
-    "expires_at",
-    "recipient",
-    "sealed_hash",
-];
-
-impl AlertHint {
-    pub fn object(&self) -> &SignedObject {
-        &self.object
-    }
-    pub fn key(&self) -> &AlertKey {
-        &self.key
-    }
-    pub fn created_at(&self) -> u64 {
-        self.created_at
-    }
-    pub fn expires_at(&self) -> u64 {
-        self.expires_at
-    }
-    /// The recipient device.
-    pub fn device_id(&self) -> &str {
-        &self.device_id
-    }
-    pub fn enc_kid(&self) -> &str {
-        &self.enc_kid
-    }
-    pub fn sealed_hash(&self) -> &Hash32 {
-        &self.sealed_hash
-    }
-
-    /// §R9.9 verification, as for an open approval hint and in the same
-    /// order: exact fields, signature by the host's newest key, binding,
-    /// `expires_at > created_at` and ≤ 15 min, skew (the verifier's rule),
-    /// staleness; the sealed part is checked by [`HintBook::offer_alert`]
-    /// after the duplicate check, and by [`AlertHint::open`].
-    pub fn verify(
-        object: &SignedObject,
-        log: &Membership,
-        now_ms: u64,
-        verifier: Verifier,
-    ) -> std::result::Result<AlertHint, Refusal> {
-        Self::verify_reporting(object, log, now_ms, verifier).map_err(|(r, _)| r)
-    }
-
-    /// [`AlertHint::verify`], also naming the hint's identity in a refusal
-    /// once its signature verified (binding, times, skew, staleness).
-    pub fn verify_reporting(
-        object: &SignedObject,
-        log: &Membership,
-        now_ms: u64,
-        verifier: Verifier,
-    ) -> std::result::Result<AlertHint, Reported> {
-        let unidentified = |r: Refusal| (r, None);
-        if object.body_type() != "atem-push-hint" {
-            return Err(unidentified(Refusal::Malformed("type")));
-        }
-        let o = object
-            .body()
-            .as_object()
-            .ok_or(unidentified(Refusal::Malformed("body")))?;
-        if o.get("kind").and_then(Value::as_str) != Some(ALERT_KIND) {
-            return Err(unidentified(Refusal::Malformed("kind")));
-        }
-        if o.len() != ALERT_FIELDS.len() || !o.keys().all(|k| ALERT_FIELDS.contains(&k.as_str())) {
-            return Err(unidentified(Refusal::Malformed("fields")));
-        }
-        let key = AlertKey::read(o).map_err(|_| unidentified(Refusal::Malformed("identity")))?;
-        let created_at = u64_of(o, "created_at").map_err(unidentified)?;
-        let expires_at = u64_of(o, "expires_at").map_err(unidentified)?;
-        let (device_id, enc_kid, sealed_hash) = open_recipient(o).map_err(unidentified)?;
-        let identity = Identity::Alert {
-            key: key.clone(),
-            device_id: device_id.clone(),
-        };
-        check_binding(
-            object,
-            (
-                &key.account_id,
-                &key.genesis_hash,
-                &key.host_id,
-                key.host_trust_gen,
-            ),
-            log,
-        )
-        .map_err(|(r, signed)| (r, signed.then(|| Box::new(identity.clone()))))?;
-        check_times(created_at, expires_at, now_ms, verifier, true)
-            .map_err(|r| (r, Some(Box::new(identity.clone()))))?;
-        Ok(AlertHint {
-            object: object.clone(),
-            key,
-            created_at,
-            expires_at,
-            device_id,
-            enc_kid,
-            sealed_hash,
-        })
-    }
-
-    /// The hint carries its sealed part, the one `sealed_hash` names.
-    pub fn check_sealed(&self) -> std::result::Result<(), Refusal> {
-        match self.object.sealed() {
-            Some(sealed) if Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == self.sealed_hash => {
-                Ok(())
-            }
-            _ => Err(Refusal::BadSealed),
-        }
-    }
-
-    pub fn identity(&self) -> Identity {
-        Identity::Alert {
-            key: self.key.clone(),
-            device_id: self.device_id.clone(),
-        }
-    }
-
-    /// The recipient opens its sealed part with its `enc_key` behind
-    /// `provider` (`enc_key_id`), as `device_id`. A hint for another device
-    /// or another `enc_key` (its `enc_kid`) is refused before opening.
-    pub fn open(
-        &self,
-        provider: &dyn KeyProvider,
-        enc_key_id: &KeyId,
-        device_id: &str,
-    ) -> Result<AlertPlain> {
-        if self.device_id != device_id {
-            return Err(Error::Malformed("not this device's hint"));
-        }
-        let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
-        if !crate::encoding::ct_eq(ours.as_bytes(), self.enc_kid.as_bytes()) {
-            return Err(Error::Malformed("not this enc_key's hint"));
-        }
-        self.check_sealed().map_err(|_| Error::OpenFailed)?;
-        let sealed = self.object.sealed().ok_or(Error::OpenFailed)?;
-        let info = alert_seal_info(
-            &self.key,
-            self.created_at,
-            self.expires_at,
-            device_id,
-            &self.enc_kid,
-        )?;
-        let plain = provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, &info, b"")?;
-        AlertPlain::parse(&plain)
-    }
-}
-
 // ------------------------------------------- the unlock_requested hint
 
 /// The sealed plaintext of an open `unlock_requested` hint:
@@ -2121,9 +1638,9 @@ impl UnlockReason {
 
 /// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
 /// u64(host_trust_gen), "unlock_requested", unlock_id, u64(created_at),
-/// u64(expires_at), device_id, enc_kid])`: an alert's layout (11 fields) with
-/// this kind and the `unlock_id`, so no kind's sealed part opens as
-/// another's.
+/// u64(expires_at), device_id, enc_kid])`: the approval seal's label with 11
+/// fields (an approval's has 12), the kind and the `unlock_id`, so no kind's
+/// sealed part opens as another's.
 pub fn unlock_seal_info(
     key: &UnlockKey,
     created_at: u64,
@@ -2382,8 +1899,8 @@ impl UnlockHint {
     }
 
     /// §R9.9's verification, in an open approval hint's order: exact fields
-    /// (an unknown field, another `kind` or `state`, an approval's or an
-    /// alert's ids, a `reason` no unlock ends with, an `unlock_id` that isn't
+    /// (an unknown field, another `kind` or `state`, an approval's
+    /// ids, a `reason` no unlock ends with, an `unlock_id` that isn't
     /// a lowercase UUID v4: `malformed`), signature by the host's newest
     /// key, binding, the window (`expires_at` after `created_at` by at most
     /// 300 s: `invalid_times`), skew (the verifier's rule; the relay's only
@@ -2547,18 +2064,19 @@ fn unlock_identity(key: &UnlockKey, state: &UnlockHintState) -> Identity {
 
 /// The sealed plaintext of a `task_status` hint:
 /// `jcs({"detail":…, "state":…, "task_id":…})` (designs/offline-tasks.md
-/// §4.4): the task (a native's, so a UUID v4), its state when the host signed
-/// the hint (any but `outcome_unknown`, which keeps its own alert hint), and
-/// its detail, at most [`MAX_TASK_DETAIL_BYTES`] with no control (Cc) or
-/// format (Cf) character, empty allowed (a queued task has none).
+/// §4.4): the task (a native's, so a UUID v4), its status when the host
+/// signed the hint, a status its receipt carries
+/// ([`items::Status::in_receipt`]), in `state`, and its reason's text in
+/// `detail`, empty when it has none (designs/messages-and-tasks.md §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskPlain {
     pub task_id: String,
-    pub state: crate::session::host_work::WorkState,
-    pub detail: String,
+    pub status: items::Status,
+    pub reason: Option<items::Reason>,
 }
 
-/// The `detail` a host seals for a task whose detail is `detail`: a line
+/// `detail` under the hint detail's rules ([`task_detail_ok`]), as an
+/// `astation_message` hint's text is cut to them: a line
 /// break (line feed, carriage return, vertical tab, form feed, next line
 /// U+0085, line separator U+2028 or paragraph separator U+2029: neither
 /// control nor format characters, which SwiftUI and Flutter render as line
@@ -2567,8 +2085,7 @@ pub struct TaskPlain {
 /// out, white space (White_Space) at the start is left out, then the text
 /// is cut back to a whole character within [`MAX_TASK_DETAIL_BYTES`] and
 /// white space at its end left out (Atem's reading, for Astation's
-/// agreement: the hint is a notification; `work_query` reads the detail
-/// whole).
+/// agreement: the hint is a notification).
 pub fn task_hint_detail(detail: &str) -> String {
     let mut out = String::new();
     for c in detail.chars() {
@@ -2610,21 +2127,27 @@ impl TaskPlain {
         if !is_uuid_v4(&self.task_id) {
             return Err(Error::Malformed("task_id"));
         }
-        if self.state == crate::session::host_work::WorkState::OutcomeUnknown {
-            return Err(Error::Malformed("state"));
-        }
-        if !task_detail_ok(&self.detail) {
-            return Err(Error::Malformed("detail"));
-        }
-        Ok(())
+        // What a task's receipt may say, its counter left out.
+        items::check_state(
+            Some(items::Kind::Task),
+            self.status,
+            self.reason.as_ref(),
+            1,
+            true,
+        )
+        .map_err(|field| match field {
+            "reason" => Error::Malformed("detail"),
+            _ => Error::Malformed("state"),
+        })
     }
 
     fn bytes(&self) -> Result<Zeroizing<Vec<u8>>> {
         self.check()?;
+        let detail = self.reason.as_ref().map(items::Reason::as_text);
         Ok(Zeroizing::new(
             jcs(&json!({
-                "detail": self.detail,
-                "state": self.state,
+                "detail": detail.unwrap_or_default(),
+                "state": self.status.as_str(),
                 "task_id": self.task_id,
             }))?
             .into_bytes(),
@@ -2639,17 +2162,18 @@ impl TaskPlain {
         if o.len() != 3 {
             return Err(Error::Malformed("plaintext fields"));
         }
-        let field = |k: &'static str| -> Result<String> {
-            o.get(k)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or(Error::Malformed(k))
+        let field = |k: &'static str| -> Result<&str> {
+            o.get(k).and_then(Value::as_str).ok_or(Error::Malformed(k))
+        };
+        let status = items::Status::parse(field("state")?).ok_or(Error::Malformed("state"))?;
+        let reason = match field("detail")? {
+            "" => None,
+            text => Some(items::Reason::parse(status, text).ok_or(Error::Malformed("detail"))?),
         };
         let parsed = TaskPlain {
-            task_id: field("task_id")?,
-            state: serde_json::from_value(Value::String(field("state")?))
-                .map_err(|_| Error::Malformed("state"))?,
-            detail: field("detail")?,
+            task_id: field("task_id")?.to_owned(),
+            status,
+            reason,
         };
         if *parsed.bytes()? != plain {
             return Err(Error::Malformed("plaintext not canonical"));
@@ -2660,7 +2184,7 @@ impl TaskPlain {
 
 /// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
 /// u64(host_trust_gen), "task_status", hint_id, u64(created_at),
-/// u64(expires_at), device_id, enc_kid])`: an alert's layout (11 fields)
+/// u64(expires_at), device_id, enc_kid])`: an unlock's layout (11 fields)
 /// with this kind and the `hint_id`, so no kind's sealed part opens as
 /// another's.
 pub fn task_seal_info(
@@ -2786,7 +2310,7 @@ pub fn task_hint_with_ikm(
 /// Where a native task's `task_status` hints go: its sender `device_id`,
 /// while it is a recipient at `log`'s head ([`recipients`]: a native member
 /// in effect holding `control`), with its `enc_key`. None for a device
-/// removed, demoted, or no native member (the alerts' and approvals' rule:
+/// removed, demoted, or no native member (the approvals' rule:
 /// a sender without `control` no longer reads its task either).
 pub fn task_hint_recipient(log: &Membership, device_id: &str) -> Option<PublicKey> {
     recipients(log)
@@ -2848,9 +2372,9 @@ impl TaskHint {
         &self.sealed_hash
     }
 
-    /// §R9.9's verification, as for an alert's hint and in the same order:
+    /// §R9.9's verification, as for an open approval hint and in the same order:
     /// exact fields (an unknown field, another `kind`, a `state`, an
-    /// approval's, an alert's or an unlock's ids, a `hint_id` that isn't a
+    /// approval's or an unlock's ids, a `hint_id` that isn't a
     /// lowercase UUID v4: `malformed`), signature by the host's newest key,
     /// binding, `expires_at > created_at` and ≤ 15 min, skew (the
     /// verifier's rule), staleness; the sealed part is checked by
@@ -3047,7 +2571,7 @@ impl KeyReason {
 
 /// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
 /// u64(host_trust_gen), "key_needed", need_id, u64(created_at),
-/// u64(expires_at), device_id, enc_kid])`: the alert's and the unlock's
+/// u64(expires_at), device_id, enc_kid])`: the unlock's
 /// layout (11 fields) with this kind and the `need_id`, so no kind's sealed
 /// part opens as another's.
 pub fn key_seal_info(
@@ -4274,9 +3798,6 @@ pub enum Accepted {
 pub struct HintBook {
     hints: BTreeMap<Identity, Hint>,
     resolved: BTreeSet<ApprovalKey>,
-    /// The accepted `outcome_unknown` hints (an alert has no resolved hint
-    /// and no seen: it ends with its task).
-    alerts: BTreeMap<Identity, AlertHint>,
     /// The accepted `unlock_requested` hints, open and resolved.
     unlocks: BTreeMap<Identity, UnlockHint>,
     unlocks_resolved: BTreeSet<UnlockKey>,
@@ -4330,28 +3851,6 @@ impl HintBook {
     /// The accepted hint with exactly these bytes, if any.
     pub fn stored(&self, object: &SignedObject) -> Option<&Hint> {
         self.hints.values().find(|h| h.object == *object)
-    }
-
-    /// Offers a verified `outcome_unknown` hint: the same identity with
-    /// other bytes is [`Refusal::Duplicate`] (the first stays); a new one
-    /// must carry its sealed part ([`AlertHint::check_sealed`]).
-    pub fn offer_alert(&mut self, hint: AlertHint) -> std::result::Result<Accepted, Refusal> {
-        let identity = hint.identity();
-        if let Some(stored) = self.alerts.get(&identity) {
-            return if stored.object == hint.object {
-                Ok(Accepted::Idempotent)
-            } else {
-                Err(Refusal::Duplicate)
-            };
-        }
-        hint.check_sealed()?;
-        self.alerts.insert(identity, hint);
-        Ok(Accepted::Accepted)
-    }
-
-    /// The accepted `outcome_unknown` hint with exactly these bytes, if any.
-    pub fn stored_alert(&self, object: &SignedObject) -> Option<&AlertHint> {
-        self.alerts.values().find(|h| h.object == *object)
     }
 
     /// Offers a verified `unlock_requested` hint: a resolved hint dominates
@@ -4587,8 +4086,6 @@ impl HintBook {
             .collect();
         self.hints.retain(|_, h| !expired.contains(&h.key));
         self.resolved.retain(|k| !expired.contains(k));
-        self.alerts
-            .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
         // An unlock goes with its last hint (a late custodian's may end with
         // it, never after).
         let live: BTreeSet<UnlockKey> = self
@@ -4801,19 +4298,6 @@ struct ApprovalState {
     replaced: bool,
 }
 
-/// One alert's push state at the relay: the same schedule as an open hint's
-/// ([`stages`], [`send_now`]) from the signed `created_at`, with nothing to
-/// cancel it (an alert has no seen and no resolved hint).
-#[derive(Debug, Clone, Default)]
-struct AlertState {
-    created_at: u64,
-    expires_at: u64,
-    /// Recipient → when its hint was accepted (relay clock).
-    recipients: BTreeMap<String, u64>,
-    /// (device, stage) sent once, across replicas.
-    sent: BTreeSet<(String, Stage)>,
-}
-
 /// One unlock's push state at the relay, or one access request's: each
 /// custodian's hint on the schedule of an open hint ([`stages`], [`send_now`]) from its own signed
 /// `created_at`, guarded by its `expires_at` (a custodian promoted while it
@@ -4863,8 +4347,6 @@ struct TaskRelayState {
 pub struct RelayLedger {
     book: HintBook,
     approvals: BTreeMap<ApprovalKey, ApprovalState>,
-    /// The `outcome_unknown` hints' alerts.
-    alerts: BTreeMap<AlertKey, AlertState>,
     /// The `unlock_requested` hints' unlocks (collapse id: `unlock_id`).
     unlocks: BTreeMap<UnlockKey, UnlockRelayState>,
     /// The `task_status` hints, by task and device (collapse id:
@@ -4901,9 +4383,6 @@ impl RelayLedger {
         // A resend of bytes already accepted (a lost ack, a reconnect) is
         // idempotent whenever it arrives: the skew bound applies at first
         // receipt only. The bytes are the verified ones.
-        if let Some(stored) = self.book.stored_alert(object) {
-            return (Verdict::Idempotent, Some(stored.identity()));
-        }
         if let Some(stored) = self.book.stored_unlock(object) {
             let verdict = match stored.state {
                 UnlockHintState::Open { .. } if self.book.is_unlock_resolved(&stored.key) => {
@@ -4944,10 +4423,9 @@ impl RelayLedger {
         if let Some(stored) = self.book.stored_astation_message(object) {
             return (Verdict::Idempotent, Some(stored.identity()));
         }
-        // An `unlock_requested`, `task_status` or `outcome_unknown` hint
-        // carries a `kind`, which no approval hint has: each is verified as
-        // its own kind, strictly (a kind none knows is the alert verifier's
-        // `malformed`).
+        // Every hint but an approval's carries a `kind`: each is verified as
+        // its own kind, strictly (a kind none knows is the approval
+        // verifier's `malformed`).
         if object.body().get("kind").and_then(Value::as_str) == Some(UNLOCK_KIND) {
             return self.receive_unlock(object, log, now);
         }
@@ -4962,9 +4440,6 @@ impl RelayLedger {
         }
         if object.body().get("kind").and_then(Value::as_str) == Some(CRED_REQUEST_KIND) {
             return self.receive_cred_request(object, log, now);
-        }
-        if object.body().get("kind").is_some() {
-            return self.receive_alert(object, log, now);
         }
         if let Some(stored) = self.book.stored(object) {
             let identity = stored.identity();
@@ -5020,41 +4495,6 @@ impl RelayLedger {
             }
         }
         (verdict, Some(identity))
-    }
-
-    /// An `outcome_unknown` hint arrives: verified as the relay does
-    /// ([`Verifier::Relay`]), offered to the book (identical bytes
-    /// idempotent, other bytes under its identity refused, a missing or
-    /// mismatched sealed part refused) and scheduled for its recipient.
-    fn receive_alert(
-        &mut self,
-        object: &SignedObject,
-        log: &Membership,
-        now: u64,
-    ) -> (Verdict, Option<Identity>) {
-        let hint = match AlertHint::verify_reporting(object, log, now, Verifier::Relay) {
-            Ok(h) => h,
-            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
-        };
-        let identity = hint.identity();
-        let (key, created_at, expires_at) = (hint.key.clone(), hint.created_at, hint.expires_at);
-        let device_id = hint.device_id.clone();
-        match self.book.offer_alert(hint) {
-            Err(r) => (Verdict::Refused(r), Some(identity)),
-            Ok(Accepted::Accepted) => {
-                self.alerts
-                    .entry(key)
-                    .or_insert(AlertState {
-                        created_at,
-                        expires_at,
-                        ..Default::default()
-                    })
-                    .recipients
-                    .insert(device_id, now);
-                (Verdict::Accepted, Some(identity))
-            }
-            Ok(_) => (Verdict::Idempotent, Some(identity)),
-        }
     }
 
     /// An `unlock_requested` hint arrives: verified as the relay does
@@ -5349,24 +4789,6 @@ impl RelayLedger {
                 }
             }
         }
-        for (key, a) in &mut self.alerts {
-            for (d, accepted_at) in &a.recipients {
-                for (stage, due) in stages(a.created_at, device(d)) {
-                    if !stage.is_provider_push() || a.sent.contains(&(d.clone(), stage)) {
-                        continue;
-                    }
-                    if send_now(stage, due, now, a.expires_at, false, false) {
-                        a.sent.insert((d.clone(), stage));
-                        pushes.push(Push {
-                            device_id: d.clone(),
-                            kind: stage.kind(),
-                            due_at: due.max(*accepted_at),
-                            collapse_id: key.alert_id.clone(),
-                        });
-                    }
-                }
-            }
-        }
         let unlocks = self.unlocks.iter_mut().map(|(k, u)| (&k.unlock_id, u));
         let requests = self.cred_requests.iter_mut();
         for (id, u) in unlocks.chain(requests.map(|(k, u)| (&k.request_id, u))) {
@@ -5428,19 +4850,6 @@ impl RelayLedger {
 
     /// The earliest time [`RelayLedger::due`] may return something.
     pub fn next_wake(&self, now: u64, device: &dyn Fn(&str) -> RecipientInfo) -> Option<u64> {
-        let alerts = self.alerts.values().flat_map(|a| {
-            a.recipients.keys().filter_map(move |d| {
-                stages(a.created_at, device(d))
-                    .into_iter()
-                    .filter(|(s, due)| {
-                        s.is_provider_push()
-                            && !a.sent.contains(&(d.clone(), *s))
-                            && *due < guard(a.expires_at)
-                    })
-                    .map(|(_, due)| due.max(now))
-                    .min()
-            })
-        });
         let unlocks = self.unlocks.values().chain(self.cred_requests.values());
         let unlocks = unlocks.filter(|u| !u.resolved).flat_map(|u| {
             u.recipients
@@ -5490,7 +4899,6 @@ impl RelayLedger {
                         .min()
                 })
             })
-            .chain(alerts)
             .chain(unlocks)
             .chain(tasks)
             .min()
@@ -6040,25 +5448,6 @@ impl Outbox {
     /// Queues hints and returns the `push_hint` message to send now (all of
     /// them in one message).
     pub fn send_hints(&mut self, hints: &[Hint], now: u64) -> Value {
-        for h in hints {
-            self.order += 1;
-            self.pending.insert(
-                h.identity(),
-                Pending {
-                    object: h.object.clone(),
-                    next_at: now + RESEND_MS,
-                    live_until: h.expires_at + CLIENT_SKEW_MS,
-                    order: self.order,
-                },
-            );
-        }
-        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
-    }
-
-    /// Queues `outcome_unknown` hints, resent like any hint until their
-    /// identity is acknowledged or `expires_at + 300 s` passes (no resolved
-    /// hint follows an alert); returns the `push_hint` message to send now.
-    pub fn send_alert_hints(&mut self, hints: &[AlertHint], now: u64) -> Value {
         for h in hints {
             self.order += 1;
             self.pending.insert(

@@ -114,7 +114,7 @@
 //! answering within 30 seconds (rule 8), when `heads` goes (rule 6: on each
 //! connection, every 30 seconds and at once when an object is stored; here
 //! [`ReferenceMailbox::heads`] is asked for), and persistence.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -124,7 +124,7 @@ use super::mailbox::{
     MailboxToStation, PutRefusal,
 };
 use super::native::{NativeSenders, check_native_put};
-use super::{MailBody, object_hash};
+use super::object_hash;
 use crate::control::ledger::LinkAssociation;
 use crate::control::relay::{Heads, HeadsWithMailbox, MailboxHead, RefusalCode, RelayError};
 use crate::domain::{REFERENCE_MAILBOX_ID, REFERENCE_NATIVE_MAILBOX_ID};
@@ -422,6 +422,8 @@ pub struct ReferenceMailbox {
     seed: [u8; 32],
     hosts: CurrentHosts,
     natives: NativeSenders,
+    /// The hosts with a link to the Station now.
+    online: BTreeSet<String>,
     /// By kind and receiving `(host_id, host_trust_gen)`.
     mailboxes: BTreeMap<MailboxKey, Mailbox>,
     /// How many `mailbox_id`s each receiving host's mailbox of each kind
@@ -528,6 +530,7 @@ impl ReferenceMailbox {
             seed,
             hosts: CurrentHosts::default(),
             natives: NativeSenders::default(),
+            online: BTreeSet::new(),
             mailboxes: BTreeMap::new(),
             minted: BTreeMap::new(),
             dropped: 0,
@@ -583,6 +586,14 @@ impl ReferenceMailbox {
     pub fn list_moved(&self, hosts: CurrentHosts) -> Self {
         let mut next = self.clone();
         next.hosts = hosts;
+        next
+    }
+
+    /// The hosts with a link to the Station are now `online`: what a
+    /// `mailbox_stored` says of its put's recipient.
+    pub fn links_moved(&self, online: impl IntoIterator<Item = String>) -> Self {
+        let mut next = self.clone();
+        next.online = online.into_iter().collect();
         next
     }
 
@@ -1011,7 +1022,7 @@ impl ReferenceMailbox {
         });
         match held {
             Some((position, held)) if held == hash => {
-                let answer = stored_answer(&put, &body);
+                let answer = self.stored_answer(&put, &body.id, &body.recipient.host_id);
                 return MailboxTransition {
                     next: self,
                     answer: Some(answer),
@@ -1031,7 +1042,7 @@ impl ReferenceMailbox {
         {
             return refuse(self, PutRefusal::Quota);
         }
-        let answer = stored_answer(&put, &body);
+        let answer = self.stored_answer(&put, &body.id, &body.recipient.host_id);
         let mailbox = self.mailbox_or_mint(MailboxKind::Host, &recipient.1, recipient.2);
         let position = mailbox.head + 1;
         mailbox.head = position;
@@ -1083,12 +1094,7 @@ impl ReferenceMailbox {
                 .find(|(_, s)| s.sender == f.device_id && s.id == f.id)
                 .map(|(position, s)| (*position, s.object_hash))
         });
-        let answer = MailboxStored {
-            request_id: put.request_id.clone(),
-            id: f.id.clone(),
-        }
-        .to_json()
-        .expect("the reader's own fields");
+        let answer = self.stored_answer(&put, &f.id, &f.recipient.host_id);
         match held {
             Some((position, held)) if held == hash => {
                 return MailboxTransition {
@@ -1130,6 +1136,17 @@ impl ReferenceMailbox {
             answer: Some(answer),
             outcome: Outcome::Stored { position },
         }
+    }
+
+    /// The answer to a stored `put` of the object `id` to `recipient`.
+    fn stored_answer(&self, put: &MailboxPut, id: &str, recipient: &str) -> Value {
+        MailboxStored {
+            request_id: put.request_id.clone(),
+            id: id.to_owned(),
+            online: self.online.contains(recipient),
+        }
+        .to_json()
+        .expect("the reader's own fields")
     }
 
     /// Rules 1 and 4.
@@ -1223,15 +1240,6 @@ fn refuse_put(next: ReferenceMailbox, put: &MailboxPut, code: PutRefusal) -> Mai
         next,
         outcome: Outcome::PutRefused(code),
     }
-}
-
-fn stored_answer(put: &MailboxPut, body: &MailBody) -> Value {
-    MailboxStored {
-        request_id: put.request_id.clone(),
-        id: body.id.clone(),
-    }
-    .to_json()
-    .expect("the reader's own fields")
 }
 
 /// A refusal of `call`, with no `mailbox_id` echo: the reference models no

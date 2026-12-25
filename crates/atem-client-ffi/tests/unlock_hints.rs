@@ -297,7 +297,7 @@ fn every_refused_unlock_hint_gives_its_code() {
     let log = log_l();
     let hints = f["unlock_requested"].as_array().unwrap();
     let cases = f["unlock_requested_invalid"].as_array().unwrap();
-    assert_eq!(cases.len(), 34);
+    assert_eq!(cases.len(), 33);
     for c in cases {
         let at = u(&c["now"]);
         for field in ["client", "relay"] {
@@ -377,7 +377,7 @@ fn each_kind_refuses_the_others() {
     let log = log_l();
     let now = u(&f["verifier_now"]);
     let cases = f["unlock_cross_kind"].as_array().unwrap();
-    assert_eq!(cases.len(), 7);
+    assert_eq!(cases.len(), 4);
     for c in cases {
         let source = &f[s(&c["from"])];
         let hint = match c.get("index") {
@@ -389,7 +389,7 @@ fn each_kind_refuses_the_others() {
                 "unlock" => verify_unlock_hint(hint.to_string(), log.clone(), now, v)
                     .err()
                     .map(code),
-                // The bindings' one entry point for approvals and alerts.
+                // The bindings' one entry point for approvals (and tasks).
                 _ => verify_push_hint(hint.to_string(), log.clone(), now, v)
                     .err()
                     .map(code),

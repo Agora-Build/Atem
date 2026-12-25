@@ -190,7 +190,7 @@ impl HostBridge {
                     && r.process_gen() == process_gen =>
             {
                 r.user_message_id = Some(message_id.to_string());
-                store.save_work(&r)
+                store.save_work(&mut r)
             }
             _ => Ok(()),
         });

@@ -14,11 +14,11 @@ use atem_client::hpke;
 use atem_client::keys::enc_kid;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, Accepted, AlertHint, DeviceClass, Hint, HintBook, Identity, MAX_TASK_DETAIL_BYTES,
-    Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger, TASK_KIND, TaskHint, TaskHintKey,
-    TaskPlain, UnlockHint, Verdict, Verifier,
+    self, Accepted, DeviceClass, Hint, HintBook, Identity, Outbox, RecipientInfo,
+    Refusal as PushRefusal, RelayLedger, TASK_KIND, TaskHint, TaskHintKey, TaskPlain, UnlockHint,
+    Verdict, Verifier,
 };
-use atem_client::session::host_work::WorkState;
+use atem_client::session::items::{Reason, Status};
 use atem_client::{KeyId, SignedObject};
 use serde_json::{Value, json};
 use support::*;
@@ -26,7 +26,7 @@ use support::*;
 /// The task of hints 0 and 1 (its admission, then its settling).
 const HINT_ID: &str = "0f1e2d3c-4b5a-4968-8778-a6b5c4d3e2f1";
 const TASK_ID: &str = "7d1c2b3a-4f5e-4d6c-8b7a-9f8e7d6c5b4a";
-/// Another task (hint 2: a closed record at the detail's bound).
+/// Another task (hint 2: cancelled, the longest reason a host writes).
 const OTHER_HINT: &str = "5a6b7c8d-9e0f-4a1b-9c2d-3e4f5a6b7c8d";
 const OTHER_TASK: &str = "2c3d4e5f-6a7b-4c8d-a9e0-f1a2b3c4d5e6";
 const HOST: &str = "host-a/host_key";
@@ -65,24 +65,18 @@ fn key(log: &Membership, hint_id: &str) -> TaskHintKey {
     TaskHintKey::new(log, "host-a", 1, hint_id)
 }
 
-fn plain(task_id: &str, state: WorkState, detail: &str) -> TaskPlain {
+fn plain(task_id: &str, status: Status, reason: Option<Reason>) -> TaskPlain {
     TaskPlain {
         task_id: task_id.into(),
-        state,
-        detail: detail.into(),
+        status,
+        reason,
     }
 }
 
-/// The detail at the bound: 256 bytes, a two-byte character up to it.
-fn detail_at_the_bound() -> String {
-    let mut d = String::from("not admitted: the host is at capacity; ");
-    while d.len() + 'é'.len_utf8() <= MAX_TASK_DETAIL_BYTES {
-        d.push('é');
-    }
-    while d.len() < MAX_TASK_DETAIL_BYTES {
-        d.push('.');
-    }
-    d
+/// `several agents match`, with as many session ids as fit.
+fn longest_reason() -> Reason {
+    let sessions: Vec<String> = ('a'..='t').map(|c| format!("ses-aaaaaaaaaaa{c}")).collect();
+    Reason::several_agents_match(&sessions).unwrap()
 }
 
 /// One hint of the vectors: its task, its device, its time and its facts.
@@ -100,26 +94,22 @@ fn vec_hints(now: u64) -> [VecHint; 3] {
             hint_id: HINT_ID,
             device: "dev-phone",
             created_at: now - 15_000,
-            plain: plain(TASK_ID, WorkState::Queued, ""),
+            plain: plain(TASK_ID, Status::Delivered, Some(Reason::NoAgentRunning)),
             label: "task-T-admitted",
         },
         VecHint {
             hint_id: HINT_ID,
             device: "dev-phone",
             created_at: now - 1_000,
-            plain: plain(
-                TASK_ID,
-                WorkState::Completed,
-                "turn done; its final answer is the reply",
-            ),
+            plain: plain(TASK_ID, Status::Completed, None),
             label: "task-T-settled",
         },
         VecHint {
             hint_id: OTHER_HINT,
             device: "dev-mac",
             created_at: now,
-            plain: plain(OTHER_TASK, WorkState::Failed, &detail_at_the_bound()),
-            label: "task-O-closed",
+            plain: plain(OTHER_TASK, Status::Cancelled, Some(longest_reason())),
+            label: "task-O-cancelled",
         },
     ]
 }
@@ -219,9 +209,8 @@ fn a_task_hint_seals_the_task_to_its_sender() {
     assert_eq!(push::task_hint_recipient(&log, "dev-nobody"), None);
 }
 
-/// The sealed plaintext: a UUID v4 task, any state but `outcome_unknown`,
-/// a detail of at most 256 bytes with no control or format character (empty
-/// allowed); the host's cut of a longer detail.
+/// The sealed plaintext: a UUID v4 task, a status a receipt carries and the
+/// reason the contract puts beside it; and [`push::task_hint_detail`]'s cut.
 #[test]
 fn the_sealed_plaintext() {
     let v = Vectors::load();
@@ -240,36 +229,42 @@ fn the_sealed_plaintext() {
             p,
         )
     };
-    for state in [
-        WorkState::Queued,
-        WorkState::Blocked,
-        WorkState::Submitting,
-        WorkState::Submitted,
-        WorkState::AwaitingResult,
-        WorkState::Completed,
-        WorkState::Failed,
-        WorkState::Cancelled,
-        WorkState::Expired,
+    for (status, reason) in [
+        (Status::Delivered, None),
+        (Status::Delivered, Some(Reason::AgentWorking)),
+        (Status::Consumed, None),
+        (Status::Working, None),
+        (Status::Paused, Some(Reason::NeedsADecision)),
+        (Status::Completed, None),
+        (Status::Cancelled, Some(Reason::ByOwner)),
+        (Status::Cancelled, Some(longest_reason())),
     ] {
-        assert!(sign(&plain(TASK_ID, state, "")).is_ok(), "{state:?}");
+        let p = plain(TASK_ID, status, reason);
+        assert!(sign(&p).is_ok(), "{p:?}");
     }
+    let unknown = |text: &str| Some(Reason::Unknown { text: text.into() });
     let refused = [
-        plain(TASK_ID, WorkState::OutcomeUnknown, "agent exited"),
-        plain(TASK_ID, WorkState::Failed, &"x".repeat(257)),
-        plain(TASK_ID, WorkState::Failed, "a\u{7}bell"),
-        plain(TASK_ID, WorkState::Failed, "zero\u{200b}width"),
-        plain(TASK_ID, WorkState::Failed, "two\nlines"),
-        plain(&TASK_ID.to_uppercase(), WorkState::Failed, ""),
+        // Only the sender's own.
+        plain(TASK_ID, Status::Sent, None),
+        plain(TASK_ID, Status::Relayed, None),
+        // Without the reason they always carry, and with another's.
+        plain(TASK_ID, Status::Paused, None),
+        plain(TASK_ID, Status::Cancelled, None),
+        plain(TASK_ID, Status::Completed, Some(Reason::Failed)),
+        plain(TASK_ID, Status::Cancelled, unknown(&"x".repeat(257))),
+        plain(TASK_ID, Status::Cancelled, unknown("a\u{7}bell")),
+        plain(TASK_ID, Status::Cancelled, unknown("zero\u{200b}width")),
+        plain(TASK_ID, Status::Cancelled, unknown("two\nlines")),
+        plain(&TASK_ID.to_uppercase(), Status::Completed, None),
         plain(
             "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
-            WorkState::Failed,
-            "",
+            Status::Completed,
+            None,
         ),
     ];
     for p in &refused {
         assert!(sign(p).is_err(), "{p:?}");
     }
-    assert!(sign(&plain(TASK_ID, WorkState::Failed, &detail_at_the_bound())).is_ok());
     // The host's cut: control and format characters left out, then back to
     // a whole character within 256 bytes.
     assert_eq!(push::task_hint_detail("a\u{7}b\u{200b}c\nd"), "abc d");
@@ -333,7 +328,7 @@ fn the_sealed_plaintext() {
             expires_at,
             "dev-phone",
             &book.public("dev-phone/enc"),
-            &plain(TASK_ID, WorkState::Queued, ""),
+            &plain(TASK_ID, Status::Delivered, None),
         )
     };
     assert!(window(now, now).is_err());
@@ -349,7 +344,7 @@ fn the_sealed_plaintext() {
             now + WINDOW,
             "dev-phone",
             &book.public("dev-phone/enc"),
-            &plain(TASK_ID, WorkState::Queued, ""),
+            &plain(TASK_ID, Status::Delivered, None),
         )
         .is_err()
     );
@@ -457,13 +452,6 @@ fn invalid_acks(ack: &Value) -> Vec<(&'static str, Value)> {
             "hint_id_upper_case",
             with(&|a| {
                 a.insert("hint_id".into(), json!(HINT_ID.to_uppercase()));
-            }),
-        ),
-        (
-            "alert_id_instead",
-            with(&|a| {
-                a.remove("hint_id");
-                a.insert("alert_id".into(), json!(HINT_ID));
             }),
         ),
         (
@@ -713,17 +701,12 @@ fn each_kind_refuses_the_others() {
         Err(PushRefusal::Malformed(_))
     ));
     assert!(matches!(
-        AlertHint::verify(&task, &log, now, Verifier::Client),
-        Err(PushRefusal::Malformed(_))
-    ));
-    assert!(matches!(
         UnlockHint::verify(&task, &log, now, Verifier::Client),
         Err(PushRefusal::Malformed(_))
     ));
     for other in [
         &file["open"][0],
         &file["resolved"],
-        &file["outcome_unknown"][0],
         &file["unlock_requested"][0],
     ] {
         assert!(
@@ -764,6 +747,12 @@ fn task_verdict(
     }
 }
 
+/// The `detail` member: the reason's text, empty when there is none.
+fn detail_of(plain: &TaskPlain) -> String {
+    let text = plain.reason.as_ref().map(Reason::as_text);
+    text.unwrap_or_default()
+}
+
 /// The `task_status` entries of `r9-vectors-push-hint` (kept apart from the
 /// file's other fields, whose bytes never move): every value from the
 /// crate's own builders, ephemerals derived from labels, ids fixed.
@@ -790,7 +779,9 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         )
         .unwrap();
         let facts = json!({
-            "detail": h.plain.detail, "state": h.plain.state, "task_id": h.plain.task_id,
+            "detail": detail_of(&h.plain),
+            "state": h.plain.status.as_str(),
+            "task_id": h.plain.task_id,
         });
         details.push(json!({
             "device_id": h.device,
@@ -848,7 +839,7 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         ),
         (
             "state_in_the_clear",
-            edit(&admitted, &|b| b["state"] = json!("queued")),
+            edit(&admitted, &|b| b["state"] = json!("delivered")),
             "a `state` beside the kind (an approval's or an unlock's field)",
         ),
         (
@@ -867,14 +858,6 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
             "approval_id_beside",
             edit(&admitted, &|b| b["approval_id"] = json!(HINT_ID)),
             "an approval's id beside the hint_id",
-        ),
-        (
-            "alert_id_instead",
-            edit(&admitted, &|b| {
-                b.as_object_mut().unwrap().remove("hint_id");
-                b["alert_id"] = json!(HINT_ID);
-            }),
-            "an alert's `alert_id` where the `hint_id` belongs",
         ),
         (
             "hint_id_v5",
@@ -1105,48 +1088,53 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     let mut invalid_facts = Vec::new();
     for (name, facts, why) in [
         (
-            "outcome_unknown",
-            json!({"detail": "agent exited", "state": "outcome_unknown", "task_id": TASK_ID}),
-            "state outcome_unknown: an unknown outcome keeps its own alert hint",
-        ),
-        (
             "unknown_state",
             json!({"detail": "", "state": "running", "task_id": TASK_ID}),
-            "state `running`: not a task state",
+            "state `running`: not a status",
+        ),
+        (
+            "sent",
+            json!({"detail": "", "state": "sent", "task_id": TASK_ID}),
+            "state `sent`: only a sender's own status, never one the task's host reports",
+        ),
+        (
+            "paused_without_a_reason",
+            json!({"detail": "", "state": "paused", "task_id": TASK_ID}),
+            "paused with an empty detail: Paused and Cancelled always carry a reason",
         ),
         (
             "detail_over_256_bytes",
-            json!({"detail": format!("{}.", detail_at_the_bound()), "state": "failed", "task_id": TASK_ID}),
+            json!({"detail": "x".repeat(257), "state": "cancelled", "task_id": TASK_ID}),
             "a detail of 257 bytes: at most 256",
         ),
         (
             "detail_with_a_control_character",
-            json!({"detail": "two\nlines", "state": "failed", "task_id": TASK_ID}),
+            json!({"detail": "two\nlines", "state": "cancelled", "task_id": TASK_ID}),
             "a detail with a line feed (a control character)",
         ),
         (
             "detail_with_a_format_character",
-            json!({"detail": "zero\u{200b}width", "state": "failed", "task_id": TASK_ID}),
+            json!({"detail": "zero\u{200b}width", "state": "cancelled", "task_id": TASK_ID}),
             "a detail with U+200B (a format character)",
         ),
         (
             "task_id_v5",
-            json!({"detail": "", "state": "queued", "task_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8"}),
+            json!({"detail": "", "state": "delivered", "task_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8"}),
             "a UUID v5 task: a native's task is a UUID v4",
         ),
         (
             "task_id_upper_case",
-            json!({"detail": "", "state": "queued", "task_id": TASK_ID.to_uppercase()}),
+            json!({"detail": "", "state": "delivered", "task_id": TASK_ID.to_uppercase()}),
             "a task_id in upper case",
         ),
         (
             "a_fourth_fact",
-            json!({"detail": "", "session_id": "ses-aaaaaaaaaaaa", "state": "queued", "task_id": TASK_ID}),
+            json!({"detail": "", "session_id": "ses-aaaaaaaaaaaa", "state": "delivered", "task_id": TASK_ID}),
             "a fourth fact: exactly detail, state and task_id",
         ),
         (
             "no_detail",
-            json!({"state": "queued", "task_id": TASK_ID}),
+            json!({"state": "delivered", "task_id": TASK_ID}),
             "no detail (an empty one is written)",
         ),
     ] {
@@ -1198,11 +1186,9 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
     // Each kind's verifier refuses the others' hints.
     let cross = json!([
         {"name": "task_to_the_approval_verifier", "from": "task_status", "index": 0, "verifier": "approval", "code": "malformed"},
-        {"name": "task_to_the_alert_verifier", "from": "task_status", "index": 0, "verifier": "alert", "code": "malformed"},
         {"name": "task_to_the_unlock_verifier", "from": "task_status", "index": 0, "verifier": "unlock", "code": "malformed"},
         {"name": "open_to_the_task_verifier", "from": "open", "index": 0, "verifier": "task", "code": "malformed"},
         {"name": "resolved_to_the_task_verifier", "from": "resolved", "verifier": "task", "code": "malformed"},
-        {"name": "outcome_unknown_to_the_task_verifier", "from": "outcome_unknown", "index": 0, "verifier": "task", "code": "malformed"},
         {"name": "unlock_to_the_task_verifier", "from": "unlock_requested", "index": 0, "verifier": "task", "code": "malformed"},
     ]);
 
@@ -1222,7 +1208,7 @@ fn task_vectors(book: &Book) -> BTreeMap<&'static str, Value> {
         (
             "task_status_note",
             json!(
-                "Hints of kind task_status (designs/offline-tasks.md §4.4, feature host.task_hints; agreed in principle with Astation, #120 7689760742 item 11): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` (no `state`, no approval, alert or unlock ids): `hint_id` (the task's own UUID v4, drawn at its admission, never the task id), the host and the recipient (the task's sender device). The task, its state (any but outcome_unknown) and its detail (at most 256 bytes, no control or format character, empty allowed) are only in the sealed part, jcs of {detail, state, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"task_status\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one task's hints to its sender dev-phone, at its admission and at its settling (a later created_at); entry 2 is another task's, a closed record to dev-mac, its detail at the bound. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): task_status_acks are the push_ack entries, exactly those with kind (8 fields; Atem's reading, for Astation's agreement). A task's later hint dominates its earlier one at a client and at the relay, whatever order they arrive in (ignored_after_resolved; Atem's reading, for Astation's agreement); notifications collapse on the hint_id. Each task_status_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries task_status[0]'s sealed envelope unless the case is about the seal. Each task_status_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). task_status_sequences: the relay's verdicts as the hints come. task_status_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). task_status_invalid_acks: ack entries of the kind that don't read."
+                "Hints of kind task_status (designs/offline-tasks.md §4.4, feature host.task_hints; agreed in principle with Astation, #120 7689760742 item 11): the body's type is atem-push-hint and its label atem-push-hint-v1, told apart by `kind` (no `state`, no approval or unlock ids): `hint_id` (the task's own UUID v4, drawn at its admission, never the task id), the host and the recipient (the task's sender device). The task, its status and its reason (designs/messages-and-tasks.md §5, §6: `state` a status a receipt carries, `detail` the reason's text, empty for none; at most 256 bytes, no control or format character; a reason a reader doesn't know still reads) are only in the sealed part, jcs of {detail, state, task_id}. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"task_status\", hint_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). Entries 0 and 1 are one task's hints to its sender dev-phone, when it is delivered and when it completes (a later created_at); entry 2 is another task's, cancelled, to dev-mac, with the longest reason a host writes. The window is exactly 900000 ms. The identity is (account_id, genesis_hash, host_id, host_trust_gen, hint_id, created_at, device_id): task_status_acks are the push_ack entries, exactly those with kind (8 fields; Atem's reading, for Astation's agreement). A task's later hint dominates its earlier one at a client and at the relay, whatever order they arrive in (ignored_after_resolved; Atem's reading, for Astation's agreement); notifications collapse on the hint_id. Each task_status_invalid is refused (or taken: accepted) by a client and by the relay at its `now`, after the hints its `book` lists were offered; each carries task_status[0]'s sealed envelope unless the case is about the seal. Each task_status_invalid_facts is well signed and well sealed (both verifiers take it) but its sealed facts are refused at open (malformed). task_status_sequences: the relay's verdicts as the hints come. task_status_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). task_status_invalid_acks: ack entries of the kind that don't read."
             ),
         ),
         ("task_status_sequences", sequences),
@@ -1298,7 +1284,11 @@ fn the_push_hint_files_task_vectors() {
             .open(&book.provider, &KeyId::new(format!("{device}/enc")), device)
             .unwrap();
         assert_eq!(
-            json!({"detail": opened.detail, "state": opened.state, "task_id": opened.task_id}),
+            json!({
+                "detail": detail_of(&opened),
+                "state": opened.status.as_str(),
+                "task_id": opened.task_id,
+            }),
             d["facts"]
         );
         let other = if device == "dev-mac" {
@@ -1366,7 +1356,6 @@ fn the_push_hint_files_task_vectors() {
         });
         let code = match c["verifier"].as_str().unwrap() {
             "approval" => Hint::verify(&object, &log, now, Verifier::Client).err(),
-            "alert" => AlertHint::verify(&object, &log, now, Verifier::Client).err(),
             "unlock" => UnlockHint::verify(&object, &log, now, Verifier::Client).err(),
             "task" => TaskHint::verify(&object, &log, now, Verifier::Client).err(),
             other => panic!("{other}"),

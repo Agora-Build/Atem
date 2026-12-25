@@ -465,9 +465,6 @@ fn each_kind_refuses_the_others() {
             push::Hint::verify(&object, &log, NOW, c).err()
         ));
         assert!(is_malformed(
-            push::AlertHint::verify(&object, &log, NOW, c).err()
-        ));
-        assert!(is_malformed(
             push::TaskHint::verify(&object, &log, NOW, c).err()
         ));
         assert!(is_malformed(
@@ -480,7 +477,6 @@ fn each_kind_refuses_the_others() {
     for wire in [
         &file["open"][0],
         &file["resolved"],
-        &file["outcome_unknown"][0],
         &file["unlock_requested"][0],
         &file["key_needed"][0],
     ] {
@@ -1101,14 +1097,7 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
     let mut cross = |name: String, from: &str, index: usize, verifier: &str| {
         cross_kind.push(json!({"name": name, "from": from, "index": index, "verifier": verifier, "code": "malformed"}));
     };
-    for other in [
-        "approval",
-        "alert",
-        "unlock",
-        "task",
-        "key",
-        "astation_message",
-    ] {
+    for other in ["approval", "unlock", "task", "key", "astation_message"] {
         for (state, index) in [("open", 0), ("resolved", 3)] {
             let name = format!("cred_{state}_to_the_{other}_verifier");
             cross(name, "cred_requested", index, other);
@@ -1116,7 +1105,6 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
     }
     for (from, index, what) in [
         ("open", 0, "approval_open"),
-        ("outcome_unknown", 0, "alert"),
         ("unlock_requested", 0, "unlock_open"),
         ("unlock_requested", 5, "unlock_resolved"),
         ("task_status", 0, "task"),
@@ -1294,7 +1282,6 @@ fn the_push_hint_files_cred_vectors() {
         for v in both {
             let refused = match c["verifier"].as_str().unwrap() {
                 "approval" => push::Hint::verify(&o, &log, now, v).err(),
-                "alert" => push::AlertHint::verify(&o, &log, now, v).err(),
                 "unlock" => UnlockHint::verify(&o, &log, now, v).err(),
                 "task" => push::TaskHint::verify(&o, &log, now, v).err(),
                 "key" => KeyHint::verify(&o, &log, now, v).err(),

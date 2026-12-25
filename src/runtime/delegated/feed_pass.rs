@@ -607,7 +607,8 @@ impl HostBridge {
     ///   receipt-database fault (then they go: the restart it asks for
     ///   recovers the store): [`HostBridge::withdraw_for_record`], and the
     ///   pending intents carried out (`carry_out_intents`, as every
-    ///   scheduling pass does).
+    ///   scheduling pass does), each stopped task's reason told to the start
+    ///   check first.
     ///
     /// A store write that fails is a receipt-database fault (`work_fail`).
     pub(in crate::runtime::host_bridge) fn effects_pass(&mut self, cx: &mut Cx) {
@@ -663,7 +664,10 @@ impl HostBridge {
                         return;
                     }
                 }
-                Followup::Intents { .. } => intents = true,
+                Followup::Stop { attempt_id, reason } => {
+                    self.start_view().stop(&attempt_id, reason);
+                    intents = true;
+                }
                 Followup::Fence { .. } | Followup::HoldFence { .. } => {}
             }
         }
@@ -808,32 +812,26 @@ impl HostBridge {
     /// [`Followup::Withdraw`] (design I.5.5, I.5.6): task `task_id`'s live
     /// attempt `attempt_id` is withdrawn in the session host, and the task
     /// settles from the withdrawal with the attempt's end, in one `BEGIN
-    /// IMMEDIATE` transaction (`end_attempt`): `then`'s state
-    /// (`Event::outcome`) when it never ran, a hold's withdrawal not
-    /// counted. Left to its receipt when it started (it runs: never
-    /// `cancelled` while its turn runs) or when the withdrawal can't be
-    /// recorded (the journal halted: nothing starts until the restart,
-    /// which withdraws it). A hold lifted since asks nothing (the attempt
-    /// goes on). An attempt no longer live (ended by the scheduling pass, a
-    /// cancel or an earlier followup) leaves the task as it is, but for a
-    /// revoke, which cancels it if it waits.
+    /// IMMEDIATE` transaction (`end_attempt`): `then` when it never ran. Left
+    /// to its receipt when it started (it runs: never Cancelled while its
+    /// turn runs) or when the withdrawal can't be recorded (the journal
+    /// halted: nothing starts until the restart, which withdraws it). A hold
+    /// lifted since asks nothing (the attempt goes on), nor does an attempt no
+    /// longer live (ended by the scheduling pass, a cancel or an earlier
+    /// followup): the task waits, and the pass gives it its reason.
     fn withdraw_for_record(
         &mut self,
         task_id: &str,
         attempt_id: &str,
-        then: crate::runtime::delegated::start::Event,
+        then: Reason,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
         use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
-        use crate::runtime::delegated::start::Event;
-        use crate::session_protocol::host::{Immutable, Withdrawal};
         let store = self.work.store.as_ref().unwrap();
         let Some(mut r) = store.work(task_id)? else {
             return Ok(());
         };
-        let next = then.outcome();
-        let held = then == Event::Held;
-        if held
+        if then == Reason::SenderOnHold
             && !self
                 .start_view()
                 .standings
@@ -846,43 +844,21 @@ impl HostBridge {
             .live_attempt(task_id)?
             .filter(|a| a.attempt_id == attempt_id)
         else {
-            if next.0.terminal() && matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
-            {
-                self.settle_task(&mut r, next.0, next.1)?;
-            }
             return Ok(());
         };
         let end = match self.host.attempt_receipt(attempt_id, task_id) {
             // Absent from the journal: never admitted (I.6.3).
             None => AttemptEnd::NotAdmitted,
-            Some(rc) => {
-                match attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref()), held) {
-                    Some(AttemptEnd::Started) => return Ok(()),
-                    Some(end) => end,
-                    // `accepted`: withdrawn in the session host, which finds it
-                    // by its id (these values go nowhere).
-                    None => {
-                        if self.host.journal_halted() {
-                            return Ok(());
-                        }
-                        let immutable = Immutable {
-                            target: r.attempted_at()?,
-                            payload_digest: String::new(),
-                            provenance: self.provenance(&r),
-                        };
-                        let withdrawal = self.host.withdraw(attempt_id, &immutable);
-                        let effects = self.host.take_effects();
-                        self.exec(effects, cx);
-                        match withdrawal {
-                            Withdrawal::Started | Withdrawal::Halted => return Ok(()),
-                            w => attempt_end(SessionAnswer::Withdrawal(w), held)
-                                .unwrap_or(AttemptEnd::Withdrawn { counted: !held }),
-                        }
-                    }
+            Some(rc) => match attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref())) {
+                Some(AttemptEnd::Started) => return Ok(()),
+                Some(end) => end,
+                None => {
+                    self.withdraw_attempt(&mut r, &attempt, Some(then), cx)?;
+                    return Ok(());
                 }
-            }
+            },
         };
-        self.end_attempt(&mut r, &attempt, end, next)
+        self.end_attempt(&mut r, &attempt, end, Some(then))
     }
 
     /// The gate's feed part into the start view when it changed, the

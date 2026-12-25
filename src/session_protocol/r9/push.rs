@@ -69,12 +69,12 @@
 //! "no hint delivered").
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
-//! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is): for
+//! §4.4, feature `host.task_hints`, listed while the host takes work): for
 //! a native's task the runtime hands over once its record is
 //! committed, at its admission and at each settling
 //! ([`HostPush::task_status`], with [`TaskStatusFact`]), one hint to the
 //! task's sender device alone (while it is a native member holding `control`
-//! at the head), the task, its state and its detail sealed to its `enc_key`,
+//! at the head), the task, its status and its reason sealed to its `enc_key`,
 //! its window [`TASK_HINT_LIFETIME_MS`]. A task's later hint replaces what its
 //! earlier one still had to send (a resend queued for the link taken back
 //! too), and its `created_at` is after the earlier one's (bumped by 1 ms when
@@ -134,7 +134,7 @@ use atem_client::push::{
     Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason, Outbox, SeenOutcome, TaskHint, TaskHintKey,
     TaskPlain, UnlockHint, UnlockKey, UnlockPlain, UnlockReason, Verifier,
 };
-use atem_client::session::host_work::WorkState;
+use atem_client::session::items::{Reason, Status};
 use std::collections::{BTreeMap, VecDeque};
 
 /// Approvals whose hints are tracked at most (see the module docs for
@@ -173,14 +173,14 @@ pub const MAX_TASK_FLOORS: usize = 4096;
 /// What a `task_status` hint tells, as the runtime hands it over
 /// (designs/offline-tasks.md §4.4): a native's task's `hint_id`
 /// (drawn at its admission, kept on its record), its sender device, and its
-/// committed state and detail.
+/// committed status and reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskStatusFact {
     pub hint_id: String,
     pub device_id: String,
     pub task_id: String,
-    pub state: WorkState,
-    pub detail: String,
+    pub status: Status,
+    pub reason: Option<Reason>,
 }
 
 fn log(line: &str) {
@@ -1028,10 +1028,7 @@ impl HostPush {
         } else {
             self.task_order.push_back(hint_id.clone());
         }
-        let state = serde_json::to_value(plain.state)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let status = plain.status.as_str();
         let tracked = TrackedTask {
             key,
             device_id: device_id.to_owned(),
@@ -1045,7 +1042,7 @@ impl HostPush {
             .outbox
             .send_task_hints(std::slice::from_ref(&hint), now);
         self.queue(message);
-        log(&format!("task hint {hint_id}: a sealed hint ({state})"));
+        log(&format!("task hint {hint_id}: a sealed hint ({status})"));
         self.task_floor.remove(&hint_id);
         // A fact of it still waiting is older than this one: done.
         self.task_pending.retain(|f| f.hint_id != hint_id);

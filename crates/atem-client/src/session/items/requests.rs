@@ -19,7 +19,7 @@ use crate::canonical::MAX_SAFE_INTEGER;
 use crate::identity::atem_id_ok;
 use crate::membership::entry::id_ok;
 use crate::session::host_work::{
-    HostTarget, INTERRUPT_ROLLBACK_FEATURE, MAX_REQUEST_BYTES, Rollback, WORK_FEATURE,
+    HostTarget, MAX_REQUEST_BYTES, Rollback, WORK_FEATURE, interrupt_rollback_allowed,
 };
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
@@ -29,6 +29,17 @@ pub const MESSAGES_FEATURE: &str = "host.messages";
 pub const ACTIVITY_FEATURE: &str = "host.activity";
 /// An activity page holds at most this many entries.
 pub const MAX_ACTIVITY_ENTRIES: usize = 64;
+
+/// The seven requests' `op`s.
+const OPS: [&str; 7] = [
+    "work_resume",
+    "work_done",
+    "activity_list",
+    "work_cancel",
+    "work_query",
+    "message_query",
+    "work_interrupt",
+];
 
 /// One of the seven requests. Exact fields, as host work's requests: `v` 1,
 /// a fresh UUID v4 `id`, the `host` triple the welcome named.
@@ -234,7 +245,6 @@ impl Request {
     /// [`Request::feature`], and for a `work_interrupt` with `rollback`
     /// `host.interrupt_rollback` too (host-work-v1 §11.2).
     pub fn available_in<S: AsRef<str>>(&self, features: &[S]) -> bool {
-        let listed = |name: &str| features.iter().any(|f| f.as_ref() == name);
         let rollback = matches!(
             self,
             Self::WorkInterrupt {
@@ -242,7 +252,8 @@ impl Request {
                 ..
             }
         );
-        listed(self.feature()) && (!rollback || listed(INTERRUPT_ROLLBACK_FEATURE))
+        features.iter().any(|f| f.as_ref() == self.feature())
+            && (!rollback || interrupt_rollback_allowed(features))
     }
 
     /// Every field within its rule: what [`Request::from_data`] takes.
@@ -288,6 +299,13 @@ impl Request {
         fields && is_uuid_v4(self.id()) && self.host().valid()
     }
 
+    /// [`Request::from_data`] of a `data` whose `op` is one of the seven;
+    /// none for any other.
+    pub fn read(value: &Value) -> Option<Result<Request, &'static str>> {
+        let op = value.get("op").and_then(Value::as_str)?;
+        OPS.contains(&op).then(|| Request::from_data(value))
+    }
+
     /// Reads a request's `data` as the host reads it: within host work's
     /// request bound, one of the seven ops, exactly its fields, no `null`,
     /// each within its rule. A refusal names what it found wrong; the host
@@ -297,10 +315,7 @@ impl Request {
             return Err("too large");
         }
         let op = match value.get("op").and_then(Value::as_str) {
-            Some(
-                op @ ("work_resume" | "work_done" | "activity_list" | "work_cancel" | "work_query"
-                | "message_query" | "work_interrupt"),
-            ) => op,
+            Some(op) if OPS.contains(&op) => op,
             _ if value.is_object() => return Err("op"),
             _ => return Err("not an object"),
         };
@@ -364,6 +379,29 @@ impl Request {
     /// when the request is [`Request::valid`].
     pub fn to_json(&self) -> Value {
         json!({"type": "session", "data": self})
+    }
+}
+
+impl Item {
+    /// Whether it is the item `request` names: a task's status for a
+    /// decision, a `work_query` or a `work_interrupt` (never its rollback
+    /// task's), a task's or a message's for a `work_cancel`, a message's
+    /// for a `message_query`, which alone may come with the message's
+    /// content (§4.3).
+    pub fn answers(&self, request: &Request) -> bool {
+        match request {
+            Request::WorkResume { task_id, .. }
+            | Request::WorkDone { task_id, .. }
+            | Request::WorkQuery { task_id, .. }
+            | Request::WorkInterrupt { task_id, .. } => {
+                self.id() == task_id && self.kind() == Kind::Task
+            }
+            Request::WorkCancel { task_id, .. } => self.id() == task_id && self.content().is_none(),
+            Request::MessageQuery { message_id, .. } => {
+                self.id() == message_id && self.kind() == Kind::Message
+            }
+            Request::ActivityList { .. } => false,
+        }
     }
 }
 
@@ -820,32 +858,15 @@ impl Response {
         Ok(response)
     }
 
-    /// Whether it answers `request`: its `re` and host; then the status of
-    /// the item the request names: a task's for a decision, a `work_query`
-    /// or a `work_interrupt` (never its rollback task's), a task's or a
-    /// message's for a `work_cancel`, a message's for a `message_query`,
-    /// which alone may come with the message's content (§4.3); or a page
-    /// that follows the cursor and the project asked for a list.
+    /// Whether it answers `request`: its `re` and host; then the item the
+    /// request names ([`Item::answers`]), or a page that follows the cursor
+    /// and the project asked for a list.
     pub fn answers(&self, request: &Request) -> bool {
         if self.re != request.id() || &self.host != request.host() {
             return false;
         }
         match (&self.result, request) {
-            (
-                ResultBody::Item(item),
-                Request::WorkResume { task_id, .. }
-                | Request::WorkDone { task_id, .. }
-                | Request::WorkQuery { task_id, .. }
-                | Request::WorkInterrupt { task_id, .. },
-            ) => item.id() == task_id && item.kind() == Kind::Task,
-            // Content comes with a message's item only, and answers only a
-            // `message_query`.
-            (ResultBody::Item(item), Request::WorkCancel { task_id, .. }) => {
-                item.id() == task_id && item.content().is_none()
-            }
-            (ResultBody::Item(item), Request::MessageQuery { message_id, .. }) => {
-                item.id() == message_id && item.kind() == Kind::Message
-            }
+            (ResultBody::Item(item), _) => item.answers(request),
             (
                 ResultBody::Activity(page),
                 Request::ActivityList {

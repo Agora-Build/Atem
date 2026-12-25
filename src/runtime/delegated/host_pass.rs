@@ -1,9 +1,11 @@
-//! Host senders' device-list effects in the bridge (`designs/projects.md`
+//! The device list's effects on tasks, in the bridge (`designs/projects.md`
 //! section 6): each pass, the entries of the committed device list after
-//! host-work's applied `seq` reach host senders' tasks
-//! ([`host_senders::list_effects`]) in one transaction with the new applied
-//! `seq`; what they ask after the commit (a live attempt's withdrawal, the
-//! interrupt intents) goes with the control records' followups
+//! host-work's applied `seq` stop the tasks of the senders they end
+//! ([`host_senders::list_effects`]), and cancel what this host sent to a
+//! host it may no longer send to under the item's project
+//! (designs/messages-and-tasks.md §10), in one transaction with the new
+//! applied `seq`; what they ask after the commit (the start check told, the
+//! interrupt intents carried out) goes with the control records' followups
 //! (`effects_pass`). At a start that is before the recovery of delegated
 //! tasks, so a crash between an entry's commit and its effects is replayed
 //! before anything is dispatched and ahead of the recovery's interrupt-intent
@@ -20,8 +22,7 @@
 //! entries it committed before that one.
 use super::*;
 use crate::runtime::delegated::effects::Followup;
-use crate::runtime::delegated::host_senders;
-use crate::runtime::delegated::start::Event;
+use crate::runtime::delegated::{host_senders, remote_send};
 use crate::session_protocol::membership::ListState;
 
 impl HostBridge {
@@ -68,33 +69,27 @@ impl HostBridge {
                 store,
                 &tx,
                 &list.membership,
-                &identity.atem_device_id,
+                &self.start_view().projects(),
                 after,
             )?;
+            for sent in crate::runtime::collab::unfinished(&tx)? {
+                let project = list.membership.project(&sent.project_id);
+                let me = &identity.atem_device_id;
+                if let Some(reason) = Reason::of_project(project, me, &sent.host_id)
+                    && crate::runtime::collab::cancelled(&tx, &sent.task_id, &reason)?
+                {
+                    remote_send::settle(&tx, &sent.task_id, true)?;
+                }
+            }
             host_senders::set_applied_seq(&tx, &genesis, head.seq)?;
             tx.commit()?;
             Ok((head.seq, followups))
         })();
         match done {
             Ok((applied, followups)) => {
-                // A live attempt's stop is on its record; the view's copy of
-                // it is told too (below), so the session host's check at
-                // `executing` refuses it.
-                let stopped: Vec<(String, Event)> = followups
-                    .iter()
-                    .filter_map(|followup| match followup {
-                        Followup::Withdraw {
-                            attempt_id, then, ..
-                        } => Some((attempt_id.clone(), *then)),
-                        _ => None,
-                    })
-                    .collect();
                 self.work.followups.extend(followups);
                 self.work.host_applied = Some(key);
                 let mut view = self.start_view();
-                for (attempt_id, event) in stopped {
-                    view.list_stop(&attempt_id, event);
-                }
                 // Host senders' tasks start once it reaches
                 // the head the start view shows (`StartView::host_effects_at`).
                 view.host_applied = Some((genesis, applied));

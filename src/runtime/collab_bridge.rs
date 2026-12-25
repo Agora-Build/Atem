@@ -1,30 +1,18 @@
 //! What `atem message` does (designs/messages-and-tasks.md): tasks sent from
 //! this host to an address, on this host or another, their replies, and the
 //! delivery of those replies into the sessions that sent them.
-use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE, STORE_UNAVAILABLE};
+use super::delegated_send_pass::{SEAL_UNAVAILABLE, STORE_UNAVAILABLE};
 use super::*;
 use crate::runtime::collab::results::{
     self, Binding, Origin, Reply, ReplyState, ResultRow, ReturnGrant, Submission,
 };
 use crate::runtime::collab::{
     self, Directory, DirectoryAgent, DirectoryProject, ForGood, ItemView, SendRequest, Sent,
-    state_name,
 };
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
-use crate::runtime::delegated::{host_senders, send_plan};
-use crate::runtime::protocol::RemoteStop;
+use crate::runtime::delegated::send_plan;
 use anyhow::{Result, anyhow, bail};
 use atem_client::session::items::Address;
-use rusqlite::OptionalExtension;
-
-/// A submitted task's detail once the runtime saw its prompt accepted and
-/// stored the turn it became.
-pub(super) const IN_TURN: &str = "in the agent's turn";
-
-/// A local task awaiting its result whose return grant ended early, its
-/// sender gone: it still takes a reply, kept and never delivered; it expires
-/// at its deadline otherwise.
-pub(super) const SENDER_GONE: &str = "sender gone; reply kept, not delivered";
 
 /// A reply's text fits the task that carries it to its sender.
 const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
@@ -33,51 +21,11 @@ const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BY
 /// an input changed, thousands may be due at once.
 const GRANTS_PER_PASS: i64 = 256;
 
-/// What a task's reply does to it (designs/messages-and-tasks.md §8,
-/// designs/task-results.md §1.4, §1.8), whoever sent the task. In its turn
-/// the detail says how the reply stands, and the turn's end completes the
-/// task. Once its turn ended, its submitted reply completes it: from the
-/// publishing window (`awaiting_result`) and from an unknown outcome (a
-/// reply proves the prompt ran; an explicit reply takes precedence, and is
-/// final), its result the snapshot naming the reply. A settled task (one
-/// resolved `failed` among them, design I.4.6) stays as it is. A task of
-/// unknown outcome past its deadline is moved by no reply: it stays
-/// `outcome_unknown` until it is resolved (design I.4.6, host-work-v1
-/// §11.3). One that stays `outcome_unknown` keeps its reason as its detail
-/// (`agent exited`, …, or the deadline's), the one its alert names (§11.6
-/// Details; PR 7 review I1): a reply publishing or refused shows in
-/// `reply_query`, not there.
-pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
-    if reply.state == ReplyState::Submitted
-        && (task.status.state == WorkState::AwaitingResult
-            || task.status.state == WorkState::OutcomeUnknown && !task.deadline_passed)
-    {
-        task.status.state = WorkState::Completed;
-        task.status.result = Some(
-            atem_client::session::host_work::ContextSnapshot::naming_reply(
-                &task.task.task_id,
-                Some(&reply.digest),
-            ),
-        );
-        task.status.detail = crate::runtime::turn_results::REPLY_IS_THE_RESULT.into();
-        return;
-    }
-    if matches!(
-        task.status.state,
-        WorkState::Submitted | WorkState::AwaitingResult
-    ) {
-        task.status.detail = reply.task_detail();
-    }
-}
-
-/// Whether `task` takes its agent's reply (spec section 10): in its turn,
-/// awaiting its result or of unknown outcome; and one resolved `failed` (design
-/// I.4.6: the reply is stored, the task stays `failed`).
+/// Whether `task` takes its agent's reply: in its turn, or Paused with that
+/// turn over (a reply made before a person decides is what Done completes it
+/// with, designs/messages-and-tasks.md §8, §9).
 fn takes_reply(task: &WorkRecord) -> bool {
-    matches!(
-        task.status.state,
-        WorkState::Submitted | WorkState::AwaitingResult | WorkState::OutcomeUnknown
-    ) || (task.status.state == WorkState::Failed && task.status.resolved.is_some())
+    task.state.in_turn() || task.state.undecided()
 }
 
 /// A context publication that failed for good (never retried).
@@ -101,7 +49,7 @@ fn publication_refused(error: &anyhow::Error) -> bool {
 /// (`collab::task_problem`).
 fn fits(task: &hw::WorkTask) -> Result<()> {
     match collab::task_problem(task) {
-        Some(problem) => Err(ForGood(problem.into()).into()),
+        Some(problem) => Err(ForGood(problem.into(), Reason::NotAccepted).into()),
         None => Ok(()),
     }
 }
@@ -147,7 +95,7 @@ impl HostBridge {
         if let Some(turn) = &task.turn_id {
             return Some(turn.clone());
         }
-        let receipt = task.status.receipt_id.as_str();
+        let receipt = task.attempt_id.as_deref()?;
         if let Some(turn) = self
             .task_receipt(task)
             .and_then(|r| r.result)
@@ -192,14 +140,12 @@ impl HostBridge {
             .and_then(|s| sessions.get(&s))
             .filter(|s| s.process_gen == task.process_gen())?
             .chat
-            .user_message_of(&task.status.receipt_id)
+            .user_message_of(task.attempt_id.as_deref()?)
             .map(str::to_string)
     }
 
     /// `atem message reply`: the calling session's reply to a task sent to it,
-    /// by any sender, while the task is in its turn, awaits its result or its
-    /// outcome is unknown (spec section 10), or once it was resolved `failed`
-    /// (`takes_reply`; design I.4.6: stored, the task stays `failed`). The
+    /// by any sender, while [`takes_reply`] says so and before its expiry. The
     /// reply is committed, bound to the task, session, process and the task's
     /// own turn, before this returns; its context is published, and it is
     /// delivered to a local sender, later and only outside a pause. A pause
@@ -287,15 +233,9 @@ impl HostBridge {
             return Ok(old);
         }
         if !takes_reply(&task) {
-            let why = match task.status.state {
-                WorkState::Failed | WorkState::Expired | WorkState::Cancelled => {
-                    format!(" ({})", task.status.detail)
-                }
-                _ => String::new(),
-            };
             bail!(
-                "task {id} is {}{why}; a reply needs it in its turn or awaiting its result",
-                state_name(task.status.state)
+                "task {id} is {}; only a task in its agent's turn takes a reply",
+                task.state
             );
         }
         let now = host_now().wall_ms;
@@ -303,7 +243,7 @@ impl HostBridge {
             bail!("task {id} expired");
         }
         let Some(turn) = self.collab_task_turn(&task, sessions) else {
-            if task.status.state == WorkState::Submitted {
+            if task.state.in_turn() {
                 bail!("the turn of task {id} is not known yet; retry in a moment");
             }
             bail!("the runtime never saw task {id}'s prompt accepted; no turn binds a reply");
@@ -324,8 +264,7 @@ impl HostBridge {
             Submission::Recorded(row) => row,
             Submission::Stored(row) => {
                 task.turn_id = Some(turn);
-                apply_reply(&mut task, &row);
-                store.save_work(&task)?;
+                store.save_work(&mut task)?;
                 row
             }
         };
@@ -360,11 +299,10 @@ impl HostBridge {
     /// Publishes the context of replies (spec section 8) against the binding
     /// stored with each, whatever its session does meanwhile. A reply to a
     /// local task waits while local collaboration is paused; one to a remote
-    /// sender's task only while hosting is (`work_pass` doesn't run then).
-    pub(super) fn collab_reply_pass(
-        &mut self,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<()> {
+    /// sender's task only while hosting is (`work_pass` doesn't run then). The
+    /// scheduling pass then completes the task whose turn is over: with the
+    /// reply, or, one refused for good, with its turn's final answer.
+    pub(super) fn collab_reply_pass(&mut self) -> Result<()> {
         let local_waits = !self.collab_paused().is_empty() || !self.local_authorized();
         let now = host_now().wall_ms;
         let due =
@@ -379,7 +317,7 @@ impl HostBridge {
             };
             if self.reply_past_deadline(&task, now, &mut d) {
                 self.work.context_jobs.remove(&row.result_id);
-                self.collab_reply_refused(&task_id, results::EXPIRED, sessions)?;
+                self.collab_reply_refused(&task_id, results::EXPIRED)?;
                 continue;
             }
             let Some(job) = self.work.context_jobs.get_mut(&row.result_id) else {
@@ -402,15 +340,11 @@ impl HostBridge {
                 Ok(snapshots) => {
                     let store = self.work.store.as_ref().unwrap();
                     let tx = store.db.unchecked_transaction()?;
-                    let row = results::published(&tx, &task_id, snapshots, now)?;
-                    if let Some(mut task) = store.work(&task_id)? {
-                        apply_reply(&mut task, &row);
-                        store.save_work(&task)?;
-                    }
+                    results::published(&tx, &task_id, snapshots, now)?;
                     tx.commit()?;
                 }
                 Err(error) if publication_refused(&error) => {
-                    self.collab_reply_refused(&task_id, &error.to_string(), sessions)?;
+                    self.collab_reply_refused(&task_id, &error.to_string())?;
                 }
                 Err(_) => {
                     let delay = 1_000u64
@@ -428,48 +362,17 @@ impl HostBridge {
         Ok(())
     }
 
-    /// A reply's publication was refused for good; its task says so, and a
-    /// corrected reply may replace it while the task has not expired. A
-    /// task in its publishing window (designs/task-results.md §1.8: its
-    /// turn ended while the reply's context was publishing) completes with
-    /// its turn's final answer instead, read now from its session's
-    /// history in `sessions` and written with the refusal (the capture
-    /// waits, `submitted`, while that history settles); refused at its
-    /// deadline, it expires as any task awaiting its result.
-    pub(super) fn collab_reply_refused(
-        &self,
-        task_id: &str,
-        detail: &str,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<()> {
-        let store = self.work.store.as_ref().unwrap();
-        let tx = store.db.unchecked_transaction()?;
-        results::refuse(&tx, task_id, detail)?;
-        if let (Some(mut task), Some(row)) = (store.work(task_id)?, results::load(&tx, task_id)?) {
-            apply_reply(&mut task, &row);
-            let replaced =
-                task.status.state == WorkState::AwaitingResult && detail != results::EXPIRED;
-            let ended = if replaced {
-                self.reconcile_at(&mut task, Some(sessions))?
-            } else {
-                None
-            };
-            match ended {
-                Some(ended) => store.write_completed(&tx, &task, ended.reply.as_ref())?,
-                None => store.save_work(&task)?,
-            }
-        }
-        tx.commit()?;
-        Ok(())
+    /// A reply's publication was refused for good, for `detail`; a corrected
+    /// one may replace it while the task takes a reply.
+    fn collab_reply_refused(&self, task_id: &str, detail: &str) -> Result<()> {
+        results::refuse(&self.work.store.as_ref().unwrap().db, task_id, detail)
     }
 
     /// Whether `task`'s deadline passed for a reply to it, at wall time
     /// `wall`: on the delegated clock `D` (step 4's clock rule; `d` keeps
     /// the reading taken for it, one a pass; without one, the wall clock,
-    /// which `D` never trails), or once it was marked past it
-    /// (`deadline_passed`). A reply then is refused, `expired`, whatever the
-    /// task's state, so a task of unknown outcome past its deadline stays
-    /// so until it is resolved (design I.4.4, I.4.6).
+    /// which `D` never trails). A reply then is refused, `expired`, whatever
+    /// the task's status.
     pub(super) fn reply_past_deadline(
         &self,
         task: &WorkRecord,
@@ -486,7 +389,7 @@ impl HostBridge {
                 .map_or(0, |n| n.d_ms);
             wall.max(d)
         });
-        task.deadline_passed || now >= task.task.expires_at
+        now >= task.task.expires_at
     }
 
     /// Publishes `specs` in the background (at most two at a time); the
@@ -511,11 +414,10 @@ impl HostBridge {
 
     /// The one delivery a return grant permits: the submitted reply, queued
     /// as data into the originating session (spec section 10). Deliveries
-    /// count against no limit; a full queue only delays one. A reply that
-    /// can't be carried (checked when it was submitted and published, so
-    /// this shouldn't happen) uses up the grant with a trace: the reply's
-    /// and the task's detail say why it wasn't delivered. Whether it used
-    /// up the grant (not with a full queue).
+    /// count against no limit; no room among the unfinished tasks only delays
+    /// one. A reply that can't be carried (checked when it was submitted and
+    /// published, so this shouldn't happen) uses up the grant, with a
+    /// runtime.log line. Whether it used up the grant.
     fn collab_deliver(&self, grant: &ReturnGrant, row: &ResultRow) -> Result<bool> {
         let store = self.work.store.as_ref().unwrap();
         let task = results::delivery_task(
@@ -527,20 +429,12 @@ impl HostBridge {
         )?;
         let tx = store.db.unchecked_transaction()?;
         if let Some(problem) = collab::task_problem(&task) {
-            let trace = format!("{}{problem}", results::UNDELIVERED);
-            tx.execute(
-                "UPDATE results SET detail=?2 WHERE task_id=?1",
-                rusqlite::params![grant.task_id, trace],
-            )?;
-            if let (Some(mut original), Some(row)) = (
-                store.work(&grant.task_id)?,
-                results::load(&tx, &grant.task_id)?,
-            ) {
-                apply_reply(&mut original, &row);
-                store.save_work(&original)?;
-            }
+            eprintln!(
+                "atem runtime: the reply to task {} can't be delivered ({problem})",
+                grant.task_id
+            );
         } else {
-            if !store.has_room()? {
+            if !store.work_room()? {
                 return Ok(false);
             }
             let Ok(admission) = self.admission(&Sender::Local) else {
@@ -551,9 +445,7 @@ impl HostBridge {
                 rusqlite::params![grant.task_id, task.task_id],
             )?;
             let digest = hw::digest(&serde_json::to_vec(&(&row.result_id, &row.digest))?);
-            let mut record = self.new_work_record(&Sender::Local, admission, digest, &task);
-            record.status.detail = "reply submitted; waiting for the originating agent".into();
-            store.enqueue(&record)?;
+            store.enqueue(&self.new_work_record(&Sender::Local, admission, digest, &task))?;
         }
         tx.execute(
             "UPDATE return_grants SET state='consumed' WHERE task_id=?1 AND state='open'",
@@ -601,37 +493,19 @@ impl HostBridge {
         let other =
             crate::runtime::delegated::results_back::delivery_of(&store.db, &record.task.task_id)?;
         Ok(
-            other.map(|(task_id, host_id, _)| collab::Delivered::HostResult {
+            other.map(|(task_id, host_id)| collab::Delivered::HostResult {
                 task_id,
                 sender: atem_client::host_principal::host_principal(&host_id),
             }),
         )
     }
 
-    /// The reply to `task_id`, if any.
-    pub(super) fn collab_reply_of(&self, task_id: &str) -> Option<ResultRow> {
-        let store = self.work.store.as_ref()?;
-        results::load(&store.db, task_id).ok().flatten()
-    }
-
     /// The return grants (spec section 10) due for a look (`grant_dues`: a
     /// write to their task, a new grant, a deadline),
     /// through an index, at most `GRANTS_PER_PASS` a pass: a pass where
     /// nothing happened reads none. With `full` (what a grant's liveness
-    /// depends on changed: `work_inputs`), every grant still open or
-    /// consumed and every ended one whose task waits for its result is due
-    /// at once first.
-    ///
-    /// One that is no longer live ends, and nothing is delivered under it any
-    /// more (a delivery still queued is cancelled). An early end (its sender's
-    /// process ended) ends only the grant: the task goes on through the queue
-    /// and its agent may still reply, stored and readable, never delivered
-    /// (`collab_early_end`). A grant that ran out ends with its task, which
-    /// expires at its deadline (`Store::settle_due`). An open, live grant
-    /// permits the one delivery of a submitted reply, its turn's answer
-    /// included. A grant is written only when its state changes
-    /// (when it is looked at next is kept beside it). Runs only outside a
-    /// pause.
+    /// depends on changed: `work_inputs`), every open grant is due at once
+    /// first. Runs only outside a pause.
     fn collab_result_pass(
         &mut self,
         sessions: &BTreeMap<SessionId, BrokerSession>,
@@ -640,20 +514,13 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         let now = host_now().wall_ms;
         if full {
-            // Each part through an index: open and consumed grants by their
-            // state, ended ones by their waiting task (`grant_state`,
-            // `work_waits`).
+            // Through an index, by their state (`grant_state`).
             store.db.execute(
                 "INSERT OR REPLACE INTO grant_dues(task_id,due_ms)
-                SELECT g.task_id,0 FROM return_grants g WHERE g.state IN ('open','consumed')
-                UNION ALL
-                SELECT g.task_id,0 FROM work_waits w CROSS JOIN return_grants g ON g.task_id=w.id
-                WHERE g.state='ended'",
+                SELECT task_id,0 FROM return_grants WHERE state='open'",
                 [],
             )?;
         }
-        // The due ones first, through `grant_due` alone; then each by its
-        // key (no sort ever holds a record).
         let due: Vec<(String, u64)> = store
             .db
             .prepare(
@@ -663,57 +530,16 @@ impl HostBridge {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<std::result::Result<_, _>>()?;
-        let mut pending = Vec::new();
-        for (task_id, due) in due {
-            let row = store
-                .db
-                .query_row(
-                    "SELECT w.record,g.record,g.state FROM return_grants g
-                    CROSS JOIN work w ON w.id=g.task_id WHERE g.task_id=?1",
-                    [&task_id],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            match row {
-                Some((task, grant, state)) => {
-                    pending.push((task_id, task, grant, state, Some(due)))
-                }
-                // No grant or task (any more): nothing to look at.
-                None => {
-                    store
-                        .db
-                        .execute("DELETE FROM grant_dues WHERE task_id=?1", [&task_id])?;
-                }
-            }
-        }
         let mut next_dues = Vec::new();
-        for (task_id, task, grant, state, due) in pending {
-            let Ok(task) = serde_json::from_str::<WorkRecord>(&task) else {
-                // Its task can't be read: settled and closed, its grant
-                // ended, nothing more to look at.
-                self.work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .fail_unreadable(&task_id)?;
-                continue;
-            };
-            let grant: ReturnGrant = serde_json::from_str(&grant)?;
-            let next = self.collab_grant_step(task, &grant, &state, sessions, now)?;
-            if next != due {
-                next_dues.push((grant.task_id, next));
+        for (task_id, due) in due {
+            let next = self.collab_grant_step(&task_id, sessions, now)?;
+            if next != Some(due) {
+                next_dues.push((task_id, next));
             }
         }
         // When each is looked at next, beside the grant (the grant itself is
         // written only when its state changes), in one transaction.
-        let db = &self.work.store.as_ref().unwrap().db;
-        let tx = db.unchecked_transaction()?;
+        let tx = store.db.unchecked_transaction()?;
         for (task_id, next) in next_dues {
             match next {
                 Some(next) => tx.execute(
@@ -728,114 +554,43 @@ impl HostBridge {
     }
 
     /// One grant's look (`collab_result_pass`); when it is next due (none:
-    /// only a write to its task makes it due again).
+    /// only a write to its task makes it due again). An open grant permits
+    /// the one delivery of its task's answer, once the task is Completed
+    /// (designs/messages-and-tasks.md §8). It ends without one when it ran
+    /// out, when its task finished with none, and when the session that sent
+    /// the task is gone: the task goes on, and its answer is kept, readable
+    /// with `atem message status`.
     fn collab_grant_step(
-        &mut self,
-        mut task: WorkRecord,
-        grant: &ReturnGrant,
-        state: &str,
+        &self,
+        task_id: &str,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         now: u64,
     ) -> Result<Option<u64>> {
         let store = self.work.store.as_ref().unwrap();
-        if state == "ended" {
-            // Ended before its deadline, and now awaiting a result.
-            if now < grant.expires_at && self.collab_early_end(&mut task)? {
-                store.save_work(&task)?;
-            }
+        let (Some(grant), Some(task)) = (results::grant(store, task_id)?, store.work(task_id)?)
+        else {
             return Ok(None);
-        }
-        let live = grant.live(now, task.status.state);
-        if !live || !self.collab_origin_live(&grant.origin, sessions) {
-            // An early end is recorded: the grant's task goes on, and `local`
-            // still has the authority it was sent under, so its sender is
-            // gone.
-            let ended = ReturnGrant {
-                sender_gone: live && self.host.control_gen("local") == grant.origin.control_gen,
-                ..grant.clone()
-            };
-            let tx = store.db.unchecked_transaction()?;
-            tx.execute(
-                "UPDATE return_grants SET state='ended',record=?2
-                WHERE task_id=?1 AND state IN ('open','consumed')",
-                rusqlite::params![grant.task_id, serde_json::to_string(&ended)?],
-            )?;
-            self.collab_undelivered(&task.task.task_id)?;
-            if now < grant.expires_at && self.collab_early_end(&mut task)? {
-                store.save_work(&task)?;
-            }
-            tx.commit()?;
-            return Ok(None);
-        }
-        // Live: looked at again by its deadline at the latest.
-        let deadline = Some(grant.expires_at);
-        if state != "open" {
-            return Ok(deadline);
-        }
-        // The one delivery of its reply (an explicit one, or its turn's
-        // answer), once submitted.
-        if let Some(row) = results::load(&store.db, &grant.task_id)?
-            && row.state == ReplyState::Submitted
-            && row.work_id.is_none()
-            && !self.collab_deliver(grant, &row)?
-        {
-            // The queue is full: tried again in a second.
-            return Ok(Some(now.saturating_add(1_000)));
-        }
-        Ok(deadline)
-    }
-
-    /// A local task awaiting its result whose sender is gone says so (spec
-    /// section 10, "Ending early"; recorded when its return grant ended). It
-    /// is no cancellation: the task stays as it is and takes a reply, kept
-    /// and never delivered; it expires at its deadline. One of unknown
-    /// outcome keeps saying why it is unknown. Whether its detail changed.
-    pub(super) fn collab_early_end(&self, task: &mut WorkRecord) -> Result<bool> {
-        if task.status.state != WorkState::AwaitingResult {
-            return Ok(false);
-        }
-        let Some(store) = self.work.store.as_ref() else {
-            return Ok(false);
         };
-        let grant: Option<String> = store
-            .db
-            .query_row(
-                "SELECT record FROM return_grants WHERE task_id=?1 AND state='ended'",
-                [&task.task.task_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let gone = grant
-            .map(|g| serde_json::from_str::<ReturnGrant>(&g))
-            .transpose()?
-            .is_some_and(|g| g.sender_gone);
-        if !gone || task.status.detail == SENDER_GONE {
-            return Ok(false);
+        if now < grant.expires_at && self.collab_origin_live(&grant.origin, sessions) {
+            if !task.state.finished() {
+                return Ok(Some(grant.expires_at));
+            }
+            let answer = results::load(&store.db, task_id)?.filter(|row| {
+                task.state.status == Status::Completed
+                    && row.state == ReplyState::Submitted
+                    && row.work_id.is_none()
+            });
+            if let Some(row) = answer {
+                // No room: tried again in a second.
+                let delivered = self.collab_deliver(&grant, &row)?;
+                return Ok((!delivered).then_some(now.saturating_add(1_000)));
+            }
         }
-        task.status.detail = SENDER_GONE.into();
-        Ok(true)
-    }
-
-    /// The return grant of `task_id` ended: a delivery of its reply still
-    /// waiting to be prompted never is.
-    fn collab_undelivered(&self, task_id: &str) -> Result<()> {
-        let store = self.work.store.as_ref().unwrap();
-        let delivery = results::load(&store.db, task_id)?
-            .and_then(|row| row.work_id)
-            .map(|id| store.work(&id))
-            .transpose()?
-            .flatten();
-        if let Some(mut delivery) = delivery
-            && matches!(
-                delivery.status.state,
-                WorkState::Queued | WorkState::Blocked
-            )
-        {
-            delivery.status.state = WorkState::Cancelled;
-            delivery.status.detail = "not delivered: its return grant ended".into();
-            store.save_work(&delivery)?;
-        }
-        Ok(())
+        store.db.execute(
+            "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state='open'",
+            [task_id],
+        )?;
+        Ok(None)
     }
 
     /// What pauses local collaboration, in the owner's words: the receipt
@@ -989,7 +744,10 @@ impl HostBridge {
             if task.session_id() != from.id.as_str() || task.process_gen() != from.process_gen {
                 continue;
             }
-            let bound = from.chat.current_request_id() == Some(task.status.receipt_id.as_str())
+            let Some(attempt) = task.attempt_id.as_deref() else {
+                continue;
+            };
+            let bound = from.chat.current_request_id() == Some(attempt)
                 || turn.is_some_and(|turn| {
                     task.turn_id.as_deref() == Some(turn)
                         || self
@@ -1000,10 +758,9 @@ impl HostBridge {
             // The child may call us before the worker's prompt hook has
             // reached the broker. Its durable dispatch already owns this
             // session's queue slot; never let that race start a new loop.
-            let starting = matches!(
-                task.status.state,
-                WorkState::Submitting | WorkState::Submitted
-            ) && self.task_receipt(&task).is_some_and(|r| r.result.is_none());
+            let starting = self
+                .task_receipt(&task)
+                .is_some_and(|r| r.state == wire::ReceiptState::Executing && r.result.is_none());
             if bound || starting {
                 return Ok(task.task.workflow_id);
             }
@@ -1084,14 +841,14 @@ impl HostBridge {
         };
         fits(&sent.task(&host.account_id)?)?;
         if sent.specs.is_empty() {
-            self.collab_accept(&sent, false, sessions)?;
+            self.collab_accept(&sent, false)?;
         } else {
             let store = self.work.store.as_ref().unwrap();
             if let Some(from) = sent.sender_session() {
                 collab::check_send(store, &collab::LIMITS, from, &sent.workflow_id, now)?;
             }
             let tx = store.db.unchecked_transaction()?;
-            collab::record(&tx, &sent, "publishing", "publishing its context")?;
+            collab::record(&tx, &sent, true)?;
             tx.commit()?;
         }
         Ok(sent.task_id)
@@ -1099,24 +856,17 @@ impl HostBridge {
 
     /// Accepts `sent`, its context frozen, in one transaction: counted (one a
     /// session sends), and a task of this host, or an envelope to its own. An
-    /// item whose session ended while its context was `published` goes on;
-    /// its return grant is ended from the start, so its reply is kept, never
-    /// delivered.
-    pub(super) fn collab_accept(
-        &self,
-        sent: &Sent,
-        published: bool,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<()> {
+    /// item whose session ended while its context was `published` goes on.
+    pub(super) fn collab_accept(&self, sent: &Sent, published: bool) -> Result<()> {
         let host = self.work_host();
         let task = sent.task(&host.account_id)?;
         fits(&task)?;
         // Judged when it was addressed too; its context may have taken a
         // while.
         let list = self.send_list().ok_or_else(|| anyhow!(SEAL_UNAVAILABLE))?;
-        if !host_senders::messages(&list, &sent.project_id, &host.atem_device_id, &sent.host_id) {
-            let why = "its project no longer has messaging on and holds both hosts";
-            return Err(ForGood(why.into()).into());
+        let project = list.project(&sent.project_id);
+        if let Some(reason) = Reason::of_project(project, &host.atem_device_id, &sent.host_id) {
+            return Err(ForGood(format!("not sent: {}", reason.as_text()), reason).into());
         }
         let own = sent.host_id == host.atem_device_id;
         let store = self.work.store.as_ref().unwrap();
@@ -1135,10 +885,8 @@ impl HostBridge {
                 sent.sender_session().map(str::to_owned),
                 task,
                 hw::digest(&serde_json::to_vec(sent)?),
-                "waiting for a ready agent",
             ))?;
             if let Some(origin) = &sent.origin {
-                let gone = !self.collab_origin_live(origin, sessions);
                 results::save_grant(
                     &tx,
                     &ReturnGrant {
@@ -1146,24 +894,16 @@ impl HostBridge {
                         workflow_id: sent.workflow_id.clone(),
                         origin: origin.clone(),
                         expires_at: sent.expires_at,
-                        sender_gone: gone,
                     },
                 )?;
-                if gone {
-                    tx.execute(
-                        "UPDATE return_grants SET state='ended' WHERE task_id=?1",
-                        [&sent.task_id],
-                    )?;
-                }
             }
         } else {
             self.remote_seal(&tx, sent)?;
         }
-        if published {
-            collab::published(&tx, sent, "")?;
-        } else {
-            collab::record(&tx, sent, "accepted", "")?;
+        if !published {
+            collab::record(&tx, sent, false)?;
         }
+        collab::accepted(&tx, sent, own)?;
         tx.commit()?;
         // Debug builds: the runtime is killed here, the item and its envelope
         // committed, none put yet.
@@ -1186,17 +926,27 @@ impl HostBridge {
         self.collab_result_pass(cx.sessions, full)?;
         let now = host_now().wall_ms;
         let store = self.work.store.as_ref().unwrap();
-        store.db.execute(
-            "UPDATE outbox SET state='expired',detail='expired before context publication'
-            WHERE state='publishing' AND json_extract(record,'$.expires_at')<=?1",
-            [now],
-        )?;
+        let expired: Vec<String> = store
+            .db
+            .prepare(
+                "SELECT id FROM outbox
+                WHERE publishing AND json_extract(record,'$.expires_at')<=?1",
+            )?
+            .query_map([now], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        for id in expired {
+            self.never_sent(
+                &id,
+                "it expired before its context was published",
+                &Reason::Expired,
+            )?;
+        }
         // Jobs of sends and of replies still publishing are kept (each of
         // the two at most looked up by its key).
         let mut gone = Vec::new();
         for id in self.work.context_jobs.keys() {
             let publishing: bool = store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='publishing')
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND publishing)
                 OR EXISTS(SELECT 1 FROM results WHERE result_id=?1 AND state='publishing')",
                 [id],
                 |r| r.get(0),
@@ -1210,7 +960,6 @@ impl HostBridge {
         }
         for (mut sent, attempts) in collab::context_due(store, now)? {
             let id = sent.task_id.clone();
-            let store = self.work.store.as_ref().unwrap();
             // An accepted send goes on whether or not its session still runs
             // (`collab_accept`), but never under an authority `local` no
             // longer has.
@@ -1220,7 +969,7 @@ impl HostBridge {
                 .is_some_and(|o| self.host.control_gen("local") != o.control_gen)
             {
                 self.work.context_jobs.remove(&id);
-                collab::publication_failed(store, &id, details::AUTHORITY_CHANGED, None)?;
+                self.never_sent(&id, details::AUTHORITY_CHANGED, &Reason::SenderRemoved)?;
                 continue;
             }
             let Some(job) = self.work.context_jobs.get_mut(&id) else {
@@ -1237,29 +986,34 @@ impl HostBridge {
             self.work.context_jobs.remove(&id);
             let result = result.and_then(|snapshots| {
                 sent.context = snapshots;
-                self.collab_accept(&sent, true, cx.sessions)
+                self.collab_accept(&sent, true)
             });
             let Err(error) = result else {
                 continue;
             };
-            let store = self.work.store.as_ref().unwrap();
-            let detail = error.to_string();
             if publication_refused(&error) {
-                collab::publication_failed(store, &id, &detail, None)?;
+                let reason = error
+                    .downcast_ref::<ForGood>()
+                    .map_or(Reason::NotAccepted, |refused| refused.1.clone());
+                self.never_sent(&id, &error.to_string(), &reason)?;
                 continue;
             }
             let delay = 1_000u64
                 .saturating_mul(1u64 << attempts.min(9))
                 .min(300_000);
-            // The outbox's own reason, or the relay's.
-            let why = if detail == SEAL_UNAVAILABLE {
-                OUTBOX_UNAVAILABLE
-            } else {
-                "relay unreachable; publication will retry"
-            };
-            collab::publication_failed(store, &id, why, Some(now.saturating_add(delay)))?;
+            let store = self.work.store.as_ref().unwrap();
+            collab::publication_failed(store, &id, now.saturating_add(delay))?;
         }
         Ok(true)
+    }
+
+    /// The item `id`, whose context was still being published, ends unsent for
+    /// `reason`; runtime.log says `why`.
+    fn never_sent(&self, id: &str, why: &str, reason: &Reason) -> Result<()> {
+        eprintln!("atem runtime: item {id} not sent: {why}");
+        let tx = self.work.store.as_ref().unwrap().immediate()?;
+        collab::cancelled(&tx, id, reason)?;
+        Ok(tx.commit()?)
     }
 
     /// `atem message status`: one item by its id or a start of it. Inside a
@@ -1272,76 +1026,58 @@ impl HostBridge {
             bail!("collaboration receipt store unavailable");
         }
         let store = self.work.store.as_ref().unwrap();
-        // Whether this host's puts may go: rows waiting for the Station's
-        // `heads` say so.
-        let announced = self
-            .station
-            .as_ref()
-            .is_some_and(|station| station.puts.announced());
         let id = collab::item_id(&store.db, id)?;
         let scope = caller.map(SessionId::as_str);
-        collab::view(store, &id, &host.atem_device_id, scope, announced)
+        collab::view(store, &id, &host.atem_device_id, scope)
     }
 
-    /// `atem message cancel`: inside a session (`caller`), an item it sent;
-    /// from outside any session, any item sent from this host. Under the
-    /// host's current authority with the store readable, as a reply
-    /// (`collab_store_ready`); a task here and its return grant end in one
-    /// transaction, and a write that fails stops hosting until a restart
-    /// (`work_fail`), as a pass's does. One on another host gets a sealed
-    /// `cancel` ([`HostBridge::remote_cancel`]). Its id, and what became of
-    /// that cancel.
-    pub fn collab_cancel(
-        &mut self,
-        caller: Option<&SessionId>,
-        id: &str,
-    ) -> Result<(String, Option<RemoteStop>)> {
+    /// `atem message cancel` (designs/messages-and-tasks.md §9, §10): inside a
+    /// session (`caller`), an item it sent; from the owner's terminal, any
+    /// item this host sent or runs. Under the host's current authority with
+    /// the store readable, as a reply (`collab_store_ready`). A task here is
+    /// stopped ([`HostBridge::stop_task`]), `by owner` when the terminal
+    /// didn't send it; one on another host gets a sealed cancel
+    /// ([`HostBridge::cancel_sent`]). The item as it is then.
+    pub fn collab_cancel(&mut self, caller: Option<&SessionId>, id: &str) -> Result<ItemView> {
         self.collab_store_ready()?;
+        let caller = caller.map(SessionId::as_str);
         let store = self.work.store.as_ref().unwrap();
         let id = collab::item_id(&store.db, id)?;
-        let Some((sent, state, _)) = collab::sent(&store.db, &id)? else {
-            bail!("item {id} wasn't sent from this host");
-        };
-        if caller.is_some_and(|c| sent.sender_session() != Some(c.as_str())) {
+        let row = collab::sent(&store.db, &id)?;
+        let sender = row
+            .as_ref()
+            .is_some_and(|row| row.sent.sender_session() == caller);
+        if caller.is_some() && !sender {
             bail!(
                 "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) cancels it"
             );
         }
-        match state.as_str() {
-            "accepted" => {}
-            // Never sent: its context stops publishing (`collab_pass`).
-            "publishing" => {
-                store.db.execute(
-                    "UPDATE outbox SET state='cancelled',detail='cancelled before it was sent'
-                    WHERE id=?1",
-                    [&id],
-                )?;
-                return Ok((id, None));
-            }
-            _ => bail!("item {id} is {state}"),
-        }
-        let Some(mut task) = store.work(&id)? else {
-            return self.remote_cancel(&sent).map(|stop| (id, Some(stop)));
+        let task = store.work(&id)?;
+        let state = match (&task, &row) {
+            (Some(task), _) => Some(&task.state),
+            (None, Some(row)) => row.state.as_ref(),
+            (None, None) => None,
         };
-        if !matches!(task.status.state, WorkState::Queued | WorkState::Blocked) {
-            bail!("only queued or blocked tasks can be cancelled");
+        match state {
+            Some(state) if state.finished() => bail!("item {id} is {state}"),
+            Some(_) => {}
+            None => bail!("not found: {id}"),
         }
-        task.status.state = WorkState::Cancelled;
-        task.status.detail = "cancelled locally before submission".into();
-        let written = (|| -> Result<()> {
-            let tx = store.db.unchecked_transaction()?;
-            store.save_work(&task)?;
-            tx.execute(
-                "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state IN ('open','consumed')",
-                [&id],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })();
-        if written.is_err() {
-            self.work_fail();
+        if let Some(mut task) = task {
+            let reason = match sender {
+                true => Reason::BySender,
+                false => Reason::ByOwner,
+            };
+            if let Err(error) = self.stop_task(&mut task, reason) {
+                // As a pass's failed write: hosting stops until a restart.
+                self.work_fail();
+                return Err(error);
+            }
+        } else if let Some(row) = &row {
+            self.cancel_sent(row)?;
         }
-        written.map(|()| (id, None))
+        let me = self.work_host().atem_device_id;
+        collab::view(self.work.store.as_ref().unwrap(), &id, &me, caller)
     }
 }
 

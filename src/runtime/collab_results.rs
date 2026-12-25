@@ -12,10 +12,7 @@
 use super::*;
 use crate::runtime::collab_context::ContextSpec;
 use crate::runtime::host_work::session_target;
-use atem_client::session::{
-    host_work::{ContextKind, ResultReply, WorkState},
-    wire,
-};
+use atem_client::session::{host_work::ResultReply, wire};
 use rusqlite::Connection;
 
 /// The session of this host that sent a task, under `local`'s authority then.
@@ -31,24 +28,6 @@ pub struct ReturnGrant {
     pub workflow_id: String,
     pub origin: Origin,
     pub expires_at: u64,
-    /// It ended before its deadline while its task went on: the sending
-    /// session ended, or its process was replaced. The result is kept, never
-    /// delivered.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sender_gone: bool,
-}
-
-impl ReturnGrant {
-    /// The grant still permits its one delivery at `now`, its task in
-    /// `state`. A task whose outcome is unknown after a restart keeps it: its
-    /// agent may still reply.
-    pub fn live(&self, now: u64, state: WorkState) -> bool {
-        now < self.expires_at
-            && !matches!(
-                state,
-                WorkState::Cancelled | WorkState::Expired | WorkState::Failed
-            )
-    }
 }
 
 /// A new grant, due at once (`grant_dues`, `collab_result_pass`).
@@ -227,10 +206,6 @@ pub const PUBLISHING: &str = "publishing its context";
 /// published: an expired task takes no new reply.
 pub const EXPIRED: &str = "expired before context publication";
 
-/// The detail of a submitted reply its return grant could not carry to its
-/// sender (the reason follows); the only detail a submitted reply has.
-pub const UNDELIVERED: &str = "result could not be delivered: ";
-
 impl ResultRow {
     /// A new reply: `submitted` at once, unless it has context to publish.
     pub fn new(reply: Reply, now: u64) -> Self {
@@ -259,24 +234,6 @@ impl ResultRow {
         &self.reply.binding.task_id
     }
 
-    /// The reply as a task's result.
-    pub fn snapshot(&self) -> ContextSnapshot {
-        let text = serde_json::to_string(&serde_json::json!({
-            "result_id": self.result_id,
-            "binding": self.reply.binding,
-            "text": self.reply.text,
-            "context": self.reply.context,
-        }))
-        .expect("serializable result");
-        ContextSnapshot {
-            kind: ContextKind::Result,
-            id: format!("result:{}", self.result_id),
-            version: 1,
-            digest: atem_client::session::host_work::digest(text.as_bytes()),
-            text,
-        }
-    }
-
     /// The reply as its sender reads it with `reply_query`. A reply that
     /// isn't submitted has no context yet (or none at all, if refused); one
     /// whose payload was dropped has neither text nor context.
@@ -295,22 +252,6 @@ impl ResultRow {
                 .submitted_at
                 .filter(|_| self.state == ReplyState::Submitted),
             dropped: self.reply.dropped,
-        }
-    }
-
-    /// What the replied task's detail says about its reply.
-    pub fn task_detail(&self) -> String {
-        match self.state {
-            ReplyState::Publishing => "reply received; publishing its context".into(),
-            ReplyState::Submitted if self.detail.starts_with(UNDELIVERED) => self.detail.clone(),
-            ReplyState::Submitted => "reply submitted".into(),
-            ReplyState::Refused if self.detail == EXPIRED => {
-                format!("reply refused ({})", self.detail)
-            }
-            ReplyState::Refused => format!(
-                "reply refused ({}); a corrected reply replaces it",
-                self.detail
-            ),
         }
     }
 }

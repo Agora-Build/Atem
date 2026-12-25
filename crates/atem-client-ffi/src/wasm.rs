@@ -2086,7 +2086,7 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
 }
 
 /// Whether a host listing `features` may be sent `work_interrupt` with
-/// `rollback`: both `host.delegated` and `host.interrupt_rollback` listed
+/// `rollback`: both `host.work` and `host.interrupt_rollback` listed
 /// (owner decision 2026-12-15, for Astation's agreement). `sendJson`
 /// refuses that request otherwise.
 #[wasm_bindgen(js_name = hostWorkInterruptRollbackAllowed)]
@@ -4263,14 +4263,10 @@ pub fn verify_push_hint(
 
 #[wasm_bindgen]
 impl PushHint {
-    /// The approval an approval hint is about (an `outcome_unknown` hint
-    /// names none: `alert()`).
+    /// The approval an approval hint is about (a `task_status` hint names
+    /// none: `task()`).
     pub fn approval(&self) -> JsResult<JsValue> {
         ok(self.0.approval())
-    }
-    /// The alert an `outcome_unknown` hint is about.
-    pub fn alert(&self) -> JsResult<JsValue> {
-        ok(self.0.alert())
     }
     /// The task a `task_status` hint is about (`{accountId, genesisHash,
     /// hostId, hostTrustGen, hintId}`).
@@ -5348,19 +5344,17 @@ fn mail_recipient(v: JsValue) -> JsResult<crate::host_mail::MailRecipientData> {
     })
 }
 
-/// `{recipient: {hostId, hostTrustGen}, itemId, cancelIds}`.
+/// `{recipient: {hostId, hostTrustGen}, itemId}`.
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_outbox(v: JsValue) -> JsResult<crate::host_mail::MailOutboxData> {
     let get =
         |k: &str| js_sys::Reflect::get(&v, &JsValue::from_str(k)).unwrap_or(JsValue::UNDEFINED);
-    mail_keys_only(&v, &["recipient", "itemId", "cancelIds"], "outbox")?;
+    mail_keys_only(&v, &["recipient", "itemId"], "outbox")?;
     Ok(crate::host_mail::MailOutboxData {
         recipient: mail_host(get("recipient"), "outbox recipient")?,
         item_id: get("itemId")
             .as_string()
             .ok_or_else(|| bad("outbox: itemId is a string"))?,
-        cancel_ids: serde_wasm_bindgen::from_value(get("cancelIds"))
-            .map_err(|_| bad("outbox: cancelIds is a list of ids"))?,
     })
 }
 

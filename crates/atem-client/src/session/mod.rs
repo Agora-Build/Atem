@@ -35,7 +35,6 @@
 use rand_core::{OsRng, RngCore};
 
 pub mod agent_options;
-pub mod alerts;
 pub mod attachments;
 pub mod chat;
 pub mod client;

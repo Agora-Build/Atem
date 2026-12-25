@@ -10,9 +10,7 @@
 //! "Launches"), who may query, cancel or complete it ([`authority`], I.4.5),
 //! the interrupt intents that stop its attempt at its deadline ([`intents`],
 //! I.4.4, I.5.7), which `work_interrupt` shares (§11.2; the bridge serves it),
-//! the owner's alerts and the capacity limits on unknown outcomes ([`alerts`],
-//! I.4.6), the resolution of an unknown outcome ([`resolve`], I.4.6), §11.6's
-//! detail texts ([`details`]), the host's Station link with its own device-list
+//! a launch's detail texts ([`details`]), the host's Station link with its own device-list
 //! fetch ([`station`], [`fetch`], I.5.8), and the control feed store
 //! ([`feeds`], I.5.4, I.5.5: records applied with the cursor in one
 //! transaction, the senders' standings), what the records do to the tasks, in
@@ -31,7 +29,6 @@
 //! stops and early stops).
 pub mod acks;
 pub mod admit;
-pub mod alerts;
 pub mod attempts;
 pub mod authority;
 pub mod details;
@@ -47,7 +44,6 @@ pub mod native_mail_store;
 pub mod outbox;
 pub mod puts;
 pub mod remote_send;
-pub mod resolve;
 pub mod results_back;
 pub mod retired_dones;
 pub mod send_plan;
@@ -317,7 +313,7 @@ impl Admission {
 }
 
 /// A task's sender as it is named outside this host's store (a receipt's
-/// provenance, an alert): `principal`, and for this host's own tasks
+/// provenance): `principal`, and for this host's own tasks
 /// (`local`) `host:<host_id>`, this host's id.
 pub fn wire_sender(principal: &str, host_id: &str) -> String {
     match principal {

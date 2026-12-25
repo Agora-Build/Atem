@@ -15,15 +15,11 @@
 //!    this head (below) and the kid is one this host made
 //!    ([`Recipient::generated`]): its own new `host_enc_key` may be there.
 //! 3. **The sender.** A current host, at exactly its newest `add_host`
-//!    generation; at this list's head the envelope's `project_id` names a
-//!    live project with `messaging` that holds both hosts
-//!    (designs/messages-and-tasks.md §4.1);
-//!    and this list's entry at `signed_at_head.seq` has
+//!    generation; and this list's entry at `signed_at_head.seq` has
 //!    `signed_at_head.hash`. A sender signs at a head that includes its own
 //!    `add_host`, so the claimed generation's `add_host` is also at or before
 //!    `signed_at_head.seq`. What this list's head settles is refused: a
-//!    sender it doesn't know or has removed, a project that isn't such, a
-//!    generation below the sender's newest or one this list doesn't hold at
+//!    sender it doesn't know or has removed, a generation below the sender's newest or one this list doesn't hold at
 //!    that head (`generation_ahead`), a `signed_at_head` with another hash.
 //! 4. **The signature**, with the key of the sender's newest `add_host`
 //!    ([`VerifiedMail::verify`]: the only way to a [`VerifiedMail`], which is
@@ -31,7 +27,11 @@
 //!    signature never covered a sealed part its `sealed_hash` doesn't name, so
 //!    such a copy isn't the sender's (`sealed_hash_mismatch`, unauthenticated).
 //! 5. **The times.** `expires_at` after `created_at`, at most 24 h later, not
-//!    passed; `created_at` at most 60 s ahead of the caller's clock.
+//!    passed; `created_at` at most 60 s ahead of the caller's clock. Then
+//!    **the project**: at this list's head the envelope's `project_id`
+//!    names a live project with `messaging` that holds both hosts
+//!    (designs/messages-and-tasks.md §4.1). The sender is authenticated by
+//!    then, so it is told why.
 //! 6. **The open and the plaintext's strict parse**, and for a request an
 //!    item of the body's kind a host may take ([`ItemRequest::valid_in`]).
 //!
@@ -76,7 +76,8 @@
 //! hash; nothing is told to anyone, and it claims no id). After it, the copy
 //! is the sender's, intact, and a failure of step 5 or 6 is
 //! [`EnvelopeVerdict::RefusedAuthenticated`]: the host answers it with a
-//! status naming the object's id and `refused: "invalid_request"` (II.4.4).
+//! Cancelled receipt for the object's id
+//! (designs/messages-and-tasks.md §4.1).
 //! Only a verified, intact copy claims its id: the claim is
 //! `(sender.host_id, id)`, the authenticated sender's (host-work-v1 §11.5).
 //! The verdict names the sender as `(host_id, host_trust_gen)`, whose
@@ -91,9 +92,8 @@
 //! removed host's
 //! from [`Membership::removed_host`]) and returned as
 //! [`ResultVerdict::NotDelivered`], to be kept as data (II.4.4); step 6's
-//! plaintext must be consistent (a reply's `result_id` its task's, else
-//! `result_id_mismatch`) and answer the row. A result that doesn't verify is
-//! refused.
+//! plaintext is a [`Receipt`] of the row's item. A result that doesn't
+//! verify is refused.
 //! The delivery rule itself (the return grant) stays in the host.
 //!
 //! This module only judges. It never marks anything done, stores, counts
@@ -102,14 +102,14 @@ use crate::domain::SignLabel;
 use crate::encoding::{Hash32, hex_decode_array};
 use crate::error::Error;
 use crate::host_mail::{
-    EnvelopePlain, HostRef, MailBody, MailKind, ResultPlain, VerifiedMail, unseal_envelope,
-    unseal_result,
+    EnvelopePlain, HostRef, MailBody, MailKind, VerifiedMail, unseal_envelope, unseal_result,
 };
 use crate::host_principal::host_principal;
 use crate::keys::{PublicKey, enc_kid_bytes};
 use crate::membership::{Action, Membership};
 use crate::provider::{KeyId, KeyProvider};
-use crate::session::host_work::{MAX_LIFETIME_MS, result_id};
+use crate::session::host_work::MAX_LIFETIME_MS;
+use crate::session::items::{self, Receipt};
 use crate::signed::SignedObject;
 
 /// `created_at` may be at most this far ahead of the host's clock at first
@@ -119,9 +119,8 @@ pub const MAX_CREATED_AHEAD_MS: u64 = 60_000;
 /// The reasons a verdict names: short, snake_case and stable, except
 /// [`NOT_DELIVERED_NO_MESSAGING_PROJECT`] and
 /// [`NOT_DELIVERED_SENDER_REMOVED`], which are the return grant's details,
-/// quoted. The design names no other; the
-/// host reports an authenticated refusal to its sender as `invalid_request`
-/// whatever the reason.
+/// quoted. The design names no other. An authenticated refusal is reported
+/// to its sender as [`cancelled`](super::cancelled) says.
 pub mod reason {
     /// Check 1: not an envelope or a result, or a body that isn't exactly one.
     pub const MALFORMED: &str = "malformed";
@@ -160,11 +159,14 @@ pub mod reason {
     /// `add_host` that comes after `signed_at_head.seq` (a sender signs at a
     /// head that includes its own `add_host`).
     pub const GENERATION_AHEAD: &str = "generation_ahead";
-    /// Check 3: the envelope's `project_id` names no live project with
-    /// `messaging` that holds the sender and this host at this list's head,
-    /// and `signed_at_head` is not beyond this head. Only an envelope: a
-    /// result of a host no such project holds with this one is kept as data.
-    pub const NO_MESSAGING_PROJECT: &str = "no_messaging_project";
+    /// After check 5: at this list's head the envelope's `project_id` names
+    /// no live project, or one whose `messaging` is `false`, and
+    /// `signed_at_head` is not beyond this head. Only an envelope: a result
+    /// of a host no messaging project holds with this one is kept as data.
+    pub const MESSAGING_OFF: &str = "messaging_off";
+    /// After check 5, as [`MESSAGING_OFF`]: the project doesn't hold both
+    /// the sender and this host.
+    pub const SENDER_LEFT_THE_PROJECT: &str = "sender_left_the_project";
     /// Check 3: this list's entry at `signed_at_head.seq` has another hash.
     pub const SIGNED_AT_HEAD_WRONG_HASH: &str = "signed_at_head_wrong_hash";
     /// A result's sender isn't the host (at the generation) the outbox row
@@ -196,10 +198,6 @@ pub mod reason {
     pub const INVALID_ITEM: &str = "invalid_item";
     /// A result's plaintext doesn't answer the outbox row.
     pub const DOES_NOT_ANSWER_OUTBOX_ROW: &str = "does_not_answer_outbox_row";
-    /// A result's reply whose `result_id` isn't its task's
-    /// ([`crate::session::host_work::result_id`]; host-work-v1 §11.5,
-    /// "`result_id`"): refused authenticated, nothing reported back.
-    pub const RESULT_ID_MISMATCH: &str = "result_id_mismatch";
     /// A verified result of a current host this host may not message (no
     /// live project with `messaging` holds both): kept as data (the return
     /// grant's detail).
@@ -221,7 +219,8 @@ pub mod reason {
         REMOVED_SENDER,
         STALE_SENDER_GENERATION,
         GENERATION_AHEAD,
-        NO_MESSAGING_PROJECT,
+        MESSAGING_OFF,
+        SENDER_LEFT_THE_PROJECT,
         SIGNED_AT_HEAD_WRONG_HASH,
         NOT_THE_RECIPIENT,
         BAD_SIGNATURE,
@@ -236,7 +235,6 @@ pub mod reason {
         PLAINTEXT_MALFORMED,
         INVALID_ITEM,
         DOES_NOT_ANSWER_OUTBOX_ROW,
-        RESULT_ID_MISMATCH,
         NOT_DELIVERED_NO_MESSAGING_PROJECT,
         NOT_DELIVERED_SENDER_REMOVED,
     ];
@@ -321,8 +319,8 @@ pub enum EnvelopeVerdict {
         evidence: Hash32,
     },
     /// Refused after the signature verified and the sealed part matched: the
-    /// copy is the sender's, so the host reports it (a status naming
-    /// `object_id`, II.4.4), and it claims `(sender.host_id, object_id)`
+    /// copy is the sender's, so the host reports it (a Cancelled receipt for
+    /// `object_id`, with [`cancelled`]'s reason), and it claims `(sender.host_id, object_id)`
     /// (host-work-v1 §11.5). `sender.host_trust_gen` says which `add_host`
     /// key verified the copy; it is no part of the claim.
     RefusedAuthenticated {
@@ -346,13 +344,9 @@ pub struct ExpectedResult {
     /// The host, at the trust generation, the row's envelopes were addressed
     /// to: the only sender whose results it takes.
     pub recipient: HostRef,
-    /// The item's id, which is also its envelope's `id`: a status names it
-    /// as `message_id`, a refusal of the request as `object_id`, a result as
-    /// `task_id`.
+    /// The item's id, which is also its envelope's `id`: the id its
+    /// receipts name.
     pub item_id: String,
-    /// The `id` of each cancel envelope the row has sent: a refusal of one
-    /// names it as `object_id`.
-    pub cancel_ids: Vec<String>,
 }
 
 /// What the sending host decides about a result.
@@ -362,7 +356,7 @@ pub enum ResultVerdict {
     /// a current host this host may message. `sender` is `host:<host_id>`.
     /// Whether it is delivered into a session is the host's delivery rule
     /// (the return grant).
-    Accepted { plain: ResultPlain, sender: String },
+    Accepted { receipt: Receipt, sender: String },
     /// The result verified (with the key its sender last held) and answers the
     /// row, but its sender is a host this host may not message or one this
     /// list has removed: it is **not delivered**, only kept as data (stored
@@ -371,7 +365,7 @@ pub enum ResultVerdict {
     /// [`reason::NOT_DELIVERED_SENDER_REMOVED`] for a removed host, else
     /// [`reason::NOT_DELIVERED_NO_MESSAGING_PROJECT`].
     NotDelivered {
-        plain: ResultPlain,
+        receipt: Receipt,
         sender: String,
         reason: &'static str,
     },
@@ -395,6 +389,20 @@ pub enum ResultVerdict {
     },
     /// As [`EnvelopeVerdict::Unavailable`]: a local failure, retryable.
     Unavailable { error: Error },
+}
+
+/// The reason of the Cancelled receipt that answers an envelope refused
+/// [`EnvelopeVerdict::RefusedAuthenticated`] for `refused` (`mod reason`;
+/// designs/messages-and-tasks.md §4.1, §6): it expired, its project doesn't
+/// let the two hosts message each other, or else its content isn't one the
+/// host takes.
+pub fn cancelled(refused: &str) -> items::Reason {
+    match refused {
+        EXPIRED => items::Reason::Expired,
+        MESSAGING_OFF => items::Reason::MessagingOff,
+        SENDER_LEFT_THE_PROJECT => items::Reason::SenderLeftTheProject,
+        _ => items::Reason::NotAccepted,
+    }
 }
 
 /// The hash a refusal keeps as evidence: `SHA-256(enc([jcs(body), sig, enc,
@@ -475,11 +483,8 @@ pub fn open_envelope(
 
 /// The sending host's check of an `atem-result` (II.4.4): checks 1 to 6 as
 /// for an envelope (with a result's labels, a result's sender and
-/// messaging rule, see the module documentation), then that a result's
-/// reply carries its task's `result_id` (`result_id_mismatch` otherwise,
-/// host-work-v1 §11.5) and that the plaintext answers `outbox`: a status and
-/// a result name its item, a refusal the item or one of its cancel
-/// envelopes. A verified result of a removed host,
+/// messaging rule, see the module documentation), then that the receipt is
+/// `outbox`'s item's. A verified result of a removed host,
 /// or of one this host may not message, is [`ResultVerdict::NotDelivered`]
 /// (kept as data), one that doesn't verify is refused. The delivery rule
 /// (the return grant) stays in the host.
@@ -570,45 +575,30 @@ pub fn accept_result_among(
         };
         decided(refused, None)
     };
-    let plain = match open_with(&mail, &key, provider, unseal_result) {
-        Ok(plain) => plain,
+    let receipt = match open_with(&mail, &key, provider, unseal_result) {
+        Ok(receipt) => receipt,
         Err(Failed::Refused(reason)) => return refuse(reason),
         Err(Failed::Unavailable(error)) => {
             return decided(ResultVerdict::Unavailable { error }, None);
         }
     };
-    // A reply names its task: its `result_id` is the task's (host-work-v1
-    // §11.5, "`result_id`"), checked with the plaintext, before the row.
-    if let ResultPlain::Result { task_id, reply } = &plain
-        && reply.result_id != result_id(task_id)
-    {
-        return refuse(RESULT_ID_MISMATCH);
-    }
-    let answers = |row: &ExpectedResult| match &plain {
-        ResultPlain::Status { message_id, .. } => *message_id == row.item_id,
-        ResultPlain::Refusal { object_id, .. } => {
-            *object_id == row.item_id || row.cancel_ids.contains(object_id)
-        }
-        ResultPlain::Result { task_id, .. } => *task_id == row.item_id,
-    };
-    let Some(answered) = rows
-        .iter()
-        .position(|row| Some(&row.recipient) == first.map(|f| &f.recipient) && answers(row))
-    else {
+    let Some(answered) = rows.iter().position(|row| {
+        Some(&row.recipient) == first.map(|f| &f.recipient) && row.item_id == receipt.id()
+    }) else {
         return refuse(DOES_NOT_ANSWER_OUTBOX_ROW);
     };
     let sender = host_principal(&body.sender.host_id);
     // A result of a removed host, or of one this host may not message,
     // verified, but isn't delivered; it is kept as data.
     let verdict = match standing {
-        Standing::Current => ResultVerdict::Accepted { plain, sender },
+        Standing::Current => ResultVerdict::Accepted { receipt, sender },
         Standing::NoMessagingProject => ResultVerdict::NotDelivered {
-            plain,
+            receipt,
             sender,
             reason: NOT_DELIVERED_NO_MESSAGING_PROJECT,
         },
         Standing::Removed => ResultVerdict::NotDelivered {
-            plain,
+            receipt,
             sender,
             reason: NOT_DELIVERED_SENDER_REMOVED,
         },
@@ -779,13 +769,6 @@ fn admit(
         return refuse(STALE_SENDER_GENERATION);
     }
     let generation_ahead = sender.host_trust_gen > host.host_trust_gen;
-    // At this list's head; step 2 found the recipient to be this host. An
-    // envelope names the project it is sent under, a result none.
-    let may_message = !removed
-        && list
-            .messaging_projects(&sender.host_id, &me.host_id)
-            .iter()
-            .any(|p| body.item.as_ref().is_none_or(|i| i.project_id == p.id));
     if !head_ahead {
         // This head settles the sender's standing.
         if removed && (kind == MailKind::Envelope || generation_ahead) {
@@ -795,10 +778,6 @@ fn admit(
         // not in the list the sender signed at.
         if generation_ahead {
             return refuse(GENERATION_AHEAD);
-        }
-        // Such a host's results are kept as data, not refused.
-        if !may_message && kind == MailKind::Envelope {
-            return refuse(NO_MESSAGING_PROJECT);
         }
         // A sender signs at a head that includes its own `add_host`: the
         // claimed generation's must be at or before `signed_at_head.seq`.
@@ -831,9 +810,10 @@ fn admit(
     let Some(key) = key else {
         return refuse(ENC_KEY_NOT_ACCEPTED);
     };
+    // A result names no project.
     let standing = if removed {
         Standing::Removed
-    } else if may_message {
+    } else if list.may_message(&sender.host_id, &me.host_id) {
         Standing::Current
     } else {
         Standing::NoMessagingProject
@@ -849,8 +829,20 @@ fn admit(
         Err(reason) => return refuse(reason),
     };
 
-    // 5. The times; the sender is authenticated now.
-    if let Err(reason) = check_times(body.created_at, body.expires_at, now_ms) {
+    // 5. The times, then the project the envelope is sent under; the sender
+    // is authenticated now.
+    let project = || {
+        let item = body.item.as_ref()?;
+        items::Reason::of_project(list.project(&item.project_id), &sender.host_id, &me.host_id)
+    };
+    let refused = match check_times(body.created_at, body.expires_at, now_ms) {
+        Err(reason) => Some(reason),
+        Ok(()) => project().map(|reason| match reason {
+            items::Reason::MessagingOff => MESSAGING_OFF,
+            _ => SENDER_LEFT_THE_PROJECT,
+        }),
+    };
+    if let Some(reason) = refused {
         return Admission::RefusedAuthenticated {
             object_id: body.id,
             reason,
@@ -1000,12 +992,11 @@ mod tests {
     use super::*;
     use crate::encoding::{Hash32, b64u};
     use crate::host_mail::test_support::{
-        CREATED_AT, ID, ID2, PROJECT, reply_to, request, snapshot,
+        CREATED_AT, ID, ID2, PROJECT, completed, delivered, request, snapshot,
     };
     use crate::host_mail::{
-        EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind, ResultPlain,
+        EnvelopePlain, HostRef, ItemRequest, MailBody, MailFields, MailItem, MailKind,
         seal_envelope, seal_info, seal_result,
-        status::{Delivery, RecipientReceipt},
     };
     use crate::hpke;
     use crate::keys::{Alg, PublicKey, enc_kid_bytes};
@@ -1502,14 +1493,7 @@ mod tests {
         let me = w.recipient("host-b", true);
         // A result, an object with no sealed part, another kind of object.
         let f = w.fields("host-a", "host-b");
-        let result = result(
-            &w,
-            &f,
-            &ResultPlain::Refusal {
-                object_id: ID2.into(),
-                refused: "invalid_request".into(),
-            },
-        );
+        let result = result(&w, &f, &delivered(ID2));
         assert_eq!(w.open(&result, &me), refused(WRONG_KIND, &result));
         let object = w.envelope(&f, &asked());
         let bare = edited(&object, |v| {
@@ -1536,7 +1520,6 @@ mod tests {
                 host_trust_gen: 1,
             },
             item_id: ID.into(),
-            cancel_ids: vec![],
         };
         assert_eq!(
             accept_result(&relabelled, &w.m, &me, &outbox, &w.encs, NOW),
@@ -1702,7 +1685,7 @@ mod tests {
         row.recipient.host_trust_gen = 2;
         let mut f = w.fields("host-b", "host-a");
         f.sender.host_trust_gen = 2;
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept_result(
                 &object,
@@ -1776,7 +1759,7 @@ mod tests {
         row.recipient.host_trust_gen = 2;
         let mut f = w.fields("host-b", "host-a");
         f.signed_at_head = before_add;
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         let judge = |w: &World| {
             accept_result(
                 &object,
@@ -1852,7 +1835,7 @@ mod tests {
             seq: w.head().seq + 1,
             hash: Hash32([0x66; 32]),
         };
-        let real = result(&w, &f, &status(ID));
+        let real = result(&w, &f, &delivered(ID));
         let junk = junk_sig(&real);
         let a = w.recipient("host-a", true);
         let judge = |object: &SignedObject| accept_result(object, &w.m, &a, &outbox, &w.encs, NOW);
@@ -1871,7 +1854,7 @@ mod tests {
         let before = w.m.clone();
         w.add_host("host-c", 2);
         let f = w.fields("host-b", "host-a");
-        let real = result(&w, &f, &status(ID));
+        let real = result(&w, &f, &delivered(ID));
         let junk = junk_sig(&real);
         let judge = |object: &SignedObject| {
             accept_result(
@@ -1962,7 +1945,13 @@ mod tests {
         let object = w.envelope(&f, &asked());
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
         w.leave("host-a");
-        assert_eq!(w.open(&object, &me), refused(NO_MESSAGING_PROJECT, &object));
+        let left = refused_authenticated(SENDER_LEFT_THE_PROJECT);
+        assert_eq!(w.open(&object, &me), left);
+        // The times come first.
+        assert_eq!(
+            open_envelope(&object, &w.m, &me, &w.encs, f.expires_at),
+            refused_authenticated(EXPIRED)
+        );
         w.join("host-a");
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
         // Signed at the entry that put it back.
@@ -2005,27 +1994,43 @@ mod tests {
 
     /// designs/messages-and-tasks.md §4.1: an envelope whose project isn't a
     /// live one with messaging that holds both hosts is refused, signed
-    /// before the entry or at it.
+    /// before the entry or at it, and its sender is told which it is.
     #[test]
     fn a_sender_with_no_messaging_project_is_refused() {
         type Change = fn(&mut World);
-        let changes: [(&str, Change); 5] = [
-            ("the sender left", |w| w.leave("host-a")),
-            ("this host left", |w| w.leave("host-b")),
-            ("messaging off", |w| {
-                w.set_project(&["host-a", "host-b", "host-c"], false)
-            }),
-            ("the project removed", |w| {
-                w.apply(project_remove(PROJECT, NOW).unwrap())
-            }),
+        let changes: [(&str, Change, &str); 5] = [
+            (
+                "the sender left",
+                |w| w.leave("host-a"),
+                SENDER_LEFT_THE_PROJECT,
+            ),
+            (
+                "this host left",
+                |w| w.leave("host-b"),
+                SENDER_LEFT_THE_PROJECT,
+            ),
+            (
+                "messaging off",
+                |w| w.set_project(&["host-a", "host-b", "host-c"], false),
+                MESSAGING_OFF,
+            ),
+            (
+                "the project removed",
+                |w| w.apply(project_remove(PROJECT, NOW).unwrap()),
+                MESSAGING_OFF,
+            ),
             // A host added again after its removal is in no project until a
             // `project_set` lists it.
-            ("removed and added again", |w| {
-                w.remove_host("host-a");
-                w.add_host("host-a", 2);
-            }),
+            (
+                "removed and added again",
+                |w| {
+                    w.remove_host("host-a");
+                    w.add_host("host-a", 2);
+                },
+                SENDER_LEFT_THE_PROJECT,
+            ),
         ];
-        for (case, change) in changes {
+        for (case, change, why) in changes {
             let mut w = World::new();
             let me = w.recipient("host-b", true);
             let before = w.fields("host-a", "host-b");
@@ -2036,10 +2041,13 @@ mod tests {
                     continue;
                 }
                 let object = w.envelope(&f, &asked());
-                assert_eq!(
-                    w.open(&object, &me),
-                    refused(NO_MESSAGING_PROJECT, &object),
-                    "{case}"
+                let verdict = w.open(&object, &me);
+                assert!(
+                    matches!(
+                        verdict,
+                        EnvelopeVerdict::RefusedAuthenticated { reason, .. } if reason == why
+                    ),
+                    "{case}: {verdict:?}"
                 );
             }
         }
@@ -2050,7 +2058,7 @@ mod tests {
         let mut f = w.fields("host-a", "host-b");
         f.item.as_mut().unwrap().project_id = OTHER_PROJECT.into();
         let object = w.envelope(&f, &asked());
-        assert_eq!(w.open(&object, &me), refused(NO_MESSAGING_PROJECT, &object));
+        assert_eq!(w.open(&object, &me), refused_authenticated(MESSAGING_OFF));
         w.leave("host-a");
         let other = Project {
             id: OTHER_PROJECT.into(),
@@ -2063,7 +2071,8 @@ mod tests {
         w.apply(project_set(other, NOW).unwrap());
         let mut f = w.fields("host-a", "host-b");
         let object = w.envelope(&f, &asked());
-        assert_eq!(w.open(&object, &me), refused(NO_MESSAGING_PROJECT, &object));
+        let left = refused_authenticated(SENDER_LEFT_THE_PROJECT);
+        assert_eq!(w.open(&object, &me), left);
         f.item.as_mut().unwrap().project_id = OTHER_PROJECT.into();
         let object = w.envelope(&f, &asked());
         assert!(matches!(w.open(&object, &me), EnvelopeVerdict::Open { .. }));
@@ -2100,7 +2109,10 @@ mod tests {
         let object = w.envelope(&f, &asked());
         assert_eq!(w.open(&object, &me), pending("host-a", 1));
         w.add_host("host-c", 2);
-        assert_eq!(w.open(&object, &me), refused(NO_MESSAGING_PROJECT, &object));
+        assert_eq!(
+            w.open(&object, &me),
+            refused(SIGNED_AT_HEAD_WRONG_HASH, &object)
+        );
     }
 
     #[test]
@@ -2175,6 +2187,20 @@ mod tests {
         );
     }
 
+    /// Why the Cancelled receipt answering a refused envelope says it ended.
+    #[test]
+    fn a_refused_envelopes_receipt_names_its_reason() {
+        for (refused, reason) in [
+            (EXPIRED, items::Reason::Expired),
+            (MESSAGING_OFF, items::Reason::MessagingOff),
+            (SENDER_LEFT_THE_PROJECT, items::Reason::SenderLeftTheProject),
+            (OPEN_FAILED, items::Reason::NotAccepted),
+            (INVALID_ITEM, items::Reason::NotAccepted),
+        ] {
+            assert_eq!(cancelled(refused), reason, "{refused}");
+        }
+    }
+
     /// Every reason a verdict names is in `reason::ALL`, once.
     #[test]
     fn every_reason_is_listed_once() {
@@ -2191,7 +2217,8 @@ mod tests {
             REMOVED_SENDER,
             STALE_SENDER_GENERATION,
             GENERATION_AHEAD,
-            NO_MESSAGING_PROJECT,
+            MESSAGING_OFF,
+            SENDER_LEFT_THE_PROJECT,
             SIGNED_AT_HEAD_WRONG_HASH,
             NOT_THE_RECIPIENT,
             BAD_SIGNATURE,
@@ -2652,7 +2679,7 @@ mod tests {
         w.set_enc_key("host-a", 1, false);
         old_a.generated = w.generated("host-a");
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept_result(&object, &before, &old_a, &outbox, &w.encs, NOW),
             ResultVerdict::Pending {
@@ -2745,7 +2772,7 @@ mod tests {
         let before = w.m.clone();
         w.set_enc_key("host-a", 1, false);
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept_result(&object, &before, &old_a, &outbox, &w.encs, NOW),
             result_refused(ENC_KEY_NOT_ACCEPTED, &object)
@@ -2785,7 +2812,7 @@ mod tests {
         let before = w.m.clone();
         w.add_host("host-c", 2);
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept_result(&object, &before, &a, &outbox, &w.encs, NOW),
             ResultVerdict::Pending {
@@ -2865,7 +2892,7 @@ mod tests {
         w.set_enc_key("host-a", 1, false);
         a.generated = w.generated("host-a");
         let f = w.fields("host-b", "host-a");
-        let real = result(&w, &f, &status(ID));
+        let real = result(&w, &f, &delivered(ID));
         let judge =
             |object: &SignedObject| accept_result(object, &before, &a, &outbox, &w.encs, NOW);
         assert_eq!(
@@ -2937,7 +2964,7 @@ mod tests {
         let w = World::new();
         let outbox = expected(&w);
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID2));
+        let object = result(&w, &f, &delivered(ID2));
         assert_eq!(
             accept(&w, &object, &outbox),
             ResultVerdict::RefusedAuthenticated {
@@ -3019,12 +3046,11 @@ mod tests {
                 host_trust_gen: w.gen_of("host-b"),
             },
             item_id: ID.into(),
-            cancel_ids: vec![ID2.into()],
         }
     }
 
     /// A result with `f`'s body, which names no item.
-    fn result(w: &World, f: &MailFields, plain: &ResultPlain) -> SignedObject {
+    fn result(w: &World, f: &MailFields, receipt: &Receipt) -> SignedObject {
         seal_result(
             &w.hosts,
             &w.sender_key(f),
@@ -3032,22 +3058,10 @@ mod tests {
                 item: None,
                 ..f.clone()
             },
-            plain,
+            receipt,
             &w.enc_pub(&f.recipient.host_id),
         )
         .unwrap()
-    }
-
-    fn status(item_id: &str) -> ResultPlain {
-        ResultPlain::Status {
-            message_id: item_id.into(),
-            recipients: vec![RecipientReceipt {
-                recipient_id: item_id.into(),
-                delivery: Delivery::Refused {
-                    code: "forbidden".into(),
-                },
-            }],
-        }
     }
 
     fn accept(w: &World, object: &SignedObject, outbox: &ExpectedResult) -> ResultVerdict {
@@ -3085,27 +3099,12 @@ mod tests {
         let w = World::new();
         let f = w.fields("host-b", "host-a");
         let outbox = expected(&w);
-        let plains = [
-            status(ID),
-            ResultPlain::Refusal {
-                object_id: ID2.into(),
-                refused: "invalid_request".into(),
-            },
-            ResultPlain::Refusal {
-                object_id: ID.into(),
-                refused: "forbidden".into(),
-            },
-            ResultPlain::Result {
-                task_id: ID.into(),
-                reply: reply_to(ID, 0),
-            },
-        ];
-        for plain in plains {
-            let object = result(&w, &f, &plain);
+        for receipt in [delivered(ID), completed(ID, vec![]).unwrap()] {
+            let object = result(&w, &f, &receipt);
             assert_eq!(
                 accept(&w, &object, &outbox),
                 ResultVerdict::Accepted {
-                    plain,
+                    receipt,
                     sender: "host:host-b".into(),
                 }
             );
@@ -3119,7 +3118,7 @@ mod tests {
         // Host C is a valid host of the account and signs a well-formed
         // result of its own, but the outbox row went to B.
         let f = w.fields("host-c", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused(NOT_THE_RECIPIENT, &object)
@@ -3128,7 +3127,7 @@ mod tests {
         let mut other_gen = outbox.clone();
         other_gen.recipient.host_trust_gen += 1;
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &other_gen),
             result_refused(NOT_THE_RECIPIENT, &object)
@@ -3147,18 +3146,7 @@ mod tests {
         let f = w.fields("host-b", "host-a");
         let outbox = expected(&w);
         let other = "8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60";
-        let plains = [
-            status(other),
-            ResultPlain::Refusal {
-                object_id: other.into(),
-                refused: "busy".into(),
-            },
-            ResultPlain::Result {
-                task_id: other.into(),
-                reply: reply_to(other, 0),
-            },
-        ];
-        for plain in plains {
+        for plain in [delivered(other), completed(other, vec![]).unwrap()] {
             let object = result(&w, &f, &plain);
             assert_eq!(
                 accept(&w, &object, &outbox),
@@ -3179,7 +3167,6 @@ mod tests {
         let other = "8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60";
         let first = ExpectedResult {
             item_id: other.into(),
-            cancel_ids: vec![],
             ..expected(&w)
         };
         let rows = [first.clone(), expected(&w)];
@@ -3194,17 +3181,14 @@ mod tests {
             )
         };
         let unknown = "2c4a9e10-1f3b-4d5e-8a7b-9c0d1e2f3a4b";
-        let reply_of = |task: &str| ResultPlain::Result {
-            task_id: task.into(),
-            reply: reply_to(task, 0),
-        };
-        // (plaintext, the row it answers)
+        let answer = |task: &str| completed(task, vec![]).unwrap();
+        // (receipt, the row it answers)
         for (plain, row) in [
-            (status(ID), Some(1)),
-            (status(other), Some(0)),
-            (status(unknown), None),
-            (reply_of(ID), Some(1)),
-            (reply_of(unknown), None),
+            (delivered(ID), Some(1)),
+            (delivered(other), Some(0)),
+            (delivered(unknown), None),
+            (answer(ID), Some(1)),
+            (answer(unknown), None),
         ] {
             let object = result(&w, &f, &plain);
             let judged = among(&object, &rows);
@@ -3217,7 +3201,7 @@ mod tests {
         }
         // No row at all answers nothing; a row to another host refuses the
         // sender, as `accept_result` does.
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         let none = among(&object, &[]);
         assert_eq!(
             (none.verdict, none.row),
@@ -3240,7 +3224,7 @@ mod tests {
         let mut w = World::new();
         let outbox = expected(&w);
         let f = w.fields("host-b", "host-a");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         // Times.
         let late = accept_result(
             &object,
@@ -3264,7 +3248,7 @@ mod tests {
         // A wrong hash at the head it names; a junk signature.
         let mut bad = f.clone();
         bad.signed_at_head.hash = Hash32([5; 32]);
-        let object2 = result(&w, &bad, &status(ID));
+        let object2 = result(&w, &bad, &delivered(ID));
         assert_eq!(
             accept(&w, &object2, &outbox),
             result_refused(SIGNED_AT_HEAD_WRONG_HASH, &object2)
@@ -3287,7 +3271,7 @@ mod tests {
         // B's head is beyond A's: pending, not refused.
         let before = w.m.clone();
         w.add_host("host-c", 2);
-        let ahead = result(&w, &w.fields("host-b", "host-a"), &status(ID));
+        let ahead = result(&w, &w.fields("host-b", "host-a"), &delivered(ID));
         assert_eq!(
             accept_result(
                 &ahead,
@@ -3308,119 +3292,6 @@ mod tests {
         ));
     }
 
-    /// host-work-v1 §11.5, "`result_id`": the sending host takes a result
-    /// only when its reply's `result_id` is the derivation from the object's
-    /// `task_id`; any other is refused authenticated, `result_id_mismatch`.
-    #[test]
-    fn a_results_reply_carries_its_tasks_result_id() {
-        let mut w = World::new();
-        let f = w.fields("host-b", "host-a");
-        let outbox = expected(&w);
-        let plain = ResultPlain::Result {
-            task_id: ID.into(),
-            reply: reply_to(ID, 0),
-        };
-        let object = result(&w, &f, &plain);
-        assert_eq!(
-            accept(&w, &object, &outbox),
-            ResultVerdict::Accepted {
-                plain,
-                sender: "host:host-b".into(),
-            }
-        );
-        // Another task's result_id.
-        let mismatched = |result_id: String| {
-            let mut reply = reply_to(ID, 0);
-            reply.result_id = result_id;
-            ResultPlain::Result {
-                task_id: ID.into(),
-                reply,
-            }
-        };
-        for other in [
-            crate::session::host_work::result_id(ID2),
-            crate::session::host_work::result_id("8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60"),
-        ] {
-            let object = result(&w, &f, &mismatched(other));
-            assert_eq!(
-                accept(&w, &object, &outbox),
-                result_refused_authenticated(RESULT_ID_MISMATCH)
-            );
-        }
-        // Refused whoever sent it: one of a host out of the project is no
-        // data to keep.
-        w.leave("host-b");
-        let object = result(
-            &w,
-            &w.fields("host-b", "host-a"),
-            &mismatched(crate::session::host_work::result_id(ID2)),
-        );
-        assert_eq!(
-            accept(&w, &object, &outbox),
-            result_refused_authenticated(RESULT_ID_MISMATCH)
-        );
-    }
-
-    /// The `result_id` check's place (Atem's reading, agreed with Astation 2026-11-16; host-work-v1 §11.5):
-    /// with the plaintext, before the outbox row, whatever the sender's
-    /// standing. A result failing both checks is `result_id_mismatch`, and a
-    /// removed host's mismatched result is refused, never kept as data.
-    #[test]
-    fn the_result_id_check_comes_before_the_row_and_the_standing() {
-        let mut w = World::new();
-        let outbox = expected(&w);
-        let f = w.fields("host-b", "host-a");
-        let outside = "8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60";
-        let mismatched = |task: &str| {
-            let mut reply = reply_to(task, 0);
-            reply.result_id = crate::session::host_work::result_id(ID2);
-            ResultPlain::Result {
-                task_id: task.into(),
-                reply,
-            }
-        };
-        // A task outside the row, with another task's result_id: the
-        // result_id check speaks first.
-        let both = result(&w, &f, &mismatched(outside));
-        assert_eq!(
-            accept(&w, &both, &outbox),
-            result_refused_authenticated(RESULT_ID_MISMATCH)
-        );
-        // The same task with its own result_id fails the row alone.
-        let row_only = result(
-            &w,
-            &f,
-            &ResultPlain::Result {
-                task_id: outside.into(),
-                reply: reply_to(outside, 0),
-            },
-        );
-        assert_eq!(
-            accept(&w, &row_only, &outbox),
-            result_refused_authenticated(DOES_NOT_ANSWER_OUTBOX_ROW)
-        );
-        // A removed host's: refused, where a matching one is kept as data.
-        w.remove_host("host-b");
-        let removed = result(&w, &f, &mismatched(ID));
-        assert_eq!(
-            accept(&w, &removed, &outbox),
-            result_refused_authenticated(RESULT_ID_MISMATCH)
-        );
-        let matching = ResultPlain::Result {
-            task_id: ID.into(),
-            reply: reply_to(ID, 0),
-        };
-        let kept = result(&w, &f, &matching);
-        assert_eq!(
-            accept(&w, &kept, &outbox),
-            ResultVerdict::NotDelivered {
-                plain: matching,
-                sender: "host:host-b".into(),
-                reason: NOT_DELIVERED_SENDER_REMOVED,
-            }
-        );
-    }
-
     /// A result of a host this host may no longer message is not delivered
     /// but kept as data.
     #[test]
@@ -3429,25 +3300,19 @@ mod tests {
         let outbox = expected(&w);
         w.leave("host-b");
         let f = w.fields("host-b", "host-a");
-        for plain in [
-            status(ID),
-            ResultPlain::Result {
-                task_id: ID.into(),
-                reply: reply_to(ID, 0),
-            },
-        ] {
-            let object = result(&w, &f, &plain);
+        for receipt in [delivered(ID), completed(ID, vec![]).unwrap()] {
+            let object = result(&w, &f, &receipt);
             assert_eq!(
                 accept(&w, &object, &outbox),
                 ResultVerdict::NotDelivered {
-                    plain,
+                    receipt,
                     sender: "host:host-b".into(),
                     reason: NOT_DELIVERED_NO_MESSAGING_PROJECT,
                 }
             );
         }
         // A bad signature is refused, kept or not.
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         let junk = edited(&object, |v| v["sig"] = json!(b64u(&[1u8; 64])));
         assert_eq!(
             accept(&w, &junk, &outbox),
@@ -3460,14 +3325,14 @@ mod tests {
             result_refused(BAD_SIGNATURE, &as_c)
         );
         // It still has to answer the row, and to name a head this list has.
-        let object = result(&w, &f, &status("8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60"));
+        let object = result(&w, &f, &delivered("8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60"));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused_authenticated(DOES_NOT_ANSWER_OUTBOX_ROW)
         );
         let mut bad = f.clone();
         bad.signed_at_head.hash = Hash32([5; 32]);
-        let object = result(&w, &bad, &status(ID));
+        let object = result(&w, &bad, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused(SIGNED_AT_HEAD_WRONG_HASH, &object)
@@ -3482,8 +3347,8 @@ mod tests {
         let outbox = expected(&w);
         let f = w.fields("host-b", "host-a");
         w.remove_host("host-b");
-        let kept = |plain: ResultPlain| ResultVerdict::NotDelivered {
-            plain,
+        let kept = |receipt: Receipt| ResultVerdict::NotDelivered {
+            receipt,
             sender: "host:host-b".into(),
             reason: NOT_DELIVERED_SENDER_REMOVED,
         };
@@ -3491,11 +3356,11 @@ mod tests {
         let mut at_removal = f.clone();
         at_removal.signed_at_head = w.head();
         for f in [&f, &at_removal] {
-            let object = result(&w, f, &status(ID));
-            assert_eq!(accept(&w, &object, &outbox), kept(status(ID)));
+            let object = result(&w, f, &delivered(ID));
+            assert_eq!(accept(&w, &object, &outbox), kept(delivered(ID)));
         }
         // A bad signature, or another host's, is refused.
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         let junk = edited(&object, |v| v["sig"] = json!(b64u(&[1u8; 64])));
         assert_eq!(
             accept(&w, &junk, &outbox),
@@ -3507,14 +3372,14 @@ mod tests {
             result_refused(BAD_SIGNATURE, &as_c)
         );
         // The row's other rules hold: the answer, the head's hash.
-        let object = result(&w, &f, &status("8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60"));
+        let object = result(&w, &f, &delivered("8b3e4c60-5d9f-4a0c-9e23-4f7b9c1d5e60"));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused_authenticated(DOES_NOT_ANSWER_OUTBOX_ROW)
         );
         let mut bad = f.clone();
         bad.signed_at_head.hash = Hash32([5; 32]);
-        let object = result(&w, &bad, &status(ID));
+        let object = result(&w, &bad, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused(SIGNED_AT_HEAD_WRONG_HASH, &object)
@@ -3529,7 +3394,7 @@ mod tests {
             .unwrap();
         let mut row = outbox.clone();
         row.recipient.host_trust_gen = 2;
-        let object = result(&w, &never, &status(ID));
+        let object = result(&w, &never, &delivered(ID));
         assert_eq!(
             accept_result(
                 &object,
@@ -3547,11 +3412,11 @@ mod tests {
         let f = w.fields("host-b", "host-a");
         w.leave("host-b");
         w.remove_host("host-b");
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             ResultVerdict::NotDelivered {
-                plain: status(ID),
+                receipt: delivered(ID),
                 sender: "host:host-b".into(),
                 reason: NOT_DELIVERED_SENDER_REMOVED,
             }
@@ -3571,7 +3436,7 @@ mod tests {
         let mut ahead = f.clone();
         w.add_host("host-c", 2);
         ahead.signed_at_head = w.head();
-        let object = result(&w, &ahead, &status(ID));
+        let object = result(&w, &ahead, &delivered(ID));
         let verdict = |list: &Membership| {
             accept_result(
                 &object,
@@ -3598,7 +3463,7 @@ mod tests {
         ));
         // Re-added at generation 2: the old key's result is stale.
         w.add_host("host-b", 2);
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused(STALE_SENDER_GENERATION, &object)
@@ -3635,7 +3500,7 @@ mod tests {
             seq: 1,
             hash: w.m.entry_hash_at(1).unwrap(),
         };
-        let object = result(&w, &f, &status(ID));
+        let object = result(&w, &f, &delivered(ID));
         assert_eq!(
             accept(&w, &object, &outbox),
             result_refused(GENERATION_AHEAD, &object)

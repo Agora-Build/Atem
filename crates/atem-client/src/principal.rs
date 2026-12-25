@@ -128,10 +128,6 @@ pub enum Need {
     RevokeGrant,
     /// Read the host-sender setting as a native manager at the current head.
     HostSendersStatus,
-    /// `alert_list` (delegated host work, I.4.6, feature `host.alerts`): a
-    /// `native` member holding `control`, the members that get approval
-    /// hints. A service never does, whatever its ops, nor a browser.
-    Alerts,
     /// `host_enc_key_get` and `host_enc_key_new` (delegated host work,
     /// II.4.1, and the routine rotation agreed with Astation on 2026-11-23,
     /// feature `host.senders`): a `native` member; the host also checks
@@ -186,7 +182,6 @@ impl Need {
             ("session", "approval_seen") => Need::Seen,
             ("session", "revoke_grant") => Need::RevokeGrant,
             ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
-            ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
             (
                 "session",
@@ -213,15 +208,11 @@ impl Need {
                 | "host_launch_sign_in",
             ) => Need::Op(Op::Launch),
             ("session", "workspace_delete") => Need::Op(Op::View),
-            // Directed work. `work_interrupt` and `work_resolve` (delegated
-            // host work, I.4.5) are directed-work requests like the rest: the
-            // channel checks `notify` before decoding and a native member
-            // needs `control`; the host then checks `interrupt` for
-            // `work_interrupt`.
+            // Directed work: a native member needs `control`; the host then
+            // checks `interrupt` for `work_interrupt`.
             (
                 "session",
-                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt"
-                | "work_resolve",
+                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt",
             ) => Need::Op(Op::Notify),
             ("session", "message_publish" | "message_query" | "attachment_put") => {
                 Need::Op(Op::Message)
@@ -818,7 +809,6 @@ impl Authority {
             (_, Need::HostEncKey | Need::HostSendersStatus | Need::Unlock | Need::Keys) => {
                 self.client_kind == ClientKind::Native
             }
-            (_, Need::Alerts) => self.client_kind == ClientKind::Native && control,
             (None, Need::Seen) => control,
             (Some(scope), Need::Seen) => control && scope.ops.contains(&Op::Approval),
             (None, Need::Op(Op::View | Op::Message)) => true,

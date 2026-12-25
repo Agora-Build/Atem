@@ -113,7 +113,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[path = "host_work_bridge.rs"]
 mod host_work_bridge;
-pub use host_work_bridge::{OwnerDone, Prepared, Ready, RemoteLaunch, SignInWait};
+pub use host_work_bridge::{Prepared, Ready, RemoteLaunch, SignInWait};
 #[path = "last_message_bridge.rs"]
 mod last_message_bridge;
 #[path = "session_model_bridge.rs"]
