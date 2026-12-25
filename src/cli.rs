@@ -526,22 +526,27 @@ pub enum RuntimeCommands {
 
 #[derive(clap::Subcommand, Debug)]
 pub enum CredCommands {
-    /// Print a credential's value (current project, then global); exit 2 not found, 3 no grant, 4 locked, 5 not set up, 6 integrity
+    /// Print a named value, or an Agora connection's App ID; exit 2 no such credential, 3 no access here, 4 locked, 5 not paired, 6 integrity
     Get {
-        /// The credential's name (matched case-insensitively)
+        /// A name, `Service:name`, or a service for its default
         name: String,
-        /// Read this project (its key, remote or short name) instead of the current one, then global
-        #[arg(long, conflicts_with = "global")]
-        project: Option<String>,
-        /// Read the global scope only
-        #[arg(long)]
-        global: bool,
+        #[command(flatten)]
+        scopes: CredScopes,
     },
-    /// List credential names, scopes and versions (never values)
+    /// List credentials by name, with where each is and the defaults (never values)
     List {
-        /// Every scope this device can read, not only the current project and global
+        /// Only this name or this service
+        name: Option<String>,
+        #[command(flatten)]
+        scopes: CredScopes,
+    },
+    /// Set what a service alone means: for the session, else the project here, else this host
+    Default {
+        /// `Service:name` sets it; `Service` alone shows the choices
+        name: String,
+        /// Remove the default instead
         #[arg(long)]
-        all: bool,
+        clear: bool,
     },
     /// Send known Git projects to Astation's credential picker (keys must be unlocked)
     Projects,
@@ -549,6 +554,29 @@ pub enum CredCommands {
     Unlock,
     /// Wipe the unlocked keys from memory and stop the cred agent
     Lock,
+}
+
+/// Where `atem cred get` and `list` look, outside any session: by default
+/// in the scopes of the current folder's repo and project, this host's, then
+/// every host's.
+#[derive(clap::Args, Debug)]
+pub struct CredScopes {
+    /// Look from this repo (a remote or host/owner/repo) instead of the current one
+    #[arg(long, value_name = "REMOTE", conflicts_with = "global")]
+    repo: Option<String>,
+    /// Look from this project (its address) instead of the folder's
+    #[arg(long, value_name = "ADDRESS", conflicts_with = "global")]
+    project: Option<String>,
+    /// Look only among the credentials of every host
+    #[arg(long)]
+    global: bool,
+}
+
+impl From<CredScopes> for crate::creds::place::Told {
+    fn from(scopes: CredScopes) -> Self {
+        let CredScopes { repo, project, global } = scopes;
+        Self { repo, project, global }
+    }
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -1416,7 +1444,8 @@ fn revocation_recorded(src: &crate::profile::Sources) -> bool {
 /// doesn't hold its keys unlocked, sets the revoked keys aside so the next
 /// `atem pair` verifies with new ones. Returns the notices to print: keys set
 /// aside, a revocation left recorded, or a failure to set them aside (the
-/// pairing is removed regardless). Blocking.
+/// pairing is removed regardless). What this host kept of credentials'
+/// names goes too. Blocking.
 fn unpair_profile(
     src: &crate::profile::Sources,
     agent: Option<&dyn crate::memory::cred_agent::CredAgentApi>,
@@ -1429,6 +1458,9 @@ fn unpair_profile(
         && let Err(error) = crate::memory::verification::reset_key_state(&src.paths.cred)
     {
         notices.push(format!("Couldn't reset the account key book: {error:#}"));
+    }
+    if let Err(error) = crate::creds::names::forget(&src.paths.cred) {
+        notices.push(format!("Couldn't remove what this host kept of credentials' names: {error:#}"));
     }
     match crate::memory::verification::set_aside_revoked_keys(&src.paths.cred, agent) {
         Ok(Some(notice)) => notices.push(notice),
@@ -2940,7 +2972,14 @@ mod tests {
         let cred = crate::paths::CredPaths::in_dir(dir.path());
         let kept = [cred.trust, cred.device_keys_sealed, dir.path().join("knowledge.db"), cred.project_names]
             .map(|path| { let contents = std::fs::read(&path).unwrap(); (path, contents) });
+        // What this host kept of credentials' names goes.
+        let cred = crate::paths::CredPaths::in_dir(dir.path());
+        let names = [cred.cred_names, cred.cred_defaults];
+        for path in &names {
+            crate::paths::write_test_file(path, b"{}");
+        }
         assert!(unpair_profile(&src, None).unwrap().is_empty());
+        assert!(names.iter().all(|path| !path.exists()));
         for (path, contents) in kept {
             assert_eq!(std::fs::read(&path).unwrap(), contents, "{}", path.display());
         }

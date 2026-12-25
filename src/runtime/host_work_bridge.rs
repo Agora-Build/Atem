@@ -166,6 +166,9 @@ pub struct RemoteLaunch {
     /// The project it names (`host_launch`'s `project_id`), kept with its
     /// session.
     pub named: Option<String>,
+    /// Where a `credentials` launch's credential is looked up from, or why
+    /// that couldn't be told.
+    pub place: Result<crate::creds::place::Place, String>,
     pub session_id: String,
     pub process_gen: String,
     pub guard: super::super::adopt::SpawnGuard,
@@ -758,6 +761,11 @@ impl HostBridge {
             profile: order.profile.clone(),
             workspace: ws.clone(),
             named: order.named.clone(),
+            place: self.place_in(
+                &order.status.session_id,
+                ws.project.as_deref(),
+                order.named.as_deref(),
+            ),
             session_id: order.status.session_id.clone(),
             process_gen: order.status.process_gen.clone(),
             guard,

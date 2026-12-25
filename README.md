@@ -174,16 +174,16 @@ TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.
 
 ```sh
-atem cred get OPENAI_API_KEY            # A credential's value on stdout: this project's, else global
-atem cred get OPENAI_API_KEY --global   # Global only (--project <key|short-name> for another project)
-atem cred list [--all]                  # Names, scopes and versions, never values
+atem cred list                          # The account's credentials and which work here, never values
+atem cred get OPENAI_API_KEY            # Its value on stdout: this repo's, project's, host's, else every host's
+atem cred get OPENAI_API_KEY --global   # Every host's only (--repo <remote>, --project <address> for others)
+atem cred default Agora:prod            # What "Agora" alone means here (--clear undoes it)
 ```
 
-`atem cred get` and `atem cred list` read the account's credentials from your
+These read the account's credentials from your
 Station (`/api/cred/v1`), each value encrypted end to end and opened only by
 this device's unlocked keys. Until a manager has saved credentials in
-Astation's Credentials editor the Station holds none, and a read exits 3 ("no
-credentials grant yet"). Exit codes and the rest are in
+Astation's Credentials editor the list is empty. Exit codes and the rest are in
 [pairing, unlocking and project suggestions](docs/credentials.md) and
 `designs/e2e-encryption.md`.
 
@@ -312,8 +312,8 @@ A profile lists how its agent signs in (`auth`, see
 [agent sign-in modes](designs/agent-auth.md)): `none` (the CLI as this host
 set it up), `env` (a key from the profile's environment), `oauth` (the CLI's
 own sign-in, which Astation can complete) or, for Claude Code, `credentials`:
-the account's Anthropic key from Atem Credentials (`atem cred`, the
-workspace's project scope, then global), given to the agent only through a
+the account's Anthropic key from Atem Credentials (`atem cred`, from the
+session's repo, project or host, or for every host), given to the agent only through a
 per-session proxy on 127.0.0.1, so the key never enters the agent's
 environment. A `credentials` launch needs this device's keys unlocked (`atem
 cred unlock`; a locked one refuses it `cred_locked`). `atem cred lock` stops
@@ -895,6 +895,7 @@ Files in `~/.config/atem/cred/`:
 | `state.json` (+ `state.lock`) | Verified Astation keys, safety code, signed encryption state, home Astation, unlock custody's state (its write log, rotations, an alarm; no secrets) | None (chmod 0600) |
 | `custody_floor` | Unlock custody's floor: its highest epoch, latest rotation and alarm, which a rewritten `state.json` can't lower | None (chmod 0600) |
 | `project_names.json` (+ `.lock`) | Account-scoped project hash-to-key mappings and known original-case display labels (no credential values) | None (chmod 0600) |
+| `cred_names.json`, `cred_defaults.json` | The credentials' names as this host last read them, and the defaults `atem cred default` set here (no values); removed by `atem unpair` | None (chmod 0600) |
 | `agent.lock`, `agent.socket`, `agent.log` | The cred agent's lock (with its pid), its socket path and its output | None (chmod 0600) |
 | `agent.sock` (+ `.lock`) | The cred agent's socket when `$XDG_RUNTIME_DIR` is unset; otherwise `$XDG_RUNTIME_DIR/atem/cred-agent.sock` | Socket 0600, same user only |
 

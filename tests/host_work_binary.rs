@@ -5768,7 +5768,7 @@ const CRED_KEY: &str = "sk-ant-dummy-binary-launch-0001";
 /// key proxy forwards (`ATEM_TEST_CRED_UPSTREAM`).
 struct CredRig {
     rig: Rig,
-    agent: Option<support::cred_station::Agent>,
+    agent: Option<support::cred_station::Process>,
     station: support::cred_station::fake_http::FakeHttp,
 }
 

@@ -591,7 +591,10 @@ fn project_in_scope(
     };
     if in_scope(projects.of(repo_key, named).as_deref()) {
         Ok(Ok(()))
-    } else if projects.untold(repo_key, named, |id| in_scope(Some(id))) {
+    } else if projects
+        .untold(repo_key, named, |id| in_scope(Some(id)))
+        .is_some()
+    {
         Ok(Err(Event::EffectsPending))
     } else {
         Err(Event::Narrowed)

@@ -127,23 +127,18 @@ pub fn lock_keys_message(agent: Option<&dyn CredAgentApi>) -> Result<String> {
 /// Astation link (`runtime/ops.rs`); `lock` stays local.
 pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
     use crate::cli::CredCommands;
-    use crate::creds::cmd::Choice;
     use crate::runtime::protocol::{OpKind, OpOptions};
-    // `get` and `list` gate themselves: a missing pairing is their exit 5.
+    // These gate themselves: a missing pairing is their exit 5.
     let command = match command {
-        CredCommands::Get {
-            name,
-            project,
-            global,
-        } => {
-            let choice = match (project, global) {
-                (Some(project), _) => Choice::Project(project),
-                (None, true) => Choice::Global,
-                (None, false) => Choice::Current,
-            };
-            return crate::creds::cmd::get(name, choice).await;
+        CredCommands::Get { name, scopes } => {
+            return crate::creds::cmd::get(name, scopes.into()).await;
         }
-        CredCommands::List { all } => return crate::creds::cmd::list(all).await,
+        CredCommands::List { name, scopes } => {
+            return crate::creds::cmd::list(name, scopes.into()).await;
+        }
+        CredCommands::Default { name, clear } => {
+            return crate::creds::cmd::default(name, clear).await;
+        }
         other => other,
     };
     crate::auth::require_pairing("atem cred")?;
@@ -151,7 +146,9 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
         CredCommands::Projects => {
             crate::auth::require_pairing("credential project discovery")?;
             let trust = TrustStore::load_from(&CredPaths::default_paths().trust)?;
-            trust.home().ok_or_else(|| anyhow!("Verify this device with Astation first"))?;
+            trust
+                .home()
+                .ok_or_else(|| anyhow!("Verify this device with Astation first"))?;
             let options = OpOptions {
                 cwd: std::env::current_dir().ok(),
                 ..OpOptions::default()
@@ -167,7 +164,9 @@ pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
             crate::runtime::cred_launch::tell_runtime_locked().await;
             Ok(())
         }
-        CredCommands::Get { .. } | CredCommands::List { .. } => unreachable!("handled above"),
+        CredCommands::Get { .. } | CredCommands::List { .. } | CredCommands::Default { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
