@@ -35,10 +35,12 @@
 //!   synchronized reading would), or a Station's `station_time` within the
 //!   cap of the reading, `w` + 10 minutes (`H` stays the reading's own, since
 //!   `H` never includes `station_time` (§11.6); the floor is the Station
-//!   time, so `D` = `max(w, station_time)`; no lowering armed). Delegated work
-//!   comes only from senders a Station's feed covers, so a working delegated
-//!   host gets one; the cap bounds a forged one, as for any floor. One beyond
-//!   the cap keeps it waiting, with the origin's "Station clock ahead" alert.
+//!   time, so `D` = `max(w, station_time)`; no lowering armed). Until one of
+//!   them comes every task waits, this host's own (`local`) too: with the
+//!   Station unreachable and an OS clock never synchronized, nothing ends
+//!   that wait. The cap bounds a forged Station time, as for any floor. One
+//!   beyond the cap keeps it waiting, with the origin's "Station clock ahead"
+//!   alert.
 //!   A record that couldn't be read or kept aside says so in the status and
 //!   is tried again at every reading, and starts nothing afresh until kept.
 //! - **A new store without a record** (a crash between a retire for a new

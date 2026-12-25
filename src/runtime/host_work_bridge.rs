@@ -2749,6 +2749,7 @@ impl HostBridge {
         r.status.state = match receipt.state {
             ReceiptState::Accepted | ReceiptState::Executing => WorkState::Submitted,
             ReceiptState::Completed => WorkState::AwaitingResult,
+            // Settled with its attempt (`settle_attempt`), not here.
             ReceiptState::Rejected => WorkState::Failed,
             ReceiptState::OutcomeUnknown => WorkState::OutcomeUnknown,
         };
@@ -2765,12 +2766,6 @@ impl HostBridge {
             // Every task completes at its turn's end
             // (designs/messages-and-tasks.md §8).
             return self.task_turn_end(r, &receipt, sessions);
-        }
-        // A rejected receipt says why (`control revoked`, `host trust
-        // changed`, `session closed`, …).
-        if let (ReceiptState::Rejected, Some(detail)) = (receipt.state, &receipt.detail) {
-            r.status.detail = detail.clone();
-            return Ok(None);
         }
         // A task of unknown outcome says why, as its receipt does
         // (§11.6's `agent exited`, `outcome could not be established`,
@@ -5423,9 +5418,10 @@ principals = ["local"]
         });
     }
 
-    /// A host whose device list goes away runs no collaboration: a queued local
-    /// task fails and is never dispatched, and a new send is refused with the
-    /// fix.
+    /// A host whose device list goes away runs no collaboration: a queued
+    /// local task waits, to its deadline at most
+    /// (`a_waiting_task_expires_at_its_deadline_without_a_list`), and is
+    /// never dispatched, and a new send is refused with the fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {

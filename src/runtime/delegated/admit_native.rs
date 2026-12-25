@@ -82,8 +82,7 @@
 //!   goes when that turn was rebound, still running (its worker adopted), and a
 //!   turn that ended or an agent gone (`outcome_unknown`) gets nothing, the row
 //!   gone, so it never outlives the reconciliation. A stop of another
-//!   principal's task, or of a task outside the delegated lifecycle, changes
-//!   nothing. A stop's answer goes nowhere: the task's state shows it.
+//!   principal's task changes nothing. A stop's answer goes nowhere: the task's state shows it.
 //! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`:
 //!   its kind, expiry and signed head, no plaintext, M2), bound to its
 //!   sender, until its object's expiry, at most 32 per sender

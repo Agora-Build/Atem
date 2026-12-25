@@ -180,8 +180,8 @@ impl HostBridge {
         every_caller(tasks.iter().map(|t| self.delegated_caller(a, t)))
     }
 
-    /// The cancel of the task `r` by its sender (`work_cancel`, or `atem
-    /// message cancel` for this host's own; design I.4.5, I.5.5, I.5.6).
+    /// The cancel of the task `r` by its sender (`work_cancel`; design I.4.5,
+    /// I.5.5, I.5.6). `atem message cancel` has its own (`collab_cancel`).
     /// With no attempt live, `queued` or `blocked` becomes `cancelled`
     /// (again on `cancelled`: the status), anything else is `busy`. With one
     /// live:

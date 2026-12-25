@@ -45,7 +45,7 @@ pub const NEVER_READY: &str = "its workspace was never ready; nothing was starte
 const SIGN_IN_ENDED_AT_START: &str = "the agent's sign-in ended (sign_in_failed)";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it created) was ready but which was never handed to the launcher (it
-/// waited for its sender or its class): nothing was spawned.
+/// waited for its sender or the control state): nothing was spawned.
 pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).

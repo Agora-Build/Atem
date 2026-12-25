@@ -1531,20 +1531,6 @@ impl<J: Journal> SessionHost<J> {
         self.principal(principal).control
     }
 
-    /// A digest of every principal's `control_gen` (a principal the host
-    /// doesn't keep has generation 1): it changes whenever one is raised (a
-    /// fence) or forgotten; a welcome or a disconnect changes nothing.
-    #[cfg(test)]
-    pub fn control_gens(&self) -> (usize, u64) {
-        use std::hash::{Hash, Hasher};
-        let digest = self.principals.iter().fold(0u64, |acc, (name, st)| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (name, st.control_gen).hash(&mut h);
-            acc ^ h.finish()
-        });
-        (self.principals.len(), digest)
-    }
-
     /// The principals the runtime names outside this journal, in
     /// place of the previous set: their control states are kept.
     pub fn keep_principals(&mut self, principals: HashSet<String>) {

@@ -64,16 +64,16 @@ const CREATE_HOSTING_OFF: &str =
     "the device list was no longer pinned before its workspace was ready";
 /// A launch waiting for its workspace at a receipt-database fault.
 const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
-/// A launch whose workspace got ready while its sender (not a delegated
-/// one) had no channel, and none came back before its expiry.
+/// A launch whose workspace got ready while its sender (a service no feed
+/// covers) had no channel, and none came back before its expiry.
 const SENDER_AWAY: &str = "its sender wasn't connected when its workspace was ready";
-/// A launch whose sender (not a delegated one) was fenced (§H: its control
-/// generation raised) while its workspace was prepared.
+/// A launch whose sender (a service no feed covers) was fenced (§H: its
+/// control generation raised) while its workspace was prepared.
 const CONTROL_CHANGED: &str = "its sender's control changed while its workspace was prepared";
 /// A launch past its expiry, its workspace not ready.
 const EXPIRED_UNREADY: &str = "it expired before its workspace was ready";
-/// A launch past its expiry, its workspace ready, while it waited for its
-/// class or a removal's hold.
+/// A launch past its expiry, its workspace ready, while it waited for
+/// the control state to read or for a removal's hold.
 const EXPIRED_WAITING: &str = "it expired before it could start";
 /// `[workspaces] max` created workspaces exist (or are being prepared).
 const CREATED_FULL: &str = crate::runtime::workspaces::prepare::FULL;
@@ -150,16 +150,16 @@ impl From<&WorkspaceRow> for Spot {
 
 /// A launch whose workspace is being created ([`HostBridge::launch_create`]):
 /// its order, its workspace's id, and, once that is ready, the directory and
-/// its facts, while what can clear holds the launch (its sender connected,
-/// its class decided: [`HostBridge::hand_create`]).
+/// its facts, while what can clear holds the launch
+/// ([`HostBridge::hand_create`]).
 pub(in crate::runtime) struct CreateLaunch {
     order: LaunchOrder,
     id: String,
     /// Where its workspace goes (its directory once made).
     spot: PathBuf,
     ready: Option<(Resolved, DirFacts)>,
-    /// Its workspace ready, its sender (not a delegated one) had no channel
-    /// at the last hand-off: it waits for one.
+    /// Its workspace ready, its sender (a service no feed covers) had no
+    /// channel at the last hand-off: it waits for one.
     away: bool,
 }
 
@@ -999,7 +999,7 @@ impl HostBridge {
 
     /// Whether a workspace's preparation job runs: a restart waits for it,
     /// as for a session starting (never for a ready workspace whose launch
-    /// waits for its sender's class, nor for one waiting for its turn).
+    /// waits, nor for one waiting for its turn).
     pub(in crate::runtime) fn creating_workspaces(&self) -> bool {
         self.work.preparing.busy()
     }

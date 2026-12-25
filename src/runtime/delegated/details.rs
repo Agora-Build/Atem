@@ -170,8 +170,6 @@ mod tests {
                     .collect();
                 (cells[1].to_owned(), texts)
             })
-            // A text this host never gives.
-            .filter(|(_, texts): &(String, Vec<String>)| *texts != ["host.delegated is off"])
             .collect();
         assert!(!rows.is_empty());
         rows
