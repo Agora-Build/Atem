@@ -72,15 +72,18 @@ fn cred(rig: &LocalRig) -> CredState {
 /// (`global`), and Claude's own file recorded as written.
 fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
     use crate::memory::model::Scope;
+    use crate::memory::place::Here;
     use crate::session_protocol::membership::r9log::project_id;
     let store = open(&crate::paths::CredPaths::in_dir(&root.join("profile")));
     for project in projects {
         put(&store, &Scope::Project(project_id(project)), project);
     }
-    std::fs::create_dir_all(root.join("profile/home/.claude")).unwrap();
-    store.record_checkout("").unwrap();
     put(&store, &Scope::Host("host".into()), "own");
     put(&store, &Scope::Global, "global");
+    let profile = root.join("profile");
+    std::fs::create_dir_all(profile.join("home/.claude")).unwrap();
+    let here = Here::on(&profile, None, "host".into(), None, false).unwrap();
+    crate::memory::sync::apply_all(&store, &here.ctx).unwrap();
     store
 }
 
@@ -274,9 +277,7 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         assert_eq!(names(&store), ["global", "own"]);
         let written = root.join("profile/home/.claude/CLAUDE.md");
         let written = || std::fs::read_to_string(&written).unwrap_or_default();
-        pass_until(&mut rig, "the agents' files", |_| {
-            written().contains("a fact of own")
-        });
+        assert!(written().contains("a fact of own"));
         let known = log.entries.len();
         log.add_native("dev-tablet", &["view"]);
         let host_id = "host".to_string();
@@ -297,7 +298,7 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         }
         assert!(names(&store).is_empty());
         assert!(!written().contains("a fact of"), "{}", written());
-        assert!(store.checkouts().unwrap().is_empty());
+        assert!(store.due_checkouts().unwrap().is_empty());
     });
 }
 
@@ -348,7 +349,9 @@ fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
         assert_eq!(names(&store), ["app", "global", "own", "web"], "refused");
 
         let written = root.join("profile/home/.claude/CLAUDE.md");
-        pass_until(&mut rig, "the agents' files", |_| written.exists());
+        pass_until(&mut rig, "the agents' files", |_| {
+            store.due_checkouts().unwrap().is_empty()
+        });
         std::fs::remove_file(&written).unwrap();
         let pages = log.entries[known..].iter();
         rig.app.removal = pages.map(|e| vec![e.object().clone()]).collect();
@@ -356,6 +359,31 @@ fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
             names(&store) == ["global", "own", "web"]
         });
         pass_until(&mut rig, "them again", |_| written.exists());
+    });
+}
+
+/// A comparison that failed is tried again, with no other entry and no
+/// start.
+#[test]
+fn a_comparison_that_failed_is_tried_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let _rig = lock_rig(&mut rig, root);
+        drop(stored(root, &["left"]));
+        let db = root.join("profile/knowledge.db");
+        let aside = root.join("profile/aside.db");
+        std::fs::rename(&db, &aside).unwrap();
+        std::fs::create_dir(&db).unwrap();
+        pass_until(&mut rig, "it fails", |rig| {
+            rig.bridge.locks.compare_failed.is_some()
+        });
+        std::fs::remove_dir(&db).unwrap();
+        std::fs::rename(&aside, &db).unwrap();
+        pass_until(&mut rig, "the comparison", |rig| {
+            rig.bridge.locks.compare_failed.is_none()
+        });
+        let store = open(&crate::paths::CredPaths::in_dir(&root.join("profile")));
+        assert_eq!(names(&store), ["global", "own"]);
     });
 }
 

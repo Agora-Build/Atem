@@ -28,7 +28,7 @@ pub fn delete(paths: &CredPaths) -> Result<()> {
     drop(lock);
     let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
     crate::session_protocol::membership::forget_host_key(&pairing)?;
-    crate::memory::may_hold::settle(paths, true)
+    crate::memory::may_hold::settle(paths)
 }
 
 #[cfg(test)]

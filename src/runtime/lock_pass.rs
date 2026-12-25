@@ -13,7 +13,7 @@ use crate::runtime::cred_launch;
 use crate::runtime::custody::carrier::pending_bytes;
 use crate::runtime::custody::jobs::AgentSource;
 use crate::runtime::delegated::fetch::REFUSAL_BACKOFF_MS;
-use crate::runtime::lock_state::{Answer, Caller, Facts, Holder};
+use crate::runtime::lock_state::{Answer, Caller, Facts, Holder, LOOK_EVERY};
 use crate::runtime::protocol::LockedStatus;
 use atem_client::account_key::SignedStatement;
 use atem_client::membership::{Head, Membership};
@@ -23,6 +23,7 @@ use atem_client::session::creds::{
     HostLockResult, LockState,
 };
 use std::sync::mpsc;
+use std::thread::JoinHandle;
 
 /// Why an unlock ended without a grant, as its command says it.
 const HOST_LOCKED: &str = "this host was locked";
@@ -71,10 +72,13 @@ pub struct Locks {
     /// This host's projects at the head they were last read at; none since
     /// the runtime started.
     projects: Option<(Head, BTreeSet<String>)>,
-    /// The head changed since the stored memory and skills were last
-    /// compared with the list (`memory::may_hold`); whether the host left a
-    /// project then, so that the agents' files are to be written again.
-    compare: Option<bool>,
+    /// The stored memory and skills are to be compared with the list
+    /// (`memory::may_hold`): the head changed since, or it failed.
+    compare: bool,
+    /// The comparison under way, which ends with why it failed.
+    comparing: Option<JoinHandle<Option<String>>>,
+    /// Why it failed the last time, as runtime.log has it.
+    pub(super) compare_failed: Option<String>,
     paths: Option<crate::paths::CredPaths>,
     /// `unlock_begin`s waiting for the unlock's request: the attachment and
     /// the `id` of each.
@@ -100,7 +104,9 @@ impl Locks {
             asking: None,
             refused: false,
             projects: None,
-            compare: None,
+            compare: false,
+            comparing: None,
+            compare_failed: None,
             paths,
             begins: Vec::new(),
             wanted: false,
@@ -122,9 +128,32 @@ impl Locks {
             .map(|project| project.id.clone())
             .collect();
         let before = self.projects.replace((head, now.clone()));
-        let left = before.map(|(_, before)| !before.is_subset(&now));
-        self.compare = Some(left != Some(false) || self.compare == Some(true));
-        left
+        self.compare = true;
+        before.map(|(_, before)| !before.is_subset(&now))
+    }
+
+    /// Compares what is stored with the list when it is to be, off the pass:
+    /// one at a time, and one that failed again a second later.
+    fn compare(&mut self) {
+        if let Some(run) = self.comparing.take_if(|run| run.is_finished()) {
+            let failed = run.join().unwrap_or_else(|_| Some("it ended early".into()));
+            self.compare |= failed.is_some();
+            if let Some(why) = failed.as_ref().filter(|_| failed != self.compare_failed) {
+                eprintln!("atem runtime: memory: what this host may not hold stays for now: {why}");
+            }
+            self.compare_failed = failed;
+        }
+        if self.compare
+            && self.comparing.is_none()
+            && let Some(paths) = self.paths.clone()
+        {
+            self.compare = false;
+            self.comparing = Some(std::thread::spawn(move || {
+                let error = crate::memory::may_hold::settle(&paths).err()?;
+                std::thread::sleep(LOOK_EVERY);
+                Some(format!("{error:#}"))
+            }));
+        }
     }
 
     /// The Station's statement, when it was asked for and has come.
@@ -194,18 +223,8 @@ impl HostBridge {
         // While a pairing waits for the account's recovery the list doesn't
         // say what this host may hold: compared once it does. What a removed
         // host deletes is the holder's to begin.
-        if !waits
-            && !own_removal
-            && let Some(files) = self.locks.compare.take()
-            && let Some(paths) = self.locks.paths.clone()
-        {
-            std::thread::spawn(move || {
-                if let Err(error) = crate::memory::may_hold::settle(&paths, files) {
-                    eprintln!(
-                        "atem runtime: memory: what this host may not hold stays until the next start: {error:#}"
-                    );
-                }
-            });
+        if !waits && !own_removal {
+            self.locks.compare();
         }
 
         let link = self.station.as_ref().and_then(|station| {

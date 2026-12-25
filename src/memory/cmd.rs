@@ -10,7 +10,7 @@ use crate::memory::harvest::claude_memory_dir;
 use crate::memory::model::{content_hash, display_id, format_date, format_datetime, new_memory_id, now_secs, parse_confidence, parse_date, skill_hash, HeldSkill, Memory, Scope, Skill};
 use crate::memory::place::Here;
 use crate::memory::secrets::{find_secrets, SecretFinding};
-use crate::memory::skills_fs::{self, DirState, SkillMarker};
+use crate::memory::skills_fs::{self, DirState};
 use crate::memory::store::{HarvestStatus, PendingOp, SearchQuery, Store, LAST_SYNC_AT};
 use crate::memory::sync::{self, SyncOptions, SyncOutcome};
 
@@ -709,7 +709,7 @@ pub async fn handle_skill(command: SkillCommands) -> Result<()> {
             // An edit made in this skill's own managed dir (accept it there), or
             // a hand-made dir at this skill's location (adopt it).
             if write_marker {
-                skills_fs::write_marker(&dir, &SkillMarker::of(&skill))?;
+                skills_fs::adopt(&dir, &skill)?;
             }
             println!("Added skill {} v{} ({})", skill.name, skill.version, ctx.label(&skill.scope));
             best_effort_sync(&store, ctx).await;

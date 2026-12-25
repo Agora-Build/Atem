@@ -4476,11 +4476,18 @@ fn of_project(s: &Store, label: &str) -> usize {
 }
 
 /// A host taken out of a project while it pulls stores nothing more of it,
-/// and what the pull stored before goes: each page begins with the
-/// comparison. The pull stops there, and the next sync goes on, the
-/// project's rows dropped.
+/// and what the pull stored before goes: a page compares again once the list
+/// changed. The pull stops there, and the next sync goes on, the project's
+/// rows dropped. One that is in the project again by then stops too, as it
+/// may not have been sent them all, and the next sync starts over.
 #[tokio::test]
 async fn a_project_left_during_a_pull_is_stored_no_further() {
+    for again in [false, true] {
+        left_during_a_pull(again).await;
+    }
+}
+
+async fn left_during_a_pull(again: bool) {
     let dir = tempfile::tempdir().unwrap();
     let device = device(dir.path(), EncryptionMode::On);
     let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
@@ -4496,6 +4503,9 @@ async fn a_project_left_during_a_pull_is_stored_no_further() {
         if page_two && !left.swap(true, Ordering::SeqCst) {
             commit(&paths, &astation, |log| {
                 log.set_project("app", &[], false);
+                if again {
+                    log.set_project("app", &[DEVICE_ID], false);
+                }
             });
         }
         answer(m, p, body)
@@ -4507,15 +4517,55 @@ async fn a_project_left_during_a_pull_is_stored_no_further() {
     let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
-    assert_eq!(of_project(&s, "app"), 0);
+    assert!(again || of_project(&s, "app") == 0);
     assert!(out.relay_error, "not a whole sync: {:?}", out.notes);
     assert_eq!(out.notes, [LIST_CHANGED_NOTE]);
     let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
     assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
-    assert_eq!(of_project(&s, "app"), 0);
+    assert_eq!(of_project(&s, "app"), if again { 300 } else { 0 });
     assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+}
+
+/// A page doesn't compare again while the list's file is the one the sync
+/// began with; once it changed it does, and a change that isn't this host's
+/// doesn't stop the pull.
+#[tokio::test]
+async fn a_page_compares_again_only_once_the_list_changed() {
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let device = device(dir.path(), EncryptionMode::On);
+        let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+        let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+        seed_sealed(&relay, &device, 300);
+        let answer = keeping_relay(relay.clone());
+        let db = dir.path().join("knowledge.db");
+        let s = Store::open(&db).unwrap();
+        let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+            if m == "GET" && p.starts_with("/api/memory?") && since(p) == 200 {
+                // What a comparison deletes.
+                let mut stray = valid("mem_stray", "of a project this host isn't in");
+                stray.scope = Scope::Project(project_id("app"));
+                Store::open(&db).unwrap().upsert_memory(&stray).unwrap();
+                if changed {
+                    commit(&paths, &astation, |log| {
+                        log.add_native("dev-tablet", &["view"]);
+                    });
+                }
+            }
+            answer(m, p, body)
+        }))
+        .await;
+        let (_home, ctx) = test_ctx();
+        let client = client_with(&base, &device, device.agent.clone());
+        let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+            .await
+            .unwrap();
+        assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
+        assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+        assert_eq!(of_project(&s, "app"), if changed { 0 } else { 1 });
+    }
 }
 
 /// Nor is what was on its way to a host when it was removed.
@@ -4547,28 +4597,36 @@ async fn a_host_removed_during_a_pull_stores_nothing() {
     assert!(s.history_memories().unwrap().is_empty());
 }
 
-/// A pull begins with the comparison, whatever it is then sent: what the
-/// runtime hasn't deleted yet goes.
+/// A sync begins with the comparison, whatever it is then sent: what the
+/// runtime hasn't deleted yet goes, and isn't pushed.
 #[tokio::test]
-async fn a_pull_begins_by_deleting_what_this_host_may_not_hold() {
+async fn a_sync_begins_by_deleting_what_this_host_may_not_hold() {
     let dir = tempfile::tempdir().unwrap();
     let device = device(dir.path(), EncryptionMode::On);
-    let (base, _log) = stub_relay(keeping_relay(a_relay())).await;
+    let (base, log) = stub_relay(keeping_relay(a_relay())).await;
     let s = Store::open_in_memory().unwrap();
     let mut m = valid("mem_app", "of a project this host isn't in");
     m.scope = Scope::Project(project_id("app"));
     s.upsert_memory(&m).unwrap();
+    s.enqueue(&PendingOp::AddMemory { memory: m }).unwrap();
     let (_home, ctx) = test_ctx();
     let client = client_with(&base, &device, device.agent.clone());
     run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
     assert_eq!(of_project(&s, "app"), 0);
+    assert!(s.pending().unwrap().is_empty());
+    let sent = log.lock().unwrap();
+    assert!(
+        sent.iter().all(|(method, _, _)| method == "GET"),
+        "{sent:?}"
+    );
 }
 
 /// What the pull passed of a project while this host wasn't in it comes once
 /// it joins it: the next pull starts over, once. A host that left and joins
-/// again is sent everything again.
+/// again is sent everything again, also when it reads both at once; one whose
+/// project changes otherwise isn't.
 #[tokio::test]
 async fn a_host_that_joins_a_project_pulls_from_the_start() {
     let dir = tempfile::tempdir().unwrap();
@@ -4580,25 +4638,29 @@ async fn a_host_that_joins_a_project_pulls_from_the_start() {
     let s = Store::open_in_memory().unwrap();
     let (_home, ctx) = test_ctx();
     let client = client_with(&base, &device, device.agent.clone());
-    // The projects this host is put in, the project's facts it then has, and
-    // where its pulls started since.
-    for (hosts, facts, starts) in [
-        (None, 0, &[0][..]),
-        (Some(&[DEVICE_ID][..]), 3, &[0, 0]),
-        (None, 3, &[0, 0, 3]),
-        (Some(&[]), 0, &[0, 0, 3, 3]),
-        (Some(&[DEVICE_ID]), 3, &[0, 0, 3, 3, 0]),
+    // The entries that set the project (whether this host is in it, and its
+    // messaging), the project's facts it then has, and where the pull starts.
+    for (entries, facts, start) in [
+        (&[][..], 0, 0),
+        (&[(true, false)], 3, 0),
+        (&[], 3, 3),
+        (&[(true, true)], 3, 3),
+        (&[(false, true)], 0, 3),
+        (&[(true, true)], 3, 0),
+        (&[(false, true), (true, true)], 3, 0),
+        (&[], 3, 3),
     ] {
-        if let Some(hosts) = hosts {
-            commit(paths, astation, |log| {
-                log.set_project("app", hosts, false);
-            });
-        }
+        commit(paths, astation, |log| {
+            for (inside, messaging) in entries {
+                let hosts = [DEVICE_ID];
+                log.set_project("app", &hosts[..usize::from(*inside)], *messaging);
+            }
+        });
         run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
             .await
             .unwrap();
-        assert_eq!(of_project(&s, "app"), facts, "{hosts:?}");
-        assert_eq!(memory_gets(&log), starts, "{hosts:?}");
+        assert_eq!(of_project(&s, "app"), facts, "{entries:?}");
+        assert_eq!(memory_gets(&log).last(), Some(&start), "{entries:?}");
     }
 }
 

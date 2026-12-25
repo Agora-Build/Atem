@@ -3,58 +3,48 @@
 //! agents' files, when an entry takes some of it away
 //! (designs/memory-and-vault-scopes.md "When things change").
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
-use crate::memory::adapters::{Mark, remove_gone};
-use crate::memory::model::Scope;
+use crate::memory::adapters::{Mark, TRACKED};
 use crate::memory::place::Here;
-use crate::memory::repo::detect_repo;
+use crate::memory::repo::{RepoInfo, detect_repo};
 use crate::memory::store::Store;
-use crate::memory::sync::apply_again;
+use crate::memory::sync::apply_all;
 use crate::paths::{CredPaths, PairingPaths, ProfilePaths};
 use crate::session_protocol::membership::{CommittedHost, committed_host};
-
-/// This host at the device list it committed, and whether [`compare`] emptied
-/// its store.
-pub struct Compared {
-    pub host: CommittedHost,
-    emptied: bool,
-}
 
 /// Deletes from `store` what this host may not hold by the device list it
 /// committed: everything, once, when the list removed it, though it was
 /// paired again since; and the rows of projects it isn't in, with their
-/// unsent changes. Nothing by a list that isn't settled
-/// ([`CommittedHost::settled`]). None without a pinned list.
+/// unsent changes. The agents' files are due then wherever Atem wrote them.
+/// Nothing by a list that isn't settled ([`CommittedHost::settled`]). None
+/// without a pinned list.
 ///
 /// It runs in the caller's transaction, before that stores anything: an
 /// entry is committed before the runtime deletes by it, so what is stored by
 /// an older list is deleted then.
-pub fn compare(store: &Store, pairing: &PairingPaths) -> Result<Option<Compared>> {
+pub fn compare(store: &Store, pairing: &PairingPaths) -> Result<Option<CommittedHost>> {
     let host = match committed_host(pairing) {
         Ok(host) => host,
         Err(refused) if refused.state == "not_pinned" => return Ok(None),
         Err(refused) => bail!(refused.text),
     };
-    let mut emptied = false;
     if host.settled {
-        if let Some(removal) = host.removal() {
-            emptied = store.empty_for(host.list.account_id(), removal)?;
+        let removal = host.removal();
+        let account = host.list.account_id();
+        let emptied = removal.map_or(Ok(false), |removal| store.empty_for(account, removal))?;
+        if store.leave_projects(host.projects().keys())? || emptied {
+            store.deleted_for_good()?;
         }
-        store.leave_projects(host.projects().keys())?;
     }
-    Ok(Some(Compared { host, emptied }))
+    Ok(Some(host))
 }
 
 /// The runtime's comparison, after it committed an entry and once when it
-/// starts (it may have stopped in between). `files`: the agents' files are
-/// written again too, wherever Atem wrote them; also when the store was
-/// emptied. One at a time. Blocking.
-pub fn settle(paths: &CredPaths, files: bool) -> Result<()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+/// starts, and the writing of the agents' files that are due: what another
+/// process deleted, or a stop in between left, is written then too. Blocking.
+pub fn settle(paths: &CredPaths) -> Result<()> {
     let dir = paths.profile_dir();
     let profile = ProfilePaths::in_dir(dir);
     // A host without a store that was removed gets one: that it is empty for
@@ -64,17 +54,20 @@ pub fn settle(paths: &CredPaths, files: bool) -> Result<()> {
         return Ok(());
     }
     let store = Store::open(&profile.knowledge)?;
-    let Some(Compared { host, emptied }) =
-        store.in_transaction(|| compare(&store, &profile.pairing))?
-    else {
+    let Some(host) = store.in_transaction(|| compare(&store, &profile.pairing))? else {
         return Ok(());
     };
-    if host.settled && (files || emptied) {
-        for root in store.checkouts()? {
-            if let Err(error) = write_again(&store, dir, &host, &root) {
+    for root in store.due_checkouts()? {
+        match write_again(&store, dir, &host, &root) {
+            Ok(tracked) => {
+                for file in tracked {
+                    eprintln!("atem runtime: memory: {file} stays as it is: Git tracks it");
+                }
+            }
+            Err(error) => {
                 let of = if root.is_empty() { "~" } else { &root };
                 eprintln!(
-                    "atem runtime: memory: the agents' files in {of} are written again at the next start: {error:#}"
+                    "atem runtime: memory: the agents' files in {of} are written again later: {error:#}"
                 );
             }
         }
@@ -82,43 +75,47 @@ pub fn settle(paths: &CredPaths, files: bool) -> Result<()> {
     Ok(())
 }
 
-/// Writes the agents' files recorded at `root` (`Store::record_checkout`)
-/// again from what `store` holds now. The record goes when no checkout is
-/// there any more, and on a removed host once they are clean.
-fn write_again(store: &Store, profile: &Path, host: &CommittedHost, root: &str) -> Result<()> {
+/// Writes the agents' files at `root` again, as a sync there would, and
+/// returns those that stay as they are because Git tracks them. A root that
+/// isn't there now, or that can't be looked at, stays due.
+fn write_again(
+    store: &Store,
+    profile: &Path,
+    host: &CommittedHost,
+    root: &str,
+) -> Result<Vec<String>> {
+    let path = Path::new(root);
     let repo = if root.is_empty() {
         None
+    } else if std::fs::read_dir(path).map_or(true, |mut inside| inside.next().is_none()) {
+        return Ok(Vec::new());
+    } else if let Some(repo) = detect_repo(path).filter(|repo| repo.root == path) {
+        Some(repo)
+    } else if path.join(".git").exists() {
+        bail!("Git doesn't read it");
     } else {
-        let path = Path::new(root);
-        let repo = detect_repo(path).filter(|repo| repo.root == path);
-        if repo.is_none() && !path.join(".git").exists() {
-            return store.forget_checkout(root);
-        }
-        Some(repo.context("Git doesn't read it")?)
+        // No checkout any more: no scope of a repo or a project applies.
+        Some(RepoInfo {
+            root: path.into(),
+            key: String::new(),
+            label: String::new(),
+        })
     };
     let list = Some(host.list.clone());
     let ctx = Here::on(profile, list, host.host_id.clone(), repo, false)?.ctx;
-    let mut report = apply_again(store, &ctx)?;
-    // What this host holds since a removal is in the store.
-    let gone = |scope: &Scope| match scope {
-        Scope::Project(id) if !ctx.projects.contains_key(id) => true,
-        _ => host.removal().is_some(),
-    };
-    report.extend(remove_gone(&ctx, &store.all_skills()?, gone));
+    let report = apply_all(store, &ctx)?;
     if let Some(line) = report.iter().find(|line| line.mark == Mark::Failed) {
         bail!("{} {}", line.target, line.detail);
     }
-    if host.removal().is_some() && host.list.host(&host.host_id).is_none() {
-        store.forget_checkout(root)?;
-    }
-    Ok(())
+    let tracked = report.into_iter().filter(|line| line.detail == TRACKED);
+    Ok(tracked.map(|line| line.target).collect())
 }
 
 /// Test only: what a host holds in some scopes.
 #[cfg(test)]
 pub(crate) mod test_store {
     use super::*;
-    use crate::memory::model::{HeldSkill, Memory, Skill, content_hash, skill_hash};
+    use crate::memory::model::{HeldSkill, Memory, Scope, Skill, content_hash, skill_hash};
     use crate::memory::store::PendingOp;
     use std::collections::BTreeMap;
 
@@ -240,8 +237,10 @@ mod tests {
     use super::test_store::{names, open, put};
     use super::*;
     use crate::memory::fake_astation::commit_list;
+    use crate::memory::model::{Memory, Scope};
     use crate::memory::place::tests::{ATEM, Host};
-    use crate::memory::store::{HarvestEntry, HarvestStatus, memory_cursor_key};
+    use crate::memory::skills_fs;
+    use crate::memory::store::{HarvestEntry, HarvestStatus, SearchQuery, memory_cursor_key};
     use crate::memory::sync::apply_all;
     use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
     use atem_client::membership::entry::Action;
@@ -302,7 +301,7 @@ mod tests {
         }
 
         fn settle(&self) {
-            settle(&self.paths, false).unwrap();
+            settle(&self.paths).unwrap();
         }
     }
 
@@ -345,7 +344,7 @@ mod tests {
         rig.settle();
         assert_eq!(rig.names(), ALL, "waiting for the recovery");
         std::fs::write(&rig.pairing.membership, "{}").unwrap();
-        assert!(settle(&rig.paths, false).is_err());
+        assert!(settle(&rig.paths).is_err());
         assert_eq!(rig.names(), ALL, "a damaged list");
         std::fs::remove_file(&rig.pairing.membership).unwrap();
         rig.settle();
@@ -495,9 +494,16 @@ mod tests {
         )
     }
 
+    /// The checkouts whose files are due.
+    fn due(store: &Store) -> Vec<PathBuf> {
+        let roots = store.due_checkouts().unwrap();
+        roots.into_iter().map(PathBuf::from).collect()
+    }
+
     /// The agents' files lose what a host left in every checkout it wrote
-    /// them in, also when it stopped after its store did. A skill edited by
-    /// hand stays, and so does the rest.
+    /// them in, also when a sync deleted it from the store. A skill edited by
+    /// hand stays, and so does the rest. Written once, they are the owner's
+    /// again: another start writes nothing.
     #[test]
     fn the_agents_files_lose_what_a_host_left() {
         let (mut host, [one, two]) = synced();
@@ -507,58 +513,111 @@ mod tests {
         assert_eq!(in_files(&one), (both.clone(), both.clone()));
         assert_eq!(in_files(&home), (mine.clone(), mine.clone()));
         std::fs::write(one.join("notes.md"), "a fact of app").unwrap();
+        let store = open(&paths);
+        settle(&paths).unwrap();
+        assert!(due(&store).is_empty(), "nothing was deleted");
+
         host.log.set_project("app", &[], false);
         host.commit();
-        settle(&paths, false).unwrap();
-        assert_eq!(names(&open(&paths)), ["global", "own", "web"]);
-        assert_eq!(in_files(&one), (both.clone(), both.clone()), "it stopped");
+        let pairing = host.sources().paths.pairing;
+        let sync = || compare(&store, &pairing);
+        store.in_transaction(sync).unwrap();
+        assert_eq!(names(&store), ["global", "own", "web"]);
+        assert_eq!(due(&store), [Path::new(""), &one, &two]);
+        assert_eq!(in_files(&one), (both.clone(), both.clone()), "not yet");
 
-        settle(&paths, true).unwrap();
+        settle(&paths).unwrap();
         assert_eq!(in_files(&one), (vec!["web"], vec!["web"]));
         assert_eq!(in_files(&two), (vec!["web"], both), "edited by hand");
         assert!(!two.join(".agents/skills/app").exists(), "not that one");
         assert_eq!(in_files(&home), (mine.clone(), mine));
         assert!(one.join("notes.md").exists());
-        let roots = [one, two].map(|root| root.to_str().unwrap().to_string());
-        assert_eq!(open(&paths).checkouts().unwrap()[1..], roots);
+        assert!(due(&store).is_empty());
+
+        std::fs::remove_dir_all(one.join(".claude/skills/web")).unwrap();
+        std::fs::remove_file(one.join("CLAUDE.local.md")).unwrap();
+        settle(&paths).unwrap();
+        assert!(!one.join("CLAUDE.local.md").exists());
+        assert!(!one.join(".claude/skills/web").exists());
     }
 
-    /// A removed host's files keep nothing, and the record of where they are
-    /// ends empty: one that is no checkout any more is dropped, and one that
-    /// can't be written is tried again.
+    /// A sync in one checkout writes that one, with what it finds there of
+    /// the deleted skills; the others stay due.
+    #[test]
+    fn a_sync_writes_the_checkout_it_runs_in() {
+        let (mut host, [one, two]) = synced();
+        let paths = host.sources().paths.cred.clone();
+        let before = host.at(&one).ctx;
+        host.log.set_project("app", &[], false);
+        host.commit();
+        let store = open(&paths);
+        let pairing = host.sources().paths.pairing;
+        store.in_transaction(|| compare(&store, &pairing)).unwrap();
+        apply_all(&store, &before).unwrap();
+        assert_eq!(in_files(&one), (vec!["web"], vec!["web"]));
+        assert_eq!(due(&store), [two]);
+    }
+
+    /// A removed host's files keep nothing. A checkout that isn't there now
+    /// (its volume isn't mounted, its place is empty), that can't be looked
+    /// at or that can't be written stays due until it can; a folder that is
+    /// no checkout any more is cleaned like one.
     #[test]
     fn the_agents_files_of_a_removed_host_keep_nothing() {
+        use std::os::unix::fs::PermissionsExt;
         let (mut host, [one, two]) = synced();
         let paths = host.sources().paths.cred.clone();
         let home = host.dir.path().join("home");
         let store = open(&paths);
-        for gone in ["work/deleted", "work/no-checkout"] {
-            let root = host.checkout(gone, ATEM);
-            apply_all(&store, &host.at(&root).ctx).unwrap();
+        let work = std::fs::canonicalize(host.dir.path().join("work")).unwrap();
+        let [away, empty, hidden, plain] =
+            ["away", "empty", "shut/hidden", "plain"].map(|at| work.join(at));
+        for root in [&away, &empty, &hidden, &plain] {
+            host.checkout(root.to_str().unwrap(), ATEM);
+            apply_all(&store, &host.at(root).ctx).unwrap();
+            assert_eq!(in_files(root).0, ["app", "web"]);
         }
-        std::fs::remove_dir_all(host.dir.path().join("work/deleted")).unwrap();
-        std::fs::remove_dir_all(host.dir.path().join("work/no-checkout/.git")).unwrap();
+        let mounted = |on: bool| {
+            for root in [&away, &empty] {
+                let volume = root.with_extension("volume");
+                let (from, to) = if on { (&volume, root) } else { (root, &volume) };
+                std::fs::rename(from, to).unwrap();
+            }
+            let mode = if on { 0o700 } else { 0o000 };
+            let shut = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(work.join("shut"), shut).unwrap();
+        };
+        mounted(false);
+        std::fs::create_dir(&empty).unwrap();
+        std::fs::remove_dir_all(plain.join(".git")).unwrap();
         let blocked = one.join("AGENTS.md");
         std::fs::remove_file(&blocked).unwrap();
         std::fs::create_dir(&blocked).unwrap();
         let host_id = host.id.clone();
         host.log.append(MAC, Action::RemoveHost { host_id });
         host.commit();
-        settle(&paths, false).unwrap();
-        for root in [&one, &home] {
+        settle(&paths).unwrap();
+        for root in [&one, &home, &plain] {
             assert_eq!(in_files(root), (vec![], vec![]), "{}", root.display());
         }
         assert_eq!(in_files(&two), (vec![], vec!["app"]), "edited by hand");
-        assert_eq!(store.checkouts().unwrap(), [one.to_str().unwrap()]);
+        assert_eq!(
+            due(&store),
+            [away.clone(), empty.clone(), one, hidden.clone()]
+        );
 
         std::fs::remove_dir(&blocked).unwrap();
-        settle(&paths, true).unwrap();
-        assert!(store.checkouts().unwrap().is_empty());
+        std::fs::remove_dir(&empty).unwrap();
+        mounted(true);
+        settle(&paths).unwrap();
+        for root in [&away, &empty, &hidden] {
+            assert_eq!(in_files(root), (vec![], vec![]), "{}", root.display());
+        }
+        assert!(due(&store).is_empty());
     }
 
     /// The files of a host that was off when it was removed, and is paired
-    /// again, are written with what it holds since: nothing. They stay
-    /// recorded.
+    /// again, are written with what it holds since: nothing.
     #[test]
     fn the_agents_files_of_a_host_paired_again_after_a_removal_start_over() {
         let (mut host, [one, two]) = synced();
@@ -567,16 +626,159 @@ mod tests {
         host.log.append(MAC, Action::RemoveHost { host_id });
         host.log.add_host(&host.id, 2, &secret("paired again"));
         host.commit();
-        settle(&paths, false).unwrap();
+        settle(&paths).unwrap();
         for root in [&one, &host.dir.path().join("home")] {
             assert_eq!(in_files(root), (vec![], vec![]), "{}", root.display());
         }
-        let store = open(&paths);
-        assert_eq!(store.checkouts().unwrap().len(), 3);
-        put(&store, &Scope::Global, "global");
-        settle(&paths, true).unwrap();
-        let mine = in_files(&host.dir.path().join("home"));
-        assert_eq!(mine, (vec!["global"], vec!["global"]));
         assert_eq!(in_files(&two), (vec![], vec!["app"]), "edited by hand");
+    }
+
+    /// From the rows a sync reads to the last file it writes, no comparison
+    /// comes between: else it would write what was just deleted, and nothing
+    /// would say so.
+    #[test]
+    fn no_comparison_comes_into_a_syncs_writing() {
+        let (mut host, [one, _]) = synced();
+        let paths = host.sources().paths.cred.clone();
+        // The agent's own file is a pipe: the sync reads it until it is given.
+        let file = host.dir.path().join("home/.codex/AGENTS.md");
+        std::fs::remove_file(&file).unwrap();
+        let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        // SAFETY: a valid path; the mode is this test's own.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let ctx = host.at(&one).ctx;
+        let store = open(&paths);
+        let sync = std::thread::spawn(move || apply_all(&store, &ctx).unwrap());
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let store = open(&paths);
+        store.test_conn().busy_timeout(Default::default()).unwrap();
+        let between = store.in_transaction(|| Ok(()));
+        std::io::Write::write_all(&mut pipe, b"mine").unwrap();
+        drop(pipe);
+        sync.join().unwrap();
+        assert!(between.is_err());
+
+        host.log.append(
+            MAC,
+            Action::RemoveHost {
+                host_id: host.id.clone(),
+            },
+        );
+        host.commit();
+        settle(&paths).unwrap();
+        assert_eq!(in_files(&one), (vec![], vec![]));
+    }
+
+    /// A skill directory the user made stays when `atem skill add` took it
+    /// in; once a sync wrote another version there, it is one Atem wrote.
+    #[test]
+    fn a_skill_directory_the_user_made_stays() {
+        let (mut host, [one, two]) = synced();
+        let paths = host.sources().paths.cred.clone();
+        let store = open(&paths);
+        let app = Scope::Project(project_id("app"));
+        let dirs = [&one, &two].map(|root| root.join(".claude/skills/mine"));
+        for dir in &dirs {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), "# mine").unwrap();
+        }
+        let mut skill = store.get_skill(&app, "app").unwrap().unwrap();
+        skill.name = "mine".into();
+        skill.files = skills_fs::read_skill_dir(&dirs[0]).unwrap();
+        for dir in &dirs {
+            skills_fs::adopt(dir, &skill).unwrap();
+        }
+        store.put_skill(&skill).unwrap();
+        for root in [&one, &two] {
+            apply_all(&store, &host.at(root).ctx).unwrap();
+        }
+        skill.version = 2;
+        store.put_skill(&skill).unwrap();
+        apply_all(&store, &host.at(&two).ctx).unwrap();
+
+        host.log.set_project("app", &[], false);
+        host.commit();
+        settle(&paths).unwrap();
+        assert!(dirs[0].exists());
+        assert!(!dirs[1].exists());
+        assert!(!one.join(".agents/skills/mine").exists(), "Atem's own copy");
+    }
+
+    /// What Git tracks stays as it is, and is named.
+    #[test]
+    fn what_git_tracks_is_named_and_stays() {
+        let (mut host, [one, _]) = synced();
+        let paths = host.sources().paths.cred.clone();
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&one)
+            .args(["add", "-f", "AGENTS.md", ".claude/skills/app"])
+            .status();
+        assert!(git.unwrap().success());
+        host.log.set_project("app", &[], false);
+        host.commit();
+        let (store, pairing) = (open(&paths), host.sources().paths.pairing);
+        let list = store.in_transaction(|| compare(&store, &pairing));
+        let list = list.unwrap().unwrap();
+        let root = one.to_str().unwrap();
+        let named = write_again(&store, paths.profile_dir(), &list, root).unwrap();
+        let tracked = [".claude/skills/app", "AGENTS.md"].map(|at| one.join(at));
+        assert_eq!(named, tracked.map(|at| at.to_str().unwrap().to_string()));
+        assert!(
+            std::fs::read_to_string(one.join("AGENTS.md"))
+                .unwrap()
+                .contains("a fact of app")
+        );
+        assert!(!store.due_checkouts().unwrap().contains(&root.to_string()));
+    }
+
+    /// The text of what a host left is nowhere in the store's file any more,
+    /// the search index included, which still finds the rest.
+    #[test]
+    fn the_stores_file_loses_the_text() {
+        let mut rig = Rig::new();
+        let store = open(&rig.paths);
+        for (scope, content) in [
+            (Scope::Project(project_id("app")), "zebra quokka plan"),
+            (Scope::Global, "a small xylophone"),
+        ] {
+            store
+                .upsert_memory(&Memory {
+                    id: format!("mem_{content}"),
+                    scope,
+                    content: content.into(),
+                    ..Memory::default()
+                })
+                .unwrap();
+        }
+        // Three letters no other word of the index begins like, and the text
+        // in the whole file.
+        let knowledge = ProfilePaths::in_dir(rig.paths.profile_dir()).knowledge;
+        let holds = |word: &str, text: &str| {
+            let blocks =
+                "SELECT COUNT(*) FROM memories_fts_data WHERE instr(block, CAST(?1 AS BLOB))";
+            let count = |r: &rusqlite::Row| r.get::<_, i64>(0);
+            let blocks = store.test_conn().query_row(blocks, [word], count);
+            let file = std::fs::read(&knowledge).unwrap();
+            let in_file = file.windows(text.len()).any(|at| at == text.as_bytes());
+            (blocks.unwrap() > 0, in_file)
+        };
+        let app = || holds("quo", "zebra quokka plan");
+        let global = || holds("xyl", "a small xylophone");
+        assert_eq!((app(), global()), ((true, true), (true, true)));
+        rig.log.set_project("app", &[], false);
+        rig.commit();
+        rig.settle();
+        assert_eq!((app(), global()), ((false, false), (true, true)));
+        let query = SearchQuery {
+            text: "xylophone".into(),
+            limit: 9,
+            ..SearchQuery::default()
+        };
+        assert_eq!(store.search_memories(&query).unwrap().len(), 1);
+        rig.remove();
+        rig.commit();
+        rig.settle();
+        assert_eq!(global(), (false, false));
     }
 }

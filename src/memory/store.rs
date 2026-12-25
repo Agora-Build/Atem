@@ -21,8 +21,9 @@ fn listed_kid_key(account: &str, kid: &str) -> String {
     format!("listed_kid:{account}:{kid}")
 }
 
-/// The same for the list having this host in the project `id`. It goes with
-/// the project's rows (`Store::leave_projects`).
+/// The same for the list having this host in the project `id`: the `seq` of
+/// the entry that put it there. It goes with the project's rows
+/// (`Store::leave_projects`).
 fn listed_project_key(account: &str, id: &str) -> String {
     format!("listed_project:{account}:{id}")
 }
@@ -114,6 +115,7 @@ fn prefixed_mem_cols(prefix: &str) -> String {
 }
 
 const SCHEMA: &str = "
+PRAGMA secure_delete = ON;
 CREATE TABLE IF NOT EXISTS memories (
   id TEXT PRIMARY KEY, scope TEXT NOT NULL, scope_id TEXT NOT NULL,
   content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
@@ -127,7 +129,7 @@ CREATE TABLE IF NOT EXISTS skills (
 CREATE TABLE IF NOT EXISTS pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL,
   refused_for_now INTEGER NOT NULL DEFAULT 0, refused_since INTEGER, refused_run INTEGER, refused_state TEXT);
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS checkouts (root TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS checkouts (root TEXT PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS harvest_map (
   origin TEXT PRIMARY KEY, memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replacements (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
@@ -261,19 +263,20 @@ impl Store {
     /// what an earlier pull wasn't sent or dropped unread, which are the rows
     /// of a project this host wasn't in, and those sealed under a kid its
     /// list didn't name yet (a list that lagged behind a rotation). When the
-    /// committed list now names a kid of `kids`, or has this host in a
-    /// project of `projects`, that no earlier pull saw, both pull cursors
-    /// start over. Returns whether they did. Nothing with no kid listed (no
-    /// key yet).
-    pub fn cursors_for_listed<'a>(&self, account: &str, kids: &[String], projects: impl Iterator<Item = &'a String>) -> Result<bool> {
+    /// committed list now names a kid of `kids` no earlier pull saw, or has
+    /// put this host in a project since (`joined`: by which entry), both pull
+    /// cursors start over. Returns whether they did. Nothing with no kid
+    /// listed (no key yet).
+    pub fn cursors_for_listed<'a>(&self, account: &str, kids: &[String], joined: impl Iterator<Item = (&'a String, &'a u64)>) -> Result<bool> {
         if kids.is_empty() {
             return Ok(false);
         }
         let mut new = false;
-        let kids = kids.iter().map(|kid| listed_kid_key(account, kid));
-        for key in kids.chain(projects.map(|id| listed_project_key(account, id))) {
-            if self.get_state(&key)? == 0 {
-                self.set_state(&key, 1)?;
+        let kids = kids.iter().map(|kid| (listed_kid_key(account, kid), 1));
+        for (key, by) in kids.chain(joined.map(|(id, seq)| (listed_project_key(account, id), *seq))) {
+            let by = i64::try_from(by)?;
+            if self.get_state(&key)? != by {
+                self.set_state(&key, by)?;
                 new = true;
             }
         }
@@ -288,27 +291,29 @@ impl Store {
 
     /// Deletes all it holds, cursors and unsent changes included, for this
     /// host's own `remove_host` at `removal` in `account`'s list; nothing
-    /// (`false`) when that was done. `checkouts` says where some of it still
-    /// is, and stays. In the caller's transaction (`may_hold::compare`).
+    /// when that was done. `checkouts` says where some of it still is, and
+    /// stays. Returns whether a row went. In the caller's transaction
+    /// (`may_hold::compare`).
     pub fn empty_for(&self, account: &str, removal: u64) -> Result<bool> {
         let (key, removal) = (emptied_for_key(account), i64::try_from(removal)?);
         if self.get_state(&key)? == removal {
             return Ok(false);
         }
+        let mut deleted = 0;
         for table in ["pending_ops", "memories", "skills", "held_skills", "replacements", "harvest_map"] {
-            self.conn.execute(&format!("DELETE FROM {table}"), [])?;
+            deleted += self.conn.execute(&format!("DELETE FROM {table}"), [])?;
         }
         self.conn.execute("DELETE FROM sync_state WHERE key NOT LIKE 'emptied_for:%'", [])?;
         self.set_state(&key, removal)?;
-        Ok(true)
+        Ok(deleted > 0)
     }
 
     /// Deletes every row of a project outside `stay`, with its unsent
     /// changes: those in its scope, and those that name one of its facts by
-    /// id. Its next pull in such a project starts over
-    /// (`Store::cursors_for_listed`). In the caller's transaction
+    /// id. Returns whether a row went. Its next pull in such a project starts
+    /// over (`Store::cursors_for_listed`). In the caller's transaction
     /// (`may_hold::compare`).
-    pub fn leave_projects<'a>(&self, stay: impl Iterator<Item = &'a String>) -> Result<()> {
+    pub fn leave_projects<'a>(&self, stay: impl Iterator<Item = &'a String>) -> Result<bool> {
         let stay = serde_json::to_string(&stay.collect::<Vec<_>>())?;
         let left = "scope = 'project' AND scope_id NOT IN (SELECT value FROM json_each(?1))";
         let of = |field: &str| {
@@ -316,37 +321,52 @@ impl Store {
             format!("COALESCE({}) AS {field}", places.join(", "))
         };
         let ops = format!("SELECT n, {}, {} FROM pending_ops", of("scope"), of("scope_id"));
-        for delete in [
-            format!("DELETE FROM pending_ops WHERE n IN (SELECT n FROM ({ops}) WHERE {left})"),
-            format!("DELETE FROM pending_ops WHERE json_extract(payload, '$.id') IN (SELECT id FROM memories WHERE {left})"),
-            format!("DELETE FROM memories WHERE {left}"),
-            format!("DELETE FROM skills WHERE {left}"),
-            format!("DELETE FROM held_skills WHERE {left}"),
-            "DELETE FROM sync_state WHERE key LIKE 'listed_project:%' AND NOT EXISTS
-               (SELECT 1 FROM json_each(?1) WHERE sync_state.key LIKE '%:' || json_each.value)".into(),
+        let mut deleted = 0;
+        for rows in [
+            format!("pending_ops WHERE n IN (SELECT n FROM ({ops}) WHERE {left})"),
+            format!("pending_ops WHERE json_extract(payload, '$.id') IN (SELECT id FROM memories WHERE {left})"),
+            format!("memories WHERE {left}"),
+            format!("skills WHERE {left}"),
+            format!("held_skills WHERE {left}"),
         ] {
-            self.conn.execute(&delete, params![stay])?;
+            deleted += self.conn.execute(&format!("DELETE FROM {rows}"), params![stay])?;
         }
+        self.conn.execute(
+            "DELETE FROM sync_state WHERE key LIKE 'listed_project:%' AND NOT EXISTS
+               (SELECT 1 FROM json_each(?1) WHERE sync_state.key LIKE '%:' || json_each.value)",
+            params![stay],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Follows a deletion of what this host may not hold, in its transaction:
+    /// the agents' files are due in every recorded checkout, and the search
+    /// index, which keeps the text of a deleted fact until then, is built
+    /// again.
+    pub fn deleted_for_good(&self) -> Result<()> {
+        self.conn.execute("UPDATE checkouts SET due = 1", [])?;
+        self.conn.execute("INSERT INTO memories_fts(memories_fts) VALUES ('rebuild')", [])?;
         Ok(())
     }
 
     // ── where the agents' files were written ────────────────────────────
     /// Records that the agents' files in the checkout at `root` are written
-    /// from here on: when the device list takes something from this host,
-    /// they are written again (`may_hold::settle`). `""`: the user's own.
+    /// from here on (`""`: the user's own).
     pub fn record_checkout(&self, root: &str) -> Result<()> {
         self.conn.execute("INSERT OR IGNORE INTO checkouts (root) VALUES (?1)", params![root])?;
         Ok(())
     }
 
-    pub fn checkouts(&self) -> Result<Vec<String>> {
-        let mut found = self.conn.prepare("SELECT root FROM checkouts ORDER BY root")?;
+    /// The recorded roots whose files may still hold what was deleted here.
+    pub fn due_checkouts(&self) -> Result<Vec<String>> {
+        let mut found = self.conn.prepare("SELECT root FROM checkouts WHERE due ORDER BY root")?;
         let roots = found.query_map([], |r| r.get(0))?;
         Ok(roots.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn forget_checkout(&self, root: &str) -> Result<()> {
-        self.conn.execute("DELETE FROM checkouts WHERE root = ?1", params![root])?;
+    /// The files at `root` were written again.
+    pub fn checkout_written(&self, root: &str) -> Result<()> {
+        self.conn.execute("UPDATE checkouts SET due = 0 WHERE root = ?1", params![root])?;
         Ok(())
     }
 
@@ -1073,7 +1093,8 @@ mod tests {
     /// A pull's start: a kid, or a project of this host, the list names for
     /// the first time for an account starts both its cursors over; one seen
     /// before, another account's, or no kid at all changes nothing. A
-    /// project it left meanwhile counts as new.
+    /// project it left meanwhile counts as new, and so does one it is in by a
+    /// later entry.
     #[test]
     fn what_the_list_newly_names_starts_the_pull_cursors_over() {
         let s = Store::open_in_memory().unwrap();
@@ -1089,22 +1110,24 @@ mod tests {
         };
         set("ast-a");
         set("ast-b");
-        let started_over = |kids: &[&str], projects: &[&str]| {
+        let started_over = |kids: &[&str], joined: &[(&str, u64)]| {
             set("ast-a");
-            let owned = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
-            let new = s.cursors_for_listed("ast-a", &owned(kids), owned(projects).iter()).unwrap();
+            let kids: Vec<_> = kids.iter().map(|kid| kid.to_string()).collect();
+            let joined: Vec<_> = joined.iter().map(|(id, seq)| (id.to_string(), *seq)).collect();
+            let new = s.cursors_for_listed("ast-a", &kids, joined.iter().map(|(id, seq)| (id, seq))).unwrap();
             assert_eq!(cursors("ast-a"), if new { (0, 0) } else { (50, 20) });
             new
         };
-        assert!(!started_over(&[], &["p-1"]));
+        assert!(!started_over(&[], &[("p-1", 4)]));
         assert!(started_over(&["0123abcd"], &[]));
         assert!(!started_over(&["0123abcd"], &[]));
         assert!(started_over(&["89abcdef", "0123abcd"], &[]));
-        assert!(started_over(&["0123abcd"], &["p-1", "p-2"]));
-        assert!(!started_over(&["0123abcd"], &["p-2", "p-1"]));
+        assert!(started_over(&["0123abcd"], &[("p-1", 4), ("p-2", 5)]));
+        assert!(!started_over(&["0123abcd"], &[("p-2", 5), ("p-1", 4)]));
         s.leave_projects(["p-1".to_string()].iter()).unwrap();
-        assert!(!started_over(&["0123abcd"], &["p-1"]));
-        assert!(started_over(&["0123abcd"], &["p-1", "p-2"]));
+        assert!(!started_over(&["0123abcd"], &[("p-1", 4)]));
+        assert!(started_over(&["0123abcd"], &[("p-1", 4), ("p-2", 5)]));
+        assert!(started_over(&["0123abcd"], &[("p-1", 7), ("p-2", 5)]));
         assert_eq!(cursors("ast-b"), (50, 20), "another account's cursors stay");
     }
 

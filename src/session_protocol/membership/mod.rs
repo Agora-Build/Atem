@@ -3479,6 +3479,24 @@ impl CommittedHost {
         host_projects(&self.list, &self.host_id)
     }
 
+    /// The projects this host is in, each with the `seq` of the entry that
+    /// last put it there: one it left and is in again has a later one.
+    pub fn joined(&self) -> BTreeMap<String, u64> {
+        let mut joined = BTreeMap::new();
+        for entry in self.list.entries() {
+            match &entry.action {
+                Action::ProjectSet { project } if project.hosts.contains(&self.host_id) => {
+                    joined.entry(project.id.clone()).or_insert(entry.seq);
+                }
+                Action::ProjectSet { project } => _ = joined.remove(&project.id),
+                Action::ProjectRemove { project_id } => _ = joined.remove(project_id),
+                Action::RemoveHost { host_id } if *host_id == self.host_id => joined.clear(),
+                _ => {}
+            }
+        }
+        joined
+    }
+
     /// The `seq` of its latest own `remove_host`, though it may have been
     /// paired again since.
     pub fn removal(&self) -> Option<u64> {

@@ -5,16 +5,17 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
-use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, ReportLine};
+use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, Mark, ReportLine};
 use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
 use crate::memory::crypto::{total, Planner, WireRow};
 use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
-use crate::memory::may_hold::{self, Compared};
+use crate::memory::may_hold;
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::secrets::{find_secrets, skill_file_problems};
 use crate::memory::skill_wire::WireSkill;
+use crate::session_protocol::membership::CommittedHost;
 use crate::memory::store::{memory_cursor_key, skill_cursor_key, HarvestEntry, HarvestStatus, PendingOp, RefusedRun, Store, LAST_SYNC_AT, SYNC_RUNS};
 
 const MEMORY_PUSH_CHUNK: usize = 50;
@@ -914,28 +915,35 @@ fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
     )
 }
 
-/// Writes the agents' files where a command runs, the user's own and its
-/// checkout's, once it recorded both.
+/// Writes the agents' files where `ctx` is, the user's own and its
+/// checkout's, once it recorded both. From the rows to the last file it is
+/// one transaction: a comparison (`may_hold::compare`) comes before it, and
+/// its rows aren't written any more, or after it, and the files are due
+/// again. They stay due when one couldn't be written.
 pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
-    store.record_checkout("")?;
-    if let Some(root) = ctx.repo.as_ref().and_then(|repo| repo.root.to_str()) {
+    let checkout = ctx.repo.as_ref().and_then(|repo| repo.root.to_str());
+    let roots: Vec<&str> = [""].into_iter().chain(checkout).collect();
+    for root in &roots {
         store.record_checkout(root)?;
     }
-    apply_again(store, ctx)
-}
-
-/// [`apply_all`] where they are recorded.
-pub fn apply_again(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
-    let mems = store.live_memories()?;
-    let skills = store.all_skills()?;
-    let mut report = Vec::new();
-    for agent in Agent::all() {
-        if agent.discover(ctx) {
-            report.extend(apply_memory(agent, ctx, &mems));
-            report.extend(apply_skills(agent, ctx, &skills));
+    store.in_transaction(|| {
+        let mems = store.live_memories()?;
+        let skills = store.all_skills()?;
+        let due = store.due_checkouts()?.iter().any(|root| roots.contains(&root.as_str()));
+        let mut report = Vec::new();
+        for agent in Agent::all() {
+            if agent.discover(ctx) {
+                report.extend(apply_memory(agent, ctx, &mems));
+                report.extend(apply_skills(agent, ctx, &skills, due));
+            }
         }
-    }
-    Ok(report)
+        if !report.iter().any(|line| line.mark == Mark::Failed) {
+            for root in &roots {
+                store.checkout_written(root)?;
+            }
+        }
+        Ok(report)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -1495,38 +1503,32 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
     Ok(())
 }
 
-/// What the pages of a pull may be stored by: this host's last removal and
-/// its projects.
-type Standing = (Option<u64>, BTreeMap<String, String>);
-
 /// Pull cursors are per account (the paired Astation id); see
 /// `memory_cursor_key`. A kid, or a project of this host, the committed list
 /// names for the first time starts them over (`Store::cursors_for_listed`);
 /// a context that can't be read leaves them, and the pull's own reads report
 /// why.
 ///
-/// It begins with what this host may not hold any more
-/// (`may_hold::compare`), and so does each page. A `project` row of a project
-/// this host isn't in then, or another host's `host` row, is dropped
+/// `began`: this host at the device list the sync compared its store with
+/// before it pushed (`may_hold::compare`), in a file of the bytes `list`. A
+/// page compares again once the file holds others. A `project` row of a
+/// project this host wasn't in then, or another host's `host` row, is dropped
 /// unopened (`Ctx::sent`).
-async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
+async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, list: Option<Vec<u8>>, began: Option<CommittedHost>, out: &mut SyncOutcome) -> Result<()> {
     let pairing = client.pairing();
-    let compare = |store: &Store| -> Result<Option<Standing>> {
-        Ok(may_hold::compare(store, &pairing)?.map(|Compared { host, .. }| (host.removal(), host.projects())))
+    let standing = |host: &CommittedHost| (host.removal(), host.joined());
+    let stood = began.as_ref().map(standing);
+    if let Ok(context) = client.context().await {
+        let joined = stood.iter().flat_map(|(_, joined)| joined);
+        store.in_transaction(|| store.cursors_for_listed(client.account(), context.listed_kids(), joined))?;
+    }
+    let still = |store: &Store| -> Result<bool> {
+        Ok(std::fs::read(&pairing.membership).ok() == list
+            || may_hold::compare(store, &pairing)?.as_ref().map(standing) == stood)
     };
-    let context = client.context().await.ok();
-    let began = store.in_transaction(|| {
-        let began = compare(store)?;
-        if let Some(context) = &context {
-            let ids = began.iter().flat_map(|(_, projects)| projects.keys());
-            store.cursors_for_listed(client.account(), context.listed_kids(), ids)?;
-        }
-        Ok(began)
-    })?;
-    let still = |store: &Store| -> Result<bool> { Ok(compare(store)? == began) };
     let mut ctx = ctx.clone();
-    if let Some((_, projects)) = &began {
-        ctx.projects = projects.clone();
+    if let Some(host) = &began {
+        ctx.projects = host.projects();
     }
     let ctx = Arc::new(ctx);
     let memories = {
@@ -1967,9 +1969,13 @@ pub async fn run_sync(store: &Store, client: Option<&KnowledgeClient>, ctx: &Ctx
     match client {
         Some(c) => {
             let c = &c.for_sync().await;
+            // What this host may not hold any more isn't pushed either.
+            let pairing = c.pairing();
+            let list = std::fs::read(&pairing.membership).ok();
+            let began = store.in_transaction(|| may_hold::compare(store, &pairing))?;
             push_all(store, c, ctx, &mut out).await?;
             if !out.offline {
-                pull_all(store, c, ctx, &mut out).await?;
+                pull_all(store, c, ctx, list, began, &mut out).await?;
             }
             let mut directory = if opts.directory && !out.offline {
                 DirectorySync::start(store, c, store.unnamed_repos()?).await
