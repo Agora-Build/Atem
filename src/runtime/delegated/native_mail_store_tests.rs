@@ -18,7 +18,7 @@ use atem_client::host_mail::native::reason;
 use atem_client::host_mail::{NativeFields, NativePlain, native_seal_info, seal_native_envelope};
 use atem_client::membership::Head;
 use atem_client::session::host_work::{HostTarget, WorkTask};
-use atem_client::session::wire::Target;
+use atem_client::session::items::{Aim, Target};
 use atem_client::{KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 
 const MAILBOX: &str = "4c1b8a2e-7d3f-4e6a-9b5c-1d2e3f4a5b6c";
@@ -138,17 +138,19 @@ impl Phone {
             task: WorkTask {
                 task_id: uuid(),
                 workflow_id: uuid(),
-                target: Target {
-                    account_id: host.account_id.clone(),
-                    atem_device_id: host.atem_device_id.clone(),
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: "ses-ab23cd45ef67".into(),
-                    process_gen: "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f".into(),
-                },
+                target: Target::new(
+                    host.clone(),
+                    Aim::Session {
+                        session_id: "ses-ab23cd45ef67".into(),
+                        process_gen: "1c2d3e4f-5a6b-4c7d-8e9f-0a1b2c3d4e5f".into(),
+                    },
+                )
+                .unwrap(),
                 expires_at: fields.expires_at,
                 prompt: prompt.into(),
                 context: vec![],
                 attachments: vec![],
+                mark: None,
             },
             host,
         }
@@ -432,12 +434,16 @@ fn each_native_verdict_has_its_row() {
         created_at: now_ms() - 1_000,
         expires_at: now_ms() + HOUR,
         signed_at_head: phone.log.log.head(),
+        item: Some(atem_client::host_mail::MailItem {
+            kind: atem_client::session::items::Kind::Task,
+            project_id: uuid(),
+        }),
     };
     let envelope = atem_client::host_mail::seal_envelope(
         &host,
         &KeyId::new("host"),
         &mail,
-        &atem_client::host_mail::EnvelopePlain::Cancel { task_id: uuid() },
+        &atem_client::host_mail::EnvelopePlain::Cancel { id: uuid() },
         &phone.enc_pub,
     )
     .unwrap();

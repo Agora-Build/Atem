@@ -55,9 +55,7 @@ pub struct Alert {
     pub created_at: u64,
 }
 
-/// A task id as an alert names it: a UUID v4. A host's selector task has a
-/// UUID v5: an alert checks its task id with its sender
-/// ([`super::wire::is_delegated_task_id`]).
+/// A task id as an alert names it: a UUID v4.
 pub fn valid_task_id(task_id: &str) -> bool {
     is_uuid_v4(task_id)
 }
@@ -87,7 +85,7 @@ impl Alert {
             && (1..=MAX_SAFE_INTEGER).contains(&self.seq)
             && is_opaque_id(&self.host_id)
             && is_session_id(&self.session_id)
-            && super::wire::is_delegated_task_id(&self.task_id, &self.sender)
+            && valid_task_id(&self.task_id)
             && valid_sender(&self.sender)
             && valid_reason(&self.reason)
             && self.created_at <= MAX_SAFE_INTEGER
@@ -487,25 +485,6 @@ mod tests {
                 "{field} {value}"
             );
         }
-        // A UUID v5 task is a host sender's selector task (host-work-v1
-        // §11.5): taken from a `host:` sender only.
-        let v5 = alert(1, 0);
-        assert!(
-            Alert {
-                task_id: "80160896-4fcd-5e6e-adac-98bac5497321".into(),
-                sender: "host:host-b".into(),
-                ..v5.clone()
-            }
-            .valid()
-        );
-        assert!(
-            !Alert {
-                task_id: "80160896-4fcd-5e6e-adac-98bac5497321".into(),
-                sender: "member:dev-phone".into(),
-                ..v5
-            }
-            .valid()
-        );
         // A reason with a Cf character (bidi controls, zero-width
         // characters) is refused, as a failed resolution's detail is.
         for reason in ["a\u{202E}b", "\u{200B}agent exited", "x\u{2066}"] {

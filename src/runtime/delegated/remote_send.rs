@@ -1,59 +1,45 @@
-//! The sending host's delivery rows (the delegated host-work design
-//! II.4.4, "Outbox and resends"; collaboration §7): one row per (envelope,
-//! target host), the first user of the put engine ([`super::outbox`]).
+//! The sending host's delivery rows (host-work-v1 §11.5, "On the sending
+//! host"): one row per envelope to another host, put by the engine
+//! ([`super::outbox`]).
 //!
-//! - **States:** `publishing` → `ready` → `sent` → `accepted` | `refused`
-//!   | `expired`; and `skipped`, a host a `project:` fan-out planned but
-//!   can't send to (ruling R40), with why, never put. A send with context has its rows `publishing` from the
-//!   send on (committed with its stage-1 outbox row), until the context is
-//!   published and frozen; a refused or expired publication takes them
-//!   with it (a trigger on the stage-1 outbox row).
-//! - **Sealing, once** ([`commit_request`]): the host-sender Message
-//!   (stage 1's text and frozen context, sender `host:<this host>`, the
-//!   planned hosts' `select` recipients) sealed per target host to its
-//!   current `enc_key` in this host's committed device list, signed with
-//!   this host's `host_channel_key`, `signed_at_head` the committed head;
-//!   its exact bytes enqueued ([`outbox::enqueue`], [`Policy::Repeat`]) in
-//!   the transaction that accepts the message, with the row `ready`. A
-//!   target that can't be sealed to now (no longer a current host at its
-//!   generation, no key) has its row `refused` with the reason; this host
-//!   no longer signing refuses every row.
+//! - **States:** `ready` → `sent` → `accepted` | `refused` | `expired`.
+//! - **Sealing, once** ([`commit_request`]): the item sealed to its host's
+//!   current `enc_key` in this host's committed device list, signed with this
+//!   host's `host_channel_key`, `signed_at_head` the committed head; its exact
+//!   bytes enqueued ([`outbox::enqueue`], [`Policy::Repeat`]) in the
+//!   transaction that accepts the item, with the row `ready`.
 //! - **The engine moves the rows** (a trigger, in the engine's own
 //!   statement), each state with its detail: a `ready` row stored is
 //!   `sent`, refused is `refused` with the Station's code; a `sent` row
 //!   stays `sent` when the Station refuses a later copy (the first was
 //!   stored and may be running on the receiver), its code recorded, but a
 //!   Station `expired` is its expiry; an expired object's row `expired`.
-//! - **Acceptance** is the receiver's status naming its resolution, which
-//!   the sending host reads with the results back (`results_back.rs`):
-//!   [`accepted`] and [`refused_by_receiver`], each settling the engine row
-//!   too.
+//! - **Acceptance** is the receiver's status of the item, which the sending
+//!   host reads with the results back (`results_back.rs`): [`accepted`] and
+//!   [`refused_by_receiver`], each settling the engine row too.
 //! - **Cancels** (`atem message cancel` of a task on another host,
-//!   `remote_stops.rs`): a `cancel` envelope's own row ([`stop_row`]), kind
-//!   and task id with it, put by the same engine ([`Policy::Repeat`]) until
-//!   a status shows its effect ([`status_shown`]: `accepted`), the host
-//!   refuses it by its own id ([`refused_by_receiver`]), or it expires.
+//!   `remote_stops.rs`): a `cancel` envelope's own row ([`stop_row`]), put by
+//!   the same engine ([`Policy::Repeat`]) until a status shows its effect
+//!   ([`status_shown`]: `accepted`), the host refuses it by its own id
+//!   ([`refused_by_receiver`]), or it expires.
 use super::outbox::{self, Policy};
-use super::send_plan::{Me, Plan, Skipped, signs};
+use super::send_plan::{Me, signs};
+use crate::runtime::collab::{ForGood, Sent};
 use crate::session_protocol::r9::HostKey;
-use anyhow::{Result, bail};
-use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields};
-use atem_client::host_principal::host_principal;
+use anyhow::Result;
+use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, MailItem};
 use atem_client::membership::Membership;
-use atem_client::session::host_work::HostTarget;
-use atem_client::session::messages::{Destination, Message, Recipient};
+use atem_client::session::items::Kind;
 use rusqlite::{OptionalExtension, Transaction, params};
-use serde::{Deserialize, Serialize};
 
 /// The rows' table and the triggers that move them.
 pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS remote_deliveries (
         object_id TEXT NOT NULL, host_id TEXT NOT NULL, host_trust_gen INTEGER NOT NULL,
-        message_id TEXT NOT NULL, kind TEXT NOT NULL, recipient_id TEXT NOT NULL,
-        task_id TEXT, outbox_n INTEGER, state TEXT NOT NULL, code TEXT,
-        detail TEXT NOT NULL, created_ms INTEGER NOT NULL,
+        kind TEXT NOT NULL, task_id TEXT NOT NULL, outbox_n INTEGER NOT NULL,
+        state TEXT NOT NULL, code TEXT, detail TEXT NOT NULL, created_ms INTEGER NOT NULL,
         PRIMARY KEY(object_id, host_id)) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS remote_deliveries_message ON remote_deliveries(message_id);
+    CREATE INDEX IF NOT EXISTS remote_deliveries_task ON remote_deliveries(task_id);
     CREATE INDEX IF NOT EXISTS remote_deliveries_outbox ON remote_deliveries(outbox_n);
     CREATE TRIGGER IF NOT EXISTS remote_deliveries_put AFTER UPDATE ON mail_outbox
     WHEN NEW.state IS NOT OLD.state OR NEW.code IS NOT OLD.code BEGIN
@@ -86,89 +72,7 @@ pub(crate) const TABLES: &str = "
                     THEN 'the Station refused it (forbidden); put again on a later link or once the device list moves'
                 ELSE 'waiting to be put in the host''s mailbox' END
         WHERE outbox_n=NEW.n AND state IN ('ready', 'sent');
-    END;
-    CREATE TRIGGER IF NOT EXISTS remote_deliveries_publication AFTER UPDATE OF state ON outbox
-    WHEN NEW.state IN ('refused', 'expired') BEGIN
-        UPDATE remote_deliveries SET state=NEW.state, detail=NEW.detail
-        WHERE message_id=NEW.message_id AND state='publishing';
     END;";
-
-/// A send's part for other hosts, fixed at the send: the host-sender
-/// Message's `select` recipients (one per planned host), and the hosts a
-/// fan-out skipped.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RemotePart {
-    pub recipients: Vec<Recipient>,
-    /// The hosts a `project:` fan-out skipped, and why (ruling R40): rows
-    /// of their own, never put.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub skipped: Vec<Skipped>,
-}
-
-impl RemotePart {
-    /// The part of `plan` (it plans other hosts) in `account`: a fresh
-    /// recipient id per host.
-    pub fn of(plan: &Plan, account: &str) -> RemotePart {
-        RemotePart {
-            recipients: plan
-                .remote
-                .iter()
-                .map(|t| Recipient {
-                    recipient_id: uuid::Uuid::new_v4().to_string(),
-                    host: HostTarget {
-                        account_id: account.to_owned(),
-                        atem_device_id: t.host_id.clone(),
-                        host_trust_gen: t.host_trust_gen,
-                    },
-                    destination: Destination::Select {
-                        selectors: t.selectors.clone(),
-                        budget: t.budget,
-                        launch: false,
-                    },
-                })
-                .collect(),
-            skipped: plan.skipped.clone(),
-        }
-    }
-
-    /// The host-sender Message of `local` (the stage-1 message: its ids,
-    /// times, text and frozen context) from `sender_host`: one Message for
-    /// every planned host (design II.4.2).
-    pub fn message(&self, local: &Message, sender_host: &str) -> Message {
-        Message {
-            sender: host_principal(sender_host),
-            reply_to: None,
-            from_session: None,
-            recipients: self.recipients.clone(),
-            mark: None,
-            ..local.clone()
-        }
-    }
-}
-
-/// A row's detail while its message's context publishes.
-pub const PUBLISHING: &str = "waiting for verified context publication";
-
-/// Rows of `part` for the message `message_id`, `publishing`, in the
-/// transaction that reserves its context.
-pub fn reserve(tx: &Transaction, message_id: &str, part: &RemotePart, now_ms: u64) -> Result<()> {
-    write_skipped(tx, message_id, part, now_ms)?;
-    for r in &part.recipients {
-        upsert(
-            tx,
-            message_id,
-            "request",
-            message_id,
-            r,
-            None,
-            None,
-            "publishing",
-            PUBLISHING,
-            now_ms,
-        )?;
-    }
-    Ok(())
-}
 
 /// What signs and seals: this host's committed device list, this host,
 /// its account and its `host_channel_key`.
@@ -179,136 +83,33 @@ pub struct Sealer<'a> {
     pub key: &'a HostKey,
 }
 
-/// The request envelopes of `local` (the accepted stage-1 message, its
-/// context frozen) to `part`'s hosts, in the accepting transaction `tx`:
-/// each sealed once, its bytes enqueued, its row `ready` (or `refused`,
-/// with why). Refused whole as content (`invalid message content`) when
-/// it isn't a Message a host sender may send.
-pub fn commit_request(
-    tx: &Transaction,
-    sealer: &Sealer,
-    local: &Message,
-    part: &RemotePart,
-) -> Result<()> {
-    write_skipped(tx, &local.message_id, part, local.created_at)?;
-    // A fan-out that skipped every host it planned seals nothing.
-    if part.recipients.is_empty() {
-        return Ok(());
-    }
-    let message = part.message(local, sealer.me.host_id);
-    if !message.valid_from_host(sealer.me.host_id) {
-        bail!("invalid message content");
-    }
-    let plain = EnvelopePlain::Request { message };
-    let signing = signs(sealer.list, sealer.me);
-    for r in &part.recipients {
-        let to = HostRef {
-            host_id: r.host.atem_device_id.clone(),
-            host_trust_gen: r.host.host_trust_gen,
-        };
-        // Sealed once: a row past `publishing` keeps its bytes.
-        if sealed_before(tx, &local.message_id, &to.host_id)? {
-            continue;
-        }
-        let sealed = signing.clone().and_then(|()| {
-            seal(
-                sealer,
-                &to,
-                &local.message_id,
-                local.created_at,
-                local.expires_at,
-                &plain,
-            )
-        });
-        let id = &local.message_id;
-        match sealed {
-            Ok(bytes) => {
-                let n = outbox::enqueue(tx, &bytes, &to, Policy::Repeat)?;
-                let detail = "waiting to be put in the host's mailbox";
-                upsert(
-                    tx,
-                    id,
-                    "request",
-                    id,
-                    r,
-                    None,
-                    Some(n),
-                    "ready",
-                    detail,
-                    local.created_at,
-                )?;
-            }
-            Err(why) => {
-                upsert(
-                    tx,
-                    id,
-                    "request",
-                    id,
-                    r,
-                    None,
-                    None,
-                    "refused",
-                    &why,
-                    local.created_at,
-                )?;
-            }
-        }
-    }
-    Ok(())
+/// The envelope of `sent`, its context frozen, in the accepting transaction
+/// `tx`: sealed once, its bytes enqueued, its row `ready`, and what comes back
+/// awaited ([`super::results_back::await_status`]). [`ForGood`] when it can't
+/// be sealed.
+pub fn commit_request(tx: &Transaction, sealer: &Sealer, sent: &Sent) -> Result<()> {
+    let plain = EnvelopePlain::Request(sent.request());
+    let id = &sent.task_id;
+    let bytes = seal(sealer, sent, id, sent.created_at, &plain).map_err(ForGood)?;
+    let n = outbox::enqueue(tx, &bytes, &sent.to(), Policy::Repeat)?;
+    row(tx, "request", id, sent, n, sent.created_at)?;
+    super::results_back::await_status(tx, sent)
 }
 
-/// The rows of the hosts `part`'s fan-out skipped (ruling R40): `skipped`,
-/// their reason as detail, never put (written once).
-fn write_skipped(tx: &Transaction, message_id: &str, part: &RemotePart, now_ms: u64) -> Result<()> {
-    for s in &part.skipped {
-        tx.execute(
-            "INSERT INTO remote_deliveries(object_id, host_id, host_trust_gen, message_id, kind,
-                recipient_id, state, detail, created_ms)
-            VALUES(?1, ?2, ?3, ?1, 'request', '', 'skipped', ?4, ?5)
-            ON CONFLICT(object_id, host_id) DO NOTHING",
-            params![message_id, s.host_id, s.host_trust_gen, s.reason, now_ms],
-        )?;
-    }
-    Ok(())
-}
-
-/// The hosts the fan-out of `message_id` skipped, each `<host>: <why>`.
-pub fn skipped(db: &rusqlite::Connection, message_id: &str) -> Result<Vec<String>> {
-    let mut q = db.prepare(
-        "SELECT host_id, detail FROM remote_deliveries WHERE message_id=?1 AND state='skipped'
-        ORDER BY host_id",
-    )?;
-    let rows = q.query_map([message_id], |r| {
-        Ok(format!(
-            "{}: {}",
-            r.get::<_, String>(0)?,
-            r.get::<_, String>(1)?
-        ))
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-/// Whether the row of `object_id` to `host_id` is past `publishing`.
-fn sealed_before(tx: &Transaction, object_id: &str, host_id: &str) -> Result<bool> {
-    Ok(tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM remote_deliveries WHERE object_id=?1 AND host_id=?2
-            AND state!='publishing')",
-        params![object_id, host_id],
-        |r| r.get(0),
-    )?)
-}
-
-/// `plain` sealed to `to` (its current key in the committed list) as the
-/// object `id`, signed at the committed head: its exact bytes.
+/// `plain`, about the item `sent`, sealed to its host (its current key in the
+/// committed list) as the object `id`, made at `created_at` and alive while
+/// the item is, signed at the committed head: its exact bytes, or why it
+/// can't be sealed.
 pub fn seal(
     sealer: &Sealer,
-    to: &HostRef,
+    sent: &Sent,
     id: &str,
     created_at: u64,
-    expires_at: u64,
     plain: &EnvelopePlain,
 ) -> std::result::Result<Vec<u8>, String> {
     let list = sealer.list;
+    signs(list, sealer.me)?;
+    let to = sent.to();
     if list
         .host(&to.host_id)
         .is_none_or(|h| h.host_trust_gen != to.host_trust_gen)
@@ -331,12 +132,16 @@ pub fn seal(
             host_id: sealer.me.host_id.to_owned(),
             host_trust_gen: sealer.me.host_trust_gen,
         },
-        recipient: to.clone(),
+        recipient: to,
         enc_kid: atem_client::encoding::hex(&key.current.kid),
         id: id.to_owned(),
         created_at,
-        expires_at,
+        expires_at: sent.expires_at,
         signed_at_head: list.head(),
+        item: Some(MailItem {
+            kind: Kind::Task,
+            project_id: sent.project_id.clone(),
+        }),
     };
     let object = sealer
         .key
@@ -345,36 +150,27 @@ pub fn seal(
     Ok(object.to_json().to_string().into_bytes())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upsert(
+/// The delivery row of the envelope `object_id` about `sent`, enqueued as the
+/// engine's row `n`, in `tx`: `ready`.
+fn row(
     tx: &Transaction,
-    message_id: &str,
     kind: &str,
     object_id: &str,
-    r: &Recipient,
-    task_id: Option<&str>,
-    outbox_n: Option<i64>,
-    state: &str,
-    detail: &str,
+    sent: &Sent,
+    n: i64,
     now_ms: u64,
 ) -> Result<()> {
     tx.execute(
-        "INSERT INTO remote_deliveries(object_id, host_id, host_trust_gen, message_id, kind,
-            recipient_id, task_id, outbox_n, state, detail, created_ms)
-        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
-        ON CONFLICT(object_id, host_id) DO UPDATE SET outbox_n=excluded.outbox_n,
-            state=excluded.state, detail=excluded.detail",
+        "INSERT INTO remote_deliveries(object_id, host_id, host_trust_gen, kind, task_id,
+            outbox_n, state, detail, created_ms)
+        VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'ready', 'waiting to be put in the host''s mailbox', ?7)",
         params![
             object_id,
-            r.host.atem_device_id,
-            r.host.host_trust_gen,
-            message_id,
+            sent.host_id,
+            sent.host_trust_gen,
             kind,
-            r.recipient_id,
-            task_id,
-            outbox_n,
-            state,
-            detail,
+            sent.task_id,
+            n,
             now_ms
         ],
     )?;
@@ -396,8 +192,7 @@ pub fn accepted(tx: &Transaction, object_id: &str, host_id: &str) -> Result<bool
 }
 
 /// The receiver's status refused the envelope `object_id` at `host_id`
-/// (`refused{code}`, or `invalid_request` for its checks 5 and 6; the
-/// results back feed it): the row `refused` with `code`, its engine row
+/// (the results back feed it): the row `refused` with `code`, its engine row
 /// settled. Whether a `ready` or `sent` row moved.
 pub fn refused_by_receiver(
     tx: &Transaction,
@@ -420,7 +215,7 @@ fn settle_row(
     code: Option<&str>,
     detail: &str,
 ) -> Result<bool> {
-    let n: Option<Option<i64>> = tx
+    let n: Option<i64> = tx
         .query_row(
             "SELECT outbox_n FROM remote_deliveries WHERE object_id=?1 AND host_id=?2
             AND state IN ('ready', 'sent')",
@@ -436,41 +231,15 @@ fn settle_row(
         WHERE object_id=?1 AND host_id=?2",
         params![object_id, host_id, state, code, detail],
     )?;
-    if let Some(n) = n {
-        outbox::settle(tx, n)?;
-    }
+    outbox::settle(tx, n)?;
     Ok(true)
 }
 
-/// The `cancel` envelope `object_id` of `task` (a task on another host
-/// this host's message reached), sealed and enqueued as the engine's row
-/// `n`, in `tx`: its own delivery row, `ready` (design II.4.4: put every 10
-/// minutes until a status shows its effect, the host answers it by its own
-/// id, or it expires).
-pub fn stop_row(
-    tx: &Transaction,
-    task: &super::results_back::RemoteTask,
-    object_id: &str,
-    n: i64,
-    now_ms: u64,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO remote_deliveries(object_id, host_id, host_trust_gen, message_id, kind,
-            recipient_id, task_id, outbox_n, state, detail, created_ms)
-        VALUES(?1, ?2, ?3, ?4, 'cancel', ?5, ?6, ?7, 'ready',
-            'waiting to be put in the host''s mailbox', ?8)",
-        params![
-            object_id,
-            task.host_id,
-            task.host_trust_gen,
-            task.message_id,
-            task.recipient_id,
-            task.task_id,
-            n,
-            now_ms
-        ],
-    )?;
-    Ok(())
+/// The `cancel` envelope `object_id` of `sent`, enqueued as the engine's row
+/// `n`, in `tx`: its own delivery row (put every 10 minutes until a status
+/// shows its effect, the host answers it by its own id, or it expires).
+pub fn stop_row(tx: &Transaction, sent: &Sent, object_id: &str, n: i64, now_ms: u64) -> Result<()> {
+    row(tx, "cancel", object_id, sent, n, now_ms)
 }
 
 /// How an earlier cancel of a task stands.
@@ -484,19 +253,11 @@ pub enum Standing {
     Done,
 }
 
-/// How a cancel of `task` stands now.
-pub fn stop_standing(
-    db: &rusqlite::Connection,
-    task: &super::results_back::RemoteTask,
-) -> Result<Standing> {
+/// How a cancel of the task `task_id` stands now.
+pub fn stop_standing(db: &rusqlite::Connection, task_id: &str) -> Result<Standing> {
     let states: Vec<String> = db
-        .prepare(
-            "SELECT state FROM remote_deliveries WHERE message_id=?1 AND host_id=?2
-            AND task_id=?3 AND kind='cancel'",
-        )?
-        .query_map(params![task.message_id, task.host_id, task.task_id], |r| {
-            r.get(0)
-        })?
+        .prepare("SELECT state FROM remote_deliveries WHERE task_id=?1 AND kind='cancel'")?
+        .query_map([task_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(if states.iter().any(|s| s == "accepted") {
         Standing::Done
@@ -510,25 +271,18 @@ pub fn stop_standing(
     })
 }
 
-/// A status of `host_id` shows task `task_id` of `message_id` `state`, in
-/// `tx`: a cancel of a task shown `cancelled` is `accepted`, its engine
-/// row settled (design II.4.4: "until a status shows their effect").
-pub fn status_shown(
-    tx: &Transaction,
-    message_id: &str,
-    host_id: &str,
-    task_id: &str,
-    state: &str,
-) -> Result<()> {
+/// A status of `host_id` shows the task `task_id` `state`, in `tx`: a cancel
+/// of a task shown `cancelled` is `accepted`, its engine row settled.
+pub fn status_shown(tx: &Transaction, host_id: &str, task_id: &str, state: &str) -> Result<()> {
     if state != "cancelled" {
         return Ok(());
     }
     let ids: Vec<String> = tx
         .prepare(
-            "SELECT object_id FROM remote_deliveries WHERE message_id=?1 AND host_id=?2
-            AND task_id=?3 AND kind='cancel' AND state IN ('ready', 'sent')",
+            "SELECT object_id FROM remote_deliveries WHERE task_id=?1 AND host_id=?2
+            AND kind='cancel' AND state IN ('ready', 'sent')",
         )?
-        .query_map(params![message_id, host_id, task_id], |r| r.get(0))?
+        .query_map(params![task_id, host_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     for id in ids {
         settle_row(
@@ -546,44 +300,26 @@ pub fn status_shown(
 /// One delivery row, as `atem message status` shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
-    pub host_id: String,
     pub kind: String,
-    pub task_id: Option<String>,
     pub state: String,
-    pub code: Option<String>,
     pub detail: String,
-    /// Its engine row (none before it is sealed).
-    pub outbox: Option<outbox::RowState>,
 }
 
-/// The rows of the message `message_id`, in the order they were made.
-pub fn rows(db: &rusqlite::Connection, message_id: &str) -> Result<Vec<Row>> {
+/// The rows of the task `task_id`: its request's, then its cancels' in the
+/// order they were made.
+pub fn rows(db: &rusqlite::Connection, task_id: &str) -> Result<Vec<Row>> {
     let mut q = db.prepare(
-        "SELECT host_id, kind, task_id, state, code, detail, outbox_n FROM remote_deliveries
-        WHERE message_id=?1 ORDER BY created_ms, kind DESC, host_id",
+        "SELECT kind, state, detail FROM remote_deliveries
+        WHERE task_id=?1 ORDER BY kind DESC, created_ms",
     )?;
-    let rows = q
-        .query_map([message_id], |r| {
-            Ok((
-                Row {
-                    host_id: r.get(0)?,
-                    kind: r.get(1)?,
-                    task_id: r.get(2)?,
-                    state: r.get(3)?,
-                    code: r.get(4)?,
-                    detail: r.get(5)?,
-                    outbox: None,
-                },
-                r.get::<_, Option<i64>>(6)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|(mut row, n)| {
-            row.outbox = n.map(|n| outbox::row_state(db, n)).transpose()?.flatten();
-            Ok(row)
+    let rows = q.query_map([task_id], |r| {
+        Ok(Row {
+            kind: r.get(0)?,
+            state: r.get(1)?,
+            detail: r.get(2)?,
         })
-        .collect()
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 #[cfg(test)]

@@ -66,10 +66,8 @@ pub trait HostRig {
 
 /// The host's `runtime.toml`: `home`'s parent its folder, the profile
 /// `backend` (the fake Claude, its environment from `env_file`; its
-/// launches name `home`, `home_workspace`) and its route of the same name
-/// (any workspace) for `principals`.
-pub fn hosting_toml(home: &Path, env_file: &Path, principals: &[String]) -> String {
-    let principals = format!("{principals:?}");
+/// launches name `home`, `home_workspace`).
+pub fn hosting_toml(home: &Path, env_file: &Path) -> String {
     format!(
         r#"
 {folders}
@@ -80,11 +78,6 @@ label = "Backend"
 provider = "claude"
 env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
 env_file = {env_file:?}
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend"
-principals = {principals}
 "#,
         folders = super::folders_toml(home),
         env_file = env_file.to_str().unwrap()

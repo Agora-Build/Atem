@@ -220,8 +220,8 @@ impl Need {
             // `work_interrupt`.
             (
                 "session",
-                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_complete"
-                | "work_interrupt" | "work_resolve",
+                "work_enqueue" | "work_query" | "reply_query" | "work_cancel" | "work_interrupt"
+                | "work_resolve",
             ) => Need::Op(Op::Notify),
             ("session", "message_publish" | "message_query" | "attachment_put") => {
                 Need::Op(Op::Message)

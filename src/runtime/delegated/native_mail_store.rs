@@ -22,10 +22,7 @@
 //!   that misroutes): `wrong_kind`, under its `object_hash`.
 //! - **Opened** (`task`, `cancel`, `interrupt`): an inbox row waiting for
 //!   admission (§3.3), its plaintext, the body's `expires_at` and
-//!   `signed_at_head.seq`, and its claim. An opened `complete` (nobody
-//!   completes a task from the sender's side) is refused as a plaintext
-//!   that doesn't read, `plaintext_malformed`: its claim and a refusal row,
-//!   no inbox row.
+//!   `signed_at_head.seq`, and its claim.
 //! - **Refused after the copy proved its sender's** (§1.9): its claim and
 //!   a refusal row with the sender and id. When the refusal carries what a
 //!   closed record needs ([`NativeClosed`]: a task refused
@@ -64,7 +61,7 @@ use atem_client::KeyProvider;
 use atem_client::SignedObject;
 use atem_client::encoding::Hash32;
 use atem_client::host_mail::mailbox::MailboxEntry;
-use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED, PLAINTEXT_MALFORMED};
+use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED};
 use atem_client::host_mail::{
     NativeBody, NativeClosed, NativePlain, NativeVerdict, Recipient, object_hash,
     open_native_envelope, parse_native_object, parse_object,
@@ -362,22 +359,6 @@ impl NativeCx<'_> {
             (_, None) => anyhow::bail!("a native verdict about a body that doesn't read"),
         };
         let f = &body.fields;
-        // Nobody completes a task from the sender's side
-        // (designs/messages-and-tasks.md §8): a `complete` is a plaintext
-        // this host doesn't read, refused as one that doesn't parse. No
-        // inbox row, no early stop.
-        let verdict = match verdict {
-            NativeVerdict::Open {
-                plain: NativePlain::Complete { .. },
-                ..
-            } => NativeVerdict::RefusedAuthenticated {
-                object_id: f.id.clone(),
-                reason: PLAINTEXT_MALFORMED,
-                device_id: f.device_id.clone(),
-                closed: None,
-            },
-            other => other,
-        };
         let hash = object_hash(object);
         let sender = Sender {
             id: &f.device_id,
@@ -411,9 +392,6 @@ impl NativeCx<'_> {
                         NativePlain::Task { .. } => kind::TASK,
                         NativePlain::Cancel { .. } => kind::CANCEL,
                         NativePlain::Interrupt { .. } => kind::INTERRUPT,
-                        NativePlain::Complete { .. } => {
-                            anyhow::bail!("a complete is refused before any inbox row")
-                        }
                     };
                     inbox_row(
                         tx,
@@ -540,8 +518,6 @@ fn read_object(kind: &str, plain: &[u8]) -> Option<RowObject> {
         NativePlain::Task { .. } => kind == kind::TASK,
         NativePlain::Cancel { .. } => kind == kind::CANCEL,
         NativePlain::Interrupt { .. } => kind == kind::INTERRUPT,
-        // No row holds one: a `complete` is refused before any inbox row.
-        NativePlain::Complete { .. } => false,
     };
     agrees.then_some(RowObject::Plain(plain))
 }

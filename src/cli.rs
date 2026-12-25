@@ -52,7 +52,7 @@ pub enum Commands {
         #[command(subcommand)]
         agent_command: AgentCommands,
     },
-    /// Ask other agents on this runtime to work through approved routes
+    /// Send tasks to agents by address: <project>/<host>[/<repo>][/<session>]
     Message {
         #[command(subcommand)]
         command: MessageCommands,
@@ -241,10 +241,14 @@ pub enum AgentCommands {
 
 #[derive(Subcommand)]
 pub enum MessageCommands {
-    /// Send from the calling agent session
+    /// Send a task to the agent an address leads to, from the calling session or your terminal; prints its id
     Send {
+        /// Send a task
         #[arg(long, required = true)]
-        to: Vec<String>,
+        task: bool,
+        /// PROJECT[/HOST[/REPO[/SESSION]]], as `atem message directory` lists them
+        #[arg(long, value_name = "ADDRESS")]
+        to: String,
         #[arg(long)]
         memory: Vec<String>,
         #[arg(long)]
@@ -253,20 +257,20 @@ pub enum MessageCommands {
         expires: String,
         text: String,
     },
-    /// Show durable delivery and per-task execution state
-    Status { id: Option<String> },
+    /// Show an item's state and its answer (ID: its id, or the first 8 or more characters of it)
+    Status { id: String },
     /// Reply to a task sent to the calling agent, from any sender (bound to its turn; the turn's end completes the task with it)
     Reply {
-        #[arg(long)] task: Option<String>,
+        id: String,
         #[arg(long)] memory: Vec<String>,
         /// ID:ENTRY@VERSION
         #[arg(long)] vault: Vec<String>,
         text: String,
     },
-    /// Cancel a task before submission
-    Cancel { task_id: String },
-    /// Show local routes, labels and live agents, optionally filtered
-    Directory { selector: Option<String> },
+    /// Cancel an item before its agent starts on it
+    Cancel { id: String },
+    /// Show this host's projects with their hosts and repos, and the agents on this host
+    Directory,
 }
 
 #[derive(Subcommand)]
@@ -2778,6 +2782,26 @@ mod tests {
         }
         // The pairing was generation 1.
         assert_eq!(crate::pairing::load(&src).unwrap().host_trust_gen, 2);
+    }
+
+    #[test]
+    fn a_send_is_a_task_to_one_address() {
+        let send = |args: &[&str]| Cli::try_parse_from([&["atem", "message", "send"], args].concat());
+        let Ok(cli) = send(&["--task", "--to", "build/mac", "look"]) else { panic!("refused") };
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Message { command: MessageCommands::Send { task: true, to, text, .. } })
+                if to == "build/mac" && text == "look"
+        ));
+        for bad in [
+            &["--to", "build", "look"][..],
+            &["--task", "look"],
+            &["--task", "--to", "build", "--to", "web", "look"],
+        ] {
+            assert!(send(bad).is_err(), "{bad:?}");
+        }
+        let Err(help) = send(&["--help"]) else { panic!("help") };
+        assert!(help.to_string().contains("PROJECT[/HOST[/REPO[/SESSION]]]"), "{help}");
     }
 
     #[test]

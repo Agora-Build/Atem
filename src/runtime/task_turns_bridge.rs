@@ -186,8 +186,8 @@ impl HostBridge {
         let stored = store.work(task_id).and_then(|record| match record {
             Some(mut r)
                 if r.user_message_id.is_none()
-                    && r.task.target.session_id == sid
-                    && r.task.target.process_gen == process_gen =>
+                    && r.session_id() == sid
+                    && r.process_gen() == process_gen =>
             {
                 r.user_message_id = Some(message_id.to_string());
                 store.save_work(&r)
@@ -209,10 +209,8 @@ impl HostBridge {
         let Some(user_message_id) = r.user_message_id.as_deref() else {
             return;
         };
-        let sid = r.task.target.session_id.as_str();
-        let Some(session) =
-            session_of(cx, sid).filter(|s| s.process_gen == r.task.target.process_gen)
-        else {
+        let sid = r.session_id();
+        let Some(session) = session_of(cx, sid).filter(|s| s.process_gen == r.process_gen()) else {
             return;
         };
         if !session.chat.retains(user_message_id)

@@ -881,7 +881,6 @@ impl R9Host {
                 atem_client::session::host_work::LAUNCH_FEATURE.to_owned(),
                 atem_client::session::host_work::WORK_FEATURE.to_owned(),
                 atem_client::session::host_work::REPLY_FEATURE.to_owned(),
-                atem_client::session::messages::FEATURE.to_owned(),
                 atem_client::session::attachments::FEATURE.to_owned(),
                 // `host_launch`'s required `workspace`
                 // (designs/agent-workspaces.md §4): a client sends a launch
@@ -2486,12 +2485,9 @@ impl R9Host {
                         | "work_query"
                         | "reply_query"
                         | "work_cancel"
-                        | "work_complete"
                         | "work_interrupt"
                         | "work_resolve"
                         | "alert_list"
-                        | "message_publish"
-                        | "message_query"
                         | "attachment_put"
                         | "workspace_list"
                         | "workspace_browse"
@@ -2514,11 +2510,6 @@ impl R9Host {
                 } else {
                     use atem_client::session::host_work::Request;
                     match Request::decode(plain) {
-                        // Nobody completes a task from the sender's side
-                        // (designs/messages-and-tasks.md §8): `work_complete`
-                        // gets what a host-work request the core can't read
-                        // gets, nothing queued or recorded.
-                        Ok(Request::Complete { .. }) => refuse(self, code::INVALID_REQUEST, None),
                         Ok(request) => self.host_work_requests.push_back(HostWorkRequest {
                             attachment: att.to_owned(),
                             request,

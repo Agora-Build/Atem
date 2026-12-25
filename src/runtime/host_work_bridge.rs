@@ -2,12 +2,11 @@
 use super::*;
 use crate::runtime::delegated::authority::Caller;
 use crate::runtime::delegated::feeds::{FeedStore, Feeds, StandingsPublisher};
-use crate::runtime::delegated::start::StartView;
+use crate::runtime::delegated::start::{StartTask, StartView};
 use crate::runtime::delegated::{Admission, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
-    AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord, MessageFrame, Profile,
-    Store, WorkRecord, may_send_task,
+    Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord, Profile, Store, WorkRecord, may_send_task,
 };
 use crate::runtime::workspace_launch::ResolvedWorkspace;
 use crate::session_protocol::r9::HostWorkError;
@@ -104,6 +103,8 @@ mod delegated_requests;
 mod delegated_results_pass;
 #[path = "delegated/send_pass.rs"]
 mod delegated_send_pass;
+#[path = "delegated/target.rs"]
+mod delegated_target;
 #[path = "task_turns_bridge.rs"]
 mod task_turns_bridge;
 pub(super) use task_turns_bridge::TaskTurns;
@@ -264,32 +265,9 @@ struct PendingLaunch {
 struct WorkInputs {
     /// `local`'s control generation.
     control_gen: u64,
-    config: Config,
     host: HostTarget,
-    sessions: Vec<SessionInput>,
-}
-
-/// One session as `WorkInputs` sees it.
-#[derive(Clone, PartialEq)]
-struct SessionInput {
-    id: String,
-    process_gen: String,
-    live: bool,
-    cwd: PathBuf,
-    /// Its workspace and where that is (`session_in_route`).
-    workspace: Option<SessionWorkspace>,
-    provider: String,
-    /// Its launch project as recorded (`Some(None)`: none), once known.
-    project: Option<Option<String>>,
-    project_unread: bool,
-}
-
-/// A session's workspace as `WorkInputs` sees it: its id, and where it is
-/// as last read (`spots`).
-#[derive(Clone, PartialEq)]
-struct SessionWorkspace {
-    id: String,
-    spot: Option<workspace_bridge::Spot>,
+    /// Each live session with its process generation.
+    sessions: Vec<(SessionId, String)>,
 }
 
 /// What the host key pass last brought the key file to: the identity and
@@ -326,13 +304,6 @@ pub(super) struct State {
     /// said (once per reason), and when it is tried again
     /// ([`STORE_RETRY`]). None once it opened.
     store_retry: Option<(String, Instant)>,
-    /// Each session's workspace as recorded (by id): its root as
-    /// configured and its path under it, what routes match on
-    /// (`session_in_route`). A record moves (its root re-spelled, a created
-    /// workspace moved and found again by its content): its spot is taken
-    /// again from the row each lookup returns (`refresh_spot`), and all are
-    /// read again when the configured roots change.
-    spots: HashMap<String, workspace_bridge::Spot>,
     /// What the directories launches and lists name contain (their
     /// project, the clones on their way down, their Git work), read off the
     /// pass (ruling R7).
@@ -559,7 +530,6 @@ impl State {
             workspaces: None,
             workspaces_error: None,
             store_retry: None,
-            spots: HashMap::new(),
             facts: std::sync::Mutex::new(crate::runtime::workspace_launch::DirFactsCache::new(
                 budget.clone(),
             )),
@@ -646,36 +616,6 @@ impl Drop for State {
 }
 
 impl HostBridge {
-    /// Local input uses the same durable receiver as an authenticated remote
-    /// message, with an attachment that never crosses a transport link.
-    #[cfg(test)]
-    fn local_publish(
-        &mut self,
-        message: &atem_client::session::messages::Message,
-        cx: &mut Cx,
-    ) -> Result<atem_client::session::messages::MessageReceipt, &'static str> {
-        if !self.local_healthy() || !message.valid_local() {
-            return Err("forbidden");
-        }
-        let host = self.work_host();
-        if !self.work_store_ready(&host) {
-            return Err("busy");
-        }
-        let request = hw::Request::Publish {
-            v: 1,
-            id: uuid::Uuid::new_v4().to_string(),
-            host,
-            message: message.clone(),
-        };
-        match self
-            .message_request(&request, &Sender::Local, cx)
-            .map_err(|e| e.code)?
-        {
-            ResultBody::Message { message } => Ok(message),
-            _ => Err("invalid_request"),
-        }
-    }
-
     /// Hosting is on whenever the host has a pinned device list: no
     /// setting turns it off. A receipt database fault stops it until a
     /// restart (`work_fail`); a store that couldn't be opened holds it
@@ -899,11 +839,6 @@ impl HostBridge {
             Some((config.folders.clone(), loaded.roots));
         // What the start check reads, as it loaded (Decision 16).
         self.start_view().config = config.clone();
-        // The sessions' spots are read again under other folders (a record
-        // follows a re-spelled folder when it is checked again).
-        if self.work.config.folders != config.folders {
-            self.work.spots.clear();
-        }
         self.work.config = config;
         // On a host with a pinned list (hosting on) the store opens, made
         // if need be; one that exists opens without a pinned list too, so a
@@ -1155,8 +1090,8 @@ impl HostBridge {
     /// A new task of `a`, admitted as `admission`, before its checks:
     /// queued, a fresh `receipt_id`, its project its session's workspace's
     /// (fixed at launch; `""`: none, or not read yet, and then the task
-    /// isn't admitted). `work_enqueue`'s, a native's mailbox task's, and a
-    /// rollback task's (`work_interrupt` with `rollback`).
+    /// isn't admitted). `work_enqueue`'s, a native's mailbox task's, a
+    /// rollback task's (`work_interrupt` with `rollback`) and a delivery's.
     fn new_work_record(
         &self,
         a: &Sender,
@@ -1164,34 +1099,18 @@ impl HostBridge {
         digest: String,
         task: &hw::WorkTask,
     ) -> WorkRecord {
-        WorkRecord {
-            delegated: admission,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            attachment_owner: attachment_owner(a),
-            principal: a.name(),
-            message: None,
-            route: None,
-            project: self.session_task_project(&task.target.session_id),
-            named: self
-                .repos
-                .named_of(&task.target.session_id)
-                .map(str::to_string),
+        let mut record = WorkRecord::new(
+            admission,
+            a.owner(),
+            None,
+            task.clone(),
             digest,
-            task: task.clone(),
-            status: WorkStatus {
-                task_id: task.task_id.clone(),
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state: WorkState::Queued,
-                detail: "waiting for a ready agent".into(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
+            "waiting for a ready agent",
+        );
+        if let Some(agent) = record.agent.clone() {
+            self.record_agent(&mut record, agent);
         }
+        record
     }
 
     /// The checks a new task of `a` faces before it is stored, as
@@ -1295,68 +1214,39 @@ impl HostBridge {
                 })
     }
 
-    /// Whether `a` may send `record`'s new task to its session: the session
-    /// on this host at the task's process generation, its launch record read
-    /// (so the task records its project), and `a`'s right to send it a task
-    /// ([`may_send_task`]). A message's or a local task's needs its route's
-    /// consent in place of the last, the session one the route targets, in
-    /// `a`'s scope.
+    /// Whether `a` may send `record`'s new task to its target: a session on
+    /// this host at the target's process generation, its launch record read
+    /// (so the task records its project), or an address on this host; and
+    /// `a`'s right to send it there ([`HostBridge::task_in_scope`]).
     fn work_allowed(
         &self,
         record: &WorkRecord,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        let target = &record.task.target;
-        let (host, sid) = (target.atem_device_id.as_str(), target.session_id.as_str());
-        let Some(session) = SessionId::parse(sid)
-            .and_then(|id| sessions.get(&id))
-            .filter(|s| s.process_gen == target.process_gen && self.work_host().contains(target))
-        else {
-            return false;
-        };
-        let Some(accepted) = &record.route else {
-            let project = self.project_of(sid);
-            return self.repos.repo_of(sid).is_some()
-                && a.remote()
-                    .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()));
-        };
-        let config = &self.work.config;
-        config.route(&accepted.route_id).is_some_and(|route| {
-            route_admits(route, a)
-                && config
-                    .profile(&route.profile_id)
-                    .is_some_and(|profile| self.session_matches(session, route, profile))
-        }) && self.authority_session(a, host, sid)
+        let there = record.agent.as_ref().is_none_or(|agent| {
+            SessionId::parse(&agent.session_id)
+                .and_then(|id| sessions.get(&id))
+                .is_some_and(|s| s.process_gen == agent.process_gen)
+                && self.repos.repo_of(&agent.session_id).is_some()
+        });
+        there && self.task_in_scope(record, a)
     }
 
-    /// Whether `session` is one `route` (of `profile`) targets
-    /// (designs/agent-workspaces.md §6): the profile's provider, in a workspace
-    /// the route covers (under a configured root and, with its `paths`, under
-    /// one of them; `session_in_route`), its repo key known from its record
-    /// (host-work-v1 §4, "Enqueue"): a key, or none when its workspace's
-    /// couldn't be read (ruling R10). A session with none matches as any other
-    /// (Atem's reading, for Astation): it is in no `projects` scope, so a
-    /// scoped caller's own scope check never takes it (`authority_session`).
-    /// The matching shared by a message's agent recipients and their later
-    /// checks, local collaboration's candidates, directory and origins, and
-    /// host senders' admission (`host_target_ok`). The dispatch keeps its own
-    /// (`delegated_session_blocker`: the task's recorded project, a profile
-    /// that may be gone).
-    fn session_matches(
-        &self,
-        session: &BrokerSession,
-        route: &crate::runtime::host_work::Route,
-        profile: &Profile,
-    ) -> bool {
-        session.provider == profile.provider
-            && self.repos.repo_of(session.id.as_str()).is_some()
-            && self.session_in_route(session, route)
+    /// Whether `a` may send `record`'s new task where it goes: this host, and
+    /// what its scope covers ([`may_send_task`] of [`StartTask::reaches`]).
+    fn task_in_scope(&self, record: &WorkRecord, a: &Sender) -> bool {
+        let host = self.work_host();
+        let task = StartTask::of(record);
+        let (session, project) = task.reaches(&self.projects());
+        record.task.target.host() == &host
+            && a.remote().is_some_and(|a| {
+                may_send_task(a, &host.atem_device_id, session, project.as_deref())
+            })
     }
 
     /// The launch project a task to `sid` is recorded with: its session's
-    /// (`""` when it has none, ruling R10, or isn't known: such a session
-    /// matches no route yet).
+    /// (`""` when it has none, ruling R10, or isn't known).
     fn session_task_project(&self, sid: &str) -> String {
         self.repos.key_of(sid).unwrap_or_default().to_string()
     }
@@ -1374,26 +1264,6 @@ impl HostBridge {
     /// `host_id`: the host, the session and the project it belongs to.
     fn authority_session(&self, a: &Sender, host_id: &str, session_id: &str) -> bool {
         a.in_scope(host_id, session_id, self.project_of(session_id).as_deref())
-    }
-
-    /// Whether `route` (of `profile`) has a live session among `sessions`
-    /// that `a` may reach through it: the route's consent admits `a`
-    /// ([`route_admits`]) and matches the session, and `a`'s scope covers it.
-    fn route_reaches_a_session(
-        &self,
-        a: &Sender,
-        host_id: &str,
-        route: &crate::runtime::host_work::Route,
-        profile: &Profile,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> bool {
-        route_admits(route, a)
-            && sessions.values().any(|s| {
-                let sid = s.id.as_str();
-                s.is_live()
-                    && self.authority_session(a, host_id, sid)
-                    && self.session_matches(s, route, profile)
-            })
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -1695,34 +1565,16 @@ impl HostBridge {
         }
     }
 
-    /// The inputs of the checks of return grants (`WorkInputs`): `local`'s
-    /// control generation, the configuration that loaded, the host identity
-    /// and the sessions (process generation, liveness, directory, workspace,
-    /// provider, launch project). Its cost doesn't depend on how many grants
-    /// there are.
+    /// The inputs of the checks of return grants (`WorkInputs`). Its cost
+    /// doesn't depend on how many grants there are.
     fn work_inputs(&self, sessions: &BTreeMap<SessionId, BrokerSession>) -> WorkInputs {
         WorkInputs {
             control_gen: self.host.control_gen("local"),
-            config: self.work.config.clone(),
             host: self.work_host(),
             sessions: sessions
                 .values()
-                .map(|s| {
-                    let sid = s.id.as_str();
-                    SessionInput {
-                        id: sid.to_string(),
-                        process_gen: s.process_gen.clone(),
-                        live: s.is_live(),
-                        cwd: s.cwd.clone(),
-                        workspace: s.workspace_id.clone().map(|id| SessionWorkspace {
-                            spot: self.work.spots.get(&id).cloned(),
-                            id,
-                        }),
-                        provider: s.provider.clone(),
-                        project: self.repos.repo_of(sid).map(|key| key.map(str::to_string)),
-                        project_unread: self.project_unread.contains_key(sid),
-                    }
-                })
+                .filter(|s| s.is_live())
+                .map(|s| (s.id.clone(), s.process_gen.clone()))
                 .collect(),
         }
     }
@@ -1903,15 +1755,12 @@ impl HostBridge {
                 .decode(data)
                 .map_err(|_| "invalid_request")?;
             let upload = self.work.store.as_ref().ok_or("busy")?.put_attachment(
-                &attachment_owner(&a),
+                &a.owner(),
                 attachment,
                 *offset,
                 &bytes,
             )?;
             return Ok(ResultBody::Attachment { upload });
-        }
-        if matches!(req, Request::Publish { .. } | Request::MessageQuery { .. }) {
-            return self.message_request(req, &a, cx);
         }
         let store = self.work.store.as_ref().ok_or("busy")?;
         match req {
@@ -2065,16 +1914,11 @@ impl HostBridge {
             Request::WorkQuery { task_id, .. }
             | Request::ReplyQuery { task_id, .. }
             | Request::Cancel { task_id, .. } => {
-                // A UUID v5 names a host sender's selector task, the
-                // owner's alone (its status and, a read, its reply), or is
-                // a missing task (§11.2, §11.5).
-                self.selector_task_named(&a, task_id)?;
                 let mut r = store
                     .work(task_id)
                     .map_err(crate::runtime::store_busy::store_busy("work"))?
                     .ok_or("forbidden")?;
-                // Its sender with current authority, no route hiding it
-                // (design I.4.5); the owner (Decision 15) only reads it.
+                // Its sender with current authority (design I.4.5); the owner (Decision 15) only reads it.
                 let caller = self
                     .delegated_caller(&a, &r)
                     .map_err(|refused| refused.code())?;
@@ -2114,12 +1958,6 @@ impl HostBridge {
                     _ => Ok(ResultBody::Work { work: r.status }),
                 }
             }
-            // Nobody completes a task from the sender's side
-            // (designs/messages-and-tasks.md §8). The channel answers
-            // `work_complete` as a request the core can't read
-            // (`invalid_request`) and queues nothing; one that got here
-            // anyway gets the same, nothing recorded.
-            Request::Complete { .. } => Err("invalid_request".into()),
             // `host.alerts`' op (design I.4.6, §11.3): the unresolved
             // alerts, for native members holding `control`.
             // The welcome never lists `host.alerts`: the channel refused it.
@@ -2171,301 +2009,8 @@ impl HostBridge {
                 code,
                 ..
             } => self.launch_sign_in(&a, request_id, *action, *kind, code.as_ref()),
-            Request::Publish { .. }
-            | Request::MessageQuery { .. }
-            | Request::AttachmentPut { .. } => unreachable!(),
+            Request::AttachmentPut { .. } => unreachable!(),
         }
-    }
-
-    /// Whether `a` may reach `recipient` (host-work-v1 §5, "Publish"),
-    /// among `sessions`:
-    ///
-    /// - a host notice: an unscoped sender, or one scoped to hosts only that
-    ///   lists the recipient's host;
-    /// - a project notice: the route at that revision, and a sender with no
-    ///   `sessions` restriction whose `hosts` cover the recipient's host; one
-    ///   scoped to `projects` only when that route reaches a live session of
-    ///   its projects (ruling R8: a profile names no project, its workspaces
-    ///   do; Atem's reading, for
-    ///   Astation);
-    /// - an agent: the route at that revision, and the target session in
-    ///   scope by the project it belongs to (as `work_enqueue` compares
-    ///   it).
-    fn message_scope(
-        &self,
-        recipient: &atem_client::session::messages::Recipient,
-        a: &Sender,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> bool {
-        use atem_client::session::messages::Destination;
-        let host_id = recipient.host.atem_device_id.as_str();
-        match &recipient.destination {
-            // A channel Message with a `select` recipient doesn't decode
-            // (`Message::valid`, host-work-v1 §11.5: `select` is the `local`
-            // sender's and a host sender's); this arm stays as the last line.
-            Destination::Select { .. } => false,
-            Destination::Host => a
-                .remote()
-                .and_then(|a| a.scope.as_ref())
-                .is_none_or(|scope| {
-                    scope.projects.is_none()
-                        && scope.sessions.is_none()
-                        && scope
-                            .hosts
-                            .as_ref()
-                            .is_none_or(|hosts| hosts.iter().any(|h| h == host_id))
-                }),
-            Destination::Project {
-                route_id,
-                route_revision,
-            }
-            | Destination::Agent {
-                route_id,
-                route_revision,
-                ..
-            } => {
-                let Some(route) = self
-                    .work
-                    .config
-                    .route(route_id)
-                    .filter(|route| route.revision == *route_revision)
-                else {
-                    return false;
-                };
-                let Some(profile) = self.work.config.profile(&route.profile_id) else {
-                    return false;
-                };
-                match &recipient.destination {
-                    Destination::Agent { target, .. } => {
-                        self.authority_session(a, host_id, &target.session_id)
-                    }
-                    _ if a
-                        .remote()
-                        .and_then(|a| a.scope.as_ref())
-                        .is_some_and(|s| s.sessions.is_some()) =>
-                    {
-                        false
-                    }
-                    _ if projects_scoped(a) => {
-                        self.route_reaches_a_session(a, host_id, route, profile, sessions)
-                    }
-                    // The host alone (no `projects` to compare).
-                    _ => a.in_scope(host_id, "", None),
-                }
-            }
-        }
-    }
-
-    fn message_request(
-        &mut self,
-        req: &hw::Request,
-        a: &Sender,
-        cx: &Cx,
-    ) -> Result<ResultBody, HostWorkError> {
-        use crate::runtime::host_work::MessageRecord;
-        use atem_client::session::messages::{
-            Delivery, Destination, MessageReceipt, RecipientReceipt,
-        };
-        if !a.allows(Need::Op(Op::Message)) || a.is_browser() {
-            return Err("forbidden".into());
-        }
-        let store = self.work.store.as_ref().ok_or("busy")?;
-        let message_id = match req {
-            hw::Request::Publish { message, .. } => {
-                // The sending session and the reply link are local-only. A
-                // remote envelope with one doesn't decode (`Message::valid`);
-                // this check stays as the last line.
-                if message.kind != atem_client::session::messages::MessageKind::Request
-                    || a.remote().is_some()
-                        && (message.from_session.is_some() || message.reply_to.is_some())
-                {
-                    return Err("unsupported_version".into());
-                }
-                if message.sender != a.name() {
-                    return Err("forbidden".into());
-                }
-                &message.message_id
-            }
-            hw::Request::MessageQuery { message_id, .. } => message_id,
-            _ => return Err("invalid_request".into()),
-        };
-        if let Some(old) = store
-            .message(message_id)
-            .map_err(crate::runtime::store_busy::store_busy("message"))?
-        {
-            // The tasks its agent recipients became: their caller rule
-            // decides (design I.4.5, Decision 15), a route change hiding
-            // nothing, and the owner reads it but never publishes it again.
-            // A message of notices only is its sender's.
-            let tasks: Vec<WorkRecord> = old
-                .receipt
-                .recipients
-                .iter()
-                .filter(|p| matches!(p.delivery, Delivery::Work { .. }))
-                .map(|p| {
-                    store
-                        .work(&p.recipient_id)
-                        .map_err(crate::runtime::store_busy::store_busy("work"))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .flatten()
-                .collect();
-            if tasks.is_empty() {
-                if old.message.sender != a.name() || old.sender_key != a.key_json() {
-                    return Err("forbidden".into());
-                }
-            } else {
-                match self.delegated_message_caller(a, &tasks) {
-                    Ok(Caller::Owner) if matches!(req, hw::Request::Publish { .. }) => {
-                        return Err("forbidden".into());
-                    }
-                    Ok(_) => {}
-                    Err(refused) => return Err(refused.code().into()),
-                }
-            }
-            // By the digest recorded at acceptance, which stays when the
-            // message's text is dropped (`Store::drop_payloads`).
-            if let hw::Request::Publish { message, .. } = req
-                && old.receipt.digest != message.digest()
-            {
-                return Err("request_id_reused".into());
-            }
-            // With no task, the notices it stored are still in its sender's
-            // scope.
-            let stored = |id: &str| {
-                old.receipt.recipients.iter().any(|p| {
-                    p.recipient_id == id && !matches!(p.delivery, Delivery::Refused { .. })
-                })
-            };
-            if tasks.is_empty()
-                && old.message.recipients.iter().any(|r| {
-                    &r.host == req.host()
-                        && stored(&r.recipient_id)
-                        && !self.message_scope(r, a, cx.sessions)
-                })
-            {
-                return Err("forbidden".into());
-            }
-            let store = self.work.store.as_ref().ok_or("busy")?;
-            return Ok(ResultBody::Message {
-                message: store
-                    .message_receipt(&old)
-                    .map_err(crate::runtime::store_busy::store_busy("message receipt"))?,
-            });
-        }
-        let hw::Request::Publish { message, .. } = req else {
-            return Err("forbidden".into());
-        };
-        let now = host_now().wall_ms;
-        if message.created_at > now.saturating_add(60_000) || message.expires_at <= now {
-            return Err("invalid_request".into());
-        }
-        let digest = message.digest();
-        let mut tasks = Vec::new();
-        let mut recipients = Vec::new();
-        for r in message.recipients.iter().filter(|r| &r.host == req.host()) {
-            let delivery = if !self.message_scope(r, a, cx.sessions) {
-                Delivery::Refused {
-                    code: "forbidden".into(),
-                }
-            } else if let Destination::Agent {
-                route_id,
-                route_revision,
-                ..
-            } = &r.destination
-            {
-                let route = self.work.config.route(route_id).ok_or("forbidden")?;
-                let profile = self
-                    .work
-                    .config
-                    .profile(&route.profile_id)
-                    .ok_or("forbidden")?;
-                let task = message.task(r).ok_or("invalid_request")?;
-                let record = WorkRecord {
-                    delegated: self.admission(a)?,
-                    deadline_passed: false,
-                    cancel_id: None,
-                    list_stop: None,
-                    rollback_of: None,
-                    attachment_owner: attachment_owner(a),
-                    principal: a.name(),
-                    message: Some(MessageFrame {
-                        message_id: message.message_id.clone(),
-                        mark: message.mark.clone(),
-                    }),
-                    route: Some(AcceptedRoute {
-                        route_id: route_id.clone(),
-                        route_revision: *route_revision,
-                        profile_id: profile.id.clone(),
-                        profile_revision: profile.revision,
-                    }),
-                    // Its session's workspace's project (`""`: none, or
-                    // unknown and the session matches no route yet).
-                    project: self.session_task_project(&task.target.session_id),
-                    named: self
-                        .repos
-                        .named_of(&task.target.session_id)
-                        .map(str::to_string),
-                    digest: hw::digest(
-                        &serde_json::to_vec(&(&digest, &r.recipient_id))
-                            .map_err(|_| "invalid_request")?,
-                    ),
-                    task,
-                    status: WorkStatus {
-                        task_id: r.recipient_id.clone(),
-                        receipt_id: uuid::Uuid::new_v4().to_string(),
-                        state: WorkState::Queued,
-                        detail: "waiting for a ready agent".into(),
-                        result: None,
-                        resolved: None,
-                    },
-                    turn_id: None,
-                    user_message_id: None,
-                };
-                if self.work_allowed(&record, a, cx.sessions) {
-                    let delivery = Delivery::Work {
-                        work: (&record.status).into(),
-                    };
-                    tasks.push(record);
-                    delivery
-                } else {
-                    Delivery::Refused {
-                        code: "forbidden".into(),
-                    }
-                }
-            } else {
-                Delivery::Stored {}
-            };
-            recipients.push(RecipientReceipt {
-                recipient_id: r.recipient_id.clone(),
-                delivery,
-            });
-        }
-        // Too many unresolved outcomes (design I.4.6): a message that would
-        // make a new task is refused whole, nothing recorded; one with none
-        // (notices only) never is.
-        if !tasks.is_empty() {
-            self.unresolved_capacity(a)?;
-        }
-        let record = MessageRecord {
-            sender_key: a.key_json(),
-            message: message.clone(),
-            receipt: MessageReceipt {
-                message_id: message.message_id.clone(),
-                digest,
-                sender: a.name(),
-                recipients,
-            },
-        };
-        store
-            .accept_message(&record, &tasks)
-            .map_err(crate::runtime::store_busy::store_busy(
-                "store accept message",
-            ))?;
-        Ok(ResultBody::Message {
-            message: record.receipt,
-        })
     }
 
     /// About once a minute, after a scheduling pass: the payloads of
@@ -2494,7 +2039,7 @@ impl HostBridge {
             eprintln!(
                 "atem runtime: host work: dropped the payloads of {}, {}, {} (records kept)",
                 count(dropped.tasks, "task"),
-                count(dropped.messages, "message"),
+                count(dropped.sends, "send"),
                 count(dropped.uploads, "upload")
             );
         }
@@ -2544,7 +2089,8 @@ impl HostBridge {
         let mut occupied = HashSet::new();
         for session in tasks
             .iter()
-            .map(|r| r.task.target.session_id.as_str())
+            .map(WorkRecord::session_id)
+            .filter(|sid| !sid.is_empty())
             .collect::<HashSet<_>>()
         {
             if self
@@ -2569,8 +2115,7 @@ impl HostBridge {
 
     /// `r`'s prompt, rendered now from the records with a tag drawn for this
     /// attempt (delegated host-work design III.2): Atem's lines name the
-    /// sender, route and message (a local task's and a delivered reply's
-    /// come from the outbox and the reply); the stored prompt is only the
+    /// sender (a delivered reply's its task); the stored prompt is only the
     /// sender's text or reply. `Err(detail)` when it can't be (the task
     /// fails with it): checked at enqueue with the longest lines any frame
     /// gets, a record an earlier build accepted is checked here.
@@ -2579,7 +2124,7 @@ impl HostBridge {
         r: &WorkRecord,
         paths: &[PathBuf],
     ) -> anyhow::Result<Result<(String, framing::Tag), String>> {
-        let frame = self.collab_frame(r)?;
+        let delivered = self.collab_delivered(r)?;
         // A rollback task (`work_interrupt` with `rollback`): the task it
         // undoes, and that task's prompt as the host keeps it now (`""` once
         // its payload was dropped, or its record can't be read).
@@ -2618,7 +2163,6 @@ impl HostBridge {
                     workflow_id: &r.task.workflow_id,
                     sender: &r.principal,
                     session: None,
-                    message: None,
                 },
                 of,
                 &request,
@@ -2628,12 +2172,12 @@ impl HostBridge {
             (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
-                    .attachments
-                    .iter()
+                    .screenshots()
+                    .into_iter()
                     .zip(paths)
                     .map(|(attachment, path)| framing::Screenshot { attachment, path })
                     .collect();
-                crate::runtime::collab::task_prompt(r, frame.as_ref(), &screenshots)
+                crate::runtime::collab::task_prompt(r, delivered.as_ref(), &screenshots)
                     .prompt()
                     .and_then(|p| p.render(&tag))
                     .map_err(|e| format!("the prompt could not be rendered: {e}"))
@@ -2641,7 +2185,7 @@ impl HostBridge {
         };
         Ok(prompt.and_then(|prompt| {
             if prompt.len() > wire::MAX_PROMPT_BYTES {
-                Err(if r.task.attachments.is_empty() {
+                Err(if r.task.screenshots().is_empty() {
                     "the prompt is over 32 KiB once framed".into()
                 } else {
                     "attachment paths exceed the prompt bounds".into()
@@ -2812,8 +2356,8 @@ impl HostBridge {
     }
 
     /// The reply a result delivery carries, as its result, when `r` is one
-    /// (a local reply's, `collab::Frame::Result`, or another host's,
-    /// `Frame::HostResult`): only `local`'s tasks are.
+    /// (a local reply's, `collab::Delivered::Result`, or another host's,
+    /// `Delivered::HostResult`): only `local`'s tasks are.
     fn delivered_result(&self, r: &WorkRecord) -> anyhow::Result<Option<hw::ContextSnapshot>> {
         use crate::runtime::delegated::results_back;
         if r.principal != "local" {
@@ -2880,9 +2424,9 @@ impl HostBridge {
             _ => {}
         }
         let session = sessions.map(|sessions| {
-            SessionId::parse(&r.task.target.session_id)
+            SessionId::parse(r.session_id())
                 .and_then(|sid| sessions.get(&sid))
-                .filter(|s| s.process_gen == r.task.target.process_gen)
+                .filter(|s| s.process_gen == r.process_gen())
         });
         // Its deadline bounds the wait (on `D`): past it, a history still
         // settling isn't read, and the answer couldn't be (a worker that never
@@ -2926,8 +2470,8 @@ impl HostBridge {
             Answer::Text { text, cut } => {
                 let binding = Binding {
                     task_id: r.task.task_id.clone(),
-                    session_id: r.task.target.session_id.clone(),
-                    process_gen: r.task.target.process_gen.clone(),
+                    session_id: r.session_id().to_owned(),
+                    process_gen: r.process_gen().to_owned(),
                     turn_id: turn_id.unwrap_or_default(),
                 };
                 let row = ResultRow::new(Reply::answer(binding, text), host_now().wall_ms);
@@ -3029,10 +2573,6 @@ fn turn_interrupted(receipt: &wire::Receipt) -> bool {
         && receipt.detail.as_deref() == Some("interrupted")
 }
 
-fn attachment_owner(a: &Sender) -> String {
-    a.owner()
-}
-
 /// Whether `a` is a remote sender scoped to `projects`.
 fn projects_scoped(a: &Sender) -> bool {
     a.remote()
@@ -3052,17 +2592,6 @@ fn dispatch_rank(r: &WorkRecord) -> u8 {
         WorkState::Queued | WorkState::Blocked if r.rollback_of.is_some() => 1,
         _ => 2,
     }
-}
-
-/// Whether `route`'s consent admits `a` now, for a message's agent
-/// recipient (host-work-v1 §5) or a local task: the route's `principals`
-/// name it (a route that lists none has the paired Astation's
-/// `member:<id>`, filled in when `runtime.toml` loads), and it holds
-/// `notify` and `prompt`.
-fn route_admits(route: &crate::runtime::host_work::Route, a: &Sender) -> bool {
-    route.principals.contains(&a.name())
-        && a.allows(Need::Op(Op::Notify))
-        && a.allows(Need::Op(Op::Prompt))
 }
 
 #[cfg(test)]
@@ -3133,8 +2662,8 @@ mod local_tests {
         use super::*;
         include!("agent_auth_bridge_tests.rs");
     }
-    /// Launches into workspaces, routes by workspace, listing, browsing and
-    /// deleting workspaces, and their expiry, beside the rig.
+    /// Launches into workspaces, listing, browsing and deleting workspaces,
+    /// and their expiry, beside the rig.
     mod workspace_tests {
         use super::*;
         include!("workspace_bridge_tests.rs");
@@ -3143,9 +2672,11 @@ mod local_tests {
     }
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};
+    use crate::runtime::collab::results::{self, Origin, ReturnGrant};
     use crate::runtime::protocol::LaunchEnv;
     use crate::session_protocol::membership::r9log::{TestLog, secret};
-    use atem_client::session::messages::{Delivery, Destination, Message, Recipient};
+    use atem_client::session::items::{Aim, Target};
+    use hw::WorkTask;
 
     struct LocalRig {
         /// The start view's device list while `list_fails` holds it.
@@ -3207,11 +2738,41 @@ mod local_tests {
         for device in ["dev-phone", "other", "tablet"] {
             log.add_native(device, &["control", "view"]);
         }
+        let document = project_document();
+        log.set_project_repos(PROJECT, &["host"], true, Some(document.repos_hash()));
         let expires_at = host_now().wall_ms + 24 * 3_600_000;
         for service in RIG_SERVICES {
             log.add_service(service, &["host"], None, &["launch", "view"], expires_at);
         }
         log
+    }
+
+    /// The project on [`rig_log`], of one repo; the rig's sessions belong to
+    /// none until `joins` puts them in it.
+    const PROJECT: &str = "build";
+    const PROJECT_REPO: &str = "github.com/agora-build/build";
+
+    /// The project's document, the same at every call: each one built has a
+    /// salt of its own.
+    fn project_document() -> atem_client::project_repos::ReposDocument {
+        static DOCUMENT: std::sync::LazyLock<atem_client::project_repos::ReposDocument> =
+            std::sync::LazyLock::new(|| {
+                let id = crate::session_protocol::membership::r9log::project_id(PROJECT);
+                atem_client::project_repos::ReposDocument::build(&id, &[PROJECT_REPO]).unwrap()
+            });
+        DOCUMENT.clone()
+    }
+
+    /// `document` kept under the rig's `root` as one its host accepted.
+    fn keep_document(root: &Path, document: &atem_client::project_repos::ReposDocument) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root
+            .join("runtime")
+            .join(crate::runtime::project_documents::DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(document.repos_hash().to_hex());
+        std::fs::write(&path, document.bytes()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     /// The services on [`rig_log`]: a launch of theirs keeps to its channel.
@@ -3373,6 +2934,7 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
+            keep_document(root, &project_document());
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
@@ -3384,11 +2946,6 @@ id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-[[routes]]
-id = "r"
-revision = 1
-profile_id = "p"
-principals = ["local"]
 "#,
                 head = rig_toml_head(root)
             ));
@@ -3480,64 +3037,92 @@ principals = ["local"]
                 if predicate(self) {
                     break;
                 }
-                assert!(Instant::now() < deadline, "local work did not progress");
+                assert!(
+                    Instant::now() < deadline,
+                    "local work did not progress: {:?}",
+                    self.open_statuses()
+                );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         }
 
-        fn message(&self) -> Message {
+        /// Each open task's state and detail.
+        fn open_statuses(&self) -> Vec<(WorkState, String)> {
+            let open = self.bridge.work.store.as_ref().unwrap().open_tasks();
+            open.unwrap()
+                .into_iter()
+                .map(|r| (r.status.state, r.status.detail))
+                .collect()
+        }
+
+        /// Session `sid`, once its launch record is read, as one in a
+        /// checkout of [`PROJECT`]'s repo.
+        async fn joins(&mut self, sid: &SessionId) {
+            let id = sid.as_str();
+            self.until(|r| {
+                r.bridge.per.contains_key(id) && !r.bridge.project_unread.contains_key(id)
+            })
+            .await;
+            let repo = Some(PROJECT_REPO.to_string());
+            self.bridge.repos.session(id, repo, None);
+        }
+
+        /// The rig's session as a task's target names it directly.
+        fn target(&self) -> Target {
+            session_at(&self.agent())
+        }
+
+        /// The rig's session, as a task of its records what it runs on.
+        fn agent(&self) -> wire::Target {
             let host = self.bridge.work_host();
-            Message {
-                message_id: uuid::Uuid::new_v4().to_string(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                sender: "local".into(),
-                kind: Default::default(),
-                reply_to: None,
-                from_session: Some(SessionId::new().to_string()),
-                created_at: host_now().wall_ms,
-                expires_at: host_now().wall_ms + 60_000,
-                text: "COLLAB_TEST_PROMPT".into(),
-                context: vec![],
-                mark: None,
-                recipients: vec![Recipient {
-                    recipient_id: uuid::Uuid::new_v4().to_string(),
-                    host: host.clone(),
-                    destination: Destination::Agent {
-                        route_id: "r".into(),
-                        route_revision: 1,
-                        target: wire::Target {
-                            account_id: host.account_id,
-                            atem_device_id: host.atem_device_id,
-                            host_trust_gen: host.host_trust_gen,
-                            session_id: self.sid.to_string(),
-                            process_gen: self.sessions[&self.sid].process_gen.clone(),
-                        },
-                    },
-                }],
+            wire::Target {
+                account_id: host.account_id,
+                atem_device_id: host.atem_device_id,
+                host_trust_gen: host.host_trust_gen,
+                session_id: self.sid.to_string(),
+                process_gen: self.sessions[&self.sid].process_gen.clone(),
             }
         }
 
-        fn publish(&mut self, message: &Message) -> atem_client::session::messages::MessageReceipt {
-            self.bridge
-                .local_publish(
-                    message,
-                    &mut Cx {
-                        client: &self.app.astation_client,
-                        sessions: &mut self.sessions,
-                    },
-                )
-                .unwrap()
+        /// A task for the rig's session.
+        fn task(&self) -> WorkTask {
+            WorkTask {
+                task_id: uuid::Uuid::new_v4().to_string(),
+                workflow_id: uuid::Uuid::new_v4().to_string(),
+                target: self.target(),
+                expires_at: host_now().wall_ms + 60_000,
+                prompt: "COLLAB_TEST_PROMPT".into(),
+                context: vec![],
+                attachments: vec![],
+                mark: None,
+            }
         }
 
-        fn work(&self, m: &Message) -> WorkRecord {
-            self.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .work(&m.recipients[0].recipient_id)
-                .unwrap()
-                .unwrap()
+        /// `task` as `local`'s, queued, from a session that isn't there.
+        fn record(&self, task: &WorkTask) -> WorkRecord {
+            let mut record = WorkRecord::new(
+                Admission::for_local(0),
+                Sender::Local.owner(),
+                Some(SessionId::new().to_string()),
+                task.clone(),
+                hw::digest(task.task_id.as_bytes()),
+                "waiting for a ready agent",
+            );
+            if let Some(agent) = record.agent.clone() {
+                self.bridge.record_agent(&mut record, agent);
+            }
+            record
+        }
+
+        /// `task` queued as a task of this host's own (`collab_accept`).
+        fn enqueue(&self, task: &WorkTask) {
+            let record = self.record(task);
+            let store = self.bridge.work.store.as_ref().unwrap();
+            assert!(store.enqueue(&record).unwrap());
+        }
+
+        fn work(&self, task: &WorkTask) -> WorkRecord {
+            stored_record(self, &task.task_id)
         }
     }
 
@@ -3547,6 +3132,11 @@ principals = ["local"]
                 let _ = s.stop();
             }
         }
+    }
+
+    /// `agent` as a task's target names it.
+    fn session_at(agent: &wire::Target) -> Target {
+        crate::runtime::host_work::session_target(agent).unwrap()
     }
 
     /// The account's signed encryption mode is `on` in the profile at
@@ -3623,11 +3213,8 @@ principals = ["local"]
     fn a_local_task_dispatches_as_a_prompt_with_a_receipt() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let message = rig.message();
-            assert!(matches!(
-                rig.publish(&message).recipients[0].delivery,
-                Delivery::Work { .. }
-            ));
+            let sent = rig.task();
+            rig.enqueue(&sent);
             rig.until(|r| {
                 r.fake.join("input").is_file()
                     && std::fs::read_to_string(r.fake.join("input"))
@@ -3636,9 +3223,9 @@ principals = ["local"]
             })
             .await;
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
                 .await;
-            let work = rig.work(&message);
+            let work = rig.work(&sent);
             let receipt = rig.bridge.host.receipt(&work.status.receipt_id).unwrap();
             assert_eq!(receipt.state, wire::ReceiptState::Completed);
             assert_eq!(receipt.sender.as_deref(), Some("host:host"));
@@ -3648,28 +3235,6 @@ principals = ["local"]
                     .matches("COLLAB_TEST_PROMPT")
                     .count(),
                 1
-            );
-        });
-    }
-
-    #[test]
-    fn a_route_without_local_refuses_it() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            rig.bridge.work.config.routes[0].principals = vec!["member:owner".into()];
-            let message = rig.message();
-            assert!(
-                matches!(&rig.publish(&message).recipients[0].delivery, Delivery::Refused { code } if code == "forbidden")
-            );
-            assert!(
-                rig.bridge
-                    .work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .open_tasks()
-                    .unwrap()
-                    .is_empty()
             );
         });
     }
@@ -3694,8 +3259,8 @@ principals = ["local"]
                 .host
                 .welcome_r9(&att, rig.bridge.clock.now())
                 .unwrap();
-            let message = rig.message();
-            let target = message.task(&message.recipients[0]).unwrap().target;
+            let sent = rig.task();
+            let target = rig.agent();
             let (binding, _) = rig.bridge.host.binding_for_work(&att, &target).unwrap();
             let acquire = json!({"type":"session","data":{"v":1,"op":"acquire","id":uuid::Uuid::new_v4().to_string(),"binding":binding,"takeover":false}});
             let effects = rig.bridge.host.receive(
@@ -3714,11 +3279,11 @@ principals = ["local"]
                 rig.bridge.host.lease_holder(rig.sid.as_str()),
                 Some(att.as_str())
             );
-            rig.publish(&message);
-            rig.until(|r| r.work(&message).status.state == WorkState::Blocked)
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).status.state == WorkState::Blocked)
                 .await;
             assert_eq!(
-                rig.work(&message).status.detail,
+                rig.work(&sent).status.detail,
                 "waiting for controller to release the lease"
             );
             assert_eq!(
@@ -3740,7 +3305,7 @@ principals = ["local"]
                     sessions: &mut rig.sessions,
                 },
             );
-            rig.until(|r| r.work(&message).status.state == WorkState::Submitted)
+            rig.until(|r| r.work(&sent).status.state == WorkState::Submitted)
                 .await;
             assert_eq!(
                 rig.bridge.host.lease_holder(rig.sid.as_str()),
@@ -3814,27 +3379,25 @@ principals = ["local"]
         station
     }
 
-    /// The task of `message` under a return grant whose sender is the
-    /// rig's own session (stage 1: an open grant per local request task).
-    fn grant(rig: &LocalRig, message: &Message) {
-        use crate::runtime::collab::results::{self, Origin, ReturnGrant};
-        let task = rig.work(message);
+    /// The task `sent` under an open return grant whose sender is the rig's
+    /// own session.
+    fn grant(rig: &LocalRig, sent: &WorkTask) {
+        grant_from(rig, sent, origin_of(rig));
+    }
+
+    /// The task `sent` under an open return grant whose sender is `origin`,
+    /// as `collab_accept` makes it.
+    fn grant_from(rig: &LocalRig, sent: &WorkTask, origin: Origin) {
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
         results::save_grant(
             &tx,
             &ReturnGrant {
-                task_id: task.task.task_id.clone(),
-                message_id: message.message_id.clone(),
-                workflow_id: message.workflow_id.clone(),
-                origin: Origin {
-                    target: task.task.target.clone(),
-                    control_gen: rig.bridge.host.control_gen("local"),
-                    route: None,
-                },
-                recipient: task.task.target.clone(),
-                expires_at: message.expires_at,
-                ended: None,
+                task_id: sent.task_id.clone(),
+                workflow_id: sent.workflow_id.clone(),
+                origin,
+                expires_at: sent.expires_at,
+                sender_gone: false,
             },
         )
         .unwrap();
@@ -3846,7 +3409,7 @@ principals = ["local"]
             .collab_reply(
                 &rig.sid,
                 crate::runtime::collab::ReplyRequest {
-                    task_id: Some(task.into()),
+                    id: task.into(),
                     text: text.into(),
                     memory: vec![],
                     vault: vault.iter().map(|v| v.to_string()).collect(),
@@ -3859,30 +3422,41 @@ principals = ["local"]
 
     /// Spec section 10, "Storage": a grant or result is written when its
     /// state changes, never on a pass where nothing did. "Ending early": a
-    /// sender that is gone cancels nothing: its completed task is as it
-    /// was, its reply kept.
+    /// sender that is gone cancels nothing: its task goes on and completes,
+    /// its reply kept.
     #[test]
     fn grants_are_written_on_change_only_and_a_gone_sender_keeps_its_task() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let message = rig.message();
-            rig.publish(&message);
-            grant(&rig, &message);
+            let sender = start_session(&mut rig, root, &root.join("project")).await;
+            let mut origin = origin_of(&rig);
+            origin.target.session_id = sender.to_string();
+            origin.target.process_gen = rig.sessions[&sender].process_gen.clone();
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            grant_from(&rig, &sent, origin);
             count_writes(&rig);
-            let task = rig.work(&message).task.task_id;
-            rig.until(|r| r.work(&message).turn_id.is_some()).await;
+            let task = sent.task_id.clone();
+            rig.until(|r| r.work(&sent).turn_id.is_some()).await;
+            // The sending process ends: the grant ends, once.
+            rig.sessions[&sender].stop().unwrap();
+            rig.until(|r| grant_state(r, &task) == "ended").await;
+            idle(&mut rig, 500).await;
+            assert_eq!(writes(&rig, "return_grants"), 1);
             assert_eq!(reply(&mut rig, &task, "done", &[]).map(|_| ()), Ok(()));
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
                 .await;
             idle(&mut rig, 300).await;
-            let (grants, results) = (writes(&rig, "return_grants"), writes(&rig, "results"));
-            assert_eq!(results, 2, "the reply, then until when it is kept");
+            let written =
+                |r: &LocalRig| ["work", "results", "return_grants"].map(|table| writes(r, table));
+            let before = written(&rig);
+            assert_eq!(before[1], 2, "the reply, then until when it is kept");
+            assert_eq!(before[2], 1);
             // Nothing changes: nothing is written, pass after pass.
             idle(&mut rig, 800).await;
-            assert_eq!(writes(&rig, "return_grants"), grants);
-            assert_eq!(writes(&rig, "results"), results);
-            let done = rig.work(&message).status;
+            assert_eq!(written(&rig), before);
+            let done = rig.work(&sent).status;
             assert_eq!(
                 (done.state, done.detail.as_str()),
                 (
@@ -3890,125 +3464,36 @@ principals = ["local"]
                     crate::runtime::turn_results::REPLY_IS_THE_RESULT
                 )
             );
-
-            // The sending process ends: the grant ends once, and the
-            // completed task is as it was, nothing of it written.
-            let tasks = writes(&rig, "work");
-            rig.sessions[&rig.sid].stop().unwrap();
-            let grant_state = |r: &LocalRig| -> String {
-                let store = r.bridge.work.store.as_ref().unwrap();
-                store
-                    .db
-                    .query_row(
-                        "SELECT state FROM return_grants WHERE task_id=?1",
-                        [&task],
-                        |r| r.get(0),
-                    )
-                    .unwrap()
-            };
-            rig.until(|r| grant_state(r) == "ended").await;
-            idle(&mut rig, 500).await;
-            assert_eq!(writes(&rig, "return_grants"), grants + 1);
-            assert_eq!(writes(&rig, "results"), results);
-            assert_eq!(writes(&rig, "work"), tasks);
-            assert_eq!(rig.work(&message).status, done);
-        });
-    }
-
-    /// A queued local task whose target route or profile approval changed
-    /// fails at once ("route changed") instead of holding its session's
-    /// queue until it expires. The one in its turn goes on, and completes
-    /// with its answer; the session's next task goes on.
-    #[test]
-    fn a_queued_local_task_whose_route_changed_fails_and_frees_its_session() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let first = rig.message();
-            rig.publish(&first);
-            rig.until(|r| r.work(&first).turn_id.is_some()).await;
-            let queued = rig.message();
-            rig.publish(&queued);
-            rig.until(|r| {
-                r.work(&queued).status.detail == "waiting for an earlier task on this session"
-            })
-            .await;
-            // The owner approves a new revision of the route.
-            rig.bridge.work.config.routes[0].revision = 2;
-            rig.until(|r| r.work(&queued).status.state == WorkState::Failed)
-                .await;
-            assert_eq!(rig.work(&queued).status.detail, "route changed");
-            // The turn in progress is not touched, and its answer counts.
-            assert_eq!(rig.work(&first).status.state, WorkState::Submitted);
-            std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&first).status.state == WorkState::Completed)
-                .await;
-            let mut next = rig.message();
-            next.text = "UNDER_THE_NEW_REVISION".into();
-            if let Destination::Agent { route_revision, .. } = &mut next.recipients[0].destination {
-                *route_revision = 2;
-            }
-            rig.publish(&next);
-            rig.until(|r| {
-                std::fs::read_to_string(r.fake.join("input"))
-                    .unwrap_or_default()
-                    .contains("UNDER_THE_NEW_REVISION")
-            })
-            .await;
         });
     }
 
     /// A task of this host's own (`local`) to the rig's session, written as
     /// it is in `state` with a receipt no host has; its id.
     fn insert_task(rig: &LocalRig, state: WorkState, expires_at: u64) -> String {
-        let message = rig.message();
-        let mut task = message.task(&message.recipients[0]).unwrap();
-        task.expires_at = expires_at;
-        let record = WorkRecord {
-            delegated: Admission::for_local(0),
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            principal: "local".into(),
-            attachment_owner: String::new(),
-            route: Some(AcceptedRoute {
-                route_id: "r".into(),
-                route_revision: 1,
-                profile_id: "p".into(),
-                profile_revision: 1,
-            }),
-            project: "local:project".into(),
-            named: None,
-            digest: hw::digest(b"task"),
-            status: WorkStatus {
-                task_id: task.task_id.clone(),
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state,
-                detail: String::new(),
-                result: None,
-                resolved: None,
-            },
-            task,
-            turn_id: None,
-            user_message_id: None,
-            message: None,
-        };
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
+        let mut record = rig.record(&WorkTask {
+            expires_at,
+            ..rig.task()
+        });
+        record.status.state = state;
+        insert_record(rig, &record);
+        record.task.task_id
+    }
+
+    /// `record` as it is, in the rig's store.
+    fn insert_record(rig: &LocalRig, record: &WorkRecord) {
+        let state = serde_json::to_value(record.status.state).unwrap();
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        store
             .db
             .execute(
                 "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
                 rusqlite::params![
                     record.task.task_id,
-                    serde_json::to_string(&record).unwrap(),
-                    serde_json::to_value(state).unwrap().as_str().unwrap()
+                    serde_json::to_string(record).unwrap(),
+                    state.as_str().unwrap()
                 ],
             )
             .unwrap();
-        record.task.task_id
     }
 
     fn stored(rig: &LocalRig, id: &str) -> WorkStatus {
@@ -4048,17 +3533,17 @@ principals = ["local"]
     /// Two local tasks of the rig's session: one completed at its turn's
     /// end under a return grant, one blocked behind a remote controller's
     /// lease.
-    async fn completed_and_blocked(rig: &mut LocalRig) -> (Message, Message) {
-        let done = rig.message();
-        rig.publish(&done);
+    async fn completed_and_blocked(rig: &mut LocalRig) -> (WorkTask, WorkTask) {
+        let done = rig.task();
+        rig.enqueue(&done);
         grant(rig, &done);
         rig.until(|r| r.work(&done).turn_id.is_some()).await;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
         rig.until(|r| r.work(&done).status.state == WorkState::Completed)
             .await;
         let att = controller(rig);
-        let queued = rig.message();
-        let target = queued.task(&queued.recipients[0]).unwrap().target;
+        let queued = rig.task();
+        let target = rig.agent();
         let (binding, _) = rig.bridge.host.binding_for_work(&att, &target).unwrap();
         let acquire = json!({"type":"session","data":{"v":1,"op":"acquire","id":uuid::Uuid::new_v4().to_string(),"binding":binding,"takeover":false}});
         let effects =
@@ -4072,7 +3557,7 @@ principals = ["local"]
                 sessions: &mut rig.sessions,
             },
         );
-        rig.publish(&queued);
+        rig.enqueue(&queued);
         rig.until(|r| r.work(&queued).status.state == WorkState::Blocked)
             .await;
         (done, queued)
@@ -4202,20 +3687,17 @@ principals = ["local"]
     /// its answer kept as its reply.
     #[test]
     fn a_device_list_fault_fails_a_completed_tasks_queued_delivery() {
-        use crate::runtime::collab::results;
         const ANSWER: &str = "THE_ANSWER_OF_THE_TASK";
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            // The route takes results: a reply is delivered to its sender.
-            rig.bridge.work.config.routes[0].results = true;
             // The agent the task goes to.
             let other = start_session(&mut rig, root, &root.join("project")).await;
-            rig.bridge.session_added(&other);
             rig.until(|r| {
                 r.sessions[&other].chat_v1
                     && r.sessions[&other].chat.status().state == ChatState::Ready
             })
             .await;
+            rig.joins(&other).await;
             // The sender (the rig's session) in a turn of its own, typed at
             // its terminal, in which it sends.
             rig.bridge
@@ -4228,27 +3710,14 @@ principals = ["local"]
                 .unwrap();
             rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Working)
                 .await;
-            rig.bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["atem:atem-host/r"]),
-                    &rig.sessions,
-                )
-                .unwrap();
-            let task = {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tasks = store.open_tasks().unwrap();
-                assert_eq!(tasks.len(), 1, "the one other agent on the route");
-                assert_eq!(tasks[0].task.target.session_id, other.to_string());
-                tasks[0].task.task_id.clone()
-            };
+            let task = send(&mut rig, send_request("build/host")).unwrap();
             let granted_under = rig.bridge.host.control_gen("local");
             assert_eq!(grant_state(&rig, &task), "open");
             // The task's turn ends with its answer: completed, the answer
             // its reply.
             rig.until(|r| stored_record(r, &task).turn_id.is_some())
                 .await;
+            assert_eq!(stored_record(&rig, &task).session_id(), other.as_str());
             std::fs::write(
                 root.join("fake-added/complete"),
                 format!(r#"[{{"type":"text","text":"{ANSWER}"}}]"#),
@@ -4263,19 +3732,14 @@ principals = ["local"]
             );
             // Its delivery is queued behind the sender's own turn, the
             // grant's one delivery used.
-            let delivery = results::delivery_id(&task);
-            let delivery_is = |r: &LocalRig, state: WorkState| {
-                let store = r.bridge.work.store.as_ref().unwrap();
-                store
-                    .work(&delivery)
-                    .unwrap()
-                    .is_some_and(|d| d.status.state == state)
-            };
             let reply_row = |r: &LocalRig| {
                 results::load(&r.bridge.work.store.as_ref().unwrap().db, &task)
                     .unwrap()
                     .unwrap()
             };
+            rig.until(|r| reply_row(r).work_id.is_some()).await;
+            let delivery = reply_row(&rig).work_id.unwrap();
+            let delivery_is = |r: &LocalRig, state: WorkState| stored(r, &delivery).state == state;
             // What the sender's agent was given: never the answer, nor
             // Atem's line that names the task whose result follows.
             let pasted = |r: &LocalRig| {
@@ -4349,9 +3813,9 @@ principals = ["local"]
             std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Ready)
                 .await;
-            let mut next = rig.message();
-            next.text = "AFTER_THE_RESTART".into();
-            rig.publish(&next);
+            let mut next = rig.task();
+            next.prompt = "AFTER_THE_RESTART".into();
+            rig.enqueue(&next);
             rig.until(|r| {
                 std::fs::read_to_string(r.fake.join("input"))
                     .unwrap_or_default()
@@ -4431,8 +3895,8 @@ principals = ["local"]
             rig.until(|r| stored(r, &lost).state == WorkState::OutcomeUnknown)
                 .await;
             assert_eq!(stored(&rig, &lost).detail, details::OUTCOME_NOT_ESTABLISHED);
-            let next = rig.message();
-            rig.publish(&next);
+            let next = rig.task();
+            rig.enqueue(&next);
             rig.until(|r| {
                 r.work(&next).status.detail == "waiting for an earlier task on this session"
             })
@@ -4460,72 +3924,28 @@ principals = ["local"]
     /// turn's end (its answer kept, never delivered).
     #[test]
     fn a_context_send_whose_session_ended_still_makes_its_tasks() {
-        use crate::runtime::collab::Publication;
-        use crate::runtime::collab_context::{ContextSpec, VaultRef};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             encryption_on(root);
-            let mut message = rig.message();
-            message.recipients[0].destination = Destination::Select {
-                selectors: vec!["atem:atem-host/r".into()],
-                budget: 32,
-                launch: false,
-            };
+            let sid = rig.sid.clone();
+            rig.joins(&sid).await;
             // The sending session is no longer there.
             let mut origin = origin_of(&rig);
-            origin.target.session_id = message.from_session.clone().unwrap();
+            origin.target.session_id = SessionId::new().to_string();
             origin.target.process_gen = uuid::Uuid::new_v4().to_string();
-            crate::runtime::collab::reserve_context(
-                rig.bridge.work.store.as_ref().unwrap(),
-                &crate::runtime::collab::LIMITS,
-                &message,
-                &Publication {
-                    atem_id: "atem-host".into(),
-                    origin,
-                    context: vec![ContextSpec::Vault {
-                        reference: VaultRef::parse("v-context:1@1").unwrap(),
-                    }],
-                    remote: None,
-                },
-            )
-            .unwrap();
-            rig.until(|r| {
-                outbox_detail(r, &message) == "relay unreachable; publication will retry"
-            })
-            .await;
+            let id = publishing(&rig, origin);
+            rig.until(|r| outbox_detail(r, &id) == "relay unreachable; publication will retry")
+                .await;
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(Ok(vec![snapshot("the published context")]))
                 .unwrap();
-            rig.bridge
-                .work
-                .context_jobs
-                .insert(message.message_id.clone(), rx);
-            rig.until(|r| outbox_detail(r, &message) == "delivered to local queue")
-                .await;
-            let task = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .open_tasks()
-                .unwrap()
-                .remove(0);
-            let id = task.task.task_id.clone();
-            let grant: String = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT state FROM return_grants WHERE task_id=?1",
-                    [&id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(grant, "ended", "ended from the start");
+            rig.bridge.work.context_jobs.insert(id.clone(), rx);
+            rig.until(|r| {
+                let store = r.bridge.work.store.as_ref().unwrap();
+                store.work(&id).unwrap().is_some()
+            })
+            .await;
+            assert_eq!(grant_state(&rig, &id), "ended", "ended from the start");
             rig.until(|r| {
                 std::fs::read_to_string(r.fake.join("input"))
                     .unwrap_or_default()
@@ -4536,18 +3956,13 @@ principals = ["local"]
             rig.until(|r| stored(r, &id).state == WorkState::Completed)
                 .await;
             let store = rig.bridge.work.store.as_ref().unwrap();
-            let answer = crate::runtime::collab::results::load(&store.db, &id)
+            let answer = results::load(&store.db, &id)
                 .unwrap()
                 .expect("its turn's answer");
-            assert_eq!(
-                answer.state,
-                crate::runtime::collab::results::ReplyState::Submitted
-            );
+            assert_eq!(answer.state, results::ReplyState::Submitted);
             idle(&mut rig, 300).await;
             let store = rig.bridge.work.store.as_ref().unwrap();
-            let answer = crate::runtime::collab::results::load(&store.db, &id)
-                .unwrap()
-                .unwrap();
+            let answer = results::load(&store.db, &id).unwrap().unwrap();
             assert_eq!(answer.work_id, None, "kept, never delivered");
         });
     }
@@ -4557,36 +3972,50 @@ principals = ["local"]
     /// refused ("sender's authority changed").
     #[test]
     fn a_context_send_under_a_changed_authority_is_refused() {
-        use crate::runtime::collab::Publication;
-        use crate::runtime::collab_context::{ContextSpec, VaultRef};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let mut message = rig.message();
-            message.recipients[0].destination = Destination::Select {
-                selectors: vec!["atem:atem-host/r".into()],
-                budget: 32,
-                launch: false,
-            };
             let mut origin = origin_of(&rig);
             origin.control_gen -= 1;
-            crate::runtime::collab::reserve_context(
-                rig.bridge.work.store.as_ref().unwrap(),
-                &crate::runtime::collab::LIMITS,
-                &message,
-                &Publication {
-                    atem_id: "atem-host".into(),
-                    origin,
-                    context: vec![ContextSpec::Vault {
-                        reference: VaultRef::parse("v-context:1@1").unwrap(),
-                    }],
-                    remote: None,
-                },
-            )
-            .unwrap();
-            rig.until(|r| outbox_detail(r, &message) == "sender's authority changed")
+            let id = publishing(&rig, origin);
+            rig.until(|r| outbox_detail(r, &id) == "sender's authority changed")
                 .await;
             assert_eq!(rows(&rig, "work"), 0);
         });
+    }
+
+    /// A task `origin` sends to `build` on this host, whose context (a vault
+    /// entry) is still publishing; its id.
+    fn publishing(rig: &LocalRig, origin: Origin) -> String {
+        use crate::runtime::collab_context::{ContextSpec, VaultRef};
+        let mut sent = addressed(rig, Some(origin));
+        sent.specs = vec![ContextSpec::Vault {
+            reference: VaultRef::parse("v-context:1@1").unwrap(),
+        }];
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        crate::runtime::collab::record(&tx, &sent, "publishing", "").unwrap();
+        tx.commit().unwrap();
+        sent.task_id
+    }
+
+    /// A task to `build` on this host, as `collab_send` makes it of `origin`.
+    fn addressed(rig: &LocalRig, origin: Option<Origin>) -> crate::runtime::collab::Sent {
+        let now = host_now().wall_ms;
+        crate::runtime::collab::Sent {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            project_id: crate::session_protocol::membership::r9log::project_id(PROJECT),
+            host_id: rig.bridge.work_host().atem_device_id,
+            host_trust_gen: 1,
+            repo: None,
+            session: None,
+            origin,
+            created_at: now,
+            expires_at: now + 60_000,
+            text: "check".into(),
+            specs: vec![],
+            context: vec![],
+        }
     }
 
     /// The work pass drops, about once a minute, the payloads of what
@@ -4598,62 +4027,20 @@ principals = ["local"]
             let mut rig = LocalRig::new(root).await;
             let old = host_now().wall_ms - crate::runtime::host_work::PAYLOAD_RETENTION_MS - 1;
             // A task in its turn, its deadline (as stored) a day past.
-            let running = rig.message();
-            rig.publish(&running);
+            let running = rig.task();
+            rig.enqueue(&running);
             rig.until(|r| r.work(&running).turn_id.is_some()).await;
             let store = rig.bridge.work.store.as_ref().unwrap();
             store
                 .db
                 .execute(
                     "UPDATE work SET record=json_set(record,'$.task.expires_at',?2) WHERE id=?1",
-                    rusqlite::params![running.recipients[0].recipient_id, old],
+                    rusqlite::params![running.task_id, old],
                 )
                 .unwrap();
             // A completed one, as old.
-            let message = rig.message();
-            let mut task = message.task(&message.recipients[0]).unwrap();
-            task.expires_at = old;
-            let record = WorkRecord {
-                delegated: Admission::for_local(0),
-                deadline_passed: false,
-                cancel_id: None,
-                list_stop: None,
-                rollback_of: None,
-                principal: "local".into(),
-                attachment_owner: String::new(),
-                route: Some(AcceptedRoute {
-                    route_id: "r".into(),
-                    route_revision: 1,
-                    profile_id: "p".into(),
-                    profile_revision: 1,
-                }),
-                project: "local:project".into(),
-                named: None,
-                digest: hw::digest(b"task"),
-                status: WorkStatus {
-                    task_id: task.task_id.clone(),
-                    receipt_id: uuid::Uuid::new_v4().to_string(),
-                    state: WorkState::Completed,
-                    detail: String::new(),
-                    result: None,
-                    resolved: None,
-                },
-                task,
-                turn_id: None,
-                user_message_id: None,
-                message: None,
-            };
-            store
-                .db
-                .execute(
-                    "INSERT INTO work(id,record,state) VALUES(?1,?2,'completed')",
-                    rusqlite::params![record.task.task_id, serde_json::to_string(&record).unwrap()],
-                )
-                .unwrap();
-            let ids = [
-                record.task.task_id,
-                running.recipients[0].recipient_id.clone(),
-            ];
+            let id = insert_task(&rig, WorkState::Completed, old);
+            let ids = [id, running.task_id.clone()];
             let prompt = |rig: &LocalRig, id: &str| {
                 rig.bridge
                     .work
@@ -4745,8 +4132,8 @@ principals = ["local"]
 
     /// The rig's host with a pinned device list (`acct`, this host at
     /// trust generation 1, a phone holding `control`), opened as the
-    /// runtime opens a list pinned while it runs; a route `rm` the phone
-    /// may use; and the phone's authority, as its channel resolves it.
+    /// runtime opens a list pinned while it runs, and the phone's authority,
+    /// as its channel resolves it.
     fn pin_phone(rig: &mut LocalRig, root: &Path) -> (u64, Authority) {
         let (log, phone) = pin_phone_log(rig, root);
         (log.log.head().seq, phone)
@@ -4767,20 +4154,6 @@ principals = ["local"]
         log.add_host("host", 1, &secret("delegated host"));
         log.add_native("dev-phone", &["control", "view"]);
         rig.pin(&root.join("profile"), &log, "delegated host");
-        rig.bridge
-            .work
-            .config
-            .routes
-            .push(crate::runtime::host_work::Route {
-                id: "rm".into(),
-                revision: 1,
-                profile_id: "p".into(),
-                principals: vec!["member:dev-phone".into()],
-                labels: vec![],
-                paths: vec![],
-                launch: Default::default(),
-                results: false,
-            });
         let phone = Authority::resolve(
             &log.log,
             &Principal::Native {
@@ -4798,45 +4171,15 @@ principals = ["local"]
 
     /// The phone's `work_enqueue` of `prompt` to the rig's session.
     fn phone_enqueue(rig: &LocalRig, prompt: &str) -> hw::Request {
-        let host = rig.bridge.work_host();
         hw::Request::Enqueue {
             v: 1,
             id: uuid::Uuid::new_v4().to_string(),
-            host: host.clone(),
-            task: hw::WorkTask {
-                task_id: uuid::Uuid::new_v4().to_string(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                target: wire::Target {
-                    account_id: host.account_id,
-                    atem_device_id: host.atem_device_id,
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-                expires_at: host_now().wall_ms + 60_000,
+            host: rig.bridge.work_host(),
+            task: WorkTask {
                 prompt: prompt.into(),
-                context: vec![],
-                attachments: vec![],
+                ..rig.task()
             },
         }
-    }
-
-    /// The rig's route `id` (of profile `p`), as a message's task records it.
-    fn accepted_route(id: &str) -> AcceptedRoute {
-        AcceptedRoute {
-            route_id: id.into(),
-            route_revision: 1,
-            profile_id: "p".into(),
-            profile_revision: 1,
-        }
-    }
-
-    /// `task` as a message's agent recipient, accepted through route `id`.
-    fn through_route(rig: &LocalRig, task: &str, id: &str) {
-        let mut record = stored_record(rig, task);
-        record.route = Some(accepted_route(id));
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        store.save_work(&record).unwrap();
     }
 
     /// The phone's request, as its channel hands it to the bridge.
@@ -4865,7 +4208,7 @@ principals = ["local"]
 
     /// Design I.4.1, Decision 13: a native member's `work_enqueue` stores its
     /// admission record with the task, durable before the reply (another
-    /// connection reads it then): the sender, its key, the target, no route,
+    /// connection reads it then): the sender, its key, the target,
     /// the ops and scope it held, no grant expiry (a native's authority doesn't
     /// expire) and the device list's seq. The reply is `work`, `queued`. With
     /// no gate open (no feeds, no channel of the phone's) the task waits
@@ -4909,7 +4252,7 @@ principals = ["local"]
                 unreachable!()
             };
             assert_eq!(record.task.target, task.target);
-            assert_eq!(record.route, None);
+            assert_eq!(record.agent, Some(rig.agent()));
             let ResultBody::Work { work } = reply else {
                 panic!("a work result: {reply:?}");
             };
@@ -4994,76 +4337,42 @@ principals = ["local"]
     }
 
     /// A retry of a request whose payload was dropped is answered from its
-    /// record by its digest, as before the drop: the same `work_enqueue` or
-    /// `message_publish` gets the receipt recorded, another content
-    /// `request_id_reused`.
+    /// record by its digest, as before the drop: the same `work_enqueue` gets
+    /// the receipt recorded, another content `request_id_reused`.
     #[test]
     fn a_retry_after_its_payload_was_dropped_is_deduplicated_by_its_digest() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (_, phone) = pin_phone(&mut rig, root);
             let host = rig.bridge.work_host();
-            // The phone's own message, on its route.
-            let mut message = rig.message();
-            message.sender = phone.name();
-            message.from_session = None;
-            let Destination::Agent { route_id, .. } = &mut message.recipients[0].destination else {
-                unreachable!()
-            };
-            *route_id = "rm".into();
-            let publish = |message: &Message| hw::Request::Publish {
-                v: 1,
-                id: uuid::Uuid::new_v4().to_string(),
-                host: host.clone(),
-                message: message.clone(),
-            };
-            assert!(as_phone(&mut rig, &phone, &publish(&message)).is_ok());
-            let mut task = message.task(&message.recipients[0]).unwrap();
-            task.task_id = uuid::Uuid::new_v4().to_string();
-            let enqueue = |task: &hw::WorkTask| hw::Request::Enqueue {
+            let task = rig.task();
+            let enqueue = |task: &WorkTask| hw::Request::Enqueue {
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: host.clone(),
                 task: task.clone(),
             };
             assert!(as_phone(&mut rig, &phone, &enqueue(&task)).is_ok());
-            // Both settle before they are dispatched.
-            let cancel = |task_id: &str| hw::Request::Cancel {
+            // It settles before it is dispatched.
+            let cancel = hw::Request::Cancel {
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: host.clone(),
-                task_id: task_id.into(),
+                task_id: task.task_id.clone(),
             };
-            assert!(as_phone(&mut rig, &phone, &cancel(&task.task_id)).is_ok());
-            let sent = &message.recipients[0].recipient_id;
-            assert!(as_phone(&mut rig, &phone, &cancel(sent)).is_ok());
+            assert!(as_phone(&mut rig, &phone, &cancel).is_ok());
             let recorded = as_phone(&mut rig, &phone, &enqueue(&task)).unwrap();
-            let published = as_phone(&mut rig, &phone, &publish(&message)).unwrap();
-            let dropped = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .drop_payloads(message.expires_at + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let dropped = store
+                .drop_payloads(task.expires_at + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
                 .unwrap();
-            assert_eq!((dropped.tasks, dropped.messages), (2, 1));
-            assert_eq!(rig.work(&message).task.prompt, "");
+            assert_eq!(dropped.tasks, 1);
+            assert_eq!(rig.work(&task).task.prompt, "");
             assert_eq!(as_phone(&mut rig, &phone, &enqueue(&task)), Ok(recorded));
-            assert_eq!(
-                as_phone(&mut rig, &phone, &publish(&message)),
-                Ok(published)
-            );
             let mut other = task.clone();
             other.prompt.push('!');
             assert_eq!(
                 as_phone(&mut rig, &phone, &enqueue(&other)),
-                Err("request_id_reused".into())
-            );
-            let mut other = message.clone();
-            other.text.push('!');
-            assert_eq!(
-                as_phone(&mut rig, &phone, &publish(&other)),
                 Err("request_id_reused".into())
             );
         });
@@ -5074,46 +4383,14 @@ principals = ["local"]
     /// trace in status, never silently.
     #[test]
     fn an_undeliverable_result_leaves_a_trace() {
-        use crate::runtime::collab::results::{self, Origin, OriginRoute, ReturnGrant};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            // The rig's session sends to itself, through a route that takes
-            // results.
-            rig.bridge.work.config.routes[0].results = true;
-            let message = rig.message();
-            rig.publish(&message);
-            let task = rig.work(&message);
-            {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tx = store.db.unchecked_transaction().unwrap();
-                results::save_grant(
-                    &tx,
-                    &ReturnGrant {
-                        task_id: task.task.task_id.clone(),
-                        message_id: message.message_id.clone(),
-                        workflow_id: message.workflow_id.clone(),
-                        origin: Origin {
-                            target: task.task.target.clone(),
-                            control_gen: rig.bridge.host.control_gen("local"),
-                            route: Some(OriginRoute {
-                                id: "r".into(),
-                                revision: 1,
-                                profile_id: "p".into(),
-                                profile_revision: 1,
-                                project: "local:project".into(),
-                                results: true,
-                            }),
-                        },
-                        recipient: task.task.target.clone(),
-                        expires_at: message.expires_at,
-                        ended: None,
-                    },
-                )
-                .unwrap();
-                tx.commit().unwrap();
-            }
-            let id = task.task.task_id.clone();
-            rig.until(|r| r.work(&message).turn_id.is_some()).await;
+            // The rig's session sends to itself.
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            grant(&rig, &sent);
+            let id = sent.task_id.clone();
+            rig.until(|r| r.work(&sent).turn_id.is_some()).await;
             assert!(reply(&mut rig, &id, "a fine reply", &[]).is_ok());
             rig.bridge
                 .work
@@ -5126,29 +4403,15 @@ principals = ["local"]
                     rusqlite::params![id, "bell \u{7}"],
                 )
                 .unwrap();
-            let grant_state = |rig: &LocalRig| -> String {
-                rig.bridge
-                    .work
-                    .store
-                    .as_ref()
-                    .unwrap()
-                    .db
-                    .query_row(
-                        "SELECT state FROM return_grants WHERE task_id=?1",
-                        [&id],
-                        |r| r.get(0),
-                    )
-                    .unwrap()
-            };
-            rig.until(|r| grant_state(r) != "open").await;
+            rig.until(|r| grant_state(r, &id) != "open").await;
             let trace = "result could not be delivered: context has control characters";
-            rig.until(|r| r.work(&message).status.detail == trace).await;
+            rig.until(|r| r.work(&sent).status.detail == trace).await;
             let row = results::load(&rig.bridge.work.store.as_ref().unwrap().db, &id)
                 .unwrap()
                 .unwrap();
             assert_eq!(row.detail, trace);
             assert!(row.work_id.is_none(), "nothing was queued");
-            assert_eq!(grant_state(&rig), "consumed");
+            assert_eq!(grant_state(&rig, &id), "consumed");
         });
     }
 
@@ -5159,17 +4422,13 @@ principals = ["local"]
     fn a_malformed_reply_is_refused_before_a_row_exists() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let message = rig.message();
-            rig.publish(&message);
-            let task = rig.work(&message).task.task_id;
-            rig.until(|r| r.work(&message).turn_id.is_some()).await;
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            let task = rig.work(&sent).task.task_id;
+            rig.until(|r| r.work(&sent).turn_id.is_some()).await;
             let stored = |rig: &LocalRig| {
-                crate::runtime::collab::results::load(
-                    &rig.bridge.work.store.as_ref().unwrap().db,
-                    &task,
-                )
-                .unwrap()
-                .is_some()
+                let store = rig.bridge.work.store.as_ref().unwrap();
+                results::load(&store.db, &task).unwrap().is_some()
             };
             let long = "x".repeat(16 * 1024 + 1);
             for (text, vault, error) in [
@@ -5201,14 +4460,25 @@ principals = ["local"]
         });
     }
 
-    fn send_request(to: &[&str]) -> crate::runtime::collab::SendRequest {
+    fn send_request(to: &str) -> crate::runtime::collab::SendRequest {
         crate::runtime::collab::SendRequest {
-            to: to.iter().map(|s| s.to_string()).collect(),
+            to: to.into(),
             text: "check".into(),
             memory: vec![],
             vault: vec![],
             expires_ms: 60_000,
         }
+    }
+
+    /// `atem message send --task` in the rig's session.
+    fn send(
+        rig: &mut LocalRig,
+        request: crate::runtime::collab::SendRequest,
+    ) -> Result<String, String> {
+        let sid = rig.sid.clone();
+        rig.bridge
+            .collab_send(Some(&sid), request, &rig.sessions)
+            .map_err(|e| e.to_string())
     }
 
     fn rows(rig: &LocalRig, table: &str) -> i64 {
@@ -5248,29 +4518,10 @@ principals = ["local"]
     }
 
     #[test]
-    fn a_message_that_could_never_dispatch_is_refused_before_anything_is_counted() {
+    fn a_task_that_could_never_dispatch_is_refused_before_anything_is_counted() {
         local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let host = rig.bridge.work_host();
-            let origin = crate::runtime::collab::results::Origin {
-                target: wire::Target {
-                    account_id: host.account_id.clone(),
-                    atem_device_id: host.atem_device_id.clone(),
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-                control_gen: 0,
-                route: None,
-            };
-            let mut message = rig.message();
-            message.from_session = Some(rig.sid.to_string());
-            message.recipients[0].destination = Destination::Select {
-                selectors: vec!["tag:x".into()],
-                budget: 32,
-                launch: false,
-            };
-            // Both pass the shared message rules; only the task rules refuse.
+            let rig = LocalRig::new(root).await;
+            let mut sent = addressed(&rig, Some(origin_of(&rig)));
             for (text, problem) in [
                 (
                     "x".repeat(40_000),
@@ -5281,26 +4532,22 @@ principals = ["local"]
                     "context has control characters",
                 ),
             ] {
-                message.context = vec![snapshot(&text)];
-                assert!(message.valid_local(), "{problem}");
+                sent.context = vec![snapshot(&text)];
                 let error = rig
                     .bridge
-                    .collab_accept("atem-host", &message, &origin, &rig.sessions, None)
+                    .collab_accept(&sent, false, &rig.sessions)
                     .unwrap_err();
                 assert_eq!(error.to_string(), problem);
                 assert_eq!(rows(&rig, "counters"), 0, "{problem}");
                 assert_eq!(rows(&rig, "outbox"), 0, "{problem}");
             }
-            // The same message without the problem is accepted, and counts once.
-            message.context = vec![snapshot("fits")];
+            // The same task without the problem is accepted, and counts once.
+            sent.context = vec![snapshot("fits")];
             rig.bridge
-                .collab_accept("atem-host", &message, &origin, &rig.sessions, None)
+                .collab_accept(&sent, false, &rig.sessions)
                 .unwrap();
-            assert_eq!(counted(&rig, &format!("send:{}", message.workflow_id)), 1);
-            assert_eq!(
-                counted(&rig, &format!("receive:{}", message.workflow_id)),
-                1
-            );
+            assert_eq!(counted(&rig, &format!("send:{}", sent.workflow_id)), 1);
+            assert_eq!(counted(&rig, &format!("hour:{}", rig.sid)), 1);
             assert_eq!(rows(&rig, "outbox"), 1);
         });
     }
@@ -5317,46 +4564,66 @@ principals = ["local"]
                     ..Default::default()
                 })
                 .unwrap();
-            let mut request = send_request(&["tag:x"]);
+            let mut request = send_request("build/host");
             request.memory = vec!["mem_f00dbabe".into()];
-            let error = rig
-                .bridge
-                .collab_send("atem-host", &rig.sid, request, &rig.sessions)
-                .unwrap_err();
             assert_eq!(
-                error.to_string(),
-                "the prompt with its context is over 32 KiB"
+                send(&mut rig, request),
+                Err("the prompt with its context is over 32 KiB".into())
             );
             assert_eq!(rows(&rig, "outbox"), 0);
             assert_eq!(rows(&rig, "counters"), 0);
         });
     }
 
+    /// A task has a request (designs/messages-and-tasks.md §1): a blank text
+    /// is refused, whatever context goes with it.
     #[test]
-    fn a_bad_selector_or_expiry_is_refused_with_its_own_reason() {
+    fn a_blank_text_is_refused_with_a_context_too() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let error = rig
-                .bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["tag:ok", "project:ok", "tag:Bad"]),
-                    &rig.sessions,
-                )
-                .unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                "selector 3: names are 1-32 of a-z, 0-9 and -"
-            );
-            let mut request = send_request(&["tag:ok"]);
-            request.expires_ms = 500;
-            let error = rig
-                .bridge
-                .collab_send("atem-host", &rig.sid, request, &rig.sessions)
-                .unwrap_err();
-            assert_eq!(error.to_string(), "expiry must be between 1s and 24h");
+            let memories = crate::memory::store::Store::open(&root.join("knowledge.db")).unwrap();
+            memories
+                .upsert_memory(&crate::memory::model::Memory {
+                    id: "mem_f00dbabe".into(),
+                    content: "a short one".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            for memory in [vec![], vec!["mem_f00dbabe".to_string()]] {
+                let request = crate::runtime::collab::SendRequest {
+                    text: " \n".into(),
+                    memory,
+                    ..send_request("build/host")
+                };
+                assert_eq!(send(&mut rig, request), Err("a task needs text".into()));
+            }
+            assert_eq!(rows(&rig, "outbox"), 0);
             assert_eq!(rows(&rig, "counters"), 0);
+        });
+    }
+
+    #[test]
+    fn a_bad_address_or_expiry_is_refused_with_its_own_reason() {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            for (to, why) in [
+                ("bui ld", "invalid address bui ld: project"),
+                ("astation", "a task goes to an agent, not to astation"),
+                (
+                    "nowhere",
+                    "no project nowhere of this host; its projects: build",
+                ),
+            ] {
+                assert_eq!(send(&mut rig, send_request(to)), Err(why.into()));
+            }
+            let mut request = send_request("build/host");
+            request.expires_ms = 500;
+            assert_eq!(
+                send(&mut rig, request),
+                Err("expiry must be between 1s and 24h".into())
+            );
+            assert_eq!(rows(&rig, "counters"), 0);
+            assert_eq!(rows(&rig, "outbox"), 0);
         });
     }
 
@@ -5364,20 +4631,9 @@ principals = ["local"]
     fn unavailable_collaboration_says_what_is_missing() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let why = |rig: &mut LocalRig| {
-                rig.bridge
-                    .collab_send(
-                        "atem-host",
-                        &rig.sid,
-                        send_request(&["tag:ok"]),
-                        &rig.sessions,
-                    )
-                    .unwrap_err()
-                    .to_string()
-            };
             rig.bridge.work.error = true;
             assert_eq!(
-                why(&mut rig),
+                send(&mut rig, send_request("build/host")).unwrap_err(),
                 "collaboration unavailable: agent hosting records are unavailable; \
                  run `atem runtime restart`"
             );
@@ -5390,12 +4646,7 @@ principals = ["local"]
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
             let error = bridge
-                .collab_send(
-                    "atem-host",
-                    &SessionId::new(),
-                    send_request(&["tag:ok"]),
-                    &BTreeMap::new(),
-                )
+                .collab_send(None, send_request("build/host"), &BTreeMap::new())
                 .unwrap_err();
             assert_eq!(
                 error.to_string(),
@@ -5434,29 +4685,20 @@ principals = ["local"]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let first = rig.message();
-            rig.publish(&first);
+            let first = rig.task();
+            rig.enqueue(&first);
             rig.until(|r| r.work(&first).status.state == WorkState::Submitted)
                 .await;
-            let mut second = rig.message();
-            second.text = "QUEUED_BEHIND_THE_FIRST".into();
-            rig.publish(&second);
+            let mut second = rig.task();
+            second.prompt = "QUEUED_BEHIND_THE_FIRST".into();
+            rig.enqueue(&second);
             rig.unpin();
             std::fs::write(rig.fake.join("complete"), "").unwrap();
             // The queued one waits: nothing is dispatched without a list.
             idle(&mut rig, 500).await;
             assert!(!rig.work(&second).status.state.terminal());
-            let error = rig
-                .bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["tag:ok"]),
-                    &rig.sessions,
-                )
-                .unwrap_err();
             assert_eq!(
-                error.to_string(),
+                send(&mut rig, send_request("build/host")).unwrap_err(),
                 "collaboration unavailable: collaboration needs a pinned device list: \
                  run `atem pair`"
             );
@@ -5485,33 +4727,19 @@ principals = ["local"]
         });
     }
 
-    fn origin_of(rig: &LocalRig) -> crate::runtime::collab::results::Origin {
-        let host = rig.bridge.work_host();
-        crate::runtime::collab::results::Origin {
-            target: wire::Target {
-                account_id: host.account_id,
-                atem_device_id: host.atem_device_id,
-                host_trust_gen: host.host_trust_gen,
-                session_id: rig.sid.to_string(),
-                process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-            },
+    /// The rig's session as the sender of a task.
+    fn origin_of(rig: &LocalRig) -> Origin {
+        Origin {
+            target: rig.agent(),
             control_gen: rig.bridge.host.control_gen("local"),
-            route: None,
         }
     }
 
-    fn outbox_detail(rig: &LocalRig, message: &Message) -> String {
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
+    fn outbox_detail(rig: &LocalRig, id: &str) -> String {
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        store
             .db
-            .query_row(
-                "SELECT detail FROM outbox WHERE message_id=?1",
-                [&message.message_id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT detail FROM outbox WHERE id=?1", [id], |r| r.get(0))
             .unwrap()
     }
 
@@ -5549,25 +4777,16 @@ principals = ["local"]
     }
 
     /// A session the runtime adds (`Server::insert_session` calls
-    /// `session_added`) is its route's candidate at once: before, its launch
-    /// project was learned at the next pass only, so a message handled in
-    /// between resolved to no session (`no_match`) and was never delivered.
+    /// `session_added`) has its launch's repo and project at once, not at
+    /// the next pass: a task handled in between finds it.
     #[test]
-    fn a_session_added_since_the_last_pass_is_a_candidate_at_once() {
+    fn a_session_added_since_the_last_pass_has_its_repo_at_once() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let sid = start_session(&mut rig, root, &root.join("project")).await;
-            let found = |rig: &LocalRig| {
-                rig.bridge
-                    .collab_candidates(&rig.sessions)
-                    .iter()
-                    .any(|c| c.session_id == sid.as_str())
-            };
-            // No pass since: its launch project isn't known yet.
-            assert!(!found(&rig));
+            assert_eq!(rig.bridge.repos.key_of(sid.as_str()), None);
             rig.bridge.session_added(&sid);
             assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:project"));
-            assert!(found(&rig), "a session the runtime added is no candidate");
             rig.bridge.session_removed(&sid, None);
             assert!(rig.bridge.repos.key_of(sid.as_str()).is_none());
         });
@@ -5581,9 +4800,9 @@ principals = ["local"]
     }
 
     /// Every statement a start (recovery, the reconcile of unknown
-    /// outcomes), the 100 ms passes, the payload pass, a send (one that
-    /// launches, one while that session's project is unknown) and a reply
-    /// (with `--task`, and an identical one without) run on the work store
+    /// outcomes), the 100 ms passes, the payload pass, a send (one no agent
+    /// matches yet, one that finds its agent) and a reply run on the work
+    /// store
     /// reads the tables that keep closed records only through an index
     /// that leaves them out: no plan scans one, and beside 3000 closed
     /// records no statement takes more VM steps than beside 1000.
@@ -5603,56 +4822,26 @@ principals = ["local"]
             rig.bridge.work.cleanup = Instant::now();
             idle(&mut rig, 300).await;
             // A second session, so a send has an agent to reach: one before
-            // its launch project is read, one after.
+            // it belongs to the project, one after.
             let cwd = root.join("project");
             let other = start_session(&mut rig, root, &cwd).await;
-            rig.bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["atem:atem-host/r"]),
-                    &rig.sessions,
-                )
-                .unwrap();
-            rig.bridge.session_added(&other);
-            let sent = rig
-                .bridge
-                .collab_send(
-                    "atem-host",
-                    &rig.sid,
-                    send_request(&["atem:atem-host/r"]),
-                    &rig.sessions,
-                )
-                .unwrap();
-            let message = rig.message();
-            rig.publish(&message);
-            rig.until(|r| r.work(&message).turn_id.is_some()).await;
-            let task = message.recipients[0].recipient_id.clone();
+            send(&mut rig, send_request("build/host")).unwrap();
+            idle(&mut rig, 300).await;
+            rig.joins(&other).await;
+            let item = send(&mut rig, send_request("build/host")).unwrap();
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).turn_id.is_some()).await;
+            let task = sent.task_id.clone();
             let first = reply(&mut rig, &task, "the answer", &[]).unwrap();
-            let again = rig
-                .bridge
-                .collab_reply(
-                    &rig.sid,
-                    crate::runtime::collab::ReplyRequest {
-                        task_id: None,
-                        text: "the answer".into(),
-                        memory: vec![],
-                        vault: vec![],
-                    },
-                    &rig.sessions,
-                )
-                .unwrap();
-            assert_eq!(again.result_id, first);
+            let again = reply(&mut rig, &task[..8], "the answer", &[]).unwrap();
+            assert_eq!(again, first);
             // `atem message status`: inside the session and from outside
-            // any, the latest and one message.
+            // any.
             let sid = rig.sid.clone();
-            for (caller, id) in [
-                (Some(&sid), None),
-                (None, None),
-                (Some(&sid), Some(sent.as_str())),
-                (None, Some(sent.as_str())),
-            ] {
-                assert!(!rig.bridge.collab_status(caller, id).unwrap().is_empty());
+            for caller in [Some(&sid), None] {
+                let shown = rig.bridge.collab_status(caller, &item[..8]).unwrap();
+                assert_eq!(shown.task_id, item);
             }
             idle(&mut rig, 300).await;
             rig.bridge.work.store.as_mut().unwrap().db.trace(None);
@@ -5676,10 +4865,9 @@ principals = ["local"]
                 "CROSS JOIN work w ON w.id=g.task_id WHERE g.task_id=",
                 "FROM work_waits WHERE due_ms",
                 "FROM work_waits WHERE session_id",
-                "CROSS JOIN publications p",
-                "FROM results WHERE digest",
-                "ORDER BY created_ms DESC,rowid DESC LIMIT 32",
-                "FROM outbox o\n    WHERE message_id=",
+                "SELECT id FROM outbox WHERE id>=",
+                "FROM outbox WHERE id=",
+                "WHERE state='publishing' AND next_try_ms<=",
                 "CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY",
             ] {
                 assert!(
@@ -5787,64 +4975,27 @@ principals = ["local"]
     /// prompt of `prompt` bytes and an open return grant from that session
     /// (as `collab_accept` records them), an hour before their deadline.
     fn add_awaiting(rig: &LocalRig, n: usize, prompt: usize) {
-        use crate::runtime::collab::results::{self, Origin, ReturnGrant};
+        let origin = origin_of(rig);
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let control_gen = rig.bridge.host.control_gen("local");
         let tx = store.db.unchecked_transaction().unwrap();
         for _ in 0..n {
-            let message = rig.message();
-            let mut task = message.task(&message.recipients[0]).unwrap();
-            task.expires_at = host_now().wall_ms + 3_600_000;
-            task.prompt = "x".repeat(prompt);
-            let record = WorkRecord {
-                delegated: Admission::for_local(0),
-                deadline_passed: false,
-                cancel_id: None,
-                list_stop: None,
-                rollback_of: None,
-                principal: "local".into(),
-                attachment_owner: Sender::Local.owner(),
-                route: Some(AcceptedRoute {
-                    route_id: "r".into(),
-                    route_revision: 1,
-                    profile_id: "p".into(),
-                    profile_revision: 1,
-                }),
-                project: "local:project".into(),
-                named: None,
-                digest: hw::digest(b"task"),
-                status: WorkStatus {
-                    task_id: task.task_id.clone(),
-                    receipt_id: uuid::Uuid::new_v4().to_string(),
-                    state: WorkState::AwaitingResult,
-                    detail: "reply received; publishing its context".into(),
-                    result: None,
-                    resolved: None,
-                },
-                task,
-                turn_id: Some("turn-0".into()),
-                user_message_id: None,
-                message: None,
-            };
-            tx.execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'awaiting_result')",
-                rusqlite::params![record.task.task_id, serde_json::to_string(&record).unwrap()],
-            )
-            .unwrap();
+            let mut record = rig.record(&WorkTask {
+                expires_at: host_now().wall_ms + 3_600_000,
+                prompt: "x".repeat(prompt),
+                ..rig.task()
+            });
+            record.status.state = WorkState::AwaitingResult;
+            record.status.detail = "reply received; publishing its context".into();
+            record.turn_id = Some("turn-0".into());
+            insert_record(rig, &record);
             results::save_grant(
                 &tx,
                 &ReturnGrant {
-                    task_id: record.task.task_id.clone(),
-                    message_id: message.message_id.clone(),
-                    workflow_id: message.workflow_id.clone(),
-                    origin: Origin {
-                        target: record.task.target.clone(),
-                        control_gen,
-                        route: None,
-                    },
-                    recipient: record.task.target.clone(),
+                    task_id: record.task.task_id,
+                    workflow_id: record.task.workflow_id,
+                    origin: origin.clone(),
                     expires_at: record.task.expires_at,
-                    ended: None,
+                    sender_gone: false,
                 },
             )
             .unwrap();
@@ -5980,10 +5131,9 @@ principals = ["local"]
     }
 
     /// Records closed long ago, numbered `n` (`closed-<n>`), in every table
-    /// that keeps them: settled tasks, ended grants, replies, messages,
-    /// accepted, refused and expired sends with their publications,
-    /// launches and resolutions (to `sessions` in turn). None is open
-    /// (`open_records`).
+    /// that keeps them: settled tasks (of `sessions` in turn), ended grants,
+    /// replies, accepted, refused and expired sends, and launches. None is
+    /// open (`open_records`).
     fn add_closed_records(db: &rusqlite::Connection, n: std::ops::Range<usize>, sessions: &[&str]) {
         let tx = db.unchecked_transaction().unwrap();
         for i in n {
@@ -5994,7 +5144,8 @@ principals = ["local"]
             let session = sessions[i % sessions.len()];
             for (sql, state) in [
                 (
-                    "INSERT INTO work(id,record,state) VALUES(?1,'{}',?2)",
+                    "INSERT INTO work(id,record,state)
+                    VALUES(?1,json_object('agent',json_object('session_id',?3)),?2)",
                     settled,
                 ),
                 (
@@ -6006,28 +5157,17 @@ principals = ["local"]
                     next_try_ms,attempts) VALUES(?1,?1,?2,'',?1,0,'{}',0,0)",
                     replied,
                 ),
-                ("INSERT INTO messages(id,record) VALUES(?1,?2)", "{}"),
                 (
-                    "INSERT INTO outbox(message_id,envelope,state,detail,next_try_ms,created_ms)
+                    "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
                     VALUES(?1,'{}',?2,'',0,0)",
                     sent,
                 ),
-                (
-                    "INSERT INTO publications(message_id,record) VALUES(?1,?2)",
-                    "{}",
-                ),
-                ("INSERT INTO origins(message_id,record) VALUES(?1,?2)", "{}"),
                 ("INSERT INTO launches(id,record) VALUES(?1,?2)", "{}"),
-                (
-                    "INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,session_id,
-                    process_gen,record) VALUES(?1,?1,?1,'r',?2,'p','{}')",
-                    session,
-                ),
             ] {
-                let params: &[&dyn rusqlite::ToSql] = if sql.contains("?2") {
-                    &[&id, &state]
+                let params: &[&dyn rusqlite::ToSql] = if sql.contains("?3") {
+                    &[&id, &state, &session]
                 } else {
-                    &[&id]
+                    &[&id, &state]
                 };
                 tx.execute(sql, params).unwrap();
             }
@@ -6037,112 +5177,76 @@ principals = ["local"]
         tx.commit().unwrap();
     }
 
-    /// A return grant records why it ended only for an early end, its task
-    /// going on: a grant whose task was cancelled records none, its sender
-    /// gone or not; one whose sender left while its task waits records it.
+    /// A return grant records that its sender is gone only for an early end,
+    /// its task going on: a grant whose task was cancelled doesn't, its
+    /// sender gone or not.
     #[test]
     fn a_grant_records_why_it_ended_only_when_it_ended_early() {
-        use crate::runtime::collab::results::{self, EarlyEnd, Origin, ReturnGrant};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let (cancelled, waiting) = (rig.message(), rig.message());
-            for message in [&cancelled, &waiting] {
-                rig.publish(message);
-                let task = rig.work(message);
-                let mut gone = task.task.target.clone();
-                gone.session_id = SessionId::new().to_string();
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let tx = store.db.unchecked_transaction().unwrap();
-                results::save_grant(
-                    &tx,
-                    &ReturnGrant {
-                        task_id: task.task.task_id.clone(),
-                        message_id: message.message_id.clone(),
-                        workflow_id: message.workflow_id.clone(),
-                        origin: Origin {
-                            target: gone,
-                            control_gen: rig.bridge.host.control_gen("local"),
-                            route: None,
-                        },
-                        recipient: task.task.target.clone(),
-                        expires_at: message.expires_at,
-                        ended: None,
-                    },
-                )
-                .unwrap();
-                tx.commit().unwrap();
-            }
-            rig.bridge
-                .collab_cancel(None, &cancelled.recipients[0].recipient_id)
-                .unwrap();
-            idle(&mut rig, 300).await;
-            let ended = |message: &Message| -> (String, Option<EarlyEnd>) {
-                let store = rig.bridge.work.store.as_ref().unwrap();
-                let state = store
-                    .db
-                    .query_row(
-                        "SELECT state FROM return_grants WHERE task_id=?1",
-                        [&message.recipients[0].recipient_id],
-                        |r| r.get(0),
-                    )
-                    .unwrap();
-                let grant = results::grant(store, &message.recipients[0].recipient_id)
-                    .unwrap()
-                    .unwrap();
-                (state, grant.ended)
-            };
-            assert_eq!(ended(&cancelled), ("ended".to_string(), None));
-            assert_eq!(
-                ended(&waiting),
-                ("ended".to_string(), Some(EarlyEnd::SenderGone))
+            let (cancelled, waiting) = (
+                queued_with_grant_of_a_gone_sender(&rig),
+                queued_with_grant_of_a_gone_sender(&rig),
             );
+            // Sent from here, as `atem message cancel` needs it.
+            sent_from_here(&rig, &cancelled);
+            rig.bridge.collab_cancel(None, &cancelled).unwrap();
+            idle(&mut rig, 300).await;
+            let gone = |id: &str| {
+                assert_eq!(grant_state(&rig, id), "ended");
+                let store = rig.bridge.work.store.as_ref().unwrap();
+                results::grant(store, id).unwrap().unwrap().sender_gone
+            };
+            assert!(!gone(&cancelled));
+            assert!(gone(&waiting));
         });
     }
 
-    /// An identical reply without `--task` after its task closed (a day
-    /// past its deadline) answers as before the close: the recorded reply
-    /// (`results::replied_with`), as with `--task`; another reply still
-    /// finds no task.
+    /// A queued task of the rig's session under the open grant of a session
+    /// that isn't there; its id.
+    fn queued_with_grant_of_a_gone_sender(rig: &LocalRig) -> String {
+        let task = rig.task();
+        rig.enqueue(&task);
+        let mut origin = origin_of(rig);
+        origin.target.session_id = SessionId::new().to_string();
+        grant_from(rig, &task, origin);
+        task.task_id
+    }
+
+    /// The task `id` as one sent from here, by the rig's session.
+    fn sent_from_here(rig: &LocalRig, id: &str) {
+        let mut sent = addressed(rig, Some(origin_of(rig)));
+        sent.task_id = id.into();
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        let tx = store.db.unchecked_transaction().unwrap();
+        crate::runtime::collab::record(&tx, &sent, "accepted", "").unwrap();
+        tx.commit().unwrap();
+    }
+
+    /// An identical reply after its task closed (a day past its deadline)
+    /// answers as before the close: the recorded reply; another one is
+    /// refused.
     #[test]
     fn an_identical_reply_after_its_task_closed_answers_as_before() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let message = rig.message();
-            rig.publish(&message);
-            grant(&rig, &message);
-            rig.until(|r| r.work(&message).turn_id.is_some()).await;
-            let task = message.recipients[0].recipient_id.clone();
+            let sent = rig.task();
+            rig.enqueue(&sent);
+            rig.until(|r| r.work(&sent).turn_id.is_some()).await;
+            let task = sent.task_id.clone();
             let first = reply(&mut rig, &task, "the answer", &[]).unwrap();
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+            rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
                 .await;
             let retries = |rig: &mut LocalRig| {
-                let untasked = |rig: &mut LocalRig, text: &str| {
-                    rig.bridge
-                        .collab_reply(
-                            &rig.sid,
-                            crate::runtime::collab::ReplyRequest {
-                                task_id: None,
-                                text: text.into(),
-                                memory: vec![],
-                                vault: vec![],
-                            },
-                            &rig.sessions,
-                        )
-                        .map(|row| row.result_id)
-                        .map_err(|e| e.to_string())
-                };
-                [
-                    untasked(rig, "the answer"),
-                    reply(rig, &task, "the answer", &[]),
-                    untasked(rig, "another answer"),
-                ]
+                ["the answer", "another answer"].map(|text| reply(rig, &task, text, &[]))
             };
             let before = retries(&mut rig);
             assert_eq!(before[0], Ok(first.clone()));
+            assert!(before[1].is_err());
             let store = rig.bridge.work.store.as_ref().unwrap();
             store
-                .drop_payloads(message.expires_at + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
+                .drop_payloads(sent.expires_at + crate::runtime::host_work::PAYLOAD_RETENTION_MS)
                 .unwrap();
             assert!(
                 !store
@@ -6155,34 +5259,14 @@ principals = ["local"]
         });
     }
 
-    /// A queued local task under an open return grant, as
+    /// A queued local task under an open return grant, sent from here, as
     /// `collab_accept` records it; its id.
     fn queued_with_grant(rig: &LocalRig) -> String {
-        use crate::runtime::collab::results::{self, Origin, ReturnGrant};
-        let control_gen = rig.bridge.host.control_gen("local");
-        let id = insert_task(rig, WorkState::Queued, host_now().wall_ms + 60_000);
-        let task = stored_record(rig, &id);
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        let tx = store.db.unchecked_transaction().unwrap();
-        results::save_grant(
-            &tx,
-            &ReturnGrant {
-                task_id: id.clone(),
-                message_id: uuid::Uuid::new_v4().to_string(),
-                workflow_id: task.task.workflow_id.clone(),
-                origin: Origin {
-                    target: task.task.target.clone(),
-                    control_gen,
-                    route: None,
-                },
-                recipient: task.task.target.clone(),
-                expires_at: task.task.expires_at,
-                ended: None,
-            },
-        )
-        .unwrap();
-        tx.commit().unwrap();
-        id
+        let task = rig.task();
+        rig.enqueue(&task);
+        grant(rig, &task);
+        sent_from_here(rig, &task.task_id);
+        task.task_id
     }
 
     fn stored_record(rig: &LocalRig, id: &str) -> WorkRecord {

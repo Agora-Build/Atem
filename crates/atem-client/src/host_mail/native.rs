@@ -1,7 +1,7 @@
 //! A native member's sealed object for a host's native mailbox,
 //! **`atem-native-envelope`** (designs/offline-tasks.md §1, agreed with
 //! Astation, #120 7689760742; host-work-v1 §11.5, "Native envelopes"): a
-//! phone signs a task, or a cancel, an interrupt or a complete of one, with
+//! phone signs a task, or a cancel or an interrupt of one, with
 //! its device-list `auth_key` and seals it to a host's `host_enc_key`, so the
 //! Station can hold it while the host is offline. The host admits it when
 //! it reads its native mailbox, under `work_enqueue`'s checks.
@@ -33,12 +33,8 @@
 //!   eleven: the sender is a device, with no generation (device ids are
 //!   never reused and no entry changes a member's key).
 //! - **Plaintexts** (§1.5, [`NativePlain`]): `task` (`work_enqueue`'s
-//!   fields, no attachments), `cancel`, `interrupt` (with an optional
-//!   `rollback`) and `complete`. The `delete` kind of the agreed design is
-//!   gone: **owner decision 2026-12-15**, `interrupt` in its place, mapped to
-//!   `work_interrupt`, and its optional `rollback` (stop, then a rollback
-//!   task to the same session) the same day; both **for Astation's
-//!   agreement**.
+//!   fields, no attachments), `cancel` and `interrupt` (with an optional
+//!   `rollback`: stop, then a rollback task to the same session).
 //! - **The receiver's checks** ([`open_native_envelope`], §1.8): 1 to 6 in
 //!   the agreed order, with the sender's rules for a native.
 //!   `control` is no check here: it is authority, judged at admission
@@ -117,12 +113,18 @@ use crate::signed::{SealedPart, SignedObject};
 /// ([`super::receive::reason`]).
 pub mod reason {
     pub use crate::host_mail::receive::reason::{
-        ATTACHMENTS_NOT_ALLOWED, BAD_SIGNATURE, BAD_TIMES, CREATED_TOO_FAR_AHEAD,
-        ENC_KEY_NOT_ACCEPTED, EXPIRED, LIFETIME_TOO_LONG, MALFORMED, NOT_FOR_THIS_HOST,
-        OPEN_FAILED, PIN_MISMATCH, PLAINTEXT_MALFORMED, PLAINTEXT_MISMATCH, PLAINTEXT_NULL,
-        PLAINTEXT_TOO_LARGE, RECIPIENT_GENERATION, REMOVED_SENDER, SEALED_HASH_MISMATCH,
-        SIGNED_AT_HEAD_WRONG_HASH, UNKNOWN_SENDER, WRONG_KIND,
+        BAD_SIGNATURE, BAD_TIMES, CREATED_TOO_FAR_AHEAD, ENC_KEY_NOT_ACCEPTED, EXPIRED,
+        LIFETIME_TOO_LONG, MALFORMED, NOT_FOR_THIS_HOST, OPEN_FAILED, PIN_MISMATCH,
+        PLAINTEXT_MALFORMED, PLAINTEXT_NULL, PLAINTEXT_TOO_LARGE, RECIPIENT_GENERATION,
+        REMOVED_SENDER, SEALED_HASH_MISMATCH, SIGNED_AT_HEAD_WRONG_HASH, UNKNOWN_SENDER,
+        WRONG_KIND,
     };
+
+    /// Check 6: an id, the host, the target or the expiry the plaintext
+    /// names contradicts the body's.
+    pub const PLAINTEXT_MISMATCH: &str = "plaintext_mismatch";
+    /// Check 6: a task with attachments or a mark (none in this version).
+    pub const ATTACHMENTS_NOT_ALLOWED: &str = "attachments_not_allowed";
 
     /// Check 3: the device is a member, but not a native one (a service).
     /// Settled at any head: a member's kind never changes.
@@ -439,12 +441,6 @@ pub enum NativePlain {
         task_id: String,
         rollback: Option<NativeRollback>,
     },
-    /// `{"kind":"complete","task_id":…,"result":…}`: `work_complete`, with
-    /// a `memory` or `vault` snapshot.
-    Complete {
-        task_id: String,
-        result: ContextSnapshot,
-    },
 }
 
 impl NativePlain {
@@ -452,17 +448,14 @@ impl NativePlain {
     pub fn task_id(&self) -> &str {
         match self {
             NativePlain::Task { task, .. } => &task.task_id,
-            NativePlain::Cancel { task_id }
-            | NativePlain::Interrupt { task_id, .. }
-            | NativePlain::Complete { task_id, .. } => task_id,
+            NativePlain::Cancel { task_id } | NativePlain::Interrupt { task_id, .. } => task_id,
         }
     }
 
     /// The grammar every reader and builder holds it to (what
     /// [`parse`](Self::parse) reads as its shape): a task's `host`
     /// as `work_enqueue`'s, its task and workflow ids UUID v4s; a stop's
-    /// task a UUID v4; a rollback's task a UUID v4 that isn't the interrupted one; a
-    /// complete's snapshot one `work_complete` takes. A task's own content
+    /// task a UUID v4; a rollback's task a UUID v4 that isn't the interrupted one. A task's own content
     /// ([`refusal`](Self::refusal)) is step 6's check against the body.
     fn check(&self) -> Result<()> {
         let ok = match self {
@@ -476,7 +469,6 @@ impl NativePlain {
             NativePlain::Interrupt { task_id, rollback } => {
                 is_uuid_v4(task_id) && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
             }
-            NativePlain::Complete { task_id, result } => is_uuid_v4(task_id) && result.valid(),
         };
         if ok {
             Ok(())
@@ -496,9 +488,6 @@ impl NativePlain {
                 Some(rollback) => json!({"kind": "interrupt", "task_id": task_id,
                                          "rollback": value_of(rollback)?}),
             },
-            NativePlain::Complete { task_id, result } => {
-                json!({"kind": "complete", "task_id": task_id, "result": value_of(result)?})
-            }
         })
     }
 
@@ -534,8 +523,7 @@ impl NativePlain {
     /// [`RESERVED_OBJECT_BYTES`]. The Station tells objects apart by size
     /// only, so a task never takes the reserve its sender's quotas keep for
     /// objects of at most 4 KiB: a full queue of tasks never blocks their
-    /// cancel or interrupt, or a complete whose result is small (one with a
-    /// large result is over 4 KiB and gets no reserve).
+    /// cancel or interrupt.
     ///
     /// The size is the object's compact JSON (a put's object as the builder
     /// writes it, [`MailboxPut::new`]): the body with its 64-hex
@@ -588,7 +576,7 @@ impl NativePlain {
 
     /// Exactly what [`sealed_bytes`](Self::sealed_bytes) writes (§1.8, step
     /// 6): at most [`MAX_PLAINTEXT_BYTES`], strict I-JSON with no `null`, one
-    /// of the four shapes with exactly its fields (a `rollback` exactly
+    /// of the three shapes with exactly its fields (a `rollback` exactly
     /// `{task_id}`; a task's optional `pad`, spaces only, at most
     /// [`MAX_PAD_BYTES`], read and dropped), its grammar, and nothing but
     /// the canonical form.
@@ -635,15 +623,6 @@ impl NativePlain {
                     rollback,
                 }
             }
-            "complete" => {
-                exact(&o, &["kind", "task_id", "result"])?;
-                NativePlain::Complete {
-                    task_id: take(&mut o, "task_id")?,
-                    result: take(&mut o, "result")?,
-                }
-            }
-            // `delete` among them: no longer a kind (owner decision
-            // 2026-12-15).
             _ => return Err(Error::Malformed("kind")),
         };
         plain.check()?;
@@ -682,10 +661,10 @@ impl NativePlain {
             atem_device_id: fields.recipient.host_id.clone(),
             host_trust_gen: fields.recipient.host_trust_gen,
         };
-        if *host != ours || !host.contains(&task.target) || task.expires_at != fields.expires_at {
+        if *host != ours || task.target.host() != host || task.expires_at != fields.expires_at {
             return Some(PLAINTEXT_MISMATCH);
         }
-        if !task.attachments.is_empty() {
+        if !task.screenshots().is_empty() {
             return Some(ATTACHMENTS_NOT_ALLOWED);
         }
         if !task.valid(host) {
@@ -714,7 +693,7 @@ impl std::fmt::Debug for NativePlain {
                     "context",
                     &task.context.iter().map(Snapshot).collect::<Vec<_>>(),
                 )
-                .field("attachments", &task.attachments.len())
+                .field("screenshots", &task.screenshots().len())
                 .finish(),
             NativePlain::Cancel { task_id } => {
                 f.debug_struct("Cancel").field("task_id", task_id).finish()
@@ -723,11 +702,6 @@ impl std::fmt::Debug for NativePlain {
                 .debug_struct("Interrupt")
                 .field("task_id", task_id)
                 .field("rollback", rollback)
-                .finish(),
-            NativePlain::Complete { task_id, result } => f
-                .debug_struct("Complete")
-                .field("task_id", task_id)
-                .field("result", &Snapshot(result))
                 .finish(),
         }
     }
@@ -814,9 +788,7 @@ fn seal_bytes(
 /// It refuses, before anything is signed, a body out of its grammar or
 /// with times no receiver takes (`expires_at` not after `created_at`, or
 /// more than 24 h after it: `Malformed("times")`), a plaintext over
-/// [`MAX_PLAINTEXT_BYTES`] (`TooLarge`: only a `complete` with a large
-/// snapshot can be, §1.7; it waits for a channel), and a plaintext step 6
-/// would refuse for what it says ([`NativePlain::refusal`], as `Malformed`
+/// [`MAX_PLAINTEXT_BYTES`] (`TooLarge`), and a plaintext step 6 would refuse for what it says ([`NativePlain::refusal`], as `Malformed`
 /// with the receiver's reason).
 /// What the receiver judges from its own state (the sender's standing, the
 /// head, the times) isn't the builder's.

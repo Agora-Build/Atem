@@ -461,7 +461,7 @@ impl Rig {
         );
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         let astation_in_the_room = via == Via::Relay;
         let (astation, relay_events) = FakeAstation::start_relay(move |_| Reply::Station {

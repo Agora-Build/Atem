@@ -47,8 +47,8 @@ shared core's, so Astation's apps use it too): 1–128 bytes of
 `[A-Za-z0-9-]` of an id's ASCII, so a `.`, `_` or `:` would name another
 room than the host's. Every place that reads a stored `atem_id` uses it
 (`AtemConfig::load`, `AtemConfig::stored_atem_id`, `identity::atem_id`,
-`atem status`); the selectors' `atem:<atem_id>` (`session::select`) and the
-selected Station's routing context (`station_route`) check the same rule.
+`atem status`); the selected Station's routing context (`station_route`) checks
+the same rule.
 
 **Built once** (`identity::build_atem_id(hostname, instance_id)`), then
 stored (`identity::atem_id`: the stored id when it is one, else built and

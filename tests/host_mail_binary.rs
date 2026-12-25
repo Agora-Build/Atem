@@ -22,10 +22,12 @@
 mod support;
 
 use atem_client::control::RefusedCall;
+use atem_client::encoding::Hash32;
 use atem_client::host_mail::ResultPlain;
 use atem_client::host_mail::mailbox::{MailboxDone, MailboxToStation, PutRefusal};
+use atem_client::host_mail::status::Delivery;
+use atem_client::project_repos::ReposDocument;
 use atem_client::session::host_work::WorkState;
-use atem_client::session::messages::Delivery;
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -36,9 +38,10 @@ use std::time::{Duration, Instant};
 use support::astation::{ASTATION, Event, FakeAstation, RelayEvent, Reply, write_verified_pairing};
 use support::delegated::{WAIT, hosting_toml, private};
 use support::host_clock::HostClock;
+use support::project_repos::{checkout, keep};
 use support::r9::write_pin;
-use support::r9log::{TestLog, secret};
-use support::sender::{Receiver, SenderHost};
+use support::r9log::{TestLog, project_id, secret};
+use support::sender::{Item, PROJECT, Receiver, SenderHost};
 use support::station::{FakeStation, Held, MailboxQuota, Pump};
 use support::{Sandbox, within};
 
@@ -62,9 +65,6 @@ const NO_RELAY: &str = "http://127.0.0.1:1";
 /// A call's deadline on the host's monotonic clock (the Station's 30 s and
 /// a 5 s grace, §11.5 rule 8).
 const CALL_DEADLINE: u64 = 35_000;
-/// The signed project that lets the sending host give this host tasks
-/// ([`Rig::admitting`]).
-const PROJECT: &str = "hm";
 /// The mailbox's reasons, as `atem status` and the dump give them
 /// (`MailboxClient::closed`).
 const READ_TO_HEAD: &str = "host senders' mailbox read to its head";
@@ -110,6 +110,8 @@ struct Rig {
     relay_url: String,
     /// The sending host, in trust generation 1.
     sender: SenderHost,
+    /// The digest of [`PROJECT`]'s repos document.
+    repos: Hash32,
 }
 
 impl Rig {
@@ -132,31 +134,23 @@ impl Rig {
         Rig::build(Via::Relay, true)
     }
 
-    /// [`Rig::admitting`], this host sending too: the route `backend`
-    /// consents to `local` and takes results, so a reply another host
-    /// sends back is delivered into the session that sent the message
-    /// (design II.4.4).
-    fn sending() -> Rig {
-        Rig::build_with(Via::Relay, true, true, false)
-    }
-
     /// [`Rig::admitting`], the other host ([`OTHER_HOST`]) a second sending
     /// host: project [`PROJECT`] lists it too.
     fn admitting_two() -> Rig {
-        Rig::build_with(Via::Relay, true, false, true)
+        Rig::build_with(Via::Relay, true, true)
     }
 
     /// [`Rig::start`] on the relay, the other host ([`OTHER_HOST`]) a
     /// second sending host: project [`PROJECT`] lists it too.
     fn start_two() -> Rig {
-        Rig::build_with(Via::Relay, false, false, true)
+        Rig::build_with(Via::Relay, false, true)
     }
 
     fn build(via: Via, admitting: bool) -> Rig {
-        Rig::build_with(via, admitting, false, false)
+        Rig::build_with(via, admitting, false)
     }
 
-    fn build_with(via: Via, admitting: bool, sending: bool, two: bool) -> Rig {
+    fn build_with(via: Via, admitting: bool, two: bool) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("host mail host");
@@ -176,15 +170,20 @@ impl Rig {
             log.append(support::r9log::MAC, sender.enc_key_action());
         }
         // The project that lets the sending host message this one
-        // (designs/projects.md §6): messaging on.
+        // (designs/projects.md §6), messaging on; the home the fake agent
+        // runs in is a checkout of its one repo.
         let hosts: &[&str] = if two {
             &[HOST, SENDER, OTHER_HOST]
         } else {
             &[HOST, SENDER]
         };
-        log.set_project(PROJECT, hosts, true);
+        let repo = checkout(&sandbox.home, "backend");
+        let document = ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
+        keep(&sandbox.config(), &document);
+        let repos = document.repos_hash();
+        log.set_project_repos(PROJECT, hosts, true, Some(repos));
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-        // The host's profile and route, its fake agent.
+        // The host's profile, its fake agent.
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -194,36 +193,7 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let mac = format!("member:{}", support::r9log::MAC);
-        let (local, results) = if sending {
-            (r#", "local""#, "results = true")
-        } else {
-            ("", "")
-        };
-        let toml = if !admitting {
-            hosting_toml(&sandbox.home, &env_file, std::slice::from_ref(&mac))
-        } else {
-            format!(
-                r#"
-{folders}
-[[profiles]]
-id = "backend"
-revision = 1
-label = "Backend"
-provider = "claude"
-env_names = ["CLAUDE_CLI_BIN", "FAKE_DIR"]
-env_file = {env:?}
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend"
-principals = [{mac:?}{local}]
-{results}
-"#,
-                folders = support::folders_toml(&sandbox.home),
-                env = env_file.to_str().unwrap()
-            )
-        };
+        let toml = hosting_toml(&sandbox.home, &env_file);
         private(&sandbox.config().join("runtime.toml"), &toml);
         let faults = sandbox.dir.path().join("faults");
         std::fs::create_dir_all(&faults).unwrap();
@@ -264,6 +234,7 @@ principals = [{mac:?}{local}]
             via,
             relay_url,
             sender,
+            repos,
         };
         rig.runtime = Some(rig.spawn());
         rig.link.set(rig.next_link(0));
@@ -788,31 +759,21 @@ impl Rig {
         found.unwrap()
     }
 
-    /// Message `message_id`'s task records (`work`), in order.
-    fn tasks_of(&self, message_id: &str) -> Vec<Value> {
-        let db = self.db();
-        let mut q = db
-            .prepare(
-                "SELECT record FROM work WHERE json_extract(record,'$.message.message_id')=?1
-                ORDER BY rowid",
-            )
-            .unwrap();
-        q.query_map([message_id], |r| r.get::<_, String>(0))
-            .unwrap()
-            .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
-            .collect()
-    }
-
-    /// Whether the store holds a message record of `message_id`.
-    fn has_message(&self, message_id: &str) -> bool {
+    /// Whether the item `id` was admitted: the store holds its task.
+    fn admitted(&self, id: &str) -> bool {
         self.store().is_some_and(|db| {
-            db.query_row(
-                "SELECT count(*) FROM messages WHERE id=?1",
-                [message_id],
-                |r| r.get::<_, i64>(0),
-            )
+            db.query_row("SELECT count(*) FROM work WHERE id=?1", [id], |r| {
+                r.get::<_, i64>(0)
+            })
             .is_ok_and(|n| n == 1)
         })
+    }
+
+    /// [`PROJECT`]'s `messaging` turned `on` or off, for this host and the
+    /// sending host, in the test's list.
+    fn messaging(&mut self, on: bool) {
+        self.log
+            .set_project_repos(PROJECT, &[HOST, SENDER], on, Some(self.repos));
     }
 
     /// The runtime stops (SIGKILL), its link ended.
@@ -824,28 +785,24 @@ impl Rig {
     }
 }
 
-/// The state of the first task a status names (`resolved`), when it is
-/// message `message_id`'s.
-fn resolved_state(status: &ResultPlain, message_id: &str) -> Option<WorkState> {
+/// The state a status names for the item `id`'s task, when it is that
+/// item's.
+fn state_of(status: &ResultPlain, id: &str) -> Option<WorkState> {
     match status {
         ResultPlain::Status {
-            message_id: id,
+            message_id,
             recipients,
-        } if id == message_id => match &recipients[0].delivery {
-            Delivery::Resolved { tasks } => Some(tasks[0].state),
-            _ => None,
+        } if message_id == id => match &recipients[0].delivery {
+            Delivery::Work { work } => Some(work.state),
+            Delivery::Refused { .. } => None,
         },
         _ => None,
     }
 }
 
-/// The selector task id of `message`'s first recipient on session `sid`.
-fn task_of(message: &atem_client::session::messages::Message, sid: &str) -> Value {
-    json!(atem_client::session::select::selector_task_id(
-        &message.message_id,
-        &message.recipients[0].recipient_id,
-        sid,
-    ))
+/// `item`'s task: its id is the item's.
+fn task_of(item: &Item) -> Value {
+    json!(item.id)
 }
 
 impl Drop for Rig {
@@ -945,7 +902,7 @@ fn the_fake_mailbox_follows_the_put_rules() {
             &atem_client::KeyId::new("host_key"),
             &fields,
             &atem_client::host_mail::EnvelopePlain::Cancel {
-                task_id: uuid::Uuid::new_v4().to_string(),
+                id: uuid::Uuid::new_v4().to_string(),
             },
             &to.enc_pub,
         )
@@ -1016,7 +973,10 @@ fn the_fake_mailbox_follows_the_put_rules() {
         PutRefusal::Forbidden
     );
     // Expired.
-    let mut fields = sender.fields(&to, head);
+    let mut fields = atem_client::host_mail::MailBody::from_object(&a)
+        .unwrap()
+        .1
+        .fields();
     fields.created_at -= 2 * 60 * 60 * 1000;
     fields.expires_at -= 2 * 60 * 60 * 1000;
     let expired = {
@@ -1027,7 +987,7 @@ fn the_fake_mailbox_follows_the_put_rules() {
             &atem_client::KeyId::new("host_key"),
             &fields,
             &atem_client::host_mail::EnvelopePlain::Cancel {
-                task_id: uuid::Uuid::new_v4().to_string(),
+                id: uuid::Uuid::new_v4().to_string(),
             },
             &to.enc_pub,
         )
@@ -2008,17 +1968,13 @@ fn an_identity_change_on_the_live_link_sends_only_the_retired_stores_done_under_
 // ── Admission (design II.4.2 step 7, II.4.4, II.7; VII.B 23, 28, 30, 31, 34,
 // 35, 37) ──
 
-/// A host sender's request reaches this host's agent (`atem:<this host>`
-/// matched against its own `host_id`): admitted into a task delegated as
-/// the sending host's, it starts once host senders' gate opens (the
-/// mailbox read to its head, its request decided), runs on the fake agent and
-/// completes at its turn's end; the statuses come back to the sending
-/// host's mailbox (opened with the shared core): the resolution first, then
-/// the task's later states, and its answer, the turn's last text, as the
-/// task's one result. Nobody completes a task from the sender's side: the
-/// sending host's `complete` is then refused as a plaintext this host
-/// doesn't read (no inbox row; `invalid_request` by its own id), the task
-/// as it was.
+/// A host sender's request reaches the one agent of its project on this
+/// host: admitted into a task delegated as the sending host's, its id the
+/// item's, it starts once host senders' gate opens (the mailbox read to its
+/// head, its request decided), runs on the fake agent and completes at its
+/// turn's end; the statuses come back to the sending host's mailbox (opened
+/// with the shared core), and its answer, the turn's last text, as the
+/// task's one result.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2029,29 +1985,14 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
     rig.online();
     let sid = rig.launch();
     let to = rig.receiver(1);
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_RUNS");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
-    let first = rig.until_status("the resolution", |s| {
-        resolved_state(s, &message.message_id).is_some()
-    });
-    let ResultPlain::Status { recipients, .. } = &first else {
-        unreachable!()
-    };
-    let Delivery::Resolved { tasks } = &recipients[0].delivery else {
-        unreachable!()
-    };
-    assert_eq!(tasks[0].task_id, task.as_str().unwrap());
-    assert_eq!(
-        recipients[0].recipient_id,
-        message.recipients[0].recipient_id
-    );
+    let item = rig.sender.task("HM_RUNS");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
+    rig.until_status("a first status", |s| state_of(s, &item.id).is_some());
     support::delegated::in_turn(&rig, &task, "HM_RUNS");
     support::delegated::complete_turn(&rig, &task);
     rig.until_status("completed", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Completed)
+        state_of(s, &item.id) == Some(WorkState::Completed)
     });
     let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
     let ResultPlain::Result { task_id, reply } = &result else {
@@ -2071,40 +2012,12 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
         ),
         (&json!("host"), &json!(SENDER))
     );
+    assert_eq!(record["agent"]["session_id"], sid, "the agent chosen");
     let done = support::delegated::stored(&rig, &task);
     assert_eq!(
         done["detail"], "turn done; its final answer is the reply",
         "{done}"
     );
-    // The sending host's `complete`: a plaintext this host doesn't read.
-    let result = atem_client::session::host_work::ContextSnapshot {
-        kind: atem_client::session::host_work::ContextKind::Memory,
-        id: "mem_hm".into(),
-        version: 1,
-        digest: atem_client::session::host_work::digest(b"done"),
-        text: "done".into(),
-    };
-    let complete = rig.sender.stop(
-        &to,
-        rig.log.log.head(),
-        task.as_str().unwrap(),
-        Some(result),
-    );
-    rig.put(&complete);
-    rig.until_status("the complete refused", |s| {
-        *s == ResultPlain::Refusal {
-            object_id: id_of(&complete),
-            refused: "invalid_request".into(),
-        }
-    });
-    assert_eq!(
-        rig.refused(),
-        vec![("plaintext_malformed".to_owned(), false)],
-        "its one refusal row, its report sent (none owed)"
-    );
-    assert!(rig.inbox().is_empty(), "no inbox row");
-    assert_eq!(rig.count("mail_stops"), 0, "no early stop");
-    assert_eq!(support::delegated::stored(&rig, &task), done);
 }
 
 /// VII.B 31: a `cancel` from the sending host sits in this host's mailbox
@@ -2120,20 +2033,18 @@ fn a_host_senders_request_runs_on_an_agent_and_its_statuses_come_back() {
 fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
     let mut rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
     rig.fault("hold_host_work");
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_CANCELLED");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
-    rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
+    let item = rig.sender.task("HM_CANCELLED");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
+    rig.within("admitted", || rig.admitted(&item.id));
     rig.offline();
     rig.kill();
     let cancel = rig
         .sender
-        .stop(&to, rig.log.log.head(), task.as_str().unwrap(), None);
+        .cancel_of(&to, rig.log.log.head(), task.as_str().unwrap());
     rig.put(&cancel);
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
     rig.start_again();
@@ -2141,13 +2052,11 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
     support::delegated::wait_stored(&rig, &task, "cancelled", "cancelled before submission");
     support::delegated::never_ran(&rig, &task, "HM_CANCELLED");
     rig.until_status("cancelled", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Cancelled)
+        state_of(s, &item.id) == Some(WorkState::Cancelled)
     });
-    let later = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_AFTER");
+    let later = rig.sender.task("HM_AFTER");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &later));
-    support::delegated::in_turn(&rig, &task_of(&later, &sid), "HM_AFTER");
+    support::delegated::in_turn(&rig, &task_of(&later), "HM_AFTER");
 }
 
 /// Final readings item 6's proviso (#120 comment 7028723996), two sending
@@ -2166,23 +2075,21 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
 fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
     let mut rig = Rig::admitting_two();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
     let other = SenderHost::new(&rig.log, OTHER_HOST, 1, &secret("host mail other host"));
     let head = rig.log.log.head();
     rig.fault("hold_host_work");
-    let a = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_GATE_A");
+    let a = rig.sender.task("HM_GATE_A");
     rig.put(&rig.sender.request_of(&to, head, &a));
-    rig.within("A's admitted", || !rig.tasks_of(&a.message_id).is_empty());
-    let b = other.message(&to, &[&format!("atem:{HOST}")], 1, "HM_GATE_B");
+    rig.within("A's admitted", || rig.admitted(&a.id));
+    let b = other.task("HM_GATE_B");
     other.put_stored(&mut rig.station(), &other.request_of(&to, head, &b));
-    rig.within("B's admitted", || !rig.tasks_of(&b.message_id).is_empty());
-    let (a_task, b_task) = (task_of(&a, &sid), task_of(&b, &sid));
+    rig.within("B's admitted", || rig.admitted(&b.id));
+    let (a_task, b_task) = (task_of(&a), task_of(&b));
     // A's cancel committed, admission held.
     rig.fault("hold_admission");
-    rig.put(&rig.sender.stop(&to, head, a_task.as_str().unwrap(), None));
+    rig.put(&rig.sender.cancel_of(&to, head, a_task.as_str().unwrap()));
     rig.within("A's cancel committed", || rig.inbox().len() == 1);
     rig.until_mailbox("A's row holds A only", |m| holds_only(m, &[SENDER]));
     // Started again, the cancel still waiting.
@@ -2207,7 +2114,7 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
 /// committed (its task and its status), while the page's `mailbox_done`
 /// waits unanswered. Started again, the owed done goes, the status is put
 /// once (counted at the Station's door: it keeps an object once however
-/// often it is put), and nothing is applied twice: one message record.
+/// often it is put), and nothing is applied twice: one task.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2218,8 +2125,8 @@ fn a_kill_after_admission_applies_nothing_twice() {
     let mut rig = Rig::admitting();
     let to = rig.receiver(1);
     rig.fault("crash_after_admission_commit");
-    let message = rig.sender.message(&to, &["tag:nobody"], 1, "HM_ONCE");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
+    let item = rig.sender.task("HM_ONCE");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
     rig.announce();
     let (held, _) = rig.hold(is_done);
     let deadline = Instant::now() + WAIT;
@@ -2235,36 +2142,25 @@ fn a_kill_after_admission_applies_nothing_twice() {
     rig.sandbox.track();
     rig.runtime = None;
     assert_eq!(status.signal(), Some(libc::SIGKILL));
-    assert!(rig.has_message(&message.message_id));
+    assert!(rig.admitted(&item.id));
     assert_eq!(rig.count("mail_outbox"), 1, "its status committed with it");
     assert_eq!(rig.owed().len(), 1, "the done unanswered");
     rig.start_again();
     rig.online();
     rig.within("the owed done answered", || rig.owed().is_empty());
-    let status = rig.until_status("the status", |s| {
-        matches!(s, ResultPlain::Status { message_id, .. } if *message_id == message.message_id)
-    });
-    let ResultPlain::Status { recipients, .. } = status else {
-        unreachable!()
-    };
-    assert_eq!(recipients[0].delivery, Delivery::NoMatch {});
+    rig.until_status("the status", |s| state_of(s, &item.id).is_some());
     rig.two_passes();
     assert_eq!(rig.put_ids().len(), 1, "put once: {:?}", rig.put_ids());
     assert_eq!(rig.statuses().len(), 1);
-    assert_eq!(rig.count("messages"), 1);
-    assert_eq!(
-        rig.tasks_of(&message.message_id).len(),
-        0,
-        "no_match: no task"
-    );
+    assert_eq!(rig.count("work"), 1);
     assert!(rig.inbox().is_empty());
 }
 
 /// VII.B 30 at admission (designs/projects.md §6): a request opened while
 /// its sender could message this host (admission held meanwhile) and
-/// admitted after their project's `messaging` was turned off is stored
-/// with its recipient refused (`forbidden`); an envelope read after it is
-/// refused at its opening (`no_messaging_project`); with messaging on again
+/// admitted after their project's `messaging` was turned off is refused
+/// (`forbidden`), no task made; an envelope read after it is refused at its
+/// opening (`no_messaging_project`); with messaging on again
 /// a request is admitted.
 #[test]
 #[cfg_attr(
@@ -2277,44 +2173,37 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     let to = rig.receiver(1);
     let before = rig.log.log.head();
     rig.fault("hold_admission");
-    let early = rig.sender.message(&to, &["tag:nobody"], 1, "HM_EARLY");
+    let early = rig.sender.task("HM_EARLY");
     rig.put(&rig.sender.request_of(&to, before, &early));
     rig.within("opened", || rig.inbox().len() == 1);
-    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
+    rig.messaging(false);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
     rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
     std::fs::remove_file(rig.faults().join("hold_admission")).unwrap();
-    let status = rig.until_status(
-        "the early request's status",
-        |s| matches!(s, ResultPlain::Status { message_id, .. } if *message_id == early.message_id),
-    );
-    let ResultPlain::Status { recipients, .. } = status else {
-        unreachable!()
-    };
-    assert_eq!(
-        recipients[0].delivery,
-        Delivery::Refused {
-            code: "forbidden".into()
+    rig.until_status("the early request refused", |s| {
+        *s == ResultPlain::Refusal {
+            object_id: early.id.clone(),
+            refused: "forbidden".into(),
         }
-    );
-    assert!(rig.tasks_of(&early.message_id).is_empty());
+    });
+    assert!(!rig.admitted(&early.id));
     // An envelope read now: refused at its opening.
-    let late = rig.sender.message(&to, &["tag:nobody"], 1, "HM_LATE");
+    let late = rig.sender.task("HM_LATE");
     rig.put(&rig.sender.request_of(&to, before, &late));
     rig.within("refused", || {
         rig.refused()
             .iter()
             .any(|(reason, _)| reason == "no_messaging_project")
     });
-    assert!(!rig.has_message(&late.message_id));
-    rig.log.set_project(PROJECT, &[HOST, SENDER], true);
+    assert!(!rig.admitted(&late.id));
+    rig.messaging(true);
     rig.station().set_log(&rig.log);
-    let fresh = rig.sender.message(&to, &["tag:nobody"], 1, "HM_FRESH");
+    let fresh = rig.sender.task("HM_FRESH");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &fresh));
-    rig.within("admitted", || rig.has_message(&fresh.message_id));
+    rig.within("admitted", || rig.admitted(&fresh.id));
 }
 
 /// VII.B 28: the Station withholds the entry that turns the project's
@@ -2333,17 +2222,15 @@ fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
     use support::r9::Router;
     let mut rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
     rig.fault("hold_host_work");
     let before = rig.log.log.head();
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_STOPPED");
-    rig.put(&rig.sender.request_of(&to, before, &message));
-    let task = task_of(&message, &sid);
-    rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
-    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
+    let item = rig.sender.task("HM_STOPPED");
+    rig.put(&rig.sender.request_of(&to, before, &item));
+    let task = task_of(&item);
+    rig.within("admitted", || rig.admitted(&item.id));
+    rig.messaging(false);
     let entry = rig.log.entries.last().unwrap().object().to_json();
     let ids = HostIds {
         account: ACCOUNT,
@@ -2353,50 +2240,44 @@ fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
     let mut mac = Dev::new_via(&mut r, "direct", ids, &rig.log, support::r9log::MAC, false);
     mac.carry(&mut r, &[entry]);
     support::delegated::wait_stored(&rig, &task, "failed", "sender's authorization narrowed");
-    let late = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_LATE");
+    let late = rig.sender.task("HM_LATE");
     rig.put(&rig.sender.request_of(&to, before, &late));
     rig.within("refused", || {
         rig.refused()
             .iter()
             .any(|(reason, _)| reason == "no_messaging_project")
     });
-    assert!(!rig.has_message(&late.message_id));
+    assert!(!rig.admitted(&late.id));
 }
 
 /// Host-work-v1 §11.2, §11.5 (Astation's ask, #120 comment 7028723996),
 /// over the Mac's native channel (the owner: a native member holding
-/// `control`): a host sender's request admitted into a selector task (its
-/// UUID v5) on this host's agent is the owner's to manage from Astation or
-/// a phone. `work_query` gives its status in the agent's turn,
-/// `work_interrupt` writes one Esc and answers that status, and once its
-/// agent exits mid-turn (`outcome_unknown`, `agent exited`) `work_resolve`
-/// marks it failed, `resolved` by the Mac, and the status the sending host
-/// gets shows it failed. The client core sends each request and takes each
-/// result (a UUID v5 task id). Answered `forbidden`, exactly as a missing
-/// task: the Mac naming a UUID v5 of no task; a service holding `notify` on
-/// this host naming the task (its channel lets the request through, the
-/// host's control state reads, so the runtime's gate answers it); and a
-/// viewer (a native member without `control`), which its channel refuses
-/// before decoding, as it refuses every directed-work request of it.
+/// `control`): a host sender's task on this host's agent is the owner's to
+/// manage from Astation or a phone. `work_query` gives its status in the
+/// agent's turn, `work_interrupt` writes one Esc and answers that status,
+/// and once its agent exits mid-turn (`outcome_unknown`, `agent exited`)
+/// `work_resolve` marks it failed, `resolved` by the Mac, and the status the
+/// sending host gets shows it failed. Answered `forbidden`, exactly as a
+/// missing task: a service holding `notify` on this host naming the task
+/// (its channel lets the request through, the host's control state reads,
+/// so the runtime's gate answers it); and a viewer (a native member without
+/// `control`), which its channel refuses before decoding, as it refuses
+/// every directed-work request of it.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
+fn the_owner_manages_a_host_senders_task_over_its_channel() {
     use support::delegated::{Dev, HostIds, HostRig, escs, in_turn, wait_stored};
     use support::r9::Router;
     let mut rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_OWNER");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
+    let item = rig.sender.task("HM_OWNER");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
     in_turn(&rig, &task, "HM_OWNER");
     let ids = HostIds {
         account: ACCOUNT,
@@ -2427,11 +2308,6 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
         (&task, &json!("submitted")),
         "{query}"
     );
-    let nothing = json!(atem_client::session::select::selector_task_id(
-        &support::delegated::uuid(),
-        &support::delegated::uuid(),
-        &sid
-    ));
     let missing = json!(support::delegated::uuid());
     // The same answer as a missing task's: the code, and no field but the
     // exchange's own ids differs.
@@ -2446,11 +2322,6 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
         assert_eq!(refused["code"], "forbidden", "{what}: {refused}");
         assert_eq!(strip(refused), strip(absent), "{what}: as a missing task");
     };
-    for op in ["work_query", "work_interrupt", "work_resolve"] {
-        let refused = ask(&mut mac, &mut r, op, &nothing);
-        let absent = ask(&mut mac, &mut r, op, &missing);
-        same(&refused, &absent, op);
-    }
     // The service reaches the runtime: its channel takes a directed-work
     // request of it (it holds `notify`), its own task id reads as a task
     // the host doesn't have, and the task the owner's gate keeps from it
@@ -2500,42 +2371,37 @@ fn the_owner_manages_a_host_senders_selector_task_over_its_channel() {
     );
     wait_stored(&rig, &task, "failed", "agent exited");
     rig.until_status("its status shows it failed", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Failed)
+        state_of(s, &item.id) == Some(WorkState::Failed)
     });
     std::fs::remove_file(rig.fake_dir().join("exit")).unwrap();
 }
 
 /// Host-work-v1 §11.2 (Astation's ask, #120 comment 7082465179), over the
-/// Mac's native channel (the owner): a host sender's selector task's reply,
-/// read with `reply_query` naming its UUID v5. In the agent's turn there is
-/// none yet (`null`); once the agent replied (`atem message reply`), the
-/// reply as submitted, its `result_id` the task's own, exactly the reply
-/// the sending host got back as its result. The client core sends each
-/// request and takes each result. It is a read: asked twice, nothing is put
-/// or owed again, the store's result rows stay as they were, and the task
-/// still awaits its result. Answered `forbidden`, exactly as a missing
-/// task: the Mac naming a UUID v5 of no task; a service holding `notify` on
-/// this host naming the task (its channel lets the request through, the
-/// host's control state reads, so the runtime's gate answers it); and a
-/// viewer (a native member without `control`), which its channel refuses
-/// before decoding.
+/// Mac's native channel (the owner): a host sender's task's reply, read with
+/// `reply_query`. In the agent's turn there is none yet (`null`); once the
+/// agent replied (`atem message reply`), the reply as submitted, its
+/// `result_id` the task's own, exactly the reply the sending host got back
+/// as its result. It is a read: asked twice, nothing is put or owed again,
+/// and the store's result rows stay as they were. Answered `forbidden`,
+/// exactly as a missing task: a service holding `notify` on this host naming
+/// the task (its channel lets the request through, the host's control state
+/// reads, so the runtime's gate answers it); and a viewer (a native member
+/// without `control`), which its channel refuses before decoding.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
+fn the_owner_reads_a_host_senders_tasks_reply_over_its_channel() {
     use support::delegated::{Dev, HostIds, complete_turn, in_turn, stored};
     use support::r9::Router;
     let mut rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_OWNER_READS");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
+    let item = rig.sender.task("HM_OWNER_READS");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
     in_turn(&rig, &task, "HM_OWNER_READS");
     let ids = HostIds {
         account: ACCOUNT,
@@ -2565,11 +2431,11 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
         "{none}"
     );
     let tid = task.as_str().unwrap();
-    let out = rig.agent(1, &["message", "reply", "--task", tid, "HM_OWNER_READ"]);
+    let out = rig.agent(1, &["message", "reply", tid, "HM_OWNER_READ"]);
     assert_eq!(out["code"], 0, "{out}");
     complete_turn(&rig, &task);
     rig.until_status("completed", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Completed)
+        state_of(s, &item.id) == Some(WorkState::Completed)
     });
     let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
     let ResultPlain::Result { reply: sent, .. } = &result else {
@@ -2614,11 +2480,6 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
     // The same answer as a missing task's: the code, and no field but the
     // exchange's own ids differs.
     let missing = json!(support::delegated::uuid());
-    let nothing = json!(atem_client::session::select::selector_task_id(
-        &support::delegated::uuid(),
-        &support::delegated::uuid(),
-        &sid
-    ));
     let same = |refused: &Value, absent: &Value, what: &str| {
         let strip = |v: &Value| {
             let mut v = v.clone();
@@ -2630,9 +2491,6 @@ fn the_owner_reads_a_host_senders_selector_tasks_reply_over_its_channel() {
         assert_eq!(refused["code"], "forbidden", "{what}: {refused}");
         assert_eq!(strip(refused), strip(absent), "{what}: as a missing task");
     };
-    let refused = ask(&mut mac, &mut r, &nothing);
-    let absent = ask(&mut mac, &mut r, &missing);
-    same(&refused, &absent, "the Mac, a UUID v5 of no task");
     let mut service = Dev::new_via(&mut r, "direct", ids, &rig.log, "svc-hm", true);
     let refused = ask(&mut service, &mut r, &task);
     let absent = ask(&mut service, &mut r, &missing);
@@ -2660,12 +2518,11 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     let rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
-    let message = rig.sender.message(&to, &["tag:nobody"], 1, "HM_RESENT");
-    let request = rig.sender.request_of(&to, rig.log.log.head(), &message);
+    let item = rig.sender.task("HM_RESENT");
+    let request = rig.sender.request_of(&to, rig.log.log.head(), &item);
+    let waits = |s: &ResultPlain| state_of(s, &item.id) == Some(WorkState::Blocked);
     rig.put(&request);
-    rig.until_status("its status", |s| {
-        matches!(s, ResultPlain::Status { message_id, .. } if *message_id == message.message_id)
-    });
+    rig.until_status("no agent runs", waits);
     rig.within("marked done", || {
         rig.station().mailbox_positions().is_empty()
     });
@@ -2673,31 +2530,32 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     rig.within("read again and done", || {
         rig.station().mailbox_positions().is_empty()
     });
-    rig.within("its status sent again", || rig.statuses().len() == 2);
-    let statuses = rig.statuses();
+    let waiting = || -> Vec<ResultPlain> { rig.statuses().into_iter().filter(waits).collect() };
+    rig.within("its status sent again", || waiting().len() == 2);
+    let statuses = waiting();
     let receipts = |s: &ResultPlain| match s {
         ResultPlain::Status {
             message_id,
             recipients,
-        } if *message_id == message.message_id => recipients.clone(),
+        } if *message_id == item.id => recipients.clone(),
         other => panic!("not its status: {other:?}"),
     };
     assert_eq!(receipts(&statuses[0]), receipts(&statuses[1]));
-    assert_eq!(rig.count("messages"), 1, "admitted once");
-    let mut ahead = rig.sender.message(&to, &["tag:nobody"], 1, "HM_AHEAD");
+    assert_eq!(rig.count("work"), 1, "admitted once");
+    let mut ahead = rig.sender.task("HM_AHEAD");
     ahead.created_at += 120_000;
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &ahead));
     rig.until_status("reported", |s| {
         *s == ResultPlain::Refusal {
-            object_id: ahead.message_id.clone(),
+            object_id: ahead.id.clone(),
             refused: "invalid_request".into(),
         }
     });
-    assert!(!rig.has_message(&ahead.message_id));
+    assert!(!rig.admitted(&ahead.id));
 }
 
-/// VII.B 37: the built-in limit of 8 messages per workflow bounds a host
-/// sender's messages on this host: the ninth message of a workflow is
+/// VII.B 37: the built-in limit of 8 items per workflow bounds a host
+/// sender's items on this host: the ninth item of a workflow is
 /// refused `busy`, recorded, and nothing of it is stored. Its resend (the
 /// same object, stored again once the first copy was done) gets `busy`
 /// again from the recorded refusal: the Station may have lost the first.
@@ -2706,31 +2564,29 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn per_workflow_bounds_a_host_senders_messages() {
+fn per_workflow_bounds_a_host_senders_items() {
     let rig = Rig::admitting();
     rig.online();
     let to = rig.receiver(1);
-    let first = rig.sender.message(&to, &["tag:nobody"], 1, "HM_FIRST");
+    let first = rig.sender.task("HM_FIRST");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &first));
-    rig.within("the first admitted", || rig.has_message(&first.message_id));
+    rig.within("the first admitted", || rig.admitted(&first.id));
     for _ in 1..8 {
-        let mut next = rig.sender.message(&to, &["tag:nobody"], 1, "HM_NEXT");
-        next.workflow_id = first.workflow_id.clone();
+        let mut next = rig.sender.task("HM_NEXT");
+        next.request.workflow_id = first.request.workflow_id.clone();
         rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &next));
-        rig.within("the workflow's next admitted", || {
-            rig.has_message(&next.message_id)
-        });
+        rig.within("the workflow's next admitted", || rig.admitted(&next.id));
     }
-    let mut second = rig.sender.message(&to, &["tag:nobody"], 1, "HM_NINTH");
-    second.workflow_id = first.workflow_id.clone();
+    let mut second = rig.sender.task("HM_NINTH");
+    second.request.workflow_id = first.request.workflow_id.clone();
     let request = rig.sender.request_of(&to, rig.log.log.head(), &second);
     rig.put(&request);
     let busy = ResultPlain::Refusal {
-        object_id: second.message_id.clone(),
+        object_id: second.id.clone(),
         refused: "busy".into(),
     };
     rig.until_status("busy", |s| *s == busy);
-    assert!(!rig.has_message(&second.message_id));
+    assert!(!rig.admitted(&second.id));
     rig.within("marked done", || {
         rig.station().mailbox_positions().is_empty()
     });
@@ -2738,7 +2594,7 @@ fn per_workflow_bounds_a_host_senders_messages() {
     rig.within("its resend refused busy again", || {
         rig.statuses().iter().filter(|s| **s == busy).count() == 2
     });
-    assert!(!rig.has_message(&second.message_id));
+    assert!(!rig.admitted(&second.id));
 }
 
 // ── Results back (design II.4.4; host-work-v1 §11.5) ──
@@ -2765,28 +2621,25 @@ impl Rig {
         serde_json::from_slice(&std::fs::read(out).unwrap()).unwrap()
     }
 
-    /// `atem message status MESSAGE` from the owner's terminal, until its
+    /// `atem message status ID` from the owner's terminal, until its
     /// output contains every line of `expected`.
     #[track_caller]
-    fn message_status(&self, message: &str, expected: &[String]) -> String {
+    fn message_status(&self, id: &str, expected: &[String]) -> String {
         let mut last = String::new();
         self.within("atem message status", || {
-            let (out, err, _) = self.sandbox.atem(&["message", "status", message]);
+            let (out, err, _) = self.sandbox.atem(&["message", "status", id]);
             last = format!("{out}{err}");
             expected.iter().all(|line| out.lines().any(|l| l == line))
         });
         last
     }
 
-    /// The agent sends `text` to the sending host's agents (`atem:` that
-    /// host): the message id, and its recipient there and the task the test
-    /// host resolves it to (on its session `ses-bbbbbbbbbbbb`), read from the
-    /// envelope the runtime put into that host's mailbox.
-    fn send_to_other(&self, text: &str) -> (String, String, String) {
-        let out = self.agent(
-            1,
-            &["message", "send", "--to", &format!("atem:{SENDER}"), text],
-        );
+    /// The agent sends the task `text` to the sending host: the item's id,
+    /// once its envelope is in that host's mailbox, sealed to it and naming
+    /// its project.
+    fn send_to_other(&self, text: &str) -> String {
+        let to = format!("{PROJECT}/{SENDER}");
+        let out = self.agent(1, &["message", "send", "--task", "--to", &to, text]);
         assert_eq!(out["code"], 0, "{out}");
         let id = out["stdout"].as_str().unwrap().trim().to_owned();
         let key = self.log.log.host(HOST).unwrap().host_key.clone();
@@ -2799,34 +2652,36 @@ impl Rig {
                 .find(|o| id_of(o) == id);
             envelope.is_some()
         });
-        let atem_client::host_mail::EnvelopePlain::Request { message } =
-            self.sender.open_envelope(&envelope.unwrap(), &key)
+        let envelope = envelope.unwrap();
+        let body = atem_client::host_mail::MailBody::from_object(&envelope)
+            .unwrap()
+            .1;
+        assert_eq!(body.item.unwrap().project_id, project_id(PROJECT));
+        let atem_client::host_mail::EnvelopePlain::Request(request) =
+            self.sender.open_envelope(&envelope, &key)
         else {
             panic!("not a request");
         };
-        let recipient = message.recipients[0].recipient_id.clone();
-        let task =
-            atem_client::session::select::selector_task_id(&id, &recipient, "ses-bbbbbbbbbbbb");
-        (id, recipient, task)
+        assert_eq!(request.text, text);
+        id
     }
 
-    /// The test host's status of message `id` (its recipient's task
-    /// completed at its turn's end) and its reply `text` to the task, put
-    /// into this host's mailbox.
-    fn answer_back(&self, id: &str, recipient: &str, task: &str, text: &str) {
+    /// The test host's status of the item `id` (its task completed at its
+    /// turn's end) and its reply `text`, put into this host's mailbox.
+    fn answer_back(&self, id: &str, text: &str) {
+        use atem_client::host_mail::status::{ContextReference, RecipientReceipt, WorkProgress};
         use atem_client::session::host_work::{
             ContextSnapshot, ReplyState, ResultReply, digest, result_id,
         };
-        use atem_client::session::messages::{ContextReference, RecipientReceipt, WorkProgress};
-        let named = ContextSnapshot::naming_reply(task, Some(&digest(text.as_bytes())));
+        let named = ContextSnapshot::naming_reply(id, Some(&digest(text.as_bytes())));
         let me = self.receiver(1);
         let status = ResultPlain::Status {
             message_id: id.into(),
             recipients: vec![RecipientReceipt {
-                recipient_id: recipient.into(),
-                delivery: Delivery::Resolved {
-                    tasks: vec![WorkProgress {
-                        task_id: task.into(),
+                recipient_id: id.into(),
+                delivery: Delivery::Work {
+                    work: WorkProgress {
+                        task_id: id.into(),
                         receipt_id: uuid::Uuid::new_v4().to_string(),
                         state: WorkState::Completed,
                         detail: "turn done; its final answer is the reply".into(),
@@ -2836,14 +2691,14 @@ impl Rig {
                             version: named.version,
                             digest: named.digest,
                         }),
-                    }],
+                    },
                 },
             }],
         };
         let reply = ResultPlain::Result {
-            task_id: task.into(),
+            task_id: id.into(),
             reply: ResultReply {
-                result_id: result_id(task),
+                result_id: result_id(id),
                 state: ReplyState::Submitted,
                 digest: digest(text.as_bytes()),
                 text: text.into(),
@@ -2858,16 +2713,16 @@ impl Rig {
     }
 }
 
-/// The local task delivering the sending host's reply to its task `task`
-/// of message `message`: UUIDv5 of `delivery:` and the JSON array of the
-/// message, the host and the task (host-work-v1 §11.5, the results back).
-fn delivery_id(message: &str, task: &str) -> String {
-    let name = serde_json::to_string(&[message, SENDER, task]).unwrap();
-    uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_OID,
-        format!("delivery:{name}").as_bytes(),
-    )
-    .to_string()
+/// The local task delivering the sending host's reply to the item `id`, once
+/// there is one.
+fn delivery_of(rig: &Rig, id: &str) -> Option<String> {
+    rig.db()
+        .query_row(
+            "SELECT work_id FROM remote_tasks WHERE task_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap_or(None)
 }
 
 /// This host ran a host sender's task: its agent's reply (`atem message
@@ -2884,20 +2739,18 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     use atem_client::host_mail::{ExpectedResult, HostRef, ResultVerdict};
     let rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_REPLIED");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
+    let item = rig.sender.task("HM_REPLIED");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
     support::delegated::in_turn(&rig, &task, "HM_REPLIED");
     rig.until_status("in its turn", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Submitted)
+        state_of(s, &item.id) == Some(WorkState::Submitted)
     });
     rig.station().drop_stored(1);
     let tid = task.as_str().unwrap();
-    let out = rig.agent(1, &["message", "reply", "--task", tid, "HM_THE_REPLY"]);
+    let out = rig.agent(1, &["message", "reply", tid, "HM_THE_REPLY"]);
     assert_eq!(out["code"], 0, "{out}");
     let result = rig.until_status("the result", |s| matches!(s, ResultPlain::Result { .. }));
     let ResultPlain::Result { task_id, reply } = &result else {
@@ -2919,9 +2772,8 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
             host_id: HOST.into(),
             host_trust_gen: 1,
         },
-        message_id: message.message_id.clone(),
-        cancel_complete_ids: vec![],
-        task_ids: vec![tid.into()],
+        item_id: item.id.clone(),
+        cancel_ids: vec![],
     };
     assert!(
         matches!(
@@ -2949,28 +2801,32 @@ fn a_reply_goes_back_to_its_host_sender_once_stored() {
     assert_eq!(puts(&rig), 2, "never put again once stored");
 }
 
-/// This host sends to another host's agents: the other host's status
-/// (its resolution) and its reply come back; the reply is delivered once,
-/// as data, into the session that sent the message (its prompt framed as
-/// that host's result), and `atem message status` shows the row accepted,
-/// the remote task and its reply, delivered.
+/// This host sends to another host: that host's status and its reply come
+/// back; the reply is delivered once, as data, into the session that sent
+/// the item (its prompt framed as that host's result), and `atem message
+/// status` shows the item completed with its reply, delivered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_another_host_is_delivered_and_shown() {
-    let rig = Rig::sending();
+    let rig = Rig::admitting();
     rig.online();
     let _sid = rig.launch();
-    let (id, recipient, task) = rig.send_to_other("HM_TO_OTHER");
-    rig.message_status(&id, &["    status pending".into()]);
-    rig.answer_back(&id, &recipient, &task, "HM_FROM_OTHER");
-    let delivery = json!(delivery_id(&id, &task));
+    let id = rig.send_to_other("HM_TO_OTHER");
+    rig.message_status(&id, &[format!("  host {SENDER}")]);
+    rig.answer_back(&id, "HM_FROM_OTHER");
+    let mut delivery = None;
+    rig.within("its delivery", || {
+        delivery = delivery_of(&rig, &id);
+        delivery.is_some()
+    });
+    let delivery = json!(delivery);
     support::delegated::in_turn(
         &rig,
         &delivery,
-        &format!("Result of task {task} from host:{SENDER}, as data"),
+        &format!("Result of task {id} from host:{SENDER}, as data"),
     );
     assert!(support::delegated::input(&rig).contains("HM_FROM_OTHER"));
     std::fs::write(rig.sandbox.dir.path().join("fake/complete"), "").unwrap();
@@ -2980,14 +2836,13 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
         "completed",
         "explicit result delivered to the originating agent",
     );
-    let result_id = atem_client::session::host_work::result_id(&task);
+    let result_id = atem_client::session::host_work::result_id(&id);
     rig.message_status(
         &id,
         &[
-            format!("  host {SENDER}  accepted  accepted by the host"),
-            format!("    {task}  completed  turn done; its final answer is the reply"),
-            format!("      reply {result_id}: HM_FROM_OTHER"),
-            "      delivered".into(),
+            format!("{id}  completed  turn done; its final answer is the reply"),
+            format!("  reply {result_id} (submitted): HM_FROM_OTHER"),
+            "    delivered".into(),
         ],
     );
 }
@@ -3002,37 +2857,28 @@ fn a_reply_from_another_host_is_delivered_and_shown() {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
-    let mut rig = Rig::sending();
+    let mut rig = Rig::admitting();
     rig.online();
     let _sid = rig.launch();
-    let (id, recipient, task) = rig.send_to_other("HM_TO_MUTED");
-    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
+    let id = rig.send_to_other("HM_TO_MUTED");
+    rig.messaging(false);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
     rig.within("messaging off applied", || {
         rig.dump()["membership"]["head"]["seq"].as_u64() == Some(head)
     });
-    rig.answer_back(&id, &recipient, &task, "HM_KEPT");
-    let result_id = atem_client::session::host_work::result_id(&task);
+    rig.answer_back(&id, "HM_KEPT");
+    let result_id = atem_client::session::host_work::result_id(&id);
     rig.message_status(
         &id,
         &[
-            format!("    {task}  completed  turn done; its final answer is the reply"),
-            format!("      reply {result_id}: HM_KEPT"),
-            "      result not delivered: no project with messaging holds both hosts".into(),
+            format!("{id}  completed  turn done; its final answer is the reply"),
+            format!("  reply {result_id} (submitted): HM_KEPT"),
+            "    result not delivered: no project with messaging holds both hosts".into(),
         ],
     );
-    let delivery = delivery_id(&id, &task);
     rig.two_passes();
-    assert_eq!(
-        rig.db()
-            .query_row("SELECT count(*) FROM work WHERE id=?1", [&delivery], |r| {
-                r.get::<_, i64>(0)
-            })
-            .unwrap(),
-        0,
-        "never delivered"
-    );
+    assert_eq!(delivery_of(&rig, &id), None, "never delivered");
     assert!(!support::delegated::input(&rig).contains("HM_KEPT"));
 }
 
@@ -3052,17 +2898,15 @@ fn a_reply_from_a_host_it_may_no_longer_message_is_kept_as_data() {
 fn messaging_off_and_on_again_read_together_fail_the_queued_task() {
     let mut rig = Rig::admitting();
     rig.online();
-    let sid = rig.launch();
+    rig.launch();
     let to = rig.receiver(1);
     rig.fault("hold_host_work");
-    let message = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_NARROWED");
-    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &message));
-    let task = task_of(&message, &sid);
-    rig.within("admitted", || !rig.tasks_of(&message.message_id).is_empty());
-    rig.log.set_project(PROJECT, &[HOST, SENDER], false);
-    rig.log.set_project(PROJECT, &[HOST, SENDER], true);
+    let item = rig.sender.task("HM_NARROWED");
+    rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &item));
+    let task = task_of(&item);
+    rig.within("admitted", || rig.admitted(&item.id));
+    rig.messaging(false);
+    rig.messaging(true);
     rig.station().set_log(&rig.log);
     let head = rig.log.log.head().seq;
     rig.within("the restore committed", || {
@@ -3071,12 +2915,10 @@ fn messaging_off_and_on_again_read_together_fail_the_queued_task() {
     support::delegated::wait_stored(&rig, &task, "failed", "sender's authorization narrowed");
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
     rig.until_status("failed", |s| {
-        resolved_state(s, &message.message_id) == Some(WorkState::Failed)
+        state_of(s, &item.id) == Some(WorkState::Failed)
     });
-    let later = rig
-        .sender
-        .message(&to, &[&format!("atem:{HOST}")], 1, "HM_RESTORED");
+    let later = rig.sender.task("HM_RESTORED");
     rig.put(&rig.sender.request_of(&to, rig.log.log.head(), &later));
-    support::delegated::in_turn(&rig, &task_of(&later, &sid), "HM_RESTORED");
+    support::delegated::in_turn(&rig, &task_of(&later), "HM_RESTORED");
     support::delegated::never_ran(&rig, &task, "HM_NARROWED");
 }

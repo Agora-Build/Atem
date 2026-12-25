@@ -7,10 +7,9 @@
 //!   (an `add_host`, no `remove_host` since), with the membership epoch it
 //!   has now, which its tasks record at admission. Otherwise refused.
 //! - **What it may do** ([`host_sender_permits`], designs/projects.md §6):
-//!   it may send to this host while both are current hosts in one live
-//!   project whose `messaging` is `true`. Nothing else is read: no route's
-//!   `principals`, no setting of this host (pairing is the host's
-//!   consent). A task also needs the membership epoch its admission
+//!   it may send to this host while the project it sends under is live, has
+//!   `messaging` on and holds both. Nothing else is read: no setting of this
+//!   host (pairing is the host's consent). A task also needs the membership epoch its admission
 //!   recorded. Mailbox admission asks it, and the start check again before
 //!   every attempt.
 //! - **What the device list's entries do to tasks** ([`list_effects`];
@@ -19,7 +18,8 @@
 //!   the entry and interrupts its running ones (an interrupt intent each).
 //!   For a host sender: its `remove_host`, and a `project_set` or
 //!   `project_remove` after which it or this host left the project, the
-//!   project is gone or its `messaging` is off. For a browser grant: its
+//!   project is gone or its `messaging` is off; for a task this host sent to
+//!   an address on itself, the same project entries. For a browser grant: its
 //!   issuer's `remove`, or a `set_roles` without `control`. Each entry is
 //!   judged on the list as of that entry, so a later one revives nothing.
 //!   They are written in one transaction with host-work's own applied
@@ -27,13 +27,14 @@
 //!   between an entry's commit and its effects loses none: the next pass,
 //!   and the start before its recovery, replay every entry after it, keyed
 //!   by the entry's `seq`.
+use super::DelegatedSender;
 use super::effects::{self, Followup};
 use super::start::Event;
-use super::{Admission, DelegatedSender};
 use crate::runtime::host_work::{Store, WorkRecord};
 use anyhow::{Result, bail};
 use atem_client::encoding::Hash32;
 use atem_client::membership::entry::{Action, Role, RolesChange};
+use atem_client::membership::projects::Project;
 use atem_client::membership::{HostRecord, ListAsOf, Membership};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -43,7 +44,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
     id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL);";
 
-/// Whether host `sender` may send messages and tasks to `this_host` on the
+/// Whether host `sender` may send to `this_host` under `project` on the
 /// device list `list` (designs/projects.md §6), in the start check's order:
 ///
 /// 1. **Its standing**: a current host, else `Removed`; for a task, its
@@ -51,9 +52,8 @@ pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied
 ///    `Removed` (a task admitted before a removal never starts after a
 ///    re-add). Each is `cancelled`, `sender revoked`. A new key (a newer
 ///    `add_host`) changes neither.
-/// 2. **The project**: both hosts in one live project whose `messaging` is
-///    `true`, else `Narrowed` (`failed`, `sender's authorization narrowed`
-///    for a task). No host sends to itself.
+/// 2. **The project** ([`messages`]), else `Narrowed` (`failed`, `sender's
+///    authorization narrowed` for a task).
 ///
 /// Its membership epoch now. At admission any refusal is the admission's
 /// own (`forbidden`); a task's takes the event's state.
@@ -61,14 +61,22 @@ pub fn host_sender_permits(
     list: &impl Grants,
     this_host: &str,
     sender: &str,
+    project: &str,
     admitted: Option<u64>,
 ) -> Result<u64, Event> {
     let epoch = host_standing(list, sender, admitted)?;
-    if list.may_message(sender, this_host) {
+    if messages(list, project, sender, this_host) {
         Ok(epoch)
     } else {
         Err(Event::Narrowed)
     }
+}
+
+/// Whether hosts `a` and `b` may send to each other under the project
+/// `project`: it is live, its `messaging` is `true` and it holds both.
+pub fn messages(list: &impl Grants, project: &str, a: &str, b: &str) -> bool {
+    list.project(project)
+        .is_some_and(|p| p.messaging && [a, b].iter().all(|host| p.hosts.iter().any(|h| h == host)))
 }
 
 /// What the host-sender checks read of a device list: the committed list
@@ -77,7 +85,7 @@ pub fn host_sender_permits(
 pub trait Grants {
     fn host(&self, host_id: &str) -> Option<&HostRecord>;
     fn host_membership_epoch(&self, host_id: &str) -> Option<u64>;
-    fn may_message(&self, a: &str, b: &str) -> bool;
+    fn project(&self, project_id: &str) -> Option<&Project>;
 }
 
 macro_rules! grants_of {
@@ -89,8 +97,8 @@ macro_rules! grants_of {
             fn host_membership_epoch(&self, host_id: &str) -> Option<u64> {
                 <$list>::host_membership_epoch(self, host_id)
             }
-            fn may_message(&self, a: &str, b: &str) -> bool {
-                <$list>::may_message(self, a, b)
+            fn project(&self, project_id: &str) -> Option<&Project> {
+                <$list>::project(self, project_id)
             }
         }
     };
@@ -106,8 +114,8 @@ impl<L: Grants> Grants for std::sync::Arc<L> {
     fn host_membership_epoch(&self, host_id: &str) -> Option<u64> {
         L::host_membership_epoch(self, host_id)
     }
-    fn may_message(&self, a: &str, b: &str) -> bool {
-        L::may_message(self, a, b)
+    fn project(&self, project_id: &str) -> Option<&Project> {
+        L::project(self, project_id)
     }
 }
 
@@ -221,15 +229,13 @@ pub fn list_effects(
             None => waiting.insert(store.active_tasks()?),
         };
         let mut reached = Vec::new();
-        tasks.retain(
-            |r| match ended(&r.delegated, &entry.action, seq, then, this_host) {
-                Some(event) => {
-                    reached.push((r.task.task_id.clone(), event));
-                    false
-                }
-                None => true,
-            },
-        );
+        tasks.retain(|r| match ended(r, &entry.action, seq, then, this_host) {
+            Some(event) => {
+                reached.push((r.task.task_id.clone(), event));
+                false
+            }
+            None => true,
+        });
         for (task_id, event) in reached {
             let Some(r) = store.work(&task_id)? else {
                 continue;
@@ -244,34 +250,42 @@ pub fn list_effects(
     Ok(out)
 }
 
-/// Why the device-list entry `action` at `seq` ends the task admitted as
-/// `adm`, if it does (designs/messages-and-tasks.md §10): after it, the
+/// Why the device-list entry `action` at `seq` ends the task `r`, if it does (designs/messages-and-tasks.md §10): after it, the
 /// task's sender may not send to this host any more. `then`: the list as of
 /// a project entry. A task admitted at `seq` or after was judged on a list
 /// that had the entry.
 ///
 /// - A host sender: its `remove_host` (`Removed`: the task's epoch is below
-///   `seq`), or a project entry after which it may not message this host
-///   ([`host_sender_permits`], `Narrowed`). A newer `add_host` (a new key)
+///   `seq`), or a project entry after which it may not send to this host
+///   under the task's project ([`host_sender_permits`], `Narrowed`). A newer `add_host` (a new key)
 ///   changes nothing. This host's own removal is the device list's (every
 ///   principal fenced, a new identity's store).
+/// - `local`'s, sent to an address: a project entry after which that project
+///   has no messaging here ([`messages`], `Narrowed`), as its start check
+///   asks.
 /// - A browser grant: its issuer's `remove`, or its `set_roles` without
 ///   `control` (`Removed`).
 /// - A member's own task: nothing here. The start check stops it on the
 ///   head, unstarted, and its running turn goes on (design I.3.3).
 fn ended(
-    adm: &Admission,
+    r: &WorkRecord,
     action: &Action,
     seq: u64,
     then: Option<&ListAsOf>,
     this_host: &str,
 ) -> Option<Event> {
+    let adm = &r.delegated;
     match (&adm.sender, action) {
         (DelegatedSender::Host { host_id, epoch }, Action::RemoveHost { host_id: removed }) => {
             (host_id == removed && *epoch < seq).then_some(Event::Removed)
         }
         (DelegatedSender::Host { host_id, epoch }, _) if adm.device_list_seq < seq => {
-            host_sender_permits(then?, this_host, host_id, Some(*epoch)).err()
+            let project = r.target_project().unwrap_or_default();
+            host_sender_permits(then?, this_host, host_id, project, Some(*epoch)).err()
+        }
+        (DelegatedSender::Local, _) if adm.device_list_seq < seq => {
+            let project = r.target_project()?;
+            (!messages(then?, project, this_host, this_host)).then_some(Event::Narrowed)
         }
         (DelegatedSender::Browser { issuer, .. }, Action::Remove { device_id }) => {
             (issuer == device_id && adm.device_list_seq < seq).then_some(Event::Removed)
@@ -318,7 +332,8 @@ fn stop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+    use crate::runtime::delegated::Admission;
+    use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
     use atem_client::membership::entry::Action;
 
     /// This host.
@@ -338,34 +353,39 @@ mod tests {
         log
     }
 
-    fn permits(log: &TestLog, sender: &str) -> Result<u64, Event> {
-        host_sender_permits(&log.log, HOST, sender, None)
+    fn permits(log: &TestLog, sender: &str, project: &str) -> Result<u64, Event> {
+        host_sender_permits(&log.log, HOST, sender, &project_id(project), None)
     }
 
     fn add_seq(log: &TestLog, host_id: &str) -> u64 {
         log.log.host_membership_epoch(host_id).unwrap()
     }
 
-    /// designs/projects.md §6: two current hosts in one live project whose
-    /// `messaging` is `true`, and nothing else.
+    /// designs/projects.md §6: two current hosts in the live project it is
+    /// sent under, whose `messaging` is `true`, and nothing else: another
+    /// project they share doesn't count.
     #[test]
-    fn two_hosts_in_one_messaging_project() {
+    fn two_hosts_in_the_messaging_project_it_is_sent_under() {
         let mut log = list();
-        assert_eq!(permits(&log, "host-b"), Ok(add_seq(&log, "host-b")));
-        // `notes` has messaging off; D shares no project; Z is no host.
-        assert_eq!(permits(&log, "host-c"), Err(Event::Narrowed));
-        assert_eq!(permits(&log, "host-d"), Err(Event::Narrowed));
-        assert_eq!(permits(&log, "host-z"), Err(Event::Removed));
+        let (b, c) = (add_seq(&log, "host-b"), add_seq(&log, "host-c"));
+        assert_eq!(permits(&log, "host-b", "build"), Ok(b));
+        // `notes` has messaging off and doesn't hold B; `build` holds
+        // neither C nor D; no such project; Z is no host.
+        assert_eq!(permits(&log, "host-c", "notes"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-b", "notes"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-c", "build"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-d", "build"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-b", "nowhere"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-z", "build"), Err(Event::Removed));
         // A project of B and C only: this host isn't in it.
         log.set_project("other", &["host-b", "host-c"], true);
-        assert_eq!(permits(&log, "host-c"), Err(Event::Narrowed));
-        // No host sends to itself.
-        assert_eq!(permits(&log, HOST), Err(Event::Narrowed));
-        // Messaging turned on lets C send; turned off again, not.
+        assert_eq!(permits(&log, "host-c", "other"), Err(Event::Narrowed));
+        // Messaging turned on lets C send under it; turned off again, not.
         log.set_project("notes", &[HOST, "host-c"], true);
-        assert!(permits(&log, "host-c").is_ok());
+        assert_eq!(permits(&log, "host-c", "notes"), Ok(c));
+        assert_eq!(permits(&log, "host-c", "build"), Err(Event::Narrowed));
         log.set_project("notes", &[HOST, "host-c"], false);
-        assert_eq!(permits(&log, "host-c"), Err(Event::Narrowed));
+        assert_eq!(permits(&log, "host-c", "notes"), Err(Event::Narrowed));
     }
 
     /// A task also needs the membership epoch its admission recorded:
@@ -376,8 +396,9 @@ mod tests {
     fn standing_and_what_admission_recorded() {
         let mut log = list();
         let b = add_seq(&log, "host-b");
-        let task =
-            |log: &TestLog, epoch| host_sender_permits(&log.log, HOST, "host-b", Some(epoch));
+        let task = |log: &TestLog, epoch| {
+            host_sender_permits(&log.log, HOST, "host-b", &project_id("build"), Some(epoch))
+        };
         assert_eq!(task(&log, b), Ok(b));
         // Re-verification: nothing changes.
         log.add_host("host-b", 2, &secret("host-b 2"));
@@ -407,12 +428,12 @@ mod tests {
         let re_added = log.log.head().seq;
         assert_eq!(task(&log, b), Err(Event::Removed));
         assert_eq!(
-            permits(&log, "host-b"),
+            permits(&log, "host-b", "build"),
             Err(Event::Narrowed),
             "no project lists it since its removal"
         );
         log.set_project("build", &[HOST, "host-b"], true);
-        assert_eq!(permits(&log, "host-b"), Ok(re_added));
+        assert_eq!(permits(&log, "host-b", "build"), Ok(re_added));
         // The project removed: narrowed.
         log.remove_project("build");
         assert_eq!(task(&log, re_added), Err(Event::Narrowed));

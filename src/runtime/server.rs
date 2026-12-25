@@ -566,7 +566,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageReply { .. }
                 | ClientMsg::MessageStatus { .. }
                 | ClientMsg::MessageCancel { .. }
-                | ClientMsg::MessageDirectory { .. }
+                | ClientMsg::MessageDirectory
                 | ClientMsg::TaskList { .. }
                 | ClientMsg::TaskResolve { .. }
                 | ClientMsg::Caller
@@ -1100,16 +1100,11 @@ impl Server {
     fn adopted(&mut self, adoption: Adoption) {
         let sid = adoption.session_id().to_string();
         match &adoption {
-            Adoption::Adopted(handle, record) => {
+            Adoption::Adopted(handle, _) => {
                 eprintln!(
                     "atem runtime: adopted worker {sid} (process_gen {}, pid {})",
                     handle.info.process_gen, handle.info.pid
                 );
-                // Routes reach sessions by workspace: say so once for one
-                // that has none (review M8).
-                if record.workspace_id.is_none() {
-                    eprintln!("{}", BrokerSession::unplaced_adoption_line(&sid));
-                }
             }
             Adoption::RecoveryRequired { reason, .. } => {
                 eprintln!("atem runtime: {sid}: recovery_required ({reason})")
@@ -1409,9 +1404,9 @@ impl Server {
                 let holds = in_flight.as_ref().map(|f| f.holds.clone());
                 let unwound = request.clone();
                 // The client's directory, the workspace it is under a root
-                // (designs/agent-workspaces.md §5), if any (only then may a
-                // route reach the session), and, recorded or not, whether
-                // an Atem clone's own agent configuration stays out there.
+                // (designs/agent-workspaces.md §5), if any, and, recorded or
+                // not, whether an Atem clone's own agent configuration stays
+                // out there.
                 tokio::spawn(async move {
                     let body = async move {
                         let state = launcher.state().to_path_buf();
@@ -1645,31 +1640,16 @@ impl Server {
                 self.send(id, &RuntimeMsg::Sessions { sessions });
             }
             ClientMsg::MessageSend { request } => {
-                let Some(sid) = self.calling_session(id, "message_send") else {
+                let Ok(caller) = self.session_or_owner(id, "message_send") else {
                     return;
                 };
                 let result = self
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| {
-                        let message_id = b.collab_send(
-                            &self.app.astation_client.device_atem_id(),
-                            &sid,
-                            request,
-                            &self.sessions,
-                        )?;
-                        let skipped = b.remote_skipped(&message_id);
-                        Ok((message_id, skipped))
-                    });
+                    .and_then(|b| b.collab_send(caller.as_ref(), request, &self.sessions));
                 match result {
-                    Ok((message_id, skipped)) => self.send(
-                        id,
-                        &RuntimeMsg::MessageSent {
-                            message_id,
-                            skipped,
-                        },
-                    ),
+                    Ok(task_id) => self.send(id, &RuntimeMsg::MessageSent { task_id }),
                     Err(e) => self.error(id, e.to_string(), "message_send"),
                 }
             }
@@ -1695,8 +1675,8 @@ impl Server {
                     Err(e) => self.error(id, e.to_string(), "message_reply"),
                 }
             }
-            ClientMsg::MessageStatus { message_id } => {
-                // Inside a session: its own messages and the tasks sent to it.
+            ClientMsg::MessageStatus { id: item } => {
+                // Inside a session: what it sent and what was sent to it.
                 let Ok(caller) = self.session_or_owner(id, "message_status") else {
                     return;
                 };
@@ -1704,14 +1684,14 @@ impl Server {
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| b.collab_status(caller.as_ref(), message_id.as_deref()));
+                    .and_then(|b| b.collab_status(caller.as_ref(), &item));
                 match result {
-                    Ok(messages) => self.send(id, &RuntimeMsg::MessageStatus { messages }),
+                    Ok(item) => self.send(id, &RuntimeMsg::MessageStatus { item }),
                     Err(e) => self.error(id, e.to_string(), "message_status"),
                 }
             }
-            ClientMsg::MessageCancel { task_id } => {
-                // Inside a session: its own messages only.
+            ClientMsg::MessageCancel { id: item } => {
+                // Inside a session: what it sent only.
                 let Ok(caller) = self.session_or_owner(id, "message_cancel") else {
                     return;
                 };
@@ -1719,13 +1699,15 @@ impl Server {
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| b.collab_cancel(caller.as_ref(), &task_id));
+                    .and_then(|b| b.collab_cancel(caller.as_ref(), &item));
                 match result {
-                    Ok(remote) => self.send(id, &RuntimeMsg::MessageCancelled { task_id, remote }),
+                    Ok((task_id, remote)) => {
+                        self.send(id, &RuntimeMsg::MessageCancelled { task_id, remote })
+                    }
                     Err(e) => self.error(id, e.to_string(), "message_cancel"),
                 }
             }
-            ClientMsg::MessageDirectory { selector } => {
+            ClientMsg::MessageDirectory => {
                 // From a session or the owner's terminal; an unverified
                 // process is refused, as for the other collaboration ops.
                 if self.session_or_owner(id, "message_directory").is_err() {
@@ -1735,15 +1717,9 @@ impl Server {
                     .bridge
                     .as_mut()
                     .ok_or_else(|| anyhow::anyhow!("session host unavailable"))
-                    .and_then(|b| {
-                        b.collab_directory(
-                            &self.app.astation_client.device_atem_id(),
-                            selector.as_deref(),
-                            &self.sessions,
-                        )
-                    });
+                    .and_then(|b| b.collab_directory(&self.sessions));
                 match result {
-                    Ok(rows) => self.send(id, &RuntimeMsg::MessageDirectory { rows }),
+                    Ok(directory) => self.send(id, &RuntimeMsg::MessageDirectory { directory }),
                     Err(e) => self.error(id, e.to_string(), "message_directory"),
                 }
             }

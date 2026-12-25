@@ -2058,6 +2058,8 @@ const mailFields = (b) => ({
   createdAt: b.created_at,
   expiresAt: b.expires_at,
   signedAtHead: { seq: b.signed_at_head.seq, hash: b.signed_at_head.hash },
+  // An envelope's item; a result has none.
+  ...(b.kind === undefined ? {} : { item: { kind: b.kind, projectId: b.project_id } }),
 });
 // The keys it accepts, and every key it made (`generated`), by their key ids.
 const mailRecipient = (r) => ({
@@ -2065,7 +2067,7 @@ const mailRecipient = (r) => ({
   keys: r.keys.map((name) => ({ keyId: name, encKid: m.encKid(encRaw(name)) })),
   generated: r.generated.map((name) => m.encKid(encRaw(name))),
 });
-const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), messageId: o.message_id, cancelCompleteIds: o.cancel_complete_ids, taskIds: o.task_ids });
+const mailOutbox = (o) => ({ recipient: mailHost(o.recipient), itemId: o.item_id, cancelIds: o.cancel_ids });
 // A verdict as `expect` writes it; an open's plaintext against the object's.
 const mailExpect = (c, got) => {
   const { type, plainJson, hostId, hostTrustGen, objectId, senderHost, ...rest } = got;
@@ -2185,8 +2187,7 @@ const natMail = (label) => {
 const natStop = (text) => {
   const v = JSON.parse(text);
   if (v.kind === "cancel") return { type: "cancel", taskId: v.task_id };
-  if (v.kind === "interrupt") return v.rollback ? { type: "interrupt", taskId: v.task_id, rollbackTaskId: v.rollback.task_id } : { type: "interrupt", taskId: v.task_id };
-  return { type: "complete", taskId: v.task_id, resultJson: str(v.result) };
+  return v.rollback ? { type: "interrupt", taskId: v.task_id, rollbackTaskId: v.rollback.task_id } : { type: "interrupt", taskId: v.task_id };
 };
 const toHostB = () => mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
 check("native mail: the entries extend log L to their hashes", () => {
@@ -2270,7 +2271,7 @@ check("native mail: the phone's builders seal what the host opens; what no host 
   sameBody(task, "task");
   if (Buffer.byteLength(task.objectJson) <= 4096) throw new Error("a task over 4 KiB");
   eq(opened(task), { type: "open", plainJson: unpadded(natObject.task.sealed.plaintext), sender: "member:dev-phone" });
-  for (const label of ["cancel", "interrupt", "interrupt_rollback", "complete"]) {
+  for (const label of ["cancel", "interrupt", "interrupt_rollback"]) {
     const text = natObject[label].sealed.plaintext;
     const stop = m.nativeMailSealStop(store, "dev-phone/auth", b(), natMail(label), natStop(text));
     sameBody(stop, label);
@@ -2898,20 +2899,17 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
   eq(requests.result_ids.length, 2);
   for (const c of requests.result_ids) eq(m.hostWorkResultId(c.task_id), c.result_id, c.name);
   const replies = requests.answers.filter((c) => c.result.result.kind === "reply" && c.request.data.op === "reply_query");
-  eq(replies.length, 9);
+  eq(replies.length, 7);
   for (const c of replies) {
     const reply = c.result.result.reply;
     eq(reply === null || reply.result_id === m.hostWorkResultId(c.request.data.task_id), c.answers, c.name);
   }
 });
-// Every request case read as the core reads it (what sendJson seals): the
-// owner's work_query, reply_query, work_interrupt and work_resolve name a
-// host sender's selector task (its UUID v5, host-work-v1 §11.2, §11.5), read
-// as strictly as a UUID v4; the other task ops keep a UUID v4. And every
+// Every request case read as the core reads it (what sendJson seals). And every
 // answers case correlated as the connection correlates a result it reads.
-check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
+check("host work: request vectors and result correlation", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
+  for (const name of ["enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -2919,7 +2917,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 65);
+  eq(requests.answers.length, 60);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -2928,71 +2926,71 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
   eq(m.hostWorkResultAnswers(str(answering.request), doubled), false, "a duplicate key");
 });
 
-// The owner's reply_query of a host sender's selector task (host-work-v1
-// §11.2; Astation's ask, #120 comment 7082465179): the request reads and its
-// uppercase, version 3 and variant forms don't; no reply yet and a reply in
-// each state answer it, each with the selector task's own result_id; another
+// A reply_query of a task (host-work-v1 §4 "Reply"): the request reads and
+// its UUID v5, uppercase, version 3 and variant forms don't; no reply yet and
+// a reply in each state answer it, each with the task's own result_id; another
 // task's reply, the same reply to a work_query and a status to the
 // reply_query answer nothing.
-check("host work: the owner's reply_query of a selector task (§11.2)", () => {
+check("host work: a task's replies answer its reply_query (§4)", () => {
   const named = (list, name) => {
     const c = requests[list].find((x) => x.name === name);
     if (!c) throw new Error(`${name} missing`);
     return c;
   };
   for (const [name, valid] of [
-    ["reply_query_selector_task", true],
-    ["reply_query_selector_task_upper_case", false],
+    ["reply_query", true],
+    ["reply_query_task_id_version_5", false],
+    ["reply_query_task_id_upper_case", false],
     ["reply_query_task_id_version_3", false],
     ["reply_query_task_id_variant", false],
   ]) {
     eq(named("cases", name).valid, valid, name);
     eq(m.hostWorkRequestValid(str(named("cases", name).message)), valid, name);
   }
-  const selector = named("cases", "reply_query_selector_task").message.data.task_id;
+  const task = named("cases", "reply_query").message.data.task_id;
   for (const [name, state] of [
-    ["null_reply_answers_its_selector_task", null],
-    ["reply_publishing_answers_its_selector_task", "publishing"],
-    ["reply_submitted_answers_its_selector_task", "submitted"],
-    ["reply_refused_answers_its_selector_task", "refused"],
-    ["reply_dropped_answers_its_selector_task", "submitted"],
+    ["null_reply_answers", null],
+    ["reply_publishing_answers_its_task", "publishing"],
+    ["reply_submitted_answers_its_task", "submitted"],
+    ["reply_refused_answers_its_task", "refused"],
+    ["reply_dropped_answers_its_task", "submitted"],
   ]) {
     const c = named("answers", name);
     eq(c.request.data.op, "reply_query", name);
-    eq(c.request.data.task_id, selector, name);
+    eq(c.request.data.task_id, task, name);
     const reply = c.result.result.reply;
     if (state === null) eq(reply, null, name);
     else {
       eq(reply.state, state, name);
-      eq(reply.result_id, m.hostWorkResultId(selector), name);
+      eq(reply.result_id, m.hostWorkResultId(task), name);
     }
     eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), true, name);
   }
-  eq(named("answers", "reply_dropped_answers_its_selector_task").result.result.reply.dropped, true);
+  eq(named("answers", "reply_dropped_answers_its_task").result.result.reply.dropped, true);
   for (const name of [
-    "another_tasks_reply_does_not_answer_a_selector_task",
+    "reply_for_another_task_does_not_answer",
     "a_reply_does_not_answer_a_work_query",
     "a_work_status_does_not_answer_a_reply_query",
   ]) {
     const c = named("answers", name);
-    eq(c.request.data.task_id, selector, name);
+    eq(c.request.data.task_id, task, name);
     eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), false, name);
   }
 });
 
 // Every reply result of the vectors (results, host-work-v1 §4 "Reply")
-// through hostWorkResultAnswers, as the answer to the owner's reply_query of
-// the selector task (reply_query_selector_task, whose id and host every
+// through hostWorkResultAnswers, as the answer to the reply_query of the task
+// (reply_query, whose id and host every
 // result names): as written, a case answers exactly when it is valid and its
-// result_id is the selector task's (reply_submitted's and reply_dropped's
-// name no task, so they don't); moved to the selector task's result_id (each
+// result_id is the task's (reply_submitted's and reply_dropped's
+// name no task, so they don't); moved to the task's result_id (each
 // case whose own is a lowercase UUID v5: not the two about the id's form),
 // exactly when it is valid.
-check("host work: reply results read as the core reads them (§4, §11.2)", () => {
-  const request = requests.cases.find((c) => c.name === "reply_query_selector_task").message;
+check("host work: reply results read as the core reads them (§4)", () => {
+  const request = requests.cases.find((c) => c.name === "reply_query").message;
   const derived = m.hostWorkResultId(request.data.task_id);
   const replies = requests.results.filter((c) => c.result.result.kind === "reply");
-  eq(replies.length, 15);
+  eq(replies.length, 13);
   let moved = 0;
   for (const c of replies) {
     const id = c.result.result.reply.result_id;
@@ -3000,11 +2998,11 @@ check("host work: reply results read as the core reads them (§4, §11.2)", () =
     if (/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id)) {
       const result = JSON.parse(str(c.result));
       result.result.reply.result_id = derived;
-      eq(m.hostWorkResultAnswers(str(request), str(result)), c.valid, `${c.name}: as the selector task's`);
+      eq(m.hostWorkResultAnswers(str(request), str(result)), c.valid, `${c.name}: as the task's`);
       moved++;
     }
   }
-  eq(moved, 13);
+  eq(moved, 11);
 });
 
 // Every work result of the vectors (results, host-work-v1 §4 "Status")
@@ -3012,14 +3010,14 @@ check("host work: reply results read as the core reads them (§4, §11.2)", () =
 // task (work_query, whose id and host every result names, with the result's
 // task_id): it answers exactly when it is valid. Among them a completed
 // status whose result is the snapshot naming its task's own reply, with the
-// reply's digest and without, a selector task's too (designs/task-results.md
+// reply's digest and without (designs/task-results.md
 // §1.2, agreed with Astation, #120 7689758065), and every other result
 // snapshot refused.
 check("host work: work results read as the core reads them (task results)", () => {
   const query = requests.cases.find((c) => c.name === "work_query").message;
   eq(m.hostWorkRequestValid(str(query)), true, "work_query");
   const works = requests.results.filter((c) => c.result.result.kind === "work");
-  eq(works.length, 48);
+  eq(works.length, 46);
   let naming = 0;
   for (const c of works) {
     const request = JSON.parse(str(query));
@@ -3028,7 +3026,7 @@ check("host work: work results read as the core reads them (task results)", () =
     const result = c.result.result.work.result;
     if (c.valid && result && result.kind === "result") naming++;
   }
-  eq(naming, 5);
+  eq(naming, 4);
   for (const name of ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"]) {
     if (!works.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
@@ -3081,7 +3079,7 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
   for (const name of ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"]) {
     eq(named(name).valid, false, name);
   }
-  eq(requests.gates.length, 11);
+  eq(requests.gates.length, 9);
   for (const g of requests.gates) {
     eq(m.hostWorkRequestAvailable(str(named(g.request).message), g.features), g.available, g.name);
   }

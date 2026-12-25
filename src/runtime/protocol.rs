@@ -123,15 +123,14 @@ pub enum ClientMsg {
     MessageReply {
         request: super::collab::ReplyRequest,
     },
+    /// `id`: an item's id, or a start of it.
     MessageStatus {
-        message_id: Option<String>,
+        id: String,
     },
     MessageCancel {
-        task_id: String,
+        id: String,
     },
-    MessageDirectory {
-        selector: Option<String>,
-    },
+    MessageDirectory,
     /// The owner's view of the tasks whose outcome is unknown and
     /// unresolved (`atem task list --unknown`; host-work-v1 §11.6 "On the
     /// host"). From the owner's terminal only. → `task_list`
@@ -289,7 +288,7 @@ impl ClientMsg {
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageStatus { .. } => "message_status",
             ClientMsg::MessageCancel { .. } => "message_cancel",
-            ClientMsg::MessageDirectory { .. } => "message_directory",
+            ClientMsg::MessageDirectory => "message_directory",
             ClientMsg::TaskList { .. } => "task_list",
             ClientMsg::TaskResolve { .. } => "task_resolve",
             ClientMsg::Stop { .. } => "stop",
@@ -642,11 +641,7 @@ pub enum RuntimeMsg {
         sessions: Vec<SessionSummary>,
     },
     MessageSent {
-        message_id: String,
-        /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
-        /// (host senders).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        skipped: Vec<String>,
+        task_id: String,
     },
     /// The task's one reply as recorded: `publishing`, `submitted`, or
     /// `refused` (`detail` says why; a corrected reply replaces it).
@@ -657,7 +652,7 @@ pub enum RuntimeMsg {
         detail: String,
     },
     MessageStatus {
-        messages: Vec<super::collab::MessageView>,
+        item: super::collab::ItemView,
     },
     MessageCancelled {
         task_id: String,
@@ -667,7 +662,7 @@ pub enum RuntimeMsg {
         remote: Option<RemoteStop>,
     },
     MessageDirectory {
-        rows: Vec<super::collab::DirectoryRow>,
+        directory: super::collab::Directory,
     },
     /// The unresolved outcomes, in the host's order.
     TaskList {

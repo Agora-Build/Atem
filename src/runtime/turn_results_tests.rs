@@ -37,11 +37,11 @@ fn tr_reply(rig: &LocalRig, task: &str) -> Option<tr_results::ResultRow> {
 /// A task of this host's own to the rig's session, due in ten minutes: its
 /// id, once the agent has `prompt` and its turn is known.
 async fn tr_task(rig: &mut LocalRig, prompt: &str) -> String {
-    let mut message = rig.message();
-    message.text = prompt.into();
-    message.expires_at = host_now().wall_ms + 600_000;
-    rig.publish(&message);
-    let id = message.recipients[0].recipient_id.clone();
+    let mut sent = rig.task();
+    sent.prompt = prompt.into();
+    sent.expires_at = host_now().wall_ms + 600_000;
+    rig.enqueue(&sent);
+    let id = sent.task_id.clone();
     rig.until(|r| input(r).contains(prompt) && stored_record(r, &id).turn_id.is_some())
         .await;
     id
@@ -405,42 +405,6 @@ fn a_reply_refused_in_a_silent_turn_leaves_no_reply() {
     });
 }
 
-/// designs/messages-and-tasks.md §8: a message's agent recipient follows
-/// the one rule: its turn's end completes it with the turn's last text as
-/// its one reply, nobody completing it from the sender's side; a silent
-/// turn completes it with no answer.
-#[test]
-fn a_message_tasks_turn_done_completes_it_with_its_final_answer() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let (publish, task) = phone_message(&rig, "TR_MESSAGE_TASK", None);
-        as_phone(&mut rig, &phone, &publish).unwrap();
-        assert!(stored_record(&rig, &task).message.is_some(), "a message's");
-        rig.until(|r| input(r).contains("TR_MESSAGE_TASK")).await;
-        tr_finish(&rig, tr_text("a message's answer"));
-        let record = tr_state(&mut rig, &task, WorkState::Completed).await;
-        assert_eq!(record.status.detail, turn_end::ANSWER_IS_THE_REPLY);
-        let row = tr_reply(&rig, &task).unwrap();
-        assert_eq!(
-            (row.state, row.reply.text.as_str(), row.reply.turn),
-            (ReplyState::Submitted, "a message's answer", true)
-        );
-        assert_eq!(record.status.result, tr_naming(&task, Some(&row.digest)));
-        tr_reads(&rig, &record.status);
-        // A silent turn: completed, no answer.
-        let (publish, silent) = phone_message(&rig, "TR_MESSAGE_SILENT", None);
-        as_phone(&mut rig, &phone, &publish).unwrap();
-        rig.until(|r| input(r).contains("TR_MESSAGE_SILENT")).await;
-        tr_finish(&rig, tr_tool_only());
-        let record = tr_state(&mut rig, &silent, WorkState::Completed).await;
-        assert_eq!(record.status.detail, turn_end::WITHOUT_AN_ANSWER);
-        assert_eq!(record.status.result, tr_naming(&silent, None));
-        assert!(tr_reply(&rig, &silent).is_none());
-    });
-}
-
 /// §1.4, §1.6, §1.8 for a remote sender: the phone's task completes at
 /// its turn's end with its answer, `work_query` and `reply_query` read it
 /// (the naming snapshot's digest the reply's), and its reply is kept 30
@@ -756,39 +720,5 @@ fn a_cut_answer_replacing_a_refused_reply_reads_the_cut_text() {
         let row = tr_reply(&rig, &task).unwrap();
         assert_eq!((row.reply.text.len(), row.reply.turn), (16 * 1024, true));
         assert_eq!(record.status.result, tr_naming(&task, Some(&row.digest)));
-    });
-}
-
-/// Nobody completes a task from the sender's side
-/// (designs/messages-and-tasks.md §8): a `work_complete` that reached the
-/// bridge (the channel refuses it first, as an unknown op) is
-/// `invalid_request`, nothing recorded.
-#[test]
-fn work_complete_is_invalid() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let task = phone_task(&mut rig, &phone, "TR_COMPLETE", host_now().wall_ms + HOUR);
-        run(&mut rig, &task, "TR_COMPLETE").await;
-        let status = stored_record(&rig, &task).status;
-        let complete = hw::Request::Complete {
-            v: 1,
-            id: uuid::Uuid::new_v4().to_string(),
-            host: rig.bridge.work_host(),
-            task_id: task.clone(),
-            result: hw::ContextSnapshot {
-                kind: hw::ContextKind::Memory,
-                id: "m".into(),
-                version: 1,
-                digest: hw::digest(b"done"),
-                text: "done".into(),
-            },
-        };
-        assert_eq!(
-            as_phone(&mut rig, &phone, &complete).unwrap_err().code,
-            "invalid_request"
-        );
-        assert_eq!(stored_record(&rig, &task).status, status);
     });
 }

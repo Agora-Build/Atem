@@ -24,9 +24,9 @@
 //!   them after the restart.
 //! - **The decisions** (the shared core's [`open_envelope`], with this
 //!   host's own identity, keys, committed device list and the delegated
-//!   clock): an opened `request` or `cancel` is an inbox row
-//!   (`mailbox_inbox`, the seam to admission, which consumes it; an opened
-//!   `complete` is refused as a plaintext that doesn't read); a refusal
+//!   clock): an opened `request` or `cancel` of a task is an inbox row
+//!   (`mailbox_inbox`, the seam to admission, which consumes it, as a
+//!   [`Mail`]; an item of another kind is refused); a refusal
 //!   is a refusal row (`mailbox_refused`) with its evidence (the
 //!   `object_hash`, or for bytes that don't parse the SHA-256 of the bytes
 //!   as fetched), those bytes and the reason, `report` set for a refusal
@@ -98,6 +98,7 @@
 //! here that take a [`MailboxKind`] (`*_in`) run on either mailbox's
 //! tables, the bridge's; those of the same name without it are host
 //! senders' (the tests' shorthands).
+use super::admit::Mail;
 use super::mailbox::{MailboxKind, Observed};
 use super::sync::HostIdentity;
 use crate::runtime::host_work::Store;
@@ -105,12 +106,13 @@ use anyhow::{Result, anyhow};
 use atem_client::KeyProvider;
 use atem_client::encoding::Hash32;
 use atem_client::host_mail::mailbox::{MailboxEntry, MailboxSyncResult};
-use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED, PLAINTEXT_MALFORMED};
+use atem_client::host_mail::receive::reason::{EXPIRED, MALFORMED};
 use atem_client::host_mail::{
     EnvelopePlain, EnvelopeVerdict, MailBody, MailKind, Recipient, object_hash, open_envelope,
     parse_object,
 };
 use atem_client::membership::Membership;
+use atem_client::session::items::Kind;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 
@@ -122,6 +124,8 @@ pub const MAX_PENDING: usize = 256;
 /// The reason kept for the sender's id with another sealed part
 /// (§11.5, "Which copies claim an id"): evidence only, never on the wire.
 pub const ID_REUSED: &str = "id_reused";
+/// The reason kept for an item of a kind this host doesn't take.
+pub const KIND_NOT_ACCEPTED: &str = "kind_not_accepted";
 /// How long after its object's expiry a claim or a refusal is kept (24 h).
 /// A claim must outlive every copy of its object that can still arrive:
 /// the Station keeps an object until its `expires_at` on the Station's own
@@ -331,8 +335,7 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mailbox_results (
         object_hash TEXT PRIMARY KEY, sender_host TEXT NOT NULL, object_id TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, position INTEGER NOT NULL, bytes BLOB NOT NULL,
-        keep_until INTEGER NOT NULL, at_ms INTEGER NOT NULL,
-        waiting INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        keep_until INTEGER NOT NULL, at_ms INTEGER NOT NULL) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS mailbox_results_sender ON mailbox_results(sender_host);
     CREATE TRIGGER IF NOT EXISTS mailbox_results_freed AFTER DELETE ON mailbox_results BEGIN
         UPDATE mailbox_cursor SET freed=freed+1 WHERE one=1;
@@ -1147,31 +1150,9 @@ fn keep_result(
     {
         return Ok(Decision::Skipped);
     }
-    // Ruling R49: a result of this host's own sends that would wait for its
-    // status (it names a task no recorded resolution holds yet) is taken
-    // only while the results waiting so already hold less than half the
-    // sender's share, half the total and half the byte budget; else it is
-    // left on the Station (back-pressure), so the statuses they wait for
-    // keep room. Never dropped: read again once room frees.
-    let waits =
-        super::results_back::would_wait(tx, cx.list, cx.recipient, cx.provider, object, cx.now_ms)?;
-    if waits {
-        let (of_sender, all, bytes_waiting): (u64, u64, u64) = tx.query_row(
-            "SELECT count(CASE WHEN sender_host=?1 THEN 1 END), count(*),
-                coalesce(sum(length(bytes)), 0) FROM mailbox_results WHERE waiting=1",
-            [&body.sender.host_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        if of_sender >= (cx.limits.results_per_sender / 2).max(1)
-            || all >= (cx.limits.results / 2).max(1)
-            || bytes_waiting + bytes.len() as u64 > cx.limits.result_bytes / 2
-        {
-            return Ok(Decision::Skipped);
-        }
-    }
     tx.execute(
         "INSERT INTO mailbox_results(object_hash, sender_host, object_id, mailbox_id, position,
-            bytes, keep_until, at_ms, waiting) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            bytes, keep_until, at_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             hash,
             body.sender.host_id,
@@ -1180,8 +1161,7 @@ fn keep_result(
             position,
             bytes,
             cx.keep_until(Some(body.expires_at)),
-            now_ms(),
-            waits
+            now_ms()
         ],
     )?;
     Ok(Decision::Result)
@@ -1212,18 +1192,17 @@ fn record(
         sealed_hash: &body.sealed_hash,
         expires_at: body.expires_at,
     };
-    // Nobody completes a task from the sender's side
-    // (designs/messages-and-tasks.md §8): a `complete` is a plaintext this
-    // host doesn't read, refused as one that doesn't parse. No inbox row.
+    // This host takes tasks only. No inbox row.
     let verdict = match verdict {
-        EnvelopeVerdict::Open {
-            plain: EnvelopePlain::Complete { .. },
-            ..
-        } => EnvelopeVerdict::RefusedAuthenticated {
-            object_id: body.id.clone(),
-            reason: PLAINTEXT_MALFORMED,
-            sender: body.sender.clone(),
-        },
+        EnvelopeVerdict::Open { .. }
+            if body.item.as_ref().is_some_and(|i| i.kind == Kind::Message) =>
+        {
+            EnvelopeVerdict::RefusedAuthenticated {
+                object_id: body.id.clone(),
+                reason: KIND_NOT_ACCEPTED,
+                sender: body.sender.clone(),
+            }
+        }
         other => other,
     };
     Ok(Some(match verdict {
@@ -1249,7 +1228,7 @@ fn record(
             // status goes again (ruling R45: the Station may have lost it),
             // only for a new copy (review N4: a re-read after a rewind or a
             // reset under the same mailbox id owes nothing).
-            Some(Decision::Duplicate) if matches!(plain, EnvelopePlain::Request { .. }) => {
+            Some(Decision::Duplicate) if matches!(plain, EnvelopePlain::Request(_)) => {
                 if new_copy {
                     super::admit::resend_status(tx, &body.sender.host_id, &body.id)?;
                 }
@@ -1261,19 +1240,14 @@ fn record(
             None if !inbox_room(tx, &book, sender.id)? => Decision::Skipped,
             None => {
                 claim(tx, &book, &sender)?;
-                let kind = match &plain {
-                    EnvelopePlain::Request { .. } => "request",
-                    EnvelopePlain::Cancel { .. } => "cancel",
-                    EnvelopePlain::Complete { .. } => {
-                        anyhow::bail!("a complete is refused before any inbox row")
-                    }
-                };
+                let mail = Mail::of(plain, &body)
+                    .ok_or_else(|| anyhow::anyhow!("an opened envelope names no task"))?;
                 inbox_row(
                     tx,
                     &book,
                     &sender,
-                    kind,
-                    plain.to_bytes()?.as_slice(),
+                    mail.kind(),
+                    &serde_json::to_vec(&mail)?,
                     &hash,
                     body.signed_at_head.seq,
                 )?;

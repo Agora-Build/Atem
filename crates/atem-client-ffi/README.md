@@ -51,11 +51,11 @@ run every `r9-vectors-*` file, the host-work prompt-framing vectors
 request, `answers`, `gates` and `reply` result vectors of `requests-v1.json`
 (`host_work_result_id`, `host_work_request_valid`,
 `host_work_result_answers`,
-`host_work_interrupt_rollback_allowed`, `host_work_request_available`: the
-owner's ops naming a host sender's selector task among them, its
-`reply_query` with a reply in each state, `work_interrupt` with `rollback`, and whether a
-host listing a welcome's features takes each request) through the
-generated bindings; the end-to-end
+`host_work_interrupt_rollback_allowed`, `host_work_request_available`: a
+task to a project and one with a mark among them, a `reply_query` with a
+reply in each state, `work_interrupt` with `rollback`, and whether a host
+listing a welcome's features takes each request) through the generated
+bindings; the end-to-end
 test drives a Kotlin phone and a Node/WASM browser against a test host over
 loopback TCP. Toolchains are passed in by environment (`KOTLINC`, `JNA_JAR`,
 `WASM_BINDGEN`, …; see the script).

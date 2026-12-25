@@ -38,17 +38,15 @@
 //!      the event that settles it now (`may_start`'s order): `cancelled`,
 //!      `sender revoked`, for a revoked or removed sender (I.6.3), `failed`
 //!      for a frozen, held or faulted device list or a grant narrowed off
-//!      the target. A route change and the deadline are steps 5 and 6; the
-//!      waits are the dispatch's, after the gates closed.
-//! 5. **Routes**: an unstarted task of a changed route fails `route
-//!    changed`.
-//! 6. **Deadlines**, on a fresh reading of the delegated clock (none: none
+//!      the target. The deadline is step 5; the waits are the dispatch's,
+//!      after the gates closed.
+//! 5. **Deadlines**, on a fresh reading of the delegated clock (none: none
 //!    compared, as the dispatch waits): an unstarted task past its deadline
 //!    expires (`expired before submission`), and so does one awaiting its
 //!    result. A task of unknown outcome past its deadline only stops
 //!    holding its session (`Store::settle_due`; design I.4.6: it stays
 //!    unresolved).
-//! 7. **Gates closed**: every Station's revocation gate. A native's own
+//! 6. **Gates closed**: every Station's revocation gate. A native's own
 //!    caught-up channel was carried in this run, so it still opens its own.
 use super::delegated_dispatch::WAITING_FOR_A_READY_AGENT;
 use super::*;
@@ -87,11 +85,9 @@ pub(super) enum RecoveryStep {
     PendingIntents(Vec<String>),
     /// 4: each task the step reconciled by its receipt, or settled.
     Reconcile(Vec<Recovered>),
-    /// 5: the tasks failed `route changed`.
-    Routes(Vec<String>),
-    /// 6: the tasks expired.
+    /// 5: the tasks expired.
     Deadlines(Vec<String>),
-    /// 7: every Station's gate closed.
+    /// 6: every Station's gate closed.
     GatesClosed,
 }
 
@@ -122,14 +118,6 @@ impl HostBridge {
             }
         }
         steps.push(RecoveryStep::Reconcile(reconciled));
-        let mut routed = Vec::new();
-        for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
-            if unstarted(&r) && self.work.config.route_changed(&r.accepted()) {
-                self.settle_task(&mut r, WorkState::Failed, details::ROUTE_CHANGED)?;
-                routed.push(r.task.task_id);
-            }
-        }
-        steps.push(RecoveryStep::Routes(routed));
         // A fresh reading of the delegated clock.
         let mut expired = Vec::new();
         if let Some(d) = self.take_reading() {
@@ -216,8 +204,7 @@ impl HostBridge {
     /// Where an unstarted task stands at the reconciliation: the event
     /// that settles it now (a revoked or removed sender, a frozen, held or
     /// faulted list, a narrowed grant, its host sender's cancel), else
-    /// `queued` (its waits are the
-    /// dispatch's; a route change and the deadline are later steps).
+    /// `queued` (its waits are the dispatch's; the deadline is a later step).
     fn unstarted_state(&self, r: &WorkRecord) -> (WorkState, &'static str) {
         match may_start(&self.start_view(), &StartTask::of(r), None) {
             Err(

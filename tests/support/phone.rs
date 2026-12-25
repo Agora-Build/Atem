@@ -25,7 +25,7 @@ use atem_client::host_mail::{
     seal_native_for,
 };
 use atem_client::membership::Membership;
-use atem_client::session::host_work::{ContextSnapshot, HostTarget, WorkTask};
+use atem_client::session::host_work::{HostTarget, WorkTask};
 use atem_client::{KeyId, KeyProvider, SignedObject, SoftwareKeys};
 use serde_json::Value;
 
@@ -120,21 +120,6 @@ impl Phone {
             rollback: rollback.map(|id| NativeRollback {
                 task_id: id.to_owned(),
             }),
-        };
-        self.seal(list, host_id, &plain, now_ms() + STOP_LIFE_MS)
-    }
-
-    /// A `complete` of `task_id` with `result`, alive an hour.
-    pub fn complete(
-        &self,
-        list: &Membership,
-        host_id: &str,
-        task_id: &str,
-        result: ContextSnapshot,
-    ) -> SignedObject {
-        let plain = NativePlain::Complete {
-            task_id: task_id.to_owned(),
-            result,
         };
         self.seal(list, host_id, &plain, now_ms() + STOP_LIFE_MS)
     }

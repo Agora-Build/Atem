@@ -217,55 +217,6 @@ fn at_its_deadline_it_stops_holding_with_its_detail() {
 }
 
 /// Design I.4.6 ("A reply ... proves its turn ran"), host-work-v1 §11.6,
-/// for a message's task (designs/messages-and-tasks.md §8: one rule for
-/// every task): the phone's message reaches the agent and its task's
-/// outcome becomes unknown; the agent's reply completes it, its result
-/// naming the reply, as a `work_enqueue` task's does. Its alert ends and
-/// it can't be resolved any more (`forbidden`: it isn't `outcome_unknown`).
-#[test]
-fn a_reply_completes_a_message_task_of_unknown_outcome() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let (phone, _) = delegated(&mut rig, root, &os, true);
-        let (publish, task) = phone_message(&rig, "MESSAGE_REPLY_MOVES", None);
-        as_phone(&mut rig, &phone, &publish).unwrap();
-        assert!(stored_record(&rig, &task).message.is_some());
-        turn_journaled(&mut rig, &task, "MESSAGE_REPLY_MOVES").await;
-        hold_host_work(&mut rig);
-        make_unknown(&rig, &task, details::WRITE_INTERRUPTED);
-        assert_eq!(listed(&rig).len(), 1);
-        reply(&mut rig, &task, "MESSAGE_REPLY_TEXT", &[]).unwrap();
-        assert_eq!(
-            settled(&rig, &task),
-            (
-                WorkState::Completed,
-                crate::runtime::turn_results::REPLY_IS_THE_RESULT.into()
-            )
-        );
-        let digest = crate::runtime::collab::results::load(
-            &rig.bridge.work.store.as_ref().unwrap().db,
-            &task,
-        )
-        .unwrap()
-        .unwrap()
-        .digest;
-        assert_eq!(
-            stored_record(&rig, &task).status.result,
-            Some(hw::ContextSnapshot::naming_reply(&task, Some(&digest)))
-        );
-        assert!(listed(&rig).is_empty());
-        for resolution in [failure("no"), done_with("no", 1)] {
-            assert_eq!(
-                resolve_by(&mut rig, &phone, &task, &resolution).1,
-                forbidden()
-            );
-        }
-    });
-}
-
-/// Design I.4.6 ("A reply ... proves its turn ran"), host-work-v1 §11.6,
 /// designs/task-results.md §1.4: the phone's task runs and its outcome
 /// becomes unknown; its agent's reply completes it (a `work_enqueue` task:
 /// an explicit reply takes precedence, and is final), its result naming the
@@ -718,7 +669,7 @@ fn no_reply_moves_a_task_past_its_deadline() {
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: record.task.target.process_gen.clone(),
+                    process_gen: record.process_gen().into(),
                     turn_id: "turn-1".into(),
                 },
                 text: "a reply".into(),
@@ -871,7 +822,7 @@ fn a_reply_publishing_past_the_deadline_on_d_is_refused_and_the_task_stays_unres
                 binding: Binding {
                     task_id: task.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: record.task.target.process_gen.clone(),
+                    process_gen: record.process_gen().into(),
                     turn_id: rig
                         .bridge
                         .collab_task_turn(&record, &rig.sessions)

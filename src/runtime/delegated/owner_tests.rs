@@ -115,9 +115,9 @@ fn task_list_unknown_lists_task_session_sender_reason_and_when() {
         let bot = bot_task(&mut rig, &s, "BOT_UNKNOWN", start + HOUR);
         make_unknown(&rig, &bot, details::WRITE_INTERRUPTED);
         // This host's own.
-        let message = rig.message();
-        rig.publish(&message);
-        let own = message.recipients[0].recipient_id.clone();
+        let sent = rig.task();
+        rig.enqueue(&sent);
+        let own = sent.task_id.clone();
         make_unknown(&rig, &own, details::AGENT_EXITED);
         let after = host_now().wall_ms;
         let sid = rig.sid.to_string();

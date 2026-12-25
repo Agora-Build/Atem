@@ -1,22 +1,20 @@
-//! Same-runtime collaboration, using the host's ordinary receipt scheduler.
-use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE};
+//! What `atem message` does (designs/messages-and-tasks.md): tasks sent from
+//! this host to an address, on this host or another, their replies, and the
+//! delivery of those replies into the sessions that sent them.
+use super::delegated_send_pass::{OUTBOX_UNAVAILABLE, SEAL_UNAVAILABLE, STORE_UNAVAILABLE};
 use super::*;
 use crate::runtime::collab::results::{
-    self, Binding, EarlyEnd, Origin, OriginRoute, Reply, ReplyState, ResultRow, ReturnGrant,
-    Submission,
+    self, Binding, Origin, Reply, ReplyState, ResultRow, ReturnGrant, Submission,
 };
 use crate::runtime::collab::{
-    self, Candidate, DirectoryRow, MessageView, ResolvedTask, SendRequest,
+    self, Directory, DirectoryAgent, DirectoryProject, ForGood, ItemView, SendRequest, Sent,
+    state_name,
 };
 use crate::runtime::collab_context::{self, ContextSpec, VaultRef};
-use crate::runtime::delegated::remote_send::RemotePart;
-use crate::runtime::host_work::MessageRecord;
+use crate::runtime::delegated::{host_senders, send_plan};
 use crate::runtime::protocol::RemoteStop;
 use anyhow::{Result, anyhow, bail};
-use atem_client::session::messages::{
-    Delivery, Destination, Message, MessageKind, MessageReceipt, Recipient, RecipientReceipt,
-};
-use atem_client::session::select::{AgentLabels, MAX_AGENTS, Selector, selectors_problem};
+use atem_client::session::items::Address;
 use rusqlite::OptionalExtension;
 
 /// A submitted task's detail once the runtime saw its prompt accepted and
@@ -27,10 +25,6 @@ pub(super) const IN_TURN: &str = "in the agent's turn";
 /// sender gone: it still takes a reply, kept and never delivered; it expires
 /// at its deadline otherwise.
 pub(super) const SENDER_GONE: &str = "sender gone; reply kept, not delivered";
-
-/// The same, its sending session still running but its route no longer
-/// taking the result.
-pub(super) const SENDER_ROUTE_CHANGED: &str = "sender's route changed; reply kept, not delivered";
 
 /// A reply's text fits the task that carries it to its sender.
 const MAX_REPLY_TEXT: usize = atem_client::session::host_work::MAX_REPLY_TEXT_BYTES;
@@ -78,9 +72,7 @@ pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
 
 /// Whether `task` takes its agent's reply (spec section 10): in its turn,
 /// awaiting its result or of unknown outcome; and one resolved `failed` (design
-/// I.4.6: the reply is stored, the task stays `failed`), named with `--task` as
-/// its prompt says (a reply without it goes to a task still waiting for one,
-/// `collab_reply_task`).
+/// I.4.6: the reply is stored, the task stays `failed`).
 fn takes_reply(task: &WorkRecord) -> bool {
     matches!(
         task.status.state,
@@ -88,88 +80,34 @@ fn takes_reply(task: &WorkRecord) -> bool {
     ) || (task.status.state == WorkState::Failed && task.status.resolved.is_some())
 }
 
-/// A task state as `atem message status` names it.
-fn state_name(state: WorkState) -> String {
-    serde_json::to_value(state)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
 /// A context publication that failed for good (never retried).
-fn publication_refused(detail: &str) -> bool {
-    matches!(
-        detail,
-        "context changed"
-            | "invalid context snapshot"
-            | "context profile changed"
-            | "invalid message content"
-            | "context publication refused"
-            | "request_id_reused"
-            | collab_context::VAULT_NEEDS_E2E
-            | collab_context::VAULT_CREDENTIAL
-            | crate::memory::repo_directory::NOT_CONTEXT
-    ) || collab::TASK_PROBLEMS.contains(&detail)
+fn publication_refused(error: &anyhow::Error) -> bool {
+    let detail = error.to_string();
+    error.is::<ForGood>()
+        || matches!(
+            detail.as_str(),
+            "context changed"
+                | "invalid context snapshot"
+                | "context profile changed"
+                | collab_context::VAULT_NEEDS_E2E
+                | collab_context::VAULT_CREDENTIAL
+                | crate::memory::repo_directory::NOT_CONTEXT
+        )
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
 }
 
-impl HostBridge {
-    /// `message`'s selectors resolved once, against the live sessions.
-    pub(super) fn collab_resolve(
-        &self,
-        atem_id: &str,
-        message: &Message,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<Vec<ResolvedTask>> {
-        let Destination::Select {
-            selectors, budget, ..
-        } = &message.recipients[0].destination
-        else {
-            bail!("invalid local destination");
-        };
-        let selectors: Vec<Selector> = selectors
-            .iter()
-            .map(|s| s.parse().map_err(|e| anyhow!("{e}")))
-            .collect::<Result<_>>()?;
-        Ok(collab::resolve(
-            atem_id,
-            &self.collab_candidates(sessions),
-            &selectors,
-            (*budget).min(MAX_AGENTS),
-            message.from_session.as_deref().unwrap(),
-            &message.message_id,
-            &message.recipients[0].recipient_id,
-        ))
+/// Why `task` could never be dispatched on its host, as an error for good
+/// (`collab::task_problem`).
+fn fits(task: &hw::WorkTask) -> Result<()> {
+    match collab::task_problem(task) {
+        Some(problem) => Err(ForGood(problem.into()).into()),
+        None => Ok(()),
     }
+}
 
-    fn collab_origin(
-        &self,
-        session: &BrokerSession,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Origin {
-        let mut candidates = self.collab_candidates(sessions);
-        candidates.retain(|c| c.session_id == session.id.as_str());
-        candidates.sort_by_key(|c| {
-            (
-                !self.work.config.route(&c.route_id).unwrap().results,
-                c.route_id.clone(),
-            )
-        });
-        let route = candidates.first().map(|c| {
-            let r = self.work.config.route(&c.route_id).unwrap();
-            let p = self.work.config.profile(&r.profile_id).unwrap();
-            OriginRoute {
-                id: r.id.clone(),
-                revision: r.revision,
-                profile_id: p.id.clone(),
-                profile_revision: p.revision,
-                // Its workspace's, fixed at launch (a candidate's is known;
-                // `""`: none).
-                project: self.session_task_project(session.id.as_str()),
-                results: r.results,
-            }
-        });
+impl HostBridge {
+    fn collab_origin(&self, session: &BrokerSession) -> Origin {
         let host = self.work_host();
         Origin {
             target: wire::Target {
@@ -180,70 +118,21 @@ impl HostBridge {
                 process_gen: session.process_gen.clone(),
             },
             control_gen: self.host.control_gen("local"),
-            route,
         }
     }
 
+    /// Whether `origin` still takes the result of a task it sent: the same
+    /// process of its session, `local`'s authority unchanged.
     pub(super) fn collab_origin_live(
         &self,
         origin: &Origin,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        let Some(session) =
-            SessionId::parse(&origin.target.session_id).and_then(|s| sessions.get(&s))
-        else {
-            return false;
-        };
-        if !session.is_live()
-            || session.process_gen != origin.target.process_gen
-            || self.host.control_gen("local") != origin.control_gen
-            || !self.work_host().contains(&origin.target)
-        {
-            return false;
-        }
-        origin.route.as_ref().is_none_or(|approved| {
-            let Some(route) = self.work.config.route(&approved.id).filter(|r| {
-                r.revision == approved.revision
-                    && r.profile_id == approved.profile_id
-                    && r.results == approved.results
-                    && r.principals.iter().any(|p| p == "local")
-            }) else {
-                return false;
-            };
-            self.work
-                .config
-                .profile(&approved.profile_id)
-                .is_some_and(|p| {
-                    p.revision == approved.profile_revision
-                        && self.session_project_is(session.id.as_str(), &approved.project)
-                        && self.session_matches(session, route, p)
-                })
-        })
-    }
-
-    /// Whether `origin`'s route can't be checked yet, which is no change:
-    /// its session's launch record isn't read yet (a broker that just
-    /// started reads each session's on its first passes), or it runs, live,
-    /// in a workspace whose spot isn't noted yet (the records weren't open
-    /// when it was adopted, or the configured roots changed and the next
-    /// pass notes the spots again, `note_workspaces`). Its return grant
-    /// waits meanwhile, never ends for it.
-    pub(super) fn origin_unchecked(
-        &self,
-        origin: &Origin,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> bool {
-        let sid = origin.target.session_id.as_str();
-        origin.route.is_some()
-            && (self.project_unread.contains_key(sid)
-                || SessionId::parse(sid)
-                    .and_then(|id| sessions.get(&id))
-                    .is_some_and(|s| {
-                        s.is_live()
-                            && s.workspace_id
-                                .as_ref()
-                                .is_some_and(|id| !self.work.spots.contains_key(id))
-                    }))
+        SessionId::parse(&origin.target.session_id)
+            .and_then(|s| sessions.get(&s))
+            .is_some_and(|s| s.is_live() && s.process_gen == origin.target.process_gen)
+            && self.host.control_gen("local") == origin.control_gen
+            && self.work_host().contains(&origin.target)
     }
 
     /// The provider turn `task`'s prompt became (spec section 10): stored
@@ -266,9 +155,9 @@ impl HostBridge {
         {
             return Some(turn);
         }
-        let session = SessionId::parse(&task.task.target.session_id)
+        let session = SessionId::parse(task.session_id())
             .and_then(|s| sessions.get(&s))
-            .filter(|s| s.process_gen == task.task.target.process_gen)?;
+            .filter(|s| s.process_gen == task.process_gen())?;
         if session.chat.current_request_id() == Some(receipt) {
             return session.chat.current_turn_id().map(str::to_string);
         }
@@ -299,9 +188,9 @@ impl HostBridge {
         {
             return Some(id);
         }
-        SessionId::parse(&task.task.target.session_id)
+        SessionId::parse(task.session_id())
             .and_then(|s| sessions.get(&s))
-            .filter(|s| s.process_gen == task.task.target.process_gen)?
+            .filter(|s| s.process_gen == task.process_gen())?
             .chat
             .user_message_of(&task.status.receipt_id)
             .map(str::to_string)
@@ -378,16 +267,11 @@ impl HostBridge {
         };
         let digest = reply.digest();
         let store = self.work.store.as_ref().unwrap();
-        let mut task = match &request.task_id {
-            Some(id) => store
-                .work(id)?
-                .ok_or_else(|| anyhow!("no task {id} in this runtime"))?,
-            None => self.collab_reply_task(from, session, &digest)?,
-        };
-        let id = task.task.task_id.clone();
-        if task.task.target.session_id != from.as_str()
-            || task.task.target.process_gen != session.process_gen
-        {
+        let id = collab::item_id(&store.db, &request.id)?;
+        let mut task = store
+            .work(&id)?
+            .ok_or_else(|| anyhow!("task {id} isn't on this host"))?;
+        if task.session_id() != from.as_str() || task.process_gen() != session.process_gen {
             bail!("mismatch: task {id} was not sent to this session");
         }
         if results::delivered_by(&store.db, &id)?.is_some()
@@ -433,9 +317,7 @@ impl HostBridge {
             .iter()
             .filter_map(ContextSpec::known_snapshot)
             .collect();
-        if let Some(problem) = self.collab_reply_problem(&task, &reply, known) {
-            bail!("{problem}");
-        }
+        self.collab_reply_fits(&task, &reply, known)?;
         let row = ResultRow::new(reply, now);
         let tx = store.db.unchecked_transaction()?;
         let row = match results::submit(&tx, &row)? {
@@ -451,92 +333,28 @@ impl HostBridge {
         Ok(row)
     }
 
-    /// The one task of the calling session a reply without `--task` is for:
-    /// in its turn or awaiting its result, with no reply yet (or a refused
-    /// one). With none, an identical retry finds the task it answered, and
-    /// a different reply finds the one task whose reply is publishing or
-    /// submitted, so it is refused as with `--task` (`request_id_reused`).
-    /// It reads the open tasks (a task in its turn or awaiting its result is
-    /// open) and the tasks whose reply has this digest, closed or not.
-    fn collab_reply_task(
-        &self,
-        from: &SessionId,
-        session: &BrokerSession,
-        digest: &str,
-    ) -> Result<WorkRecord> {
-        let store = self.work.store.as_ref().unwrap();
-        let mut tasks = store.open_tasks()?;
-        for id in results::replied_with(&store.db, digest)? {
-            if !tasks.iter().any(|t| t.task.task_id == id)
-                && let Some(task) = store.work(&id)?
-            {
-                tasks.push(task);
-            }
-        }
-        let (mut open, mut identical, mut held) = (Vec::new(), Vec::new(), Vec::new());
-        for task in tasks {
-            if task.task.target.session_id != from.as_str()
-                || task.task.target.process_gen != session.process_gen
-                || results::delivered_by(&store.db, &task.task.task_id)?.is_some()
-                || crate::runtime::delegated::results_back::delivery_of(
-                    &store.db,
-                    &task.task.task_id,
-                )?
-                .is_some()
-            {
-                continue;
-            }
-            let reply = results::load(&store.db, &task.task.task_id)?;
-            if reply.as_ref().is_some_and(|r| r.digest == digest) {
-                identical.push(task);
-            } else if matches!(
-                task.status.state,
-                WorkState::Submitted | WorkState::AwaitingResult | WorkState::OutcomeUnknown
-            ) {
-                match reply {
-                    Some(r) if r.state != ReplyState::Refused => held.push(task),
-                    _ => open.push(task),
-                }
-            }
-        }
-        match (open.len(), identical.len(), held.len()) {
-            (1, _, _) => Ok(open.remove(0)),
-            (0, 1, _) => Ok(identical.remove(0)),
-            (0, 0, 1) => Ok(held.remove(0)),
-            (0, 0, 0) => {
-                bail!("no task of this session is in its turn or awaits a reply; use --task <id>")
-            }
-            (0, i, h) => bail!(
-                "{} tasks of this session already have a reply; use --task <id>",
-                i + h
-            ),
-            (n, _, _) => bail!("{n} tasks of this session await a reply; use --task <id>"),
-        }
-    }
-
-    /// Why the task carrying `reply` (with `context`) to its sender could
-    /// never be dispatched: the same bounds for every sender. A task with no
-    /// local sender is measured against its own target.
-    fn collab_reply_problem(
+    /// Whether the task carrying `reply` (with `context`) to its sender could
+    /// be dispatched: the same bounds for every sender. A task with no local
+    /// sender is measured against its own agent.
+    fn collab_reply_fits(
         &self,
         task: &WorkRecord,
         reply: &Reply,
         context: Vec<atem_client::session::host_work::ContextSnapshot>,
-    ) -> Option<&'static str> {
-        let store = self.work.store.as_ref()?;
-        let (target, workflow) = match results::grant(store, &task.task.task_id) {
-            Ok(Some(grant)) => (grant.origin.target, grant.workflow_id),
-            _ => (task.task.target.clone(), task.task.workflow_id.clone()),
-        };
+    ) -> Result<()> {
+        let store = self.work.store.as_ref().unwrap();
+        let to = results::grant(store, &task.task.task_id)?
+            .map(|grant| grant.origin.target)
+            .or_else(|| task.agent.clone())
+            .ok_or_else(|| anyhow!("no agent took task {}", task.task.task_id))?;
         let carrier = results::delivery_task(
-            &task.task.task_id,
-            &workflow,
-            target,
+            &task.task.workflow_id,
+            &to,
             task.task.expires_at,
-            reply,
+            &reply.text,
             context,
-        );
-        collab::task_problem(&carrier, &self.work_host())
+        )?;
+        fits(&carrier)
     }
 
     /// Publishes the context of replies (spec section 8) against the binding
@@ -577,10 +395,8 @@ impl HostBridge {
             };
             self.work.context_jobs.remove(&row.result_id);
             let result = result.and_then(|snapshots| {
-                match self.collab_reply_problem(&task, &row.reply, snapshots.clone()) {
-                    Some(problem) => Err(anyhow!("{problem}")),
-                    None => Ok(snapshots),
-                }
+                self.collab_reply_fits(&task, &row.reply, snapshots.clone())?;
+                Ok(snapshots)
             });
             match result {
                 Ok(snapshots) => {
@@ -593,7 +409,7 @@ impl HostBridge {
                     }
                     tx.commit()?;
                 }
-                Err(error) if publication_refused(&error.to_string()) => {
+                Err(error) if publication_refused(&error) => {
                     self.collab_reply_refused(&task_id, &error.to_string(), sessions)?;
                 }
                 Err(_) => {
@@ -700,23 +516,17 @@ impl HostBridge {
     /// this shouldn't happen) uses up the grant with a trace: the reply's
     /// and the task's detail say why it wasn't delivered. Whether it used
     /// up the grant (not with a full queue).
-    fn collab_deliver(
-        &self,
-        grant: &ReturnGrant,
-        route: &OriginRoute,
-        row: &ResultRow,
-    ) -> Result<bool> {
+    fn collab_deliver(&self, grant: &ReturnGrant, row: &ResultRow) -> Result<bool> {
         let store = self.work.store.as_ref().unwrap();
         let task = results::delivery_task(
-            &grant.task_id,
             &grant.workflow_id,
-            grant.origin.target.clone(),
+            &grant.origin.target,
             grant.expires_at,
-            &row.reply,
+            &row.reply.text,
             row.reply.context.clone(),
-        );
+        )?;
         let tx = store.db.unchecked_transaction()?;
-        if let Some(problem) = collab::task_problem(&task, &self.work_host()) {
+        if let Some(problem) = collab::task_problem(&task) {
             let trace = format!("{}{problem}", results::UNDELIVERED);
             tx.execute(
                 "UPDATE results SET detail=?2 WHERE task_id=?1",
@@ -736,40 +546,14 @@ impl HostBridge {
             let Ok(admission) = self.admission(&Sender::Local) else {
                 return Ok(false);
             };
-            store.enqueue(&WorkRecord {
-                delegated: admission,
-                deadline_passed: false,
-                cancel_id: None,
-                list_stop: None,
-                rollback_of: None,
-                principal: "local".into(),
-                attachment_owner: Sender::Local.owner(),
-                route: Some(AcceptedRoute {
-                    route_id: route.id.clone(),
-                    route_revision: route.revision,
-                    profile_id: route.profile_id.clone(),
-                    profile_revision: route.profile_revision,
-                }),
-                project: route.project.clone(),
-                named: None,
-                digest: hw::digest(&serde_json::to_vec(&(&row.result_id, &row.digest))?),
-                status: WorkStatus {
-                    task_id: task.task_id.clone(),
-                    receipt_id: uuid::Uuid::new_v4().to_string(),
-                    state: WorkState::Queued,
-                    detail: "reply submitted; waiting for the originating agent".into(),
-                    result: None,
-                    resolved: None,
-                },
-                task,
-                turn_id: None,
-                user_message_id: None,
-                message: None,
-            })?;
             tx.execute(
                 "UPDATE results SET work_id=?2 WHERE task_id=?1",
-                rusqlite::params![grant.task_id, results::delivery_id(&grant.task_id)],
+                rusqlite::params![grant.task_id, task.task_id],
             )?;
+            let digest = hw::digest(&serde_json::to_vec(&(&row.result_id, &row.digest))?);
+            let mut record = self.new_work_record(&Sender::Local, admission, digest, &task);
+            record.status.detail = "reply submitted; waiting for the originating agent".into();
+            store.enqueue(&record)?;
         }
         tx.execute(
             "UPDATE return_grants SET state='consumed' WHERE task_id=?1 AND state='open'",
@@ -795,33 +579,33 @@ impl HostBridge {
         Ok(Some((grant, row)))
     }
 
-    /// Atem's lines around a local task's text (`collab::Frame`), from its
-    /// records: a result delivery's from the reply it carries, a local
-    /// message's from the message and the session that sent it. None for
-    /// any other task: a remote sender's prompt is rendered as it came.
-    pub(super) fn collab_frame(&self, record: &WorkRecord) -> Result<Option<collab::Frame>> {
+    /// The reply `record` delivers into the session that sent its task, if it
+    /// delivers one: what Atem's lines around it say (`collab::task_prompt`).
+    pub(super) fn collab_delivered(
+        &self,
+        record: &WorkRecord,
+    ) -> Result<Option<collab::Delivered>> {
         if record.principal != "local" {
             return Ok(None);
         }
         if let Some((_, row)) = self.collab_result_delivery(record)? {
-            return Ok(Some(results::delivery_frame(row.task_id(), &row.reply)));
-        }
-        if let Some(store) = self.work.store.as_ref()
-            && let Some((task_id, host_id, _)) =
-                crate::runtime::delegated::results_back::delivery_of(
-                    &store.db,
-                    &record.task.task_id,
-                )?
-        {
-            return Ok(Some(collab::Frame::HostResult {
-                task_id,
-                sender: atem_client::host_principal::host_principal(&host_id),
+            let binding = row.reply.binding;
+            return Ok(Some(collab::Delivered::Result {
+                task_id: binding.task_id,
+                from_session: binding.session_id,
             }));
         }
-        match self.work.store.as_ref() {
-            Some(store) => collab::message_frame(store, &record.task.task_id),
-            None => Ok(None),
-        }
+        let Some(store) = self.work.store.as_ref() else {
+            return Ok(None);
+        };
+        let other =
+            crate::runtime::delegated::results_back::delivery_of(&store.db, &record.task.task_id)?;
+        Ok(
+            other.map(|(task_id, host_id, _)| collab::Delivered::HostResult {
+                task_id,
+                sender: atem_client::host_principal::host_principal(&host_id),
+            }),
+        )
     }
 
     /// The reply to `task_id`, if any.
@@ -840,14 +624,12 @@ impl HostBridge {
     ///
     /// One that is no longer live ends, and nothing is delivered under it any
     /// more (a delivery still queued is cancelled). An early end (its sender's
-    /// process ended, the sender's route changed) ends only the grant, its
-    /// reason recorded: the task goes on through the queue and its agent may
-    /// still reply, stored and readable, never delivered (`collab_early_end`).
-    /// A change of the task's own route fails a task that hasn't started (the
-    /// start check). A grant that ran out ends with its task, which expires at
-    /// its deadline (`Store::settle_due`). An open, live grant permits the one
-    /// delivery of a submitted reply, its turn's answer included (where the
-    /// origin route opts in). A grant is written only when its state changes
+    /// process ended) ends only the grant: the task goes on through the queue
+    /// and its agent may still reply, stored and readable, never delivered
+    /// (`collab_early_end`). A grant that ran out ends with its task, which
+    /// expires at its deadline (`Store::settle_due`). An open, live grant
+    /// permits the one delivery of a submitted reply, its turn's answer
+    /// included. A grant is written only when its state changes
     /// (when it is looked at next is kept beside it). Runs only outside a
     /// pause.
     fn collab_result_pass(
@@ -963,35 +745,13 @@ impl HostBridge {
             }
             return Ok(None);
         }
-        // Until the sender's route can be checked (its launch record read,
-        // its workspace's spot noted), which is no change: looked at again
-        // in a second, by its deadline at the latest.
-        if now < grant.expires_at && self.origin_unchecked(&grant.origin, sessions) {
-            return Ok(Some(now.saturating_add(1_000).min(grant.expires_at)));
-        }
-        let route_valid = !self.work.config.route_changed(&task.accepted());
-        let live = self.collab_origin_live(&grant.origin, sessions)
-            && grant.live(
-                now,
-                task.status.state,
-                &grant.origin.target,
-                self.host.control_gen("local"),
-                route_valid,
-            );
-        if !live {
-            // Why is recorded for an early end only: before the grant's
-            // deadline, its task going on (not settled, its own route
-            // and authority unchanged).
-            let goes_on = now < grant.expires_at
-                && route_valid
-                && !matches!(
-                    task.status.state,
-                    WorkState::Cancelled | WorkState::Expired | WorkState::Failed
-                );
+        let live = grant.live(now, task.status.state);
+        if !live || !self.collab_origin_live(&grant.origin, sessions) {
+            // An early end is recorded: the grant's task goes on, and `local`
+            // still has the authority it was sent under, so its sender is
+            // gone.
             let ended = ReturnGrant {
-                ended: goes_on
-                    .then(|| self.collab_origin_end(&grant.origin, sessions))
-                    .flatten(),
+                sender_gone: live && self.host.control_gen("local") == grant.origin.control_gen,
                 ..grant.clone()
             };
             let tx = store.db.unchecked_transaction()?;
@@ -1017,8 +777,7 @@ impl HostBridge {
         if let Some(row) = results::load(&store.db, &grant.task_id)?
             && row.state == ReplyState::Submitted
             && row.work_id.is_none()
-            && let Some(route) = grant.origin.route.as_ref().filter(|r| r.results)
-            && !self.collab_deliver(grant, route, &row)?
+            && !self.collab_deliver(grant, &row)?
         {
             // The queue is full: tried again in a second.
             return Ok(Some(now.saturating_add(1_000)));
@@ -1026,34 +785,9 @@ impl HostBridge {
         Ok(deadline)
     }
 
-    /// Why `origin` no longer takes the result of a task it sent, recorded
-    /// when its return grant ends early: its session is gone (ended, or its
-    /// process replaced), or it runs but its route no longer takes results.
-    /// None while it takes them, and when `local`'s authority changed.
-    pub(super) fn collab_origin_end(
-        &self,
-        origin: &Origin,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Option<EarlyEnd> {
-        if self.collab_origin_live(origin, sessions)
-            || self.host.control_gen("local") != origin.control_gen
-        {
-            return None;
-        }
-        let runs = SessionId::parse(&origin.target.session_id)
-            .and_then(|s| sessions.get(&s))
-            .is_some_and(|s| s.is_live() && s.process_gen == origin.target.process_gen);
-        Some(if runs {
-            EarlyEnd::SenderRouteChanged
-        } else {
-            EarlyEnd::SenderGone
-        })
-    }
-
-    /// A local task awaiting its result whose return grant ended early says
-    /// why (spec section 10, "Ending early"; the reason recorded when the
-    /// grant ended): its sender gone, or its sender's route changed. Neither
-    /// is a cancellation: the task stays as it is and takes a reply, kept
+    /// A local task awaiting its result whose sender is gone says so (spec
+    /// section 10, "Ending early"; recorded when its return grant ended). It
+    /// is no cancellation: the task stays as it is and takes a reply, kept
     /// and never delivered; it expires at its deadline. One of unknown
     /// outcome keeps saying why it is unknown. Whether its detail changed.
     pub(super) fn collab_early_end(&self, task: &mut WorkRecord) -> Result<bool> {
@@ -1071,19 +805,14 @@ impl HostBridge {
                 |r| r.get(0),
             )
             .optional()?;
-        let ended = grant
+        let gone = grant
             .map(|g| serde_json::from_str::<ReturnGrant>(&g))
             .transpose()?
-            .and_then(|g| g.ended);
-        let detail = match ended {
-            None => return Ok(false),
-            Some(EarlyEnd::SenderGone) => SENDER_GONE,
-            Some(EarlyEnd::SenderRouteChanged) => SENDER_ROUTE_CHANGED,
-        };
-        if task.status.detail == detail {
+            .is_some_and(|g| g.sender_gone);
+        if !gone || task.status.detail == SENDER_GONE {
             return Ok(false);
         }
-        task.status.detail = detail.into();
+        task.status.detail = SENDER_GONE.into();
         Ok(true)
     }
 
@@ -1210,130 +939,45 @@ impl HostBridge {
         Ok(())
     }
 
-    /// Why a task made from this message could never be dispatched. The
-    /// target is a placeholder: only the content decides.
-    pub(super) fn collab_content_problem(&self, message: &Message) -> Option<&'static str> {
-        let host = self.work_host();
-        let target = wire::Target {
-            account_id: host.account_id.clone(),
-            atem_device_id: host.atem_device_id.clone(),
-            host_trust_gen: host.host_trust_gen,
-            session_id: SessionId::new().to_string(),
-            process_gen: uuid::Uuid::new_v4().to_string(),
-        };
-        let task = local_task(message, &uuid::Uuid::new_v4().to_string(), target);
-        collab::task_problem(&task, &host)
-    }
-
-    pub(super) fn collab_candidates(
-        &self,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Vec<Candidate> {
-        self.candidates_where(sessions, |route| {
-            route.principals.iter().any(|p| p == "local")
-        })
-    }
-
-    /// The agents a selector may match on the routes `take` keeps: each
-    /// route's profile's live sessions, with this host's labels, the
-    /// route's and their own tags (`local`'s routes for stage 1, the
-    /// routes consenting to a host sender for its `select`).
-    pub(super) fn candidates_where(
-        &self,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-        take: impl Fn(&crate::runtime::host_work::Route) -> bool,
-    ) -> Vec<Candidate> {
-        let mut candidates = Vec::new();
-        for route in &self.work.config.routes {
-            if !take(route) {
-                continue;
-            }
-            let Some(profile) = self.work.config.profile(&route.profile_id) else {
-                continue;
-            };
-            for session in sessions
-                .values()
-                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
-            {
-                let labels = self
-                    .work
-                    .config
-                    .instance
-                    .labels
-                    .iter()
-                    .chain(&route.labels)
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                candidates.push(Candidate {
-                    route_id: route.id.clone(),
-                    route_revision: route.revision,
-                    session_id: session.id.to_string(),
-                    process_gen: session.process_gen.clone(),
-                    started_ms: session.created_at_ms,
-                    labels,
-                });
-            }
-        }
-        candidates
-    }
-
+    /// `atem message directory`: this host's projects, with their hosts and
+    /// repos, and the agents on this host.
     pub fn collab_directory(
         &mut self,
-        atem_id: &str,
-        selector: Option<&str>,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<Vec<DirectoryRow>> {
-        self.work_config();
-        let selector: Option<Selector> = selector
-            .map(str::parse)
-            .transpose()
-            .map_err(|e| anyhow!("{e}"))?;
-        let atem_id = atem_id.to_string();
-        let mut rows = Vec::new();
-        for route in &self.work.config.routes {
-            let profile = self
-                .work
-                .config
-                .profile(&route.profile_id)
-                .ok_or_else(|| anyhow!("missing route profile"))?;
-            let matched: Vec<_> = sessions
-                .values()
-                .filter(|s| s.is_live() && self.session_matches(s, route, profile))
-                .collect();
-            for session in matched
-                .iter()
-                .map(Some)
-                .chain(matched.is_empty().then_some(None))
-            {
-                let labels = self
-                    .work
-                    .config
-                    .instance
-                    .labels
-                    .iter()
-                    .chain(&route.labels)
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                if selector.as_ref().is_some_and(|s| {
-                    !s.matches(&AgentLabels {
-                        atem_id: &atem_id,
-                        route_id: &route.id,
-                        labels: &labels,
-                    })
-                }) {
-                    continue;
-                }
-                rows.push(DirectoryRow {
-                    atem_id: atem_id.clone(),
-                    route_id: route.id.clone(),
-                    labels: labels.iter().map(|s| s.as_str().into()).collect(),
-                    session_id: session.map(|s| s.id.to_string()),
-                    local_consent: route.principals.iter().any(|p| p == "local"),
-                });
-            }
-        }
-        rows.sort_by(|a, b| (&a.route_id, &a.session_id).cmp(&(&b.route_id, &b.session_id)));
-        Ok(rows)
+    ) -> Result<Directory> {
+        let host_id = self.work_host().atem_device_id;
+        let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
+        let repos = self.documents.held();
+        let projects = list
+            .host_projects(&host_id)
+            .into_iter()
+            .map(|p| DirectoryProject {
+                address: p.address.clone(),
+                messaging: p.messaging,
+                hosts: p.hosts.clone(),
+                repos: match (repos.of(p), p.repos_hash) {
+                    (Some(document), _) => Some(document.repos().to_vec()),
+                    (None, None) => Some(vec![]),
+                    (None, Some(_)) => None,
+                },
+            })
+            .collect();
+        let agents = sessions
+            .values()
+            .filter(|s| s.is_live())
+            .map(|s| DirectoryAgent {
+                session_id: s.id.to_string(),
+                project: self
+                    .project_of(s.id.as_str())
+                    .and_then(|id| Some(list.project(&id)?.address.clone())),
+                repo: self.repos.key_of(s.id.as_str()).map(str::to_string),
+            })
+            .collect();
+        Ok(Directory {
+            host_id,
+            projects,
+            agents,
+        })
     }
 
     /// The workflow of the task `from` is working on, if any; else a new
@@ -1342,9 +986,7 @@ impl HostBridge {
     fn collab_workflow(&self, from: &BrokerSession) -> Result<String> {
         let turn = from.chat.current_turn_id();
         for task in self.work.store.as_ref().unwrap().open_tasks()? {
-            if task.task.target.session_id != from.id.as_str()
-                || task.task.target.process_gen != from.process_gen
-            {
+            if task.session_id() != from.id.as_str() || task.process_gen() != from.process_gen {
                 continue;
             }
             let bound = from.chat.current_request_id() == Some(task.status.receipt_id.as_str())
@@ -1369,278 +1011,167 @@ impl HostBridge {
         Ok(uuid::Uuid::new_v4().to_string())
     }
 
+    /// `atem message send --task`: from the session `from`, or from the
+    /// owner's terminal (none). The address is resolved once, here
+    /// ([`send_plan::plan`]). Accepted at once, or once its context is
+    /// published (`collab_pass`). The item's id.
     pub fn collab_send(
         &mut self,
-        atem_id: &str,
-        from: &SessionId,
+        from: Option<&SessionId>,
         request: SendRequest,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<String> {
         self.collab_ready()?;
-        if let Some(problem) = selectors_problem(&request.to, MAX_AGENTS) {
-            bail!("{problem}");
+        let address = match Address::parse(&request.to) {
+            Ok(Address::Project(address)) => address,
+            Ok(Address::Astation) => bail!("a task goes to an agent, not to {}", request.to),
+            Err(why) => bail!("invalid address {}: {why}", request.to),
+        };
+        if request.text.trim().is_empty() {
+            bail!("a task needs text");
         }
         if !(1_000..=hw::MAX_LIFETIME_MS).contains(&request.expires_ms) {
             bail!("expiry must be between 1s and 24h");
         }
-        let specs = crate::runtime::collab_context::capture(
+        let host = self.work_host();
+        let specs = collab_context::capture(
             &self.work.dir,
-            &self.work_host().account_id,
+            &host.account_id,
             &request.memory,
             &request.vault,
         )?;
-        // Other hosts (host senders).
-        let remote = self.remote_plan(atem_id, &request.to)?;
-        // One budget of 32 across the local part and the other hosts'; a
-        // send to other hosts only has no local part.
-        let (budget, remote) = match remote {
-            Some((budget, part)) => (budget, Some(part)),
-            None => (Some(MAX_AGENTS), None),
+        let origin = from
+            .map(|from| {
+                sessions
+                    .get(from)
+                    .filter(|s| s.is_live())
+                    .ok_or_else(|| anyhow!("originating session ended"))
+            })
+            .transpose()?;
+        let list = self.send_list().ok_or_else(|| anyhow!(NO_LIST))?;
+        let me = send_plan::Me {
+            host_id: &host.atem_device_id,
+            host_trust_gen: host.host_trust_gen,
         };
-        let origin = sessions
-            .get(from)
-            .filter(|s| s.is_live())
-            .ok_or_else(|| anyhow!("originating session ended"))?;
-        let source = self.collab_origin(origin, sessions);
+        let plan = send_plan::plan(&list, self.documents.held(), me, &address)
+            .map_err(|why| anyhow!(why))?;
+        if plan.host.host_id != host.atem_device_id && self.mail_store().is_none() {
+            bail!(STORE_UNAVAILABLE);
+        }
         let now = host_now().wall_ms;
-        let message = Message {
-            message_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: self.collab_workflow(origin)?,
-            sender: "local".into(),
-            kind: MessageKind::Request,
-            reply_to: None,
-            from_session: Some(from.to_string()),
+        let sent = Sent {
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: match origin {
+                Some(session) => self.collab_workflow(session)?,
+                None => uuid::Uuid::new_v4().to_string(),
+            },
+            project_id: plan.project_id,
+            host_id: plan.host.host_id,
+            host_trust_gen: plan.host.host_trust_gen,
+            repo: plan.repo,
+            session: plan.session,
+            origin: origin.map(|session| self.collab_origin(session)),
             created_at: now,
             expires_at: now.saturating_add(request.expires_ms),
-            recipients: budget
-                .map(|budget| Recipient {
-                    recipient_id: uuid::Uuid::new_v4().to_string(),
-                    host: self.work_host(),
-                    destination: Destination::Select {
-                        selectors: request.to.clone(),
-                        budget,
-                        launch: false,
-                    },
-                })
-                .into_iter()
-                .collect(),
             text: request.text,
-            context: vec![],
-            mark: None,
+            // What is known now (a memory's text) must already fit a task; a
+            // vault entry is checked once it is read back.
+            context: specs
+                .iter()
+                .filter_map(ContextSpec::known_snapshot)
+                .collect(),
+            specs,
         };
-        let mut probe = message.clone();
-        if probe.text.trim().is_empty() && !specs.is_empty() {
-            probe.text = "pending context".into();
-        }
-        // Each part valid: the local one (if any) as stage 1's, the other
-        // hosts' as a host sender's Message.
-        let host_id = self.work_host().atem_device_id;
-        let remote_valid = remote.as_ref().is_none_or(|part| {
-            part.recipients.is_empty() || part.message(&probe, &host_id).valid_from_host(&host_id)
-        });
-        if !(probe.recipients.is_empty() || probe.valid_local()) || !remote_valid {
-            bail!("invalid message content");
-        }
-        // What is known now (a memory's text) must already fit a task; a
-        // vault entry is checked once it is read back.
-        probe.context = specs
-            .iter()
-            .filter_map(ContextSpec::known_snapshot)
-            .collect();
-        if let Some(problem) = self.collab_content_problem(&probe) {
-            bail!("{problem}");
-        }
-        if !specs.is_empty() {
-            collab::reserve_context(
-                self.work.store.as_ref().unwrap(),
-                &collab::LIMITS,
-                &message,
-                &collab::Publication {
-                    atem_id: atem_id.into(),
-                    origin: source.clone(),
-                    context: specs,
-                    remote,
-                },
-            )?;
+        fits(&sent.task(&host.account_id)?)?;
+        if sent.specs.is_empty() {
+            self.collab_accept(&sent, false, sessions)?;
         } else {
-            self.collab_accept(atem_id, &message, &source, sessions, remote.as_ref())?;
+            let store = self.work.store.as_ref().unwrap();
+            if let Some(from) = sent.sender_session() {
+                collab::check_send(store, &collab::LIMITS, from, &sent.workflow_id, now)?;
+            }
+            let tx = store.db.unchecked_transaction()?;
+            collab::record(&tx, &sent, "publishing", "publishing its context")?;
+            tx.commit()?;
         }
-        Ok(message.message_id)
+        Ok(sent.task_id)
     }
 
-    /// Accepts `message`: resolves its selectors once, then writes the
-    /// message, its tasks and grants in one transaction. A
-    /// send whose session ended while its context was published still makes
-    /// its tasks, with their return grants ended from the start: their
-    /// replies are kept, never delivered. `remote`: its part for other
-    /// hosts (host senders), whose envelopes are sealed and enqueued in the
-    /// same transaction.
+    /// Accepts `sent`, its context frozen, in one transaction: counted (one a
+    /// session sends), and a task of this host, or an envelope to its own. An
+    /// item whose session ended while its context was `published` goes on;
+    /// its return grant is ended from the start, so its reply is kept, never
+    /// delivered.
     pub(super) fn collab_accept(
-        &mut self,
-        atem_id: &str,
-        message: &Message,
-        origin: &Origin,
+        &self,
+        sent: &Sent,
+        published: bool,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-        remote: Option<&RemotePart>,
     ) -> Result<()> {
-        // Replies are result rows (`collab_reply`), never messages.
-        if message.kind != MessageKind::Request {
-            bail!("invalid message content");
+        let host = self.work_host();
+        let task = sent.task(&host.account_id)?;
+        fits(&task)?;
+        // Judged when it was addressed too; its context may have taken a
+        // while.
+        let list = self.send_list().ok_or_else(|| anyhow!(SEAL_UNAVAILABLE))?;
+        if !host_senders::messages(&list, &sent.project_id, &host.atem_device_id, &sent.host_id) {
+            let why = "its project no longer has messaging on and holds both hosts";
+            return Err(ForGood(why.into()).into());
         }
-        // A send to other hosts only: no local part.
-        if message.recipients.is_empty() {
-            return self.remote_only_accept(atem_id, message, origin, remote);
+        let own = sent.host_id == host.atem_device_id;
+        let store = self.work.store.as_ref().unwrap();
+        let tx = store.db.unchecked_transaction()?;
+        if let Some(from) = sent.sender_session() {
+            let now = sent.created_at;
+            collab::count_send(&tx, &collab::LIMITS, from, &sent.workflow_id, now)?;
         }
-        if let Some(old) = self
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .message(&message.message_id)?
-        {
-            // The digest stays when the message's text is dropped.
-            if old.receipt.digest != message.digest() {
-                bail!("request_id_reused");
-            }
-            return Ok(());
-        }
-        if !message.valid_local() {
-            bail!("invalid message content");
-        }
-        // Every task of a message has this prompt and context, so one that
-        // could never dispatch refuses the message before it is counted.
-        if let Some(problem) = self.collab_content_problem(message) {
-            bail!("{problem}");
-        }
-        let from = message.from_session.as_deref().unwrap();
-        let early = self.collab_origin_end(origin, sessions);
-        let resolved = &self.collab_resolve(atem_id, message, sessions)?;
-        let mut work = Vec::new();
-        for r in resolved {
-            // The session's own launch project (`""`: none, or its record
-            // isn't read yet: no route matches it then).
-            let project = self.session_task_project(&r.session_id);
-            let route = self.work.config.route(&r.route_id).unwrap();
-            let profile = self.work.config.profile(&route.profile_id).unwrap();
-            let target = wire::Target {
-                account_id: self.work_host().account_id.clone(),
-                atem_device_id: self.work_host().atem_device_id.clone(),
-                host_trust_gen: self.work_host().host_trust_gen,
-                session_id: r.session_id.clone(),
-                process_gen: r.process_gen.clone(),
-            };
-            let task = local_task(message, &r.task_id, target);
-            let record = WorkRecord {
-                delegated: self
-                    .admission(&Sender::Local)
-                    .map_err(|_| anyhow!("the device list isn't open"))?,
-                deadline_passed: false,
-                cancel_id: None,
-                list_stop: None,
-                rollback_of: None,
-                principal: "local".into(),
-                attachment_owner: Sender::Local.owner(),
-                route: Some(AcceptedRoute {
-                    route_id: route.id.clone(),
-                    route_revision: route.revision,
-                    profile_id: profile.id.clone(),
-                    profile_revision: profile.revision,
-                }),
-                project,
-                named: self.repos.named_of(&r.session_id).map(str::to_string),
-                digest: hw::digest(&serde_json::to_vec(&(&message, &r.task_id))?),
+        if own {
+            let admission = self
+                .admission(&Sender::Local)
+                .map_err(|_| anyhow!("the device list isn't open"))?;
+            store.enqueue(&WorkRecord::new(
+                admission,
+                Sender::Local.owner(),
+                sent.sender_session().map(str::to_owned),
                 task,
-                status: WorkStatus {
-                    task_id: r.task_id.clone(),
-                    receipt_id: uuid::Uuid::new_v4().to_string(),
-                    state: WorkState::Queued,
-                    detail: "waiting for a ready agent".into(),
-                    result: None,
-                    resolved: None,
-                },
-                turn_id: None,
-                user_message_id: None,
-                message: None,
-            };
-            if !self.work_allowed(&record, &Sender::Local, sessions) {
-                bail!("route {} no longer permits local work", route.id);
-            }
-            work.push(record);
-        }
-        let record = MessageRecord {
-            sender_key: json!("local"),
-            message: message.clone(),
-            receipt: MessageReceipt {
-                message_id: message.message_id.clone(),
-                digest: message.digest(),
-                sender: "local".into(),
-                recipients: work
-                    .iter()
-                    .map(|r| RecipientReceipt {
-                        recipient_id: r.task.task_id.clone(),
-                        delivery: Delivery::Work {
-                            work: (&r.status).into(),
-                        },
-                    })
-                    .collect(),
-            },
-        };
-        self.work
-            .store
-            .as_ref()
-            .unwrap()
-            .accept_message_with(&record, &work, |tx| {
-                // One message, once under `send:` and once under `receive:`,
-                // however many agents it reaches.
-                collab::count_send(
-                    tx,
-                    &collab::LIMITS,
-                    from,
-                    &message.workflow_id,
-                    message.created_at,
+                hw::digest(&serde_json::to_vec(sent)?),
+                "waiting for a ready agent",
+            ))?;
+            if let Some(origin) = &sent.origin {
+                let gone = !self.collab_origin_live(origin, sessions);
+                results::save_grant(
+                    &tx,
+                    &ReturnGrant {
+                        task_id: sent.task_id.clone(),
+                        workflow_id: sent.workflow_id.clone(),
+                        origin: origin.clone(),
+                        expires_at: sent.expires_at,
+                        sender_gone: gone,
+                    },
                 )?;
-                collab::count_received(
-                    tx,
-                    &collab::LIMITS,
-                    &message.workflow_id,
-                    message.created_at,
-                )?;
-                tx.execute(
-                    "INSERT INTO origins(message_id,record) VALUES(?1,?2)",
-                    rusqlite::params![message.message_id, serde_json::to_string(origin)?],
-                )?;
-                for task in &work {
-                    results::save_grant(
-                        tx,
-                        &ReturnGrant {
-                            task_id: task.task.task_id.clone(),
-                            message_id: message.message_id.clone(),
-                            workflow_id: message.workflow_id.clone(),
-                            origin: origin.clone(),
-                            recipient: task.task.target.clone(),
-                            expires_at: message.expires_at,
-                            ended: early,
-                        },
+                if gone {
+                    tx.execute(
+                        "UPDATE return_grants SET state='ended' WHERE task_id=?1",
+                        [&sent.task_id],
                     )?;
-                    if early.is_some() {
-                        tx.execute(
-                            "UPDATE return_grants SET state='ended' WHERE task_id=?1",
-                            [&task.task.task_id],
-                        )?;
-                    }
                 }
-                if let Some(part) = remote {
-                    self.remote_seal(tx, atem_id, message, part)?;
-                }
-                collab::persist(tx, message, resolved)
-            })?;
-        // Debug builds: the runtime is killed here, the message and its
-        // envelopes committed, none put yet.
+            }
+        } else {
+            self.remote_seal(&tx, sent)?;
+        }
+        if published {
+            collab::published(&tx, sent, "")?;
+        } else {
+            collab::record(&tx, sent, "accepted", "")?;
+        }
+        tx.commit()?;
+        // Debug builds: the runtime is killed here, the item and its envelope
+        // committed, none put yet.
         #[cfg(not(test))]
-        if remote.is_some() {
+        if !own {
             crate::runtime::test_hooks::crash_point(
                 "crash_after_outbox_commit",
-                "after a message's envelopes to other hosts were committed, before any put",
+                "after an item's envelope to another host was committed, before any put",
             );
         }
         Ok(())
@@ -1657,7 +1188,7 @@ impl HostBridge {
         let store = self.work.store.as_ref().unwrap();
         store.db.execute(
             "UPDATE outbox SET state='expired',detail='expired before context publication'
-            WHERE state='publishing' AND json_extract(envelope,'$.expires_at')<=?1",
+            WHERE state='publishing' AND json_extract(record,'$.expires_at')<=?1",
             [now],
         )?;
         // Jobs of sends and of replies still publishing are kept (each of
@@ -1665,7 +1196,7 @@ impl HostBridge {
         let mut gone = Vec::new();
         for id in self.work.context_jobs.keys() {
             let publishing: bool = store.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM outbox WHERE message_id=?1 AND state='publishing')
+                "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1 AND state='publishing')
                 OR EXISTS(SELECT 1 FROM results WHERE result_id=?1 AND state='publishing')",
                 [id],
                 |r| r.get(0),
@@ -1677,123 +1208,121 @@ impl HostBridge {
         for id in gone {
             self.work.context_jobs.remove(&id);
         }
-        let pending = collab::context_due(store, now)?;
-        for (mut message, publication, attempts) in pending {
-            let id = message.message_id.clone();
+        for (mut sent, attempts) in collab::context_due(store, now)? {
+            let id = sent.task_id.clone();
             let store = self.work.store.as_ref().unwrap();
             // An accepted send goes on whether or not its session still runs
-            // (`collab_accept` ends the grants of one that left), but never
-            // under an authority `local` no longer has.
-            if self.host.control_gen("local") != publication.origin.control_gen {
+            // (`collab_accept`), but never under an authority `local` no
+            // longer has.
+            if sent
+                .origin
+                .as_ref()
+                .is_some_and(|o| self.host.control_gen("local") != o.control_gen)
+            {
                 self.work.context_jobs.remove(&id);
-                collab::publication_state(store, &id, "refused", details::AUTHORITY_CHANGED, 0)?;
+                collab::publication_failed(store, &id, details::AUTHORITY_CHANGED, None)?;
                 continue;
             }
-            if let Some(job) = self.work.context_jobs.get_mut(&id) {
-                let result = match job.try_recv() {
-                    Ok(r) => r,
-                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
-                    Err(_) => Err(anyhow!("relay unreachable")),
-                };
-                self.work.context_jobs.remove(&id);
-                let result = result.and_then(|snapshots| {
-                    message.context = snapshots;
-                    self.collab_accept(
-                        &publication.atem_id,
-                        &message,
-                        &publication.origin,
-                        cx.sessions,
-                        publication.remote.as_ref(),
-                    )
-                });
-                if let Err(error) = result {
-                    let detail = error.to_string();
-                    let store = self.work.store.as_ref().unwrap();
-                    if publication_refused(&detail) {
-                        collab::publication_state(store, &id, "refused", &detail, 0)?;
-                    } else {
-                        let delay = 1_000u64
-                            .saturating_mul(1u64 << attempts.min(9))
-                            .min(300_000);
-                        store.db.execute(
-                            "UPDATE publications SET attempts=attempts+1 WHERE message_id=?1",
-                            [&id],
-                        )?;
-                        // The outbox's own reason, or the relay's.
-                        let retry = if detail == SEAL_UNAVAILABLE {
-                            OUTBOX_UNAVAILABLE.to_string()
-                        } else {
-                            "relay unreachable; publication will retry".to_string()
-                        };
-                        collab::publication_state(
-                            store,
-                            &id,
-                            "publishing",
-                            &retry,
-                            now.saturating_add(delay),
-                        )?;
-                    }
+            let Some(job) = self.work.context_jobs.get_mut(&id) else {
+                if self.work.context_jobs.len() < 2 {
+                    self.collab_publish_job(id, sent.specs);
                 }
-            } else if self.work.context_jobs.len() < 2 {
-                self.collab_publish_job(id, publication.context);
+                continue;
+            };
+            let result = match job.try_recv() {
+                Ok(r) => r,
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => continue,
+                Err(_) => Err(anyhow!("relay unreachable")),
+            };
+            self.work.context_jobs.remove(&id);
+            let result = result.and_then(|snapshots| {
+                sent.context = snapshots;
+                self.collab_accept(&sent, true, cx.sessions)
+            });
+            let Err(error) = result else {
+                continue;
+            };
+            let store = self.work.store.as_ref().unwrap();
+            let detail = error.to_string();
+            if publication_refused(&error) {
+                collab::publication_failed(store, &id, &detail, None)?;
+                continue;
             }
+            let delay = 1_000u64
+                .saturating_mul(1u64 << attempts.min(9))
+                .min(300_000);
+            // The outbox's own reason, or the relay's.
+            let why = if detail == SEAL_UNAVAILABLE {
+                OUTBOX_UNAVAILABLE
+            } else {
+                "relay unreachable; publication will retry"
+            };
+            collab::publication_failed(store, &id, why, Some(now.saturating_add(delay)))?;
         }
         Ok(true)
     }
 
-    /// `atem message status`: inside a session (`caller`), the messages it
-    /// sent and the tasks sent to it; from outside any session, everything
-    /// (spec section 10, "Who sees what").
-    pub fn collab_status(
-        &mut self,
-        caller: Option<&SessionId>,
-        id: Option<&str>,
-    ) -> Result<Vec<MessageView>> {
+    /// `atem message status`: one item by its id or a start of it. Inside a
+    /// session (`caller`), one it sent or one sent to it; from outside any
+    /// session, any (spec section 10, "Who sees what").
+    pub fn collab_status(&mut self, caller: Option<&SessionId>, id: &str) -> Result<ItemView> {
         self.work_config();
-        if self.work.store.is_some() && !self.work_store_ready(&self.work_host()) {
+        let host = self.work_host();
+        if !self.work_store_ready(&host) {
             bail!("collaboration receipt store unavailable");
         }
-        let Some(store) = self.work.store.as_ref() else {
-            return Ok(vec![]);
-        };
-        // Whether this host's puts may go (host senders): rows waiting for
-        // the Station's `heads` say so.
+        let store = self.work.store.as_ref().unwrap();
+        // Whether this host's puts may go: rows waiting for the Station's
+        // `heads` say so.
         let announced = self
             .station
             .as_ref()
             .is_some_and(|station| station.puts.announced());
-        collab::views(store, id, caller.map(SessionId::as_str), announced)
+        let id = collab::item_id(&store.db, id)?;
+        let scope = caller.map(SessionId::as_str);
+        collab::view(store, &id, &host.atem_device_id, scope, announced)
     }
 
-    /// `atem message cancel`: inside a session (`caller`), a task of a
-    /// message it sent; from outside any session, any local task. Under the
-    /// host's current authority with the store readable, as a reply or a
-    /// completion (`collab_store_ready`); the task and its return grant end
-    /// in one transaction, and a write that fails stops hosting until a
-    /// restart (`work_fail`), as a pass's does. A task on another host
-    /// this host's message reached (host senders, behind the debug-only
-    /// hook) gets a sealed `cancel` ([`HostBridge::remote_cancel`]):
-    /// `Some(its host)`.
+    /// `atem message cancel`: inside a session (`caller`), an item it sent;
+    /// from outside any session, any item sent from this host. Under the
+    /// host's current authority with the store readable, as a reply
+    /// (`collab_store_ready`); a task here and its return grant end in one
+    /// transaction, and a write that fails stops hosting until a restart
+    /// (`work_fail`), as a pass's does. One on another host gets a sealed
+    /// `cancel` ([`HostBridge::remote_cancel`]). Its id, and what became of
+    /// that cancel.
     pub fn collab_cancel(
         &mut self,
         caller: Option<&SessionId>,
         id: &str,
-    ) -> Result<Option<RemoteStop>> {
+    ) -> Result<(String, Option<RemoteStop>)> {
         self.collab_store_ready()?;
         let store = self.work.store.as_ref().unwrap();
-        let Some(mut task) = store.work(id)?.filter(|r| r.principal == "local") else {
-            return match self.remote_cancel(caller, id)? {
-                Some(stop) => Ok(Some(stop)),
-                None => bail!("no local collaboration task"),
-            };
+        let id = collab::item_id(&store.db, id)?;
+        let Some((sent, state, _)) = collab::sent(&store.db, &id)? else {
+            bail!("item {id} wasn't sent from this host");
         };
-        if let Some(caller) = caller
-            && collab::sender_of(store, id)?.as_deref() != Some(caller.as_str())
-        {
+        if caller.is_some_and(|c| sent.sender_session() != Some(c.as_str())) {
             bail!(
-                "task {id} is not one of this session's messages; only the session that sent it (or the owner, outside any session) cancels it"
+                "item {id} wasn't sent by this session; only the session that sent it (or the owner, outside any session) cancels it"
             );
         }
+        match state.as_str() {
+            "accepted" => {}
+            // Never sent: its context stops publishing (`collab_pass`).
+            "publishing" => {
+                store.db.execute(
+                    "UPDATE outbox SET state='cancelled',detail='cancelled before it was sent'
+                    WHERE id=?1",
+                    [&id],
+                )?;
+                return Ok((id, None));
+            }
+            _ => bail!("item {id} is {state}"),
+        }
+        let Some(mut task) = store.work(&id)? else {
+            return self.remote_cancel(&sent).map(|stop| (id, Some(stop)));
+        };
         if !matches!(task.status.state, WorkState::Queued | WorkState::Blocked) {
             bail!("only queued or blocked tasks can be cancelled");
         }
@@ -1804,7 +1333,7 @@ impl HostBridge {
             store.save_work(&task)?;
             tx.execute(
                 "UPDATE return_grants SET state='ended' WHERE task_id=?1 AND state IN ('open','consumed')",
-                [id],
+                [&id],
             )?;
             tx.commit()?;
             Ok(())
@@ -1812,24 +1341,12 @@ impl HostBridge {
         if written.is_err() {
             self.work_fail();
         }
-        written.map(|()| None)
+        written.map(|()| (id, None))
     }
 }
 
-/// The task one recipient of a local request gets: the sender's text and
-/// context. Who sent it and how to answer (`Frame::Message`) are rendered
-/// when it is dispatched.
-fn local_task(message: &Message, task_id: &str, target: wire::Target) -> hw::WorkTask {
-    hw::WorkTask {
-        task_id: task_id.into(),
-        workflow_id: message.workflow_id.clone(),
-        target,
-        expires_at: message.expires_at,
-        prompt: message.text.clone(),
-        context: message.context.clone(),
-        attachments: vec![],
-    }
-}
+/// Why nothing is addressed while the committed device list isn't loaded.
+const NO_LIST: &str = "the device list isn't loaded yet; see `atem status`";
 
 #[cfg(test)]
 mod publication_tests {
@@ -1837,9 +1354,8 @@ mod publication_tests {
     /// good, never retried (review of #312, M3).
     #[test]
     fn the_directory_as_context_is_refused_not_retried() {
-        assert!(super::publication_refused(
-            crate::memory::repo_directory::NOT_CONTEXT
-        ));
-        assert!(!super::publication_refused("relay unreachable"));
+        let refused = |detail: &str| super::publication_refused(&anyhow::anyhow!("{detail}"));
+        assert!(refused(crate::memory::repo_directory::NOT_CONTEXT));
+        assert!(!refused("relay unreachable"));
     }
 }

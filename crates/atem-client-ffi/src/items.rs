@@ -2,8 +2,7 @@
 //! `atem_client::session::items`: a message or a task, its eight statuses
 //! and their reasons, as an app reads them. Every reader is the shared
 //! core's, so an app, a host and the Station read one item the same way.
-//! No host serves these yet: the runtime still runs today's tasks and
-//! messages.
+//! A task's target is an item's; no host serves the statuses yet.
 //!
 //! - [`item_status_read`] and [`item_status_info`]: a status by its wire
 //!   name, and what holds of it (in a receipt, a message's or a task's);
@@ -319,7 +318,7 @@ fn status_info(status: Status) -> ItemStatus {
     }
 }
 
-fn kind_of(kind: ItemKind) -> Kind {
+pub(crate) fn kind_of(kind: ItemKind) -> Kind {
     match kind {
         ItemKind::Message => Kind::Message,
         ItemKind::Task => Kind::Task,

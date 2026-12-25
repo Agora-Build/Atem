@@ -67,13 +67,8 @@ pub fn settles(state: WorkState) -> bool {
     )
 }
 
-/// The sender device of a native's task: a native member's (`member:<id>`)
-/// `work_enqueue` task (no message frame; a message's task, which a phone
-/// reads with `message_query`, has none).
+/// The sender device of a native's task: a native member's (`member:<id>`).
 pub fn native_sender(record: &WorkRecord) -> Option<&str> {
-    if record.message.is_some() {
-        return None;
-    }
     record.principal.strip_prefix("member:")
 }
 

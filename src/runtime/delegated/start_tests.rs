@@ -57,8 +57,8 @@ fn state(log: &TestLog) -> ListState {
     }
 }
 
-fn config(route_revision: u64) -> Config {
-    Config::parsed(&format!(
+fn config() -> Config {
+    Config::parsed(
         r#"
 folders = ["/tmp/start-check"]
 [[profiles]]
@@ -66,13 +66,8 @@ id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-[[routes]]
-id = "rm"
-revision = {route_revision}
-profile_id = "p"
-principals = ["{PHONE}", "{BOT}"]
-"#
-    ))
+"#,
+    )
 }
 
 /// The workspace a launch of the tests runs in (`local:project`).
@@ -100,7 +95,7 @@ fn feed() -> FeedRef {
     }
 }
 
-/// `principal`'s task, admitted on `log`'s head, with no route.
+/// `principal`'s task, admitted on `log`'s head.
 fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
     let who = match principal.strip_prefix("member:") {
         Some(id) => Principal::Native {
@@ -116,38 +111,33 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
     task_of(Admission::freeze(&authority, &log.log).unwrap(), deadline)
 }
 
-/// `admission`'s task in S1, with no route.
+/// `admission`'s task for S1.
 fn task_of(admission: Admission, deadline: u64) -> StartTask {
-    let principal = admission.principal.clone();
     StartTask {
         task_id: TASK.into(),
         admission,
         deadline,
-        target: Target {
+        address: None,
+        agent: Some(Target {
             account_id: "account-a".into(),
             atem_device_id: HOST.into(),
             host_trust_gen: 1,
             session_id: S1.into(),
             process_gen: P1.into(),
-        },
+        }),
+        repo_key: "local:project".into(),
         named: None,
-        accepted: Accepted {
-            principal,
-            route: None,
-            project: "local:project".into(),
-        },
         cancelled: false,
         list_stop: None,
     }
 }
 
 /// A view where the phone's and the bot's tasks may start: the list as
-/// `log` is, the route at revision 1, the phone's channel caught up, the
-/// bot covered by an open Station gate.
+/// `log` is, the phone's channel caught up, the bot covered by an open Station gate.
 fn view(log: &TestLog) -> StartView {
     let mut view = StartView::new(HOST);
     view.list = Some(state(log));
-    view.config = config(1);
+    view.config = config();
     view.gates
         .set_caught_up(BTreeSet::from([PHONE.to_string()]));
     view.gates.open_own_station(ORIGIN);
@@ -260,9 +250,9 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     let mut v = view(&scoped);
     // No document held: a session with no repo key is in no project; any
     // other's can't be told, so its task waits, by its deadline.
-    bot.accepted.project.clear();
+    bot.repo_key.clear();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
-    bot.accepted.project = ATEM.into();
+    bot.repo_key = ATEM.into();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
     assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Event::Expired));
     // `other`'s held, not in the scope: its session, unless the launch
@@ -275,10 +265,10 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     // `build`'s document held: the one match.
     v.repos = Arc::new([build.clone()].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    bot.accepted.project = "github.com/agora-build/other".into();
+    bot.repo_key = "github.com/agora-build/other".into();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
     // Two match: the one its launch named, else none.
-    bot.accepted.project = ATEM.into();
+    bot.repo_key = ATEM.into();
     v.repos = Arc::new([build, other].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
     bot.named = Some(project_id("build"));
@@ -324,7 +314,7 @@ fn only_holds_gates_and_deferrals_let_the_session_go() {
         Event::Revoked,
         Event::Removed,
         Event::Narrowed,
-        Event::RouteChanged,
+        Event::ProfileChanged,
         Event::AuthorityChanged,
         Event::Expired,
     ] {
@@ -559,7 +549,7 @@ fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
     let launch = StartLaunch {
         named: None,
         admission: task(&log, PHONE, LATER).admission,
-        profile: config(1).profile("p").unwrap().clone(),
+        profile: config().profile("p").unwrap().clone(),
         workspace: workspace(),
         expires_at: 1_000,
     };
@@ -577,23 +567,11 @@ fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
     );
 }
 
-/// `t` as a message's task, accepted through route `rm` at revision 1.
-fn through_rm(mut t: StartTask) -> StartTask {
-    t.accepted.route = Some(crate::runtime::host_work::AcceptedRoute {
-        route_id: "rm".into(),
-        route_revision: 1,
-        profile_id: "p".into(),
-        profile_revision: 1,
-    });
-    t
-}
-
-/// A task has no route: with none in `runtime.toml` and its session's
-/// profile edited it starts, and only its sender's standing stops it (a
-/// demoted phone's is `Narrowed`, a removed one's `Removed`). A message's
-/// task fails once its route is gone (`RouteChanged`).
+/// With its session's profile edited a task starts: only its sender's
+/// standing stops it (a demoted phone's is `Narrowed`, a removed one's
+/// `Removed`).
 #[test]
-fn a_task_is_judged_by_its_senders_standing_not_by_routes() {
+fn a_task_is_judged_by_its_senders_standing_not_by_its_profile() {
     let log = log_with(|_| {});
     let removed = log_with(|log| {
         log.remove("dev-phone");
@@ -601,31 +579,19 @@ fn a_task_is_judged_by_its_senders_standing_not_by_routes() {
     let demoted = log_with(|log| {
         log.set_native_roles("dev-phone", &["view"]);
     });
-    let no_routes = |log: &TestLog| {
+    let edited = |log: &TestLog| {
         let mut v = view(log);
-        v.config.routes.clear();
         v.config.profile_mut("p").revision = 2;
         v
     };
     let phone = task(&log, PHONE, LATER);
     let bot = task(&log, BOT, LATER);
     for t in [&phone, &bot] {
-        assert_eq!(may_start(&no_routes(&log), t, Some(0)), Ok(()));
+        assert_eq!(may_start(&edited(&log), t, Some(0)), Ok(()));
     }
-    assert_eq!(
-        may_start(&no_routes(&demoted), &phone, Some(0)),
-        Err(Event::Narrowed)
-    );
-    assert_eq!(
-        may_start(&no_routes(&removed), &phone, Some(0)),
-        Err(Event::Removed)
-    );
-    let message = through_rm(bot);
-    assert_eq!(may_start(&view(&log), &message, Some(0)), Ok(()));
-    assert_eq!(
-        may_start(&no_routes(&log), &message, Some(0)),
-        Err(Event::RouteChanged)
-    );
+    for (log, event) in [(&demoted, Event::Narrowed), (&removed, Event::Removed)] {
+        assert_eq!(may_start(&edited(log), &phone, Some(0)), Err(event));
+    }
 }
 
 /// Design I.5.8 ("the gate, per origin"), I.4.3: a Station's gate opens
@@ -778,7 +744,7 @@ fn setup() -> FakeRuntime {
 fn submit(rt: &mut FakeRuntime, view: &Arc<Mutex<StartView>>, t: &StartTask, n: u64) {
     view.lock().unwrap().register(&rid(n), t.clone());
     let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
-        "binding": {"target": serde_json::to_value(&t.target).unwrap(), "attachment_gen": HW},
+        "binding": {"target": serde_json::to_value(t.agent.as_ref().unwrap()).unwrap(), "attachment_gen": HW},
         "request_id": rid(n), "kind": "prompt", "payload": {"text": "run the tests"},
         "acquire": true});
     let fx = rt.host.submit_host_work(
@@ -821,8 +787,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
     let demoted = log_with(|log| {
         log.set_native_roles("dev-phone", &["view"]);
     });
-    // A message's, so its route can change too.
-    let phone = through_rm(task(&log, PHONE, LATER));
+    let phone = task(&log, PHONE, LATER);
     type Change = Box<dyn Fn(&mut StartView)>;
     let cases: Vec<(&str, Change, Event)> = vec![
         (
@@ -876,11 +841,6 @@ fn conditions_2_to_5_withdraw_at_executing() {
             "a narrowing (3)",
             Box::new(move |v| v.list = Some(state(&demoted))),
             Event::Narrowed,
-        ),
-        (
-            "a message's route change (4)",
-            Box::new(|v| v.config = config(2)),
-            Event::RouteChanged,
         ),
         (
             "the gate closed (5)",
@@ -963,7 +923,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
     let fx = rt.host.dispatch_report(&rid(n), done());
     rt.apply(fx);
     let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
-        "binding": {"target": serde_json::to_value(&phone.target).unwrap(), "attachment_gen": HW},
+        "binding": {"target": serde_json::to_value(phone.agent.as_ref().unwrap()).unwrap(), "attachment_gen": HW},
         "request_id": rid(99), "kind": "prompt", "payload": {"text": "unknown"},
         "acquire": true});
     let fx = rt.host.submit_host_work(
@@ -1013,7 +973,7 @@ fn the_start_check_withdraws_without_a_reading() {
 
 /// Design I.4.3, "Launches": the spawn-boundary check of a launch is
 /// [`may_start`]'s events in their order, with `launch` for `notify` and
-/// `prompt`, the profile for the route and the launch's expiry for the
+/// `prompt`, the profile as condition 4 and the launch's expiry for the
 /// deadline: what settles a task fails the launch with the event's detail,
 /// what blocks one makes it wait, and an expiry passed is `expired before
 /// the spawn`. A service whose scope has `projects` launches only where one
@@ -1022,7 +982,7 @@ fn the_start_check_withdraws_without_a_reading() {
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
-    let profile = config(1).profile("p").unwrap().clone();
+    let profile = config().profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
         named: None,
         admission: task(&log, principal, LATER).admission,
@@ -1107,12 +1067,12 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&v, &bot_without, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
-    // The profile changed: the route of condition 4.
+    // The profile changed: condition 4.
     let mut v = ready();
     v.config.profile_mut("p").revision = 2;
     assert_eq!(
         launch_check(&v, &phone, 0),
-        LaunchVerdict::Fail(details::ROUTE_CHANGED)
+        LaunchVerdict::Fail(details::PROFILE_CHANGED)
     );
     // Settling events first: held and revoked is revoked; held, frozen.
     let mut v = ready();
@@ -1180,7 +1140,7 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
 fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
-    let profile = config(1).profile("p").unwrap().clone();
+    let profile = config().profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
         named: None,
         admission: task(&log, principal, LATER).admission,
@@ -1218,7 +1178,7 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     use crate::runtime::delegated::details;
     use crate::runtime::delegated::fetch::DeviceListFetch;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
-    let profile = config(1).profile("p").unwrap().clone();
+    let profile = config().profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
         named: None,
         admission: task(&log, principal, LATER).admission,
@@ -1261,58 +1221,36 @@ fn host_log(change: impl FnOnce(&mut TestLog)) -> TestLog {
     })
 }
 
-/// Host B's task, admitted on `log`'s head through route `rh`.
+/// Host B's task, sent under `build` and admitted on `log`'s head, on S1.
 fn host_task(log: &TestLog, deadline: u64) -> StartTask {
     use crate::runtime::delegated::host_senders::host_sender_permits;
-    let epoch = host_sender_permits(&log.log, HOST, "host-b", None).unwrap();
+    let build = crate::session_protocol::membership::r9log::project_id("build");
+    let epoch = host_sender_permits(&log.log, HOST, "host-b", &build, None).unwrap();
     let admission = Admission::for_host(&log.log, "host-b", epoch).unwrap();
     StartTask {
-        task_id: TASK.into(),
-        admission,
-        deadline,
-        target: Target {
-            account_id: "account-a".into(),
-            atem_device_id: HOST.into(),
-            host_trust_gen: 1,
-            session_id: S1.into(),
-            process_gen: P1.into(),
-        },
-        named: None,
-        accepted: Accepted {
-            principal: "host:host-b".into(),
-            route: Some(crate::runtime::host_work::AcceptedRoute {
-                route_id: "rh".into(),
-                route_revision: 1,
-                profile_id: "p".into(),
-                profile_revision: 1,
-            }),
-            project: "local:project".into(),
-        },
-        cancelled: false,
-        list_stop: None,
+        address: Some(AddressedTo {
+            project_id: build,
+            session: None,
+        }),
+        ..task_of(admission, deadline)
     }
 }
 
-/// [`view`], host-work's device-list effects written up to `log`'s head,
-/// and route `rh` (it names no host: a host sender needs no route
-/// principal, designs/projects.md §6).
+/// [`view`], host-work's device-list effects written up to `log`'s head.
 fn host_view(log: &TestLog) -> StartView {
     let mut v = view(log);
     v.host_applied = Some((log.log.genesis_hash(), log.log.head().seq));
-    let mut route = v.config.routes[0].clone();
-    route.id = "rh".into();
-    v.config.routes.push(route);
     v
 }
 
 /// designs/projects.md §6 in the start check (conditions 2 and 3): a host
 /// sender's task starts while its sender is a current host at the epoch
-/// its admission recorded and the two hosts are in one live project whose
-/// `messaging` is `true`; a re-verification (a newer `add_host`) changes
+/// its admission recorded and the project it was sent under is live, its
+/// `messaging` `true`, and holds the two hosts; a re-verification (a newer `add_host`) changes
 /// nothing. A removal (and a re-add after it) is `cancelled`, `sender
 /// revoked`; the sender or this host leaving the project, `messaging`
-/// turned off and the project's removal are `failed`, narrowed; another
-/// messaging project holding both keeps it.
+/// turned off and the project's removal are `failed`, narrowed, whatever
+/// other messaging project holds both.
 #[test]
 fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
     use crate::session_protocol::membership::r9log::MAC;
@@ -1381,7 +1319,7 @@ fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
             log.set_project("docs", &[HOST, "host-b"], true);
             log.remove_project("build");
         }),
-        Ok(()),
+        Err(Event::Narrowed),
         "another messaging project holds both"
     );
     assert_eq!(
@@ -1394,34 +1332,18 @@ fn the_start_check_refuses_a_removed_host_sender_and_one_no_project_holds() {
     );
 }
 
-/// Conditions 4, 2a and the waits for a host sender's task (design I.4.3,
-/// II.5): no route principal is read (pairing is the host's consent,
-/// designs/projects.md §6), the route must still be at its revision; a
-/// frozen list fails it first; then the deadline; it waits for the
+/// Condition 2a and the waits for a host sender's task (design I.4.3, II.5):
+/// a frozen list fails it first; then the deadline; it waits for the
 /// journal, a deferred entry, a list held at an unknown action, and the
 /// host's own Station's gate (which a caught-up native's channel doesn't
 /// open). A host sender is never held: a `hold` standing for its principal
 /// is ignored.
 #[test]
-fn a_host_senders_task_follows_its_route_and_the_own_stations_gate() {
+fn a_host_senders_task_follows_the_own_stations_gate() {
     let log = host_log(|_| {});
     let task = host_task(&log, LATER);
     let ok = |v: &StartView| may_start(v, &task, Some(0));
-    let v = host_view(&log);
-    assert!(
-        !v.config.routes[1]
-            .principals
-            .iter()
-            .any(|p| p.starts_with("host:")),
-        "the route names no host"
-    );
-    assert_eq!(ok(&v), Ok(()));
-    let mut v = host_view(&log);
-    v.config.routes[1].revision = 2;
-    assert_eq!(ok(&v), Err(Event::RouteChanged));
-    let mut v = host_view(&log);
-    v.config.routes.truncate(1);
-    assert_eq!(ok(&v), Err(Event::RouteChanged));
+    assert_eq!(ok(&host_view(&log)), Ok(()));
     let mut v = host_view(&log);
     v.list.as_mut().unwrap().frozen = true;
     assert_eq!(ok(&v), Err(Event::AuthorityChanged));
@@ -1752,21 +1674,27 @@ fn a_browsers_task_is_judged_by_its_grant_and_its_issuer() {
     );
 }
 
-/// This host's own task (`local`) starts while the device list is usable,
-/// its route unchanged and its deadline ahead: no gate, no control state
-/// that doesn't read, no deferred entry and no action this build doesn't
-/// know holds it (designs/projects.md §8, "local use goes on").
+/// This host's own task (`local`) starts while the device list is usable and
+/// its deadline ahead: no gate, no control state that doesn't read, no
+/// deferred entry and no action this build doesn't know holds it
+/// (designs/projects.md §8, "local use goes on"). One it sent to an address
+/// follows that project's own rule: live, with `messaging` on and this host
+/// in it.
 #[test]
-fn a_local_task_needs_only_the_list_its_route_and_its_deadline() {
-    let log = log_with(|_| {});
+fn a_local_task_needs_only_the_list_its_project_and_its_deadline() {
+    let log = log_with(|log| {
+        log.set_project("build", &[HOST], true);
+        log.set_project("quiet", &[HOST], false);
+    });
     let local = task_of(Admission::for_local(log.log.head().seq), LATER);
-    let route_at = |revision| {
-        let mut config = config(revision);
-        config.routes[0].principals.push("local".into());
-        config
+    let to = |address: &str| StartTask {
+        address: Some(AddressedTo {
+            project_id: crate::session_protocol::membership::r9log::project_id(address),
+            session: None,
+        }),
+        ..local.clone()
     };
     let mut v = view(&log);
-    v.config = route_at(1);
     v.gates.set_caught_up(BTreeSet::new());
     v.gates.close_stations();
     v.controls_damaged = true;
@@ -1777,18 +1705,13 @@ fn a_local_task_needs_only_the_list_its_route_and_its_deadline() {
         until_ms: 0,
         on: None,
     });
-    assert_eq!(may_start(&v, &local, Some(0)), Ok(()));
-    assert_eq!(may_start(&v, &local, Some(LATER)), Err(Event::Expired));
-    assert_eq!(
-        may_start(&v, &through_rm(local.clone()), Some(0)),
-        Ok(()),
-        "through its route"
-    );
-    v.config = route_at(2);
-    assert_eq!(
-        may_start(&v, &through_rm(local.clone()), Some(0)),
-        Err(Event::RouteChanged)
-    );
+    for task in [&local, &to("build")] {
+        assert_eq!(may_start(&v, task, Some(0)), Ok(()));
+        assert_eq!(may_start(&v, task, Some(LATER)), Err(Event::Expired));
+    }
+    for address in ["quiet", "gone"] {
+        assert_eq!(may_start(&v, &to(address), Some(0)), Err(Event::Narrowed));
+    }
     v.list.as_mut().unwrap().frozen = true;
     assert_eq!(may_start(&v, &local, Some(0)), Err(Event::AuthorityChanged));
 }

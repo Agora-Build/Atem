@@ -1037,7 +1037,6 @@ impl<'a> Host<'a> {
                 hw::LAUNCH_FEATURE,
                 hw::WORK_FEATURE,
                 hw::REPLY_FEATURE,
-                atem_client::session::messages::FEATURE,
                 atem_client::session::attachments::FEATURE,
                 atem_client::session::workspace::WORKSPACES_FEATURE,
                 hw::AGENT_OPTIONS_FEATURE,

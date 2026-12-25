@@ -61,7 +61,7 @@ impl Rig {
             free_gb: None,
         };
         match run(&plan) {
-            Prepared::Ready { id, at, .. } => (id, at),
+            Prepared::Ready { at, .. } => (plan.id, at),
             Prepared::Failed { reason } => panic!("failed: {reason}"),
         }
     }

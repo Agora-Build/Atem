@@ -3,7 +3,7 @@
 //! own device-list fetch and the sync of its own Station's control feed
 //! over its one link, and the revocation gate they open, against the fake
 //! Station (tests/support/station.rs). A temp profile with a
-//! pinned device list (`runtime.toml`: a profile and a route for the Mac,
+//! pinned device list (`runtime.toml`: a profile,
 //! the phone and the service, the fake Claude); the
 //! fake Astation as the relay with Astation in the room (a paired host
 //! connects only through the relay), or routing the link on its host route
@@ -40,7 +40,7 @@ use support::delegated::{
 };
 use support::host_clock::HostClock;
 use support::r9::{Router, write_pin};
-use support::r9log::{self, MAC, TestLog, auth, secret};
+use support::r9log::{self, TestLog, auth, secret};
 use support::station::{FakeStation, Held, OTHER_ACCOUNT, ProofSeen, Pump, StaleFeed};
 use support::{Sandbox, within};
 
@@ -167,7 +167,7 @@ impl Rig {
             );
         }
         write_pin(&sandbox.config(), &log, HOST, 1, &host_seed);
-        // The host's profile and route, its fake agent.
+        // The host's profile, its fake agent.
         let fake = sandbox.dir.path().join("fake");
         std::fs::create_dir_all(&fake).unwrap();
         let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -177,14 +177,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("service:{SVC}"),
-        ];
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &principals),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         let head = log.log.head();
         let head = json!({"seq": head.seq, "hash": head.hash.to_hex()});

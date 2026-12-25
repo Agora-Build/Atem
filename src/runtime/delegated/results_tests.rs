@@ -7,14 +7,15 @@
 
 use atem_client::session::host_work::ResultReply;
 
-/// B's request to this host's agent admitted: its one task, in the state
-/// a dispatch leaves it while its turn runs (submitted, its turn known),
-/// so the agent may reply.
-fn rb_task(rig: &mut LocalRig) -> (Message, WorkRecord) {
-    let message = ad_message(rig, vec![ad_select(&["atem:host"], 1)]);
-    ad_inbox_request(rig, &message);
+/// B's request admitted: its task, in the state a dispatch leaves it while
+/// its turn runs on the rig's session (submitted, its turn known), so the
+/// agent may reply.
+fn rb_task(rig: &mut LocalRig) -> WorkRecord {
+    let item = ad_item(rig);
+    ad_inbox_request(rig, &item);
     ad_admit(rig);
-    let mut task = ad_tasks(rig, &message).remove(0);
+    let mut task = ad_work(rig, &item).unwrap();
+    rig.bridge.record_agent(&mut task, rig.agent());
     task.status.state = WorkState::Submitted;
     task.turn_id = Some("turn-1".into());
     rig.bridge
@@ -24,7 +25,7 @@ fn rb_task(rig: &mut LocalRig) -> (Message, WorkRecord) {
         .unwrap()
         .save_work(&task)
         .unwrap();
-    (message, task)
+    task
 }
 
 /// The results enqueued for B, oldest first: (engine state, task id,
@@ -51,7 +52,7 @@ fn a_submitted_reply_is_sealed_for_its_sender_once() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         let result_id = reply(&mut rig, &id, "the answer", &[]).unwrap();
         let other = Store::open(&root.join("runtime")).unwrap();
@@ -105,7 +106,7 @@ fn no_result_goes_to_a_sender_with_no_key_or_no_longer_a_host() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = mb_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         reply(&mut rig, &id, "the answer", &[]).unwrap();
         rig.bridge.mail_statuses();
@@ -123,7 +124,7 @@ fn no_result_goes_to_a_sender_with_no_key_or_no_longer_a_host() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         reply(&mut rig, &id, "the answer", &[]).unwrap();
         sign_and_carry(
@@ -150,14 +151,14 @@ fn a_refused_reply_sends_nothing_until_a_corrected_one_is_submitted() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         let publishing = ResultRow::new(
             Reply {
                 binding: Binding {
                     task_id: id.clone(),
                     session_id: rig.sid.to_string(),
-                    process_gen: task.task.target.process_gen.clone(),
+                    process_gen: rig.agent().process_gen,
                     turn_id: "turn-1".into(),
                 },
                 text: "with a vault entry".into(),
@@ -198,27 +199,9 @@ fn a_refused_reply_sends_nothing_until_a_corrected_one_is_submitted() {
 
 use atem_client::session::host_work::ReplyState;
 
-/// A session of B's, as its selector task ids name it.
-const RB_SESSION: &str = "ses-bbbbbbbbbbbb";
-
-/// This host's send to B's agents: its message id, and the recipient id
-/// B's statuses name.
-fn rb_send(rig: &mut LocalRig) -> (String, String) {
-    let id = sp_send(rig, &["atem:host-b/rh"]).unwrap();
-    let recipient: String = rig
-        .bridge
-        .work
-        .store
-        .as_ref()
-        .unwrap()
-        .db
-        .query_row(
-            "SELECT recipient_id FROM remote_deliveries WHERE object_id=?1 AND host_id='host-b'",
-            [&id],
-            |r| r.get(0),
-        )
-        .unwrap();
-    (id, recipient)
+/// This host's send to B: the item's id, its task's there.
+fn rb_send(rig: &mut LocalRig) -> String {
+    sp_send(rig, "build/host-b").unwrap()
 }
 
 /// B's `plain` back to this host, made at `created_at` (alive an hour),
@@ -241,6 +224,7 @@ fn rb_from_b(rig: &LocalRig, host: &MbHost, created_at: u64, plain: &ResultPlain
         created_at,
         expires_at: created_at + HOUR,
         signed_at_head: list.head(),
+        item: None,
     };
     atem_client::host_mail::seal_result(
         &host.sender,
@@ -253,27 +237,21 @@ fn rb_from_b(rig: &LocalRig, host: &MbHost, created_at: u64, plain: &ResultPlain
     .to_json()
 }
 
-/// B's status of `message` with its recipient's `delivery`.
-fn rb_status(message: &str, recipient: &str, delivery: Delivery) -> ResultPlain {
+/// B's status of the item `id`: its one receipt.
+fn rb_status(id: &str, delivery: Delivery) -> ResultPlain {
     ResultPlain::Status {
-        message_id: message.into(),
+        message_id: id.into(),
         recipients: vec![RecipientReceipt {
-            recipient_id: recipient.into(),
+            recipient_id: id.into(),
             delivery,
         }],
     }
 }
 
-/// A task of B's resolution of `recipient` on B's session `session`.
-fn rb_progress(
-    message: &str,
-    recipient: &str,
-    session: &str,
-    state: WorkState,
-    detail: &str,
-) -> WorkProgress {
+/// B's task of the item `id`.
+fn rb_progress(id: &str, state: WorkState, detail: &str) -> WorkProgress {
     WorkProgress {
-        task_id: atem_client::session::select::selector_task_id(message, recipient, session),
+        task_id: id.into(),
         receipt_id: uuid::Uuid::new_v4().to_string(),
         state,
         detail: detail.into(),
@@ -281,15 +259,10 @@ fn rb_progress(
     }
 }
 
-/// B's resolution of `recipient`: one task, `state`.
-fn rb_resolved(message: &str, recipient: &str, state: WorkState) -> ResultPlain {
-    let task = rb_progress(message, recipient, RB_SESSION, state, "on B");
-    rb_status(message, recipient, Delivery::Resolved { tasks: vec![task] })
-}
-
-/// The selector task id of B's one task for `recipient`.
-fn rb_task_id(message: &str, recipient: &str) -> String {
-    atem_client::session::select::selector_task_id(message, recipient, RB_SESSION)
+/// B's status of the item `id`, its task `state`.
+fn rb_shows(id: &str, state: WorkState) -> ResultPlain {
+    let work = rb_progress(id, state, "on B");
+    rb_status(id, Delivery::Work { work })
 }
 
 /// B's result for `task_id`: the reply as B's `reply_query` returns it.
@@ -327,38 +300,35 @@ fn rb_receive(rig: &mut LocalRig, host: &mut MbHost, objects: &[Value]) {
     rb_pass(rig);
 }
 
-/// What this host recorded of `message` at B: per row (recipient, task id,
-/// state, detail, reply text, delivery and its detail).
-type RbRemote = (
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-);
-fn rb_remote(rig: &LocalRig, message: &str) -> Vec<RbRemote> {
+/// What this host recorded of its item `id` at B: its task's state and
+/// detail, its reply's text, and the delivery with its detail.
+type RbRemote = (String, String, Option<String>, Option<String>);
+fn rb_remote(rig: &LocalRig, id: &str) -> RbRemote {
     let db = &rig.bridge.work.store.as_ref().unwrap().db;
-    let mut q = db
-        .prepare(
-            "SELECT recipient_id, task_id, state, detail, json_extract(reply, '$.text'),
-                delivery || coalesce(': ' || delivery_detail, '')
-            FROM remote_tasks WHERE message_id=?1 AND host_id='host-b' ORDER BY rowid",
-        )
-        .unwrap();
-    q.query_map([message], |r| {
-        Ok((
-            r.get(0)?,
-            r.get(1)?,
-            r.get(2)?,
-            r.get(3)?,
-            r.get(4)?,
-            r.get(5)?,
-        ))
-    })
+    db.query_row(
+        "SELECT state, detail, json_extract(reply, '$.text'),
+            delivery || coalesce(': ' || delivery_detail, '')
+        FROM remote_tasks WHERE task_id=?1 AND host_id='host-b'",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
     .unwrap()
-    .map(Result::unwrap)
-    .collect()
+}
+
+/// How the reply to the item `id` stands: `queued`, `kept: <why>`, …
+fn rb_stands(rig: &LocalRig, id: &str) -> Option<String> {
+    rb_remote(rig, id).3
+}
+
+/// The id of the task that delivers the reply to the item `id`.
+fn rb_delivery(rig: &LocalRig, id: &str) -> Option<String> {
+    let db = &rig.bridge.work.store.as_ref().unwrap().db;
+    db.query_row(
+        "SELECT work_id FROM remote_tasks WHERE task_id=?1",
+        [id],
+        |r| r.get(0),
+    )
+    .unwrap()
 }
 
 /// The delivery tasks queued here: (task id, target session, prompt).
@@ -370,141 +340,79 @@ fn rb_deliveries(rig: &LocalRig) -> Vec<(String, String, String)> {
     q.query_map([], |r| r.get::<_, String>(0))
         .unwrap()
         .map(|r| serde_json::from_str::<WorkRecord>(&r.unwrap()).unwrap())
-        .map(|r| (r.task.task_id, r.task.target.session_id, r.task.prompt))
+        .map(|r| (r.task.task_id.clone(), r.session_id().into(), r.task.prompt))
         .collect()
 }
 
-/// Item 2, every status form: the first status naming B's resolution
-/// moves the row to `accepted` (`resolved`, `work`, `no_match`, `stored`)
-/// or `refused` with the code (a recipient's `refused{code}`, or the
-/// object-level refusal of the request), and the resolution is recorded;
-/// each object judged leaves the mailbox's results at once.
+/// Item 2, every status form: a status of the item's task moves the row to
+/// `accepted` and records the task's state; one that says it wasn't taken,
+/// or a refusal of the request by its own id, moves it to `refused` with the
+/// code. Each object judged leaves the mailbox's results at once.
 #[test]
-fn each_status_form_moves_the_row_and_records_the_resolution() {
+fn each_status_form_moves_the_row() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let accepted = || vec![("host-b".to_string(), "accepted".to_string(), None)];
-        let (m, r) = rb_send(&mut rig);
-        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Queued));
+        let id = rb_send(&mut rig);
+        let status = rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Queued));
         rb_receive(&mut rig, &mut host, &[status]);
-        assert_eq!(sp_rows(&rig, &m), accepted());
-        let task = rb_task_id(&m, &r);
         assert_eq!(
-            rb_remote(&rig, &m),
-            [(r.clone(), task, "queued".into(), "on B".into(), None, None)]
+            sp_rows(&rig, &id),
+            [("host-b".into(), "accepted".into(), None)]
+        );
+        assert_eq!(
+            rb_remote(&rig, &id),
+            ("queued".into(), "on B".into(), None, None)
         );
         assert_eq!(rows(&rig, "mailbox_results"), 0, "drained at once");
-        // An agent recipient's own task (`work`, its id the recipient's).
-        let (m, r) = rb_send(&mut rig);
-        let work = WorkProgress {
-            task_id: r.clone(),
-            ..rb_progress(&m, &r, RB_SESSION, WorkState::Blocked, "agent busy")
-        };
-        let status = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_status(&m, &r, Delivery::Work { work }),
-        );
-        rb_receive(&mut rig, &mut host, &[status]);
-        assert_eq!(sp_rows(&rig, &m), accepted());
-        assert_eq!(rb_remote(&rig, &m)[0].1, r);
-        // `no_match` and `stored`: recorded, no task.
-        for (delivery, state) in [
-            (Delivery::NoMatch {}, "no_match"),
-            (Delivery::Stored {}, "stored"),
-        ] {
-            let (m, r) = rb_send(&mut rig);
-            let status = rb_from_b(&rig, &host, now, &rb_status(&m, &r, delivery));
-            rb_receive(&mut rig, &mut host, &[status]);
-            assert_eq!(sp_rows(&rig, &m), accepted());
+        for code in ["forbidden", "busy"] {
+            let id = rb_send(&mut rig);
+            let refused = code.to_string();
+            let plain = if code == "forbidden" {
+                rb_status(&id, Delivery::Refused { code: refused })
+            } else {
+                let object_id = id.clone();
+                ResultPlain::Refusal { object_id, refused }
+            };
+            let object = rb_from_b(&rig, &host, now, &plain);
+            rb_receive(&mut rig, &mut host, &[object]);
             assert_eq!(
-                rb_remote(&rig, &m),
-                [(r, String::new(), state.into(), String::new(), None, None)]
+                sp_rows(&rig, &id),
+                [("host-b".into(), "refused".into(), Some(code.into()))]
             );
         }
-        // A recipient refused, and the request refused whole.
-        let (m, r) = rb_send(&mut rig);
-        let refused = Delivery::Refused {
-            code: "forbidden".into(),
-        };
-        let status = rb_from_b(&rig, &host, now, &rb_status(&m, &r, refused));
-        rb_receive(&mut rig, &mut host, &[status]);
-        assert_eq!(
-            sp_rows(&rig, &m),
-            [("host-b".into(), "refused".into(), Some("forbidden".into()))]
-        );
-        let (m, _) = rb_send(&mut rig);
-        let refusal = ResultPlain::Refusal {
-            object_id: m.clone(),
-            refused: "busy".into(),
-        };
-        let object = rb_from_b(&rig, &host, now, &refusal);
-        rb_receive(&mut rig, &mut host, &[object]);
-        assert_eq!(
-            sp_rows(&rig, &m),
-            [("host-b".into(), "refused".into(), Some("busy".into()))]
-        );
         assert_eq!(rows(&rig, "mailbox_results"), 0);
     });
 }
 
 /// Statuses arrive in any order: one applies only when it was made after
-/// the one recorded, and a resolution never changes once recorded (a
-/// later status's other form, or a task it adds, changes nothing).
+/// the one recorded.
 #[test]
-fn statuses_apply_newest_first_and_a_resolution_never_changes() {
+fn statuses_apply_newest_first() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let newer = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
-        let older = rb_from_b(
-            &rig,
-            &host,
-            now - 10_000,
-            &rb_resolved(&m, &r, WorkState::Queued),
-        );
-        let no_match = rb_from_b(
-            &rig,
-            &host,
-            now + 5_000,
-            &rb_status(&m, &r, Delivery::NoMatch {}),
-        );
-        rb_receive(&mut rig, &mut host, &[newer, older, no_match]);
-        let state = |rig: &LocalRig| -> Vec<(String, String)> {
-            rb_remote(rig, &m)
-                .into_iter()
-                .map(|row| (row.1, row.2))
-                .collect()
+        let id = rb_send(&mut rig);
+        let at = |rig: &LocalRig, host: &MbHost, at: u64, state: WorkState| {
+            rb_from_b(rig, host, at, &rb_shows(&id, state))
         };
-        let task = rb_task_id(&m, &r);
-        assert_eq!(state(&rig), [(task.clone(), "submitted".into())]);
-        let mut later = rb_progress(&m, &r, RB_SESSION, WorkState::Expired, "expired");
-        later.task_id = task.clone();
-        let added = rb_progress(&m, &r, "ses-cccccccccccc", WorkState::Queued, "new");
-        let status = rb_status(
-            &m,
-            &r,
-            Delivery::Resolved {
-                tasks: vec![later, added],
-            },
-        );
-        let status = rb_from_b(&rig, &host, now + 10_000, &status);
-        rb_receive(&mut rig, &mut host, &[status]);
-        assert_eq!(state(&rig), [(task, "expired".into())]);
+        let newer = at(&rig, &host, now, WorkState::Submitted);
+        let older = at(&rig, &host, now - 10_000, WorkState::Queued);
+        rb_receive(&mut rig, &mut host, &[newer, older]);
+        assert_eq!(rb_remote(&rig, &id).0, "submitted");
+        let last = at(&rig, &host, now + 10_000, WorkState::Expired);
+        rb_receive(&mut rig, &mut host, &[last]);
+        assert_eq!(rb_remote(&rig, &id).0, "expired");
     });
 }
 
-/// What answers no message this host sent is dropped (never kept): a
-/// status naming another message, a result naming no recorded task once
-/// every row is resolved, and a result whose reply carries another task's
-/// `result_id` (refused, `result_id_mismatch`). Nothing is recorded.
+/// What answers no item this host sent is dropped (never kept): a status or
+/// a result naming another item, and a result whose reply carries another
+/// task's `result_id` (refused, `result_id_mismatch`). Nothing is recorded.
 #[test]
 fn what_answers_no_row_is_dropped_and_a_result_id_mismatch_refused() {
     local_test(async |root| {
@@ -512,54 +420,43 @@ fn what_answers_no_row_is_dropped_and_a_result_id_mismatch_refused() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Queued));
+        let id = rb_send(&mut rig);
+        let status = rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Queued));
         rb_receive(&mut rig, &mut host, &[status]);
-        let task = rb_task_id(&m, &r);
         let never = uuid::Uuid::new_v4().to_string();
-        let mut mismatched = rb_reply(&task, "forged");
+        let mut mismatched = rb_reply(&id, "forged");
         if let ResultPlain::Result { reply, .. } = &mut mismatched {
             reply.result_id = atem_client::session::host_work::result_id(&never);
         }
         let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_resolved(&never, &r, WorkState::Queued),
-            ),
+            rb_from_b(&rig, &host, now, &rb_shows(&never, WorkState::Queued)),
             rb_from_b(&rig, &host, now, &rb_reply(&never, "no such task")),
             rb_from_b(&rig, &host, now, &mismatched),
         ];
         rb_receive(&mut rig, &mut host, &objects);
         assert_eq!(rows(&rig, "mailbox_results"), 0, "dropped");
-        assert!(rb_remote(&rig, &never).is_empty());
-        assert_eq!(rb_remote(&rig, &m)[0].4, None, "no reply recorded");
+        assert_eq!(rb_remote(&rig, &id).2, None, "no reply recorded");
         assert_eq!(rows(&rig, "remote_tasks"), 1);
     });
 }
 
-/// A result that arrives before the status naming its task waits in the
-/// mailbox's results; once the status is recorded it is applied, and
-/// nothing waits any more.
+/// A result needs no status before it: the item's id names its task. It is
+/// recorded when it comes, and the status after it all the same.
 #[test]
-fn a_result_waits_for_the_status_naming_its_task() {
+fn a_result_before_its_tasks_status_is_recorded() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
-        let result = rb_from_b(&rig, &host, now, &rb_reply(&task, "early"));
+        let id = rb_send(&mut rig);
+        let result = rb_from_b(&rig, &host, now, &rb_reply(&id, "early"));
         rb_receive(&mut rig, &mut host, &[result]);
-        assert_eq!(rows(&rig, "mailbox_results"), 1, "waiting");
-        assert!(rb_remote(&rig, &m).is_empty());
-        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
-        rb_receive(&mut rig, &mut host, &[status]);
-        rb_pass(&mut rig);
         assert_eq!(rows(&rig, "mailbox_results"), 0);
-        assert_eq!(rb_remote(&rig, &m)[0].4.as_deref(), Some("early"));
+        assert_eq!(rb_remote(&rig, &id).2.as_deref(), Some("early"));
+        let status = rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Submitted));
+        rb_receive(&mut rig, &mut host, &[status]);
+        assert_eq!(rb_remote(&rig, &id).0, "submitted");
     });
 }
 
@@ -581,7 +478,6 @@ fn a_delivered_result_is_the_shared_vectors_prompt() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
         let now = host_now().wall_ms;
         for name in ["a plain reply", "the counted blocks with context"] {
             let case = file["prompts"]
@@ -595,9 +491,8 @@ fn a_delivered_result_is_the_shared_vectors_prompt() {
             let text = input["text"].as_str().unwrap();
             let context: Vec<hw::ContextSnapshot> =
                 serde_json::from_value(input["context"].clone()).unwrap();
-            let (m, r) = rb_send(&mut rig);
-            let task = rb_task_id(&m, &r);
-            let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
+            let task = rb_send(&mut rig);
+            let status = rb_from_b(&rig, &host, now, &rb_shows(&task, WorkState::Submitted));
             let result = rb_from_b(&rig, &host, now, &rb_reply_with(&task, text, context));
             rb_receive(&mut rig, &mut host, &[status, result]);
             let record = rig
@@ -606,7 +501,7 @@ fn a_delivered_result_is_the_shared_vectors_prompt() {
                 .store
                 .as_ref()
                 .unwrap()
-                .work(&rb_delivery(&m, &task))
+                .work(&rb_delivery(&rig, &task).unwrap())
                 .unwrap()
                 .unwrap();
             let (prompt, drawn) = rig
@@ -632,31 +527,29 @@ fn a_delivered_result_is_the_shared_vectors_prompt() {
     });
 }
 
-/// A reply delivered once, as data, into the session that sent the
-/// message, on a route that takes results: a local delivery task carrying
+/// A reply delivered once, as data, into the session that sent the item: a
+/// local delivery task carrying
 /// the reply, its prompt framed as another host's result (`from
 /// host:host-b`); the same result again delivers nothing more; the
 /// agent's turn completes the delivery.
 #[test]
-fn a_result_is_delivered_once_as_data_on_a_route_that_takes_results() {
+fn a_result_is_delivered_once_as_data() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
-        let status = rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted));
+        let task = rb_send(&mut rig);
+        let status = rb_from_b(&rig, &host, now, &rb_shows(&task, WorkState::Submitted));
         let result = rb_from_b(&rig, &host, now, &rb_reply(&task, "RB_REPLY"));
         rb_receive(&mut rig, &mut host, &[status, result.clone()]);
-        let delivery = rb_delivery(&m, &task);
+        let delivery = rb_delivery(&rig, &task).unwrap();
         let deliveries = rb_deliveries(&rig);
         assert_eq!(
             deliveries,
             [(delivery.clone(), rig.sid.to_string(), "RB_REPLY".into())]
         );
-        assert_eq!(rb_remote(&rig, &m)[0].5.as_deref(), Some("queued"));
+        assert_eq!(rb_stands(&rig, &task).as_deref(), Some("queued"));
         let record = rig
             .bridge
             .work
@@ -666,7 +559,7 @@ fn a_result_is_delivered_once_as_data_on_a_route_that_takes_results() {
             .work(&delivery)
             .unwrap()
             .unwrap();
-        let frame = rig.bridge.collab_frame(&record).unwrap();
+        let frame = rig.bridge.collab_delivered(&record).unwrap();
         let prompt = crate::runtime::collab::task_prompt(&record, frame.as_ref(), &[])
             .prompt()
             .unwrap()
@@ -684,9 +577,9 @@ fn a_result_is_delivered_once_as_data_on_a_route_that_takes_results() {
         let other = rb_from_b(&rig, &host, now, &rb_reply(&task, "RB_OTHER"));
         rb_receive(&mut rig, &mut host, &[result, other]);
         assert_eq!(rb_deliveries(&rig).len(), 1);
-        let row = rb_remote(&rig, &m).remove(0);
+        let row = rb_remote(&rig, &task);
         assert_eq!(
-            (row.4.as_deref(), row.5.as_deref()),
+            (row.2.as_deref(), row.3.as_deref()),
             (Some("RB_REPLY"), Some("queued"))
         );
         // The agent takes it, framed as another host's result; its turn
@@ -724,65 +617,12 @@ fn a_result_is_delivered_once_as_data_on_a_route_that_takes_results() {
         );
         assert!(done.status.result.is_some());
         // `atem message status` says it was delivered.
-        let view = rig.bridge.collab_status(None, Some(&m)).unwrap().remove(0);
-        let reply = view.remote[0].tasks[0].reply.clone().unwrap();
-        assert_eq!(
-            (reply.delivered, reply.delivery.as_str()),
-            (true, "delivered")
-        );
-    });
-}
-
-/// Not on a route that doesn't take results: the reply is kept as data
-/// and says why; no delivery task.
-#[test]
-fn a_result_on_a_route_without_results_is_kept() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
-        let objects = [
-            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
-            rb_from_b(&rig, &host, now, &rb_reply(&task, "kept")),
-        ];
-        rb_receive(&mut rig, &mut host, &objects);
-        assert!(rb_deliveries(&rig).is_empty());
-        let row = rb_remote(&rig, &m).remove(0);
-        assert_eq!(row.4.as_deref(), Some("kept"));
-        assert_eq!(
-            row.5.as_deref(),
-            Some(
-                format!(
-                    "kept: {}",
-                    crate::runtime::delegated::results_back::NO_RESULTS
-                )
-                .as_str()
-            )
-        );
-        // Its text is kept a day past the message's expiry, then dropped
-        // (on `D`, by the mailbox's minute prune); the row stays.
-        let db = &rig.bridge.work.store.as_ref().unwrap().db;
-        let expires: u64 = db
-            .query_row(
-                "SELECT expires_at FROM remote_tasks WHERE message_id=?1",
-                [&m],
-                |r| r.get(0),
-            )
-            .unwrap();
-        let day = 24 * HOUR;
-        crate::runtime::delegated::results_back::prune_replies(db, expires + day - 1).unwrap();
-        assert_eq!(rb_remote(&rig, &m)[0].4.as_deref(), Some("kept"));
-        crate::runtime::delegated::results_back::prune_replies(db, expires + day).unwrap();
-        assert_eq!(rb_remote(&rig, &m)[0].4.as_deref(), Some(""));
+        assert_eq!(rb_delivered(&mut rig, &task), "delivered");
     });
 }
 
 /// The reply of a task that ended on the host that ran it otherwise than
-/// completed is kept as data, never delivered, on a route that takes
-/// results: B's status of the task in its turn, B's result for it and B's
+/// completed is kept as data, never delivered: B's status of the task in its turn, B's result for it and B's
 /// newer status of the task `cancelled`, `expired` (its turn interrupted at
 /// its deadline) or `failed` (`turn interrupted`), read in one drain, leave
 /// the reply recorded and kept (`TASK_ENDED`) with no delivery task. (No
@@ -795,7 +635,6 @@ fn the_reply_of_a_task_that_ended_cancelled_expired_or_failed_is_kept() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
         let now = host_now().wall_ms;
         let kept = format!(
             "kept: {}",
@@ -827,53 +666,43 @@ fn the_reply_of_a_task_that_ended_cancelled_expired_or_failed_is_kept() {
                 "queued",
             ),
         ] {
-            let (m, r) = rb_send(&mut rig);
-            let task = rb_task_id(&m, &r);
+            let task = rb_send(&mut rig);
             let text = format!("RB_{name}");
-            let mut ended = rb_progress(&m, &r, RB_SESSION, state, detail);
-            assert_eq!(ended.task_id, task);
+            let mut ended = rb_progress(&task, state, detail);
             if state == WorkState::Completed {
                 // A completed task's status names its one reply.
                 let digest = hw::digest(text.as_bytes());
                 let named = hw::ContextSnapshot::naming_reply(&task, Some(&digest));
-                ended.result = Some(atem_client::session::messages::ContextReference {
+                ended.result = Some(atem_client::host_mail::status::ContextReference {
                     kind: named.kind,
                     id: named.id,
                     version: named.version,
                     digest: named.digest,
                 });
             }
-            let ended = rb_status(&m, &r, Delivery::Resolved { tasks: vec![ended] });
+            let ended = rb_status(&task, Delivery::Work { work: ended });
             let objects = [
-                rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
+                rb_from_b(&rig, &host, now, &rb_shows(&task, WorkState::Submitted)),
                 rb_from_b(&rig, &host, now, &rb_reply(&task, &text)),
                 rb_from_b(&rig, &host, now + 1_000, &ended),
             ];
             rb_receive(&mut rig, &mut host, &objects);
-            let row = rb_remote(&rig, &m).remove(0);
+            let row = rb_remote(&rig, &task);
             assert_eq!(
                 (
-                    row.2.as_str(),
-                    row.3.as_str(),
-                    row.4.as_deref(),
-                    row.5.as_deref()
+                    row.0.as_str(),
+                    row.1.as_str(),
+                    row.2.as_deref(),
+                    row.3.as_deref()
                 ),
                 (name, detail, Some(text.as_str()), Some(delivery)),
                 "{state:?}"
             );
-            let queued = rig
-                .bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .work(&rb_delivery(&m, &task))
-                .unwrap()
-                .is_some();
+            let queued = rb_delivery(&rig, &task).is_some();
             assert_eq!(queued, state == WorkState::Completed, "{state:?}");
             // A later pass changes nothing: kept for good.
             rig.bridge.remote_deliveries(&rig.sessions);
-            assert_eq!(rb_remote(&rig, &m)[0].5.as_deref(), Some(delivery));
+            assert_eq!(rb_stands(&rig, &task).as_deref(), Some(delivery));
         }
     });
 }
@@ -902,21 +731,19 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
             let mut rig = LocalRig::new(root).await;
             let os = ManualOs::at(host_now().wall_ms);
             let mut host = sp_host(&mut rig, root, &os);
-            rig.bridge.work.config.routes[0].results = true;
             let now = host_now().wall_ms;
-            let (m, r) = rb_send(&mut rig);
-            let task = rb_task_id(&m, &r);
+            let task = rb_send(&mut rig);
             sign_and_carry(&mut rig, &mut host.s, action);
             mb_tick(&mut rig, &mut host, 0);
             let objects = [
-                rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
+                rb_from_b(&rig, &host, now, &rb_shows(&task, WorkState::Submitted)),
                 rb_from_b(&rig, &host, now, &rb_reply(&task, "kept as data")),
             ];
             rb_receive(&mut rig, &mut host, &objects);
             assert!(rb_deliveries(&rig).is_empty());
-            let row = rb_remote(&rig, &m).remove(0);
-            assert_eq!(row.2, "submitted", "its status recorded");
-            assert_eq!(row.5.as_deref(), Some(why));
+            let row = rb_remote(&rig, &task);
+            assert_eq!(row.0, "submitted", "its status recorded");
+            assert_eq!(row.3.as_deref(), Some(why));
         });
     }
     // Removed once its delivery is queued, before the agent took it: the
@@ -925,12 +752,10 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let task = rb_task_id(&m, &r);
+        let task = rb_send(&mut rig);
         let objects = [
-            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
+            rb_from_b(&rig, &host, now, &rb_shows(&task, WorkState::Submitted)),
             rb_from_b(&rig, &host, now, &rb_reply(&task, "queued first")),
         ];
         rb_receive(&mut rig, &mut host, &objects);
@@ -938,7 +763,7 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
         sign_and_carry(&mut rig, &mut host.s, hs_remove_host());
         mb_tick(&mut rig, &mut host, 0);
         rig.bridge.remote_deliveries(&rig.sessions);
-        let delivery = rb_delivery(&m, &task);
+        let delivery = rb_delivery(&rig, &task).unwrap();
         let record = rig
             .bridge
             .work
@@ -956,7 +781,7 @@ fn a_result_from_a_removed_host_or_one_it_may_not_message_is_kept_as_data() {
             )
         );
         assert_eq!(
-            rb_remote(&rig, &m)[0].5.as_deref(),
+            rb_stands(&rig, &task).as_deref(),
             Some("kept: result not delivered: sender removed")
         );
     });
@@ -979,20 +804,18 @@ fn rb_restart(rig: &mut LocalRig, root: &Path, os: &ManualOs) {
     rig.bridge.mail_observe();
 }
 
-/// A send to B whose status (B's task in its turn) and reply
-/// `text` came back and were judged (none delivered yet): the message, its
-/// recipient and B's task.
-fn rb_replied(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> (String, String, String) {
+/// A send to B whose status (B's task in its turn) and reply `text` came
+/// back and were judged (none delivered yet): the item's id.
+fn rb_replied(rig: &mut LocalRig, host: &mut MbHost, text: &str) -> String {
     let now = host_now().wall_ms;
-    let (m, r) = rb_send(rig);
-    let task = rb_task_id(&m, &r);
+    let id = rb_send(rig);
     let objects = [
-        rb_from_b(rig, host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
-        rb_from_b(rig, host, now, &rb_reply(&task, text)),
+        rb_from_b(rig, host, now, &rb_shows(&id, WorkState::Submitted)),
+        rb_from_b(rig, host, now, &rb_reply(&id, text)),
     ];
     ad_deliver(rig, host, &objects);
     rig.bridge.results_drain();
-    (m, r, task)
+    id
 }
 
 /// Durable before visible, across a crash: the drain commits the reply
@@ -1006,8 +829,7 @@ fn a_crash_after_the_drain_delivers_once_after_the_restart() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, _, task) = rb_replied(&mut rig, &mut host, "durable");
+        let task = rb_replied(&mut rig, &mut host, "durable");
         let other = Store::open(&root.join("runtime")).unwrap();
         let (delivery, kept): (Option<String>, i64) = other
             .db
@@ -1026,7 +848,7 @@ fn a_crash_after_the_drain_delivers_once_after_the_restart() {
             rig.bridge.remote_deliveries(&rig.sessions);
         }
         assert_eq!(rb_deliveries(&rig).len(), 1);
-        assert_eq!(rb_deliveries(&rig)[0].0, rb_delivery(&m, &task));
+        assert_eq!(rb_deliveries(&rig)[0].0, rb_delivery(&rig, &task).unwrap());
     });
 }
 
@@ -1039,52 +861,50 @@ fn a_crash_after_the_deliverys_commit_dispatches_it_once() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, _, task) = rb_replied(&mut rig, &mut host, "RB_ONCE");
+        let task = rb_replied(&mut rig, &mut host, "RB_ONCE");
         rig.bridge.remote_deliveries(&rig.sessions);
-        assert_eq!(rb_remote(&rig, &m)[0].5.as_deref(), Some("queued"));
+        assert_eq!(rb_stands(&rig, &task).as_deref(), Some("queued"));
         rb_restart(&mut rig, root, &os);
         rig.until(|r| {
             std::fs::read_to_string(r.fake.join("input")).is_ok_and(|i| i.contains("RB_ONCE"))
         })
         .await;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| rb_remote(r, &m)[0].5.as_deref() == Some("delivered"))
+        rig.until(|r| rb_stands(r, &task).as_deref() == Some("delivered"))
             .await;
         let input = std::fs::read_to_string(rig.fake.join("input")).unwrap();
         assert_eq!(input.matches("RB_ONCE").count(), 1);
         assert_eq!(rb_deliveries(&rig).len(), 1);
-        let _ = task;
     });
 }
 
 // ------------------------------------------------ `atem message status`
 
-/// Item 3: a message's rows to other hosts in `atem message status` (from
-/// the owner's terminal and inside the session that sent it, never in
-/// another session's view): before any status, "status pending", and a
-/// row waiting for the Station to announce this host's mailbox says so;
-/// once statuses and a result came, each task with its state and its
-/// reply, delivered or kept.
+/// `atem message status` of an item sent to another host (from the owner's
+/// terminal and inside the session that sent it, never from another
+/// session): before any status, how its sending stands, and a row waiting
+/// for the Station to announce this host's mailbox says so; then its task's
+/// state there and its reply. Its reply's text is dropped a day past the
+/// item's expiry, by the mailbox's minute prune on `D`.
 #[test]
-fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
+fn message_status_shows_an_item_at_another_host_and_what_came_back() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let remote = |rig: &mut LocalRig, caller: Option<&SessionId>| {
-            rig.bridge.collab_status(caller, Some(&m)).unwrap()[0]
-                .remote
-                .clone()
-        };
-        let row = remote(&mut rig, None).remove(0);
+        let id = rb_send(&mut rig);
+        let view = |rig: &mut LocalRig| rig.bridge.collab_status(None, &id).unwrap();
+        let item = view(&mut rig);
         assert_eq!(
-            (row.host_id.as_str(), row.state.as_str(), row.status_pending),
-            ("host-b", "ready", true)
+            (
+                item.host_id.as_str(),
+                item.state.as_str(),
+                item.detail.as_str()
+            ),
+            ("host-b", "ready", "waiting to be put in the host's mailbox")
         );
-        assert_eq!(row.detail, "waiting to be put in the host's mailbox");
+        assert_eq!((item.session_id, item.reply), (None, None));
         // A new link generation, before its `heads` announce the mailbox.
         use crate::runtime::delegated::station::LinkKind;
         rig.bridge.station.as_mut().unwrap().sync_link(
@@ -1094,69 +914,99 @@ fn message_status_shows_rows_to_other_hosts_and_what_came_back() {
             || Some(ORIGIN.into()),
         );
         rig.bridge.station_identity();
-        let row = remote(&mut rig, None).remove(0);
         assert_eq!(
-            row.detail,
+            view(&mut rig).detail,
             "waiting for the Station to announce this host's mailbox"
         );
         mb_heads(&mut rig, MB_MAILBOX, 0);
-        let task = rb_task_id(&m, &r);
         let objects = [
-            rb_from_b(&rig, &host, now, &rb_resolved(&m, &r, WorkState::Submitted)),
-            rb_from_b(&rig, &host, now, &rb_reply(&task, "seen there")),
+            rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Submitted)),
+            rb_from_b(&rig, &host, now, &rb_reply(&id, "seen there")),
         ];
         rb_receive(&mut rig, &mut host, &objects);
         let sid = rig.sid.clone();
         for caller in [None, Some(&sid)] {
-            let row = remote(&mut rig, caller).remove(0);
-            assert_eq!(
-                (row.state.as_str(), row.status_pending),
-                ("accepted", false)
-            );
-            let t = &row.tasks[0];
-            assert_eq!(
-                (t.task_id.as_str(), t.state.as_str(), t.detail.as_str()),
-                (task.as_str(), "submitted", "on B")
-            );
-            let reply = t.reply.as_ref().unwrap();
+            // By its id's first characters too.
+            let item = rig.bridge.collab_status(caller, &id[..8]).unwrap();
             assert_eq!(
                 (
-                    reply.text.as_str(),
-                    reply.delivered,
-                    reply.delivery.as_str()
+                    item.task_id.as_str(),
+                    item.state.as_str(),
+                    item.detail.as_str()
                 ),
+                (id.as_str(), "submitted", "on B")
+            );
+            let reply = item.reply.unwrap();
+            assert_eq!(
+                (reply.text.as_str(), reply.detail.as_str(), reply.dropped),
                 (
                     "seen there",
-                    false,
-                    crate::runtime::delegated::results_back::NO_RESULTS
+                    "being delivered to the session that sent it",
+                    false
                 )
             );
         }
         // Another session sees none of it.
         let other = SessionId::new();
-        assert!(
-            rig.bridge
-                .collab_status(Some(&other), Some(&m))
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(remote(&mut rig, None).len(), 1, "rows stay readable");
+        assert!(rig.bridge.collab_status(Some(&other), &id).is_err());
+        let db = &rig.bridge.work.store.as_ref().unwrap().db;
+        let expires: u64 = db
+            .query_row(
+                "SELECT expires_at FROM remote_tasks WHERE task_id=?1",
+                [&id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let day = 24 * HOUR;
+        for (at, kept) in [(day - 1, "seen there"), (day, "")] {
+            let db = &rig.bridge.work.store.as_ref().unwrap().db;
+            crate::runtime::delegated::results_back::prune_replies(db, expires + at).unwrap();
+            assert_eq!(rb_remote(&rig, &id).2.as_deref(), Some(kept));
+        }
+        assert!(view(&mut rig).reply.unwrap().dropped);
     });
 }
 
 // ------------------------------------------------------- fix round 1
 
-/// The delivery task's id of B's task `task` for message `m`.
-fn rb_delivery(m: &str, task: &str) -> String {
-    crate::runtime::delegated::results_back::delivery_id(m, "host-b", task)
+/// How `atem message status` says the reply to the item `id` stands.
+fn rb_delivered(rig: &mut LocalRig, id: &str) -> String {
+    let item = rig.bridge.collab_status(None, id).unwrap();
+    item.reply.unwrap().detail
 }
 
-/// How `atem message status` says the reply to `m`'s first task stands:
-/// (delivered, how).
-fn rb_delivered(rig: &mut LocalRig, m: &str) -> (bool, String) {
-    let view = rig.bridge.collab_status(None, Some(m)).unwrap().remove(0);
-    let reply = view.remote[0].tasks[0].reply.clone().unwrap();
-    (reply.delivered, reply.delivery)
+/// The answer to a task the owner's terminal sent is read with `atem message
+/// status` and delivered nowhere: nothing is said of a delivery, before the
+/// pass that keeps it and after.
+#[test]
+fn an_answer_to_the_owners_terminal_has_no_detail() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let now = host_now().wall_ms;
+        let os = ManualOs::at(now);
+        let mut host = sp_host(&mut rig, root, &os);
+        let request = crate::runtime::collab::SendRequest {
+            expires_ms: HOUR,
+            ..send_request("build/host-b")
+        };
+        let id = rig
+            .bridge
+            .collab_send(None, request, &rig.sessions)
+            .unwrap();
+        let objects = [
+            rb_from_b(&rig, &host, now, &rb_shows(&id, WorkState::Submitted)),
+            rb_from_b(&rig, &host, now, &rb_reply(&id, "RB_TO_TERMINAL")),
+        ];
+        ad_deliver(&mut rig, &mut host, &objects);
+        rig.bridge.results_drain();
+        for _ in 0..2 {
+            assert_eq!(rb_delivered(&mut rig, &id), "");
+            rig.bridge.remote_deliveries(&rig.sessions);
+        }
+        let item = rig.bridge.collab_status(None, &id).unwrap();
+        assert_eq!(item.reply.unwrap().text, "RB_TO_TERMINAL");
+        assert_eq!(rb_deliveries(&rig), []);
+    });
 }
 
 /// Review M1: a reply waiting for its delivery (queued, or due) is kept
@@ -1172,10 +1022,9 @@ fn a_reply_waiting_for_delivery_is_kept_once_its_sender_moves_in_the_list() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, _, task) = rb_replied(&mut rig, &mut host, "RB_OLD_KEY");
+        let task = rb_replied(&mut rig, &mut host, "RB_OLD_KEY");
         rig.bridge.remote_deliveries(&rig.sessions);
-        assert_eq!(rb_remote(&rig, &m)[0].5.as_deref(), Some("queued"));
+        assert_eq!(rb_stands(&rig, &task).as_deref(), Some("queued"));
         host.s
             .log
             .add_host("host-b", 2, &secret("host b verified again"));
@@ -1189,7 +1038,7 @@ fn a_reply_waiting_for_delivery_is_kept_once_its_sender_moves_in_the_list() {
             .store
             .as_ref()
             .unwrap()
-            .work(&rb_delivery(&m, &task))
+            .work(&rb_delivery(&rig, &task).unwrap())
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -1200,7 +1049,7 @@ fn a_reply_waiting_for_delivery_is_kept_once_its_sender_moves_in_the_list() {
             )
         );
         assert_eq!(
-            rb_remote(&rig, &m)[0].5.as_deref(),
+            rb_stands(&rig, &task).as_deref(),
             Some("kept: result not delivered: sender removed")
         );
     });
@@ -1209,8 +1058,7 @@ fn a_reply_waiting_for_delivery_is_kept_once_its_sender_moves_in_the_list() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
-        let (m, _, _) = rb_replied(&mut rig, &mut host, "RB_READDED");
+        let task = rb_replied(&mut rig, &mut host, "RB_READDED");
         sign_and_carry(
             &mut rig,
             &mut host.s,
@@ -1227,7 +1075,7 @@ fn a_reply_waiting_for_delivery_is_kept_once_its_sender_moves_in_the_list() {
         rig.bridge.remote_deliveries(&rig.sessions);
         assert!(rb_deliveries(&rig).is_empty());
         assert_eq!(
-            rb_remote(&rig, &m)[0].5.as_deref(),
+            rb_stands(&rig, &task).as_deref(),
             Some("kept: result not delivered: sender removed")
         );
     });
@@ -1244,204 +1092,65 @@ fn a_delivery_that_ends_undelivered_says_why() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.routes[0].results = true;
         let ends = [
             (
                 WorkState::Expired,
                 "expired before submission",
                 "kept",
-                false,
                 "not delivered: expired before submission",
             ),
             (
                 WorkState::Failed,
                 "sender's authority changed",
                 "kept",
-                false,
                 "not delivered: sender's authority changed",
             ),
             (
                 WorkState::Failed,
                 "session closed",
                 "kept",
-                false,
                 "not delivered: session closed",
             ),
             (
                 WorkState::Cancelled,
                 "cancelled before submission",
                 "kept",
-                false,
                 "not delivered: cancelled before submission",
             ),
             (
                 WorkState::OutcomeUnknown,
                 "outcome could not be established",
                 "unknown",
-                false,
                 "delivery outcome unknown: outcome could not be established",
             ),
             (
                 WorkState::Completed,
                 "explicit result delivered to the originating agent",
                 "delivered",
-                true,
                 "delivered",
             ),
         ];
-        for (state, detail, final_state, delivered, says) in ends {
-            let (m, _, task) = rb_replied(&mut rig, &mut host, "RB_ENDS");
+        for (state, detail, final_state, says) in ends {
+            let task = rb_replied(&mut rig, &mut host, "RB_ENDS");
             rig.bridge.remote_deliveries(&rig.sessions);
             let store = rig.bridge.work.store.as_ref().unwrap();
-            let mut record = store.work(&rb_delivery(&m, &task)).unwrap().unwrap();
+            let mut record = store
+                .work(&rb_delivery(&rig, &task).unwrap())
+                .unwrap()
+                .unwrap();
             record.status.state = state;
             record.status.detail = detail.into();
             store.save_work(&record).unwrap();
             // Said at once, before the pass settles the row.
-            assert_eq!(
-                rb_delivered(&mut rig, &m),
-                (delivered, says.into()),
-                "{state:?}"
-            );
+            assert_eq!(rb_delivered(&mut rig, &task), says, "{state:?}");
             rig.bridge.remote_deliveries(&rig.sessions);
-            let row = rb_remote(&rig, &m).remove(0);
             let expected = match final_state {
                 "delivered" => "delivered".to_string(),
                 other => format!("{other}: {says}"),
             };
-            assert_eq!(row.5.as_deref(), Some(expected.as_str()), "{state:?}");
-            assert_eq!(
-                rb_delivered(&mut rig, &m),
-                (delivered, says.into()),
-                "{state:?}"
-            );
+            assert_eq!(rb_stands(&rig, &task), Some(expected), "{state:?}");
+            assert_eq!(rb_delivered(&mut rig, &task), says, "{state:?}");
         }
-    });
-}
-
-/// Review L1, ruling R49: results waiting for their status are bounded
-/// apart (half the sender's results share), so the status they wait for
-/// still finds room: of four results for a share of four, two are taken
-/// and wait, two are left on the Station (none dropped); the status is
-/// kept and applied, and the two apply after it in the same drain.
-#[test]
-fn waiting_results_leave_room_for_their_status() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.mail_limits.results_per_sender = 4;
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let sessions = [
-            "ses-aaaaaaaaaaaa",
-            "ses-cccccccccccc",
-            "ses-dddddddddddd",
-            "ses-eeeeeeeeeeee",
-        ];
-        let tasks: Vec<WorkProgress> = sessions
-            .iter()
-            .map(|sid| rb_progress(&m, &r, sid, WorkState::Submitted, "on B"))
-            .collect();
-        let results: Vec<Value> = tasks
-            .iter()
-            .map(|t| rb_from_b(&rig, &host, now, &rb_reply(&t.task_id, "early")))
-            .collect();
-        rb_receive(&mut rig, &mut host, &results);
-        assert_eq!(rows(&rig, "mailbox_results"), 2, "two wait");
-        assert!(mb_store(&rig).skipped, "two left on the Station");
-        let status = rb_status(&m, &r, Delivery::Resolved { tasks });
-        let status = rb_from_b(&rig, &host, now, &status);
-        rb_receive(&mut rig, &mut host, &[status]);
-        rb_pass(&mut rig);
-        assert_eq!(rows(&rig, "mailbox_results"), 0);
-        let replies = rb_remote(&rig, &m)
-            .into_iter()
-            .filter(|row| row.4.is_some())
-            .count();
-        assert_eq!(replies, 2);
-    });
-}
-
-/// Review L2: only a result waits for its status; a status that answers
-/// no row is dropped at once, even while a row to its host has no status.
-#[test]
-fn a_status_answering_no_row_never_waits() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let now = host_now().wall_ms;
-        let (_m, r) = rb_send(&mut rig);
-        let never = uuid::Uuid::new_v4().to_string();
-        let stray = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_resolved(&never, &r, WorkState::Queued),
-        );
-        rb_receive(&mut rig, &mut host, &[stray]);
-        assert_eq!(rows(&rig, "mailbox_results"), 0);
-    });
-}
-
-/// Review L3: a task id B reuses across two of this host's messages is
-/// caught: the second resolution doesn't take it (its recipient says
-/// why), so a result for it answers the first message only, and each
-/// message's delivery has its own id.
-#[test]
-fn a_task_id_reused_across_messages_is_caught() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let now = host_now().wall_ms;
-        let (m1, r1) = rb_send(&mut rig);
-        let (m2, r2) = rb_send(&mut rig);
-        let task = rb_task_id(&m1, &r1);
-        let reused = rb_progress(&m1, &r1, RB_SESSION, WorkState::Submitted, "on B");
-        let objects = [
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_status(
-                    &m1,
-                    &r1,
-                    Delivery::Resolved {
-                        tasks: vec![reused.clone()],
-                    },
-                ),
-            ),
-            rb_from_b(
-                &rig,
-                &host,
-                now,
-                &rb_status(
-                    &m2,
-                    &r2,
-                    Delivery::Resolved {
-                        tasks: vec![reused],
-                    },
-                ),
-            ),
-            rb_from_b(&rig, &host, now, &rb_reply(&task, "for the first")),
-        ];
-        rb_receive(&mut rig, &mut host, &objects);
-        assert_eq!(rb_remote(&rig, &m1)[0].1, task);
-        assert_eq!(rb_remote(&rig, &m1)[0].4.as_deref(), Some("for the first"));
-        assert_eq!(
-            rb_remote(&rig, &m2),
-            [(
-                r2,
-                String::new(),
-                "refused".into(),
-                format!("task id {task} is another message's"),
-                None,
-                None
-            )]
-        );
-        assert_ne!(rb_delivery(&m1, &task), rb_delivery(&m2, &task));
     });
 }
 
@@ -1454,7 +1163,7 @@ fn an_owed_result_survives_a_passing_fault() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         reply(&mut rig, &id, "the answer", &[]).unwrap();
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
@@ -1472,7 +1181,7 @@ fn an_owed_result_survives_a_passing_fault() {
         rig.bridge.mail_statuses();
         assert_eq!(rb_results(&rig).len(), 1);
         // A record that no longer reads: dropped, not owed for good.
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         reply(&mut rig, &id, "another", &[]).unwrap();
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
@@ -1514,6 +1223,7 @@ fn rb_from_b_at(
         created_at: now - 1_000,
         expires_at: now + HOUR,
         signed_at_head: head,
+        item: None,
     };
     atem_client::host_mail::seal_result(
         &host.sender,
@@ -1526,175 +1236,38 @@ fn rb_from_b_at(
     .to_json()
 }
 
-/// Four tasks of B's for `m`'s recipient `r`, each on its own session.
-fn rb_four(m: &str, r: &str) -> Vec<WorkProgress> {
-    [
-        "ses-aaaaaaaaaaaa",
-        "ses-cccccccccccc",
-        "ses-dddddddddddd",
-        "ses-eeeeeeeeeeee",
-    ]
-    .iter()
-    .map(|sid| rb_progress(m, r, sid, WorkState::Submitted, "on B"))
-    .collect()
-}
-
-/// The replies recorded for `m`.
-fn rb_replies(rig: &LocalRig, m: &str) -> usize {
-    rb_remote(rig, m)
-        .into_iter()
-        .filter(|row| row.4.is_some())
-        .count()
-}
-
 /// Review N1 (a), ruling R49: objects signed beyond this host's device
-/// list wait for the list, never counted toward the bound of results
-/// waiting for their status, and none is dropped: past half the sender's
-/// share they all stay, and once the list catches up the status and every
-/// result apply.
+/// list wait for the list, and none is dropped: once the list catches up the
+/// status and the result apply.
 #[test]
 fn results_waiting_for_this_hosts_list_are_never_dropped() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.mail_limits.results_per_sender = 4;
-        let (m, r) = rb_send(&mut rig);
-        let tasks: Vec<_> = rb_four(&m, &r).into_iter().take(3).collect();
+        let id = rb_send(&mut rig);
         // B signs at a head this host doesn't hold yet.
         let entry = host
             .s
             .log
             .append(MAC, hs_project("later", "later", &["host", "host-b"], true));
         let ahead = host.s.log.log.head();
-        let mut objects: Vec<Value> = tasks
-            .iter()
-            .map(|t| rb_from_b_at(&rig, &host, ahead, &rb_reply(&t.task_id, "ahead")))
-            .collect();
-        let status = rb_status(&m, &r, Delivery::Resolved { tasks });
-        objects.push(rb_from_b_at(&rig, &host, ahead, &status));
+        let objects = [
+            rb_from_b_at(&rig, &host, ahead, &rb_reply(&id, "ahead")),
+            rb_from_b_at(&rig, &host, ahead, &rb_shows(&id, WorkState::Submitted)),
+        ];
         rb_receive(&mut rig, &mut host, &objects);
         rb_pass(&mut rig);
-        assert_eq!(rows(&rig, "mailbox_results"), 4, "all wait, none dropped");
+        assert_eq!(rows(&rig, "mailbox_results"), 2, "both wait");
         carry(&mut rig, &host.s.log, entry);
         mb_tick(&mut rig, &mut host, 0);
         rb_pass(&mut rig);
         assert_eq!(rows(&rig, "mailbox_results"), 0);
-        assert_eq!(rb_replies(&rig, &m), 3);
-    });
-}
-
-/// Review N1 (b) and (c), ruling R49: a result that would wait for its
-/// status while its sender's waiting results already hold their half of
-/// the share is left on the Station (no row, no done), never dropped; a
-/// drain applies the status it holds before it decides about results, so
-/// the results waiting ahead of it apply in that same drain; room frees,
-/// the read rewinds, and the result left there is read again and applies.
-#[test]
-fn a_result_over_the_waiting_bound_is_left_on_the_station_and_read_again() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.mail_limits.results_per_sender = 4;
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let tasks: Vec<_> = rb_four(&m, &r).into_iter().take(3).collect();
-        let results: Vec<Value> = tasks
-            .iter()
-            .map(|t| rb_from_b(&rig, &host, now, &rb_reply(&t.task_id, "early")))
-            .collect();
-        let status = rb_from_b(
-            &rig,
-            &host,
-            now,
-            &rb_status(&m, &r, Delivery::Resolved { tasks }),
+        let (state, _, reply, _) = rb_remote(&rig, &id);
+        assert_eq!(
+            (state.as_str(), reply.as_deref()),
+            ("submitted", Some("ahead"))
         );
-        let page = |rig: &mut LocalRig, object: &Value| {
-            let syncs = ad_syncs(rig);
-            mb_receive(rig, &mb_page(&syncs[0], 4, std::slice::from_ref(object)));
-        };
-        mb_heads(&mut rig, MB_MAILBOX, 4);
-        for object in results.iter().chain([&status]) {
-            page(&mut rig, object);
-        }
-        let observed = mb_store(&rig);
-        assert!(observed.skipped, "the third left on the Station");
-        assert_eq!(observed.owed, [1, 2, 4], "no done for it");
-        assert_eq!(rows(&rig, "mailbox_results"), 3);
-        rig.bridge.results_drain();
-        assert_eq!(rows(&rig, "mailbox_results"), 0);
-        assert_eq!(rb_replies(&rig, &m), 2, "both applied in that drain");
-        // Room freed: the read rewinds to just before it.
-        mb_tick(&mut rig, &mut host, 1_000);
-        let syncs = ad_syncs(&mut rig);
-        assert_eq!(syncs[0].after, 2, "read again from just before it");
-        mb_receive(&mut rig, &mb_page(&syncs[0], 4, &[results[2].clone()]));
-        rb_pass(&mut rig);
-        assert_eq!(rb_replies(&rig, &m), 3);
-    });
-}
-
-/// Review N2: the waiting bound counts bytes too, half the results' byte
-/// budget: a second waiting result that would pass it is left on the
-/// Station though the count allows it.
-#[test]
-fn the_waiting_bound_counts_bytes_too() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let host = sp_host(&mut rig, root, &os);
-        let now = host_now().wall_ms;
-        let (m, r) = rb_send(&mut rig);
-        let tasks: Vec<_> = rb_four(&m, &r).into_iter().take(2).collect();
-        let results: Vec<Value> = tasks
-            .iter()
-            .map(|t| rb_from_b(&rig, &host, now, &rb_reply(&t.task_id, "early")))
-            .collect();
-        let size = results[0].to_string().len() as u64;
-        // Room for both in the budget, but half of it holds one.
-        rig.bridge.work.mail_limits.result_bytes = 3 * size;
-        let page = |rig: &mut LocalRig, object: &Value| {
-            let syncs = ad_syncs(rig);
-            mb_receive(rig, &mb_page(&syncs[0], 2, std::slice::from_ref(object)));
-        };
-        mb_heads(&mut rig, MB_MAILBOX, 2);
-        for object in &results {
-            page(&mut rig, object);
-        }
-        assert_eq!(rows(&rig, "mailbox_results"), 1);
-        assert!(mb_store(&rig).skipped);
-    });
-}
-
-/// Review N3: the task-id reuse check and the per-host read of the
-/// recorded resolutions use an index, never a scan of `remote_tasks`
-/// (kept for good).
-#[test]
-fn the_remote_task_reads_use_an_index() {
-    use crate::runtime::delegated::results_back::{RECORDED_ELSEWHERE, RECORDED_OF_HOST};
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let db = &rig.bridge.work.store.as_ref().unwrap().db;
-        for sql in [RECORDED_ELSEWHERE, RECORDED_OF_HOST] {
-            let mut q = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-            let n = q.parameter_count();
-            let steps: Vec<String> = q
-                .query_map(
-                    rusqlite::params_from_iter(std::iter::repeat_n("x", n)),
-                    |r| r.get(3),
-                )
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            assert!(
-                steps.iter().any(|s| s.contains("INDEX remote_tasks_host"))
-                    && !steps.iter().any(|s| s.starts_with("SCAN remote_tasks")),
-                "{sql}: {steps:?}"
-            );
-        }
     });
 }
 
@@ -1708,8 +1281,8 @@ fn an_owed_result_that_keeps_failing_blocks_no_other() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let (_, first) = rb_task(&mut rig);
-        let (_, second) = rb_task(&mut rig);
+        let first = rb_task(&mut rig);
+        let second = rb_task(&mut rig);
         let (a, b) = (first.task.task_id.clone(), second.task.task_id.clone());
         reply(&mut rig, &a, "one", &[]).unwrap();
         reply(&mut rig, &b, "two", &[]).unwrap();
@@ -1748,7 +1321,7 @@ fn a_store_fault_longer_than_the_settle_window_loses_no_result() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let (_, task) = rb_task(&mut rig);
+        let task = rb_task(&mut rig);
         let id = task.task.task_id.clone();
         // Large enough to need pages of its own (overflow pages).
         reply(&mut rig, &id, &"x".repeat(12_000), &[]).unwrap();

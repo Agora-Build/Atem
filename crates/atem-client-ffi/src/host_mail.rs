@@ -1,6 +1,6 @@
 //! Mail between hosts (delegated host-work design II.4.2, II.4.4;
 //! `designs/protocol/atem-host-work-v1.md` §11.5): the `atem-envelope` a host
-//! sender seals to the receiving host (a request, a cancel or a complete) and
+//! sender seals to the receiving host (a request or a cancel) and
 //! the `atem-result` the host that ran the work sends back (a status, a
 //! refusal or a result). Every paired host announces `host.senders`.
 //!
@@ -12,13 +12,12 @@
 //!
 //! - **Seal**: `seal_envelope` and `seal_result` take the body's fields
 //!   (`MailFieldsData`: both hosts, `enc_kid`, `id`, the times,
-//!   `signed_at_head`), the plaintext as JSON (one of the shapes, read by the
+//!   `signed_at_head`, an envelope's item), the plaintext as JSON (one of the shapes, read by the
 //!   receiver's own strict parse: no `null`, exactly its fields; its
 //!   canonical form is what is sealed) and the recipient's host encryption
 //!   key, and return the object's wire JSON (canonical). The provider signs
-//!   with `host_key_id` under purpose `HostSigning`. A plaintext over its
-//!   bound (a request's Message 240 KiB, every other plaintext 240 KiB) is
-//!   refused before anything is sealed.
+//!   with `host_key_id` under purpose `HostSigning`. A plaintext over
+//!   240 KiB is refused before anything is sealed.
 //! - **Judge**: `open_envelope` (the receiver's checks 1 to 6) and
 //!   `accept_result` (the sending host's check of a result against its
 //!   outbox row) return a verdict for every signed object. An error is only
@@ -44,7 +43,7 @@ use atem_client::canonical::{Numbers, StrictValue, jcs, parse_strict};
 use atem_client::encoding::{Hash32, hex_decode_array};
 use atem_client::host_mail::{
     self, EnvelopePlain, EnvelopeVerdict, ExpectedResult, HostRef, MAX_MAIL_OBJECT_BYTES,
-    MailFields, Recipient, ResultPlain, ResultVerdict,
+    MailFields, MailItem, Recipient, ResultPlain, ResultVerdict,
 };
 use atem_client::membership::Head;
 use atem_client::provider::{KeyId, KeyProvider};
@@ -52,8 +51,9 @@ use atem_client::{Error, SignedObject};
 
 use crate::encoding::safe_int;
 use crate::error::{AtemError, Result};
+use crate::items::kind_of;
 use crate::log::{MembershipLog, object_json};
-use crate::mailbox::MailHostData;
+use crate::mailbox::{MailHostData, MailItemData};
 use crate::types::{LogHead, PublicKeyData};
 
 record! {
@@ -69,13 +69,15 @@ record! {
         pub recipient: MailHostData,
         /// The short id of the recipient's host encryption key (16 hex).
         pub enc_kid: String,
-        /// The object's id (UUID v4): an envelope's is its request's
-        /// `message_id`.
+        /// The object's id (UUID v4): a request's is its item's id, any
+        /// other object's a fresh one.
         pub id: String,
         pub created_at: u64,
         pub expires_at: u64,
         /// The head of the sender's own device list when it signs.
         pub signed_at_head: LogHead,
+        /// An envelope's item; none for a result.
+        pub item: Option<MailItemData>,
     }
 }
 
@@ -111,15 +113,13 @@ record! {
 }
 
 record! {
-    /// The sending host's outbox row for one message to one host: the host
-    /// (and generation) the envelopes went to, the request's `message_id`,
-    /// the ids of the cancel and complete envelopes sent for it, and the
-    /// task ids of its recorded resolution.
+    /// The sending host's outbox row for one item: the host (and
+    /// generation) its envelopes went to, the item's id and the ids of the
+    /// cancel envelopes sent for it.
     pub struct MailOutboxData {
         pub recipient: MailHostData,
-        pub message_id: String,
-        pub cancel_complete_ids: Vec<String>,
-        pub task_ids: Vec<String>,
+        pub item_id: String,
+        pub cancel_ids: Vec<String>,
     }
 }
 
@@ -127,8 +127,8 @@ data_enum! {
     /// The receiver's verdict on an envelope.
     pub enum EnvelopeVerdictInfo {
         /// Checks 1 to 6 passed: the plaintext (canonical JSON) and the
-        /// sender's principal, `host:<host_id>`. The host-work checks of a
-        /// message (route, project, ops, target) are the host's.
+        /// sender's principal, `host:<host_id>`. Which session the item
+        /// goes to is the host's.
         Open { plain_json: String, sender: String },
         /// Signed at a head beyond this host's list (which may hold the
         /// sender's newer standing, or the key it is sealed to, a key this
@@ -210,7 +210,7 @@ fn kid(enc_kid: &str) -> Result<[u8; 8]> {
 
 impl MailFieldsData {
     fn to_fields(&self) -> Result<MailFields> {
-        let fields = MailFields {
+        Ok(MailFields {
             account_id: self.account_id.clone(),
             genesis_hash: Hash32::from_hex(&self.genesis_hash)?,
             sender: self.sender.host_ref()?,
@@ -223,9 +223,11 @@ impl MailFieldsData {
                 seq: safe_int(self.signed_at_head.seq, "signed_at_head.seq")?,
                 hash: Hash32::from_hex(&self.signed_at_head.hash)?,
             },
-        };
-        fields.check()?;
-        Ok(fields)
+            item: self.item.as_ref().map(|item| MailItem {
+                kind: kind_of(item.kind),
+                project_id: item.project_id.clone(),
+            }),
+        })
     }
 }
 
@@ -254,9 +256,8 @@ impl MailOutboxData {
     fn to_expected(&self) -> Result<ExpectedResult> {
         Ok(ExpectedResult {
             recipient: self.recipient.host_ref()?,
-            message_id: self.message_id.clone(),
-            cancel_complete_ids: self.cancel_complete_ids.clone(),
-            task_ids: self.task_ids.clone(),
+            item_id: self.item_id.clone(),
+            cancel_ids: self.cancel_ids.clone(),
         })
     }
 }
@@ -491,9 +492,9 @@ pub(crate) fn accept_result_with(
     Ok(host_mail::accept_result(&object, &list, &me, &outbox, provider, now_ms).into())
 }
 
-/// Seals `plain_json` (`{"kind":"request","message":…}`, `{"kind":"cancel",
-/// "task_id":…}` or `{"kind":"complete","task_id":…,"result":…}`) to the
-/// recipient host's encryption key `recipient_enc` (its `enc_kid` must be
+/// Seals `plain_json` (`{"kind":"request","target":…,"workflow_id":…,
+/// "from_session"?,"text":…,"context":…,"reply_to"?}` or `{"kind":"cancel",
+/// "id":…}`) to the recipient host's encryption key `recipient_enc` (its `enc_kid` must be
 /// `fields.enc_kid`) and signs the body with `host_key_id` (an Ed25519
 /// `host_key`, purpose `HostSigning`): the `atem-envelope`'s wire JSON.
 #[cfg(feature = "uniffi")]
@@ -713,7 +714,7 @@ mod tests {
     #[test]
     fn a_plaintext_that_does_not_serialize_is_unavailable() {
         let bad_envelope = EnvelopePlain::Cancel {
-            task_id: "not a task id".into(),
+            id: "not an item's id".into(),
         };
         let got = EnvelopeVerdictInfo::from(EnvelopeVerdict::Open {
             plain: bad_envelope,

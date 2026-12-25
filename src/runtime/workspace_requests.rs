@@ -46,7 +46,7 @@
 //! (compared before the first [`MAX_BROWSE`] are cut). Every answer is built by the shared core's
 //! builders, and one a reader would refuse is never sent: `busy`, and why
 //! in `runtime.log`.
-use super::workspace_bridge::{RECORDS_UNAVAILABLE, Spot, busy, forbidden};
+use super::workspace_bridge::{RECORDS_UNAVAILABLE, busy, forbidden};
 use super::*;
 use crate::runtime::workspace_launch::{GitWork, Job, JobBudget, Polled, read_all};
 use crate::runtime::workspaces::browse::{Scan, scan};
@@ -804,15 +804,11 @@ impl HostBridge {
                     _ => true,
                 }
         });
-        let mut served = None;
         let mut waiting = false;
         for read in &mut reads {
             if matches!(read.stage, ListStage::Snapshot) {
                 match self.work.lists.serving(read.began) {
-                    Some(snapshot) => {
-                        served = Some(snapshot.clone());
-                        read.stage = ListStage::Select { snapshot };
-                    }
+                    Some(snapshot) => read.stage = ListStage::Select { snapshot },
                     None => waiting = true,
                 }
             }
@@ -825,18 +821,11 @@ impl HostBridge {
             if let Some(snapshot) = self.work.lists.serving(Instant::now()) {
                 for read in &mut reads {
                     if matches!(read.stage, ListStage::Snapshot) {
-                        served = Some(snapshot.clone());
                         read.stage = ListStage::Select {
                             snapshot: snapshot.clone(),
                         };
                     }
                 }
-            }
-        }
-        // A snapshot taken up: the sessions' spots follow its records.
-        if let Some(snapshot) = served {
-            for l in &snapshot.rows {
-                self.work.spots.insert(l.row.id.clone(), Spot::from(&l.row));
             }
         }
         for read in &mut reads {

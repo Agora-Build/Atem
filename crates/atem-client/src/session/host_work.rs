@@ -7,6 +7,7 @@ use super::agent_options::{
     self, AgentOption, AuthMode, LaunchReport, SignInAction, SignInCode, SignInKind,
 };
 use super::alerts::{self, Alert};
+use super::items;
 use super::wire::{Target, is_digest, is_opaque_id, is_session_id, is_uuid_v4, is_uuid_v5};
 use super::workspace::{
     self, BrowseEntry, RepoBound, WORKSPACES_FEATURE, WorkspaceInfo, WorkspaceSpec,
@@ -25,10 +26,8 @@ pub const AGENT_OPTIONS_FEATURE: &str = "host.agent_options";
 /// The host completes `work_enqueue` tasks at their turn's end, with the
 /// turn's final answer as the task's reply and a `completed` status whose
 /// `result` names it ([`ContextSnapshot::naming_reply`]; designs/task-results.md
-/// §1.2, agreed with Astation, #120 7689758065). It names no op: a client
-/// seeing it offers no "Complete" for tasks; one not seeing it (an older
-/// host) knows tasks wait for `work_complete`. Planned: no host lists it
-/// yet. A reader takes the naming result whatever the welcome lists
+/// §1.2, agreed with Astation, #120 7689758065). It names no op. A reader
+/// takes the naming result whatever the welcome lists
 /// ([`WorkStatus::valid`]).
 pub const TURN_RESULTS_FEATURE: &str = "host.turn_results";
 
@@ -122,6 +121,8 @@ pub const MAX_CONTEXT_BYTES: usize = 128 * 1024;
 pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 /// The longest reply text an agent can submit.
 pub const MAX_REPLY_TEXT_BYTES: usize = 16 * 1024;
+/// The longest request of a task (designs/messages-and-tasks.md §1).
+pub const MAX_TASK_TEXT_BYTES: usize = 17 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,7 +173,14 @@ pub fn digest(bytes: &[u8]) -> String {
 
 impl ContextSnapshot {
     pub fn valid(&self) -> bool {
-        self.kind != ContextKind::Result && self.valid_local()
+        self.kind != ContextKind::Result
+            && is_opaque_id(&self.id)
+            && self.version > 0
+            && self.version <= MAX_SAFE_INTEGER
+            && is_digest(&self.digest)
+            && self.digest == digest(self.text.as_bytes())
+            && self.text.len() <= MAX_CONTEXT_BYTES
+            && !self.text.contains('\0')
     }
 
     /// The `result` snapshot naming task `task_id`'s own reply
@@ -197,11 +205,8 @@ impl ContextSnapshot {
     }
 
     /// A `result`-kind snapshot that names task `task_id`'s own reply: its
-    /// id `result:<result_id(task_id)>`, otherwise valid as a local one. A
-    /// host sender's `complete` may carry one in place of a `memory` or
-    /// `vault` snapshot, to complete the task with the reply it got back
-    /// (host-work-v1 §11.5; Atem's reading, for Astation). No other
-    /// `result` snapshot leaves its host.
+    /// id `result:<result_id(task_id)>`, otherwise valid as a local one. No
+    /// other `result` snapshot leaves its host.
     ///
     /// Exactly the contract's naming ([`ContextSnapshot::naming_reply`]):
     /// a copy of the reply, another version, or a text that isn't the
@@ -220,119 +225,84 @@ impl ContextSnapshot {
         };
         *self == ContextSnapshot::naming_reply(task_id, reply)
     }
-
-    pub fn valid_local(&self) -> bool {
-        is_opaque_id(&self.id)
-            && self.version > 0
-            && self.version <= MAX_SAFE_INTEGER
-            && is_digest(&self.digest)
-            && self.digest == digest(self.text.as_bytes())
-            && self.text.len() <= MAX_CONTEXT_BYTES
-            && !self.text.contains('\0')
-    }
 }
 
+/// A task (host-work-v1 §4 "Task"; designs/messages-and-tasks.md §4.2): what
+/// `work_enqueue` and the native envelope's `task` carry, and what a host
+/// keeps of every task, a host sender's envelope included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkTask {
     pub task_id: String,
     pub workflow_id: String,
-    pub target: Target,
+    /// One session named directly, or an address the host resolves.
+    pub target: items::Target,
     pub expires_at: u64,
     pub prompt: String,
     pub context: Vec<ContextSnapshot>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<super::attachments::Attachment>,
+    /// The Chisel mark it asks changes for (§6 "Mark"), its screenshot
+    /// among the task's ([`WorkTask::screenshots`]). The prompt may then be
+    /// blank.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub mark: Option<super::mark::MarkTask>,
 }
 
 impl WorkTask {
-    /// A task its sender enqueued (`work_enqueue`): its prompt isn't blank.
+    /// A task a host may take: its request isn't blank (a mark's may be),
+    /// its target is on `host`, and it renders within
+    /// [`WorkTask::prompt_bound`].
     pub fn valid(&self, host: &HostTarget) -> bool {
-        !self.prompt.trim().is_empty() && self.valid_for(host, false, || self.checked_len(None))
-    }
-
-    /// A task of the runtime's own `local` sender: a local message's text
-    /// or a reply, which may be blank when context comes with it. Its ids
-    /// may be the deterministic UUIDv5 of a selector's fixed resolution.
-    /// Every bound (prompt and context size, characters, snapshots) is the
-    /// remote one.
-    pub fn valid_local(&self, host: &HostTarget) -> bool {
-        (!self.prompt.trim().is_empty() || !self.context.is_empty())
-            && self.valid_for(host, true, || self.checked_len(None))
-    }
-
-    /// The task a message's agent recipient becomes (`Message::task`): its
-    /// prompt is the message's text, which may be blank when the message
-    /// carries context or a mark; the mark is measured with it.
-    pub fn valid_message(&self, host: &HostTarget, mark: Option<&super::mark::MarkTask>) -> bool {
-        self.valid_message_with(host, mark, || self.checked_len(mark))
-    }
-
-    /// [`WorkTask::valid_message`] with the framed size from `checked_len`,
-    /// called only once every other check passed: a message's recipients
-    /// share its text, mark and context, so `Message::valid` folds them once
-    /// for all of them.
-    pub fn valid_message_with(
-        &self,
-        host: &HostTarget,
-        mark: Option<&super::mark::MarkTask>,
-        checked_len: impl FnOnce() -> usize,
-    ) -> bool {
-        (!self.prompt.trim().is_empty() || !self.context.is_empty() || mark.is_some())
-            && self.valid_for(host, false, checked_len)
-    }
-
-    fn valid_for(
-        &self,
-        host: &HostTarget,
-        local: bool,
-        checked_len: impl FnOnce() -> usize,
-    ) -> bool {
         let clean = |text: &str| {
             !text
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
         };
-        (is_uuid_v4(&self.task_id) || local && is_uuid_v5(&self.task_id))
+        (!self.prompt.trim().is_empty() || self.mark.is_some())
+            && is_uuid_v4(&self.task_id)
             && is_uuid_v4(&self.workflow_id)
-            && host.contains(&self.target)
-            && is_session_id(&self.target.session_id)
-            && is_uuid_v4(&self.target.process_gen)
+            && self.target.host() == host
             && self.expires_at <= MAX_SAFE_INTEGER
-            && self.prompt.len() <= 17 * 1024
-            && !self.prompt.contains('\0')
+            && self.prompt.len() <= MAX_TASK_TEXT_BYTES
             && clean(&self.prompt)
             && self.context.len() <= 8
+            && self.context.iter().all(|c| c.valid() && clean(&c.text))
+            && self.mark.as_ref().is_none_or(super::mark::MarkTask::valid)
+            && self.screenshots().len() <= 4
+            && self.screenshots().iter().all(|a| a.valid())
             && self
-                .context
-                .iter()
-                .all(|c| (if local { c.valid_local() } else { c.valid() }) && clean(&c.text))
-            && self.attachments.len() <= 4
-            && self
-                .attachments
-                .iter()
-                .all(super::attachments::Attachment::valid)
-            && self
-                .attachments
+                .screenshots()
                 .iter()
                 .map(|a| &a.attachment_id)
                 .collect::<std::collections::BTreeSet<_>>()
                 .len()
-                == self.attachments.len()
-            && checked_len() <= self.prompt_bound()
+                == self.screenshots().len()
+            && self.checked_len() <= self.prompt_bound()
+    }
+
+    /// The screenshots it names, at most 4, each once: its attachments, then
+    /// its mark's.
+    pub fn screenshots(&self) -> Vec<&super::attachments::Attachment> {
+        let marked = self.mark.as_ref().map(|m| &m.screenshot);
+        self.attachments.iter().chain(marked).collect()
     }
 
     /// The size its prompt is checked at (`framing::checked_len`): the
     /// exact size of its framed text, mark and context, with the longest
-    /// first and last lines any sender or message gets.
-    pub fn checked_len(&self, mark: Option<&super::mark::MarkTask>) -> usize {
-        super::framing::checked_len(&self.prompt, mark, &self.context)
+    /// first and last lines any sender gets.
+    pub fn checked_len(&self) -> usize {
+        super::framing::checked_len(&self.prompt, self.mark.as_ref(), &self.context)
     }
 
-    /// The bound on its rendered prompt: 32,768 bytes, 28,672 with
-    /// attachments (room for the screenshot lines added at dispatch).
+    /// The bound on its rendered prompt: 32,768 bytes, 28,672 with a
+    /// screenshot (room for the screenshot lines added at dispatch).
     pub fn prompt_bound(&self) -> usize {
-        if self.attachments.is_empty() {
+        if self.screenshots().is_empty() {
             super::wire::MAX_PROMPT_BYTES
         } else {
             super::wire::MAX_PROMPT_BYTES - super::framing::ATTACHMENT_RESERVE
@@ -481,14 +451,6 @@ pub enum Request {
         host: HostTarget,
         task_id: String,
     },
-    #[serde(rename = "work_complete")]
-    Complete {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        task_id: String,
-        result: ContextSnapshot,
-    },
     /// Interrupts the task's turn if it is the session's current turn
     /// (`host.delegated`, I.4.5). With `rollback` (`host.interrupt_rollback`
     /// too: [`interrupt_rollback_allowed`]), a task that started also gets
@@ -525,20 +487,6 @@ pub enum Request {
         host: HostTarget,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
-    },
-    #[serde(rename = "message_publish")]
-    Publish {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        message: super::messages::Message,
-    },
-    #[serde(rename = "message_query")]
-    MessageQuery {
-        v: u8,
-        id: String,
-        host: HostTarget,
-        message_id: String,
     },
 }
 
@@ -601,20 +549,6 @@ impl Resolution {
     }
 }
 
-/// The task id `work_query`, `reply_query`, `work_interrupt` and
-/// `work_resolve` name, and a `work` status carries (host-work-v1 §11.2): a
-/// UUID v4, or a UUID v5, the selector task id a host sender's `select`
-/// resolved to on the host (§11.5, "The selector task id"), so that the
-/// owner manages those tasks, and reads their replies, from a channel.
-/// Lowercase with hyphens, the version and RFC 9562's variant checked. It
-/// grants nothing: whose task a v5 id may name, and who may name it, is the
-/// host's (only the owner, and only a host sender's selector task: anything
-/// else is answered as a missing task). `work_cancel` and `work_complete`
-/// keep a UUID v4.
-pub fn is_owner_task_id(task_id: &str) -> bool {
-    is_uuid_v4(task_id) || is_uuid_v5(task_id)
-}
-
 impl Request {
     pub fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
         let value = crate::canonical::StrictValue::parse(bytes, MAX_REQUEST_BYTES)
@@ -641,12 +575,9 @@ impl Request {
             | Self::WorkQuery { id, .. }
             | Self::ReplyQuery { id, .. }
             | Self::Cancel { id, .. }
-            | Self::Complete { id, .. }
             | Self::WorkInterrupt { id, .. }
             | Self::WorkResolve { id, .. }
-            | Self::AlertList { id, .. }
-            | Self::Publish { id, .. }
-            | Self::MessageQuery { id, .. } => id,
+            | Self::AlertList { id, .. } => id,
         }
     }
 
@@ -666,12 +597,9 @@ impl Request {
             | Self::WorkQuery { host, .. }
             | Self::ReplyQuery { host, .. }
             | Self::Cancel { host, .. }
-            | Self::Complete { host, .. }
             | Self::WorkInterrupt { host, .. }
             | Self::WorkResolve { host, .. }
-            | Self::AlertList { host, .. }
-            | Self::Publish { host, .. }
-            | Self::MessageQuery { host, .. } => host,
+            | Self::AlertList { host, .. } => host,
         }
     }
 
@@ -749,8 +677,6 @@ impl Request {
             WORKSPACES_FEATURE
         } else if self.is_launch() {
             LAUNCH_FEATURE
-        } else if matches!(self, Self::Publish { .. } | Self::MessageQuery { .. }) {
-            super::messages::FEATURE
         } else if matches!(self, Self::ReplyQuery { .. }) {
             REPLY_FEATURE
         } else if matches!(self, Self::WorkInterrupt { .. } | Self::WorkResolve { .. }) {
@@ -845,34 +771,21 @@ impl Request {
                 }
                 Self::LaunchQuery { request_id, .. } => is_uuid_v4(request_id),
                 Self::Enqueue { task, host, .. } => task.valid(host),
-                // The owner's ops also name a host sender's selector task
-                // (§11.2, §11.5); the others a UUID v4 only.
-                Self::WorkQuery { task_id, .. } | Self::ReplyQuery { task_id, .. } => {
-                    is_owner_task_id(task_id)
-                }
+                Self::WorkQuery { task_id, .. }
+                | Self::ReplyQuery { task_id, .. }
+                | Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
                 // A rollback task's id is a fresh UUID v4, never the
                 // interrupted task's.
                 Self::WorkInterrupt {
                     task_id, rollback, ..
-                } => {
-                    is_owner_task_id(task_id)
-                        && rollback.as_ref().is_none_or(|r| r.valid_for(task_id))
-                }
-                Self::Cancel { task_id, .. } => is_uuid_v4(task_id),
+                } => is_uuid_v4(task_id) && rollback.as_ref().is_none_or(|r| r.valid_for(task_id)),
                 Self::WorkResolve {
                     task_id,
                     resolution,
                     ..
-                } => is_owner_task_id(task_id) && resolution.valid(),
-                Self::Complete {
-                    task_id, result, ..
-                } => is_uuid_v4(task_id) && result.valid(),
+                } => is_uuid_v4(task_id) && resolution.valid(),
                 Self::Profiles { .. } => true,
                 Self::AlertList { after, .. } => after.as_deref().is_none_or(is_uuid_v4),
-                Self::Publish { host, message, .. } => {
-                    message.valid() && message.recipients.iter().any(|r| &r.host == host)
-                }
-                Self::MessageQuery { message_id, .. } => is_uuid_v4(message_id),
             };
         if valid {
             Ok(request)
@@ -1042,12 +955,10 @@ pub struct WorkStatus {
     pub state: WorkState,
     pub detail: String,
     /// Exactly when `completed`: a `memory` or `vault` snapshot (the
-    /// sender's own, from `work_complete` or a resolution), or the `result`
-    /// snapshot naming the task's own reply ([`ContextSnapshot::naming_reply`]):
-    /// a task completed at its turn's end with its final answer
-    /// (`host.turn_results`, designs/task-results.md §1.2), or a host
-    /// sender's task completed with the reply its host got back
-    /// (host-work-v1 §11.5). It names the reply, never copies it:
+    /// sender's own, from a resolution), or the `result` snapshot naming the
+    /// task's own reply ([`ContextSnapshot::naming_reply`]): a task completed
+    /// at its turn's end with its final answer (`host.turn_results`,
+    /// designs/task-results.md §1.2). It names the reply, never copies it:
     /// `reply_query` reads the reply.
     pub result: Option<ContextSnapshot>,
     /// Who resolved the task and when, once `work_resolve` (or the host's
@@ -1062,15 +973,13 @@ pub struct WorkStatus {
 }
 
 impl WorkStatus {
-    /// Its task a UUID v4, or a host sender's selector task (its UUID v5,
-    /// which only the owner's ops name, [`is_owner_task_id`]): which task
-    /// a status is, the request it answers decides ([`Response::answers`]).
-    /// Its `result` a `memory` or `vault` snapshot, or the one naming this
+    /// Its task a UUID v4: which task a status is, the request it answers
+    /// decides ([`Response::answers`]). Its `result` a `memory` or `vault` snapshot, or the one naming this
     /// task's own reply ([`ContextSnapshot::names_reply_of`]; the reader
     /// change of designs/task-results.md §1.2, agreed with Astation, #120
     /// 7689758065), and only on a `completed` status.
     pub fn valid(&self) -> bool {
-        is_owner_task_id(&self.task_id)
+        is_uuid_v4(&self.task_id)
             && is_uuid_v4(&self.receipt_id)
             && self.detail.len() <= MAX_DETAIL_BYTES
             && self
@@ -1152,8 +1061,7 @@ impl ReplyState {
 /// A task's one `result_id`, the same for every reply to it, a corrected
 /// one included: `UUIDv5(NAMESPACE_OID, "result:" + task_id)`, the UTF-8
 /// bytes of `result:` and the task id as written (lowercase, with
-/// hyphens; a UUID v4, or a selector's UUID v5), with RFC 9562's
-/// `NAMESPACE_OID`, written lowercase with hyphens (host-work-v1 §11.5,
+/// hyphens), with RFC 9562's `NAMESPACE_OID`, written lowercase with hyphens (host-work-v1 §11.5,
 /// "`result_id`"). The host derives every reply's with it, and a client
 /// checks a reply against the task it asked about with it
 /// ([`Response::answers`]): the one definition.
@@ -1258,9 +1166,6 @@ pub enum ResultBody {
     Reply {
         reply: Option<ResultReply>,
     },
-    Message {
-        message: super::messages::MessageReceipt,
-    },
     /// The host's alerts, oldest first (`host.alerts`, I.4.6): at most
     /// [`alerts::MAX_PAGE`]; `more` when others follow (and then the page
     /// isn't empty, so its last alert is the next request's `after`).
@@ -1334,7 +1239,6 @@ impl Response {
             ResultBody::LaunchReport { report } => report.valid(),
             ResultBody::Work { work } => work.valid(),
             ResultBody::Reply { reply } => reply.as_ref().is_none_or(ResultReply::valid),
-            ResultBody::Message { message } => message.valid(),
             // Every alert is this host's own, in the host's order; a page
             // that goes on has a last alert to go on from.
             ResultBody::Alerts { alerts, more } => {
@@ -1371,12 +1275,6 @@ impl Response {
                     && base64::engine::general_purpose::STANDARD
                         .decode(data)
                         .is_ok_and(|b| upload.received >= offset + b.len() as u64)
-            }
-            (ResultBody::Message { message: receipt }, Request::Publish { message, host, .. }) => {
-                receipt.answers(message, host)
-            }
-            (ResultBody::Message { message }, Request::MessageQuery { message_id, .. }) => {
-                &message.message_id == message_id
             }
             (ResultBody::Profiles { .. }, Request::Profiles { .. }) => true,
             (
@@ -1433,12 +1331,6 @@ impl Response {
                 ResultBody::Work { work },
                 Request::WorkQuery { task_id, .. } | Request::Cancel { task_id, .. },
             ) => &work.task_id == task_id,
-            (
-                ResultBody::Work { work },
-                Request::Complete {
-                    task_id, result, ..
-                },
-            ) => &work.task_id == task_id && work.result.as_ref() == Some(result),
             // `work_interrupt`: the task's status as it is, `not running`
             // and unchanged included; with `rollback` too (the rollback
             // task's own status answers nothing: its client queries it).
@@ -1537,33 +1429,49 @@ mod tests {
                 );
             }
         }
-        // The owner's ops name a host sender's selector task (its UUID v5,
-        // §11.2, §11.5), read as strictly as a UUID v4; the other task ops
-        // keep a UUID v4.
+        // The task ops name a task by its id, a UUID v4 only.
         for (name, valid) in [
-            ("work_query_selector_task", true),
-            ("work_query_selector_task_upper_case", false),
+            ("work_query_task_id_version_5", false),
+            ("work_query_task_id_upper_case", false),
             ("work_query_task_id_version_3", false),
             ("work_query_task_id_variant", false),
-            ("reply_query_selector_task", true),
-            ("reply_query_selector_task_upper_case", false),
+            ("reply_query_task_id_version_5", false),
+            ("reply_query_task_id_upper_case", false),
             ("reply_query_task_id_version_3", false),
             ("reply_query_task_id_variant", false),
-            ("work_interrupt_selector_task", true),
-            ("work_interrupt_selector_task_upper_case", false),
+            ("work_interrupt_task_id_version_5", false),
+            ("work_interrupt_task_id_upper_case", false),
             ("work_interrupt_task_id_version_1", false),
             ("work_interrupt_task_id_variant", false),
-            ("work_resolve_selector_task", true),
-            ("work_resolve_selector_task_upper_case", false),
+            ("work_resolve_task_id_version_5", false),
+            ("work_resolve_task_id_upper_case", false),
             ("work_resolve_task_id_version_3", false),
             ("work_resolve_task_id_variant", false),
             ("work_cancel_task_id_must_be_uuid_v4", false),
-            ("work_complete_task_id_must_be_uuid_v4", false),
-            // Requests don't change with results at the turn's end
-            // (designs/task-results.md §1.2): a request's result is still a
-            // `memory` or `vault` snapshot, never the one naming a reply.
-            ("work_complete_result_naming_its_reply", false),
+            // A request's result is a `memory` or `vault` snapshot, never
+            // the one naming a reply (designs/task-results.md §1.2).
             ("work_resolve_done_naming_its_reply", false),
+        ] {
+            assert!(
+                cases
+                    .iter()
+                    .any(|c| c["name"] == name && c["valid"] == valid),
+                "{name}"
+            );
+        }
+        // A task's target (designs/messages-and-tasks.md §4.2): one session,
+        // or a project with an optional repo and session; and its mark.
+        for (name, valid) in [
+            ("enqueue_to_a_project", true),
+            ("enqueue_to_a_project_repo_and_session", true),
+            ("enqueue_to_a_session_and_a_project", false),
+            ("enqueue_to_neither", false),
+            ("enqueue_to_a_repo_without_its_project", false),
+            ("enqueue_with_a_blank_prompt", false),
+            ("enqueue_with_a_mark", true),
+            ("enqueue_with_a_mark_null", false),
+            ("enqueue_with_a_mark_and_three_more_screenshots", true),
+            ("enqueue_with_a_mark_and_four_more_screenshots", false),
         ] {
             assert!(
                 cases
@@ -1577,7 +1485,6 @@ mod tests {
         // `{task_id}`, a lowercase UUID v4 other than the interrupted task's.
         for (name, valid) in [
             ("work_interrupt_with_rollback", true),
-            ("work_interrupt_selector_task_with_rollback", true),
             ("work_interrupt_rollback_of_itself", false),
             ("work_interrupt_rollback_task_id_must_be_uuid_v4", false),
             ("work_interrupt_rollback_task_id_upper_case", false),
@@ -1603,21 +1510,6 @@ mod tests {
             ("work_resolve_failed_detail_not_blank", false),
             ("work_resolve_failed_detail_without_cf", false),
             ("work_resolve_failed_detail_kept_as_given", true),
-        ] {
-            assert!(
-                cases
-                    .iter()
-                    .any(|c| c["name"] == name && c["valid"] == valid),
-                "{name}"
-            );
-        }
-        // A channel Message never carries `select` (host-work-v1 §11.5): the
-        // decoder refuses it, alone or beside another recipient, as it does
-        // the other local-only fields.
-        for (name, valid) in [
-            ("message_select_is_local_only", false),
-            ("message_select_beside_a_host_is_refused_whole", false),
-            ("message_from_session_is_local_only", false),
         ] {
             assert!(
                 cases
@@ -1754,10 +1646,7 @@ mod tests {
             );
             if let Some(expected) = case["digest"].as_str() {
                 let request = Request::decode(raw.as_bytes()).unwrap();
-                let digest = match &request {
-                    Request::Publish { message, .. } => message.digest(),
-                    _ => request.launch_digest().expect("a digest fixture"),
-                };
+                let digest = request.launch_digest().expect("a digest fixture");
                 assert_eq!(digest, expected, "{}", case["name"]);
             }
         }
@@ -1822,13 +1711,12 @@ mod tests {
                 "{name}"
             );
         }
-        // A reply in each state it has (a host sender's selector task's,
-        // its `result_id` the selector's), and what a reply may not carry.
+        // A reply in each state it has, and what a reply may not carry.
         for (name, valid) in [
-            ("reply_selector_task_publishing", true),
-            ("reply_selector_task_submitted", true),
-            ("reply_selector_task_refused", true),
-            ("reply_selector_task_dropped", true),
+            ("reply_publishing", true),
+            ("reply_submitted", true),
+            ("reply_refused", true),
+            ("reply_dropped", true),
             ("reply_publishing_has_no_submitted_at", false),
             ("reply_publishing_keeps_no_context", false),
             ("reply_refused_keeps_no_context", false),
@@ -1843,22 +1731,20 @@ mod tests {
                 "{name}"
             );
         }
-        // A host sender's selector task's status (its UUID v5), as strict.
+        // A status's task id, a UUID v4 only.
         // And a `completed` status whose `result` names its task's own
         // reply, with the reply's digest or without one (designs/task-results.md
         // §1.2, agreed with Astation, #120 7689758065); any other `result`
         // snapshot refused, the naming one on another state too.
         for (name, valid) in [
-            ("work_status_selector_task", true),
-            ("work_resolved_selector_task_by_the_owner", true),
-            ("work_status_selector_task_upper_case", false),
+            ("work_status_task_id_version_5", false),
+            ("work_status_task_id_upper_case", false),
             ("work_status_task_id_version_3", false),
             ("work_status_task_id_variant", false),
             ("work_completed_naming_its_reply", true),
             ("work_completed_naming_its_reply_cut", true),
             ("work_completed_naming_no_reply", true),
             ("work_completed_naming_no_reply_unreadable", true),
-            ("work_completed_selector_task_naming_its_reply", true),
             ("work_completed_naming_another_tasks_reply", false),
             (
                 "work_completed_naming_another_tasks_reply_under_its_id",
@@ -2028,7 +1914,7 @@ mod tests {
         assert!(known.len() >= 2);
         for case in known {
             let task = case["task_id"].as_str().unwrap();
-            assert!(is_uuid_v4(task) || is_uuid_v5(task), "{}", case["name"]);
+            assert!(is_uuid_v4(task), "{}", case["name"]);
             assert_eq!(
                 result_id(task),
                 case["result_id"].as_str().unwrap(),
@@ -2041,18 +1927,14 @@ mod tests {
             ("reply_answers_its_task", true),
             ("reply_for_another_task_does_not_answer", false),
             ("null_reply_answers", true),
-            ("work_status_answers_its_selector_task", true),
+            ("work_status_answers_its_task", true),
             ("another_tasks_status_does_not_answer", false),
-            // The owner's `reply_query` of a selector task (§11.2): no reply
-            // yet, and a reply in each state with the selector's
-            // `result_id`; another task's reply, a reply to a `work_query`
-            // and a status to a `reply_query` answer nothing.
-            ("null_reply_answers_its_selector_task", true),
-            ("reply_publishing_answers_its_selector_task", true),
-            ("reply_submitted_answers_its_selector_task", true),
-            ("reply_refused_answers_its_selector_task", true),
-            ("reply_dropped_answers_its_selector_task", true),
-            ("another_tasks_reply_does_not_answer_a_selector_task", false),
+            // A reply in each state with its task's `result_id`; a reply to
+            // a `work_query` and a status to a `reply_query` answer nothing.
+            ("reply_publishing_answers_its_task", true),
+            ("reply_submitted_answers_its_task", true),
+            ("reply_refused_answers_its_task", true),
+            ("reply_dropped_answers_its_task", true),
             ("a_reply_does_not_answer_a_work_query", false),
             ("a_work_status_does_not_answer_a_reply_query", false),
             // Agent workspaces: a list asked for a root or a project lists
@@ -2095,19 +1977,9 @@ mod tests {
             ("a_failed_launch_with_its_detail_answers_its_query", true),
             ("another_launchs_failure_does_not_answer", false),
             // A status naming its task's own reply answers that task's
-            // `work_query`, the owner's of a selector task too; never a
-            // `work_complete`, whose answer carries the asked result
-            // (designs/task-results.md §1.2, §1.5).
+            // `work_query` (designs/task-results.md §1.2).
             ("a_status_naming_its_reply_answers_its_work_query", true),
             ("a_status_naming_no_reply_answers_its_work_query", true),
-            (
-                "a_selector_tasks_status_naming_its_reply_answers_the_owners_work_query",
-                true,
-            ),
-            (
-                "a_status_naming_its_reply_does_not_answer_a_work_complete",
-                false,
-            ),
             // A `work_interrupt` with `rollback` is answered by the
             // interrupted task's status, as without it (`not running`
             // included); the rollback task's own status answers nothing
@@ -2120,10 +1992,6 @@ mod tests {
             (
                 "the_rollback_tasks_status_does_not_answer_its_interrupt",
                 false,
-            ),
-            (
-                "a_selector_tasks_status_answers_the_owners_interrupt_with_rollback",
-                true,
             ),
         ] {
             assert!(
@@ -2354,7 +2222,7 @@ mod tests {
     }
 
     #[test]
-    fn result_correlation_distinguishes_task_and_message_identities() {
+    fn a_result_answers_only_its_own_request() {
         let request = Request::LaunchQuery {
             v: 1,
             id: super::super::new_id(),
@@ -2465,11 +2333,10 @@ mod tests {
             Request::decode(request.to_json().to_string().as_bytes()),
             Ok(request)
         );
-        // A task id: a UUID v4, or a selector's UUID v5 (the owner's,
-        // `the_owners_reply_query_reads_a_selector_tasks_reply`), no more.
+        // A task id: a UUID v4, no more.
         for (field, value) in [
-            ("task_id", json!("6ba7b810-9dad-31d1-80b4-00c04fd430c8")),
-            ("task_id", json!("6BA7B810-9DAD-51D1-80B4-00C04FD430C8")),
+            ("task_id", json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
+            ("task_id", json!("6BA7B810-9DAD-41D1-80B4-00C04FD430C8")),
             ("task_id", json!("not a uuid")),
             ("extra", json!(1)),
             ("result_id", json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
@@ -2672,17 +2539,12 @@ mod tests {
     }
 
     /// The derivation, `UUIDv5(NAMESPACE_OID, "result:" + task_id)`, with
-    /// host-work-v1 §11.5's known answers: a UUID v4 task and a selector's
-    /// UUID v5 task.
+    /// host-work-v1 §11.5's known answer.
     #[test]
     fn result_id_is_the_uuid_v5_of_the_task() {
         assert_eq!(
             result_id("22222222-2222-4222-8222-222222222222"),
             "005c9723-949b-57f6-bfb1-db9b896dcfed"
-        );
-        assert_eq!(
-            result_id("80160896-4fcd-5e6e-adac-98bac5497321"),
-            "996a448a-cf99-5e86-aa67-7f9a582a7eaa"
         );
         let task = super::super::new_id();
         assert!(is_uuid_v5(&result_id(&task)));
@@ -2747,35 +2609,39 @@ mod tests {
         assert!(!snapshot.valid());
     }
 
-    /// The runtime's own `local` sender makes deterministic UUIDv5 task ids;
-    /// every other rule is the remote one.
+    /// A task's bounds, and that its target names the host asked.
     #[test]
-    fn a_local_task_may_carry_a_derived_id_but_obeys_every_other_bound() {
-        let host = HostTarget {
-            account_id: "account".into(),
-            atem_device_id: "host".into(),
-            host_trust_gen: 1,
-        };
+    fn a_task_obeys_its_bounds() {
+        let host = reply_host();
         let task = |prompt: &str| WorkTask {
-            task_id: "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into(),
+            task_id: super::super::new_id(),
             workflow_id: super::super::new_id(),
-            target: Target {
-                account_id: "account".into(),
-                atem_device_id: "host".into(),
-                host_trust_gen: 1,
-                session_id: "ses-aaaaaaaaaaaa".into(),
-                process_gen: super::super::new_id(),
-            },
+            target: items::Target::new(
+                host.clone(),
+                items::Aim::Project {
+                    project_id: super::super::new_id(),
+                    repo: None,
+                    session: None,
+                },
+            )
+            .unwrap(),
             expires_at: 1,
             prompt: prompt.into(),
             context: vec![],
             attachments: vec![],
+            mark: None,
         };
-        let derived = task("work");
-        assert!(!derived.valid(&host), "a remote task id is a UUIDv4");
-        assert!(derived.valid_local(&host));
-        assert!(!task("bell \u{7}").valid_local(&host));
-        assert!(!task(&"x".repeat(33_000)).valid_local(&host));
+        assert!(task("work").valid(&host));
+        let mut derived = task("work");
+        derived.task_id = "6ba7b810-9dad-51d1-80b4-00c04fd430c8".into();
+        assert!(!derived.valid(&host), "a task id is a UUID v4");
+        let other = HostTarget {
+            host_trust_gen: 2,
+            ..host.clone()
+        };
+        assert!(!task("work").valid(&other), "another host's");
+        assert!(!task("bell \u{7}").valid(&host));
+        assert!(!task(&"x".repeat(33_000)).valid(&host));
         let mut context = task("work");
         let text = "y".repeat(40_000);
         context.context = vec![ContextSnapshot {
@@ -2786,7 +2652,7 @@ mod tests {
             text,
         }];
         assert!(
-            !context.valid_local(&host),
+            !context.valid(&host),
             "prompt and context share the 32 KiB bound"
         );
     }
@@ -2854,7 +2720,7 @@ mod tests {
         itself["rollback"]["task_id"] = json!(task_id);
         assert_eq!(Request::from_data(&itself), Err("invalid_request"));
         let mut v5 = data.clone();
-        v5["rollback"]["task_id"] = json!(SELECTOR_TASK);
+        v5["rollback"]["task_id"] = json!(result_id(TASK));
         assert_eq!(Request::from_data(&v5), Err("invalid_request"));
         // Answered by the interrupted task's status only.
         let answer = work_answer(&asked, work_status(task_id, WorkState::Submitted)).unwrap();
@@ -3077,204 +2943,6 @@ mod tests {
         assert!(!reply.answers(&interrupt));
     }
 
-    /// Host-work-v1 §11.2 (Astation's asks, #120 comments 7028723996 and
-    /// 7082465179): the owner's four ops name a host sender's selector task,
-    /// the UUID v5 its `select` resolved to on the host (§11.5), as well as
-    /// a UUID v4. Strict otherwise: lowercase with hyphens, version 4 or 5,
-    /// RFC 9562's variant. `work_cancel` and `work_complete` keep a UUID v4
-    /// only. A `work` result naming the v5 task answers the request that
-    /// named it, and no other task's.
-    #[test]
-    fn the_owners_ops_name_a_selector_task() {
-        const SELECTOR: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-        const V4: &str = "22222222-2222-4222-8222-222222222222";
-        let refused = [
-            "80160896-4FCD-5E6E-ADAC-98BAC5497321",
-            "80160896-4fcd-3e6e-adac-98bac5497321",
-            "80160896-4fcd-1e6e-adac-98bac5497321",
-            "80160896-4fcd-5e6e-cdac-98bac5497321",
-            "80160896-4fcd-5e6e-7dac-98bac5497321",
-            "801608964fcd5e6eadac98bac5497321",
-            "{80160896-4fcd-5e6e-adac-98bac5497321}",
-        ];
-        let data = |op: &str, task_id: &str| {
-            let mut data = json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": op, "task_id": task_id,
-            });
-            match op {
-                "work_resolve" => {
-                    data["resolution"] = json!({"kind":"failed","detail":"agent exited"})
-                }
-                "work_complete" => data["result"] = json!(done_snapshot()),
-                _ => {}
-            }
-            data
-        };
-        for op in [
-            "work_query",
-            "reply_query",
-            "work_interrupt",
-            "work_resolve",
-        ] {
-            for task_id in [SELECTOR, V4] {
-                let request = Request::from_data(&data(op, task_id))
-                    .unwrap_or_else(|e| panic!("{op} {task_id}: {e}"));
-                assert_eq!(
-                    Request::decode(request.to_json().to_string().as_bytes()),
-                    Ok(request.clone()),
-                    "{op} {task_id}"
-                );
-            }
-            for task_id in refused {
-                assert!(
-                    Request::from_data(&data(op, task_id)).is_err(),
-                    "{op} {task_id}"
-                );
-            }
-        }
-        for op in ["work_cancel", "work_complete"] {
-            assert!(Request::from_data(&data(op, V4)).is_ok(), "{op}");
-            assert!(Request::from_data(&data(op, SELECTOR)).is_err(), "{op}");
-        }
-        assert!(is_owner_task_id(SELECTOR) && is_owner_task_id(V4));
-        assert!(refused.iter().all(|id| !is_owner_task_id(id)));
-
-        // The task's status, its id the selector's, answers what named it.
-        let query = Request::from_data(&data("work_query", SELECTOR)).unwrap();
-        let interrupt = Request::from_data(&data("work_interrupt", SELECTOR)).unwrap();
-        let resolve = Request::from_data(&data("work_resolve", SELECTOR)).unwrap();
-        let status = work_status(SELECTOR, WorkState::OutcomeUnknown);
-        for request in [&query, &interrupt] {
-            let answer = work_answer(request, status.clone()).expect("read");
-            assert!(answer.answers(request));
-        }
-        let mut failed_status = work_status(SELECTOR, WorkState::Failed);
-        failed_status.detail = "agent exited".into();
-        failed_status.resolved = Some(Resolved {
-            by: "member:dev-mac".into(),
-            at: 1_793_620_800_000,
-        });
-        assert!(
-            work_answer(&resolve, failed_status)
-                .unwrap()
-                .answers(&resolve)
-        );
-        // Another task's status, the v4 one's included, answers nothing.
-        let v4_query = Request::from_data(&data("work_query", V4)).unwrap();
-        assert!(
-            !work_answer(&v4_query, status.clone())
-                .unwrap()
-                .answers(&v4_query)
-        );
-        assert!(
-            !work_answer(&query, work_status(V4, WorkState::Queued))
-                .unwrap()
-                .answers(&query)
-        );
-        // A status's task id is read as strictly as the request's.
-        for task_id in refused {
-            assert!(
-                work_answer(&query, work_status(task_id, WorkState::Queued)).is_err(),
-                "{task_id}"
-            );
-        }
-    }
-
-    /// Host-work-v1 §11.2 (Astation's ask, #120 comment 7082465179): the
-    /// owner's `reply_query` names a host sender's selector task (its UUID
-    /// v5), read as strictly as the other owner's ops, and its result is
-    /// correlated as any reply's: `null` (no reply yet) answers it, and a
-    /// reply only with the selector task's own `result_id`
-    /// (`UUIDv5(NAMESPACE_OID, "result:" + task_id)`), in every state a
-    /// reply has (`publishing`, `submitted`, `refused`, and `submitted` once
-    /// dropped). A reply naming another task's `result_id` answers nothing,
-    /// a reply never answers a `work_query`, and a `work` status never
-    /// answers a `reply_query`.
-    #[test]
-    fn the_owners_reply_query_reads_a_selector_tasks_reply() {
-        const SELECTOR: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
-        const V4: &str = "22222222-2222-4222-8222-222222222222";
-        let query = |task_id: &str| {
-            Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": "reply_query", "task_id": task_id,
-            }))
-        };
-        let request = query(SELECTOR).expect("the owner's reply_query of a selector task");
-        assert_eq!(
-            Request::decode(request.to_json().to_string().as_bytes()),
-            Ok(request.clone())
-        );
-        assert_eq!(request.feature(), REPLY_FEATURE);
-        for task_id in [
-            "80160896-4FCD-5E6E-ADAC-98BAC5497321",
-            "80160896-4fcd-3e6e-adac-98bac5497321",
-            "80160896-4fcd-1e6e-adac-98bac5497321",
-            "80160896-4fcd-5e6e-cdac-98bac5497321",
-            "80160896-4fcd-5e6e-7dac-98bac5497321",
-            "801608964fcd5e6eadac98bac5497321",
-            "{80160896-4fcd-5e6e-adac-98bac5497321}",
-        ] {
-            assert_eq!(query(task_id), Err("invalid_request"), "{task_id}");
-        }
-        // The selector task's one result_id, §11.5's known answer.
-        assert_eq!(result_id(SELECTOR), "996a448a-cf99-5e86-aa67-7f9a582a7eaa");
-        assert!(reply_answer(&request, None).answers(&request));
-        let submitted = reply_for(&request);
-        assert_eq!(submitted.result_id, result_id(SELECTOR));
-        let mut publishing = submitted.clone();
-        publishing.state = ReplyState::Publishing;
-        publishing.context.clear();
-        publishing.submitted_at = None;
-        let mut refused = publishing.clone();
-        refused.state = ReplyState::Refused;
-        let mut dropped = submitted.clone();
-        dropped.text.clear();
-        dropped.context.clear();
-        dropped.dropped = true;
-        for (state, reply) in [
-            ("submitted", &submitted),
-            ("publishing", &publishing),
-            ("refused", &refused),
-            ("dropped", &dropped),
-        ] {
-            assert!(
-                reply_answer(&request, Some(reply.clone())).answers(&request),
-                "{state}"
-            );
-            // Another task's result_id (the v4 task's) answers nothing.
-            let mut wrong = reply.clone();
-            wrong.result_id = result_id(V4);
-            assert!(
-                !reply_answer(&request, Some(wrong)).answers(&request),
-                "{state}: another task's"
-            );
-            // Nor does the selector task's reply answer the v4 task's query.
-            let v4 = query(V4).unwrap();
-            assert!(
-                !reply_answer(&v4, Some(reply.clone())).answers(&v4),
-                "{state}: the v4 task's query"
-            );
-        }
-        // A reply answers no `work_query` of the same task; a status no
-        // `reply_query`.
-        let Request::ReplyQuery { v, id, host, .. } = request.clone() else {
-            unreachable!()
-        };
-        let work_query = Request::WorkQuery {
-            v,
-            id,
-            host,
-            task_id: SELECTOR.into(),
-        };
-        assert!(!reply_answer(&request, Some(submitted.clone())).answers(&work_query));
-        assert!(!reply_answer(&request, None).answers(&work_query));
-        let status = work_answer(&request, work_status(SELECTOR, WorkState::Submitted)).unwrap();
-        assert!(status.answers(&work_query));
-        assert!(!status.answers(&request));
-    }
-
     /// `receipt_id` is the current attempt's id (I.6.4): two statuses of one
     /// task with other ids are both valid, and each answers the same query.
     #[test]
@@ -3325,8 +2993,8 @@ mod tests {
         local_kind["kind"] = json!("result");
         let mut extra_field = snapshot.clone();
         extra_field["extra"] = json!(1);
-        // As `work_complete`'s result: a NUL is refused, nothing else of the
-        // text is (a snapshot's text is the publisher's).
+        // A NUL is refused, nothing else of the text is (a snapshot's text
+        // is the publisher's).
         let mut nul = snapshot.clone();
         nul["text"] = json!("a\0b");
         nul["digest"] = json!(digest("a\0b".as_bytes()));
@@ -3412,8 +3080,7 @@ mod tests {
         for (name, resolution) in invalid {
             assert!(with(resolution).is_err(), "{name}");
         }
-        // The request's own fields: a resolution, a task id (a UUID v4, or
-        // a selector's UUID v5: `the_owners_ops_name_a_selector_task`), no
+        // The request's own fields: a resolution, a task id (a UUID v4), no
         // more.
         let mut missing = base.clone();
         missing.as_object_mut().unwrap().remove("resolution");
@@ -3422,8 +3089,8 @@ mod tests {
         no_task.as_object_mut().unwrap().remove("task_id");
         assert!(Request::from_data(&no_task).is_err());
         for task_id in [
-            "6ba7b810-9dad-31d1-80b4-00c04fd430c8",
-            "6BA7B810-9DAD-51D1-80B4-00C04FD430C8",
+            "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+            "6BA7B810-9DAD-41D1-80B4-00C04FD430C8",
             "not a uuid",
         ] {
             let mut bad = base.clone();
@@ -4256,7 +3923,6 @@ mod tests {
     // §1.2; agreed with Astation, #120 7689758065) ──
 
     const TASK: &str = "22222222-2222-4222-8222-222222222222";
-    const SELECTOR_TASK: &str = "80160896-4fcd-5e6e-adac-98bac5497321";
 
     fn work_query(task_id: &str) -> Request {
         Request::from_data(&json!({
@@ -4442,33 +4108,29 @@ mod tests {
 
     /// A `completed` status's `result` may be the snapshot naming the
     /// task's own reply, with the reply's digest or without one (completed
-    /// without an answer), for a task the request named: a UUID v4, or a
-    /// host sender's selector task (its UUID v5) the owner asks about. It
-    /// answers the `work_query` of its task. A `memory` or `vault` result
-    /// still reads.
+    /// without an answer). It answers the `work_query` of its task. A
+    /// `memory` or `vault` result still reads.
     #[test]
     fn a_completed_status_takes_the_snapshot_naming_its_own_reply() {
         let reply = digest(b"Done: /v2/orders is live");
-        for task in [TASK, SELECTOR_TASK] {
-            for named in [Some(reply.as_str()), None] {
-                let result = ContextSnapshot::naming_reply(task, named);
-                let status = completed(task, result.clone());
-                assert!(status.valid(), "{task} {named:?}");
-                let query = work_query(task);
-                let answer = work_answer(&query, status.clone()).unwrap();
-                assert!(answer.answers(&query), "{task} {named:?}");
-                // It reads as written, and goes on as written.
-                let ResultBody::Work { work } = &answer.result else {
-                    panic!("a work result")
-                };
-                assert_eq!(work.result.as_ref(), Some(&result));
-                assert_eq!(
-                    serde_json::to_value(work).unwrap()["result"]["kind"],
-                    "result"
-                );
-                // Another task's query isn't answered by it.
-                assert!(!answer.answers(&work_query(&super::super::new_id())));
-            }
+        for named in [Some(reply.as_str()), None] {
+            let result = ContextSnapshot::naming_reply(TASK, named);
+            let status = completed(TASK, result.clone());
+            assert!(status.valid(), "{named:?}");
+            let query = work_query(TASK);
+            let answer = work_answer(&query, status.clone()).unwrap();
+            assert!(answer.answers(&query), "{named:?}");
+            // It reads as written, and goes on as written.
+            let ResultBody::Work { work } = &answer.result else {
+                panic!("a work result")
+            };
+            assert_eq!(work.result.as_ref(), Some(&result));
+            assert_eq!(
+                serde_json::to_value(work).unwrap()["result"]["kind"],
+                "result"
+            );
+            // Another task's query isn't answered by it.
+            assert!(!answer.answers(&work_query(&super::super::new_id())));
         }
         assert_eq!(
             ContextSnapshot::naming_reply(TASK, Some(&reply)).text,
@@ -4599,30 +4261,15 @@ mod tests {
         assert!(!work_status(TASK, WorkState::Completed).valid());
     }
 
-    /// Requests don't change: `work_complete` and `work_resolve{done}`
-    /// still carry a `memory` or `vault` snapshot only, so a status naming
-    /// the task's reply never answers a `work_complete` (the host answers
-    /// one of a task completed at its turn's end `request_id_reused`).
+    /// `work_resolve{done}` carries a `memory` or `vault` snapshot only.
     #[test]
-    fn a_work_complete_is_answered_only_by_its_own_result() {
+    fn a_resolution_never_names_the_tasks_reply() {
         let naming = ContextSnapshot::naming_reply(TASK, Some(&digest(b"reply")));
-        let complete = |result: &ContextSnapshot| {
-            Request::from_data(&json!({
-                "v": 1, "id": super::super::new_id(), "host": reply_host(),
-                "op": "work_complete", "task_id": TASK, "result": result,
-            }))
-        };
-        assert!(complete(&naming).is_err());
         let resolve = Request::from_data(&json!({
             "v": 1, "id": super::super::new_id(), "host": reply_host(),
             "op": "work_resolve", "task_id": TASK,
             "resolution": {"kind": "done", "result": naming},
         }));
         assert!(resolve.is_err());
-        let request = complete(&done_snapshot()).unwrap();
-        let answer = work_answer(&request, completed(TASK, naming)).unwrap();
-        assert!(!answer.answers(&request));
-        let answer = work_answer(&request, completed(TASK, done_snapshot())).unwrap();
-        assert!(answer.answers(&request));
     }
 }

@@ -466,9 +466,8 @@ waits for the one under way to end (its report shows `opening`, nothing of
 the other sign-in), then runs its own. The login is killed once no launch
 waits on it.
 
-Only a launch with no channel behind it fails at once when it finds an
-`oauth` CLI signed out: a local launch, a launch on message through a local
-route, and a host sender's launch on message. It fails `sign_in_failed`,
+Only a launch with no channel behind it, a local one, fails at once when it
+finds an `oauth` CLI signed out. It fails `sign_in_failed`,
 `detail` "the agent's CLI is signed out: sign in on the host (`claude auth
 login` / `codex login`) and launch again"; no login starts that nobody could
 see. (`atem agent launch` takes no profile, so no mode applies to it.) Every

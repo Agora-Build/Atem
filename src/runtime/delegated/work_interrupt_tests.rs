@@ -646,7 +646,6 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         let r = rollback_record(&rig, &rb).expect("the rollback task stored");
         let of = stored_record(&rig, &task);
         assert_eq!(r.principal, PHONE);
-        assert_eq!(r.route, None);
         assert_eq!(r.task.target, of.task.target, "the same session");
         assert_eq!(r.task.workflow_id, of.task.workflow_id);
         assert!(r.task.context.is_empty() && r.task.attachments.is_empty());
@@ -858,8 +857,8 @@ fn a_rollback_of_a_task_whose_prompt_was_dropped_names_only_the_task() {
 }
 
 /// The task's sender holding `interrupt` (the bot, a service) rolls back
-/// its own task: its rollback task is the bot's, with no route. A sender without `interrupt` is
-/// `forbidden`, nothing written or stored.
+/// its own task: its rollback task is the bot's. A sender without
+/// `interrupt` is `forbidden`, nothing written or stored.
 #[test]
 fn a_services_rollback_task_is_its_own() {
     local_test(async |root| {
@@ -872,7 +871,7 @@ fn a_services_rollback_task_is_its_own() {
         let rb = rollback_id();
         status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)));
         let r = rollback_record(&rig, &rb).expect("stored");
-        assert_eq!((r.principal.as_str(), r.route), (BOT, None));
+        assert_eq!(r.principal, BOT);
         assert_eq!(r.delegated.principal, BOT);
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
@@ -1130,7 +1129,7 @@ fn the_owner_rolls_back_a_bots_task() {
             WorkState::Submitted
         );
         let r = rollback_record(&rig, &rb).expect("stored");
-        assert_eq!((r.principal, r.route), (s.mac.name(), None));
+        assert_eq!(r.principal, s.mac.name());
         assert_eq!(stored_record(&rig, &task).principal, BOT);
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;

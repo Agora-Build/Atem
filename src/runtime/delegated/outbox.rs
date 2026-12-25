@@ -295,8 +295,8 @@ pub fn prune(store: &Store, now_ms: u64) -> Result<usize> {
     )?)
 }
 
-/// A row as `atem message status` will read it: its state, code, puts and
-/// quota refusals in a row.
+/// A row's state, code, puts and quota refusals in a row (tests).
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowState {
     pub state: String,
@@ -305,6 +305,7 @@ pub struct RowState {
     pub quota: u32,
 }
 
+#[cfg(test)]
 pub fn row_state(db: &rusqlite::Connection, n: i64) -> Result<Option<RowState>> {
     Ok(db
         .query_row(
