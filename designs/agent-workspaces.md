@@ -133,8 +133,8 @@ with the folders, `[[repos]]` and the limits.
 **An integration** whose signed scope has `projects` (project ids,
 [projects.md](projects.md) §7) only ever uses or creates workspaces whose
 sessions belong to a listed project (§4), whatever else it is allowed. A
-host reads no repos document yet, so no session belongs to a project and
-such an integration uses and creates none.
+workspace several projects match is one it sees when any of them is listed;
+to launch there it names a listed one.
 
 ### Repositories and refs
 
@@ -553,8 +553,8 @@ Commands, arguments and environment values still never come over the wire.
   integration and a browser grant. The safety rules below still apply.
 - **A scoped integration** sees, uses and deletes only workspaces whose
   sessions belong to a project its signed `projects` scope lists
-  ([projects.md](projects.md) §4, §7): none, while a host reads no repos
-  document.
+  ([projects.md](projects.md) §4, §7), judged from the workspace's repo
+  key; one several projects match is in scope when any of them is listed.
 
 | Request | Answer |
 |---|---|
@@ -565,7 +565,9 @@ Commands, arguments and environment values still never come over the wire.
 Creating a workspace happens only through `host_launch`. Astation's flow is
 always to pick or make a workspace and then launch an agent in it.
 
-`host_launch` gains a required `workspace` field, in one of three forms:
+`host_launch` has an optional `project_id`, the project its session is to
+belong to ([projects.md](projects.md) §4), and a required `workspace` field,
+in one of three forms:
 
 - `{"id": "ws-…"}`: a recorded workspace.
 - `{"root": "…", "path": "…"}`: an existing directory.
@@ -628,8 +630,8 @@ The ordinary reply is unchanged (§8).
 - **The agent runs in the workspace's directory.** The session's project key is
   the workspace's, checked again at spawn. Which project the session
   belongs to, and so which services' `projects` scopes hold it, is
-  [projects.md](projects.md) §4's: none yet, since a host reads no repos
-  document.
+  [projects.md](projects.md) §4's: judged from that key again at each use,
+  and named by the launch when several match.
 - **A cloned repo's own agent configuration is not loaded** unless its
   `[[repos]]` entry says `agent_config = true` **(owner)**. The decision is
   made at the launch and checked again at the spawn, and applied as the

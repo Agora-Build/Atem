@@ -148,6 +148,17 @@ A project's repos are a document that only the account's devices can read.
   when it can't fetch or open the copy, the project has no repos on that
   host, `atem status` says so, and the host tries again. A host may keep a
   document it accepted: the digest fixes the plaintext.
+- **On a host** (`src/runtime/project_documents.rs`): the running cred agent
+  opens the copy (its `project_repos` request), so the account key never
+  leaves it. An accepted plaintext is kept in
+  `<config>/runtime/project-repos/<repos_hash>` (0600), checked against its
+  name when read, never fetched again, and removed once no live project of
+  this host names it. A missing one is tried again when the committed head
+  moves, when the cred agent is unlocked, and every 10 minutes. `atem
+  status`'s `Projects:` line lists the running runtime's projects:
+  `truck-genie (2 repos)`, `(no repos)` without a `repos_hash`, and `(no
+  repos: <why>)`, why being `locked`, `not fetched: <reason>` or `refused:
+  <code>`; `none` for a host in no project.
 - **Changing the account key.** Before a manager signs the `on` of a new
   account key (e2e-encryption.md, "K rotation v2 (#234)"), it seals every
   live project's document again under that key and `PUT`s it. The plaintext
