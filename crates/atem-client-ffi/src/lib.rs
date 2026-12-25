@@ -133,6 +133,7 @@ mod macros;
 pub mod account_key;
 pub mod connection;
 pub mod control;
+pub mod cred_requests;
 pub mod credentials;
 pub mod custody;
 pub mod encoding;

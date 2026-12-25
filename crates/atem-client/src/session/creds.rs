@@ -26,16 +26,23 @@
 //! only: the statement is the host's to check
 //! ([`crate::credentials::verify_host_lock_for_host`]).
 //!
+//! **The host's lock state** ([`CredState`], "Lock states") is no request's
+//! answer: a host puts it in every welcome to a native member and sends each
+//! attached one `cred_changed {id, cred}` ([`CredChanged`]) when it changes.
+//!
 //! Vectors: `designs/protocol/fixtures/credentials/cred-requests-v1.json`.
 use serde_json::{Map, Value, json};
 
 use super::keys::{exact, read_data, session, uuid};
 use super::unlock::UnlockPending;
 use crate::account_key::SignedStatement;
-use crate::canonical::MAX_SAFE_INTEGER;
-use crate::credentials::CredRequest;
+use crate::canonical::{MAX_SAFE_INTEGER, jcs};
+use crate::credentials::names::service_ok;
+use crate::credentials::{CredRequest, RefKind, Reference};
+use crate::membership::entry::id_ok;
+use crate::membership::projects::project_id_ok;
 use crate::session::r9::{SessionError, code};
-use crate::session::wire::is_uuid_v4;
+use crate::session::wire::{is_session_id, is_uuid_v4};
 
 /// The feature a host lists in its welcome when it serves these ops.
 pub const CREDS_FEATURE: &str = "host.creds";
@@ -442,5 +449,314 @@ impl CredsError {
             detail: Some(self.detail().to_owned()),
             ..SessionError::new(self.code())
         }
+    }
+}
+
+// ----------------------------------------------------------- the cred state
+
+/// The whole `cred` state is at most this many bytes of `jcs`: its one size
+/// bound.
+pub const MAX_STATE_BYTES: usize = 16 * 1024;
+
+/// `cred.state`: whether a host's keys are open, and for whom.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockState {
+    /// The keys are sealed: agents see the names and can use no credential.
+    Locked,
+    /// The keys are open: agents use what their scopes give them.
+    Unlocked,
+    /// Locked, except for these sessions: at least one, each once, sorted.
+    Session { sessions: Vec<String> },
+}
+
+impl LockState {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            LockState::Locked => "locked",
+            LockState::Unlocked => "unlocked",
+            LockState::Session { .. } => "session",
+        }
+    }
+}
+
+/// `cred.cause`: what began the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredCause {
+    /// The host started.
+    Start,
+    /// `atem cred lock` on the host.
+    Command,
+    /// A manager's lock statement.
+    Manager,
+    /// The last session it was open for ended.
+    SessionEnd,
+    /// The host was removed.
+    Removed,
+    /// A custodian's grant: the two open states', and only theirs.
+    Grant,
+}
+
+impl CredCause {
+    pub const ALL: [CredCause; 6] = [
+        CredCause::Start,
+        CredCause::Command,
+        CredCause::Manager,
+        CredCause::SessionEnd,
+        CredCause::Removed,
+        CredCause::Grant,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CredCause::Start => "start",
+            CredCause::Command => "command",
+            CredCause::Manager => "manager",
+            CredCause::SessionEnd => "session_end",
+            CredCause::Removed => "removed",
+            CredCause::Grant => "grant",
+        }
+    }
+
+    /// Exactly one of the six.
+    pub fn of_str(cause: &str) -> Option<CredCause> {
+        CredCause::ALL.into_iter().find(|c| c.as_str() == cause)
+    }
+}
+
+/// Where a default set on the host counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultScope {
+    /// The host's own.
+    Host,
+    /// One project on this host.
+    Project { project_id: String },
+    /// One session.
+    Session { session_id: String },
+}
+
+/// One default set on the host: what a service alone means there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostDefault {
+    pub service: String,
+    /// `ref`: a reference.
+    pub reference: String,
+    pub scope: DefaultScope,
+}
+
+impl HostDefault {
+    /// Its place among the state's defaults: by `service`, then by the
+    /// project or session id (the host's own first).
+    fn order(&self) -> (&str, &str) {
+        let id = match &self.scope {
+            DefaultScope::Host => "",
+            DefaultScope::Project { project_id } => project_id,
+            DefaultScope::Session { session_id } => session_id,
+        };
+        (&self.service, id)
+    }
+
+    fn ok(&self) -> bool {
+        service_ok(&self.service)
+            && Reference::parse(&self.reference).is_ok_and(|r| r.kind() != RefKind::Names)
+            && match &self.scope {
+                DefaultScope::Host => true,
+                DefaultScope::Project { project_id } => project_id_ok(project_id),
+                DefaultScope::Session { session_id } => is_session_id(session_id),
+            }
+    }
+
+    fn to_json(&self) -> Value {
+        let mut default = json!({"service": self.service, "ref": self.reference});
+        match &self.scope {
+            DefaultScope::Host => {}
+            DefaultScope::Project { project_id } => default["project_id"] = json!(project_id),
+            DefaultScope::Session { session_id } => default["session_id"] = json!(session_id),
+        }
+        default
+    }
+
+    fn from_json(value: &Value) -> Option<HostDefault> {
+        let o = value.as_object()?;
+        let text = |key: &str| o.get(key).and_then(Value::as_str).map(str::to_owned);
+        let (service, reference) = (text("service")?, text("ref")?);
+        let scope = match o.len() {
+            2 => DefaultScope::Host,
+            3 if o.contains_key("project_id") => DefaultScope::Project {
+                project_id: text("project_id")?,
+            },
+            3 => DefaultScope::Session {
+                session_id: text("session_id")?,
+            },
+            _ => return None,
+        };
+        Some(HostDefault {
+            service,
+            reference,
+            scope,
+        })
+    }
+}
+
+/// A host's `cred` state (designs/credentials.md "Lock states"), in every
+/// r9 welcome to a native member ([`super::r9::Welcome::cred`]) and, when it
+/// changes, in `cred_changed` ([`CredChanged`]).
+///
+/// `{"state","since","cause","by"?,"sessions"?,"lock","defaults"}`, strict:
+/// `cause` `grant` exactly for the two open states, `by` only with `manager`
+/// or `grant`, `sessions` exactly with `session`; the whole at most
+/// [`MAX_STATE_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredState {
+    pub state: LockState,
+    /// When the state began, in ms on the host's clock.
+    pub since: u64,
+    pub cause: CredCause,
+    /// The device id of the manager whose lock statement or grant caused
+    /// it.
+    pub by: Option<String>,
+    /// The counter of the newest lock statement the host applied, or 0; a
+    /// JSON integer, so at most 2^53−1.
+    pub lock: u64,
+    /// The defaults set on this host, sorted by `service`, then by the
+    /// project or session id, the host's own first; one for each.
+    pub defaults: Vec<HostDefault>,
+}
+
+impl CredState {
+    /// This state, checked by the reader's own rules. `Err` names the
+    /// member that breaks one.
+    pub fn new(state: CredState) -> Result<CredState, &'static str> {
+        if let LockState::Session { sessions } = &state.state {
+            let sorted = sessions.windows(2).all(|pair| pair[0] < pair[1]);
+            if sessions.is_empty() || !sorted || !sessions.iter().all(|id| is_session_id(id)) {
+                return Err("sessions");
+            }
+        }
+        if state.since > MAX_SAFE_INTEGER {
+            return Err("since");
+        }
+        if (state.cause == CredCause::Grant) == (state.state == LockState::Locked) {
+            return Err("cause");
+        }
+        if let Some(by) = &state.by
+            && !(matches!(state.cause, CredCause::Manager | CredCause::Grant) && id_ok(by))
+        {
+            return Err("by");
+        }
+        if state.lock > MAX_SAFE_INTEGER {
+            return Err("lock");
+        }
+        let ordered = state
+            .defaults
+            .windows(2)
+            .all(|pair| pair[0].order() < pair[1].order());
+        if !ordered || !state.defaults.iter().all(HostDefault::ok) {
+            return Err("defaults");
+        }
+        match jcs(&state.to_json()) {
+            Ok(text) if text.len() <= MAX_STATE_BYTES => Ok(state),
+            _ => Err("size"),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut state = json!({
+            "state": self.state.as_str(), "since": self.since, "cause": self.cause.as_str(),
+            "lock": self.lock,
+            "defaults": self.defaults.iter().map(HostDefault::to_json).collect::<Vec<_>>(),
+        });
+        if let Some(by) = &self.by {
+            state["by"] = json!(by);
+        }
+        if let LockState::Session { sessions } = &self.state {
+            state["sessions"] = json!(sessions);
+        }
+        state
+    }
+
+    /// Reads one, strictly: exactly the table's members, each by its rule.
+    /// `Err` names the member (`cred` for a missing or an unknown one).
+    pub fn from_json(value: &Value) -> Result<CredState, &'static str> {
+        const WHAT: &str = "cred";
+        let o = value.as_object().ok_or(WHAT)?;
+        const KEYS: [&str; 7] = [
+            "state", "since", "cause", "by", "sessions", "lock", "defaults",
+        ];
+        if o.keys().any(|k| !KEYS.contains(&k.as_str())) {
+            return Err(WHAT);
+        }
+        let number = |key: &'static str| o.get(key).and_then(Value::as_u64).ok_or(key);
+        let sessions = o.get("sessions");
+        let state = match (o.get("state").and_then(Value::as_str), sessions) {
+            (Some("locked"), None) => LockState::Locked,
+            (Some("unlocked"), None) => LockState::Unlocked,
+            (Some("session"), Some(ids)) => LockState::Session {
+                sessions: ids
+                    .as_array()
+                    .ok_or("sessions")?
+                    .iter()
+                    .map(|id| id.as_str().map(str::to_owned).ok_or("sessions"))
+                    .collect::<Result<_, _>>()?,
+            },
+            (Some("locked" | "unlocked" | "session"), _) => return Err("sessions"),
+            _ => return Err("state"),
+        };
+        CredState::new(CredState {
+            state,
+            since: number("since")?,
+            cause: o
+                .get("cause")
+                .and_then(Value::as_str)
+                .and_then(CredCause::of_str)
+                .ok_or("cause")?,
+            by: match o.get("by") {
+                None => None,
+                Some(by) => Some(by.as_str().ok_or("by")?.to_owned()),
+            },
+            lock: number("lock")?,
+            defaults: o
+                .get("defaults")
+                .and_then(Value::as_array)
+                .ok_or("defaults")?
+                .iter()
+                .map(HostDefault::from_json)
+                .collect::<Option<_>>()
+                .ok_or("defaults")?,
+        })
+    }
+}
+
+/// `cred_changed{id, cred}` (H→C): the host's state changed, to each
+/// attached native member. An event: it answers no request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredChanged {
+    pub id: String,
+    pub cred: CredState,
+}
+
+impl CredChanged {
+    /// The host's event (a fresh `id`).
+    pub fn new(cred: CredState) -> Result<CredChanged, &'static str> {
+        Ok(CredChanged {
+            id: crate::session::new_id(),
+            cred: CredState::new(cred)?,
+        })
+    }
+
+    /// The wire message.
+    pub fn to_json(&self) -> Value {
+        session(json!({
+            "v": 1, "op": "cred_changed", "id": self.id, "cred": self.cred.to_json(),
+        }))
+    }
+
+    /// Reads a `cred_changed`'s `data`: exactly its fields.
+    pub fn from_data(data: &Value) -> Result<CredChanged, &'static str> {
+        let o = data.as_object().ok_or("data")?;
+        exact(o, "cred_changed", &["id", "cred"]).ok_or("fields")?;
+        Ok(CredChanged {
+            id: uuid(o, "id")?,
+            cred: CredState::from_json(&o["cred"])?,
+        })
     }
 }

@@ -429,9 +429,10 @@ fn pending_list(value: &Value) -> Option<Vec<PendingRecovery>> {
 /// The r9 `welcome` (§R9.8): r8's fields with `revision: 9`, plus the
 /// principal, its kind, permissions and scope, the head after the carriage,
 /// `pending_recovery` (always present), `channel_id`, the host verifier's
-/// report `verifier` (optional; Atem's proposal, for Astation's agreement)
-/// and the host's `display_name` (optional; Atem's proposal, for
-/// Astation's agreement: designs/atem-identity.md).
+/// report `verifier` (optional; Atem's proposal, for Astation's agreement),
+/// the host's `display_name` (optional; Atem's proposal, for Astation's
+/// agreement: designs/atem-identity.md) and its lock state `cred` (optional:
+/// designs/credentials.md "Lock states").
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub id: String,
@@ -463,6 +464,10 @@ pub struct Welcome {
     /// never in its place (names aren't unique), in a bidi isolate
     /// (designs/atem-identity.md "Showing a name").
     pub display_name: Option<crate::identity::DisplayName>,
+    /// The host's lock state ([`crate::session::creds::CredState`], checked
+    /// by its rules): a host sends it to native members only, never `null`.
+    /// `cred_changed` replaces it.
+    pub cred: Option<crate::session::creds::CredState>,
 }
 
 impl Welcome {
@@ -499,6 +504,9 @@ impl Welcome {
         if let Some(name) = &self.display_name {
             data["display_name"] = json!(name.as_str());
         }
+        if let Some(cred) = &self.cred {
+            data["cred"] = cred.to_json();
+        }
         json!({"type": "session", "data": data})
     }
 
@@ -507,14 +515,16 @@ impl Welcome {
     }
 
     /// Reads a `welcome`'s `data` (unknown fields ignored, §1; every field
-    /// above required, `scope`, `verifier` and `display_name` optional,
-    /// `verifier` read strictly inside:
+    /// above required, `scope`, `verifier`, `display_name` and `cred`
+    /// optional, `verifier` read strictly inside:
     /// [`crate::membership::VerifierInventory::from_json`]; `display_name`
-    /// a string in its canonical form: [`crate::identity::DisplayName::read`]).
+    /// a string in its canonical form: [`crate::identity::DisplayName::read`];
+    /// `cred` strictly: [`crate::session::creds::CredState::from_json`]).
     /// The client's checks against its own state are [`crate::connect`]'s.
     pub fn from_data(data: &Value) -> Result<Welcome, &'static str> {
         use crate::membership::VerifierInventory;
         use crate::principal::{ClientKind, Permission, ScopeView};
+        use crate::session::creds::CredState;
         let o = data.as_object().ok_or("welcome")?;
         if o.get("op").and_then(Value::as_str) != Some("welcome") {
             return Err("op");
@@ -583,6 +593,10 @@ impl Welcome {
                         .and_then(crate::identity::DisplayName::read)
                         .ok_or("display_name")?,
                 ),
+            },
+            cred: match o.get("cred") {
+                None => None,
+                Some(v) => Some(CredState::from_json(v).map_err(|_| "cred")?),
             },
         })
     }
@@ -970,6 +984,8 @@ pub enum Incoming {
     CredAnswerResult(crate::session::creds::CredAnswerResult),
     /// A `host_lock_result` (H→C), the answer to `host_lock`.
     HostLockResult(crate::session::creds::HostLockResult),
+    /// A `cred_changed` (H→C): the host's lock state changed.
+    CredChanged(Box<crate::session::creds::CredChanged>),
     /// Any other message (r8's session ops, terminal-v1, chat-v1).
     Other,
 }
@@ -1034,6 +1050,9 @@ impl Incoming {
             "host_lock_result" => {
                 Incoming::HostLockResult(crate::session::creds::HostLockResult::from_data(data)?)
             }
+            "cred_changed" => Incoming::CredChanged(Box::new(
+                crate::session::creds::CredChanged::from_data(data)?,
+            )),
             _ => Incoming::Other,
         })
     }
@@ -1340,6 +1359,7 @@ mod tests {
                 channel_id: "ch-1".into(),
                 verifier: None,
                 display_name: None,
+                cred: None,
             }
         }
 
@@ -1520,6 +1540,34 @@ mod tests {
                 let mut data = welcome().to_json()["data"].clone();
                 data["display_name"] = name;
                 assert_eq!(read(&data).map(|_| ()), Err("display_name"), "{why}");
+            }
+        }
+
+        /// The welcome's optional `cred` (designs/credentials.md "Lock
+        /// states"): absent as before, written back as read; one that isn't
+        /// a `cred` state refuses the welcome.
+        #[test]
+        fn welcome_reads_an_optional_cred_and_refuses_a_malformed_one() {
+            let data = welcome().to_json()["data"].clone();
+            assert!(data.get("cred").is_none(), "nothing written without one");
+            let locked = json!({"state": "locked", "since": 1_793_264_007_000_u64,
+                "cause": "start", "lock": 0, "defaults": []});
+            let mut with = data.clone();
+            with["cred"] = locked.clone();
+            let w = read(&with).unwrap();
+            assert_eq!(w.cred.as_ref().unwrap().to_json(), locked);
+            assert_eq!(w.to_json()["data"], with, "written back as read");
+            let mut open = locked;
+            open["state"] = json!("unlocked");
+            for (why, cred) in [
+                ("null", json!(null)),
+                ("a word", json!("locked")),
+                ("a member it hasn't", json!({"state": "locked"})),
+                ("an open state no grant caused", open),
+            ] {
+                let mut data = data.clone();
+                data["cred"] = cred;
+                assert_eq!(read(&data).map(|_| ()), Err("cred"), "{why}");
             }
         }
     }

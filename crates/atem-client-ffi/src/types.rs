@@ -1424,6 +1424,10 @@ record! {
         /// Astation's agreement: designs/atem-identity.md "Showing a
         /// name").
         pub display_name: Option<String>,
+        /// The host's lock state (designs/credentials.md "Lock states"),
+        /// absent when the host sent none (a host sends it to native
+        /// members only). `ClientEvent::CredChanged` replaces it.
+        pub cred: Option<crate::cred_requests::CredState>,
         /// The whole welcome (canonical JSON).
         pub json: String,
     }
@@ -1546,6 +1550,8 @@ data_enum! {
         Seen { re: String },
         /// The effective host-sender state: disabled, paused, or enabled.
         HostSendersStatus { re: String, state: String },
+        /// The host's lock state changed: it replaces the welcome's `cred`.
+        CredChanged { cred: crate::cred_requests::CredState },
         /// A session error.
         Error { code: String, re: Option<String>, detail: Option<String>, json: String },
         /// The attachment is over (`unauthorized`/`account_frozen` without

@@ -2010,6 +2010,7 @@ impl R9Host {
             display_name: (authority.client_kind == ClientKind::Native)
                 .then(|| self.display_name.clone())
                 .flatten(),
+            cred: None,
         };
         let frame = match channel.seal(&welcome.to_bytes(), mono) {
             Ok(frame) => frame,

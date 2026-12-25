@@ -567,6 +567,9 @@ pub enum Event {
         re: String,
     },
     HostSendersStatus(crate::session::host_senders_status::Status),
+    /// The host's lock state changed (`cred_changed`): it replaces the
+    /// welcome's [`Welcome::cred`].
+    CredChanged(Box<crate::session::creds::CredState>),
     /// A session `error` (r9 fields included). With no `re` and code
     /// `unauthorized` or `account_frozen` it is a fence: the attachment is
     /// over and the channel closed (reconnect to learn more).
@@ -1915,6 +1918,9 @@ impl Attached {
             Incoming::HostLockResult(result) => {
                 let data = result.to_json()["data"].clone();
                 return self.creds_answer(&result.re, |asked| result.answers(asked), data);
+            }
+            Incoming::CredChanged(changed) => {
+                return Ok(vec![Event::CredChanged(Box::new(changed.cred))]);
             }
             Incoming::Error(error) => {
                 if let Some(re) = &error.re {

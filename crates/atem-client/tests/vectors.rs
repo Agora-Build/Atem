@@ -9929,6 +9929,7 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         channel_id: s(&load("r9-vectors-channel-handshake"), "channel_id").into(),
         verifier: None,
         display_name: None,
+        cred: None,
     };
     let with = |verifier: Option<VerifierInventory>| {
         let mut w = base.clone();

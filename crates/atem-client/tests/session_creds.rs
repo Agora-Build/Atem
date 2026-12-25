@@ -1,7 +1,8 @@
 //! The `host.creds` ops on an r9 channel (designs/credentials.md
 //! "Requests", "Unlock"; `atem_client::session::creds`), through the public
 //! API: the feature, who may send them, the four requests and their
-//! answers, what the builders refuse, what answers what, and the errors.
+//! answers, what the builders refuse, what answers what, and the errors;
+//! and the host's lock state ("Lock states").
 //! What the readers accept and refuse is in the vectors
 //! (`credentials/cred-requests-v1.json`, `tests/cred_requests.rs`); the ops
 //! over a channel are in `tests/client_e2e.rs` (`creds_ops`).
@@ -9,8 +10,9 @@ use atem_client::account_key::SignedStatement;
 use atem_client::credentials::{CredRequest, REQUEST_LIFETIME_MS};
 use atem_client::principal::Need;
 use atem_client::session::creds::{
-    CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsError,
-    CredsRequest, HostLockResult, MAX_REQUESTS, creds_allowed,
+    CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredCause, CredChanged,
+    CredRequestsResult, CredState, CredsError, CredsRequest, DefaultScope, HostDefault,
+    HostLockResult, LockState, MAX_REQUESTS, MAX_STATE_BYTES, creds_allowed,
 };
 use atem_client::session::r9::Incoming;
 use atem_client::session::unlock::UnlockError;
@@ -224,4 +226,192 @@ fn the_errors_are_unlock_gets() {
         assert_eq!(error.re.as_deref(), Some(RE));
         assert_eq!(error.detail.as_deref(), Some(creds.detail()));
     }
+}
+
+// ------------------------------------------------------------- the lock state
+
+const PROJECT: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+
+/// The contract's own example of a `cred` state.
+fn example() -> Value {
+    json!({"state": "locked", "since": 1_793_264_007_000u64, "cause": "manager",
+        "by": "dev-phone", "lock": 3,
+        "defaults": [{"service": "Agora", "ref": "Agora:Playground", "project_id": PROJECT}]})
+}
+
+fn default(service: &str, scope: DefaultScope) -> HostDefault {
+    HostDefault {
+        service: service.into(),
+        reference: format!("{service}:Playground"),
+        scope,
+    }
+}
+
+#[test]
+fn a_cred_state_is_written_and_read() {
+    let state = CredState::from_json(&example()).unwrap();
+    assert_eq!(state.state, LockState::Locked);
+    assert_eq!(state.cause, CredCause::Manager);
+    assert_eq!(state.by.as_deref(), Some("dev-phone"));
+    assert_eq!(
+        state.defaults,
+        vec![default(
+            "Agora",
+            DefaultScope::Project {
+                project_id: PROJECT.into()
+            }
+        )]
+    );
+    assert_eq!(state.to_json(), example());
+
+    let session = CredState {
+        state: LockState::Session {
+            sessions: vec!["ses-aaaaaaaaaaaa".into(), "ses-bbbbbbbbbbbb".into()],
+        },
+        since: 1,
+        cause: CredCause::Grant,
+        by: None,
+        lock: 0,
+        defaults: vec![
+            default("Agora", DefaultScope::Host),
+            default(
+                "Agora",
+                DefaultScope::Session {
+                    session_id: "ses-aaaaaaaaaaaa".into(),
+                },
+            ),
+            default("Fish", DefaultScope::Host),
+        ],
+    };
+    let changed = CredChanged::new(session.clone()).unwrap();
+    let message = changed.to_json();
+    assert_eq!(message["data"]["op"], "cred_changed");
+    assert_eq!(message["data"]["cred"], session.to_json());
+    assert_eq!(
+        Incoming::parse(&bytes(&message)),
+        Ok(Incoming::CredChanged(Box::new(changed)))
+    );
+    for cause in CredCause::ALL {
+        assert_eq!(CredCause::of_str(cause.as_str()), Some(cause));
+    }
+    assert_eq!(CredCause::of_str("restart"), None);
+}
+
+/// What the reader refuses, each by the member it names; `cred_changed`
+/// takes exactly its fields.
+#[test]
+fn a_cred_state_is_read_strictly() {
+    let session = |sessions: Value| {
+        json!({"state": "session", "since": 1, "cause": "grant", "sessions": sessions,
+            "lock": 0, "defaults": []})
+    };
+    let mut cases = vec![
+        ("null", json!(null), "cred"),
+        ("no session", session(json!([])), "sessions"),
+        (
+            "a session twice",
+            session(json!(["ses-aaaaaaaaaaaa", "ses-aaaaaaaaaaaa"])),
+            "sessions",
+        ),
+        (
+            "sessions out of order",
+            session(json!(["ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"])),
+            "sessions",
+        ),
+        ("no session id", session(json!(["ses-1"])), "sessions"),
+    ];
+    let mut edit = |why: &'static str, member: &'static str, change: fn(&mut Value)| {
+        let mut state = example();
+        change(&mut state);
+        cases.push((why, state, member));
+    };
+    edit("another member", "cred", |s| s["host"] = json!("host-a"));
+    edit("another state", "state", |s| s["state"] = json!("open"));
+    edit("sessions of a locked host", "sessions", |s| {
+        s["sessions"] = json!(["ses-aaaaaaaaaaaa"])
+    });
+    edit("no since", "since", |s| {
+        s.as_object_mut().unwrap().remove("since");
+    });
+    edit("a since past 2^53-1", "since", |s| {
+        s["since"] = json!(1u64 << 53)
+    });
+    edit("another cause", "cause", |s| s["cause"] = json!("restart"));
+    edit("a grant that left it locked", "cause", |s| {
+        s["cause"] = json!("grant")
+    });
+    edit("an open state no grant caused", "cause", |s| {
+        s["state"] = json!("unlocked")
+    });
+    edit("by with a start", "by", |s| s["cause"] = json!("start"));
+    edit("by null", "by", |s| s["by"] = json!(null));
+    edit("by no device id", "by", |s| s["by"] = json!("a phone"));
+    edit("no lock", "lock", |s| {
+        s.as_object_mut().unwrap().remove("lock");
+    });
+    edit("a lock past 2^53-1", "lock", |s| {
+        s["lock"] = json!(1u64 << 53)
+    });
+    edit("no defaults", "defaults", |s| {
+        s.as_object_mut().unwrap().remove("defaults");
+    });
+    edit("a default of both", "defaults", |s| {
+        s["defaults"][0]["session_id"] = json!("ses-aaaaaaaaaaaa")
+    });
+    edit("a default twice", "defaults", |s| {
+        let one = s["defaults"][0].clone();
+        s["defaults"].as_array_mut().unwrap().push(one);
+    });
+    edit("defaults out of order", "defaults", |s| {
+        s["defaults"].as_array_mut().unwrap().push(json!(
+            {"service": "Agora", "ref": "Agora:Playground"}))
+    });
+    edit("a default with no service", "defaults", |s| {
+        s["defaults"][0]["service"] = json!("a:service")
+    });
+    for (why, state, member) in cases {
+        assert_eq!(CredState::from_json(&state), Err(member), "{why}");
+    }
+
+    let changed = CredChanged::new(CredState::from_json(&example()).unwrap()).unwrap();
+    let data = changed.to_json()["data"].clone();
+    for (field, value, error) in [
+        ("re", json!(RE), "fields"),
+        ("id", json!("one"), "id"),
+        ("cred", json!({}), "state"),
+    ] {
+        let mut data = data.clone();
+        data[field] = value;
+        assert_eq!(CredChanged::from_data(&data), Err(error));
+    }
+}
+
+/// The whole state is at most 16 KiB of `jcs`: one that fits exactly, and
+/// one byte more.
+#[test]
+fn a_cred_state_has_one_size_bound() {
+    let mut state = CredState::from_json(&example()).unwrap();
+    state.defaults = (0..400)
+        .map(|i| HostDefault {
+            service: format!("service-{i:03}"),
+            reference: "FISH_AUDIO_DEMO_KEY".into(),
+            scope: DefaultScope::Host,
+        })
+        .collect();
+    let size = |s: &CredState| s.to_json().to_string().len();
+    while size(&state) > MAX_STATE_BYTES {
+        state.defaults.pop();
+    }
+    // Lengthen the last references to the bound, a byte at a time.
+    let last = state.defaults.len() - 1;
+    while size(&state) < MAX_STATE_BYTES {
+        let at = &mut state.defaults[last].reference;
+        assert!(at.len() < 120);
+        at.push('A');
+    }
+    assert!(CredState::new(state.clone()).is_ok());
+    assert!(CredState::from_json(&state.to_json()).is_ok());
+    state.defaults[last].reference.push('A');
+    assert_eq!(CredState::new(state.clone()), Err("size"));
+    assert_eq!(CredState::from_json(&state.to_json()), Err("size"));
 }

@@ -2560,8 +2560,8 @@ mod creds_ops {
     use atem_client::account_key::SignedStatement;
     use atem_client::credentials::{CredRequest, HostLock, REQUEST_LIFETIME_MS};
     use atem_client::session::creds::{
-        CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredRequestsResult,
-        CredsRequest, HostLockResult,
+        CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredCause, CredChanged,
+        CredRequestsResult, CredState, CredsRequest, HostLockResult, LockState,
     };
     use atem_client::session::unlock::UnlockPending;
     use support::host::{StandInCreds, StandInUnlock};
@@ -2744,6 +2744,77 @@ mod creds_ops {
             (read.re.as_str(), read.unlock_id.as_str()),
             (id.as_str(), OTHER)
         );
+    }
+
+    /// The host's lock state: in the welcome, then in a `cred_changed` that
+    /// comes before the answer the client waits for, which stays awaited. One
+    /// that isn't a `cred` state is a malformed host message.
+    #[test]
+    fn the_hosts_lock_state_is_welcomed_and_changes() {
+        const LATER: u64 = WALL + 1_000;
+        fn changed(d: &mut Value) {
+            let cred = CredState {
+                since: LATER,
+                cause: CredCause::Command,
+                ..locked()
+            };
+            *d = CredChanged::new(cred).unwrap().to_json()["data"].clone();
+        }
+        fn locked() -> CredState {
+            CredState {
+                state: LockState::Locked,
+                since: WALL,
+                cause: CredCause::Start,
+                by: None,
+                lock: 0,
+                defaults: vec![],
+            }
+        }
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        {
+            let mut core = world.core.lock().unwrap();
+            core.welcome_override = Some(|w| {
+                w.features.push(CREDS_FEATURE.into());
+                w.cred = Some(locked());
+            });
+            core.creds_answer_override = Some(changed);
+        }
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        assert_eq!(attached.welcome().cred, Some(locked()));
+        let state = |events: &[Event]| {
+            events.iter().find_map(|e| match e {
+                Event::CredChanged(cred) => Some(cred.clone()),
+                _ => None,
+            })
+        };
+        let (id, frame) = attached.send_cred_requests(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            state(e).is_some()
+        });
+        let cred = state(&events).unwrap();
+        assert_eq!((cred.since, cred.cause), (LATER, CredCause::Command));
+        // The request still waits for its answer.
+        let again = CredsRequest::Requests { id }.to_json();
+        assert_eq!(
+            attached.send(&again, now()).err(),
+            Some(ConnectError::Request("duplicate host.creds request id"))
+        );
+
+        world.core.lock().unwrap().creds_answer_override = Some(|d| {
+            changed(d);
+            d["cred"]["state"] = json!("unlocked");
+        });
+        let (_, frame) = attached.send_cred_requests(now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert!(matches!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed(_))
+        ));
     }
 
     /// Only a custodian at the host's head, as for `unlock_get`: a service

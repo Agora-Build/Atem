@@ -661,6 +661,7 @@ impl HostConn {
             channel_id: channel.channel_id().to_owned(),
             verifier: None,
             display_name: None,
+            cred: None,
         };
         let mut welcome = welcome;
         if let Some(rewrite) = core.welcome_override {

@@ -110,6 +110,7 @@ fn welcome_info(w: &Welcome) -> WelcomeInfo {
         scope_json: w.scope.as_ref().map(|s| canonical_lossy(&s.to_json())),
         verifier: w.verifier().map(Into::into),
         display_name: w.display_name.as_ref().map(|n| n.as_str().to_owned()),
+        cred: w.cred.as_ref().map(crate::cred_requests::state_info),
         json: canonical_lossy(&w.to_json()),
     }
 }
@@ -264,6 +265,9 @@ fn event_info(event: Event) -> ClientEvent {
         Event::HostSendersStatus(status) => ClientEvent::HostSendersStatus {
             re: status.re,
             state: status.state.as_str().into(),
+        },
+        Event::CredChanged(cred) => ClientEvent::CredChanged {
+            cred: crate::cred_requests::state_info(&cred),
         },
         Event::Error(e) => error_event(&e, false),
         Event::Fenced(e) => error_event(&e, true),
