@@ -56,6 +56,13 @@ fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
     path
 }
 
+/// A shell line that waits until `marker` exists. A fake agent that must
+/// outlive the test's attach ends with it: a session that ends with no
+/// frontend attached tells runtime.log, never a client.
+fn until_exists(marker: &Path) -> String {
+    format!("while [ ! -e '{}' ]; do sleep 0.05; done", marker.display())
+}
+
 /// Prints its name and `HOME` (the runtime's own environment must not leak
 /// in), then echoes its input.
 fn echo_agent(dir: &Path) -> PathBuf {
@@ -1796,10 +1803,14 @@ fn stop_answers_stopped_for_that_session() {
 fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
     local(async {
         let runtime = Runtime::new();
+        let go = runtime.dir.path().join("go");
         let agent = script(
             runtime.dir.path(),
             "talker",
-            "printf 'HELLO-LOG line one\\r\\nline two\\r\\n'\nsleep 0.3",
+            &format!(
+                "printf 'HELLO-LOG line one\\r\\nline two\\r\\n'\n{}",
+                until_exists(&go)
+            ),
         );
         let mut client = runtime.client().await;
         client
@@ -1816,6 +1827,7 @@ fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
             .await
             .unwrap();
         attached(&mut client).await;
+        std::fs::write(&go, "").unwrap();
         // The worker writes them at the exit; the frontend is told where.
         let notice = expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text } if text.contains("log saved to") => Some(text),
@@ -1862,7 +1874,8 @@ fn a_session_with_output_leaves_its_log_and_summary_when_it_ends() {
 fn a_session_without_output_writes_no_log() {
     local(async {
         let runtime = Runtime::new();
-        let agent = script(runtime.dir.path(), "silent", "sleep 0.3");
+        let go = runtime.dir.path().join("go");
+        let agent = script(runtime.dir.path(), "silent", &until_exists(&go));
         let mut client = runtime.client().await;
         client
             .send(&runtime.launch("codex", "one", &agent))
@@ -1877,6 +1890,8 @@ fn a_session_without_output_writes_no_log() {
             })
             .await
             .unwrap();
+        attached(&mut client).await;
+        std::fs::write(&go, "").unwrap();
         let notice = expect(&mut client, |m| match m {
             RuntimeMsg::Notice { text } if text.contains("session ended") => Some(text),
             _ => None,

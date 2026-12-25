@@ -1099,9 +1099,11 @@ async fn a_stalled_response_body_is_cut() {
 
 #[tokio::test]
 async fn an_unreachable_upstream_is_a_502() {
-    let closed = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    // A port nothing listens on, kept bound for the test's life: a listener
+    // bound and dropped frees its port for another test's upstream.
+    let closed = tokio::net::TcpSocket::new_v4().unwrap();
+    closed.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
     let base = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
     let keys = FakeKeys::new(base, api_key());
     let proxy = proxy_for(&keys, limits()).await;
     assert_error(post(&proxy, "/v1/messages").await, 502, "api_error").await;
