@@ -49,10 +49,19 @@
 //!
 //! Every other commit asks the owner's fresh confirmation.
 //!
+//! **A new index key** ([`Change::NewIndexKey`], when a host left the
+//! list) renames every scope and every name, so its commit is one for the
+//! whole account: every value and display name sealed again at its row's
+//! version, every row and manifest signed under the new hmacs, one
+//! directory at the new `index_kid`, and every key to grant again. A new
+//! `scope_hmac` never appeared before, so its manifest starts at the new
+//! directory's counter. Beside it the commit only deletes scopes and gives
+//! scopes new keys: it writes no credential.
+//!
 //! The grants a commit calls for ([`KeyToGrant`]: the index key with the
-//! account's first directory, an added scope's key, a scope's new key) are
-//! sealed one host at a time with [`grant_request`]; which hosts is
-//! [`super::holders`]'s.
+//! account's first directory, an added scope's key, a scope's new key,
+//! every key with a new index key) are sealed one host at a time with
+//! [`grant_request`]; which hosts is [`super::holders`]'s.
 use super::grant::{GrantFor, SealedGrant, seal_grant};
 use super::index::{IndexKeys, Scope};
 use super::list::NamesList;
@@ -118,11 +127,11 @@ pub struct StoredRow {
 
 /// A scope as the manager holds it now: its key (at its manifest's kid),
 /// its manifest as the verified directory pins it, and the stored rows the
-/// commit needs: every row of a scope that gets a new key; the row of the
-/// list of names (in `global`) for a commit that puts or deletes a row,
-/// deletes a scope or changes the list; a row whose sessions it changes;
-/// a connection's row it puts a new version of (without it the commit asks
-/// the fresh confirmation).
+/// commit needs: every row of a scope that gets a new key, and of every
+/// scope with a new index key; the row of the list of names (in `global`)
+/// for a commit that puts or deletes a row, deletes a scope or changes the
+/// list; a row whose sessions it changes; a connection's row it puts a new
+/// version of (without it the commit asks the fresh confirmation).
 #[derive(Debug, Clone)]
 pub struct ScopeState {
     pub scope: Scope,
@@ -139,11 +148,12 @@ pub struct CommitInput<'a> {
     /// This app's device-list `device_id`.
     pub signer: &'a str,
     /// The index key, at the directory's `index_kid` (the first
-    /// directory's, with none yet).
+    /// directory's, with none yet). A new one comes as a change.
     pub index: &'a CredKey,
     /// The verified current directory; none for an account with none yet.
     pub directory: Option<&'a VerifiedDirectory>,
-    /// The scopes the commit touches, each once.
+    /// The scopes the commit touches, each once: every scope the directory
+    /// holds, with a new index key.
     pub scopes: &'a [ScopeState],
 }
 
@@ -165,6 +175,12 @@ pub enum Change {
     /// A scope's new key, at a new kid: each row sealed again at its
     /// version.
     NewKey { scope: Scope, key: CredKey },
+    /// The account's new index key, at a new `index_kid`: every scope and
+    /// every name renamed under it, each row sealed again at its version.
+    /// Beside it only [`Change::DeleteScope`] and [`Change::NewKey`]; the
+    /// commit is given every scope the directory holds with every stored
+    /// row, a deleted one's too.
+    NewIndexKey { key: CredKey },
     /// The list of names, put or changed: the `atem.names` row of
     /// `global`.
     Names(NamesList),
@@ -276,11 +292,15 @@ pub struct Commit {
     pub deleted_rows: Vec<DeletedRow>,
     /// The touched scopes' next manifests, by `scope_hmac`.
     pub manifests: Vec<CredStatementRequest>,
-    /// The scopes deleted with their rows.
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
     pub deleted_scopes: Vec<Hash32>,
     pub directory: CredStatementRequest,
     /// The keys this commit made, each to grant to the hosts its scope
-    /// covers ([`grant_request`]).
+    /// covers ([`grant_request`]); with a new index key every key again, as
+    /// a scope grant names its `scope_hmac`.
     pub grants: Vec<KeyToGrant>,
 }
 
@@ -301,7 +321,10 @@ impl Commit {
 /// ([`signer_key`]'s classes); a state that isn't the directory's (a
 /// manifest that isn't its pin, a key at another kid, a stored row that
 /// isn't its manifest's entry: `mismatch`, or [`check_row`]'s refusal); a
-/// change that breaks a rule (`malformed`; `not_listed` for a row to
+/// new index key ([`Change::NewIndexKey`]) with another change beside it
+/// than it takes (`malformed`), then with no directory, at a kid used
+/// before, or without a scope or a stored row of the account (`mismatch`);
+/// a change that breaks a rule (`malformed`; `not_listed` for a row to
 /// delete that its manifest doesn't list); a counter out of its rule
 /// (`counter_refused`).
 pub fn build_commit(input: &CommitInput<'_>, changes: &[Change]) -> CredResult<Commit> {
@@ -417,6 +440,63 @@ fn not_listed() -> Refusal {
     Refusal::new(RefusalClass::NotListed, "the name isn't in its manifest")
 }
 
+/// The new index key of a commit that rotates it, once the commit is one
+/// for the whole account: beside it only scopes deleted and given new
+/// keys, a kid the directory doesn't show as used, and every scope the
+/// directory holds given with every stored row.
+fn new_index_key<'a>(
+    input: &CommitInput<'_>,
+    changes: &'a [Change],
+    work: &BTreeMap<[u8; 32], Work<'_>>,
+) -> CredResult<Option<&'a CredKey>> {
+    let Some(key) = changes.iter().find_map(|change| match change {
+        Change::NewIndexKey { key } => Some(key),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let others = changes
+        .iter()
+        .filter(|change| !matches!(change, Change::DeleteScope { .. } | Change::NewKey { .. }))
+        .count();
+    if others != 1 {
+        return Err(Refusal::malformed(
+            "beside a new index key a commit only deletes scopes and gives scopes new keys",
+        ));
+    }
+    let directory = input.directory.ok_or_else(|| {
+        Refusal::mismatch("a new index key replaces a directory's: the account has no directory")
+    })?;
+    if key.kid() == directory.index_kid || directory.entries.iter().any(|pin| pin.kid == key.kid())
+    {
+        return Err(Refusal::mismatch("the new index key's kid was used before"));
+    }
+    for pin in &directory.entries {
+        if !work.contains_key(&pin.scope_hmac.0) {
+            return Err(Refusal::mismatch(format!(
+                "a new index key renames every scope: the commit lacks {}",
+                pin.scope_hmac.to_hex()
+            )));
+        }
+    }
+    for (scope_hmac, scoped) in work {
+        let entries = scoped
+            .state
+            .iter()
+            .flat_map(|state| &state.manifest.entries);
+        for entry in entries {
+            if !scoped.rows.contains_key(&entry.name_hmac.0) {
+                return Err(Refusal::mismatch(format!(
+                    "a new index key renames every row: the commit lacks {} of the scope {}",
+                    entry.name_hmac.to_hex(),
+                    Hash32(*scope_hmac).to_hex()
+                )));
+            }
+        }
+    }
+    Ok(Some(key))
+}
+
 fn same_sessions(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|id| b.contains(id))
 }
@@ -505,6 +585,8 @@ fn build(
             return Err(Refusal::malformed("a scope's state is given once"));
         }
     }
+
+    let new_index = new_index_key(input, changes, &work)?;
 
     // The scopes added, deleted and given a new key.
     let once = || Refusal::malformed("a scope is added, deleted or given a new key once");
@@ -701,62 +783,95 @@ fn build(
     let current_counter = input.directory.map_or(0, |directory| directory.counter);
     let dir_counter = current_counter.saturating_add(1);
     check_counter(current_counter, dir_counter)?;
-    let mut pins: BTreeMap<[u8; 32], DirectoryPin> = input
+    // The scope_hmacs the new directory drops, and the pins that stay.
+    let (gone, mut pins): (BTreeMap<_, _>, BTreeMap<_, _>) = input
         .directory
         .iter()
         .flat_map(|directory| directory.entries.iter())
         .map(|pin| (pin.scope_hmac.0, pin.clone()))
-        .collect();
+        .partition(|(scope_hmac, _)| {
+            new_index.is_some() || work.get(scope_hmac).is_some_and(|scoped| scoped.deleted)
+        });
     let mut commit_rows = Vec::new();
     let mut deleted_rows = Vec::new();
     let mut manifests = Vec::new();
-    let mut deleted_scopes = Vec::new();
     let mut grants = Vec::new();
-    if input.directory.is_none() {
+    let index_kid = new_index.unwrap_or(input.index).kid();
+    if input.directory.is_none() || new_index.is_some() {
         grants.push(KeyToGrant {
             grant_type: GrantType::Index,
             scope: None,
             scope_hmac: None,
-            kid: input.index.kid().to_owned(),
+            kid: index_kid.to_owned(),
             dir_counter,
         });
     }
-    for (scope_hmac, scoped) in &work {
-        let scope_hmac = Hash32(*scope_hmac);
-        if scoped.deleted {
-            pins.remove(&scope_hmac.0);
-            deleted_scopes.push(scope_hmac);
-            continue;
-        }
-        if scoped.changes.is_empty() && scoped.key.is_none() {
-            continue;
-        }
+    // Each scope written, by its scope_hmac in this commit, with the
+    // committed one: another under a new index key.
+    let renamed = new_index.map(|key| IndexKeys::derive(key.key()));
+    let written: BTreeMap<[u8; 32], (Hash32, &Work<'_>)> = work
+        .iter()
+        .filter(|(_, scoped)| {
+            !scoped.deleted
+                && (renamed.is_some() || scoped.key.is_some() || !scoped.changes.is_empty())
+        })
+        .map(|(committed, scoped)| {
+            let scope_hmac = match &renamed {
+                Some(renamed) => renamed.scope_hmac(&scoped.scope).0,
+                None => *committed,
+            };
+            (scope_hmac, (Hash32(*committed), scoped))
+        })
+        .collect();
+    for (scope_hmac, (committed_scope, scoped)) in written {
+        let scope_hmac = Hash32(scope_hmac);
         let key = scoped
             .key
             .or(scoped.state.map(|state| &state.key))
             .ok_or_else(lacks_scope)?;
         let counter = match scoped.state {
-            Some(state) => {
+            Some(state) if renamed.is_none() => {
                 let counter = state.manifest.counter.saturating_add(1);
                 check_counter(state.manifest.counter, counter)?;
                 counter
             }
-            None => dir_counter,
+            // A scope_hmac that never appeared before.
+            _ => dir_counter,
         };
-        let mut entries: BTreeMap<[u8; 32], ManifestEntry> = scoped
+        let committed_entries: BTreeMap<[u8; 32], ManifestEntry> = scoped
             .state
             .iter()
             .flat_map(|state| state.manifest.entries.iter())
             .map(|entry| (entry.name_hmac.0, entry.clone()))
             .collect();
-        // A new key seals every row again; else only the rows changed.
-        let mut names: BTreeSet<[u8; 32]> = scoped.changes.keys().copied().collect();
-        if scoped.key.is_some() {
-            names.extend(entries.keys().copied());
+        // The rows the commit writes or deletes, by their name_hmac in it,
+        // each with its committed one. A new index key renames every row, a
+        // new key seals every row again; else only the rows changed.
+        let mut names: BTreeMap<[u8; 32], [u8; 32]> = BTreeMap::new();
+        if let Some(renamed) = &renamed {
+            for entry in committed_entries.values() {
+                let (reference, _) = scoped
+                    .open(account, &committed_scope, entry)?
+                    .ok_or_else(lacks_row)?;
+                if index.name_hmac(&committed_scope, reference.as_str())? != entry.name_hmac {
+                    return Err(Refusal::mismatch("a row's display name isn't its name"));
+                }
+                let name_hmac = renamed.name_hmac(&scope_hmac, reference.as_str())?;
+                names.insert(name_hmac.0, entry.name_hmac.0);
+            }
+        } else {
+            names.extend(scoped.changes.keys().map(|name| (*name, *name)));
+            if scoped.key.is_some() {
+                names.extend(committed_entries.keys().map(|name| (*name, *name)));
+            }
         }
-        for name_hmac in names {
-            let committed = entries.get(&name_hmac).cloned();
-            let (reference, content, version) = match scoped.changes.get(&name_hmac) {
+        let mut entries = match renamed {
+            Some(_) => BTreeMap::new(),
+            None => committed_entries.clone(),
+        };
+        for (name_hmac, committed_name) in names {
+            let committed = committed_entries.get(&committed_name);
+            let (reference, content, version) = match scoped.changes.get(&committed_name) {
                 Some(RowChange::Delete) => {
                     entries.remove(&name_hmac);
                     deleted_rows.push(DeletedRow {
@@ -766,7 +881,7 @@ fn build(
                     continue;
                 }
                 Some(RowChange::Put { reference, content }) => {
-                    let version = match &committed {
+                    let version = match committed {
                         Some(entry) => entry
                             .version
                             .checked_add(1)
@@ -776,9 +891,9 @@ fn build(
                     (reference.clone(), content.clone(), version)
                 }
                 None => {
-                    let entry = committed.as_ref().ok_or_else(lacks_row)?;
+                    let entry = committed.ok_or_else(lacks_row)?;
                     let (reference, content) = scoped
-                        .open(account, &scope_hmac, entry)?
+                        .open(account, &committed_scope, entry)?
                         .ok_or_else(|| {
                             Refusal::malformed(
                                 "a new key seals every row of its scope again: the commit lacks one",
@@ -854,7 +969,7 @@ fn build(
             },
         );
         manifests.push(request(StatementKind::Manifest, manifest.encode())?);
-        if scoped.key.is_some() {
+        if scoped.key.is_some() || renamed.is_some() {
             grants.push(KeyToGrant {
                 grant_type: GrantType::Scope,
                 scope: Some(scoped.scope.clone()),
@@ -868,7 +983,7 @@ fn build(
         account: account.to_owned(),
         signer: input.signer.to_owned(),
         counter: dir_counter,
-        index_kid: input.index.kid().to_owned(),
+        index_kid: index_kid.to_owned(),
         entries: pins.into_values().collect(),
     })?;
     Ok(Commit {
@@ -876,7 +991,7 @@ fn build(
         rows: commit_rows,
         deleted_rows,
         manifests,
-        deleted_scopes,
+        deleted_scopes: gone.into_keys().map(Hash32).collect(),
         directory: request(StatementKind::Directory, directory.encode())?,
         grants,
     })

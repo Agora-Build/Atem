@@ -142,7 +142,8 @@ pub fn keys_called_for(view: &ListView, scopes: &[Scope]) -> Vec<HostKeys> {
 /// holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyChanges {
-    /// A host left the list: the index key is rotated.
+    /// A host left the list: the index key is rotated
+    /// ([`super::commit::Change::NewIndexKey`]).
     pub index_key: bool,
     /// The scopes that get a new key, in order: a host that held the key
     /// no longer does.
@@ -161,6 +162,10 @@ pub struct KeyChanges {
 /// host paired anew: the same id, new device keys) is in both views, and
 /// what its `remove_host` calls for (its scope deleted, the index key and
 /// every key it held rotated) would be missed.
+///
+/// The answer is the entry's, not a record of what was done: asked again
+/// with the scopes the directory holds after a commit that only deleted
+/// the removed host's, it still names every rotation.
 pub fn change_calls_for(before: &ListView, after: &ListView, scopes: &[Scope]) -> KeyChanges {
     let held: BTreeSet<&Scope> = scopes.iter().collect();
     let deleted: BTreeSet<&Scope> = held
@@ -231,6 +236,36 @@ mod tests {
             Scope::repo(REPO).unwrap(),
             Scope::repo(OTHER).unwrap(),
         ]
+    }
+
+    /// A removal in two commits (the removed host's scope deleted with its
+    /// entries of the list of names, then the rotation), stopped between
+    /// them: asked again over the scopes that are left, the same entry
+    /// still calls for the rotation.
+    #[test]
+    fn a_removal_stopped_after_its_first_commit_still_calls_for_the_rotation() {
+        let before = view(
+            &["host-a", "host-b"],
+            &[project(P1, &["host-a", "host-b"], &[REPO])],
+        );
+        let after = view(&["host-a"], &[project(P1, &["host-a"], &[REPO])]);
+        let first = change_calls_for(&before, &after, &all_scopes());
+        let gone = Scope::host("host-b").unwrap();
+        assert_eq!(first.deleted, vec![gone.clone()]);
+        let left: Vec<Scope> = all_scopes().into_iter().filter(|s| *s != gone).collect();
+        assert_eq!(
+            change_calls_for(&before, &after, &left),
+            KeyChanges {
+                index_key: true,
+                new_keys: vec![
+                    Scope::Global,
+                    Scope::project(P1).unwrap(),
+                    Scope::repo(REPO).unwrap(),
+                ],
+                deleted: vec![],
+            }
+        );
+        assert_eq!(first.new_keys.len(), 3);
     }
 
     #[test]

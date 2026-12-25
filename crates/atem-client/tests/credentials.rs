@@ -40,13 +40,15 @@ use atem_client::credentials::statements::{
     Directory, DirectoryPin, Grant, GrantType, Manifest, ManifestEntry, Row, Statement,
     StatementKind,
 };
-use atem_client::credentials::value::{CredText, TextBinding, open_name, seal_name_with_nonce};
+use atem_client::credentials::value::{
+    CredText, TextBinding, open_name, seal_name, seal_name_with_nonce,
+};
 use atem_client::credentials::verify::{
     Context, Device, verify_grant, verify_grant_any_device, verify_statement,
 };
 use atem_client::credentials::{
-    CredResult, IndexKeys, RefusalClass, Scope, base_url, cred_statement_request, ct_hash,
-    grant_info, names, sign_cred_statement,
+    COUNTER_MAX, CredResult, IndexKeys, RefusalClass, Scope, base_url, cred_statement_request,
+    ct_hash, grant_info, names, sign_cred_statement,
 };
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
@@ -2515,6 +2517,586 @@ fn a_commits_keys_are_granted_to_current_hosts() {
                 assert_eq!(refusal.reason, s(&k["reason"]), "{k}");
             }
         }
+    }
+}
+
+// --------------------------------------------------- a new index key
+
+/// An account as its Station holds it, written by the core's own commits,
+/// each signed by `mgr-1` and read back as a manager reads it.
+#[derive(Clone)]
+struct Books {
+    index: CredKey,
+    directory: Option<VerifiedDirectory>,
+    /// Every scope, with every stored row.
+    scopes: Vec<ScopeState>,
+}
+
+impl Books {
+    fn build(&self, list: &Membership, changes: &[Change]) -> CredResult<Commit> {
+        build_commit(
+            &CommitInput {
+                list,
+                signer: "mgr-1",
+                index: &self.index,
+                directory: self.directory.as_ref(),
+                scopes: &self.scopes,
+            },
+            changes,
+        )
+    }
+
+    /// Commits `changes`: every pin, manifest and row passes a reader's
+    /// checks before it is kept.
+    fn commit(&mut self, list: &Membership, keys: &SoftwareKeys, changes: &[Change]) -> Commit {
+        let commit = self.build(list, changes).unwrap();
+        let sign = |request: &CredStatementRequest| Signed {
+            statement: request.bytes().to_vec(),
+            signature: sign_cred_statement(keys, &KeyId::new("mgr-1"), request).unwrap(),
+        };
+        let directory = check_directory(list, Floor::START, &sign(&commit.directory))
+            .1
+            .unwrap();
+        let mut scopes: Vec<(Scope, CredKey, Vec<StoredRow>)> = self
+            .scopes
+            .iter()
+            .map(|state| (state.scope.clone(), state.key.clone(), state.rows.clone()))
+            .collect();
+        for change in changes {
+            match change {
+                Change::AddScope { scope, key } => {
+                    scopes.push((scope.clone(), key.clone(), vec![]))
+                }
+                Change::DeleteScope { scope } => scopes.retain(|(held, ..)| held != scope),
+                Change::NewKey { scope, key } => {
+                    let state = scopes.iter_mut().find(|(held, ..)| held == scope).unwrap();
+                    state.1 = key.clone();
+                }
+                Change::NewIndexKey { key } => {
+                    self.index = key.clone();
+                    scopes.iter_mut().for_each(|state| state.2.clear());
+                }
+                _ => {}
+            }
+        }
+        let name_of = |row: &StoredRow| Row::parse(&row.row.statement).unwrap().name_hmac;
+        let hmacs = IndexKeys::derive(self.index.key());
+        self.scopes = scopes
+            .into_iter()
+            .map(|(scope, key, mut rows)| {
+                let scope_hmac = hmacs.scope_hmac(&scope);
+                for row in commit.rows.iter().filter(|row| row.scope == scope) {
+                    rows.retain(|held| name_of(held) != row.name_hmac);
+                    rows.push(StoredRow {
+                        row: sign(&row.request),
+                        value_c1: row.value_c1.clone(),
+                        name_c1: row.name_c1.clone(),
+                    });
+                }
+                let deleted = |row: &StoredRow| {
+                    commit.deleted_rows.contains(&DeletedRow {
+                        scope_hmac,
+                        name_hmac: name_of(row),
+                    })
+                };
+                rows.retain(|row| !deleted(row));
+                let written = commit.manifests.iter().find(|request| {
+                    matches!(request.statement(), Statement::Manifest(m) if m.scope_hmac == scope_hmac)
+                });
+                let manifest = match written {
+                    None => self.scopes.iter().find(|s| s.scope == scope).unwrap().manifest.clone(),
+                    Some(request) => {
+                        match check_manifest(list, &directory, &scope_hmac, &sign(request)).unwrap() {
+                            ManifestPin::Pinned(manifest) => manifest,
+                            ManifestPin::AbovePin(_) => panic!("a manifest above its pin"),
+                        }
+                    }
+                };
+                assert_eq!(rows.len(), manifest.entries.len());
+                for row in &rows {
+                    check_row(list, &manifest, &name_of(row), &row.row, &row.value_c1, &row.name_c1).unwrap();
+                }
+                ScopeState { scope, key, manifest, rows }
+            })
+            .collect();
+        assert_eq!(directory.entries.len(), self.scopes.len());
+        self.directory = Some(directory);
+        commit
+    }
+
+    fn counter(&self) -> u64 {
+        self.directory.as_ref().unwrap().counter
+    }
+
+    /// Every row opened: its scope, its reference, its version and content.
+    fn contents(&self, account: &str) -> Vec<(Scope, String, u64, Content)> {
+        let mut all = Vec::new();
+        for state in &self.scopes {
+            for row in &state.rows {
+                let statement = Row::parse(&row.row.statement).unwrap();
+                let binding = TextBinding {
+                    account: account.into(),
+                    scope_hmac: statement.scope_hmac,
+                    kid: statement.kid,
+                    name_hmac: statement.name_hmac,
+                    version: statement.version,
+                };
+                let key = state.key.key();
+                let reference = open_name(key, &binding, &row.name_c1).unwrap();
+                let content =
+                    open_value(key, &binding, &reference, &state.scope, &row.value_c1).unwrap();
+                let name = reference.as_str().to_owned();
+                all.push((state.scope.clone(), name, statement.version, content));
+            }
+        }
+        all.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        all
+    }
+}
+
+fn cred_key(kid: &str, byte: u8) -> CredKey {
+    CredKey::new(kid, &[byte; 32]).unwrap()
+}
+
+fn put_value(scope: &Scope, name: &str, value: &str) -> Change {
+    Change::Put {
+        scope: scope.clone(),
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value)).unwrap(),
+    }
+}
+
+/// A named value for one session of a host: a row the list doesn't name.
+fn put_for_session(scope: &Scope, name: &str, value: &str) -> Change {
+    Change::Put {
+        scope: scope.clone(),
+        reference: Reference::parse(name).unwrap(),
+        content: Content::value(Secret::copy_of(value))
+            .unwrap()
+            .with_sessions(vec!["ses-abcdefghij23".into()])
+            .unwrap(),
+    }
+}
+
+fn names_change(entries: &[(&str, &Scope)]) -> Change {
+    let entries = entries
+        .iter()
+        .map(|(name, scope)| {
+            let reference = Reference::parse(name).unwrap();
+            ListEntry::new(reference, None, "", vec![(*scope).clone()]).unwrap()
+        })
+        .collect();
+    Change::Names(NamesList::new(entries, vec![]).unwrap())
+}
+
+/// Five scopes: `global` (the list and a named value, at its second
+/// version), a project's and a repo's with one named value each, the host
+/// `dev-1`'s with one for a session, and the removed host `host-old`'s,
+/// with no row left.
+fn an_account(list: &Membership, keys: &SoftwareKeys) -> Books {
+    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let (host, old) = (
+        Scope::host("dev-1").unwrap(),
+        Scope::host("host-old").unwrap(),
+    );
+    let mut books = Books {
+        index: cred_key("1d2e3f40", 0x12),
+        directory: None,
+        scopes: vec![],
+    };
+    let add = |scope: &Scope, key: CredKey| Change::AddScope {
+        scope: scope.clone(),
+        key,
+    };
+    let global = Scope::Global;
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&global, cred_key("2a3b4c5d", 0x13)),
+            add(&project, cred_key("6f708192", 0x17)),
+            names_change(&[("SHARED", &global), ("PROJECT_KEY", &project)]),
+            put_value(&global, "SHARED", "shared-1"),
+            put_value(&project, "PROJECT_KEY", "project-1"),
+        ],
+    );
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&repo, cred_key("3c4d5e6f", 0x14)),
+            names_change(&[
+                ("SHARED", &global),
+                ("PROJECT_KEY", &project),
+                ("Repo_Key", &repo),
+            ]),
+            put_value(&repo, "Repo_Key", "repo-1"),
+            put_value(&global, "SHARED", "shared-2"),
+        ],
+    );
+    books.commit(
+        list,
+        keys,
+        &[
+            add(&host, cred_key("5e6f7081", 0x16)),
+            add(&old, cred_key("60718293", 0x19)),
+            put_for_session(&host, "FOR_ONE", "session-1"),
+            put_for_session(&old, "OLD", "old-1"),
+        ],
+    );
+    let ended = Change::RemoveSessions {
+        scope: old,
+        reference: Reference::parse("OLD").unwrap(),
+        sessions: vec!["ses-abcdefghij23".into()],
+    };
+    books.commit(list, keys, &[ended]);
+    books
+}
+
+#[test]
+fn a_new_index_key_renames_the_whole_account() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let account = list.account_id();
+    let before = an_account(&list, &keys);
+    let held = before.contents(account);
+    assert_eq!((before.scopes.len(), held.len()), (5, 5));
+    let old_index = IndexKeys::derive(before.index.key());
+
+    let new_index = cred_key("0a1b2c3d", 0x2a);
+    let rotation = Change::NewIndexKey {
+        key: new_index.clone(),
+    };
+    let mut after = before.clone();
+    let commit = after.commit(&list, &keys, std::slice::from_ref(&rotation));
+    assert_eq!(commit.confirmation, Confirmation::Fresh);
+    // The same credentials at the same versions, under other names.
+    assert_eq!(after.contents(account), held);
+    let directory = after.directory.as_ref().unwrap();
+    assert_eq!(directory.index_kid, "0a1b2c3d");
+    assert_eq!(directory.counter, before.counter() + 1);
+    let index = IndexKeys::derive(new_index.key());
+    let mut dropped = Vec::new();
+    for state in &after.scopes {
+        let (was, is) = (
+            old_index.scope_hmac(&state.scope),
+            index.scope_hmac(&state.scope),
+        );
+        assert_eq!(directory.pin(&was), None);
+        // A scope_hmac that never appeared before: its manifest starts at
+        // the directory's counter, at the scope's own kid.
+        let pin = directory.pin(&is).unwrap();
+        assert_eq!(pin.manifest_counter, directory.counter);
+        assert_eq!(pin.kid, state.key.kid());
+        for entry in &state.manifest.entries {
+            let same = before
+                .scopes
+                .iter()
+                .any(|old| old.manifest.entry(&entry.name_hmac).is_some());
+            assert!(!same, "a name_hmac under the old index key");
+        }
+        dropped.push(was);
+    }
+    // Every scope and row of the old directory goes, and no row is deleted
+    // by itself.
+    dropped.sort_by_key(|hmac| hmac.0);
+    assert_eq!(commit.deleted_scopes, dropped);
+    assert_eq!(commit.deleted_rows, vec![]);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (5, 5));
+    // Every key again: the index key, then each scope's at its kid under
+    // its new scope_hmac.
+    assert_eq!(commit.grants[0], KeyToGrant::index(directory));
+    let mut granted: Vec<KeyToGrant> = after
+        .scopes
+        .iter()
+        .map(|state| KeyToGrant::scope(directory, &new_index, &state.scope).unwrap())
+        .collect();
+    granted.sort_by_key(|grant| grant.scope_hmac.unwrap().0);
+    assert_eq!(commit.grants[1..], granted);
+
+    // With the changes of a removal: the removed host's scope deleted, and
+    // the scope it held under a new key, sealed once.
+    let mut removed = before.clone();
+    let new_global = cred_key("71829304", 0x2b);
+    let commit = removed.commit(
+        &list,
+        &keys,
+        &[
+            Change::DeleteScope {
+                scope: Scope::host("host-old").unwrap(),
+            },
+            Change::NewKey {
+                scope: Scope::Global,
+                key: new_global.clone(),
+            },
+            rotation,
+        ],
+    );
+    assert_eq!(removed.contents(account), held);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (5, 4));
+    assert_eq!(commit.deleted_scopes, dropped);
+    assert_eq!(commit.grants.len(), 5);
+    for row in commit.rows.iter().filter(|row| row.scope == Scope::Global) {
+        assert!(row.value_c1.starts_with("c1.71829304."), "{}", row.value_c1);
+    }
+
+    // The next commit builds on it as on any other.
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let commit = removed.commit(&list, &keys, &[put_value(&repo, "Repo_Key", "repo-2")]);
+    assert_eq!((commit.rows.len(), commit.manifests.len()), (1, 1));
+    assert_eq!(removed.counter(), before.counter() + 2);
+    let state = removed
+        .scopes
+        .iter()
+        .find(|state| state.scope == repo)
+        .unwrap();
+    assert_eq!(state.manifest.counter, before.counter() + 2);
+    assert!(
+        removed
+            .contents(account)
+            .iter()
+            .any(|(_, name, version, _)| name == "Repo_Key" && *version == 2)
+    );
+}
+
+/// `row` of `state` with the display name of `name`, signed again by
+/// `mgr-1`: its manifest's entry names the value's hash only, so a reader
+/// takes the row.
+fn renamed_row(
+    list: &Membership,
+    keys: &SoftwareKeys,
+    state: &ScopeState,
+    row: &StoredRow,
+    name: &str,
+) -> StoredRow {
+    let statement = Row::parse(&row.row.statement).unwrap();
+    let binding = TextBinding {
+        account: statement.account.clone(),
+        scope_hmac: statement.scope_hmac,
+        kid: statement.kid.clone(),
+        name_hmac: statement.name_hmac,
+        version: statement.version,
+    };
+    let reference = Reference::parse(name).unwrap();
+    let name_c1 = seal_name(state.key.key(), &binding, &reference).unwrap();
+    let statement = Row::new(Row {
+        name_ct_hash: ct_hash(&name_c1),
+        ..statement
+    })
+    .unwrap()
+    .encode();
+    let request = cred_statement_request(list, StatementKind::Row, &statement, "mgr-1").unwrap();
+    let signature = sign_cred_statement(keys, &KeyId::new("mgr-1"), &request).unwrap();
+    StoredRow {
+        row: Signed {
+            statement,
+            signature,
+        },
+        value_c1: row.value_c1.clone(),
+        name_c1,
+    }
+}
+
+/// Every adjacent pair of a new index key's refusals, and the refusals
+/// before and after them: a commit with both faults is refused for the
+/// first.
+#[test]
+fn a_new_index_keys_refusals_are_in_their_order() {
+    let v = vectors();
+    let list = device_list();
+    let keys = signer_keys(&v);
+    let account = an_account(&list, &keys);
+    let empty = Books {
+        index: account.index.clone(),
+        directory: None,
+        scopes: vec![],
+    };
+    let index_hmacs = IndexKeys::derive(account.index.key());
+    let rotate = |kid: &str| Change::NewIndexKey {
+        key: cred_key(kid, 0x2a),
+    };
+    let beside = put_value(&Scope::Global, "SHARED", "shared-3");
+    let edited = |edit: &dyn Fn(&mut Books)| {
+        let mut books = account.clone();
+        edit(&mut books);
+        books
+    };
+    let position = |scope: &Scope| {
+        account
+            .scopes
+            .iter()
+            .position(|s| s.scope == *scope)
+            .unwrap()
+    };
+    let (global, host) = (
+        position(&Scope::Global),
+        position(&Scope::host("dev-1").unwrap()),
+    );
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+
+    let state_twice = ("malformed", "a scope's state is given once".to_owned());
+    let another_change = (
+        "malformed",
+        "beside a new index key a commit only deletes scopes and gives scopes new keys".to_owned(),
+    );
+    let no_directory = (
+        "mismatch",
+        "a new index key replaces a directory's: the account has no directory".to_owned(),
+    );
+    let used_kid = (
+        "mismatch",
+        "the new index key's kid was used before".to_owned(),
+    );
+    let no_scope = (
+        "mismatch",
+        format!(
+            "a new index key renames every scope: the commit lacks {}",
+            index_hmacs.scope_hmac(&repo).to_hex()
+        ),
+    );
+    let lost = Row::parse(&account.scopes[host].rows[0].row.statement).unwrap();
+    let no_row = (
+        "mismatch",
+        format!(
+            "a new index key renames every row: the commit lacks {} of the scope {}",
+            lost.name_hmac.to_hex(),
+            lost.scope_hmac.to_hex()
+        ),
+    );
+    let used_scope_kid = (
+        "malformed",
+        "a scope key's kid is used once in the account".to_owned(),
+    );
+    let without_repo = |books: &mut Books| books.scopes.retain(|state| state.scope != repo);
+    let without_row = |books: &mut Books| books.scopes[host].rows.clear();
+    let new_key_at_a_used_kid = Change::NewKey {
+        scope: Scope::Global,
+        key: cred_key("3c4d5e6f", 0x2c),
+    };
+    for (what, books, changes, refusal) in [
+        // The state, then what may stand beside a new index key.
+        (
+            "a state twice, a row put beside",
+            edited(&|books| books.scopes.push(books.scopes[global].clone())),
+            vec![rotate("0a1b2c3d"), beside.clone()],
+            &state_twice,
+        ),
+        (
+            "a row put beside",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), beside.clone()],
+            &another_change,
+        ),
+        (
+            "a scope added beside, no directory",
+            empty.clone(),
+            vec![
+                rotate("0a1b2c3d"),
+                Change::AddScope {
+                    scope: Scope::Global,
+                    key: cred_key("2a3b4c5d", 0x13),
+                },
+            ],
+            &another_change,
+        ),
+        (
+            "two new index keys, one at a used kid",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), rotate("1d2e3f40")],
+            &another_change,
+        ),
+        // Then the directory, then the kid.
+        (
+            "no directory, the first index key's own kid",
+            empty,
+            vec![rotate("1d2e3f40")],
+            &no_directory,
+        ),
+        (
+            "the directory's index_kid, a scope missing",
+            edited(&without_repo),
+            vec![rotate("1d2e3f40")],
+            &used_kid,
+        ),
+        (
+            "a scope key's kid, a scope missing",
+            edited(&without_repo),
+            vec![rotate("3c4d5e6f")],
+            &used_kid,
+        ),
+        // Then every scope, then every row.
+        (
+            "a scope missing, and another's row",
+            edited(&|books| {
+                without_row(books);
+                without_repo(books);
+            }),
+            vec![rotate("0a1b2c3d")],
+            &no_scope,
+        ),
+        (
+            "a scope missing that the commit deletes",
+            edited(&without_repo),
+            vec![
+                rotate("0a1b2c3d"),
+                Change::DeleteScope {
+                    scope: repo.clone(),
+                },
+            ],
+            &no_scope,
+        ),
+        (
+            "a row missing, a scope's new key at a used kid",
+            edited(&without_row),
+            vec![rotate("0a1b2c3d"), new_key_at_a_used_kid.clone()],
+            &no_row,
+        ),
+        // Then the other changes' own rules.
+        (
+            "a scope's new key at a used kid",
+            account.clone(),
+            vec![rotate("0a1b2c3d"), new_key_at_a_used_kid],
+            &used_scope_kid,
+        ),
+    ] {
+        let refused = books.build(&list, &changes).expect_err(what);
+        assert_eq!(
+            (refused.code(), &refused.reason),
+            (refusal.0, &refusal.1),
+            "{what}"
+        );
+    }
+
+    // Then the directory's counter, then each row's name: a row whose
+    // display name is another's can't be renamed by it.
+    let misnamed = edited(&|books| {
+        let state = &books.scopes[host];
+        books.scopes[host].rows = vec![renamed_row(&list, &keys, state, &state.rows[0], "OTHER")];
+    });
+    let mut at_the_cap = misnamed.clone();
+    let last = Directory {
+        counter: COUNTER_MAX,
+        ..misnamed.directory.as_ref().unwrap().directory().clone()
+    }
+    .encode();
+    let request = cred_statement_request(&list, StatementKind::Directory, &last, "mgr-1").unwrap();
+    let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), &request).unwrap();
+    let last = Signed {
+        statement: last,
+        signature,
+    };
+    at_the_cap.directory = Some(check_directory(&list, Floor::START, &last).1.unwrap());
+    for (books, refusal) in [
+        (at_the_cap, ("counter_refused", "counter is above 2^62")),
+        (
+            misnamed,
+            ("mismatch", "a row's display name isn't its name"),
+        ),
+    ] {
+        let refused = books.build(&list, &[rotate("0a1b2c3d")]).unwrap_err();
+        assert_eq!((refused.code(), refused.reason.as_str()), refusal);
     }
 }
 
