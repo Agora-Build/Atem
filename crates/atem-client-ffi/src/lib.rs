@@ -66,9 +66,10 @@
 //!   "Unlock", "Lock by hand, and the off switch"): a manager's
 //!   `HostLockRequest` (the counter set, the confirmation the statement
 //!   asks decided by the core: purpose `HostLockRoutine`, no confirmation,
-//!   or `HostLock`, a fresh one) with its synchronous signer, the strict
-//!   reader, and the two verifiers (a Station's and a custodian's, and
-//!   the host's own);
+//!   or `HostLock`, a fresh one; the host's previous statement passed as
+//!   a Station gave it and checked by the core) with its synchronous
+//!   signer, the strict reader, and the three verifiers (a Station's, a
+//!   custodian's and the host's own);
 //! - [`custody`]: unlock custody (e2e-encryption.md "Unlock custody
 //!   (#234)"): the custody object for a custodian (the strict read, the
 //!   seal's `info`, `key_check`, a read in two phases around the app's own

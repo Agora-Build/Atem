@@ -53,7 +53,7 @@
 //!   (designs/credentials.md "Unlock", "Lock by hand, and the off
 //!   switch"), signed as a credential statement is: its strict reader and
 //!   writer, a manager's builder and signer with the confirmation the
-//!   statement asks, and its two verifiers (a Station's and a custodian's,
+//!   statement asks, and its three verifiers (a Station's, a custodian's
 //!   and the host's own). Vectors:
 //!   `designs/protocol/fixtures/credentials/host-lock-v1.json`.
 //!
@@ -89,7 +89,7 @@ pub use grant::{SealedGrant, grant_info};
 pub use holders::{HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for};
 pub use host_lock::{
     HostLock, HostLockRequest, host_lock_request, sign_host_lock, verify_host_lock,
-    verify_host_lock_for_host,
+    verify_host_lock_for_custodian, verify_host_lock_for_host,
 };
 pub use index::{IndexKeys, Scope};
 pub use list::NamesList;
@@ -122,8 +122,9 @@ pub const MAX_ENTRIES: usize = 1024;
 pub enum RefusalClass {
     /// The reader's device list is frozen (a fork, §R9.4): it verifies and
     /// signs nothing, as the core's verifiers that admit or authorize refuse
-    /// on a frozen list (a custody copy's reader judges at the committed
-    /// head instead, `custody::reader`). Exit 5, `cred_unavailable`
+    /// on a frozen list (a custody copy's reader, `custody::reader`, and a
+    /// host's own check of a host lock statement, [`host_lock`], judge at
+    /// the committed head instead). Exit 5, `cred_unavailable`
     /// ("Commands": a pinned list that is held, frozen or faulted fails
     /// closed).
     ListFrozen,
@@ -159,9 +160,9 @@ pub enum RefusalClass {
     /// A manager's builder only: the counter rules a writer keeps (a
     /// counter not above the highest verified, or more than 2^33 above it).
     /// For a host lock statement ([`host_lock`]), its verifiers' too: a
-    /// counter that isn't one above the held one, or not above the last
-    /// one the host applied; and its builder's, for a previous statement
-    /// at 2^62.
+    /// counter that isn't one above the one a Station holds, below the
+    /// highest a custodian has seen, or not above the last one the host
+    /// applied; and its builder's, for a previous statement at 2^62.
     CounterRefused,
     /// A manager's signer only: the provider declined (the owner
     /// cancelled) or failed.

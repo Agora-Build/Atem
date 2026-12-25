@@ -5393,12 +5393,14 @@ final class ConformanceTests: XCTestCase {
         // The host lock statement over designs/protocol/fixtures/credentials/
         // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the
         // off switch"), against the credentials vectors' device list: the
-        // statement read strictly, a manager's HostLockRequest (its counter,
-        // the confirmation the core says it asks and the purpose its
-        // signRequest() carries), the synchronous signer, and both
-        // verifiers, every refusal by class and reason. CryptoKit's
-        // signatures are randomized, so they are checked to verify (the RFC
-        // 6979 ones are the vectors').
+        // statement read strictly, a manager's HostLockRequest (the host's
+        // previous statement passed as a Station gave it, a CredSigned or
+        // nil; its counter, the confirmation the core says it asks and the
+        // purpose its signRequest() carries), the synchronous signer, and
+        // the three verifiers (a Station's, a custodian's, the host's own),
+        // every refusal by class and reason. CryptoKit's signatures are
+        // randomized, so they are checked to verify (the RFC 6979 ones are
+        // the vectors').
         let hl = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("host-lock-v1.json"))))
         let hlInputs = o(hl["inputs"])
         func hlFrozen() throws -> MembershipLog {
@@ -5438,10 +5440,14 @@ final class ConformanceTests: XCTestCase {
                 try hlRefused(c, name) { _ = try hostLockParse(statement: statement) }
                 try hlRefused(c, name) { _ = try verifyHostLock(log: log, statement: statement, signature: Data(count: 64), heldCounter: 0) }
                 try hlRefused(c, name) {
-                    _ = try verifyHostLockForHost(log: log, statement: statement, signature: Data(count: 64), hostId: "dev-1", appliedCounter: 0)
+                    _ = try verifyHostLockForCustodian(log: log, statement: statement, signature: Data(count: 64), highestSeen: 0)
                 }
                 try hlRefused(c, name) {
-                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, auto: true, time: 1, previous: statement,
+                    _ = try verifyHostLockForHost(log: log, statement: statement, signature: Data(count: 64), hostId: "dev-1", appliedCounter: 0)
+                }
+                let previous = CredSigned(statement: statement, signature: Data(count: 64))
+                try hlRefused(c, name) {
+                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, auto: true, time: 1, previous: previous,
                         keyId: "mgr-1")
                 }
             }
@@ -5450,7 +5456,7 @@ final class ConformanceTests: XCTestCase {
             let log = try credLog()
             let frozen = try hlFrozen()
             let requests = a(hl["requests"]).map(o)
-            try eq(requests.count, 50)
+            try eq(requests.count, 89)
             #if canImport(CryptoKit)
             // The vectors' signers as the app's provider.
             let managers = CryptoKitKeys()
@@ -5462,6 +5468,10 @@ final class ConformanceTests: XCTestCase {
             var routine = 0
             var fresh = 0
             var refused = 0
+            // After a previous statement that can't be checked (its signer
+            // isn't a current manager): how many asked the fresh
+            // confirmation, how many none.
+            var unchecked = [0, 0]
             for c in requests {
                 let name = s(c["name"])
                 let list = hlFlag(c["frozen"]) ? frozen : log
@@ -5470,7 +5480,8 @@ final class ConformanceTests: XCTestCase {
                 let locked = hlFlag(c["locked"])
                 let auto = hlFlag(c["auto"])
                 let time = try hlNumber(c["time"])
-                let previous: Data? = (c["previous"] as? String).map { unhex($0) }
+                // The previous statement, passed through as a Station gave it.
+                let previous: CredSigned? = (c["previous"] as? [String: Any]).map { credSigned($0) }
                 func build() throws -> HostLockRequest {
                     try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, auto: auto, time: time, previous: previous,
                         keyId: signer)
@@ -5507,6 +5518,34 @@ final class ConformanceTests: XCTestCase {
                 try eq(hex(try request.finish(signature: signature)), s(e["signature"]), name)
                 try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: signature, heldCounter: lock.counter - 1), lock,
                     name)
+                // A custodian that saw the previous statement takes it, and
+                // again once seen.
+                for seen in [lock.counter - 1, lock.counter] {
+                    try eq(try verifyHostLockForCustodian(log: list, statement: request.statementBytes(), signature: signature, highestSeen: seen),
+                        lock, name)
+                }
+                if let before = previous {
+                    let beforeCounter = try hostLockParse(statement: before.statement).counter
+                    try eq(lock.counter, beforeCounter + 1, name)
+                    // One a custodian can't check leaves only `locked` set
+                    // with `auto` clear routine.
+                    var cantBeChecked: String? = nil
+                    do {
+                        _ = try verifyHostLockForCustodian(log: list, statement: before.statement, signature: before.signature,
+                            highestSeen: beforeCounter)
+                    } catch let err as AtemError {
+                        guard case let .Credential(code, _) = err else { throw err }
+                        cantBeChecked = code
+                    }
+                    if let code = cantBeChecked {
+                        try eq(code, "signer_not_manager", name)
+                        try eq(!isFresh, locked && !auto, name)
+                        unchecked[isFresh ? 0 : 1] += 1
+                    }
+                } else {
+                    try eq(lock.counter, 1, name)
+                    try eq(isFresh, false, name)
+                }
                 #if canImport(CryptoKit)
                 // Signed at once: the provider is asked exactly that request.
                 let asked = managers.requests.count
@@ -5519,7 +5558,8 @@ final class ConformanceTests: XCTestCase {
                     name)
                 #endif
             }
-            try eq([routine, fresh, refused], [18, 10, 22])
+            try eq([routine, fresh, refused], [25, 23, 41])
+            try eq(unchecked, [14, 7])
             // finish takes only the signer's signature over the held statement.
             let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
                 keyId: "mgr-1")
@@ -5532,7 +5572,7 @@ final class ConformanceTests: XCTestCase {
             try eq(try credRefusal { _ = try signHostLock(provider: managers, request: other) }.0, "bad_signature")
             #endif
         }
-        check("host lock: a Station and a custodian verify, each refusal by its class and reason") {
+        check("host lock: a Station verifies, each refusal by its class and reason") {
             let log = try credLog()
             let frozen = try hlFrozen()
             let cases = a(hl["verify"]).map(o)
@@ -5556,29 +5596,66 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(accepted, 8)
         }
-        check("host lock: the host verifies its own, a past manager's only when it takes access away") {
+        check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_custodian"]).map(o)
+            try eq(cases.count, 42)
+            var accepted = 0
+            var again = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let seen = try hlNumber(c["highest_seen"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForCustodian(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement,
+                        signature: unhex(s(c["signature"])), highestSeen: seen)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    let lock = try verify()
+                    try eq(lock, try hostLockParse(statement: statement), name)
+                    try eq(lock.counter >= seen, true, name)
+                    if lock.counter == seen { again += 1 }
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            // Two of them the statement the custodian saw already, read again.
+            try eq([accepted, again], [11, 2])
+        }
+        check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
             let log = try credLog()
             let frozen = try hlFrozen()
             let cases = a(hl["verify_for_host"]).map(o)
-            try eq(cases.count, 41)
+            try eq(cases.count, 48)
             var accepted = 0
+            // On a frozen list: accepted, and refused by another code than
+            // list_frozen.
+            var onFrozen = [0, 0]
             for c in cases {
                 let name = s(c["name"])
                 let statement = unhex(s(c["statement"]))
                 let applied = try hlNumber(c["applied_counter"])
+                let isFrozen = hlFlag(c["frozen"])
                 func verify() throws -> HostLock {
-                    try verifyHostLockForHost(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                    try verifyHostLockForHost(log: isFrozen ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
                         hostId: s(c["host_id"]), appliedCounter: applied)
                 }
                 let e = o(c["expect"])
                 if hlFlag(e["accepted"]) {
                     try eq(try verify(), try hostLockParse(statement: statement), name)
                     accepted += 1
+                    if isFrozen { onFrozen[0] += 1 }
                 } else {
                     try hlRefused(e, name) { _ = try verify() }
+                    try eq(s(e["class"]) != "list_frozen", true, name)
+                    if isFrozen { onFrozen[1] += 1 }
                 }
             }
-            try eq(accepted, 10)
+            try eq(accepted, 13)
+            try eq(onFrozen, [3, 8])
         }
 
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
@@ -6380,7 +6457,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 230)
+        XCTAssertEqual(passed, 231)
     }
 }
 

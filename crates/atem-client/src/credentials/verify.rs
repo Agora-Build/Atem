@@ -61,6 +61,13 @@ pub fn signer_key(list: &Membership, signer: &str) -> CredResult<PublicKey> {
             "the device list is frozen (a fork): it verifies nothing",
         ));
     }
+    signer_key_at_head(list, signer)
+}
+
+/// [`signer_key`] at the list's committed head whatever the list's state:
+/// no `list_frozen`. For the one reader that judges on a frozen list too,
+/// the host's own check of a host lock statement.
+pub(super) fn signer_key_at_head(list: &Membership, signer: &str) -> CredResult<PublicKey> {
     let not_manager = || {
         Refusal::new(
             RefusalClass::SignerNotManager,

@@ -3887,9 +3887,11 @@ check("credentials: who holds which key, and what a list's change calls for", ()
 // designs/protocol/fixtures/credentials/host-lock-v1.json (designs/
 // credentials.md, "Lock by hand, and the off switch"), over the credentials
 // vectors' device list: the statement read strictly, a manager's
-// HostLockRequest (its counter, the confirmation the core says it asks and
-// the purpose its signRequest() carries), the signer, and both verifiers,
-// every refusal by class and reason: the same checks as Kotlin and Swift.
+// HostLockRequest (the host's previous statement passed as a Station gave
+// it, {statement, signature} or null; its counter, the confirmation the core
+// says it asks and the purpose its signRequest() carries), the signer, and
+// the three verifiers (a Station's, a custodian's, the host's own), every
+// refusal by class and reason: the same checks as Kotlin and Swift.
 // Counters are bigints; a request's time goes in as a number (ms) and comes
 // out a bigint.
 const hl = JSON.parse(readFileSync(join(fixturesDir, "credentials", "host-lock-v1.json"), "utf8"));
@@ -3922,22 +3924,29 @@ check("host lock: statements read strictly, and refused by every function that t
     const expect = [c.class, c.reason];
     eq(credRefusal(() => m.hostLockParse(statement)), expect, c.name);
     eq(credRefusal(() => m.verifyHostLock(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForCustodian(log, statement, new Uint8Array(64), 0n)), expect, c.name);
     eq(credRefusal(() => m.verifyHostLockForHost(log, statement, new Uint8Array(64), "dev-1", 0n)), expect, c.name);
-    eq(credRefusal(() => new m.HostLockRequest(log, "mgr-1", "dev-1", true, true, 1, statement, "mgr-1")), expect, c.name);
+    const previous = { statement, signature: new Uint8Array(64) };
+    eq(credRefusal(() => new m.HostLockRequest(log, "mgr-1", "dev-1", true, true, 1, previous, "mgr-1")), expect, c.name);
   }
 });
 check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)", () => {
   const log = credLog();
   const frozen = hlFrozen();
   const store = hlStore();
-  eq(hl.requests.length, 50);
+  eq(hl.requests.length, 89);
   let routine = 0;
   let fresh = 0;
   let refused = 0;
+  // After a previous statement that can't be checked (its signer isn't a
+  // current manager): how many asked the fresh confirmation, how many none.
+  const unchecked = [0, 0];
   for (const c of hl.requests) {
     const list = c.frozen ? frozen : log;
+    // The previous statement, passed through as a Station gave it.
+    const previous = () => (c.previous === null ? null : { statement: unhex(c.previous.statement), signature: unhex(c.previous.signature) });
     const build = () =>
-      new m.HostLockRequest(list, c.signer, c.host_id, c.locked, c.auto, Number(c.time), c.previous === null ? null : unhex(c.previous), c.signer);
+      new m.HostLockRequest(list, c.signer, c.host_id, c.locked, c.auto, Number(c.time), previous(), c.signer);
     if (c.expect.class !== undefined) {
       eq(credRefusal(build), [c.expect.class, c.expect.reason], c.name);
       refused++;
@@ -3967,15 +3976,41 @@ check("host lock: a manager's request sets the counter and says its confirmation
     eq(hex(signature), c.expect.signature, c.name);
     eq(hex(request.finish(signature)), c.expect.signature, c.name);
     eq(hlFields(m.verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1n)), hlFields(lock), c.name);
+    // A custodian that saw the previous statement takes it, and again once
+    // seen.
+    for (const seen of [lock.counter - 1n, lock.counter]) {
+      eq(hlFields(m.verifyHostLockForCustodian(list, request.statementBytes(), signature, seen)), hlFields(lock), c.name);
+    }
+    const before = previous();
+    if (before === null) {
+      eq([String(lock.counter), confirmation], ["1", "routine"], c.name);
+      continue;
+    }
+    const beforeCounter = m.hostLockParse(before.statement).counter;
+    eq(String(lock.counter), String(beforeCounter + 1n), c.name);
+    // One a custodian can't check leaves only `locked` set with `auto` clear
+    // routine.
+    let cantBeChecked = null;
+    try {
+      m.verifyHostLockForCustodian(list, before.statement, before.signature, beforeCounter);
+    } catch (e) {
+      cantBeChecked = e.code;
+    }
+    if (cantBeChecked !== null) {
+      eq(cantBeChecked, "signer_not_manager", c.name);
+      eq(confirmation === "routine", c.locked && !c.auto, c.name);
+      unchecked[confirmation === "fresh" ? 0 : 1]++;
+    }
   }
-  eq([routine, fresh, refused], [18, 10, 22]);
+  eq([routine, fresh, refused], [25, 23, 41]);
+  eq(unchecked, [14, 7]);
   // finish takes only the signer's signature over the held statement.
   const request = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-1");
   eq(credRefusal(() => request.finish(new Uint8Array(63))), ["bad_signature", "a signature is 64 bytes"]);
   const other = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-old");
   eq(credRefusal(() => m.signHostLock(store, other))[0], "bad_signature");
 });
-check("host lock: a Station and a custodian verify, each refusal by its class and reason", () => {
+check("host lock: a Station verifies, each refusal by its class and reason", () => {
   const log = credLog();
   const frozen = hlFrozen();
   eq(hl.verify.length, 40);
@@ -3991,22 +4026,50 @@ check("host lock: a Station and a custodian verify, each refusal by its class an
   }
   eq(accepted, 8);
 });
-check("host lock: the host verifies its own, a past manager's only when it takes access away", () => {
+check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen", () => {
   const log = credLog();
   const frozen = hlFrozen();
-  eq(hl.verify_for_host.length, 41);
+  eq(hl.verify_for_custodian.length, 42);
   let accepted = 0;
+  let again = 0;
+  for (const c of hl.verify_for_custodian) {
+    const seen = BigInt(c.highest_seen);
+    const verify = () => m.verifyHostLockForCustodian(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), seen);
+    if (c.expect.accepted) {
+      const lock = verify();
+      eq(hlFields(lock), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      eq(lock.counter >= seen, true, c.name);
+      if (lock.counter === seen) again++;
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  // Two of them the statement the custodian saw already, read again.
+  eq([accepted, again], [11, 2]);
+});
+check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_host.length, 48);
+  let accepted = 0;
+  // On a frozen list: accepted, and refused by another code than list_frozen.
+  const onFrozen = [0, 0];
   for (const c of hl.verify_for_host) {
     const verify = () =>
       m.verifyHostLockForHost(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), c.host_id, BigInt(c.applied_counter));
     if (c.expect.accepted) {
       eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
       accepted++;
+      if (c.frozen) onFrozen[0]++;
     } else {
       eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+      eq(c.expect.class !== "list_frozen", true, c.name);
+      if (c.frozen) onFrozen[1]++;
     }
   }
-  eq(accepted, 10);
+  eq(accepted, 13);
+  eq(onFrozen, [3, 8]);
 });
 
 // ------------------------------------------------------- unlock custody

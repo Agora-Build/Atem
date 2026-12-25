@@ -2,10 +2,11 @@
 //! bindings (`atem_client_ffi::host_lock`): the host lock statement read
 //! strictly, a manager's `HostLockRequest` (its counter, the confirmation
 //! the core says it asks and the purpose its `sign_request()` carries:
-//! `HostLockRoutine`, no confirmation, or `HostLock`, a fresh one), the
-//! synchronous signer, and both verifiers against a `MembershipLog` of
-//! `credentials/device-list-v1.json`, every refusal as
-//! `AtemError::Credential{code, detail}`.
+//! `HostLockRoutine`, no confirmation, or `HostLock`, a fresh one; the
+//! host's previous statement passed as a Station gave it), the synchronous
+//! signer, and the three verifiers (a Station's, a custodian's, the host's
+//! own) against a `MembershipLog` of `credentials/device-list-v1.json`,
+//! every refusal as `AtemError::Credential{code, detail}`.
 // The provider-taking calls are the UniFFI layer's (default feature).
 #![cfg(feature = "uniffi")]
 
@@ -16,7 +17,7 @@ use atem_client::encoding::dec;
 use atem_client::provider::KeyId;
 use atem_client::{SignLabel, SigningInput, SoftwareKeys};
 use atem_client_ffi::AtemError;
-use atem_client_ffi::credentials::CredConfirmation;
+use atem_client_ffi::credentials::{CredConfirmation, CredSigned};
 use atem_client_ffi::host_lock::*;
 use atem_client_ffi::log::MembershipLog;
 use atem_client_ffi::provider::{AppKeyProvider, ProviderError};
@@ -236,6 +237,15 @@ fn statements_are_read_strictly() {
             expect
         );
         assert_eq!(
+            refused(verify_host_lock_for_custodian(
+                log.clone(),
+                statement.clone(),
+                vec![0; 64],
+                0
+            )),
+            expect
+        );
+        assert_eq!(
             refused(verify_host_lock_for_host(
                 log.clone(),
                 statement.clone(),
@@ -254,7 +264,10 @@ fn statements_are_read_strictly() {
                     true,
                     true,
                     1,
-                    Some(statement),
+                    Some(CredSigned {
+                        statement,
+                        signature: vec![0; 64],
+                    }),
                     "mgr-1".into()
                 )
                 .map(|_| ())
@@ -262,6 +275,16 @@ fn statements_are_read_strictly() {
             expect
         );
     }
+}
+
+/// A case's `previous`: the host's newest statement as a Station gave it,
+/// passed through as it came, or none.
+fn previous_of(c: &Value) -> Option<CredSigned> {
+    let previous = &c["previous"];
+    (!previous.is_null()).then(|| CredSigned {
+        statement: unhex(&s(&previous["statement"])),
+        signature: unhex(&s(&previous["signature"])),
+    })
 }
 
 fn request_of(c: &Value, log: Arc<MembershipLog>) -> Result<Arc<HostLockRequest>, AtemError> {
@@ -272,7 +295,7 @@ fn request_of(c: &Value, log: Arc<MembershipLog>) -> Result<Arc<HostLockRequest>
         flag(&c["locked"]),
         flag(&c["auto"]),
         n(&c["time"]),
-        c["previous"].as_str().map(unhex),
+        previous_of(c),
         s(&c["signer"]),
     )
 }
@@ -283,8 +306,12 @@ fn a_request_sets_the_counter_and_says_the_confirmation() {
     let (log, frozen) = (log(), frozen_log());
     let keys = Keys::new(&v, false);
     let cases = v["requests"].as_array().unwrap();
-    assert_eq!(cases.len(), 50);
+    assert_eq!(cases.len(), 89);
     let (mut routine, mut fresh, mut refusals) = (0, 0, 0);
+    // After a previous statement that can't be checked (its signer isn't a
+    // current manager): how many asked the fresh confirmation, how many
+    // none.
+    let mut unchecked = (0, 0);
     for c in cases {
         let name = s(&c["name"]);
         let log = log_of(c, &log, &frozen);
@@ -351,11 +378,59 @@ fn a_request_sets_the_counter_and_says_the_confirmation() {
         drop(recorded);
         assert_eq!(request.finish(signature.clone()).unwrap(), signature);
         assert_eq!(
-            verify_host_lock(log, statement, signature, lock.counter - 1).unwrap(),
+            verify_host_lock(
+                log.clone(),
+                statement.clone(),
+                signature.clone(),
+                lock.counter - 1
+            )
+            .unwrap(),
             lock
         );
+        // A custodian that saw the previous statement takes it, and takes
+        // it again once seen.
+        for seen in [lock.counter - 1, lock.counter] {
+            assert_eq!(
+                verify_host_lock_for_custodian(
+                    log.clone(),
+                    statement.clone(),
+                    signature.clone(),
+                    seen
+                )
+                .unwrap(),
+                lock
+            );
+        }
+        // The previous statement, passed through as a Station gave it: one
+        // a custodian can't check leaves only `locked` set with `auto`
+        // clear routine.
+        if let Some(previous) = previous_of(c) {
+            let before = host_lock_parse(previous.statement.clone()).unwrap();
+            assert_eq!(lock.counter, before.counter + 1, "{name}");
+            let checked = verify_host_lock_for_custodian(
+                log.clone(),
+                previous.statement,
+                previous.signature,
+                before.counter,
+            );
+            if let Err(e) = checked {
+                assert_eq!(refused::<()>(Err(e)).0, "signer_not_manager", "{name}");
+                let routine = lock.locked && !lock.auto;
+                assert_eq!(confirmation == CredConfirmation::Routine, routine, "{name}");
+                if routine {
+                    unchecked.1 += 1;
+                } else {
+                    unchecked.0 += 1;
+                }
+            }
+        } else {
+            assert_eq!((lock.counter, confirmation), (1, CredConfirmation::Routine));
+        }
     }
-    assert_eq!((routine, fresh, refusals), (18, 10, 22));
+    assert_eq!((routine, fresh, refusals), (25, 23, 41));
+    // 16 pairs after a removed manager's (12 ask), two each after a
+    // member's without `manage` and a service's, one at the last counter.
+    assert_eq!(unchecked, (14, 7));
 }
 
 #[test]
@@ -411,7 +486,7 @@ fn finish_and_the_signer_refuse() {
 }
 
 #[test]
-fn a_station_and_a_custodian_verify() {
+fn a_station_verifies() {
     let v = file();
     let (log, frozen) = (log(), frozen_log());
     let cases = v["verify"].as_array().unwrap();
@@ -439,12 +514,46 @@ fn a_station_and_a_custodian_verify() {
 }
 
 #[test]
+fn a_custodian_verifies() {
+    let v = file();
+    let (log, frozen) = (log(), frozen_log());
+    let cases = v["verify_for_custodian"].as_array().unwrap();
+    assert_eq!(cases.len(), 42);
+    let (mut accepted, mut again) = (0, 0);
+    for c in cases {
+        let name = s(&c["name"]);
+        let statement = unhex(&s(&c["statement"]));
+        let seen = n(&c["highest_seen"]);
+        let got = verify_host_lock_for_custodian(
+            log_of(c, &log, &frozen),
+            statement.clone(),
+            unhex(&s(&c["signature"])),
+            seen,
+        );
+        match expected(c) {
+            Some(expect) => assert_eq!(refused(got), expect, "{name}"),
+            None => {
+                let lock = got.unwrap_or_else(|e| panic!("{name}: {e:?}"));
+                assert_eq!(lock, host_lock_parse(statement).unwrap(), "{name}");
+                assert!(lock.counter >= seen, "{name}");
+                again += usize::from(lock.counter == seen);
+                accepted += 1;
+            }
+        }
+    }
+    // Two of them the statement the custodian saw already, read again.
+    assert_eq!((accepted, again), (11, 2));
+}
+
+#[test]
 fn the_host_verifies_its_own() {
     let v = file();
     let (log, frozen) = (log(), frozen_log());
     let cases = v["verify_for_host"].as_array().unwrap();
-    assert_eq!(cases.len(), 41);
-    let mut accepted = 0;
+    assert_eq!(cases.len(), 48);
+    // On a frozen log too: accepted, and refused by another code than
+    // `list_frozen`.
+    let (mut accepted, mut on_frozen) = (0, (0, 0));
     for c in cases {
         let name = s(&c["name"]);
         let statement = unhex(&s(&c["statement"]));
@@ -456,13 +565,19 @@ fn the_host_verifies_its_own() {
             n(&c["applied_counter"]),
         );
         match expected(c) {
-            Some(expect) => assert_eq!(refused(got), expect, "{name}"),
+            Some(expect) => {
+                assert_eq!(refused(got), expect, "{name}");
+                assert_ne!(expect.0, "list_frozen", "{name}");
+                on_frozen.1 += usize::from(flag(&c["frozen"]));
+            }
             None => {
                 let lock = got.unwrap_or_else(|e| panic!("{name}: {e:?}"));
                 assert_eq!(lock, host_lock_parse(statement).unwrap(), "{name}");
                 accepted += 1;
+                on_frozen.0 += usize::from(flag(&c["frozen"]));
             }
         }
     }
-    assert_eq!(accepted, 10);
+    assert_eq!(accepted, 13);
+    assert_eq!(on_frozen, (3, 8));
 }

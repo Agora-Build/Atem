@@ -4529,10 +4529,12 @@ fun main(args: Array<String>) {
     // The host lock statement over designs/protocol/fixtures/credentials/
     // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the off
     // switch"), against the credentials vectors' device list: the statement
-    // read strictly, a manager's HostLockRequest (its counter, the
-    // confirmation the core says it asks and the purpose its signRequest()
-    // carries), the synchronous signer, and both verifiers, every refusal by
-    // class and reason. JDK ECDSA is randomized, so its signatures verify
+    // read strictly, a manager's HostLockRequest (the host's previous
+    // statement passed as a Station gave it, a CredSigned or null; its
+    // counter, the confirmation the core says it asks and the purpose its
+    // signRequest() carries), the synchronous signer, and the three
+    // verifiers (a Station's, a custodian's, the host's own), every refusal
+    // by class and reason. JDK ECDSA is randomized, so its signatures verify
     // (the RFC 6979 ones are the vectors' own).
     val hl = Json.parse(File(File(dir, "credentials"), "host-lock-v1.json").readText())
     fun hlFrozen() = credLog().also { frozen ->
@@ -4563,18 +4565,24 @@ fun main(args: Array<String>) {
             val expect = hlRefusal(c)
             eq(credCode { hostLockParse(statement) }, expect, c["name"].s())
             eq(credCode { verifyHostLock(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
+            eq(credCode { verifyHostLockForCustodian(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
             eq(credCode { verifyHostLockForHost(log, statement, ByteArray(64), "dev-1", 0uL) }, expect, c["name"].s())
-            eq(credCode { HostLockRequest(log, "mgr-1", "dev-1", true, true, 1uL, statement, "mgr-1") }, expect, c["name"].s())
+            val previous = CredSigned(statement, ByteArray(64))
+            eq(credCode { HostLockRequest(log, "mgr-1", "dev-1", true, true, 1uL, previous, "mgr-1") }, expect, c["name"].s())
         }
     }
     check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
         val log = credLog()
         val frozen = hlFrozen()
         val managers = hlManagers()
-        eq(hl["requests"].arr().size, 50)
+        eq(hl["requests"].arr().size, 89)
         var routine = 0
         var fresh = 0
         var refused = 0
+        // After a previous statement that can't be checked (its signer isn't
+        // a current manager): how many asked the fresh confirmation, how
+        // many none.
+        val unchecked = intArrayOf(0, 0)
         for (c in hl["requests"].arr()) {
             val name = c["name"].s()
             val list = if (c["frozen"] == true) frozen else log
@@ -4582,7 +4590,9 @@ fun main(args: Array<String>) {
             val locked = c["locked"] as Boolean
             val auto = c["auto"] as Boolean
             val time = c["time"].s().toULong()
-            fun build() = HostLockRequest(list, signer, c["host_id"].s(), locked, auto, time, (c["previous"] as String?)?.let { unhex(it) }, signer)
+            // The previous statement, passed through as a Station gave it.
+            val previous = c["previous"]?.let { credSigned(it) }
+            fun build() = HostLockRequest(list, signer, c["host_id"].s(), locked, auto, time, previous, signer)
             val e = c["expect"]
             if (e.obj().containsKey("class")) {
                 eq(credCode { build() }, hlRefusal(e), name)
@@ -4618,15 +4628,40 @@ fun main(args: Array<String>) {
             eq(managers.requests[asked].freshConfirmation, isFresh, name)
             eq(hex(managers.requests[asked].input), e["statement"].s(), name)
             eq(verifyHostLock(list, request.statementBytes(), synced, lock.counter - 1uL), lock, name)
+            // A custodian that saw the previous statement takes it, and
+            // again once seen.
+            for (seen in listOf(lock.counter - 1uL, lock.counter)) {
+                eq(verifyHostLockForCustodian(list, request.statementBytes(), signature, seen), lock, name)
+            }
+            if (previous == null) {
+                eq(Pair(lock.counter, isFresh), Pair(1uL, false), name)
+                continue
+            }
+            val beforeCounter = hostLockParse(previous.statement).counter
+            eq(lock.counter, beforeCounter + 1uL, name)
+            // One a custodian can't check leaves only `locked` set with
+            // `auto` clear routine.
+            val cantBeChecked = try {
+                verifyHostLockForCustodian(list, previous.statement, previous.signature, beforeCounter)
+                null
+            } catch (e: AtemException.Credential) {
+                e.code
+            }
+            if (cantBeChecked != null) {
+                eq(cantBeChecked, "signer_not_manager", name)
+                eq(!isFresh, locked && !auto, name)
+                unchecked[if (isFresh) 0 else 1]++
+            }
         }
-        eq(listOf(routine, fresh, refused), listOf(18, 10, 22))
+        eq(listOf(routine, fresh, refused), listOf(25, 23, 41))
+        eq(unchecked.toList(), listOf(14, 7))
         // finish takes only the signer's signature over the held statement.
         val request = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-1")
         eq(credCode { request.finish(ByteArray(63)) }, Pair("bad_signature", "a signature is 64 bytes"))
         val other = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-old")
         eq(credCode { signHostLock(managers, other) }.first, "bad_signature")
     }
-    check("host lock: a Station and a custodian verify, each refusal by its class and reason") {
+    check("host lock: a Station verifies, each refusal by its class and reason") {
         val log = credLog()
         val frozen = hlFrozen()
         eq(hl["verify"].arr().size, 40)
@@ -4643,23 +4678,54 @@ fun main(args: Array<String>) {
         }
         eq(accepted, 8)
     }
-    check("host lock: the host verifies its own, a past manager's only when it takes access away") {
+    check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
         val log = credLog()
         val frozen = hlFrozen()
-        eq(hl["verify_for_host"].arr().size, 41)
+        eq(hl["verify_for_custodian"].arr().size, 42)
         var accepted = 0
-        for (c in hl["verify_for_host"].arr()) {
+        var again = 0
+        for (c in hl["verify_for_custodian"].arr()) {
             val statement = unhex(c["statement"].s())
-            fun verify() = verifyHostLockForHost(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()),
-                c["host_id"].s(), c["applied_counter"].s().toULong())
+            val seen = c["highest_seen"].s().toULong()
+            fun verify() = verifyHostLockForCustodian(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()), seen)
             if (c["expect"]["accepted"] == true) {
-                eq(verify(), hostLockParse(statement), c["name"].s())
+                val lock = verify()
+                eq(lock, hostLockParse(statement), c["name"].s())
+                eq(lock.counter >= seen, true, c["name"].s())
+                if (lock.counter == seen) again++
                 accepted++
             } else {
                 eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
             }
         }
-        eq(accepted, 10)
+        // Two of them the statement the custodian saw already, read again.
+        eq(listOf(accepted, again), listOf(11, 2))
+    }
+    check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify_for_host"].arr().size, 48)
+        var accepted = 0
+        // On a frozen list: accepted, and refused by another code than
+        // list_frozen.
+        val onFrozen = intArrayOf(0, 0)
+        for (c in hl["verify_for_host"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val isFrozen = c["frozen"] == true
+            fun verify() = verifyHostLockForHost(if (isFrozen) frozen else log, statement, unhex(c["signature"].s()),
+                c["host_id"].s(), c["applied_counter"].s().toULong())
+            if (c["expect"]["accepted"] == true) {
+                eq(verify(), hostLockParse(statement), c["name"].s())
+                accepted++
+                if (isFrozen) onFrozen[0]++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+                eq(c["expect"]["class"].s() != "list_frozen", true, c["name"].s())
+                if (isFrozen) onFrozen[1]++
+            }
+        }
+        eq(accepted, 13)
+        eq(onFrozen.toList(), listOf(3, 8))
     }
 
     // Unlock custody (#234) over designs/protocol/fixtures/custody/

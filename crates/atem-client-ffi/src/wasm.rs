@@ -1778,10 +1778,11 @@ pub fn host_lock_parse(statement: Vec<u8>) -> JsResult<JsValue> {
     ok_big(crate::host_lock::host_lock_parse(statement))
 }
 
-/// A Station's and a custodian's check of a host lock statement against
-/// `log` (`host_lock::verify_host_lock`); `heldCounter` a bigint (0n when
-/// none is held). The statement's fields, or throws `kind: "credential"`
-/// with the class as `code`.
+/// A Station's check of a host lock statement against `log`
+/// (`host_lock::verify_host_lock`); `heldCounter` a bigint (0n when none
+/// is held): the statement's counter is exactly one above it. The
+/// statement's fields, or throws `kind: "credential"` with the class as
+/// `code`.
 #[wasm_bindgen(js_name = verifyHostLock)]
 pub fn verify_host_lock(
     log: &MembershipLog,
@@ -1797,9 +1798,29 @@ pub fn verify_host_lock(
     ))
 }
 
+/// A custodian's check of the host lock statement it read from a Station
+/// (`host_lock::verify_host_lock_for_custodian`); `highestSeen` a bigint,
+/// the highest counter this custodian has seen for the host (0n when
+/// none): the statement's counter isn't below it.
+#[wasm_bindgen(js_name = verifyHostLockForCustodian)]
+pub fn verify_host_lock_for_custodian(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    highest_seen: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_custodian(
+        log.0.clone(),
+        statement,
+        signature,
+        highest_seen,
+    ))
+}
+
 /// The host's own check of a host lock statement
-/// (`host_lock::verify_host_lock_for_host`); `appliedCounter` a bigint (0n
-/// when it applied none).
+/// (`host_lock::verify_host_lock_for_host`), at the log's committed head
+/// whatever its state; `appliedCounter` a bigint (0n when it applied
+/// none).
 #[wasm_bindgen(js_name = verifyHostLockForHost)]
 pub fn verify_host_lock_for_host(
     log: &MembershipLog,
@@ -1819,17 +1840,22 @@ pub fn verify_host_lock_for_host(
 
 /// A host lock statement waiting for its signature
 /// (`host_lock::HostLockRequest`): an immutable handle on the next
-/// statement of a host, its counter set by the core. The core says which
-/// confirmation it asks: `signRequest()` carries purpose
-/// `"host_lock_routine"` (no confirmation) when no flag moves toward
-/// access against `previous`, else `"host_lock"` (a fresh confirmation).
+/// statement of a host, its counter set by the core. The core checks
+/// `previous` itself and says which confirmation the statement asks:
+/// `signRequest()` carries purpose `"host_lock_routine"` (no confirmation)
+/// when no flag moves toward access against `previous`, else `"host_lock"`
+/// (a fresh confirmation); after a `previous` that can't be checked (its
+/// signer isn't a current manager with a P-256 key), `"host_lock"` for
+/// every statement but `locked` set with `auto` clear.
 #[wasm_bindgen]
 pub struct HostLockRequest(crate::host_lock::HostLockRequest);
 
 #[wasm_bindgen]
 impl HostLockRequest {
-    /// `time` in ms (a number); `previous` the host's newest statement's
-    /// bytes, or null when it has none.
+    /// `time` in ms (a number); `previous` the host's newest statement as
+    /// a Station gave it, `{statement, signature}` (two `Uint8Array`s,
+    /// passed through unverified and unparsed), or null when the host has
+    /// none.
     #[wasm_bindgen(constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -1839,9 +1865,15 @@ impl HostLockRequest {
         locked: bool,
         auto: bool,
         time: f64,
-        previous: Option<Vec<u8>>,
+        previous: JsValue,
         key_id: String,
     ) -> JsResult<HostLockRequest> {
+        let previous: Option<crate::credentials::CredSigned> =
+            if previous.is_null() || previous.is_undefined() {
+                None
+            } else {
+                Some(from_js(previous, "previous")?)
+            };
         Ok(HostLockRequest(err(
             crate::host_lock::HostLockRequest::build(
                 &log.0,
@@ -1850,7 +1882,7 @@ impl HostLockRequest {
                 locked,
                 auto,
                 ms(time)?,
-                previous.as_deref(),
+                previous.as_ref(),
                 key_id,
             ),
         )?))

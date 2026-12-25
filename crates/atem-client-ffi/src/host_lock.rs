@@ -4,24 +4,34 @@
 //! or switches its automatic unlock off, signed and put on the wire
 //! (`{"statement", "signature"}`) as a credential statement is.
 //!
-//! - **A manager signs it** with `HostLockRequest` (an immutable handle):
-//!   the core sets the counter (one above the host's previous statement,
-//!   or 1) and says **which confirmation the statement asks**:
-//!   `confirmation()` is `Routine` when no flag moves toward access
-//!   against the previous statement (`locked` set, `auto` cleared, or both
-//!   as they were), `Fresh` when one does (`locked` cleared, or `auto`
-//!   set). No previous statement counts as `locked` clear and `auto` set.
-//!   `sign_request()` carries that purpose, `HostLockRoutine` (no
-//!   confirmation) or `HostLock` (the owner's fresh confirmation);
-//!   `finish(signature)`; and the synchronous `sign_host_lock`.
+//! - **A manager signs it** with `HostLockRequest` (an immutable handle).
+//!   The app passes the host's previous statement as a Station gave it
+//!   (`previous`: its bytes and its signature; none when the host has
+//!   none) and **never verifies or parses it first**: the core checks it,
+//!   sets the counter (one above it, or 1) and says **which confirmation
+//!   the statement asks**: `confirmation()` is `Routine` when no flag
+//!   moves toward access against the previous statement (`locked` set,
+//!   `auto` cleared, or both as they were), `Fresh` when one does
+//!   (`locked` cleared, or `auto` set). No previous statement counts as
+//!   `locked` clear and `auto` set. A previous statement whose signer
+//!   isn't a current manager with a P-256 `auth_key` can't be checked: its
+//!   flags aren't trusted, and every statement asks `Fresh` but the one
+//!   with `locked` set and `auto` clear. `sign_request()` carries that
+//!   purpose, `HostLockRoutine` (no confirmation) or `HostLock` (the
+//!   owner's fresh confirmation); `finish(signature)`; and the synchronous
+//!   `sign_host_lock`.
 //! - **Reading**: `host_lock_parse` reads a statement strictly.
-//! - **Two verifiers**: `verify_host_lock` is a Station's and a
-//!   custodian's (a current manager with a P-256 `auth_key` signed it, its
-//!   counter exactly one above the one held); `verify_host_lock_for_host`
-//!   the host's own (the statement names it, its counter is above the last
+//! - **Three verifiers**, one per reader. `verify_host_lock` is a
+//!   Station's (a current manager with a P-256 `auth_key` signed it, its
+//!   counter exactly one above the one the Station holds);
+//!   `verify_host_lock_for_custodian` a custodian's, for the statement it
+//!   read from a Station (the same signer rule, its counter not below the
+//!   highest this custodian has seen); `verify_host_lock_for_host` the
+//!   host's own (the statement names it, its counter is above the last
 //!   one applied, and its signer is a current manager or, only for a
 //!   statement with `locked` set or `auto` clear, a device that held
-//!   `manage` at an earlier entry of the log).
+//!   `manage` at an earlier entry of the log; judged at the log's
+//!   committed head whatever its state, a frozen log too).
 //!
 //! Every refusal is `AtemError::Credential{code, detail}`, as a credential
 //! statement's: `malformed`, `list_frozen`, `signer_unknown`,
@@ -35,7 +45,7 @@ use atem_client::KeyId;
 use atem_client::credentials::commit::Confirmation;
 use atem_client::credentials::host_lock as core;
 
-use crate::credentials::CredConfirmation;
+use crate::credentials::{CredConfirmation, CredSigned, signed_of};
 use crate::error::Result;
 use crate::log::MembershipLog;
 use crate::types::{SignRequest, SigningPurpose};
@@ -82,14 +92,15 @@ pub fn host_lock_parse(statement: Vec<u8>) -> Result<HostLock> {
     Ok(lock_info(&core::HostLock::parse(&statement)?))
 }
 
-/// A Station's and a custodian's check of a host lock statement against
-/// `log` at its head, holding `held_counter` for the statement's host (0
-/// when it holds none). Refused (`Credential{code}`), in this order, the
-/// first check that fails deciding: the parse (`malformed`); the signer's
-/// class, a credential statement's (`list_frozen`, `signer_unknown`,
-/// `signer_not_manager`, `signer_not_p256`); the signature
-/// (`bad_signature`); the account, the log's (`mismatch`); the counter,
-/// exactly one above `held_counter` (`counter_refused`).
+/// A Station's check of a host lock statement against `log` at its head,
+/// holding `held_counter` for the statement's host (0 when it holds none).
+/// Refused (`Credential{code}`), in this order, the first check that fails
+/// deciding: the parse (`malformed`); the signer's class, a credential
+/// statement's (`list_frozen`, `signer_unknown`, `signer_not_manager`,
+/// `signer_not_p256`); the signature (`bad_signature`); the account, the
+/// log's (`mismatch`); the counter, exactly one above `held_counter`
+/// (`counter_refused`). A custodian uses
+/// `verify_host_lock_for_custodian`: its counter rule is another.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn verify_host_lock(
     log: Arc<MembershipLog>,
@@ -101,11 +112,34 @@ pub fn verify_host_lock(
     Ok(lock_info(&lock))
 }
 
+/// A custodian's check of the host lock statement it read from a Station
+/// (automatic unlock's condition 2) against `log` at its head:
+/// `highest_seen` is the highest counter this custodian has seen for the
+/// statement's host (0 when it has seen none). Refused
+/// (`Credential{code}`), in this order: as `verify_host_lock` up to the
+/// account (`malformed`; `list_frozen`, `signer_unknown`,
+/// `signer_not_manager`, `signer_not_p256`; `bad_signature`; `mismatch`);
+/// then the counter, not below `highest_seen` (`counter_refused`). A
+/// counter equal to it is the statement the custodian saw already.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn verify_host_lock_for_custodian(
+    log: Arc<MembershipLog>,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    highest_seen: u64,
+) -> Result<HostLock> {
+    let lock =
+        core::verify_host_lock_for_custodian(&log.lock(), &statement, &signature, highest_seen)?;
+    Ok(lock_info(&lock))
+}
+
 /// The host's own check of a host lock statement against its committed
-/// `log`: `host_id` is the host's own id, `applied_counter` the counter of
-/// the last statement it applied (0 when none). Refused
-/// (`Credential{code}`), in this order: the parse (`malformed`); the
-/// signer's class, as `verify_host_lock`'s, but a statement with `locked`
+/// `log`, at its committed head whatever the log's state (a frozen log
+/// too: no `list_frozen`): `host_id` is the host's own id,
+/// `applied_counter` the counter of the last statement it applied (0 when
+/// none). Refused (`Credential{code}`), in this order: the parse
+/// (`malformed`); the signer's class (`signer_unknown`,
+/// `signer_not_manager`, `signer_not_p256`), but a statement with `locked`
 /// set or `auto` clear is also taken from a device that held `manage` at
 /// an earlier entry of the log, under the `auth_key` the log recorded for
 /// it; the signature (`bad_signature`); the account (`mismatch`); the
@@ -133,23 +167,39 @@ pub fn verify_host_lock_for_host(
 /// the next statement of `host_id` with `locked` and `auto`, signed at
 /// `time` (ms) by `signer` (this app's device-list `device_id`), built
 /// against the app's `log` at its head, to be signed by `key_id`.
-/// `previous` is the host's newest statement (its exact bytes, one the app
-/// verified), or none when the host has none: the counter is one above it,
-/// or 1.
+/// `previous` is the host's newest statement as a Station gave it, its
+/// exact bytes and its signature, or none when the host has none. The app
+/// passes it through and never verifies or parses it first: the core
+/// checks it here. The counter is one above it, or 1.
 ///
-/// **The core says which confirmation the statement asks**, against
-/// `previous`' flags (none: `locked` clear, `auto` set): `Routine` when no
-/// flag moves toward access (`locked` set, `auto` cleared, or both as they
-/// were), `Fresh` when one does (`locked` cleared, or `auto` set).
+/// **The core says which confirmation the statement asks**: `Routine`
+/// when no flag moves toward access (`locked` set, `auto` cleared, or both
+/// as they were), `Fresh` when one does (`locked` cleared, or `auto` set),
+/// against
+///
+/// - no `previous`: `locked` clear and `auto` set, so a first statement is
+///   always `Routine`;
+/// - a `previous` signed by a current manager with a P-256 `auth_key` at
+///   the log's head: its flags;
+/// - a `previous` signed by any other device the log recorded a P-256
+///   `auth_key` for (removed, or without `manage`): it can't be checked,
+///   so its flags aren't trusted, and every statement is `Fresh` but the
+///   one with `locked` set and `auto` clear, which is `Routine`.
+///
 /// `sign_request()` carries that purpose: `HostLockRoutine` (no
 /// confirmation) or `HostLock` (the owner's fresh confirmation).
 ///
-/// Refused (`Credential{code}`), in this order: a `host_id` outside the id
-/// rule, then a `previous` that doesn't parse (`malformed`); `list_frozen`,
-/// `signer_unknown`, `signer_not_manager`, `signer_not_p256` (only a
-/// current manager whose `auth_key` is P-256 signs); a `previous` of
-/// another account, then of another host (`mismatch`); a `previous` at
-/// counter 2^62 (`counter_refused`).
+/// Refused (`Credential{code}`), in this order, the first check that fails
+/// deciding: a `host_id` outside the id rule, then a `previous` whose
+/// statement doesn't parse (`malformed`); `list_frozen`, `signer_unknown`,
+/// `signer_not_manager`, `signer_not_p256` (only a current manager whose
+/// `auth_key` is P-256 signs); then `previous`, as a verifier refuses it:
+/// its signer absent from the log (`signer_unknown`), in the log with no
+/// `auth_key` recorded for it (`signer_not_manager`) or with one that
+/// isn't P-256 (`signer_not_p256`); its signature (`bad_signature`); its
+/// account (`mismatch`); its host (`mismatch`); its counter at 2^62
+/// (`counter_refused`). A refusal of `previous` after its parse says so in
+/// its `detail` (`the previous statement…`).
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct HostLockRequest {
     request: core::HostLockRequest,
@@ -166,11 +216,19 @@ impl HostLockRequest {
         locked: bool,
         auto: bool,
         time: u64,
-        previous: Option<&[u8]>,
+        previous: Option<&CredSigned>,
         key_id: String,
     ) -> Result<Self> {
-        let request =
-            core::host_lock_request(&log.lock(), signer, host_id, locked, auto, time, previous)?;
+        let previous = previous.map(signed_of);
+        let request = core::host_lock_request(
+            &log.lock(),
+            signer,
+            host_id,
+            locked,
+            auto,
+            time,
+            previous.as_ref(),
+        )?;
         Ok(HostLockRequest { request, key_id })
     }
 
@@ -207,7 +265,7 @@ impl HostLockRequest {
         locked: bool,
         auto: bool,
         time: u64,
-        previous: Option<Vec<u8>>,
+        previous: Option<CredSigned>,
         key_id: String,
     ) -> Result<Arc<Self>> {
         Self::build(
@@ -217,7 +275,7 @@ impl HostLockRequest {
             locked,
             auto,
             time,
-            previous.as_deref(),
+            previous.as_ref(),
             key_id,
         )
         .map(Arc::new)

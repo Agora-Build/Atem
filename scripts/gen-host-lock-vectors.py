@@ -28,13 +28,18 @@ who held `manage` at an earlier entry, which ids are hosts, and whether the
 list is frozen (the fixture's `fork` carried to it).
 
 Every expectation is derived, not hand-typed: a strict reader of the
-statement, the manager's builder (the counter, and which confirmation the
+statement, the manager's builder (it checks the host's previous statement
+as a Station gave it, sets the counter and says which confirmation the
 statement asks: none when no flag moves toward access against the previous
 statement, the owner's fresh one when one does; with no previous statement
-the host counts as `locked` clear and `auto` set), the verifier of a Station
-and a custodian (`verify_host_lock`) and the host's own
-(`verify_host_lock_for_host`), each refusing in its fixed order. A case is
-refused unless its outcome is the one it was built for.
+the host counts as `locked` clear and `auto` set; after a previous statement
+whose signer isn't a current manager with a P-256 key, whose flags aren't
+trusted, everything asks but `locked` set with `auto` clear), a Station's
+verifier (`verify_host_lock`: a counter exactly one above the one it holds),
+a custodian's (`verify_host_lock_for_custodian`: a counter not below the
+highest it has seen) and the host's own (`verify_host_lock_for_host`, at
+its committed head whatever the list's state), each refusing in its fixed
+order. A case is refused unless its outcome is the one it was built for.
 
 Usage:
   python3 -I scripts/gen-host-lock-vectors.py OUT.json          # write
@@ -165,16 +170,20 @@ SIG_LENGTH = "a signature is 64 bytes"
 SIG_BAD = "the signature doesn't verify with the signer's auth_key (low S)"
 OTHER_ACCOUNT = "another account"
 OTHER_HOST = "a lock statement for another host"
-PREVIOUS_ACCOUNT = "the previous statement is another account's"
+NO_KEY = "the device list records no auth_key for the signer"
+PREVIOUS = "the previous statement: "
 PREVIOUS_HOST = "the previous statement is another host's"
 NO_NEXT = "the previous statement's counter is 2^62: no statement follows it"
 
-# The refusals of each function, in the order it makes them: the first
-# check that fails decides the outcome.
+# The refusal codes of each function, in the order it first makes them: the
+# first check that fails decides the outcome. The builder judges its own
+# signer first (through `signer_not_p256`), then the previous statement,
+# whose signer it refuses with the same three signer codes.
 ORDER = {
-    "request": ["malformed", "list_frozen", "signer_unknown", "signer_not_manager", "signer_not_p256", "mismatch", "counter_refused"],
+    "request": ["malformed", "list_frozen", "signer_unknown", "signer_not_manager", "signer_not_p256", "bad_signature", "mismatch", "counter_refused"],
     "verify": ["malformed", "list_frozen", "signer_unknown", "signer_not_manager", "signer_not_p256", "bad_signature", "mismatch", "counter_refused"],
-    "verify_for_host": ["malformed", "list_frozen", "signer_unknown", "signer_not_manager", "signer_not_p256", "bad_signature", "mismatch", "counter_refused"],
+    "verify_for_custodian": ["malformed", "list_frozen", "signer_unknown", "signer_not_manager", "signer_not_p256", "bad_signature", "mismatch", "counter_refused"],
+    "verify_for_host": ["malformed", "signer_unknown", "signer_not_manager", "signer_not_p256", "bad_signature", "mismatch", "counter_refused"],
 }
 
 
@@ -306,9 +315,15 @@ def list_model(fixture, frozen):
 
 def signer_key(lst, signer):
     """A credential statement's signer: a current native member holding
-    `manage` whose `auth_key` is P-256, at the list's head."""
+    `manage` whose `auth_key` is P-256, at the head of a list that isn't
+    frozen."""
     if lst["frozen"]:
         raise Refused("list_frozen", FROZEN)
+    return signer_key_at_head(lst, signer)
+
+
+def signer_key_at_head(lst, signer):
+    """The same at the list's committed head, whatever the list's state."""
     m = lst["members"].get(signer)
     if m is None:
         # In the list, but never a member: a host or the recovery key.
@@ -327,11 +342,12 @@ def takes_access_away(lock):
 
 
 def host_signer_key(lst, lock):
-    """The host's own rule: a current manager, or, only for a statement
-    with `locked` set or `auto` clear, a device that held `manage` at an
-    earlier entry of the list (its key the one the list recorded)."""
+    """The host's own rule, at its committed head whatever the list's state
+    (a frozen list too): a current manager, or, only for a statement with
+    `locked` set or `auto` clear, a device that held `manage` at an earlier
+    entry of the list (its key the one the list recorded)."""
     try:
-        return signer_key(lst, lock["signer"])
+        return signer_key_at_head(lst, lock["signer"])
     except Refused as refused:
         past = refused.cls == "signer_not_manager" and takes_access_away(lock) and lock["signer"] in lst["managed"]
         if not past:
@@ -349,16 +365,36 @@ def check_signature(key, statement, signature):
         raise Refused("bad_signature", SIG_BAD)
 
 
-def verify_host_lock(lst, statement, signature, held):
-    """A Station's and a custodian's: the parse, the signer's class, the
-    signature, the account, then the counter, exactly one above the held."""
-    lock = parse_lock(statement)
-    key = signer_key(lst, lock["signer"])
+def check(lst, lock, statement, signature, key_of):
+    """The one body of every check of a parsed statement: the signer's key
+    as `key_of` judges the signer, the signature, then the account."""
+    key = key_of(lst, lock)
     check_signature(key, statement, signature)
     if lock["account"] != lst["account"]:
         raise Refused("mismatch", OTHER_ACCOUNT)
+
+
+def current_manager_key(lst, lock):
+    return signer_key(lst, lock["signer"])
+
+
+def verify_host_lock(lst, statement, signature, held):
+    """A Station's: the parse, the signer's class, the signature, the
+    account, then the counter, exactly one above the one it holds."""
+    lock = parse_lock(statement)
+    check(lst, lock, statement, signature, current_manager_key)
     if lock["counter"] != held + 1:
         raise Refused("counter_refused", f"counter {lock['counter']} isn't one above the held counter {held}")
+    return lock
+
+
+def verify_host_lock_for_custodian(lst, statement, signature, seen):
+    """A custodian's: the same, but the counter isn't below the highest it
+    has seen (the one it saw already is fine)."""
+    lock = parse_lock(statement)
+    check(lst, lock, statement, signature, current_manager_key)
+    if lock["counter"] < seen:
+        raise Refused("counter_refused", f"counter {lock['counter']} is below the highest seen counter {seen}")
     return lock
 
 
@@ -367,10 +403,7 @@ def verify_host_lock_for_host(lst, statement, signature, host_id, applied):
     signature, the account, the host, then the counter, above the last one
     the host applied."""
     lock = parse_lock(statement)
-    key = host_signer_key(lst, lock)
-    check_signature(key, statement, signature)
-    if lock["account"] != lst["account"]:
-        raise Refused("mismatch", OTHER_ACCOUNT)
+    check(lst, lock, statement, signature, host_signer_key)
     if lock["host_id"] != host_id:
         raise Refused("mismatch", OTHER_HOST)
     if lock["counter"] <= applied:
@@ -378,24 +411,51 @@ def verify_host_lock_for_host(lst, statement, signature, host_id, applied):
     return lock
 
 
+def recorded_key(lst, lock):
+    """The key the builder checks the host's previous statement with: its
+    signer's if it is a current manager with a P-256 key, else the key the
+    list recorded for it, whatever its standing since, which must be P-256.
+    A signer the list recorded no `auth_key` for is refused as a verifier
+    refuses it."""
+    try:
+        return current_manager_key(lst, lock)
+    except Refused as refused:
+        if refused.cls != "signer_not_manager":
+            raise
+    m = lst["members"].get(lock["signer"])
+    if m is None:
+        raise Refused("signer_not_manager", NO_KEY)
+    if m["alg"] != "p256":
+        raise Refused("signer_not_p256", NOT_P256)
+    return m["pub"]
+
+
 def request(lst, signer, host_id, locked, auto, time, previous):
     """A manager's builder: the statement to sign and which confirmation it
-    asks. `previous` is the host's newest statement, or None."""
+    asks. `previous` is the host's newest statement as a Station gave it,
+    (statement, signature), or None."""
     if not ID_RE.fullmatch(host_id):
         raise Refused("malformed", "host_id is outside the id rule")
-    before = parse_lock(previous) if previous is not None else None
+    before = parse_lock(previous[0]) if previous is not None else None
     signer_key(lst, signer)
+    # With no previous statement the host counts as not locked by hand,
+    # automatic unlock allowed.
+    was_locked, was_auto, counter = False, True, 1
     if before is not None:
-        if before["account"] != lst["account"]:
-            raise Refused("mismatch", PREVIOUS_ACCOUNT)
+        try:
+            check(lst, before, previous[0], previous[1], recorded_key)
+        except Refused as refused:
+            raise Refused(refused.cls, PREVIOUS + refused.reason) from None
         if before["host_id"] != host_id:
             raise Refused("mismatch", PREVIOUS_HOST)
         if before["counter"] >= COUNTER_MAX:
             raise Refused("counter_refused", NO_NEXT)
-    counter = before["counter"] + 1 if before else 1
-    # With no previous statement the host counts as not locked by hand,
-    # automatic unlock allowed.
-    was_locked, was_auto = (before["locked"], before["auto"]) if before else (False, True)
+        _, cant_be_checked = outcome(current_manager_key, lst, before)
+        # A previous statement that can't be checked: its flags aren't
+        # trusted, so the host counts as locked by hand with automatic
+        # unlock off, from which every other state is toward access.
+        was_locked, was_auto = (True, False) if cant_be_checked else (before["locked"], before["auto"])
+        counter = before["counter"] + 1
     toward_access = (was_locked and not locked) or (not was_auto and auto)
     return {
         "counter": counter,
@@ -425,11 +485,16 @@ ABOUT = (
     "(credentials-v1.json's inputs.device_list, repeated in `inputs.signers`). Bytes are lowercase hex; "
     "counters and times are decimal strings. `statements` are read and written exactly; `parse_refused` "
     "are refused by the reader, so by every function that takes a statement; `requests` are the manager's "
-    "builder (its counter, the confirmation it asks and the signature of its signer, or its refusal); "
-    "`verify` is a Station's and a custodian's verifier with the counter it holds; `verify_for_host` the "
-    "host's own with its host id and the last counter it applied; `order` is each function's refusal "
-    "codes in the order it makes them. Generated by scripts/gen-host-lock-vectors.py, which derives every "
-    "expectation from the reader and rules written in it."
+    "builder, given the host's previous statement as a Station gave it (`previous`: its statement and "
+    "signature, or null), which the builder checks itself (its counter, the confirmation it asks and the "
+    "signature of its signer, or its refusal); `verify` is a Station's verifier with the counter it holds "
+    "(the statement's counter exactly one above it); `verify_for_custodian` a custodian's with the highest "
+    "counter it has seen (the statement's counter not below it); `verify_for_host` the host's own with its "
+    "host id and the last counter it applied, at its committed head whatever the list's state (a frozen "
+    "list too); `order` is each function's refusal codes in the order it first makes them (the builder "
+    "judges its own signer, then the previous statement's with the same signer codes). Generated by "
+    "scripts/gen-host-lock-vectors.py, which derives every expectation from the reader and rules written "
+    "in it."
 )
 
 
@@ -472,11 +537,22 @@ def build(directory):
         ("automatic_unlock_allowed_again", False, True),
         ("nothing_changed", False, True),
     ]
+    def signed(data, by=None, signature=None):
+        """A statement as a Station serves it: with its signer's signature
+        (or `by`'s, or `signature`)."""
+        if signature is None:
+            signature = sign_as(by or parse_or_none(data), data)
+        return (data, signature)
+
+    def parse_or_none(data):
+        fields, _ = outcome(parse_lock, data)
+        return fields["signer"] if fields else "mgr-1"
+
     chain, previous = [], None
     for name, locked, auto in story:
         made = request(lst, "mgr-1", HOST, locked, auto, TIME + len(chain), previous)
         chain.append((name, made))
-        previous = made["statement"]
+        previous = signed(made["statement"])
 
     statements = []
     for name, data in [(name, made["statement"]) for name, made in chain] + [
@@ -548,6 +624,9 @@ def build(directory):
         assert (refused.cls if refused else None) == cls, (cls, refused)
         return {"class": refused.cls, "reason": refused.reason} if refused else result
 
+    seven = enc(dec(lock(signer="mgr-new"))[:7])
+    other_key = lambda data: sign_as("viewer-1", data)
+
     # The builder: the confirmation of every pair of a previous state and a
     # next one, then its refusals.
     requests = []
@@ -571,16 +650,18 @@ def build(directory):
                 "locked": locked,
                 "auto": auto,
                 "time": str(time),
-                "previous": previous.hex() if previous is not None else None,
+                "previous": {"statement": previous[0].hex(), "signature": previous[1].hex()} if previous is not None else None,
                 "frozen": is_frozen,
                 "expect": expect(made, refused, cls),
             }
         )
         return requests[-1]["expect"]
 
+    # 1. No previous statement, and a previous statement that verifies (by
+    #    a current manager): the confirmation is decided against its flags.
     for name, made in chain:
         fields = parse_lock(made["statement"])
-        before = chain[fields["counter"] - 2][1]["statement"] if fields["counter"] > 1 else None
+        before = signed(chain[fields["counter"] - 2][1]["statement"]) if fields["counter"] > 1 else None
         got = request_case(name, None, locked=fields["locked"], auto=fields["auto"], time=fields["time"], previous=before)
         assert got["statement"] == made["statement"].hex()
     assert [r["expect"]["confirmation"] for r in requests] == ["routine", "routine", "fresh", "fresh", "routine"]
@@ -588,18 +669,38 @@ def build(directory):
         got = request_case(f"no_previous_statement_to_{words[(locked, auto)]}", None, locked=locked, auto=auto)
         assert got["counter"] == "1" and got["confirmation"] == "routine"
     for was in states:
-        before = lock(counter=7, locked=was[0], auto=was[1])
+        before = signed(lock(counter=7, locked=was[0], auto=was[1]))
         for locked, auto in states:
             got = request_case(f"{words[was]}_to_{words[(locked, auto)]}", None, locked=locked, auto=auto, previous=before)
             toward_access = (was[0] and not locked) or (not was[1] and auto)
             assert got["counter"] == "8" and got["confirmation"] == ("fresh" if toward_access else "routine")
-    # The previous statement is taken as it is read: its signer isn't judged.
-    request_case("a_previous_statement_by_a_removed_manager", None, locked=False, auto=True, previous=lock(signer="mgr-old", counter=3))
-    request_case("a_previous_statement_just_below_2_to_the_62", None, previous=lock(counter=COUNTER_MAX - 1))
+    # 2. A previous statement that can't be checked: its signature verifies
+    #    under the key the list recorded for its signer, who isn't a current
+    #    manager. Whatever its flags say, everything asks but `locked` set
+    #    with `auto` clear; the counter is still one above it.
+    for was in states:
+        before = signed(lock(signer="mgr-old", counter=7, locked=was[0], auto=was[1]))
+        for locked, auto in states:
+            got = request_case(f"by_a_removed_manager_{words[was]}_to_{words[(locked, auto)]}", None, locked=locked, auto=auto, previous=before)
+            assert got["counter"] == "8" and got["confirmation"] == ("routine" if (locked, auto) == (True, False) else "fresh")
+    for name, by in [("a_member_without_manage", "viewer-1"), ("a_service", "svc-1")]:
+        for locked, auto in [(False, True), (True, False)]:
+            got = request_case(f"by_{name}_open_to_{words[(locked, auto)]}", None, locked=locked, auto=auto, previous=signed(lock(signer=by, counter=3, locked=False, auto=True)))
+            assert got["counter"] == "4" and got["confirmation"] == ("routine" if (locked, auto) == (True, False) else "fresh")
+    request_case("a_previous_statement_just_below_2_to_the_62", None, previous=signed(lock(counter=COUNTER_MAX - 1)))
+    got = request_case("by_a_removed_manager_just_below_2_to_the_62", None, locked=True, auto=False, previous=signed(lock(signer="mgr-old", counter=COUNTER_MAX - 1)))
+    assert got["counter"] == str(COUNTER_MAX) and got["confirmation"] == "routine"
     request_case("a_host_the_list_doesnt_hold", None, host_id="dev-9")
+    # 3. The refusals. A forged previous statement: its flags changed, so
+    #    its signature no longer matches.
+    first = chain[0][1]["statement"]
+    forged = lock(counter=1, locked=False, auto=True, time=TIME)
+    assert parse_lock(first) == {**parse_lock(forged), "locked": True}
+    forged_past = (lock(signer="mgr-old", counter=3, locked=False), sign_as("mgr-old", lock(signer="mgr-old", counter=3, locked=True)))
+    garbage = bytes(range(64))
     for name, cls, kwargs in [
         ("a_host_id_outside_the_id_rule", "malformed", {"host_id": "dev/1"}),
-        ("a_previous_statement_that_doesnt_read", "malformed", {"previous": base[:-1]}),
+        ("a_previous_statement_that_doesnt_read", "malformed", {"previous": signed(base[:-1])}),
         ("a_frozen_list", "list_frozen", {"is_frozen": True}),
         ("an_absent_signer", "signer_unknown", {"signer": "mgr-new"}),
         ("a_removed_manager", "signer_not_manager", {"signer": "mgr-old"}),
@@ -608,29 +709,90 @@ def build(directory):
         ("a_host", "signer_not_manager", {"signer": "dev-1"}),
         ("the_recovery_key", "signer_not_manager", {"signer": RECOVERY_SIGNER}),
         ("an_ed25519_manager", "signer_not_p256", {"signer": "mgr-ed"}),
-        ("a_previous_statement_of_another_account", "mismatch", {"previous": lock(account="acct-2")}),
-        ("a_previous_statement_of_another_host", "mismatch", {"previous": lock(host_id="host-old")}),
-        ("a_previous_statement_at_2_to_the_62", "counter_refused", {"previous": lock(counter=COUNTER_MAX)}),
+        ("a_previous_statement_by_an_absent_signer", "signer_unknown", {"previous": signed(lock(signer="mgr-new"))}),
+        ("a_previous_statement_by_a_host", "signer_not_manager", {"previous": signed(lock(signer="dev-1"))}),
+        ("a_previous_statement_by_a_removed_host", "signer_not_manager", {"previous": signed(lock(signer="host-old"))}),
+        ("a_previous_statement_by_the_recovery_key", "signer_not_manager", {"previous": signed(lock(signer=RECOVERY_SIGNER))}),
+        ("a_previous_statement_by_an_ed25519_manager", "signer_not_p256", {"previous": signed(lock(signer="mgr-ed"))}),
+        ("a_forged_previous_statement", "bad_signature", {"previous": signed(forged, signature=sign_as("mgr-1", first))}),
+        ("a_forged_previous_statement_of_a_removed_manager", "bad_signature", {"previous": forged_past}),
+        ("a_previous_statement_signed_by_another_key", "bad_signature", {"previous": signed(base, by="viewer-1")}),
+        ("a_removed_managers_previous_statement_signed_by_a_current_one", "bad_signature", {"previous": signed(lock(signer="mgr-old"), by="mgr-1")}),
+        ("a_previous_statement_with_a_signature_with_high_s", "bad_signature", {"previous": signed(base, signature=high_s(sign_as("mgr-1", base)))}),
+        ("a_previous_statement_with_a_signature_of_63_bytes", "bad_signature", {"previous": signed(base, signature=sign_as("mgr-1", base)[:63])}),
+        ("a_previous_statement_with_no_signature", "bad_signature", {"previous": signed(base, signature=b"")}),
+        ("a_previous_statement_of_another_account", "mismatch", {"previous": signed(lock(account="acct-2"))}),
+        ("a_removed_managers_previous_statement_of_another_account", "mismatch", {"previous": signed(lock(signer="mgr-old", account="acct-2"))}),
+        ("a_previous_statement_of_another_host", "mismatch", {"previous": signed(lock(host_id="host-old"))}),
+        ("a_previous_statement_at_2_to_the_62", "counter_refused", {"previous": signed(lock(counter=COUNTER_MAX))}),
+        ("a_removed_managers_previous_statement_at_2_to_the_62", "counter_refused", {"previous": signed(lock(signer="mgr-old", counter=COUNTER_MAX))}),
         # The order: the first check that fails decides.
-        ("a_bad_host_id_and_a_bad_previous_statement", "malformed", {"host_id": "dev/1", "previous": base[:-1]}),
+        ("a_bad_host_id_and_a_bad_previous_statement", "malformed", {"host_id": "dev/1", "previous": signed(base[:-1])}),
         ("a_bad_host_id_and_an_absent_signer", "malformed", {"host_id": "dev/1", "signer": "mgr-new"}),
-        ("a_bad_previous_statement_and_a_frozen_list", "malformed", {"previous": base[:-1], "is_frozen": True}),
+        ("a_bad_previous_statement_and_a_frozen_list", "malformed", {"previous": signed(base[:-1]), "is_frozen": True}),
         ("a_frozen_list_and_an_absent_signer", "list_frozen", {"signer": "mgr-new", "is_frozen": True}),
-        ("an_absent_signer_and_another_account", "signer_unknown", {"signer": "mgr-new", "previous": lock(account="acct-2")}),
-        ("a_removed_manager_and_another_host", "signer_not_manager", {"signer": "mgr-old", "previous": lock(host_id="host-old")}),
-        ("an_ed25519_manager_and_another_account", "signer_not_p256", {"signer": "mgr-ed", "previous": lock(account="acct-2")}),
-        ("another_account_and_another_host", "mismatch", {"previous": lock(account="acct-2", host_id="host-old")}),
-        ("another_host_at_2_to_the_62", "mismatch", {"previous": lock(host_id="host-old", counter=COUNTER_MAX)}),
+        ("a_frozen_list_and_a_forged_previous_statement", "list_frozen", {"previous": signed(base, signature=garbage), "is_frozen": True}),
+        ("an_absent_signer_and_a_previous_statement_by_a_host", "signer_unknown", {"signer": "mgr-new", "previous": signed(lock(signer="dev-1"))}),
+        ("a_removed_manager_and_a_forged_previous_statement", "signer_not_manager", {"signer": "mgr-old", "previous": signed(base, signature=garbage)}),
+        ("an_ed25519_manager_and_another_account", "signer_not_p256", {"signer": "mgr-ed", "previous": signed(lock(account="acct-2"))}),
+        ("a_previous_statement_by_an_absent_signer_with_a_bad_signature", "signer_unknown", {"previous": signed(lock(signer="mgr-new"), signature=garbage)}),
+        ("a_previous_statement_by_a_host_of_another_account", "signer_not_manager", {"previous": signed(lock(signer="dev-1", account="acct-2"))}),
+        ("a_previous_statement_by_an_ed25519_manager_with_a_bad_signature", "signer_not_p256", {"previous": signed(lock(signer="mgr-ed"), signature=garbage)}),
+        ("a_forged_previous_statement_of_another_account", "bad_signature", {"previous": signed(lock(account="acct-2"), signature=garbage)}),
+        ("another_account_and_another_host", "mismatch", {"previous": signed(lock(account="acct-2", host_id="host-old"))}),
+        ("another_host_at_2_to_the_62", "mismatch", {"previous": signed(lock(host_id="host-old", counter=COUNTER_MAX))}),
     ]:
         request_case(name, cls, **kwargs)
-    assert requests[-2]["expect"]["reason"] == PREVIOUS_ACCOUNT and requests[-1]["expect"]["reason"] == PREVIOUS_HOST
     by_name = {c["name"]: c["expect"] for c in requests}
-    assert by_name["a_bad_host_id_and_a_bad_previous_statement"]["reason"] == "host_id is outside the id rule"
+    for name, reason in [
+        ("a_bad_host_id_and_a_bad_previous_statement", "host_id is outside the id rule"),
+        ("an_absent_signer", UNKNOWN),
+        ("an_absent_signer_and_a_previous_statement_by_a_host", UNKNOWN),
+        ("a_previous_statement_by_an_absent_signer", PREVIOUS + UNKNOWN),
+        ("a_previous_statement_by_a_host", PREVIOUS + NO_KEY),
+        ("a_previous_statement_by_an_ed25519_manager", PREVIOUS + NOT_P256),
+        ("a_forged_previous_statement", PREVIOUS + SIG_BAD),
+        ("a_forged_previous_statement_of_a_removed_manager", PREVIOUS + SIG_BAD),
+        ("a_previous_statement_with_a_signature_of_63_bytes", PREVIOUS + SIG_LENGTH),
+        ("another_account_and_another_host", PREVIOUS + OTHER_ACCOUNT),
+        ("another_host_at_2_to_the_62", PREVIOUS_HOST),
+        ("a_previous_statement_at_2_to_the_62", NO_NEXT),
+    ]:
+        assert by_name[name]["reason"] == reason, (name, by_name[name])
 
-    seven = enc(dec(lock(signer="mgr-new"))[:7])
-    other_key = lambda data: sign_as("viewer-1", data)
+    # The refusals a Station and a custodian share: every check before the
+    # counter, each with the counter rule satisfied (a first statement,
+    # nothing held or seen), and the order between them.
+    before_the_counter = [
+        ("truncated", "malformed", base[:-1], {}),
+        ("locked_2", "malformed", fields_with(5, b"\x02"), {}),
+        ("a_frozen_list", "list_frozen", base, {"is_frozen": True}),
+        ("an_absent_signer", "signer_unknown", lock(signer="mgr-new"), {}),
+        ("a_removed_manager", "signer_not_manager", lock(signer="mgr-old"), {}),
+        ("a_removed_manager_switching_off", "signer_not_manager", lock(signer="mgr-old", locked=False, auto=False), {}),
+        ("a_member_without_manage", "signer_not_manager", lock(signer="viewer-1"), {}),
+        ("a_service", "signer_not_manager", lock(signer="svc-1"), {}),
+        ("a_host", "signer_not_manager", lock(signer="dev-1"), {}),
+        ("a_removed_host", "signer_not_manager", lock(signer="host-old"), {}),
+        ("the_recovery_key", "signer_not_manager", lock(signer=RECOVERY_SIGNER), {}),
+        ("an_ed25519_manager", "signer_not_p256", lock(signer="mgr-ed"), {}),
+        ("a_signature_with_high_s", "bad_signature", base, {"signature": high_s(sign_as("mgr-1", base))}),
+        ("a_signature_by_another_key", "bad_signature", base, {"signature": other_key(base)}),
+        ("a_signature_of_63_bytes", "bad_signature", base, {"signature": sign_as("mgr-1", base)[:63]}),
+        ("a_signature_of_another_statement", "bad_signature", base, {"signature": sign_as("mgr-1", lock(locked=False))}),
+        ("another_account", "mismatch", lock(account="acct-2"), {}),
+        # The order: the first check that fails decides.
+        ("seven_fields_by_an_absent_signer", "malformed", seven, {}),
+        ("truncated_on_a_frozen_list", "malformed", base[:-1], {"is_frozen": True}),
+        ("an_absent_signer_on_a_frozen_list", "list_frozen", lock(signer="mgr-new"), {"is_frozen": True}),
+        ("an_absent_signer_with_a_bad_signature", "signer_unknown", lock(signer="mgr-new"), {"signature": other_key(base)}),
+        ("a_removed_manager_with_a_bad_signature", "signer_not_manager", lock(signer="mgr-old"), {"signature": other_key(base)}),
+        ("an_ed25519_manager_with_a_bad_signature", "signer_not_p256", lock(signer="mgr-ed"), {"signature": other_key(base)}),
+        ("an_absent_signer_for_another_account", "signer_unknown", lock(signer="mgr-new", account="acct-2"), {}),
+        ("another_account_with_a_bad_signature", "bad_signature", lock(account="acct-2"), {"signature": other_key(base)}),
+    ]
 
-    # A Station's and a custodian's verifier.
+    # A Station's verifier.
     verify = []
 
     def verify_case(name, cls, data, held, signature=None, is_frozen=False):
@@ -647,51 +809,75 @@ def build(directory):
             }
         )
 
-    def parse_or_none(data):
-        fields, _ = outcome(parse_lock, data)
-        return fields["signer"] if fields else "mgr-1"
-
     for name, made in chain:
         verify_case(name, None, made["statement"], parse_lock(made["statement"])["counter"] - 1)
     verify_case("at_2_to_the_62", None, lock(counter=COUNTER_MAX), COUNTER_MAX - 1)
     verify_case("for_a_host_the_list_doesnt_hold", None, lock(host_id="dev-9"), 0)
     verify_case("for_a_removed_host", None, lock(host_id="host-old"), 0)
+    for name, cls, data, kwargs in before_the_counter:
+        verify_case(name, cls, data, 0, **kwargs)
     for name, cls, data, held, kwargs in [
-        ("truncated", "malformed", base[:-1], 0, {}),
-        ("locked_2", "malformed", fields_with(5, b"\x02"), 0, {}),
-        ("a_frozen_list", "list_frozen", base, 0, {"is_frozen": True}),
-        ("an_absent_signer", "signer_unknown", lock(signer="mgr-new"), 0, {}),
-        ("a_removed_manager", "signer_not_manager", lock(signer="mgr-old"), 0, {}),
-        ("a_removed_manager_switching_off", "signer_not_manager", lock(signer="mgr-old", locked=False, auto=False), 0, {}),
-        ("a_member_without_manage", "signer_not_manager", lock(signer="viewer-1"), 0, {}),
-        ("a_service", "signer_not_manager", lock(signer="svc-1"), 0, {}),
-        ("a_host", "signer_not_manager", lock(signer="dev-1"), 0, {}),
-        ("a_removed_host", "signer_not_manager", lock(signer="host-old"), 0, {}),
-        ("the_recovery_key", "signer_not_manager", lock(signer=RECOVERY_SIGNER), 0, {}),
-        ("an_ed25519_manager", "signer_not_p256", lock(signer="mgr-ed"), 0, {}),
-        ("a_signature_with_high_s", "bad_signature", base, 0, {"signature": high_s(sign_as("mgr-1", base))}),
-        ("a_signature_by_another_key", "bad_signature", base, 0, {"signature": other_key(base)}),
-        ("a_signature_of_63_bytes", "bad_signature", base, 0, {"signature": sign_as("mgr-1", base)[:63]}),
-        ("a_signature_of_another_statement", "bad_signature", base, 0, {"signature": sign_as("mgr-1", lock(locked=False))}),
-        ("another_account", "mismatch", lock(account="acct-2"), 0, {}),
         ("the_held_counter_again", "counter_refused", lock(counter=3), 3, {}),
         ("two_above_the_held_counter", "counter_refused", lock(counter=3), 1, {}),
         ("below_the_held_counter", "counter_refused", lock(counter=3), 9, {}),
         ("the_first_statement_at_counter_2", "counter_refused", lock(counter=2), 0, {}),
         ("held_at_the_largest_u64", "counter_refused", lock(counter=1), 2**64 - 1, {}),
         # The order: the first check that fails decides.
-        ("seven_fields_by_an_absent_signer", "malformed", seven, 0, {}),
-        ("truncated_on_a_frozen_list", "malformed", base[:-1], 0, {"is_frozen": True}),
-        ("an_absent_signer_on_a_frozen_list", "list_frozen", lock(signer="mgr-new"), 0, {"is_frozen": True}),
-        ("an_absent_signer_with_a_bad_signature", "signer_unknown", lock(signer="mgr-new"), 0, {"signature": other_key(base)}),
-        ("a_removed_manager_with_a_bad_signature", "signer_not_manager", lock(signer="mgr-old"), 0, {"signature": other_key(base)}),
-        ("an_ed25519_manager_with_a_bad_signature", "signer_not_p256", lock(signer="mgr-ed"), 0, {"signature": other_key(base)}),
-        ("an_absent_signer_for_another_account", "signer_unknown", lock(signer="mgr-new", account="acct-2"), 0, {}),
-        ("another_account_with_a_bad_signature", "bad_signature", lock(account="acct-2"), 0, {"signature": other_key(base)}),
         ("a_bad_signature_at_a_wrong_counter", "bad_signature", lock(counter=3), 0, {"signature": other_key(base)}),
         ("another_account_at_a_wrong_counter", "mismatch", lock(account="acct-2", counter=3), 0, {}),
     ]:
         verify_case(name, cls, data, held, **kwargs)
+
+    # A custodian's verifier, reading the host's statement from a Station.
+    for_custodian = []
+
+    def custodian_case(name, cls, data, seen, signature=None, is_frozen=False):
+        signature = sign_as(parse_or_none(data), data) if signature is None else signature
+        got, refused = outcome(verify_host_lock_for_custodian, lists[is_frozen], data, signature, seen)
+        for_custodian.append(
+            {
+                "name": name,
+                "statement": data.hex(),
+                "signature": signature.hex(),
+                "highest_seen": str(seen),
+                "frozen": is_frozen,
+                "expect": expect({"accepted": True}, refused, cls),
+            }
+        )
+
+    for name, made in chain:
+        # Read in turn: each is above the one seen before it.
+        custodian_case(name, None, made["statement"], parse_lock(made["statement"])["counter"] - 1)
+    for name, cls, data, seen in [
+        # The statement this custodian saw already, read again.
+        ("the_highest_seen_again", None, lock(counter=3), 3),
+        ("several_above_the_highest_seen", None, lock(counter=9, locked=False), 2),
+        ("none_seen_at_counter_5", None, lock(counter=5), 0),
+        ("at_2_to_the_62_seen_already", None, lock(counter=COUNTER_MAX), COUNTER_MAX),
+        ("for_a_host_the_list_doesnt_hold", None, lock(host_id="dev-9"), 0),
+        ("for_a_removed_host", None, lock(host_id="host-old"), 0),
+    ]:
+        custodian_case(name, cls, data, seen)
+    for name, cls, data, kwargs in before_the_counter:
+        custodian_case(name, cls, data, 0, **kwargs)
+    for name, cls, data, seen, kwargs in [
+        ("one_below_the_highest_seen", "counter_refused", lock(counter=3), 4, {}),
+        ("far_below_the_highest_seen", "counter_refused", lock(counter=3), 9, {}),
+        ("the_first_statement_after_a_later_one", "counter_refused", lock(counter=1), 2, {}),
+        ("seen_at_the_largest_u64", "counter_refused", lock(counter=COUNTER_MAX), 2**64 - 1, {}),
+        # The order: the first check that fails decides.
+        ("a_bad_signature_below_the_highest_seen", "bad_signature", lock(counter=3), 9, {"signature": other_key(base)}),
+        ("another_account_below_the_highest_seen", "mismatch", lock(account="acct-2", counter=3), 9, {}),
+    ]:
+        custodian_case(name, cls, data, seen, **kwargs)
+    # A statement a Station refuses for its counter and a custodian takes,
+    # and the reverse never: what a Station takes, a custodian that saw the
+    # one before it takes.
+    station = {c["name"]: c["expect"] for c in verify}
+    custodian = {c["name"]: c["expect"] for c in for_custodian}
+    assert station["the_held_counter_again"]["class"] == "counter_refused" and custodian["the_highest_seen_again"] == {"accepted": True}
+    for name, _ in chain:
+        assert station[name] == custodian[name] == {"accepted": True}
 
     # The host's own verifier, on dev-1.
     for_host = []
@@ -722,8 +908,17 @@ def build(directory):
         ("a_lock_and_the_off_switch_by_a_removed_manager", None, lock(signer="mgr-old", locked=True, auto=False), 0, {}),
         ("truncated", "malformed", base[:-1], 0, {}),
         ("auto_255", "malformed", fields_with(6, b"\xff"), 0, {}),
-        ("a_frozen_list", "list_frozen", base, 0, {"is_frozen": True}),
-        ("a_lock_by_a_removed_manager_on_a_frozen_list", "list_frozen", lock(signer="mgr-old"), 0, {"is_frozen": True}),
+        # A frozen list: the host judges at its committed head all the same,
+        # by the signer's standing there only.
+        ("a_lock_on_a_frozen_list", None, base, 0, {"is_frozen": True}),
+        ("a_clearing_one_on_a_frozen_list", None, lock(counter=4, locked=False, auto=True), 3, {"is_frozen": True}),
+        ("a_lock_by_a_removed_manager_on_a_frozen_list", None, lock(signer="mgr-old"), 0, {"is_frozen": True}),
+        ("a_clearing_one_by_a_removed_manager_on_a_frozen_list", "signer_not_manager", lock(signer="mgr-old", locked=False, auto=True), 0, {"is_frozen": True}),
+        ("a_lock_by_a_member_never_a_manager_on_a_frozen_list", "signer_not_manager", lock(signer="viewer-1"), 0, {"is_frozen": True}),
+        ("a_lock_by_an_ed25519_manager_on_a_frozen_list", "signer_not_p256", lock(signer="mgr-ed"), 0, {"is_frozen": True}),
+        ("a_signature_by_another_key_on_a_frozen_list", "bad_signature", base, 0, {"signature": other_key(base), "is_frozen": True}),
+        ("another_host_on_a_frozen_list", "mismatch", lock(host_id="host-old"), 0, {"is_frozen": True}),
+        ("the_applied_counter_again_on_a_frozen_list", "counter_refused", lock(counter=3), 3, {"is_frozen": True}),
         ("an_absent_signer", "signer_unknown", lock(signer="mgr-new"), 0, {}),
         ("a_clearing_one_by_a_removed_manager", "signer_not_manager", lock(signer="mgr-old", locked=False, auto=True), 0, {}),
         ("a_lock_by_a_member_never_a_manager", "signer_not_manager", lock(signer="viewer-1"), 0, {}),
@@ -745,7 +940,7 @@ def build(directory):
         # The order: the first check that fails decides.
         ("seven_fields_by_an_absent_signer", "malformed", seven, 0, {}),
         ("truncated_on_a_frozen_list", "malformed", base[:-1], 0, {"is_frozen": True}),
-        ("an_absent_signer_on_a_frozen_list", "list_frozen", lock(signer="mgr-new"), 0, {"is_frozen": True}),
+        ("an_absent_signer_on_a_frozen_list", "signer_unknown", lock(signer="mgr-new"), 0, {"is_frozen": True}),
         ("an_absent_signer_with_a_bad_signature", "signer_unknown", lock(signer="mgr-new"), 0, {"signature": other_key(base)}),
         ("a_clearing_one_by_a_removed_manager_with_a_bad_signature", "signer_not_manager", lock(signer="mgr-old", locked=False), 0, {"signature": other_key(base)}),
         ("an_ed25519_manager_with_a_bad_signature", "signer_not_p256", lock(signer="mgr-ed"), 0, {"signature": other_key(base)}),
@@ -760,9 +955,9 @@ def build(directory):
 
     # Every code of each order is made by a case, and no other; a name
     # is one case's.
-    for cases in (statements, parse_refused, requests, verify, for_host):
+    for cases in (statements, parse_refused, requests, verify, for_custodian, for_host):
         assert len({c["name"] for c in cases}) == len(cases)
-    for name, cases in (("request", requests), ("verify", verify), ("verify_for_host", for_host)):
+    for name, cases in (("request", requests), ("verify", verify), ("verify_for_custodian", for_custodian), ("verify_for_host", for_host)):
         made = {c["expect"]["class"] for c in cases if "class" in c["expect"]}
         assert made == set(ORDER[name]), (name, made)
         assert any("class" not in c["expect"] for c in cases), name
@@ -786,6 +981,7 @@ def build(directory):
         "parse_refused": parse_refused,
         "requests": requests,
         "verify": verify,
+        "verify_for_custodian": for_custodian,
         "verify_for_host": for_host,
         "order": ORDER,
     }

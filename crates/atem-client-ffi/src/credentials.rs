@@ -998,7 +998,7 @@ fn floor_info(f: &Floor) -> CredFloor {
     }
 }
 
-fn signed_of(s: &CredSigned) -> Signed {
+pub(crate) fn signed_of(s: &CredSigned) -> Signed {
     Signed {
         statement: s.statement.clone(),
         signature: s.signature.clone(),
