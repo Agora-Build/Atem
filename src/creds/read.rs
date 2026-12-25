@@ -197,12 +197,14 @@ pub enum Take {
     Key,
 }
 
-/// A credential found: its reference, the scope and version of its row, and
-/// what was taken of it (a value is wiped when dropped).
+/// A credential found: its reference, the scope and version of its row, the
+/// hash of the row's sealed text (another for each writing of it), and what
+/// was taken of it (a value is wiped when dropped).
 pub struct Found {
     pub reference: Reference,
     pub scope: Scope,
     pub version: u64,
+    pub ct_hash: Hash32,
     pub content: OpenedContent,
 }
 
@@ -1077,6 +1079,7 @@ impl Reader<'_> {
                     reference: reference.clone(),
                     scope: scope.clone(),
                     version: row.version,
+                    ct_hash: row.ct_hash,
                     content,
                 }));
             }

@@ -1,6 +1,7 @@
 //! Credentials' values replaced in what is shown: in a voice agent's answers
 //! (`agora::Values`) and in the output of a command run with them (`run`).
-//! A value is found as it is, not in another encoding.
+//! A value is found as it is, not in another encoding, and without the
+//! newlines at its end: a shell's `$(…)` and many programs drop them.
 use std::cmp::Reverse;
 
 use zeroize::Zeroizing;
@@ -11,6 +12,10 @@ pub struct Hidden(Vec<(Zeroizing<String>, String)>);
 impl Hidden {
     /// `values`: an empty one has nothing to hide.
     pub fn new(mut values: Vec<(Zeroizing<String>, String)>) -> Self {
+        for (value, _) in &mut values {
+            let end = value.trim_end_matches(['\r', '\n']).len();
+            value.truncate(end);
+        }
         values.retain(|(value, _)| !value.is_empty());
         values.sort_by_key(|(value, _)| Reverse(value.len()));
         Self(values)
@@ -95,6 +100,24 @@ mod tests {
             }
             let each: Vec<&[u8]> = bytes.chunks(1).chain([&[][..]]).collect();
             assert_eq!(streamed(&values, &each), shown, "{text:?}");
+        }
+    }
+
+    /// The newlines at a value's end aren't part of what is looked for, and
+    /// are passed on where they are; one that is nothing else hides nothing.
+    #[test]
+    fn a_value_is_hidden_without_the_newlines_at_its_end() {
+        let values = hidden(&[
+            ("one\ntwo\n", "[KEY]"),
+            ("dos\r\n", "[DOS]"),
+            ("\n", "[END]"),
+        ]);
+        for (text, shown) in [
+            ("one\ntwo\n", "[KEY]\n"),
+            ("one\ntwo and more\n", "[KEY] and more\n"),
+            ("dos dos\r\none\n", "[DOS] [DOS]\r\none\n"),
+        ] {
+            assert_eq!(streamed(&values, &[text.as_bytes()]), shown);
         }
     }
 

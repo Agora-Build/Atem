@@ -24,7 +24,7 @@
 //! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (or two `Host` headers) | 403 | `permission_error` (`host_not_allowed`) |
 //! | missing or wrong session token | 401 | `authentication_error` (`invalid_session_token`) |
 //! | a WebSocket upgrade, not for Anthropic (Codex falls back to HTTP at once) | 426 | `invalid_request_error` (`websocket_not_supported`) |
-//! | path not in `allowed_paths`, or one that leaves the key's base URL (`..`) | 404 | `not_found_error` (`not_found`) |
+//! | path not in `allowed_paths` | 404 | `not_found_error` (`not_found`) |
 //! | method not allowed for the path (`Allow` names it; nothing is forwarded) | 405 | `invalid_request_error` (`method_not_allowed`) |
 //! | body over `max_body_bytes` | 413 | `request_too_large` (`request_too_large`) |
 //! | [`ProxyRefusal::NoKey`] (`no_key`) | 401 | `authentication_error` |
@@ -52,8 +52,9 @@
 //! `/v1/responses` (every turn, SSE) and `/v1/memories/trace_summarize`
 //! (only with Codex's memories feature on), POST only; any other path an
 //! `allowed_paths` rule adds takes POST. A connection takes any path under
-//! its base URL and every method but `TRACE` (its answer repeats the
-//! request, the key included) and `CONNECT`.
+//! its base URL (none with a `..` in it, encoded or not) and every method
+//! but `TRACE` (its answer repeats the request, the key included) and
+//! `CONNECT`.
 //!
 //! Everything else, the upstream's own errors included, passes through as
 //! sent. Nothing here logs; keys and the token appear in no `Debug` output.
@@ -214,8 +215,8 @@ pub struct ProxyLimits {
     /// between body chunks either way. Never a limit on a whole stream.
     pub idle_timeout: Duration,
     /// Paths forwarded: exact, ending in `/*` for exactly one more segment
-    /// of `[A-Za-z0-9._:@-]`, or `/**` for every path. Queries pass through
-    /// unchecked.
+    /// of `[A-Za-z0-9._:@-]`, or `/**` for every path without a `..`.
+    /// Queries pass through unchecked.
     pub allowed_paths: Vec<String>,
     /// Lets the fake upstream be `http://` on loopback (tests, and the
     /// debug builds' `ATEM_TEST_CRED_UPSTREAM`).
@@ -512,7 +513,13 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     let uri = req.uri();
     let origin_form = uri.scheme().is_none() && uri.authority().is_none();
     if !origin_form || !shared.paths.iter().any(|r| r.allows(uri.path())) {
-        return not_forwarded(api);
+        return error(
+            api,
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            "not_found",
+            "Atem key proxy: path not forwarded",
+        );
     }
     if !methods_for(api, uri.path()).contains(&req.method().as_str()) {
         let mut resp = error(
@@ -545,9 +552,6 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     let Some(url) = upstream_url(&key.base_url, target, http_loopback(limits)) else {
         return no_key(api, "base_url_invalid", "the key's base URL is not allowed");
     };
-    if !under(&key.base_url, &url) {
-        return not_forwarded(api);
-    }
     let Some((name, value)) = key_header(&key.header) else {
         return no_key(api, "key_invalid", "the key is not usable as a header");
     };
@@ -855,17 +859,8 @@ fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<req
     reqwest::Url::parse(&url).ok()
 }
 
-/// Whether `url`, made of `base_url` and a path, is still under it: a dot
-/// segment, encoded or not, was resolved when it was parsed.
-fn under(base_url: &str, url: &reqwest::Url) -> bool {
-    reqwest::Url::parse(base_url).is_ok_and(|base| {
-        let rest = url.path().strip_prefix(base.path().trim_end_matches('/'));
-        base.origin() == url.origin() && rest.is_some_and(|rest| rest.starts_with('/'))
-    })
-}
-
 enum PathRule {
-    /// `/**`.
+    /// `/**`: every path that can't leave the base URL ([`climbs`]).
     Any,
     Exact(String),
     /// The prefix, ending in `/`, and one more segment.
@@ -896,7 +891,7 @@ impl PathRule {
 
     fn allows(&self, path: &str) -> bool {
         match self {
-            PathRule::Any => path.starts_with('/'),
+            PathRule::Any => path.starts_with('/') && !climbs(path),
             PathRule::Exact(p) => path == p,
             PathRule::OneSegment(prefix) => {
                 path.strip_prefix(prefix.as_str()).is_some_and(safe_segment)
@@ -913,6 +908,15 @@ fn safe_segment(s: &str) -> bool {
         && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:@-".contains(&b))
+}
+
+/// Whether `path` has a `..` between `/` or `\`, any of them written as it
+/// is or percent-encoded: `url` resolves only a whole encoded segment, and
+/// a server may decode before it resolves.
+fn climbs(path: &str) -> bool {
+    urlencoding::decode_binary(path.as_bytes())
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|segment| segment == b"..")
 }
 
 /// The agent's body, chunk by chunk, failing once past `max` bytes (with
@@ -1035,16 +1039,6 @@ fn no_key(api: Api, detail: &str, why: &str) -> Response<Body> {
         "permission_error",
         "no_key",
         &format!("no_key: {detail}: {why}"),
-    )
-}
-
-fn not_forwarded(api: Api) -> Response<Body> {
-    error(
-        api,
-        StatusCode::NOT_FOUND,
-        "not_found_error",
-        "not_found",
-        "Atem key proxy: path not forwarded",
     )
 }
 

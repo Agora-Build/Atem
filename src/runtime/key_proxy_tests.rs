@@ -1716,7 +1716,7 @@ async fn a_connection_s_calls_go_under_its_base_url_with_its_key() {
     for (method, target) in [
         (Method::POST, "/chat/completions"),
         (Method::GET, "/models/a%2Fb?limit=2&x=.."),
-        (Method::DELETE, "/files/1"),
+        (Method::DELETE, "/files/a..b/..."),
         (Method::PATCH, "/"),
     ] {
         let resp = ask(method.clone(), target).await.unwrap();
@@ -1738,7 +1738,8 @@ async fn a_connection_s_calls_go_under_its_base_url_with_its_key() {
 }
 
 /// Nothing goes outside the `base_url`, or by a method that would repeat
-/// the key: a path that leaves it, however written, is 404, `TRACE` 405, a
+/// the key: a path with a `..` between slashes of either kind, any of them
+/// encoded (once: a second time isn't looked for), is 404, `TRACE` 405, a
 /// WebSocket 426; and the temporary token is asked for.
 #[tokio::test]
 async fn a_connection_s_key_goes_nowhere_else() {
@@ -1754,8 +1755,14 @@ async fn a_connection_s_key_goes_nowhere_else() {
         "GET /../admin",
         "GET /../../",
         "GET /x/../../v1x",
+        "GET /x/../models",
         "GET /%2e%2e/admin",
         "GET /.%2E/admin",
+        "GET /..%2f..%2fadmin",
+        "GET /%2e%2e%2F%2e%2e%2Fadmin",
+        "GET /..%5cadmin",
+        "GET /x%2F..",
+        "GET /..\\admin",
         "GET http://127.0.0.1:1/models",
         "OPTIONS *",
         "CONNECT 127.0.0.1:1",
@@ -1769,10 +1776,6 @@ async fn a_connection_s_key_goes_nowhere_else() {
     );
     assert_eq!(raw_status(port, &head("GET /models", "another")).await, 401);
     assert!(up.seen().is_empty());
-    // One that stays under it goes there, resolved.
-    let request = head("GET /x/../models", proxy.token());
-    assert_eq!(raw_status(port, &request).await, 200);
-    assert_eq!(up.seen()[0].target, "/api/v1/models");
     let socket = client()
         .get(url(&proxy, "/realtime"))
         .bearer_auth(proxy.token())

@@ -5291,8 +5291,9 @@ for Astation's confirmation):
   answer to a refresh asked before it is ignored, so a resolve that finished
   just after the lock never brings the key back.
 - **Debug builds only:** `ATEM_TEST_CRED_UPSTREAM=http://127.0.0.1:<port>`,
-  read once by the runtime, points a resolved credential at a loopback fake
-  (the worker's proxy then allows `http` to it) with a dummy value,
+  read once by the runtime, and by `atem cred run` for a connection, points
+  a resolved credential at a loopback fake (the key proxy then allows `http`
+  to it) with a dummy value,
   `atem-test-<SHA-256 of the value>`, never the value itself; and
   `ATEM_TEST_CRED_REFRESH_MS`, read by the worker, shortens its refresh and
   its answer wait; both for the binary tests.

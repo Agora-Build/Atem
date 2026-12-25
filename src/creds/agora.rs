@@ -287,7 +287,8 @@ mod tests {
     use super::*;
 
     /// References get their values in a start request, and a text shown gets
-    /// the references back, in a JSON string too.
+    /// the references back, in a JSON string too; the newline at a value's
+    /// end stays, and a value repeated without it is hidden as well.
     #[test]
     fn values_go_in_and_are_hidden() {
         let values = Values(
@@ -300,7 +301,8 @@ mod tests {
             "list": ["credential:B", "credential:C", 3],
             "text": "not credential:A",
         });
-        let shown = body.clone();
+        let mut shown = body.clone();
+        shown["list"][0] = "credential:B\n".into();
         values.fill(&mut body);
         assert_eq!(
             body,
@@ -311,7 +313,10 @@ mod tests {
             })
         );
         assert_eq!(values.hide(&body.to_string()), shown.to_string());
-        assert_eq!(values.hide("bad key sk-1\"x\n"), "bad key credential:B");
+        for end in ["\n", ", try again"] {
+            let shown = format!("bad key credential:B{end}");
+            assert_eq!(values.hide(&format!("bad key sk-1\"x{end}")), shown);
+        }
     }
 
     /// A JSON answer that repeats a value stays the JSON it was, whatever

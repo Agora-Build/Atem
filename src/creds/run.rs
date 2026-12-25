@@ -2,9 +2,9 @@
 //! (designs/credentials.md "`atem cred run`", "Connections on the host"): a
 //! command with credentials in its environment.
 //!
-//! Every credential is looked up before anything starts, all in one read
-//! ([`Lookups::read`], as `atem cred get`'s): one that fails ends it with
-//! its exit code. The command then runs as this process's child:
+//! Every credential is looked up before anything starts, one after the
+//! other and each as `atem cred get` does it: one that fails ends it with its
+//! exit code. The command then runs as this process's child:
 //!
 //! - a named value is the variable of its name; an Agora connection sets
 //!   `AGORA_APP_ID`, by which `atem token` and `atem serv` find it again; a
@@ -73,6 +73,10 @@ fn usage(detail: impl Into<String>) -> Failure {
     Failure::new(1, "usage", detail)
 }
 
+fn twice(var: &str) -> Failure {
+    usage(format!("{var} would be set twice"))
+}
+
 async fn ran(
     names: Vec<String>,
     env_file: Option<PathBuf>,
@@ -95,7 +99,7 @@ async fn ran(
             let named: Vec<Credential> = names.iter().map(|n| find(n)).collect::<Result<_, _>>()?;
             let mut filled = Vec::new();
             for (var, text) in lines {
-                filled.push(match agora::reference(&text) {
+                filled.push(match agora::reference(text.trim()) {
                     Some(word) => (var, Line::Credential(find(word)?)),
                     None => (var, Line::Text(text)),
                 });
@@ -157,8 +161,8 @@ impl Credential {
                     )));
                 };
                 let key = reader.find(order, name, defaults, &Take::Key)?;
-                // Never one version's key to another's address.
-                if (&key.scope, key.version) != (&found.scope, found.version) {
+                // Never one row's key to another's address.
+                if key.ct_hash != found.ct_hash {
                     return Err(Failure::unavailable(format!(
                         "{name} was changed while it was read; run it again"
                     )));
@@ -199,19 +203,24 @@ fn is_variable(name: &str) -> bool {
 }
 
 /// How the variables of a connection to `service` begin: its letters in
-/// upper case, `_` for every other character.
+/// upper case, its digits, `_` for every other character, and before a
+/// digit at the start.
 fn prefix(service: &str) -> String {
     let of = |c: char| match c {
-        c if c.is_ascii_alphabetic() => c.to_ascii_uppercase(),
+        c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
         _ => '_',
     };
-    service.chars().map(of).collect()
+    let digit = service.starts_with(|c: char| c.is_ascii_digit());
+    let before = digit.then_some('_').into_iter();
+    before.chain(service.chars().map(of)).collect()
 }
 
 /// What the command's environment gets.
 #[derive(Default)]
 struct Environment {
     set: BTreeMap<String, Zeroizing<String>>,
+    /// Whether an Agora connection gave the App ID in it.
+    connected: bool,
     /// The secrets in it, each with what is shown in its place.
     hidden: Vec<(Zeroizing<String>, String)>,
     /// Held while the command runs.
@@ -221,9 +230,15 @@ struct Environment {
 impl Environment {
     fn set(&mut self, var: &str, value: Zeroizing<String>) -> Result<(), Failure> {
         match self.set.insert(var.to_string(), value) {
-            Some(_) => Err(usage(format!("{var} would be set twice"))),
+            Some(_) => Err(twice(var)),
             None => Ok(()),
         }
+    }
+
+    /// An Agora connection's App ID, as the variable `var`.
+    fn app_id(&mut self, var: &str, app_id: String) -> Result<(), Failure> {
+        self.connected |= var == AGORA_APP_ID;
+        self.set(var, app_id.into())
     }
 
     /// `value`, `reference`'s, as the variable `var`; hidden in the output.
@@ -247,7 +262,7 @@ impl Environment {
             Gives::Value(_) => Err(usage(format!(
                 "{name} isn't a valid variable name; write VAR=credential:{name} in a file and give it with --env-file"
             ))),
-            Gives::AppId(app_id) => self.set(AGORA_APP_ID, app_id.into()),
+            Gives::AppId(app_id) => self.app_id(AGORA_APP_ID, app_id),
             Gives::Service(key) => {
                 let proxy = address(key).await.map_err(|e| {
                     Failure::unavailable(format!("no local address for {name}: {e:#}"))
@@ -270,7 +285,7 @@ impl Environment {
         };
         match gives {
             Gives::Value(value) => self.secret(var, value, &reference),
-            Gives::AppId(app_id) => self.set(var, app_id.into()),
+            Gives::AppId(app_id) => self.app_id(var, app_id),
             Gives::Service(_) => {
                 let service = prefix(reference.service().unwrap_or_default());
                 Err(usage(format!(
@@ -282,35 +297,41 @@ impl Environment {
     }
 
     /// The command's whole environment: this process's with what is set. An
-    /// App ID that is set comes without the certificate another one had.
-    fn whole(&self) -> Vec<(OsString, OsString)> {
+    /// App ID that is set comes without the certificate another one had, and
+    /// a connection's takes none beside it: `atem` inside would sign with
+    /// that one.
+    fn whole(&self) -> Result<Vec<(OsString, OsString)>, Failure> {
+        if self.connected && self.set.contains_key(AGORA_APP_CERTIFICATE) {
+            return Err(twice(AGORA_APP_CERTIFICATE));
+        }
         let app = self.set.contains_key(AGORA_APP_ID);
         let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
             .filter(|(name, _)| !(app && name == AGORA_APP_CERTIFICATE))
             .collect();
         let set = self.set.iter();
         vars.extend(set.map(|(var, value)| (var.into(), value.as_str().into())));
-        if self.addresses.is_empty() {
+        Ok(if self.addresses.is_empty() {
             vars
         } else {
             worker_creds::to_loopback(vars)
-        }
+        })
     }
 
     /// Runs `command` to its end, through [`Relay`]s in a session. Ctrl-C
     /// and Ctrl-\ are the command's to act on, as the terminal sends them
-    /// to it too; what asks this process to end is passed on to it.
+    /// to it too, and stay ignored where they were; what asks this process
+    /// to end (SIGTERM) is passed on to it.
     async fn run(self, command: &[OsString], in_session: bool) -> Result<ExitStatus, Failure> {
         let program = command[0].display();
         let failed = |e: std::io::Error| Failure::new(1, "command", format!("{program}: {e}"));
         let mut child = tokio::process::Command::new(&command[0]);
-        child.args(&command[1..]).env_clear().envs(self.whole());
+        child.args(&command[1..]).env_clear().envs(self.whole()?);
         if in_session {
             child.stdout(Stdio::piped()).stderr(Stdio::piped());
         }
-        let _typed = [SignalKind::interrupt(), SignalKind::quit()].map(signal);
+        let _typed = [SignalKind::interrupt(), SignalKind::quit()]
+            .map(|typed| (!ignored(typed)).then(|| signal(typed)));
         let mut terminate = signal(SignalKind::terminate()).map_err(failed)?;
-        let mut hangup = signal(SignalKind::hangup()).map_err(failed)?;
         let mut child = child.spawn().map_err(failed)?;
         let hidden = Hidden::new(self.hidden);
         let mut out = Relay::new(child.stdout.take(), std::io::stdout(), &hidden);
@@ -320,8 +341,7 @@ impl Environment {
                 () = out.pass() => {}
                 () = err.pass() => {}
                 status = child.wait() => break status.map_err(failed)?,
-                _ = terminate.recv() => pass_on(&child, libc::SIGTERM),
-                _ = hangup.recv() => pass_on(&child, libc::SIGHUP),
+                _ = terminate.recv() => terminate_too(&child),
             }
         };
         out.end().await;
@@ -330,11 +350,23 @@ impl Environment {
     }
 }
 
-/// Sends `child`, not waited for yet, `signal`.
-fn pass_on(child: &Child, signal: libc::c_int) {
+/// Whether this process was started with `signal` ignored, as `nohup` or a
+/// script's `&` does: a handler here would end that, for the command too.
+fn ignored(signal: SignalKind) -> bool {
+    // SAFETY: with no new action the call only writes the one in force to
+    // `now`, which all zeros is a value of.
+    unsafe {
+        let mut now: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal.as_raw_value(), std::ptr::null(), &mut now) == 0
+            && now.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Sends `child`, not waited for yet, SIGTERM.
+fn terminate_too(child: &Child) {
     if let Some(pid) = child.id() {
         // SAFETY: the pid is this process's own child, not reaped.
-        unsafe { libc::kill(pid as libc::pid_t, signal) };
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
     }
 }
 
@@ -398,13 +430,13 @@ impl<'a, R: AsyncRead + AsRawFd + Unpin, W: Write> Relay<'a, R, W> {
         self.held.extend_from_slice(bytes);
         let (text, done) = self.hidden.pass(&self.held, more);
         self.held.drain(..done);
-        if self
-            .to
-            .write_all(&text)
-            .and_then(|()| self.to.flush())
-            .is_err()
-        {
+        if let Err(e) = self.to.write_all(&text).and_then(|()| self.to.flush()) {
             self.from = None;
+            // A reader that left needs no word.
+            if e.kind() != std::io::ErrorKind::BrokenPipe {
+                let said = "atem cred: the command's output can't be written";
+                let _ = writeln!(std::io::stderr(), "{said}: {e}");
+            }
         }
     }
 }
@@ -415,4 +447,117 @@ fn unread(fd: RawFd) -> usize {
     // SAFETY: FIONREAD writes one int, to `waiting`.
     unsafe { libc::ioctl(fd, libc::FIONREAD, &mut waiting) };
     usize::try_from(waiting).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+
+    use atem_client::credentials::Change;
+    use atem_client::encoding::Hash32;
+
+    use super::super::scenario::{Account, Books, put_connection, reference};
+    use super::super::station::{CredStation, DeviceView, FileStation, RowView, StationError};
+    use super::super::tests::Host;
+    use super::*;
+    use crate::memory::statements::SignedWire;
+    use crate::runtime::session_project::Place;
+
+    #[test]
+    fn a_services_variables() {
+        for (service, begins) in [
+            ("OpenRouter", "OPENROUTER"),
+            ("Open Router", "OPEN_ROUTER"),
+            ("S3 Storage", "S3_STORAGE"),
+            ("11Labs", "_11LABS"),
+            ("a.b-c_d", "A_B_C_D"),
+        ] {
+            assert_eq!(prefix(service), begins);
+            assert!(is_variable(begins));
+        }
+    }
+
+    /// A Station whose owner replaces a credential after the first `GET
+    /// device`.
+    struct Replaced {
+        first: FileStation,
+        then: FileStation,
+        devices: Cell<u32>,
+    }
+
+    impl Replaced {
+        fn now(&self) -> &FileStation {
+            match self.devices.get() {
+                0 | 1 => &self.first,
+                _ => &self.then,
+            }
+        }
+    }
+
+    impl CredStation for Replaced {
+        fn device(&self) -> Result<DeviceView, StationError> {
+            self.devices.set(self.devices.get() + 1);
+            self.now().device()
+        }
+
+        fn manifests(
+            &self,
+            scopes: &[Hash32],
+        ) -> Result<BTreeMap<[u8; 32], SignedWire>, StationError> {
+            self.now().manifests(scopes)
+        }
+
+        fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
+            self.now().row(scope, name)
+        }
+    }
+
+    /// A connection deleted and added again between the reads of its address
+    /// and of its key has the same scope and version: the new key still
+    /// never goes with the old address.
+    #[test]
+    fn a_key_never_goes_with_another_rows_address() {
+        let global = Scope::Global;
+        let name = "Open Router:team";
+        let connection = |url: &str, key: &str| {
+            put_connection(&global, name, &[("base_url", url)], &[("api_key", key)])
+        };
+        let host = Host::new();
+        let mut books = Books::new(Account::new());
+        books.commit(vec![connection("https://old.example/v1", "OLD-KEY")]);
+        let first = books.doc();
+        books.commit(vec![Change::Delete {
+            scope: global.clone(),
+            reference: reference(name),
+        }]);
+        books.commit(vec![connection("https://new.example/v1", "NEW-KEY")]);
+        let then = books.doc();
+
+        let (local, place) = (host.local(), Place::default());
+        let order = [global.clone()];
+        let version = |station: &FileStation| {
+            let reader = local.reader(station, &host.agent, &place);
+            let found = reader.find(&order, name, &[], &Take::Content);
+            found.unwrap().version
+        };
+        let replaced = Replaced {
+            first: FileStation::new(first),
+            then: FileStation::new(then),
+            devices: Cell::new(0),
+        };
+        assert_eq!(version(&replaced.first), 1);
+        let find = |station: &dyn CredStation| {
+            let reader = local.reader(station, &host.agent, &place);
+            Credential::find(&reader, &order, name, &[]).map(|found| match found.gives {
+                Gives::Service(key) => key.base_url,
+                _ => panic!("{name} is a service"),
+            })
+        };
+        let refused = find(&replaced).unwrap_err();
+        let said = format!("{name} was changed while it was read; run it again");
+        assert_eq!((refused.exit, refused.detail), (1, said));
+        assert_eq!(version(&replaced.then), 1);
+        assert_eq!(find(&replaced).unwrap(), "https://new.example/v1");
+    }
 }

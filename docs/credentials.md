@@ -186,15 +186,15 @@ the defaults set here are plain files under `~/.config/atem/cred/`, removed by
 ```sh
 atem cred run OPENAI_API_KEY SENTRY_DSN -- ./deploy.sh
 atem cred run Agora:prod -- atem token rtc create --channel test
-atem cred run FishAudio:demo -- ./voice-test.sh
+atem cred run "Fish Audio:demo" -- ./voice-test.sh
 atem cred run --env-file app.env -- npm start
 ```
 
 | Named | The command gets |
 |---|---|
 | A value | An environment variable of that name |
-| An Agora connection | `AGORA_APP_ID`: `atem token` and `atem serv` inside the command use that connection. Its certificate isn't given |
-| A connection with a base URL | `<SERVICE>_BASE_URL` and `<SERVICE>_API_KEY` (`FishAudio` gives `FISHAUDIO_BASE_URL`): a local address and a temporary token. Atem forwards each call to the service with the real key, and both end with the command |
+| An Agora connection | `AGORA_APP_ID`: `atem token` and `atem serv` inside the command use that connection. In a terminal that holds in folders of the same project. Its certificate isn't given |
+| A connection with a base URL | `<SERVICE>_BASE_URL` and `<SERVICE>_API_KEY` (`Fish Audio` gives `FISH_AUDIO_BASE_URL`, `11Labs` gives `_11LABS_BASE_URL`): a local address and a temporary token. Atem forwards each call to the service with the real key, and both end with the command |
 
 An env file holds `VAR=credential:NAME` (or `credential:Service:name`,
 `credential:Service`) lines, which Atem fills in for the command, and any
@@ -203,8 +203,12 @@ too for a credential whose name isn't a valid variable name.
 
 If one name can't be used the command doesn't start: Atem says which, and
 exits with that name's code from the table above. Otherwise the exit code is
-the command's own. In an agent's session, a value the command prints is shown
-as `[NAME hidden by Atem]`.
+the command's own.
+
+In an agent's session, a value the command prints is shown as `[NAME hidden by
+Atem]`. There, a program the command leaves running can't write its output any
+more once the command has ended, and most programs then stop: put the `&` after
+`atem cred run …` itself, or send that program's output to a file.
 
 ### When the Station refuses
 

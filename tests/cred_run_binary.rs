@@ -196,17 +196,18 @@ fn a_command_gets_its_credentials() {
     assert!(!service.contains(API_KEY));
 }
 
-/// An env file: each `VAR=credential:REF` filled in, a service alone by its
-/// default, the other lines as they are, a named credential beside them;
-/// the file isn't written.
+/// An env file: each `VAR=credential:REF` filled in, also with spaces around
+/// the reference, a service alone by its default, the other lines as they
+/// are, a named credential beside them; the file isn't written.
 #[test]
 fn an_env_file_is_filled_in() {
     let host = Host::new();
     let file = host.checkout().join(".env");
-    let text = "# keys\nFISH=credential:fish-key\nAPP=\"credential:Agora\"\nDEV=credential:Agora:dev\n\nPORT=3000\nNOTE=not credential:KEY\n";
+    let text = "# keys\nFISH= credential:fish-key \nAPP=\"credential:Agora\"\nDEV=credential:Agora:dev\n\nPORT=3000\nNOTE= not credential:KEY\nAGORA_APP_ID=own\nAGORA_APP_CERTIFICATE=its\n";
     std::fs::write(&file, text).unwrap();
-    let show = "echo $FISH $APP $DEV $PORT $NOTE ${KEY-none}";
-    let all = format!("fish-1 {OTHER_APP_ID} {APP_ID} 3000 not credential:KEY");
+    let show =
+        "echo \"$FISH $APP $DEV $PORT$NOTE $AGORA_APP_ID $AGORA_APP_CERTIFICATE ${KEY-none}\"";
+    let all = format!("fish-1 {OTHER_APP_ID} {APP_ID} 3000 not credential:KEY own its");
     let filled = host.sh(&["--env-file", ".env"], show);
     assert_eq!(filled, format!("{all} none\n"));
     let filled = host.sh(&["KEY", "--env-file", ".env"], show);
@@ -232,6 +233,10 @@ fn the_exit_code_is_the_commands_or_the_lookups() {
     env("twice.env", "KEY=1\n");
     env("service.env", "X=credential:Open Router\n");
     env("broken.env", "A=1\nsk-secret\n");
+    let certificate = "AGORA_APP_CERTIFICATE=ffeeddccbbaa99887766554433221100\n";
+    env("certificate.env", certificate);
+    let both = format!("AGORA_APP_ID=credential:Agora:dev\n{certificate}");
+    env("both.env", &both);
     let started = host.checkout().join("started");
     let refused = |args: &[&str], code: i32, said: &str| {
         let ran = host.run(&[args, &["--", "touch", "started"]].concat());
@@ -268,6 +273,13 @@ fn the_exit_code_is_the_commands_or_the_lookups() {
         1,
         "KEY would be set twice",
     );
+    // It would sign in place of the connection's.
+    for args in [
+        &["Agora:dev", "--env-file", "certificate.env"][..],
+        &["--env-file", "both.env"],
+    ] {
+        refused(args, 1, "AGORA_APP_CERTIFICATE would be set twice");
+    }
     refused(
         &["--env-file", "service.env"],
         1,
@@ -300,7 +312,8 @@ fn the_exit_code_is_the_commands_or_the_lookups() {
 }
 
 /// Outside a session the command has the terminal itself, and Ctrl-C is the
-/// command's to answer; a request to end that only `atem` gets reaches it.
+/// command's to answer; a request to end that only `atem` gets reaches it;
+/// and a signal ignored before, as `nohup` does, stays ignored.
 #[test]
 fn a_command_has_the_terminal_and_the_signals() {
     let host = Host::new();
@@ -331,12 +344,23 @@ fn a_command_has_the_terminal_and_the_signals() {
     assert_eq!(child.wait().unwrap().code(), Some(5));
     out.read_to_string(&mut line).unwrap();
     assert_eq!(line, "READY\nCAUGHT\n");
+
+    let atem = support::atem_bin();
+    for signal in ["HUP", "INT", "QUIT"] {
+        let command = format!("kill -{signal} $$; echo alive");
+        let script = format!(
+            "trap '' {signal}; exec \"{}\" cred run KEY -- sh -c '{command}'",
+            atem.display()
+        );
+        assert_eq!(host.sh(&["PEM"], &script), "alive\n", "{signal}");
+    }
 }
 
 /// In an agent's session the command's output and errors come through with
 /// each value and temporary token hidden, wherever they were written in two;
 /// an App ID, an address and a file's own lines are no secret. The exit code
-/// is the command's, and what it leaves running isn't waited for.
+/// is the command's, and what it leaves running isn't waited for. Output
+/// that can't be written is said, a reader that left isn't.
 #[test]
 fn a_sessions_output_hides_the_values() {
     let host = Host::new();
@@ -352,6 +376,9 @@ run 1 KEY PEM --env-file .env -- sh -c 'printf "a%sb\n%s$VOICE $PORT\n" "$KEY" "
 run 2 Agora:dev "Open Router" -- sh -c 'echo $AGORA_APP_ID ${OPEN_ROUTER_BASE_URL%:*} $OPEN_ROUTER_API_KEY'
 run 3 KEY -- sh -c '(while [ ! -e "$OUT/done" ]; do sleep 0.1; done) & echo "$KEY"'
 run 4 KEY -- cat bytes
+run 5 PEM -- sh -c 'printf "%s and more" "$(printf %s "$PEM")"'
+"$ATEM" cred run KEY -- seq 1 100000 2> "$OUT/left" | head -n 1 > "$OUT/head"
+if [ -e /dev/full ]; then "$ATEM" cred run KEY -- echo hi > /dev/full 2> "$OUT/full"; fi
 "$ATEM" cred get KEY > "$OUT/get"
 "#,
     );
@@ -361,12 +388,20 @@ run 4 KEY -- cat bytes
     };
     let key = "[KEY hidden by Atem]";
     let shown =
-        format!("a{key}b\n[PEM hidden by Atem][fish-key hidden by Atem] 3000\n{key} sk-rep");
+        format!("a{key}b\n[PEM hidden by Atem]\n[fish-key hidden by Atem] 3000\n{key} sk-rep");
     assert_eq!(gave(1), ("9\n".into(), shown, format!("{key}\n")));
     let shown = format!("{APP_ID} http://127.0.0.1 [Open Router:team hidden by Atem]\n");
     assert_eq!(gave(2), ("0\n".into(), shown, String::new()));
     assert_eq!(gave(3), ("0\n".into(), format!("{key}\n"), String::new()));
     assert!(std::fs::read(out.join("4.out")).unwrap() == bytes);
+    let shown = "[PEM hidden by Atem] and more".to_string();
+    assert_eq!(gave(5), ("0\n".into(), shown, String::new()));
+    assert_eq!(read(&out.join("head")), "1\n");
+    assert_eq!(read(&out.join("left")), "");
+    if Path::new("/dev/full").exists() {
+        let said = "atem cred: the command's output can't be written: No space left on device (os error 28)\n";
+        assert_eq!(read(&out.join("full")), said);
+    }
     assert_eq!(read(&out.join("get")), "sk-repo");
 }
 
