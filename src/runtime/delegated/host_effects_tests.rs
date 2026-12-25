@@ -621,7 +621,7 @@ fn no_start_crosses_an_entry_whose_effects_arent_written() {
         let queued = host_task(&mut rig, &s, "HS_NO_CROSSING", start + HOUR);
         hold_host_work(&mut rig);
         ticks(&mut rig, 1);
-        // The view as a scheduling pass leaves it (`runtime.toml`'s routes).
+        // The view as a scheduling pass leaves it.
         rig.bridge.refresh_start_view();
         let check = |rig: &LocalRig| {
             let task = StartTask::of(&stored_record(rig, &queued));

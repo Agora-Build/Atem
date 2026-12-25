@@ -279,7 +279,7 @@ pub(super) fn count_received(
     )
 }
 
-/// Removes the counter rows whose window has passed : an
+/// Removes the counter rows whose window has passed: an
 /// hour row an hour after its item, a workflow's row two days after its
 /// latest one. Deletes nothing (and writes nothing) when none has.
 pub(super) fn prune_counters(db: &rusqlite::Connection, now: u64) -> Result<()> {
@@ -706,6 +706,48 @@ mod tests {
         count_send(&tx, config, from, "flow", 1_000)?;
         count_received(&tx, config, "flow", 1_000)?;
         Ok(tx.commit()?)
+    }
+
+    /// designs/messages-and-tasks.md §14: an ID is an item's id or its first
+    /// 8 or more characters; several matches are listed, none is "not
+    /// found".
+    #[test]
+    fn an_id_names_one_item_by_its_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let ids = [
+            "0a1b2c3d-0000-4000-8000-000000000001",
+            "0a1b2c3d-0000-4000-8000-000000000002",
+            "9f8e7d6c-0000-4000-8000-000000000003",
+        ];
+        for id in ids {
+            store
+                .db
+                .execute(
+                    "INSERT INTO outbox VALUES(?1,'{}','accepted','',0,0,0)",
+                    [id],
+                )
+                .unwrap();
+        }
+        let of = |id: &str| item_id(&store.db, id).map_err(|e| e.to_string());
+        assert_eq!(of(ids[1]).as_deref(), Ok(ids[1]));
+        assert_eq!(of("9f8e7d6c").as_deref(), Ok(ids[2]));
+        assert_eq!(of("9F8E7D6C-0000").as_deref(), Ok(ids[2]));
+        assert_eq!(
+            of("0a1b2c3d").unwrap_err(),
+            format!(
+                "0a1b2c3d is the start of several items: {}, {}",
+                ids[0], ids[1]
+            )
+        );
+        assert_eq!(of("9f8e7d6d").unwrap_err(), "not found: 9f8e7d6d");
+        for bad in ["9f8e7d6", "", "9f8e7d6%", "9f8e7d6_"] {
+            assert_eq!(
+                of(bad).unwrap_err(),
+                "an ID is an item's id, or its first 8 or more characters",
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

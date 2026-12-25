@@ -973,7 +973,10 @@ fn the_fake_mailbox_follows_the_put_rules() {
         PutRefusal::Forbidden
     );
     // Expired.
-    let mut fields = sender.fields(&to, head);
+    let mut fields = atem_client::host_mail::MailBody::from_object(&a)
+        .unwrap()
+        .1
+        .fields();
     fields.created_at -= 2 * 60 * 60 * 1000;
     fields.expires_at -= 2 * 60 * 60 * 1000;
     let expired = {
@@ -2517,8 +2520,9 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     let to = rig.receiver(1);
     let item = rig.sender.task("HM_RESENT");
     let request = rig.sender.request_of(&to, rig.log.log.head(), &item);
+    let waits = |s: &ResultPlain| state_of(s, &item.id) == Some(WorkState::Blocked);
     rig.put(&request);
-    rig.until_status("its status", |s| state_of(s, &item.id).is_some());
+    rig.until_status("no agent runs", waits);
     rig.within("marked done", || {
         rig.station().mailbox_positions().is_empty()
     });
@@ -2526,8 +2530,9 @@ fn a_resend_is_admitted_once_and_a_bad_time_is_reported() {
     rig.within("read again and done", || {
         rig.station().mailbox_positions().is_empty()
     });
-    rig.within("its status sent again", || rig.statuses().len() == 2);
-    let statuses = rig.statuses();
+    let waiting = || -> Vec<ResultPlain> { rig.statuses().into_iter().filter(waits).collect() };
+    rig.within("its status sent again", || waiting().len() == 2);
+    let statuses = waiting();
     let receipts = |s: &ResultPlain| match s {
         ResultPlain::Status {
             message_id,

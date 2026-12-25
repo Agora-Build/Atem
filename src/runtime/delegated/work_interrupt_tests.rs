@@ -857,8 +857,8 @@ fn a_rollback_of_a_task_whose_prompt_was_dropped_names_only_the_task() {
 }
 
 /// The task's sender holding `interrupt` (the bot, a service) rolls back
-/// its own task: its rollback task is the bot's, with no route. A sender without `interrupt` is
-/// `forbidden`, nothing written or stored.
+/// its own task: its rollback task is the bot's. A sender without
+/// `interrupt` is `forbidden`, nothing written or stored.
 #[test]
 fn a_services_rollback_task_is_its_own() {
     local_test(async |root| {

@@ -94,8 +94,10 @@ fn project<'a>(list: &'a Membership, me: Me<'_>, address: &str) -> Result<&'a Pr
 
 fn host<'a>(project: &'a Project, me: Me<'_>, part: Option<&str>) -> Result<&'a str, String> {
     let ids = || project.hosts.iter().map(String::as_str);
+    if let Some(host) = ids().find(|h| Some(*h) == part) {
+        return Ok(host);
+    }
     let found: Vec<&str> = match part {
-        Some(part) if ids().any(|h| h == part) => return Ok(ids().find(|h| *h == part).unwrap()),
         Some(part) => ids().filter(|h| h.starts_with(part)).collect(),
         None => ids().filter(|h| *h != me.host_id).collect(),
     };

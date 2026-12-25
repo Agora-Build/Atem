@@ -1,11 +1,11 @@
 //! Admission of host senders' mail on the receiving host, its store (the
 //! delegated host-work design II.4.2 step 7, II.4.4, II.7; host-work-v1
-//! §11.5, "On the receiving host"): its tables ([`TABLES`]). The decisions themselves are the bridge's (`admit_pass.rs`);
-//! here is what they keep.
+//! §11.5, "On the receiving host"): its tables ([`TABLES`]). The decisions
+//! themselves are the bridge's (`admit_pass.rs`); here is what they keep.
 //!
-//! - **Early stops** (`mail_stops`, ruling R38): a `cancel`
-//!   opened before its request (a free between two pages can open a later
-//!   object of a sender first) is kept, bound to its sender, its own object
+//! - **Early stops** (`mail_stops`, ruling R38): a `cancel` opened before
+//!   its request (a free between two pages can open a later object of a
+//!   sender first) is kept, bound to its sender, its own object
 //!   id, the task it names and its sender's membership epoch, until its
 //!   object's expiry (the mailbox's minute prune drops it, never under a
 //!   clock anchor: [`prune_stops`]); at most [`MAX_EARLY_STOPS`] per sender
@@ -152,9 +152,9 @@ pub fn take_row(tx: &Transaction, n: i64) -> Result<bool> {
     Ok(tx.execute("DELETE FROM mailbox_inbox WHERE n=?1", [n])? == 1)
 }
 
-/// Inbox row `row`, whose bytes no longer read, refused `malformed` with its evidence, marked
-/// for its sender (the copy was authenticated when it opened; review L2):
-/// never a removal without a decision. Kept as the mailbox keeps a
+/// Inbox row `row`, whose bytes no longer read, refused `malformed` with its
+/// evidence, marked for its sender (the copy was authenticated when it
+/// opened; review L2): never a removal without a decision. Kept as the mailbox keeps a
 /// refusal, a margin past its object's expiry (`now_ms` at least).
 pub fn refuse_unreadable(tx: &Transaction, row: &InboxRow, now_ms: u64) -> Result<()> {
     use super::mailbox_store::KEEP_MARGIN_MS;
@@ -179,9 +179,8 @@ pub fn hold_row(tx: &Transaction, n: i64) -> Result<()> {
     Ok(())
 }
 
-/// `row`, a `cancel` of `task_id` opened before its
-/// request, kept as an early stop until its expiry, bound to its sender's
-/// membership epoch now (`epoch`: after a removal and a re-add it no
+/// `row`, a `cancel` of `task_id` opened before its request, kept as an early
+/// stop until its expiry, bound to its sender's membership epoch now (`epoch`: after a removal and a re-add it no
 /// longer applies); false when its sender has [`MAX_EARLY_STOPS`] already
 /// (it stays in the inbox).
 pub fn keep_stop(tx: &Transaction, row: &InboxRow, task_id: &str, epoch: u64) -> Result<bool> {

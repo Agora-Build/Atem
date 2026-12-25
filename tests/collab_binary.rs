@@ -647,7 +647,11 @@ fn a_bad_address_reports_its_own_reason() {
         (1, "tag:b", "tag:b"),
         (2, "colab/collab-host/b", "collab"),
         (3, "collab/other", "collab-host"),
-        (4, "collab/collab-host/e", "a, b, c, d"),
+        (
+            4,
+            "collab/collab-host/e",
+            "its repos: github.com/agora-build/a, ",
+        ),
     ] {
         let error = refused(n, &["--task", "--to", to, "work"]);
         assert!(error.contains(why), "{to}: {error}");
@@ -824,7 +828,9 @@ fn a_vault_reference_arrives_as_its_exact_text_after_publication_retries() {
     let input = std::fs::read_to_string(b.join("input")).unwrap();
     assert!(input.contains(&digest));
     assert_eq!(input.matches(text).count(), 1);
-    assert_eq!(rig.status(id)["state"], "accepted");
+    within("the task's state", || {
+        rig.status(id)["state"] == "submitted"
+    });
 }
 
 #[test]
@@ -1531,7 +1537,7 @@ fn a_task_whose_sender_is_gone_completes_and_keeps_its_answer() {
     assert_eq!(status["reply"]["text"], "kept anyway", "{status}");
     let shown = owner_status(&rig, &id);
     assert!(
-        shown.contains(&format!("  {task}  completed  {ANSWER_IS_THE_REPLY}")),
+        shown.contains(&format!("{task}  completed  {ANSWER_IS_THE_REPLY}")),
         "{shown}"
     );
     assert!(shown.contains(" (submitted): kept anyway"), "{shown}");

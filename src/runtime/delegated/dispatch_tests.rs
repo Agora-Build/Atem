@@ -1039,7 +1039,7 @@ fn withdrawals_at_the_start_settle_from_the_event() {
             sessions: &mut rig.sessions,
         });
         let att = rig.bridge.host_work_attachment().unwrap().to_string();
-        // The view as a pass leaves it (its routes, the clock's reading).
+        // The view as a pass leaves it (the clock's reading).
         rig.bridge.take_reading();
         rig.bridge.refresh_start_view();
         let attempt = |rig: &LocalRig, task: &str| {

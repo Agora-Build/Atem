@@ -3682,11 +3682,13 @@ fn an_agent_a_service_prompted_sends_as_local() {
     task_in_its_turn(&rig, &mut r, &mut dev, "Ask the other agent to relay this");
     let directory = agent_run(&rig.fake, 1, &["message", "directory"]);
     assert_eq!(directory["code"], 0, "{directory}");
-    let to = format!("pair/{HOST}");
+    let lists = directory["stdout"].as_str().unwrap();
+    let this = format!("  host {HOST} (this host)\n");
     assert!(
-        directory["stdout"].as_str().unwrap().contains(&to),
-        "{directory}"
+        lists.starts_with("project pair  ") && lists.contains(&this),
+        "{lists}"
     );
+    let to = format!("pair/{HOST}");
     let sent = agent_run(
         &rig.fake,
         2,

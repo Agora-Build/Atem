@@ -2992,6 +2992,24 @@ mod tests {
     }
 
     #[test]
+    fn a_send_is_a_task_to_one_address() {
+        let send = |args: &[&str]| Cli::try_parse_from([&["atem", "message", "send"], args].concat());
+        let Ok(cli) = send(&["--task", "--to", "build/mac", "look"]) else { panic!("refused") };
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Message { command: MessageCommands::Send { task: true, to, text, .. } })
+                if to == "build/mac" && text == "look"
+        ));
+        for bad in [
+            &["--to", "build", "look"][..],
+            &["--task", "look"],
+            &["--task", "--to", "build", "--to", "web", "look"],
+        ] {
+            assert!(send(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn cred_status_is_gone() {
         assert!(Cli::try_parse_from(["atem", "cred", "status"]).is_err());
     }

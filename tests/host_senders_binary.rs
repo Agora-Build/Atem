@@ -2,9 +2,9 @@
 //! design Part II; host-work-v1 §11.5), end to end: host A and host B, each a real
 //! runtime on its own temp profile whose pinned device list gives each an
 //! encryption key and a shared project (`pair`, messaging on), each with a fake
-//! agent in a checkout of that project's repo and its relay link (Astation in the room: a paired
-//! host connects only through the relay since the owner's decision of
-//! 2026-12-20) to a fake Station of its own; the two fake Stations are one
+//! agent in a checkout of that project's repo and its relay link (Astation in
+//! the room: a paired host connects only through the relay since the owner's
+//! decision of 2026-12-20) to a fake Station of its own; the two fake Stations are one
 //! Station (the same account; each reached at its own fake's address),
 //! what one host puts for the other moved between them ([`Courier`]). Both
 //! Stations are online ([`Pump`]) and require each host's relay route
@@ -19,7 +19,7 @@ use atem_client::project_repos::ReposDocument;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 use support::astation::{ASTATION, Event, FakeAstation, write_verified_pairing};
 use support::delegated::{HostRig, WAIT, hosting_toml, private};
@@ -76,7 +76,7 @@ impl Host {
         let sandbox = Sandbox::new();
         let config = sandbox.config();
         assert_eq!(checkout(&sandbox.home, "backend"), REPO);
-        keep(&config, &repos());
+        keep(&config, repos());
         write_verified_pairing(&config, ACCOUNT, id, 1);
         write_pin(&config, log, id, 1, &secret(seed));
         SenderHost::write_enc_key(&config, 1, &secret(enc));
@@ -352,9 +352,12 @@ impl Drop for Host {
     }
 }
 
-/// [`PROJECT`]'s repos document.
-fn repos() -> ReposDocument {
-    ReposDocument::build(&project_id(PROJECT), &[REPO]).unwrap()
+/// [`PROJECT`]'s repos document: the same at every call (one build draws one
+/// salt).
+fn repos() -> &'static ReposDocument {
+    static DOCUMENT: LazyLock<ReposDocument> =
+        LazyLock::new(|| ReposDocument::build(&project_id(PROJECT), &[REPO]).unwrap());
+    &DOCUMENT
 }
 
 /// The two hosts, their shared device list, and the courier between their
@@ -660,7 +663,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
         .db()
         .query_row(
             "SELECT o.object_id FROM mail_status_sent s JOIN mail_outbox o ON o.n=s.outbox_n
-            WHERE s.message_id=?1",
+            WHERE s.task_id=?1",
             [&id],
             |r| r.get(0),
         )
