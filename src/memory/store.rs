@@ -847,28 +847,28 @@ mod tests {
     #[test]
     fn held_skill_versions_are_reported_once_and_cleared_by_a_later_one() {
         let s = Store::open_in_memory().unwrap();
-        let held = |name: &str, project: &str, version| HeldSkill {
-            scope: Scope::Project, project: project.into(), name: name.into(), version, seq: version * 10,
+        let held = |name: &str, repo: &str, version| HeldSkill {
+            scope: Scope::Repo(repo.into()), name: name.into(), version, seq: version * 10,
             reason: "encrypted field authentication failed".into(),
         };
         s.hold_skill(&held("deploy", "github.com/a/b", 2)).unwrap();
         s.hold_skill(&held("deploy", "github.com/a/b", 4)).unwrap();
-        s.hold_skill(&held("lint", "h1.0123abcd.ff", 1)).unwrap();
+        s.hold_skill(&held("lint", UNNAMED, 1)).unwrap();
         assert_eq!(s.take_new_held_skills().unwrap().len(), 3);
         // Pulled again: still held, not reported again.
         s.hold_skill(&held("deploy", "github.com/a/b", 2)).unwrap();
         assert!(s.take_new_held_skills().unwrap().is_empty());
         assert_eq!(s.held_skills().unwrap().len(), 3);
-        // A readable v3 replaces v2 only; another scope or project replaces nothing.
-        s.clear_held_skills(Scope::Project, "github.com/a/b", "deploy", 3).unwrap();
-        s.clear_held_skills(Scope::Global, "github.com/a/b", "deploy", 9).unwrap();
+        // A readable v3 replaces v2 only; another scope replaces nothing.
+        s.clear_held_skills(&Scope::Repo("github.com/a/b".into()), "deploy", 3).unwrap();
+        s.clear_held_skills(&Scope::Global, "deploy", 9).unwrap();
         let left: Vec<(String, i64)> = s.held_skills().unwrap().into_iter().map(|h| (h.name, h.version)).collect();
         assert_eq!(left, vec![("deploy".to_string(), 4), ("lint".to_string(), 1)]);
         // A hash named since moves with its skills; a stale one goes.
-        s.resolve_projects(&[("h1.0123abcd.ff".into(), "github.com/c/d".into())], &[], &[]).unwrap();
-        assert!(s.held_skills().unwrap().iter().any(|h| h.name == "lint" && h.project == "github.com/c/d"));
-        s.hold_skill(&held("old", "h1.89abcdef.ee", 1)).unwrap();
-        s.resolve_projects(&[], &["h1.89abcdef.ee".into()], &[]).unwrap();
+        s.resolve_repos(&[(UNNAMED.into(), "github.com/c/d".into())], &[], &[]).unwrap();
+        assert!(s.held_skills().unwrap().iter().any(|h| h.name == "lint" && h.scope == Scope::Repo("github.com/c/d".into())));
+        s.hold_skill(&held("old", STALE, 1)).unwrap();
+        s.resolve_repos(&[], &[STALE.into()], &[]).unwrap();
         assert!(s.held_skills().unwrap().iter().all(|h| h.name != "old"));
     }
     use crate::memory::model::{content_hash, skill_hash};
@@ -900,20 +900,6 @@ mod tests {
         assert_eq!(s.resolve_memory_id("mem_8245ecf6...e6fe").unwrap(), want);
         assert!(s.resolve_memory_id("8245ecf6…0000").unwrap_err().to_string().contains("No memory"));
         assert!(s.resolve_memory_id("8245ecf6").unwrap_err().to_string().contains("more than one"));
-    }
-
-    #[test]
-    fn pull_without_valid_at_keeps_the_local_one() {
-        let s = Store::open_in_memory().unwrap();
-        let mut m = mem("mem_a", "A");
-        m.valid_at = Some(1_700_000_000);
-        s.upsert_memory(&m).unwrap();
-        let mut pulled = m.clone();
-        pulled.valid_at = None; // a relay that dropped the field
-        pulled.seq = 7;
-        s.upsert_memory(&pulled).unwrap();
-        let got = s.get_memory("mem_a").unwrap().unwrap();
-        assert_eq!((got.valid_at, got.seq), (Some(1_700_000_000), 7));
     }
 
     #[test]
@@ -969,26 +955,6 @@ mod tests {
     }
 
     #[test]
-    fn replacements_table_keyed_on_new_id_is_migrated() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("knowledge.db");
-        {
-            let s = Store::open(&p).unwrap();
-            s.conn.execute_batch("DROP TABLE replacements;
-                CREATE TABLE replacements (new_id TEXT PRIMARY KEY, old_id TEXT NOT NULL);
-                INSERT INTO replacements VALUES ('mem_e', 'mem_x');").unwrap();
-        }
-        let s = Store::open(&p).unwrap();
-        s.record_replacement("mem_e", "mem_y").unwrap();
-        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM replacements", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
-        drop(s);
-        let s = Store::open(&p).unwrap(); // idempotent
-        let n: i64 = s.conn.query_row("SELECT COUNT(*) FROM replacements", [], |r| r.get(0)).unwrap();
-        assert_eq!(n, 2);
-    }
-
-    #[test]
     fn invalidate_op_is_a_memory_op() {
         let op = PendingOp::InvalidateMemory { id: "mem_a".into(), invalid_at: 5, superseded_by: None };
         assert!(op.is_memory());
@@ -1008,310 +974,23 @@ mod tests {
         st.query_map(params![q], |r| r.get(0)).unwrap().map(|x| x.unwrap()).collect()
     }
 
-    #[test]
-    fn legacy_db_is_migrated_once() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("knowledge.db");
-        {
-            let c = Connection::open(&p).unwrap();
-            c.execute_batch("CREATE TABLE memories (
-              id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, machine TEXT NOT NULL,
-              content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
-              source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
-              deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0);
-            INSERT INTO memories VALUES ('mem_live','global','','','DialF uses TCP 8765','h1','medium','cli','m',1,0,4);
-            INSERT INTO memories VALUES ('mem_gone','global','','','','','medium','cli','m',1,1,5);").unwrap();
-            already_reset(&c);
-        }
-        let before = crate::memory::model::now_secs();
-        let s = Store::open(&p).unwrap();
-        let cols = memory_columns(&s.conn).unwrap();
-        for c in ["deleted_at", "valid_at", "invalid_at", "superseded_by"] {
-            assert!(cols.iter().any(|x| x == c), "{c}");
-        }
-        assert!(!cols.iter().any(|x| x == "deleted"));
-        let gone = s.get_memory("mem_gone").unwrap().unwrap();
-        assert!(gone.deleted_at.unwrap() >= before);
-        let live = s.get_memory("mem_live").unwrap().unwrap();
-        assert_eq!((live.deleted_at, live.valid_at, live.invalid_at, live.superseded_by.clone(), live.seq), (None, None, None, None, 4));
-        assert_eq!(fts_hits(&s, "\"tcp 876\""), vec!["mem_live"]); // rebuilt over existing rows
-        drop(s);
-        let s = Store::open(&p).unwrap(); // idempotent
-        assert_eq!(s.get_memory("mem_gone").unwrap().unwrap().deleted_at, gone.deleted_at);
-        assert_eq!(ids(s.live_memories().unwrap()), vec!["mem_live"]);
-        assert_eq!(fts_hits(&s, "\"tcp 876\""), vec!["mem_live"]);
-    }
-
-    /// An older queue (no run columns) gets them in place, its ops kept; a
-    /// run is kept with the op and goes when it is acked.
+    /// A run is kept with the op and goes when it is acked.
     #[test]
     fn refusals_for_now_are_counted_per_queued_op() {
         let td = tempfile::tempdir().unwrap();
         let p = td.path().join("knowledge.db");
-        {
-            let c = Connection::open(&p).unwrap();
-            c.execute_batch(r#"CREATE TABLE pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
-                INSERT INTO pending_ops (payload) VALUES ('{"op":"delete_memory","id":"mem_a"}');"#).unwrap();
-        }
         let s = Store::open(&p).unwrap();
-        assert!(pending_ops_current(&s.conn).unwrap());
+        s.enqueue(&PendingOp::DeleteMemory { id: "mem_a".into() }).unwrap();
         let n = s.pending().unwrap()[0].0;
         assert_eq!(s.refused_for_now(n).unwrap(), RefusedRun::default());
         let run = RefusedRun { count: 2, since: Some(100), run: Some(7), state: Some("on:0123abcd".into()) };
         s.set_refused_for_now(n, &run).unwrap();
         assert_eq!(s.refused_for_now(n).unwrap(), run);
         drop(s);
-        let s = Store::open(&p).unwrap(); // idempotent
+        let s = Store::open(&p).unwrap();
         assert_eq!(s.refused_for_now(n).unwrap(), run);
         s.ack(n).unwrap();
         assert_eq!(s.refused_for_now(n).unwrap(), RefusedRun::default());
-    }
-
-    fn write_legacy_db(p: &Path) {
-        let c = Connection::open(p).unwrap();
-        c.execute_batch("CREATE TABLE memories (
-          id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, machine TEXT NOT NULL,
-          content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
-          source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
-          deleted INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0);
-        INSERT INTO memories VALUES ('mem_live','global','','','DialF uses TCP 8765','h1','medium','cli','m',1,0,4);").unwrap();
-        already_reset(&c);
-    }
-
-    /// A legacy DB whose relay rows were already dropped once
-    /// (`RELAY_ROWS_RESET`), so a schema migration test keeps its rows.
-    fn already_reset(c: &Connection) {
-        c.execute_batch(&format!(
-            "CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-             INSERT INTO sync_state VALUES ('{RELAY_ROWS_RESET}', 1);"
-        ))
-        .unwrap();
-    }
-
-    /// The first open by this build drops what earlier builds pulled (K
-    /// rotation v2, owner decision 2026-12-21; review of the last round of
-    /// PR B, I-2, M-1, M-2): the memory rows and skill versions with a relay
-    /// `seq` that no queued change names, the held skills and the pull
-    /// cursors. What exists only here stays: a row the relay never stored
-    /// (`seq` 0, queued or not), the queue and what it names, a harvested
-    /// fact still holding its file's text. A harvest link whose fact goes is
-    /// removed, and a dropped skill is a tombstone (version 0) the next
-    /// apply removes. Once: a row pulled afterwards survives later opens.
-    #[test]
-    fn the_first_open_drops_the_relay_rows_once_and_keeps_the_unsent_queue() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("knowledge.db");
-        let harvested = |origin: &str, id: &str, content: &str| HarvestEntry {
-            origin: origin.into(),
-            memory_id: id.into(),
-            content_hash: content_hash(content),
-            status: HarvestStatus::Synced,
-        };
-        {
-            let s = Store::open(&p).unwrap();
-            // As an earlier build left it: no reset mark.
-            s.conn
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    params![RELAY_ROWS_RESET],
-                )
-                .unwrap();
-            s.upsert_memory(&Memory {
-                seq: 7,
-                ..mem("mem_pulled", "planted in plain text")
-            })
-            .unwrap();
-            s.upsert_memory(&Memory {
-                seq: 8,
-                ..mem("mem_pushed", "pushed, then acked")
-            })
-            .unwrap();
-            let local = mem("mem_local", "not sent yet");
-            s.upsert_memory(&local).unwrap();
-            s.enqueue(&PendingOp::AddMemory { memory: local }).unwrap();
-            // Refused for good, or added with --force: never on the relay.
-            s.upsert_memory(&mem("mem_only_here", "refused by the relay for good"))
-                .unwrap();
-            s.upsert_memory(&Memory {
-                seq: 9,
-                ..mem("mem_invalidated", "pulled, invalidated here")
-            })
-            .unwrap();
-            s.enqueue(&PendingOp::InvalidateMemory {
-                id: "mem_invalidated".into(),
-                invalid_at: 5,
-                superseded_by: None,
-            })
-            .unwrap();
-            // Harvested here and acked: kept while it holds the file's text.
-            s.upsert_memory(&Memory {
-                seq: 10,
-                ..mem("mem_harvested", "prefers ripgrep")
-            })
-            .unwrap();
-            s.harvest_put(&harvested(
-                "claude:a.md",
-                "mem_harvested",
-                "prefers ripgrep",
-            ))
-            .unwrap();
-            // Its text replaced by a pull since: dropped, its link removed.
-            s.upsert_memory(&Memory {
-                seq: 11,
-                ..mem("mem_rewritten", "the relay's text")
-            })
-            .unwrap();
-            s.harvest_put(&harvested(
-                "claude:b.md",
-                "mem_rewritten",
-                "what the file said",
-            ))
-            .unwrap();
-            s.harvest_put(&HarvestEntry {
-                origin: "claude:c.md".into(),
-                memory_id: String::new(),
-                content_hash: "h".into(),
-                status: HarvestStatus::HeldBack,
-            })
-            .unwrap();
-            s.put_skill(&Skill {
-                seq: 3,
-                ..skill("pulled", 1)
-            })
-            .unwrap();
-            s.put_skill(&skill("written_here", 1)).unwrap();
-            let edited = Skill {
-                seq: 4,
-                ..skill("edited", 2)
-            };
-            s.put_skill(&edited).unwrap();
-            s.enqueue(&PendingOp::PushSkill {
-                skill: edited,
-                base_version: 1,
-            })
-            .unwrap();
-            s.hold_skill(&HeldSkill {
-                scope: Scope::Global,
-                project: String::new(),
-                name: "held".into(),
-                version: 1,
-                seq: 4,
-                reason: "encrypted field authentication failed".into(),
-            })
-            .unwrap();
-            s.set_state(&memory_cursor_key("ast-a"), 9).unwrap();
-            s.set_state(&skill_cursor_key("ast-a"), 4).unwrap();
-            assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
-            s.set_state(&memory_cursor_key("ast-a"), 9).unwrap();
-            s.set_state(SYNC_RUNS, 3).unwrap();
-        }
-        let queued = |s: &Store| {
-            s.pending()
-                .unwrap()
-                .into_iter()
-                .map(|(_, op)| op)
-                .collect::<Vec<_>>()
-        };
-        let s = Store::open(&p).unwrap();
-        let mut left: Vec<String> = s
-            .history_memories()
-            .unwrap()
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        left.sort();
-        assert_eq!(
-            left,
-            [
-                "mem_harvested",
-                "mem_invalidated",
-                "mem_local",
-                "mem_only_here"
-            ]
-        );
-        assert_eq!(
-            s.local_only_count().unwrap(),
-            1,
-            "the fact only here stays local only"
-        );
-        assert!(s.harvest_get("claude:a.md").unwrap().is_some());
-        assert!(
-            s.harvest_get("claude:b.md").unwrap().is_none(),
-            "harvested again as new"
-        );
-        assert!(s.harvest_get("claude:c.md").unwrap().is_some());
-        let skills: Vec<(String, i64, bool)> = s
-            .all_skills()
-            .unwrap()
-            .into_iter()
-            .map(|k| (k.name, k.version, k.deleted))
-            .collect();
-        assert_eq!(
-            skills,
-            [
-                ("edited".to_string(), 2, false),
-                ("pulled".to_string(), 0, true),
-                ("written_here".to_string(), 1, false),
-            ]
-        );
-        assert!(s.held_skills().unwrap().is_empty());
-        assert_eq!(queued(&s).len(), 3, "the unsent queue is kept");
-        assert_eq!(s.get_state(&memory_cursor_key("ast-a")).unwrap(), 0);
-        assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 0);
-        assert_eq!(s.get_state(SYNC_RUNS).unwrap(), 3, "other state kept");
-        // The kids seen are forgotten too.
-        assert!(s.cursors_for_kids("ast-a", &["0123abcd".into()]).unwrap());
-        assert_eq!(s.get_state(RELAY_ROWS_RESET).unwrap(), 1);
-        // A pulled version replaces the tombstone.
-        crate::memory::sync::apply_pulled_skills(
-            &s,
-            &[Skill {
-                seq: 12,
-                ..skill("pulled", 1)
-            }],
-        )
-        .unwrap();
-        assert!(
-            !s.get_skill(Scope::Global, "", "pulled")
-                .unwrap()
-                .unwrap()
-                .deleted
-        );
-        // Once: a row pulled afterwards stays across opens.
-        s.upsert_memory(&Memory {
-            seq: 10,
-            ..mem("mem_repulled", "pulled again, sealed")
-        })
-        .unwrap();
-        drop(s);
-        let s = Store::open(&p).unwrap();
-        assert!(s.get_memory("mem_repulled").unwrap().is_some());
-        assert_eq!(s.reset_relay_rows().unwrap(), None);
-    }
-
-    /// A queue the reset can't read fails the open with the cause named, and
-    /// leaves the store as it was (no mark set).
-    #[test]
-    fn a_queue_that_doesnt_read_names_why_the_reset_cant_run() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("knowledge.db");
-        {
-            let s = Store::open(&p).unwrap();
-            s.conn
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    params![RELAY_ROWS_RESET],
-                )
-                .unwrap();
-            s.conn
-                .execute("INSERT INTO pending_ops (payload) VALUES ('not an op')", [])
-                .unwrap();
-        }
-        let error = format!("{:#}", Store::open(&p).err().unwrap());
-        assert!(
-            error.contains("queue of unsent changes doesn't read"),
-            "{error}"
-        );
     }
 
     /// A pull's start: a kid the list names for the first time for an
@@ -1348,47 +1027,9 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_opens_of_a_legacy_db_all_succeed() {
-        // Two atem processes opening a pre-1.1 DB at once: one migrates, the
-        // other waits for it and then sees the migrated table.
-        for round in 0..5 {
-            let td = tempfile::tempdir().unwrap();
-            let p = td.path().join("knowledge.db");
-            write_legacy_db(&p);
-            let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-            let handles: Vec<_> = (0..4).map(|_| {
-                let (p, b) = (p.clone(), barrier.clone());
-                std::thread::spawn(move || {
-                    b.wait();
-                    Store::open(&p).map(|_| ()).map_err(|e| format!("{e:#}"))
-                })
-            }).collect();
-            for h in handles {
-                h.join().unwrap().unwrap_or_else(|e| panic!("round {round}: {e}"));
-            }
-            let s = Store::open(&p).unwrap();
-            assert!(!memory_columns(&s.conn).unwrap().iter().any(|x| x == "deleted"));
-            assert_eq!(fts_hits(&s, "\"tcp 876\""), vec!["mem_live"]);
-        }
-    }
-
-    #[test]
-    fn fts_update_trigger_is_content_only_and_replaced_on_old_dbs() {
-        let td = tempfile::tempdir().unwrap();
-        let p = td.path().join("knowledge.db");
-        {
-            let s = Store::open(&p).unwrap();
-            s.upsert_memory(&mem("mem_a", "DialF uses TCP 8765")).unwrap();
-            // Simulate a DB made by the first 1.1 build: a trigger on any update.
-            s.conn.execute_batch("DROP TRIGGER memories_fts_au;
-                CREATE TRIGGER memories_fts_au AFTER UPDATE ON memories BEGIN
-                  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-                  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-                END;").unwrap();
-        }
-        let s = Store::open(&p).unwrap();
-        let sql: String = s.conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'memories_fts_au'", [], |r| r.get(0)).unwrap();
-        assert!(sql.contains("UPDATE OF content"), "{sql}");
+    fn the_index_follows_only_a_change_of_content() {
+        let s = Store::open_in_memory().unwrap();
+        s.upsert_memory(&mem("mem_a", "DialF uses TCP 8765")).unwrap();
         s.set_memory_seq("mem_a", 3).unwrap();
         s.invalidate_memory("mem_a", 5, None).unwrap();
         assert_eq!(fts_hits(&s, "\"8765\""), vec!["mem_a"]);
@@ -1424,7 +1065,7 @@ mod tests {
         assert_eq!(ids(s.live_memories().unwrap()), vec!["mem_a"]);
         assert_eq!(ids(s.history_memories().unwrap()), vec!["mem_a", "mem_b"]);
         // An invalid fact is not a dedup target: re-adding it makes a new memory.
-        assert!(s.find_live_by_hash(Scope::Global, "", "", &content_hash("B")).unwrap().is_none());
+        assert!(s.find_live_by_hash(&Scope::Global, &content_hash("B")).unwrap().is_none());
         let c = s.get_memory("mem_c").unwrap().unwrap();
         assert!(c.is_deleted() && c.content.is_empty());
     }
@@ -1453,7 +1094,7 @@ mod tests {
 
     fn mem(id: &str, content: &str) -> Memory {
         Memory {
-            id: id.into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: id.into(), scope: Scope::Global,
             content: content.into(), content_hash: content_hash(content), confidence: "medium".into(),
             source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, seq: 0, ..Default::default()
         }
@@ -1463,7 +1104,7 @@ mod tests {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         Skill {
-            scope: Scope::Global, project: String::new(), name: name.into(), version,
+            scope: Scope::Global, name: name.into(), version,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
         }
@@ -1486,8 +1127,8 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.upsert_memory(&mem("mem_a", "Same Fact")).unwrap();
         let h = content_hash("same  fact");
-        assert!(s.find_live_by_hash(Scope::Global, "", "", &h).unwrap().is_some());
-        assert!(s.find_live_by_hash(Scope::Project, "", "", &h).unwrap().is_none());
+        assert!(s.find_live_by_hash(&Scope::Global, &h).unwrap().is_some());
+        assert!(s.find_live_by_hash(&Scope::Host("m1".into()), &h).unwrap().is_none());
     }
 
     #[test]
@@ -1509,7 +1150,7 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.put_skill(&skill("demo", 1)).unwrap();
         s.put_skill(&skill("demo", 2)).unwrap();
-        assert_eq!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().version, 2);
+        assert_eq!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().version, 2);
         let mut d = skill("gone", 1);
         d.deleted = true;
         s.put_skill(&d).unwrap();
@@ -1523,14 +1164,18 @@ mod tests {
     /// Another key's hash, never nameable here.
     const STALE: &str = "h1.89abcdef.cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
 
+    fn repo(key: &str) -> Scope {
+        Scope::Repo(key.into())
+    }
+
     #[test]
-    fn rows_of_an_unnamed_project_move_to_its_name_once_known() {
+    fn rows_of_an_unnamed_repo_move_to_its_name_once_known() {
         let s = Store::open_in_memory().unwrap();
-        let fact = Memory { scope: Scope::Project, project: UNNAMED.into(), ..mem("mem_a", "A") };
+        let fact = Memory { scope: repo(UNNAMED), ..mem("mem_a", "A") };
         s.upsert_memory(&fact).unwrap();
-        s.upsert_memory(&Memory { scope: Scope::Project, project: "h1.not-a-hash".into(), ..mem("mem_b", "B") }).unwrap();
-        s.upsert_memory(&Memory { scope: Scope::Project, project: STALE.into(), ..mem("mem_c", "C") }).unwrap();
-        let at = |version, seq, project: &str| Skill { scope: Scope::Project, project: project.into(), seq, ..skill("ship", version) };
+        s.upsert_memory(&Memory { scope: repo("github.com/c/d"), ..mem("mem_b", "B") }).unwrap();
+        s.upsert_memory(&Memory { scope: repo(STALE), ..mem("mem_c", "C") }).unwrap();
+        let at = |version, seq, key: &str| Skill { scope: repo(key), seq, ..skill("ship", version) };
         s.put_skill(&at(3, 9, UNNAMED)).unwrap();
         s.put_skill(&Skill { name: "lint".into(), ..at(2, 4, UNNAMED) }).unwrap();
         // Pushed here meanwhile under the name, at a later version: it stays.
@@ -1540,43 +1185,44 @@ mod tests {
         s.put_skill(&Skill { name: "deploy".into(), ..at(1, 6, UNNAMED) }).unwrap();
         s.put_skill(&purged).unwrap();
         s.put_skill(&Skill { name: "old".into(), ..at(1, 2, STALE) }).unwrap();
-        assert_eq!(s.unresolved_projects().unwrap(), vec![UNNAMED.to_string(), STALE.to_string()], "well-formed hashes only");
+        assert_eq!(s.unnamed_repos().unwrap(), vec![UNNAMED.to_string(), STALE.to_string()], "hashes only");
 
-        s.resolve_projects(&[(UNNAMED.to_string(), "github.com/a/b".to_string())], &[STALE.to_string()], &[]).unwrap();
-        assert_eq!(s.get_memory("mem_a").unwrap().unwrap().project, "github.com/a/b");
-        assert_eq!(s.get_memory("mem_c").unwrap().unwrap().project, STALE, "a fact is kept: a migration rewrites it by id");
-        assert_eq!(s.get_skill(Scope::Project, "github.com/a/b", "ship").unwrap().unwrap().version, 3);
-        assert_eq!(s.get_skill(Scope::Project, "github.com/a/b", "lint").unwrap().unwrap().version, 5);
-        assert_eq!(s.get_skill(Scope::Project, "github.com/a/b", "deploy").unwrap().unwrap(), purged, "the purge stays");
-        assert!(s.get_skill(Scope::Project, STALE, "old").unwrap().is_none(), "a stale hash's skill is dropped");
-        assert!(s.all_skills().unwrap().iter().all(|skill| skill.project == "github.com/a/b"));
-        assert_eq!(s.unresolved_projects().unwrap(), vec![STALE.to_string()]);
+        s.resolve_repos(&[(UNNAMED.to_string(), "github.com/a/b".to_string())], &[STALE.to_string()], &[]).unwrap();
+        let named = repo("github.com/a/b");
+        assert_eq!(s.get_memory("mem_a").unwrap().unwrap().scope, named);
+        assert_eq!(s.get_memory("mem_c").unwrap().unwrap().scope, repo(STALE), "a fact is kept: a migration rewrites it by id");
+        assert_eq!(s.get_skill(&named, "ship").unwrap().unwrap().version, 3);
+        assert_eq!(s.get_skill(&named, "lint").unwrap().unwrap().version, 5);
+        assert_eq!(s.get_skill(&named, "deploy").unwrap().unwrap(), purged, "the purge stays");
+        assert!(s.get_skill(&repo(STALE), "old").unwrap().is_none(), "a stale hash's skill is dropped");
+        assert!(s.all_skills().unwrap().iter().all(|skill| skill.scope == named));
+        assert_eq!(s.unnamed_repos().unwrap(), vec![STALE.to_string()]);
     }
 
-    /// A hash under a kid this host drops (`ProjectNaming::dropped`): the
-    /// facts the relay gave it go too, so the hash leaves
-    /// `unresolved_projects` (no hourly directory read for it for good); a
-    /// local write still queued stays until it is pushed, and a stale hash
-    /// that isn't dropped keeps its facts.
+    /// A hash under a kid this host drops (`RepoNaming::dropped`): the
+    /// facts the relay gave it go too, so the hash leaves `unnamed_repos`
+    /// (no hourly directory read for it for good); a local write still
+    /// queued stays until it is pushed, and a stale hash that isn't dropped
+    /// keeps its facts.
     #[test]
     fn facts_under_a_dropped_hash_go() {
         const DROPPED: &str = "h1.00112233.efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef";
         let s = Store::open_in_memory().unwrap();
-        let at = |id: &str, project: &str, seq| Memory { scope: Scope::Project, project: project.into(), seq, ..mem(id, id) };
+        let at = |id: &str, key: &str, seq| Memory { scope: repo(key), seq, ..mem(id, id) };
         s.upsert_memory(&at("mem_pulled", DROPPED, 7)).unwrap();
         s.upsert_memory(&at("mem_queued", DROPPED, 0)).unwrap();
         s.upsert_memory(&at("mem_stale", STALE, 8)).unwrap();
-        s.put_skill(&Skill { scope: Scope::Project, project: DROPPED.into(), seq: 9, ..skill("ship", 1) }).unwrap();
-        assert_eq!(s.unresolved_projects().unwrap(), vec![DROPPED.to_string(), STALE.to_string()]);
-        s.resolve_projects(&[], &[DROPPED.to_string(), STALE.to_string()], &[DROPPED.to_string()]).unwrap();
+        s.put_skill(&Skill { scope: repo(DROPPED), seq: 9, ..skill("ship", 1) }).unwrap();
+        assert_eq!(s.unnamed_repos().unwrap(), vec![DROPPED.to_string(), STALE.to_string()]);
+        s.resolve_repos(&[], &[DROPPED.to_string(), STALE.to_string()], &[DROPPED.to_string()]).unwrap();
         assert!(s.get_memory("mem_pulled").unwrap().is_none(), "the relay's fact goes");
         assert!(s.get_memory("mem_queued").unwrap().is_some(), "a queued local write stays until pushed");
         assert!(s.get_memory("mem_stale").unwrap().is_some(), "a stale hash's fact is kept: a migration rewrites it");
         assert!(s.all_skills().unwrap().is_empty());
         s.set_memory_seq("mem_queued", 10).unwrap();
-        s.resolve_projects(&[], &[DROPPED.to_string()], &[DROPPED.to_string()]).unwrap();
+        s.resolve_repos(&[], &[DROPPED.to_string()], &[DROPPED.to_string()]).unwrap();
         assert!(s.get_memory("mem_queued").unwrap().is_none(), "once pushed");
-        assert_eq!(s.unresolved_projects().unwrap(), vec![STALE.to_string()]);
+        assert_eq!(s.unnamed_repos().unwrap(), vec![STALE.to_string()]);
     }
 
     #[test]
@@ -1584,7 +1230,7 @@ mod tests {
         let s = Store::open_in_memory().unwrap();
         s.enqueue(&PendingOp::AddMemory { memory: mem("mem_a", "A") }).unwrap();
         s.enqueue(&PendingOp::DeleteMemory { id: "mem_a".into() }).unwrap();
-        s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "demo".into(), versions: None }).unwrap();
+        s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "demo".into(), versions: None }).unwrap();
         let p = s.pending().unwrap();
         assert_eq!(p.len(), 3);
         assert!(p[0].1.is_memory() && p[1].1.is_memory() && !p[2].1.is_memory());
@@ -1604,7 +1250,7 @@ mod tests {
     fn pending_after_reads_one_kind_after_the_cursor() {
         let s = Store::open_in_memory().unwrap();
         let add = |id: &str| PendingOp::AddMemory { memory: mem(id, id) };
-        let del = |name: &str| PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: name.into() };
+        let del = |name: &str| PendingOp::DeleteSkill { scope: Scope::Global, name: name.into() };
         for op in [add("mem_1"), del("s1"), add("mem_2"), add("mem_3"), del("s2"), add("mem_4")] {
             s.enqueue(&op).unwrap();
         }
@@ -1650,11 +1296,8 @@ mod tests {
 
     #[test]
     fn cursor_keys_are_per_account() {
-        assert_eq!(memory_cursor_key("astation-a"), "memory_cursor:astation-a");
-        assert_eq!(skill_cursor_key("astation-a"), "skill_cursor:astation-a");
         let s = Store::open_in_memory().unwrap();
         s.set_state(&memory_cursor_key("astation-a"), 42).unwrap();
-        s.set_state(MEMORY_CURSOR, 99).unwrap(); // legacy, unkeyed
         assert_eq!(s.get_state(&memory_cursor_key("astation-b")).unwrap(), 0);
         assert_eq!(s.get_state(&memory_cursor_key("astation-a")).unwrap(), 42);
     }
@@ -1662,10 +1305,10 @@ mod tests {
     #[test]
     fn state_defaults_to_zero() {
         let s = Store::open_in_memory().unwrap();
-        assert_eq!(s.get_state(MEMORY_CURSOR).unwrap(), 0);
-        s.set_state(MEMORY_CURSOR, 42).unwrap();
-        s.set_state(MEMORY_CURSOR, 43).unwrap();
-        assert_eq!(s.get_state(MEMORY_CURSOR).unwrap(), 43);
+        assert_eq!(s.get_state(SYNC_RUNS).unwrap(), 0);
+        s.set_state(SYNC_RUNS, 42).unwrap();
+        s.set_state(SYNC_RUNS, 43).unwrap();
+        assert_eq!(s.get_state(SYNC_RUNS).unwrap(), 43);
     }
 
     #[test]
@@ -1751,32 +1394,45 @@ mod tests {
     }
 
     #[test]
-    fn search_filters_validity_scope_and_project() {
+    fn search_filters_validity_and_scope() {
         let s = Store::open_in_memory().unwrap();
         let mut old = mem("mem_old", "port 8765");
         old.invalid_at = Some(5);
         s.upsert_memory(&old).unwrap();
-        let mut proj = mem("mem_proj", "port 9000");
-        proj.scope = Scope::Project;
-        proj.project = "github.com/acme/dialf".into();
-        s.upsert_memory(&proj).unwrap();
+        s.upsert_memory(&Memory { scope: repo("github.com/acme/dialf"), ..mem("mem_repo", "port 9000") }).unwrap();
         s.upsert_memory(&mem("mem_gone", "port 1234")).unwrap();
         s.mark_memory_deleted("mem_gone").unwrap();
-        assert_eq!(search_ids(&s, &q("port")), vec!["mem_proj"]);
+        assert_eq!(search_ids(&s, &q("port")), vec!["mem_repo"]);
         let mut hist = q("port");
         hist.history = true;
         let mut got = search_ids(&s, &hist);
         got.sort();
-        assert_eq!(got, vec!["mem_old", "mem_proj"]);
-        let mut scoped = q("port");
-        scoped.scope = Some(Scope::Global);
-        assert!(search_ids(&s, &scoped).is_empty());
-        let mut other = q("port");
-        other.project = Some("github.com/acme/other".into());
-        assert!(search_ids(&s, &other).is_empty());
-        let mut mine = q("po");
-        mine.project = Some("github.com/acme/dialf".into());
-        assert_eq!(search_ids(&s, &mine), vec!["mem_proj"]);
+        assert_eq!(got, vec!["mem_old", "mem_repo"]);
+        let within = |text: &str, scope: Scope| search_ids(&s, &SearchQuery { scope: Some(scope), ..q(text) });
+        assert!(within("port", Scope::Global).is_empty());
+        assert!(within("port", repo("github.com/acme/other")).is_empty());
+        assert_eq!(within("po", repo("github.com/acme/dialf")), vec!["mem_repo"]);
+    }
+
+    /// A row keeps its scope with its id, in a fact, a skill and a queued
+    /// change alike.
+    #[test]
+    fn every_scope_is_kept_with_its_id() {
+        let s = Store::open_in_memory().unwrap();
+        let project = Scope::Project("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
+        for (i, scope) in [Scope::Global, Scope::Host("m1".into()), project, repo("github.com/a/b")].into_iter().enumerate() {
+            let fact = Memory { scope: scope.clone(), ..mem(&format!("mem_{i}"), "A") };
+            s.upsert_memory(&fact).unwrap();
+            assert_eq!(s.get_memory(&fact.id).unwrap().unwrap(), fact);
+            assert_eq!(s.find_live_by_hash(&scope, &fact.content_hash).unwrap().unwrap(), fact);
+            let version = Skill { scope: scope.clone(), ..skill("demo", 1) };
+            s.put_skill(&version).unwrap();
+            assert_eq!(s.get_skill(&scope, "demo").unwrap().unwrap(), version);
+            let op = PendingOp::DeleteSkill { scope: scope.clone(), name: "demo".into() };
+            s.enqueue(&op).unwrap();
+            assert_eq!(s.pending().unwrap().pop().unwrap().1, op);
+        }
+        assert_eq!(s.all_skills().unwrap().len(), 4);
     }
 
     #[test]

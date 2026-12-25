@@ -16,7 +16,7 @@ encryption is on for the account).
 Build step 2b is built on the atem side (2026-10-11): `K` and its previous
 keys live in the sealed payload of `device_keys.sealed`, only the cred agent
 uses them (batched `Crypt` requests), the mode and kid come from the signed
-account state alone, project names live in `project_names.json`, and
+account state alone, repo names live in `repo_names.json`, and
 `data_keys.enc` is moved in at the first unlock and deleted. 2b needs nothing
 new from Astation. Also built on the atem side since: encrypted
 credential-project reports (`atem cred projects`)
@@ -135,7 +135,7 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Relay database dump, stolen backup | protected | Rows hold only ciphertext, keys sealed to devices, signed grants and statements, and HMAC'd names. No key that decrypts anything is on the server. |
 | Relay operator or Cloudflare, actively malicious | partial (can deny service) | Built: key swaps fail the commit-then-reveal safety code; every key grant and mode change is signed; plain text is rejected while encryption is on, so the relay can't read content or inject plain text. **Not implemented:** signatures on memory and skill writes (step 3) and on credential rows and manifests (step 5), and the signed counters and directory floor that make older credential values fail (step 5). See the rows on replay and rollback. |
 | Relay hides an invalidation or a recent memory write | partial | A device that never saw the newer write can be shown the older one. This is withholding, not forgery, and it stays partial. Built: a local invalidation is kept when a pulled row lacks it, and a skill's lower version is skipped. **Not implemented:** refusing an older state of other memory fields and of deletions (see "Anti-rollback check on pulled rows"). |
-| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, project hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
+| Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, repo hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
 | Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read and syncs nothing (no push, no pull, no vault). |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
 | Copied disk, VM snapshot or backup of a box | protected with Touch ID unlock; mostly protected with auto-unlock | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
@@ -212,7 +212,7 @@ this design described was never implemented):
 
 ```
 e1. field = XChaCha20-Poly1305 under K itself            # memory, skills, vault
-h1. hash  = HMAC-SHA256 under K itself                   # memory/skill project keys, content_hash
+h1. hash  = HMAC-SHA256 under K itself                   # repo keys, content_hash
 migration proof key = HKDF-SHA256(K, info = "atem-migration-proof-v1")
 I_name    = HKDF-SHA256(index_key, info = "atem-idx-name-v1")    # empty salt, 32 bytes
 I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the shared core: build step 5)
@@ -220,12 +220,11 @@ I_scope   = HKDF-SHA256(index_key, info = "atem-idx-scope-v1")   # (built in the
 
 `K` thus keys both an AEAD and an HMAC (different primitives, no known
 interaction; finding 13 below). Changing either to a derived subkey would
-change every stored `e1.` ciphertext and `h1.` hash (relay rows, project
+change every stored `e1.` ciphertext and `h1.` hash (relay rows, repo
 names) and needs a migration. The one definition of the
-`h1.` project hash outside the cred agent is `atem_client::repo`
+`h1.` repo hash is `atem_client::repo`
 (`repo_key_hash`, `repo_key_hash_from_mac`; designs/protocol/atem-client-bindings.md
-"Repo keys"), checked equal to the agent's by
-`memory::account_keys::tests::the_shared_core_project_hash_is_the_agents`.
+"Repo keys"), which the cred agent calls.
 
 ```mermaid
 flowchart TB
@@ -418,7 +417,7 @@ for two key sets that produce the same short code: it gets one guess with a
    can't yet sign at the pinned head), one pending is kept.
 10. On a device's **first** verification with an Astation, atem drops what
     the old unauthenticated path stored for it: that Astation's mode entry
-    and the account's `K`, rotation history and project names. Only what
+    and the account's `K`, rotation history and repo names. Only what
     arrives signed is kept.
 11. If the host still lacks the current kid's `K` (or a state for it), the
     command says so (`This host doesn't hold the account key <kid> yet;
@@ -700,24 +699,21 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   not used, since it would change what the agent inherits). A client that
   finds an agent running, and every `existing()` client, spawns and waits
   for nothing.
-- **Binary frames for `Crypt`.** An agent that reads them says
-  `"frames": 1` in its answer to a `status` (no released agent does) and
-  from then on reads them on that connection, beside JSON lines. A client
-  that checks the build sends each `Crypt` there as a frame: a 10-byte
-  header (0xFF, which never starts a JSON line, a kind, the op count and the
-  body length, little-endian), then fields with 4-byte lengths, the plain
-  text to seal or hash and the opened bytes raw (no base64, no JSON pass).
-  Every other request, and every connection without that answer (a
-  released agent, a client that checks no build), stays on JSON lines. A
-  request frame names 1 to 1,024 ops and at most 2 MiB, or 6 MiB for one op
-  alone (the batches `EncryptionContext` makes); a bigger request goes as a
-  line. Every length is checked before anything is allocated, each buffer
-  is allocated once at its declared length, and a malformed frame closes
-  the connection. A framed `Crypt` is the same request to the agent (every
-  check applies) and a refusal comes back as the same JSON response inside
-  a frame. On the agent socket path, every buffer that held plain text, on
-  either side, is wiped once over its whole allocation with `memset`
-  followed by a compiler barrier (`asm!`, zeroize 1.9's
+- **Binary frames for `Crypt`.** A `Crypt` request goes only as a frame, on a
+  connection whose build check found the frames this build reads: the agent
+  names them in its answer to a `status` (`"frames": 2`). An agent that names
+  other frames, or none, has to be restarted, and a client that checks no build
+  can't send one. A frame is a 10-byte header (0xFF, which never starts a JSON
+  line, a kind, the op count and the body length, little-endian), then the ops'
+  fields, each text or file with its 4-byte length, the plain and the opened
+  bytes raw (no base64, no JSON pass). Every other request stays on JSON lines,
+  on the same connection. A request names 1 to 1,024 ops and at most 2 MiB, or
+  6 MiB for one op alone (the batches `EncryptionContext` makes). Every length
+  is checked before anything is allocated, each buffer is allocated once at its
+  declared length, and a malformed frame closes the connection. A refusal comes
+  back as the JSON response inside a frame. On the agent socket path, every
+  buffer that held plain text, on either side, is wiped once over its whole
+  allocation with `memset` followed by a compiler barrier (`asm!`, zeroize 1.9's
   `optimization_barrier`) that keeps the zeros, instead of zeroize 1.8's
   byte-at-a-time loop. Past the socket nothing changed: what a caller makes
   of an opened value is not wiped, as before (a fact or skill opened into a
@@ -894,19 +890,21 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
 - **The agent never hands out `K`.** No reply carries it: `OpenGrant` and its
   reply are gone, replaced by `InstallGrant` (installs, returns the kid) and
   `CheckGrant` (verification staging, returns the kid, stores nothing).
-  Callers send `Crypt { astation_id, ops }` with `seal` / `open` /
-  `keyed_hash` ops and get the results in order, in exactly the `e1.`/`h1.`
-  formats and associated data of steps 0-2a. `Crypt` names the Astation, not
-  the account: the agent derives the account and the signed state from that
+  Callers send `Crypt { astation_id, ops }` and get the results in order. An op
+  is a whole row: seal or open a fact, a skill version or a vault's text, or
+  give a scope's fields under a named key (`src/memory/row_ops.rs`). The agent
+  makes each with the shared core (`atem_client::rows`), the one definition of
+  those formats. A row that can never open here (it doesn't authenticate, or is
+  malformed) is answered so by itself, and the other ops of the request go on;
+  a key this host doesn't hold fails the request. `Crypt` names the Astation,
+  not the account: the agent derives the account and the signed state from that
   one `cred/state.json` entry, so a caller can't pair one Astation's state
-  with another account's key. Plain text on the socket is parsed straight
-  into wiped buffers. Requests may be pipelined (two requests in one write
+  with another account's key. Requests may be pipelined (two requests in one write
   get two replies). `MAX_LINE` is 8 MiB. `EncryptionContext` batches a call
   site (a pull page, a push chunk, a migration chunk) into as few requests as
   a 2 MiB / 1024-op budget allows, always from a blocking thread
-  (`cred_agent::blocking`); one field whose wire size is over 6 MiB fails with
-  "a field is too large to encrypt (N bytes)" (N is the field's own size),
-  below the line limit. The sealed payload and the plaintext of
+  (`cred_agent::blocking`); one op over 6 MiB fails with "… is too large to
+  encrypt". The sealed payload and the plaintext of
   `data_keys.enc` are serialized into one exactly sized, wiped buffer, so
   no unwiped reallocation copy of `K` or the device keys is left behind. A client that
   gets a hang-up from a running v1 agent (for example while writing a large
@@ -934,20 +932,17 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   request for that account (a failed prune re-seal is logged once and does
   not fail the request), when a running agent is told of a new `off` state,
   and at every unlock.
-- **Project names** (`h1.` hash -> project key) live in `project_names.json`
+- **Repo names** (`h1.` hash -> repo key) live in `repo_names.json`
   by account (0600, no secrets); the hash itself is computed by the agent.
-  Verified OFF contexts also remember their raw project keys for local
-  discovery, and the file keeps optional original-case `labels` for
-  credential project reports; failure to save optional OFF metadata does not
-  fail a command. Writes hold
-  an `flock` on `project_names.lock`; lock order is `cred/state.json` / trust lock
-  first, then `project_names.lock`, never the reverse. A corrupt file is
-  renamed aside and reset (it holds no secrets); a version mismatch is an
-  error.
+  The file keeps optional original-case `labels` for credential project
+  reports. Writes hold an `flock` on `repo_names.lock`; lock order is
+  `cred/state.json` / trust lock first, then `repo_names.lock`, never the
+  reverse. A corrupt file is renamed aside and reset (it holds no secrets); a
+  version mismatch is an error.
 - **Migration from `data_keys.enc`.** At every unlock (and at the start of an
   agent that starts unlocked from a plain `device_keys`, and at the first
   confirmed escrow) the agent merges `data_keys.enc` (verified accounts only)
-  into the sealed payload and `project_names.json`, then deletes it once the
+  into the sealed payload and `repo_names.json`, then deletes it once the
   home Astation is known to hold the storage key of that sealed file (and
   the agent didn't unlock via `.prev`), and only when every entry of every
   verified account parsed: a malformed entry keeps the file (logged at each
@@ -960,7 +955,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   unauthenticated #36 path stored; an unreadable one is moved aside there
   too. A device's first verification with an Astation purges what the #36
   path stored for that Astation, except accounts another verified Astation
-  also names (this covers `data_keys.enc` and the forgetting of project
+  also names (this covers `data_keys.enc` and the forgetting of repo
   names). That purge runs in the `atem pair` process: it decrypts
   `data_keys.enc` and writes it back, so on a device upgraded from step 2a
   the legacy `K` and its previous keys pass through the CLI's memory a
@@ -2639,7 +2634,7 @@ O7 on the wait).
      cred agent's next start or the next verification (its keys have
      no pin by then; row 12's re-review, M8).
 
-  The project names remembered for the accounts the forgotten
+  The repo names remembered for the accounts the forgotten
   verifications named are kept: a re-pair of the same account keeps them
   (`TrustStore::retired_accounts`, kept until the new verification is
   saved; the re-review's M6).
@@ -3246,30 +3241,23 @@ reading).
     and it never opens again, so a relay replaying old ciphertext can
     stall no rotation.
 
-  A memory row's or skill version's project hash is judged otherwise: a
-  hash is named by a lookup in `project_names.json`, which keeps every
-  kid's hashes (never pruned at an `on`), so a host that recorded the name
-  still names a hash under a retired kid, and keeps the row: a pull applies
-  it, a migration moves it under the new kid (`replace_memory` makes such
-  rows on purpose: a replaced unresolved fact keeps its old hash, its
-  content under the newer kid). A row is dropped by its project hash only
-  when this host can't name it **and** its kid is one of those above
-  (`EncryptionContext::drops_project`), also when the hash is its only
-  sealed field (a fact with empty content, a skill version with no files,
-  as a deleted skill's): it can never learn the name, since names are
-  learned only by hashing under a kid it holds and hasn't retired, so a
-  migration can neither move it nor leave it (it isn't counted in
-  `remaining`); a host that recorded the name moves it, and the pull brings
-  it back under the new hash. A malformed `h1.<x>.<y>` whose `<x>` isn't
-  listed is dropped the same way (it used to fail the pull as malformed).
-  A pull, a pass and its read-back judge it alike, each with the names it
-  reads. The facts a host stored under such a hash go at its next sync
-  (`Store::resolve_projects`), so it doesn't keep asking the project-name
-  directory for it. Before, such a row reached the rewrite and failed
-  every pass ("encrypted project name is unknown on this Atem"), which
-  blocked a rotation for good once an `on` had applied with rows left
-  behind under the kid it retired. The content hash is computed again from
-  the opened content, so its kid doesn't count.
+  A row's repo hash is judged otherwise: a hash is named by a lookup in
+  `repo_names.json`, which keeps every kid's hashes (never pruned at an `on`),
+  so a host that recorded the name still names a hash under a retired kid, and
+  keeps the row: a pull applies it, a migration moves it under the new kid
+  (`replace_memory` makes such rows on purpose: a replaced unnamed fact keeps
+  its old hash, its content under the newer kid). A row is dropped by its repo
+  hash only when this host can't name it **and** its kid is one of those above
+  (`EncryptionContext::drops_repo`), also when the hash is its only sealed
+  value (a skill version with no files, as a deleted skill's): it can never
+  learn the name, since names are learned only by hashing under a kid it holds
+  and hasn't retired, so a migration can neither move it nor leave it (it isn't
+  counted in `remaining`); a host that recorded the name moves it, and the pull
+  brings it back under the new hash. A pull, a pass and its read-back judge it
+  alike, each with the names it reads. The facts a host stored under such a
+  hash go at its next sync (`Store::resolve_repos`), so it doesn't keep asking
+  the directory for it. The content hash is computed again from the opened
+  content, so its kid doesn't count.
 
   Every other listed kid that doesn't open stops the pull and fails a
   migration, as before: one whose `K` the host lacks, and one the agent
@@ -3293,7 +3281,7 @@ reading).
   that isn't retired (grants count for any listed kid); a key whose kid it
   no longer lists, or that an `on` retired, is wiped at the next
   reconcile. Keyed hashes under an older listed kid stay available until
-  then (a host hashes its project keys under it to name the rows still under
+  then (a host hashes its repo keys under it to name the rows still under
   that kid, `EncryptionContext::learn_names`; once wiped, `no retained key`). Managers drop a kid only after
   `on` for its successor: rows still under a dropped kid become unreadable
   on every host.
@@ -3420,47 +3408,34 @@ and, once it holds and `remaining` is 0, signs `on` for the kid. The book keeps 
 `enabling` state (a pass under a replaced kid or state reports nothing), a
 later one replacing it, and `on` for its kid answers it.
 
-#### Rows under projects the host can't name
+#### Rows under repos the host can't name
 
-A memory row's or skill version's project is an `h1.` keyed hash, and a
-host can hash it under the new kid only if it can name the project
-(`project_names.json`). A host that never used a project (every freshly
-paired host, for the account's other projects) can't, so a pass that
-needed every name failed whole ("encrypted project name is unknown on
-this Atem", Astation's joint check, #234 7943754046), and since removing a
-host rotates `K`, a project only the removed host used could stop every
-rotation for good. So a pass migrates what it can name and reports the
-rest (built):
+A `repo` row carries the repo's `h1.` keyed hash, and a host can hash it under
+the new kid only if it can name the repo (`repo_names.json`). A host that never
+used a repo can't, so a pass migrates what it can name and reports the rest:
 
-- First it learns what it can: every project key `project_names.json`
-  records for the account, and every name in the project-name directory
-  (below), hashed under each kid an unnamed row's hash names that the
-  agent holds and hasn't retired (`EncryptionContext::learn_names`), and
-  recorded. So a host that used a project under another key names its
-  rows under the older one, and one that never used it names it from the
-  directory.
-- A memory row or skill version under a project it still can't name stays
-  as it is: never rewritten or dropped, and the pass doesn't fail. Vault
-  fields carry no project tag, so a vault migrates whole, as before. A row
-  under a listed kid this host doesn't hold isn't left: it fails the pass,
-  as any row under that kid does (its content can't be opened either),
-  with the way to get the key, never counted as a project this host never
-  used (`EncryptionContext::leaves`). Nor is a row whose project hash it
-  can't name under a kid the list doesn't name or an applied `on` retired:
-  it can never learn that name, so it is dropped unread, never counted (a
-  host that recorded the name moves it; "A row under a retired or unlisted
-  kid", above). A rewrite that still meets a hash it can't name fails
-  naming the hash's kid ("encrypted project name is unknown on this Atem
-  (a project hash under <kid>); …"), or, under a listed kid whose `K` it
-  doesn't hold (or one retired only failing closed), saying it lacks that
-  key ("this host lacks key <kid> …").
+- First it learns what it can: every repo key `repo_names.json` records for the
+  account, and every name in the directory of repo names (below), hashed under
+  each kid an unnamed row's hash names that the agent holds and hasn't retired
+  (`EncryptionContext::learn_names`), and recorded. So a host that used a repo
+  under another key names its rows under the older one, and one that never used
+  it names it from the directory.
+- A memory row or skill version under a repo it still can't name stays as it
+  is: never rewritten or dropped, and the pass doesn't fail. A row under a
+  listed kid this host doesn't hold isn't left: it fails the pass, as any row
+  under that kid does (its content can't be opened either), with the way to get
+  the key, never counted as a repo this host never used
+  (`EncryptionContext::leaves`). Nor is a row whose repo hash it can't name
+  under a kid the list doesn't name or an applied `on` retired: it can never
+  learn that name, so it is dropped unread, never counted (a host that recorded
+  the name moves it; "A row under a retired or unlisted kid", above).
 - The read-back counts the rows it finds so (not under the kid, under a
-  project it can't name) and checks every other row as before; a row
-  already under the kid whose project it can't name is checked, not
+  repo it can't name) and checks every other row as before; a row
+  already under the kid whose repo it can't name is checked, not
   counted. The count is the report's `remaining`.
 - `atem status`'s `Memory key:` line and the runtime's log say how many
-  were left and why ("N rows under projects this host has never used; a
-  host that used them, or the project-name directory, finishes them"),
+  were left and why ("N rows under repos this host has never used; a
+  host that used them, or the directory of repo names, finishes them"),
   and `key_info.migration.remaining` carries the count.
 - A report with `remaining > 0` is served, but asks no `on` (`need` is
   `null`; `key_info`'s readers refuse `need: "on"` beside one): the
@@ -3470,10 +3445,10 @@ rest (built):
   rows finishes them.
 - While rows are left the runtime runs a later pass only when it could
   make progress (`runtime::keys::Migration::due`): every 10 minutes
-  (`MIGRATION_RETRY_MS`) the migrator reads the project-name directory
+  (`MIGRATION_RETRY_MS`) the migrator reads the directory of repo names
   (publishing this host's names first) and runs the pass only if the names
   it names rows with changed since the last whole pass
-  (`project_names.json`'s names for the account as that pass named rows
+  (`repo_names.json`'s names for the account as that pass named rows
   with them, so one recorded during it counts, and the directory's:
   `memory::migration::PassInputs`, digests; `Unchanged` otherwise, nothing
   rewritten); a whole pass at once when the committed head, the listed
@@ -3485,46 +3460,31 @@ rest (built):
   report replaces the earlier one. These later passes run in the host's
   runtime, which never exits when idle while the host is paired.
 
-#### The project-name directory
+#### The directory of repo names
 
-**Built; Atem's proposal (#234 7943962111 item 2), agreed with Astation
-as a reserved vault (#234 7946663809):** so names travel between hosts and
-any one v2 host can finish a rotation (`remaining` 0) once every project's
-name is recorded, the account keeps a sealed directory of its project keys
-(`memory::project_directory`, the one module that knows its storage).
-Only hosts write it: each adds its own names at its first v2 migration
-pass (every v2 host's runtime runs one while it holds the key under
-`enabling`, whatever its owner and agents do) or its first sync.
+The reserved vault whose summary is `atem.repos`
+([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "The directory of
+repo names"), so that names travel between hosts and any one host can finish a
+rotation (`remaining` 0) once every repo's name is recorded
+(`memory::repo_directory`, the one module that knows its storage).
 
-- **The store:** a reserved vault per account, one whose summary opens to
-  `atem.projects` (sealed under the current kid, like every vault summary;
-  vault ids are the Station's). Each entry is one project key
-  (`project_names.json`'s keys, never the labels), sealed as the vault
-  seals its entries (`e1.`, record the vault's id, field `content`). Only
-  the names are hidden: the relay sees which vault every host reads, how
-  many entries it holds and how long each is, and entries arrive in bursts
-  at hosts' first passes, so it learns the number of projects and their
-  names' lengths. The Station doesn't stop two hosts from making one at
-  the same moment, and a data-account merge can bring two together: a
-  reader takes the union of every such vault, and a writer appends to the
-  oldest (the first the Station lists; it lists vaults by creation).
-  `MIGRATION_STORES` stays 7 and the Station needs no change.
-- **Its names** take one of the two forms Atem makes
-  (`atem_client::repo`, `project_directory::valid_name`): a remote's
-  `<host>/<path>`, lowercase, no white space, every segment 1 to 256 bytes
-  with no control, format, line or paragraph separator character; or
-  `local:<folder>`, the folder name the same text with no `/` or
-  surrounding white space; at most 1,024 bytes. A name can only name a row
-  whose hash is its own HMAC, so a wrong one names nothing.
+- **The store:** a reserved vault per account in the global scope. Each entry
+  is one repo key (`repo_names.json`'s keys, never the labels), sealed as the
+  shared core seals a directory entry. Only the names are hidden: the relay
+  sees which vault every host reads, how many entries it holds and how long
+  each is. The Station doesn't stop two hosts from making one at the same
+  moment, and a data-account merge can bring two together: a reader takes the
+  union of every such vault, and a writer appends to the oldest (the first the
+  Station lists; it lists vaults by creation).
 - **Its size:** a reader takes at most 4,096 names (`MAX_NAMES`; the rest
   are left, with a log line), and a writer adds at most 64 a call
   (`MAX_ADD`) and never past 4,096: at most 4 MiB of names.
 - **Writing:** a host adds the names it records that the directory lacks,
   sealed in one `Crypt` batch and posted 8 at a time (`POSTS_IN_FLIGHT`),
   only while it can seal under the current kid (`enabling` or `on`, its `K`
-  held, the agent unlocked: `EncryptionContext::can_seal`), so a name is
-  never written in plain text. It does so at every migration pass and
-  every 10-minute check for one (`crypto::migrate_account_in`), and in a
+  held, the agent unlocked: `EncryptionContext::can_seal`). It does so at every
+  migration pass and every 10-minute check for one
+  (`crypto::migrate_account_in`), and in a
   sync (`atem sync`, and the sync after a local change) only when its
   names differ from what its store marks as published
   (`sync::DirectorySync`: a digest of them per account and current kid,
@@ -3536,31 +3496,26 @@ pass (every v2 host's runtime runs one while it holds the key under
   harm, since a reader dedupes and nothing fails on one.
 - **Reading:** a migration pass, and its 10-minute checks, first load the
   directory (a read that fails is logged, and the pass names what the host
-  knows); a sync reads it only when its pull met a project hash it can't
+  knows); a sync reads it only when its pull met a repo hash it can't
   name, or when it has names to publish (above). Otherwise a sync makes
   no directory request. Each name is hashed under the kids the unnamed
   hashes name and the agent holds, and the mapping recorded in
-  `project_names.json` (so it also reaches the credential-project reports). An entry that doesn't open, isn't
-  UTF-8 or isn't a valid name is skipped, with a log line; one the relay
-  served in plain text, or under a kid the list doesn't name, is never
-  read.
+  `repo_names.json` (so it also reaches the credential-project reports). An
+  entry that doesn't open or isn't a repo key is skipped, with a log line; one
+  the relay served in plain text, or under a kid the list doesn't name, is
+  never read.
 - **Log lines** (a read that fails, a write that fails, damaged entries,
   names past the cap) go out at most once an hour per kind: through the
   store in a sync (each CLI command is a process of its own), in memory in
   the runtime. The summaries' plain-text and kid lines of a vault list
   keep their own once-a-minute limit, per process.
 - **Migration:** it is a vault, so it migrates with the vault.
-- **Agents** never get its contents: nothing applies or injects a vault;
-  `atem vault` hides it (`list` unless `--all`; `read` and `write`
-  refuse it, each checking only its target's own summary,
-  and `new` and `write --summary` refuse `atem.projects` as a summary); and
-  `atem message send --vault` refuses it as context (the message shows
-  `refused`). Nothing on Astation's side lists vaults, so it shows up
-  nowhere there.
-- **What it can't do:** rows under a project that only a host removed
-  before it ever ran v2 used keep `remaining > 0` on every host for good,
-  and the account stays `enabling`: no host can name them, and there is no
-  way out today short of removing those rows.
+- **Agents** never get its contents ([vault.md](vault.md), "The directory of
+  repo names (reserved)").
+- **What it can't do:** rows under a repo that only a host removed before it
+  published the name used keep `remaining > 0` on every host for good, and the
+  account stays `enabling`: no host can name them, and there is no way out
+  today short of removing those rows.
 
 ### Removed (no compatibility)
 
@@ -3781,101 +3736,43 @@ from its own facts. Plain text is never applied:
 | verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way (a migration fails on any other listed kid it can't open; "What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
 | not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair` first.") | not pulled | none | its own facts |
 
-Rows an earlier build pulled, in plain text or not, are dropped from the
-local store once, at its first open by this build: every memory row and
-skill version with a relay `seq` that no queued change names, the held
-skills and the pull cursors. What exists only on the machine stays (a row
-the relay never stored, `seq` 0; the unsent queue; a harvested fact still
-holding its file's text), a harvest link whose fact is dropped is removed
-so harvest takes its file again, and a dropped skill's directory Atem
-wrote is removed at the next apply unless the user edited it. Everything
-is pulled again under these rules, and nothing taken in plain text stays
-applied. A relay-served row an earlier build stored with `seq` 0 stays (a
-small residual: a pull didn't check that a row's `seq` moved). v1's four
-signed modes and the transition gate planned on 2026-11-08 (inject only
-while `on`) are replaced by this. Vault content is not injected: it
+Vault content is not injected: it
 reaches an agent only when the agent runs `atem vault read`, which drops
-plain fields the same way. Until signed writes and the anti-rollback
+plain texts the same way. Until signed writes and the anti-rollback
 check exist, the relay can still replay or retarget ciphertext under a key
 the host holds (threat model).
 
 ### What gets encrypted
 
-| Data | Encrypted | Stays plain (the relay needs it) |
+| Row | Sealed | In the clear |
 |---|---|---|
-| Memory | `content` | id, scope, machine, confidence, source, timestamps, validity, seq |
-| Memory | | `project`: `h1.` = `HMAC-SHA256(K, key)` |
-| Memory | | `content_hash` becomes `h1.` = `HMAC-SHA256(K, content)` |
-| Skill | every file's bytes, and file paths | name, scope, project (HMAC), version, timestamps |
-| Vault | entry `content`, `summary` | vault id, entry number, version, writer, timestamps |
+| Fact | `content` | id, the scope fields, `content_hash` (a keyed hash), confidence, source, timestamps, validity, seq |
+| Skill version | every file, and every file's path | the scope fields, name, version, `content_hash` (a keyed hash), source, timestamps |
+| Vault | each entry's text, the summary | id, the scope fields, entry number, version, writer, timestamps |
 
-- **Format.** `e1.<kid>.<base64(nonce ‖ ciphertext)>`, XChaCha20-Poly1305
-  under `K` with a random 24-byte nonce. As built, the associated data is
-  `"<record id>\n<field>"` (`account_keys::field_aad`), so the relay can't
-  move a ciphertext to another record or field.
-- **Skill versions (owner decisions on
-  [Atem #130](https://github.com/Agora-Build/Atem/issues/130), comment
-  6726291208; contract: Astation PR #76 at 89a2d50).** A skill file's record
-  id is `scope:name:version` (`crypto::skill_record`), so its version is part
-  of what each path and file is bound to. A row stored under another version
-  can't be opened by any device.
-  - **The Station keeps the version.** A push carries `skill.version =
-    base_version + 1`. The Station stores it at exactly that version only if
-    the base equals the skill's maximum stored version, tombstones and purged
-    records included. Otherwise it answers the op `{"ok": false, "error":
-    "version_conflict", "current_version": N}`, inserts nothing, allocates no
-    seq, and compares no content.
-  - **Atem fetches its attempted version once.** The same content hash and
-    metadata mean its own earlier write: applied, but the answer was lost or
-    a crash came before the local commit. That push is acked.
-  - **A concurrent edit**: the skill's queued pushes are coalesced into its
-    newest edit at `N + 1`. Nothing more of that skill goes out in that
-    sync. It is sealed again under the new version at the next one. Atem
-    never re-uses an envelope under another version and never falls back to
-    plain text. A `current_version` below the push's base (the Station
-    behind the local copy) is settled the same way. A delete or purge of the
-    skill that lands after the conflicted push in the same batch withdraws
-    the push, so purged content never goes back.
-  - **Unpushed edits win locally.** While a push of a skill is queued, a
-    pulled row never replaces the local copy; the push then settles through
-    the conflict (the last writer wins, both versions kept).
-  - **A Station that renumbered** (the Station before Astation PR #76:
-    `max + 1`) produced exactly the unreadable rows this rule prevents.
-  - **Held rows.** A pulled skill row whose files fail to authenticate or
-    are malformed is held: never applied, reported, and the pull goes on
-    (designs/atem-memory.md "Skill versions that don't open here").
-    - A row under a key id this device doesn't hold stops the pull instead,
-      with the way to get the key.
-    - A fact that doesn't open still fails its page.
-    - A migration or read-back that meets such a row names it and the
-      command that removes it (`atem skill rm <name> --purge --version <n>`).
-- **Skill files on the wire (F8; Atem #130).** The contract is Astation's
-  `designs/protocol/skill-file-wire.md` in Astation PR #76, pinned at
-  89a2d50; the vectors are in `designs/protocol/fixtures/skills-wire/`. It
-  uses the existing skill routes. Owner decision: the Station and Atem ship
-  together, with no `wire_version`, no compatibility path, probing or
-  fallback.
-  - A sealed file travels as its `e1.` text, a JSON string encoded once
-    (`files_encoding: "e1-text"`), so a large file is about 1.33× its size.
-    A sealed path is its `e1.` text too.
-  - An empty file is exactly `""`: it is never sealed, so it takes no
-    `Crypt` op and has no associated data, and its filename is still sealed.
-  - Plain files travel as base64 (`"base64"`), only while the account's mode
-    permits plain text.
-  - Every row, push and `rewrite` names its encoding. A missing, unknown or
-    non-string encoding gets 400 `unsupported skill files encoding; update
-    Atem`. A malformed envelope, or plain entries in an `e1-text` row, get 400
-    `invalid skill files encoding`. Atem refuses the same rows in a pulled
-    page and never sends one.
-  - Only the HTTP representation changed. The Station still stores base64 of
-    the same bytes, so the ciphertext, its associated data, the hashes,
-    versions, `seq` and the `Crypt` requests are unchanged.
-  - A POST whose outcome is unknown is never sent again in another format,
-    and there is never a plain-text fallback.
-  - See `designs/atem-memory.md` "Relay API".
-- **Not implemented:** binding the scope, project HMAC and version or vault
-  entry number into the associated data (build step 3), so a ciphertext
-  can't move to another project or entry either.
+- **Where it is defined.** The scope fields, a repo's hash, what each row's
+  texts are sealed to and the two content hashes are
+  [memory-and-vault-scopes.md](memory-and-vault-scopes.md), "The scope on a
+  row". The shared core seals and opens every row (`atem_client::rows`,
+  vectors `protocol/fixtures/rows/rows-v1.json`), and on the host only the cred
+  agent calls it.
+- **Format.** A sealed text is `e1.<kid>.<base64(nonce ‖ ciphertext)>`,
+  XChaCha20-Poly1305 under `K` with a random 24-byte nonce and the associated
+  data `"<record id>\n<field>"`, so the relay can't move a ciphertext to
+  another record or field. A keyed hash is
+  `h1.<kid>.<hex HMAC-SHA256(K, value)>`.
+- **A skill version's files** are sealed for its scope's name, its name and its
+  version, so a row stored under another version can't be opened by any device.
+  The Station stores a push at exactly the version it was sealed for, or
+  refuses it ([atem-memory.md](atem-memory.md), "Relay API"). A row that doesn't
+  open all the same is held (its "Skill versions that don't open here"); a fact
+  that doesn't open fails its page. A migration or read-back that meets such a
+  row names it and the command that removes it (`atem skill rm <name> --purge
+  --version <n>`). On the wire a sealed file is encoded once
+  (`files_encoding: "e1-text"`), so a large one is about 1.33 times its size.
+- **Not implemented:** binding the whole scope and a vault entry's number into
+  the associated data (build step 3), so a ciphertext can't move to another
+  repo or entry either.
 - **Not implemented:** **Signed writes** (build step 3). **Planned (owner
   decision 2026-11-08):** required, to close the replay and swap residual of
   `on` once the injection gate makes agents read only `on` content. Every
@@ -3893,19 +3790,11 @@ the host holds (threat model).
   (`sync::apply_pulled_memories`), a local deletion included, and vault reads
   keep no local state. **Planned (owner decision 2026-11-08), not implemented:** the full rule, see
   "Anti-rollback check on pulled rows".
-- **Project keys** would reveal repo names. `HMAC-SHA256(K, key)` keeps
-  per-project filtering working; atem keeps the hash → name mapping
-  locally. A pulled memory or skill whose hash has no name on this device
-  (a project it never used) doesn't fail the page: it is kept unresolved
-  under the hash, never applied, resolved once the device has the name
-  (after a rotation, the device hashes the projects it knows under the new
-  key), and pushed back with the same hash unless the device has named it
-  since; skills under another key's hash, or under any hash while off, are
-  dropped, since the migration delivers them again (designs/atem-memory.md
-  "Projects not known here yet"). A malformed `h1.` value or a non-`h1.`
-  project while on still fails it. A migration leaves the rows of a project
-  it can't name and counts them ("Rows under projects the host can't
-  name").
+- **Repo keys** would reveal repo names, so a row carries a keyed hash, and each
+  host keeps the hash → name mapping locally. A pulled row whose repo this host
+  can't name is kept, and never applied ([atem-memory.md](atem-memory.md),
+  "Repos not known here yet"). A migration leaves the rows of a repo it can't
+  name and counts them ("Rows under repos the host can't name").
 - **`content_hash`** is what the relay dedupes on. A plain SHA-256 of a
   short fact can be guessed; a keyed HMAC can't.
 - The local `knowledge.db` stays plain text (mode 0600), so search and
@@ -4037,7 +3926,7 @@ signed final state is useful delivery assurance, not an authorization rule.
 3. **Authenticate before dispatch.** K rotation v2 replaced this step
    ("K rotation v2 (#234)", "The migration report"; built, #234 PR B): the
    host keeps an unsigned report (`kid`, `state_hash` of the applied
-   `enabling` statement, `remaining` the rows left under projects it can't
+   `enabling` statement, `remaining` the rows left under repos it can't
    name, `key_proof` over `atem-migration-complete-v2`'s input with the
    stores 7 and that `remaining`, under the same HKDF step)
    and serves it in `key_info` over its channel, which authenticates it; a
@@ -4122,8 +4011,7 @@ migration only moves rows from an older key to the current one, and the
 rows an account kept in plain text from before encryption are not read
 (skipped, never applied or sealed, [R-18]); step 2's forced migration of
 plain rows and its quarantine below are dropped for the host. A device
-that isn't verified syncs nothing, and the rows an earlier build pulled
-are dropped from the local store once ("Injection into agents"). What
+that isn't verified syncs nothing ("Injection into agents"). What
 stays planned is Astation's and the relay's (new accounts on, plain writes
 refused).
 
@@ -4155,14 +4043,9 @@ agents").
    The timeline is Astation's.
 3. **The relay refuses plain-text writes** for every account. Then `off` and
    `disabling` are removed: from the signed account state (a state with either
-   mode is refused as invalid), from Atem's `EncryptionMode` and every branch
-   that exists for plain text (`should_encrypt`, `require_sealed`, the `off`
-   pass-through of `decrypt_memories`, `decrypt_skills` and the vault), and
-   from this design ("Turning it off", the `disabling` migration). `enabling`
-   stays only as the migration state of a key change (rotation). With no `off`
-   to fall back on, a device with no verified Astation or no signed state
-   syncs nothing, instead of being treated as `off` as `account_mode` does
-   today. Astation's settings switch becomes a status display (mode, key id,
+   mode is refused as invalid) and from this design ("Turning it off", the
+   `disabling` migration). `enabling`
+   stays only as the migration state of a key change (rotation). Astation's settings switch becomes a status display (mode, key id,
    migration progress, the Recovery Kit) with no Turn Off.
 4. **Alongside:** signed writes (build step 3), which carry the per-row author
    and ship before step 2's migration runs, and the anti-rollback check
@@ -4244,11 +4127,11 @@ Today the relay chooses what each pulled page holds, and Atem mostly accepts
 it:
 
 - **Memory rows.** `apply_pulled_memories` (`sync.rs`) passes each row to
-  `Store::upsert_memory`, which overwrites the local row: content, scope,
-  project, machine, `deleted_at` and `seq`. Only `valid_at`, `invalid_at` and
+  `Store::upsert_memory`, which overwrites the local row: content, scope
+  and its id, `valid_at`, `deleted_at` and `seq`. Only `invalid_at` and
   the matching `superseded_by` are kept when the incoming row lacks them. So
   the relay can serve an older genuine version of a fact, or of its scope or
-  project hash, and a row without `deleted_at` brings back a fact deleted
+  repo hash, and a row without `deleted_at` brings back a fact deleted
   locally. `seq` is the relay's number.
 - **Skills.** `apply_pulled_skills` skips a lower version and accepts an equal
   or higher one. The version is relay-supplied and unsigned, so an older
@@ -4263,7 +4146,7 @@ Planned:
 - Each record state carries a revision `rev` inside the signed write
   (`atem-mem-write-v1`, step 3), so the relay can neither forge nor lower it.
   A writer sets `rev` one above the highest it has seen for that record.
-- Atem keeps, per record (a memory id, a skill's scope, project and name, a
+- Atem keeps, per record (a memory id, a skill's scope, its id and name, a
   vault entry), the highest `rev` it accepted and a hash of that state, in
   `knowledge.db` (vault gets a small table too, since it keeps no local copy).
 - A pulled row is applied only if its `rev` is higher, or equal with the same
@@ -4304,31 +4187,31 @@ They print their numbers and assert no budget: whoever runs them compares the
 numbers with the table below (a wall-time assertion would fail at random on a
 shared CI host). They measure:
 
-1. **Agent `Crypt` cost and round trips:** seal, open and keyed-hash cost by
-   field size, inside the agent and over the socket (a reused client, and the
-   production path: one client and one connection per process, the build check
-   on it, binary frames), and round trips per sync phase and per command.
-2. **Sync:** the time encryption adds to a push, pull and apply of 10, 100,
-   1,000 and 5,000 facts (and of skills), against the same sync with no
-   encryption, with a file store as shipped and with an in-memory store; and
-   against a relay that answers each request after a fixed 5 or 20 ms
-   (`perf_2c`: 15 pairs of the same sync off and on, back to back with the
-   order alternating, each pair started only once the host's 1-minute load is
-   under 1.5; the added time is the median of the pairs' differences).
+1. **Agent `Crypt` cost and round trips:** the cost of sealing and opening a
+   row by its size, inside the agent and over the socket (the production path:
+   one client and one connection per process, the build check on it, binary
+   frames), and round trips per sync phase and per command.
+2. **Sync:** the cred agent's time, and its share of the wall time, in a push,
+   pull and apply of 10, 100, 1,000 and 5,000 facts (and of skills), with a
+   file store as shipped and with an in-memory store; and against a relay that
+   answers each request after a fixed 5 or 20 ms (`perf_2c`: 15 runs, each
+   started only once the host's 1-minute load is under 1.5; medians). There is
+   no plain sync to compare with: rows are always sealed. The "Today" numbers
+   below that compare a sync with and without encryption, or that name JSON
+   lines, keyed hashes or a bisected page, were measured before the rows were
+   sealed whole by the shared core, and haven't been measured again since.
 3. **Vault:** write and read-back latency by entry size (1 KiB, 64 KiB, 1 MiB).
-4. **Migration:** records per second of the off-to-on rewrite plus read-back,
-   and of a rotation to a new key.
+4. **Migration:** records per second of a rotation to a new key: the rewrite
+   plus the read-back.
 5. **Cold command:** agent startup and first contact, the agent-side cost of
-   unlock, and the agent's memory with and without `mlockall`, through JSON
-   lines and through frames, up to the largest field a client sends, and
-   idle again afterwards; and (`perf_5b`) what a small request waits while
+   unlock, and the agent's memory with and without `mlockall`, up to the
+   largest row a client sends, and idle again afterwards; and (`perf_5b`) what a small request waits while
    another connection sends the largest seals back to back or stalls.
 6. **Ciphertext overhead:** bytes per field, per row, per request, and on the
    agent socket.
 7. **A skill file on the wire** (`perf_7`): one skill with a 1 KiB, 64 KiB
-   or 1 MiB file pushed and pulled through the client, encryption off and on:
-   the HTTP bodies, the file's value, the times, and the client's own cost of
-   each representation (`e1-text` against the legacy base64 of the `e1.` text).
+   or 1 MiB file pushed and pulled through the client: the HTTP bodies, the
+   file's value and the times.
 
 Loopback numbers: a real relay's round trip adds the same latency per HTTP
 request with or without encryption, so the encryption share there is smaller,
@@ -4345,11 +4228,11 @@ checks).
 | Area | Budget | Today | Status |
 |---|---|---|---|
 | Agent field ops | seal or open of a field of at most 1 KiB in at most 10 µs in the agent; at least 200 MiB/s for large fields | 2.2 to 9 µs; 250 to 300 MiB/s (keyed hash 160 MiB/s) (measured on `main`; the fixes don't change the cipher) | met |
-| Agent round trips | **Pull and read-back:** at most 1 `Crypt` request per relay page, overlapped with the next GET (owner decision 2026-11-08, "one per page", F2's measurements). Exceptions, on the failure path only: a skill page whose request fails because of a row's content is bisected to find the rows to hold, about 2·log₂(n) requests more per such row (about 16 for a page of 200), and only after that failure (designs/atem-memory.md "Skill versions that don't open here"); a migration rewrite or read-back whose request fails that way is bisected the same way to name the first such row in its error. **Push and migration:** at most 1 `Crypt` request per 1,024 ops / 2 MiB, plus one for the first chunk so its POST starts at once (owner decision 2026-11-08, "allow +1 to start", F2's measurements), and a small overhead above that, understood and bounded (owner decision 2026-11-08): exactly the planner's bound below the table, ⌈ops / 1,024⌉ + 1 + ⌈(G − 2)·(k − 1) / 1,024⌉ for a push of facts and ⌈ops / 1,024⌉ + S·G − 1 in general. **Status checks:** one per connection (the build check), and one before each POST of ops sealed by an earlier `Crypt` request, so a lock stops the push or migration within one POST (owner decision 2026-11-08, "allow lock checks", an exception to "no status probe after the first"; F2's measurements); they are not `Crypt` requests. One connection per process | `Crypt` requests per 1,000 / 5,000 facts: push 4 / 14, pull 5 / 25 (one per page), migration rewrite 6 / 16, read-back 9 / 29. A 1,000 / 5,000-fact push and pull is 29 / 139 socket round trips on one connection: the build check, the `Crypt` requests and about one status per POST of ops sealed ahead (F2). **K rotation v2 (#234 PR B, 2026-12-21):** the `Crypt` requests are unchanged (push and pull 9 / 39) and so are the round trips, 30 / 141 (`perf_2`; 29 / 141 in `perf_2b`): a process remembers what counts for building contexts (`crypto::memo`: the agent's `KeyStatus`, kept while cred/state.json and the committed list's files keep their versions and at most 1 s), a push group builds one context for its seals, and the check before a POST of ops sealed ahead (a `KeyStatus` now, which also says whether the kid still counts) is the one status the row allows; the first context of a process adds the one `KeyStatus` above main's 29 | met |
+| Agent round trips | **Pull and read-back:** at most 1 `Crypt` request per relay page, overlapped with the next GET (owner decision 2026-11-08, "one per page", F2's measurements). A row that doesn't open is answered in its place, so it costs no request more. **Push and migration:** at most 1 `Crypt` request per 1,024 ops / 2 MiB, plus one for the first chunk so its POST starts at once (owner decision 2026-11-08, "allow +1 to start", F2's measurements), and a small overhead above that, understood and bounded (owner decision 2026-11-08): exactly the planner's bound below the table, ⌈ops / 1,024⌉ + 1 + ⌈(G − 2)·(k − 1) / 1,024⌉ for a push and ⌈ops / 1,024⌉ + S·G − 1 in general. **Status checks:** one per connection (the build check), and one before each POST of ops sealed by an earlier `Crypt` request, so a lock stops the push or migration within one POST (owner decision 2026-11-08, "allow lock checks", an exception to "no status probe after the first"; F2's measurements); they are not `Crypt` requests. One connection per process | `Crypt` requests per 1,000 / 5,000 facts: push 4 / 14, pull 5 / 25 (one per page), migration rewrite 6 / 16, read-back 9 / 29. A 1,000 / 5,000-fact push and pull is 29 / 139 socket round trips on one connection: the build check, the `Crypt` requests and about one status per POST of ops sealed ahead (F2). **K rotation v2 (#234 PR B, 2026-12-21):** the `Crypt` requests are unchanged (push and pull 9 / 39) and so are the round trips, 30 / 141 (`perf_2`; 29 / 141 in `perf_2b`): a process remembers what counts for building contexts (`crypto::memo`: the agent's `KeyStatus`, kept while cred/state.json and the committed list's files keep their versions and at most 1 s), a push group builds one context for its seals, and the check before a POST of ops sealed ahead (a `KeyStatus` now, which also says whether the kid still counts) is the one status the row allows; the first context of a process adds the one `KeyStatus` above main's 29 | met |
 | One request | at most 100 µs p50 for a batch-1 request; at most 4 µs per 100 B op over the socket | 15 to 17 µs p50 (100 B seal, open or keyed hash); 2.5 to 3.3 µs per op (F1) | met |
 | Large fields | at most 8 ms per MiB through the socket (seal or open) | 2.3 ms per MiB (F1) | met |
 | Sync | encryption adds at most 30 ms per 1,000 facts pushed, pulled and applied (at most 10 ms per 1,000 pulled) on loopback, and at most 5% of the wall time against the real relay | Loopback (in-memory store): push and pull +22 ms per 1,000 facts (+86 ms at 5,000), pull +2.9 ms per 1,000 (+35.5 ms at 5,000) (final run, `perf_2b`). Against a relay that answers after 20 ms: push and pull +0.8% (1,000 facts) and +0.6% (5,000), pull +3.2% and +2.8%; after 5 ms: +2.7%, +3.8%, +2.7% and +4.1% (final runs, `perf_2c`: medians of 45 quiet-host pairs in three runs of 15; one run gave +6.2% for the 5,000-fact pull at 20 ms, the other two +1.5% and +0.3%) | met on loopback, and against the relay with latency over the 45 pairs; a 5,000-fact pull is near the line in a single run (see "Where a sync's added time goes"); the real relay is not measured |
-| Project-name directory (in a sync) | no budget set yet; one row of its own (review of #312, I3) | `perf_2d` (release, Production agent, in-memory store, a sync pushing 10 facts; medians of 9 runs, 5 at 20 ms): with nothing to publish and no unnamed hash pulled, the store's mark spares the directory: the same 3 HTTP and 2 `Crypt` requests as without it (−0.9 ms on loopback, −12.6 ms at 20 ms latency: noise). A pull that met an unnamed hash reads it: +2 HTTP and +2 `Crypt` requests, +0.1 to +0.6 ms on loopback, +63 ms at 20 ms. A host's first publication: +14 HTTP requests for 11 names, +64 for 61 (the list, the vault made, its summary, one post per name, 8 in flight) and +2 `Crypt` requests (one seal batch, the summary), +1.1 / +2.7 ms on loopback, +244 ms for 61 names at 20 ms; once per host and name set (at most 64 a sync). Before the HTTP client was shared, a sync built its own for the directory: +40 ms even with nothing to send. A migration pass adds one directory read (and its first publication) per pass or 10-minute check | measured |
+| Directory of repo names (in a sync) | no budget set yet; one row of its own (review of #312, I3) | `perf_2d` (release, Production agent, in-memory store, a sync pushing 10 facts; medians of 9 runs, 5 at 20 ms): with nothing to publish and no unnamed hash pulled, the store's mark spares the directory: the same 3 HTTP and 2 `Crypt` requests as without it (−0.9 ms on loopback, −12.6 ms at 20 ms latency: noise). A pull that met an unnamed hash reads it: +2 HTTP and +2 `Crypt` requests, +0.1 to +0.6 ms on loopback, +63 ms at 20 ms. A host's first publication: +14 HTTP requests for 11 names, +64 for 61 (the list, the vault made, its summary, one post per name, 8 in flight) and +2 `Crypt` requests (one seal batch, the summary), +1.1 / +2.7 ms on loopback, +244 ms for 61 names at 20 ms; once per host and name set (at most 64 a sync). Before the HTTP client was shared, a sync built its own for the directory: +40 ms even with nothing to send. A migration pass adds one directory read (and its first publication) per pass or 10-minute check | measured |
 | Apply and injection | encryption adds 0 ms to apply; the planned injection gate at most 0.1 ms per apply | 0 ms; `account_mode` 6.4 µs. K rotation v2 (PR B): the gate's check is what counts; the agent's cached `KeyStatus` is 14 µs in process and 40 µs over the socket (39 µs in process within the racy window after a change, the list's files read and hashed and the verified list kept; 1.0 ms with nothing cached), while `verification::counting_mode`, which reads the files and verifies the committed list at each call, takes 0.95 to 1.04 ms (a 3-entry list) | met when the gate asks the agent; `counting_mode` (used today only for vault context) is over it |
 | Vault | write plus read-back adds at most 0.5 ms for entries up to 4 KiB, at most 3 ms at 64 KiB, at most 15 ms per MiB | +0.10 ms at 1 KiB; +0.46 ms at 64 KiB; +6.0 ms at 1 MiB (F1) | met |
 | Migration | a migration (K rotation v2: every row under an older kid re-sealed into the current one; there is no plaintext migration) including the read-back at least 10,000 records/s; at most 1 `Crypt` request per 64-record rewrite batch (the statuses before POSTs of rows prepared by an earlier request are counted apart: owner decision 2026-11-08, "allow lock checks", F2's measurements) | K rotation v2 (PR B, 2026-12-21, `perf_4`, a rotation through the production socket on a loaded host): 16,477 records/s for 2,010 records (122 ms) and 19,809 for 6,010 (303 ms). `Crypt` requests for 1,000 / 5,000 facts and 10 skills: rewrite 9 / 23, vault 4, read-back 9 / 29, and 15 / 78 `KeyStatus` checks counted apart (the live checks before POSTs of rows prepared ahead; 37 / 134 agent calls in all). Against a 20 ms relay the migration adds 2.7% / 0.5% (no budget row). Before K rotation v2 (off to on, final run, `perf_4`): about 21,900 records/s (6,010 records in 274 ms; 14,800 records/s for 2,010); `Crypt` requests rewrite 6 / 16 for 17 / 80 POSTs, vault 2, read-back 9 / 29, and 15 / 78 statuses before POSTs prepared ahead | met |
@@ -4366,16 +4249,15 @@ migration's rewrite of one kind, goes to the relay in chunks: 50 memory ops,
 starts as soon as that is answered, then groups of whole chunks, each at most
 four requests' worth per step (4,096 `Crypt` ops and 8 MiB) and 4,096 queued
 ops; `run` splits each step of a group at 1,024 ops or 2 MiB. With `ops` the
-`Crypt` ops of the push, G its groups, S its dependent steps (memory 1; skills
-2: the paths and hashes, then the files sealed under the sealed paths; a
-rewrite up to 3: open, seal, files) and k the most `Crypt` ops one chunk
-carries (50 facts: at most 150), for ops of at most 2 KiB on the wire (so only
-the 1,024-op limit splits a request):
+`Crypt` ops of the push (one for each fact and for each skill version, and one
+for the scope of a skill's delete or purge in a repo), G its groups, S its
+dependent steps (a push 1; a rewrite 2: open, then seal) and k the most
+`Crypt` ops one chunk carries (50 facts: 50), for ops of at most 2 KiB on the
+wire (so only the 1,024-op limit splits a request):
 
 - requests ≤ ⌈ops / 1,024⌉ + S·G − 1. The extra requests are each group's
-  partly filled last request per step: a group holds whole chunks, and a
-  skill group's files are a request of their own after its paths.
-- A push of facts (one step, an op in every queued item): requests ≤
+  partly filled last request per step: a group holds whole chunks.
+- A push (one step, an op in every queued item): requests ≤
   ⌈ops / 1,024⌉ + 1 + ⌈(G − 2)·(k − 1) / 1,024⌉. A group ends only when the
   next chunk would pass 4,096 ops, so it leaves fewer than k slots unused,
   and every group but the first and the last holds more than 4,096 − k ops
@@ -4383,12 +4265,6 @@ the 1,024-op limit splits a request):
   count toward the 4,096 queued ops, so they can end a group early; that
   costs at most one partly filled request per such group (the first bound).
 - At any size: never more requests than sealing each chunk alone (before F2).
-- Groups are planned by the ops as queued. A fact queued under a project hash
-  this device names only later (a replacement of a fact it couldn't name, see
-  "Projects not known here yet" in [atem-memory.md](atem-memory.md)) is
-  hashed under that name when sealed, one op more than planned: a group
-  holding u such facts can take up to ⌈u / 1,024⌉ requests more than the
-  second bound. The first and the last bound hold as stated.
 - **Re-seals on a skill version conflict** (see "Skill versions" under "What
   gets encrypted"). A concurrent edit's skill is coalesced into one queued
   push and held back for the rest of the sync, so nothing is sealed again in
@@ -4396,15 +4272,11 @@ the 1,024-op limit splits a request):
   sealed at the next sync as an op queued then. With no conflict, nothing
   changes.
 
-For uniform facts this is exactly "1 per 1,024 plus one" up to 4,562 facts of
-two ops and 5,791 of three, and then one request more now and then, as the
-unused slots add up: a group of three-op facts (27 chunks, 4,050 ops) leaves
-46, about one request more per 22 groups (about 90,000 ops); a group of
-two-op facts (40 chunks, 4,000 ops) leaves 96, about one more per 11 groups
-(about 43,000 ops). 30,000 three-op facts take 90 requests against 89 (bound
-93), 100,000 take 298 against 294 (bound 305), and 100,000 two-op facts take
-201 against 197 (bound 202). For facts in general at most about
-(k − 1) / (4,097 − k) more, plus one: 3.8% at k = 150 (149 / 3,947). Pinned by
+For facts this is "1 per 1,024 plus one", and then one request more now and
+then as the unused slots add up: a group of 81 chunks (4,050 facts) leaves 46,
+about one request more per 22 groups. 1,000 facts take 2 requests, 5,000 take
+6, 30,000 take 31 (bound 32) and 100,000 take 100 against 99 (bound 101). At
+most about (k − 1) / (4,097 − k) more, plus one: 1.2% at k = 50. Pinned by
 `planned_requests_stay_within_the_documented_bound`
 (both bounds, the group sizes, these examples) and
 `planned_groups_never_take_more_requests_than_their_chunks_alone`.
@@ -4450,27 +4322,19 @@ and after each, in the task that built it):
 | F1 | Binary `Crypt` frames on the agent socket: a 10-byte header and length-prefixed raw fields (no base64 of the plain text, no JSON pass), agreed per connection in the build check's `status`; each buffer allocated once and wiped once over its allocation (`memset` and a compiler barrier) | built | 1 MiB seal / open 16.1 / 15.0 to 2.3 / 2.3 ms; 100 B op 5.1 to 2.5 to 3.3 µs; vault 1 MiB write plus read-back +36.3 to +6.0 ms (measured when F1 was built) |
 | F2 | Full-size, overlapped batches. Push and migration seal groups of whole relay chunks, up to four `Crypt` requests' worth per step: the first chunk alone, then each group while the POST before it is in flight; a chunk sends an op as sealed ahead only while it is unchanged under the same mode, key and data account, and a status goes before each POST of ops sealed by an earlier request (the lock bound). Pull and read-back open one `Crypt` request per page, the next page fetched and opened while the one before it is applied (one page ahead) | built | `Crypt` requests per 1,000 facts: push 20 to 4, pull 5 (one per page), migration rewrite 18 to 6; added wall time of a 1,000-fact push and pull against a 20 ms relay +5.5% and +3.3% before (two runs) to +0.8% (45 pairs); both modes about 40% faster (a 5,000-fact pull at 20 ms with no encryption: 1.48 to 0.87 s) (measured when F2 was built; final run) |
 | F3 | One client and one connection per process: a process-wide agent client, the build check once per connection, a connection kept between requests (no fallback for an agent that closes connections after a reply: every released agent serves several requests per connection); the agent keeps the parsed trust state while `cred/state.json` is unchanged | built | batch-1 request 114 to 26 µs (16 µs with F1); socket round trips per 1,000-fact push and pull 50 on 50 connections to 26 on one (measured when F3 was built) |
-| F4 | Remove redundant ops: deduplicate keyed hashes within a batch, build the HMAC once per request, cache `project_names.json` per context | not approved | (estimate) one third fewer push ops; keyed hash about 40% cheaper for short inputs |
+| F4 | Remove redundant ops: deduplicate keyed hashes within a batch, build the HMAC once per request, cache `repo_names.json` per context | not approved | (estimate) one third fewer push ops; keyed hash about 40% cheaper for short inputs |
 | F5 | A lighter agent (see "One thread" under "Keys on disk"): one thread (a current-thread runtime `main` starts after the agent locked its memory); each page locked as it is first touched (`MCL_ONFAULT`; the old lock read in the whole mapped executable and 16 worker stacks); the heap kept between requests and given back once idle (glibc: blocks up to 32 MiB from the heap, no trim by itself, `malloc_trim` once 1 s passed with no request of 128 KiB or more and no connection ending). No cap lowered: every request limit is what a current or released client may send | built (owner-approved 2026-11-09) | With mlock: at rest 71.3 to 13.0–13.6 MiB, peak 94.9 to 32.4–32.9 MiB (118.4 to 37.6–38.0 MiB adding the largest field a client sends; over frames 89.1 to 25.9–26.6 MiB), held once idle 110.4 to 13.3–14.3 MiB. Without: at rest 13.6 to 13.1–13.4 MiB, peak 35.4 to 32.8–32.9 MiB (41.0 to 38.0), held once idle 33.0 to 13.0–13.8 MiB (`perf_5`). Agent startup 13.4 to 2.5 ms, cold command 16.0 to 5.7 ms (`perf_5c`). One request and large fields unchanged (`perf_1b`, A/B on one host: batch-1 15.7–24.5 µs, as before (16.4–24.4: the same two modes); a 1 MiB seal or open 2.3 to 2.5 ms both; a 2 MiB seal 5.2–5.4 ms before and 5.5–5.8 ms after, and 9.2–9.4 to 5.2–5.5 ms without mlock); vault 1 MiB write plus read-back +6.1 to +6.8 ms, 64 KiB +0.44 to +0.49 ms (medians of 7 runs each, `perf_3`); sync's added and agent time within run-to-run noise (`perf_2b`). A small request on another connection waits as before behind the largest seals sent back to back over frames (p90 4.2–4.6 ms), longer behind JSON lines (p90 7.4–9.0 ms, was 2.9–3.4; p99 about the same, 8.4–10.0 against 8.7–9.5 ms: one thread handles a line's decoding and encoding too); a stalled connection holds up nothing (`perf_5b`) |
 | F6 | The local store: one transaction per push batch's results and per pulled page (rows and cursor together), each chunk read from the queue after the last op sent | built | 1,000-fact push and pull 5.64 to 0.25 s (0.30 s encrypted); 5,000 facts 30.5 to 1.34 s (1.54 s) (measured when F6 was built) |
 | F7 | Faster cold autostart: poll a started agent after short pauses that grow to the old 100 ms (`START_POLLS_MS`), within the same 10 s | built | first contact 101 to 16 ms (measured when F7 was built) |
 | F8 | Skill files encoded once (the skill file transport, Astation PR #76 at 89a2d50; owner decision on #130: one set of routes, no compatibility path). A sealed file travels as its `e1.` text in a JSON string (`files_encoding: "e1-text"`; an empty file `""`); plain files travel as `base64`, only while the mode permits plain text. Same ciphertext, associated data, hashes and `Crypt` requests | built; released together with the Station's change (Astation PR #76) after a joint dev test | Sealed file on the wire 1.78x to 1.33x raw (1 MiB push body 1,864,621 to 1,398,592 B). The client's own cost per 1 MiB file: push body built in 2.0 to 1.6 ms, pulled row parsed in 1.2 to 0.9 ms (at 1 KiB, 4.3 to 6.4 µs and 2.2 to 2.4 µs). Loopback against the fake Station: a 1 MiB push takes 12.3 to 15.1 ms and a pull 11.8 to 12.6 ms (64 KiB +0.05 ms), because the fake relay now also does the Station adapter's conversion to and from its stored base64 (`perf_7`, medians of three A/B rounds) |
 
-**Fixed (#132): a pulled fact with an unknown project no longer stops Memory
-sync.** A project-scoped fact or skill whose `h1.` project hash this device has
-never computed used to fail its whole pulled page, so the cursor never moved
-and every later sync failed on that page. It is now kept under its hash,
-unresolved: never injected or installed, shown in explicit reads as
-`project:(not known here yet)`, and the cursor moves on. It resolves when the
-device learns the project name ("Projects not known here yet" in
-[atem-memory.md](atem-memory.md)). The performance test
-`perf_x_an_unknown_project_hash_no_longer_stops_the_pull` checks it. In the
-overlapped pull (F2) the rule applies as each page is opened: an unresolved
-row is committed with its page and the page's cursor, like any other row,
-and the resolve step runs once the pull's last page has committed, outside
-any page's transaction. A push compares an op sealed ahead as it would be
-sealed now, its project hash named since or not, so an op whose hash was
-named after it was sealed is sealed again, never sent under that hash.
+**A row of a repo this host can't name costs its page nothing.** It is kept
+under its hash, never injected or installed, and the cursor moves on
+("Repos not known here yet" in [atem-memory.md](atem-memory.md);
+`perf_x_a_repo_this_host_never_named_stops_no_pull` checks it). In the
+overlapped pull (F2) such a row is committed with its page and the page's
+cursor, like any other row, and the resolve step runs once the pull's last
+page has committed, outside any page's transaction.
 
 ## Credentials (`atem cred`)
 
@@ -4512,7 +4376,7 @@ label envelope preserves compatibility with the existing lowercase report;
 labels never alter project hashes or credential permissions.
 
 A project is the repo's normalized git `origin` URL, the same key Atem
-Memory uses (`src/memory/project.rs`): `git@github.com:Agora-Build/DialF.git`
+Memory uses (`src/memory/repo.rs`): `git@github.com:Agora-Build/DialF.git`
 and `https://github.com/agora-build/dialf` are both
 `github.com/agora-build/dialf`. A repo with no remote has no project scope
 and sees only global credentials.
@@ -4884,7 +4748,7 @@ text above leaves a case open, for Astation's confirmation):
   global, as the default order; `--global` reads global only. It takes a
   key (`host/owner/repo`, any case: only its lowercase canonical form is
   hashed), a remote, a `local:` key (global only) or a short name that
-  exactly one project this host can name ends with (`project_names.json`'s
+  exactly one project this host can name ends with (`repo_names.json`'s
   and the current repository's). A name outside the name rule, or an
   unknown or ambiguous short name, is exit 1, nothing read.
 - **`atem cred list`** shows name, scope and version (no "updated": no
@@ -5872,12 +5736,12 @@ Android; owner decision 2026-12-13):**
   rotation and alarm), only rising, which a rewritten `state.json` can't
   lower.
 - `unlock_auth_key`: unsealed Ed25519 key that can only ask for an unlock.
-- `project_names.json`: the readable project key of each `h1.` project
+- `repo_names.json`: the readable repo key of each `h1.` repo
   hash, per account. No secrets.
 - `data_keys.enc`: gone in step 2b. Steps 0-2a kept `K`, its previous keys
-  and the project names there under the machine-bound key (derived from
+  and the repo names there under the machine-bound key (derived from
   `/etc/machine-id`, which a copied disk includes); the cred agent moves it
-  into `device_keys.sealed` and `project_names.json` at the first unlock and
+  into `device_keys.sealed` and `repo_names.json` at the first unlock and
   deletes it.
 - No grants cache (#236 asked for one in `state.json`; Atem's reading
   after the review's I4): the grant set of a read is exactly the verified
@@ -5963,7 +5827,7 @@ project `…/a/bc` + name `d`).
 | `device_keys.sealed` | JSON `{version: 1, device_id, storage_kid, nonce, ciphertext}`; XChaCha20-Poly1305 under the 32-byte storage key; plaintext is the device key, the device signing key and (step 2b) `account_keys`, per account the current kid and key and the previous keys; the payload `version` is 2 when `account_keys` is present, else 1 (the unlock-auth key lives in its own 0600 file `unlock_auth_key`) | AAD `enc("atem-device-keys-v1", device_id, storage_kid)` |
 | Credential names (built in the shared core) | `HMAC-SHA256(I_name, enc(scope_hmac, ascii_lowercase(reference)))`, 32 raw bytes | — |
 | Credential scopes (built in the shared core) | `HMAC-SHA256(I_scope, x)` with `x` one of `enc("global")`, `enc("host", host_id)`, `enc("project", project_id)`, `enc("repo", repo_key)` (credentials.md "Scopes and keys"); 32 raw bytes | — |
-| Memory projects | `h1.<kid>.<hex HMAC-SHA256(K, project_key)>` | — |
+| Repos of memory, skill and vault rows | `h1.<kid>.<hex HMAC-SHA256(K, repo_key)>` | — |
 | Astation signatures | P-256 ECDSA (Secure Enclave), SHA-256, carried as fixed 64-byte `r ‖ s`; Astation converts from the Enclave's DER and normalizes to low-S; atem rejects high-S | the statement's encoding |
 | Device, unlock-auth and recovery signatures | Ed25519, 64 bytes | the statement's encoding |
 | Safety code | `base32(SHA-256(enc("atem-safety-code-v2", device_pub, device_sign_pub, unlock_auth_pub, host_channel_pub, astation_sign_pub, astation_enc_pub, recovery_sign_pub, genesis_hash, nonce_a, nonce_s)))[:12]` after commit-then-reveal; `astation_sign_pub` is the 65-byte uncompressed point | — |
@@ -5980,7 +5844,7 @@ New atem crates: `p256` (verify), `ed25519-dalek`, `hpke`, `zeroize`.
 built in the shared core.** These formats have one definition, in the shared
 core `atem_client::credentials` (with UniFFI and WASM exports,
 `atem_client_ffi::credentials`, as `atem_client::repo` is the one
-definition of the `h1.` project hash):
+definition of the `h1.` repo hash):
 the host's read path, the managers' write path (Mac and phones, through the
 AtemClient pin) and the Station's structural checks all use it, so Swift and
 Rust can't drift. Each of #236 item 1's proposals is taken as Astation
@@ -6442,8 +6306,8 @@ that they verify.
   device key, so once verification ships Astation rotates `K` for every
   account that has it, granting the new `K` only to verified devices.
 - **`data_keys.enc`** (built, step 2b): the cred agent moves `K`, its previous
-  keys and the project names into `device_keys.sealed` and
-  `project_names.json` at the first unlock, then deletes the file.
+  keys and the repo names into `device_keys.sealed` and
+  `repo_names.json` at the first unlock, then deletes the file.
 - **Recovery kit.** Turning on memory encryption or credentials creates `R`
   and asks you to save the new kit. The separate recovery key from the
   earlier version of this design is not built; `R` replaces it.
@@ -6822,7 +6686,7 @@ key), `atem status` and `atem cred unlock` print (`cred_agent::RESET`):
 Since unlock custody's cutover (plan rows 12 and 13) pairing again is the
 whole reset: nothing in `~/.config/atem/cred` is moved by hand (the reset
 before it did, which also lost `cred_floors.json`, `custody_floor` and
-`project_names.json`). The `custody_floor` stays: it counts only in its own
+`repo_names.json`). The `custody_floor` stays: it counts only in its own
 generation, and the new pairing starts a newer one.
 
 Key files are never deleted as routine recovery: a pairing sets them aside,

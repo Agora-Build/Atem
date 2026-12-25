@@ -220,8 +220,6 @@ pub struct OpResult {
     #[serde(default)]
     pub version: Option<i64>,
     #[serde(default)]
-    pub superseded_concurrent: bool,
-    #[serde(default)]
     pub error: Option<String>,
     /// With a `version_conflict`: the skill's latest version on the Station.
     #[serde(default)]
@@ -524,7 +522,6 @@ impl KnowledgeClient {
         client
     }
 
-    
     pub(crate) fn with_encryption(mut self, paths: crate::paths::CredPaths, agent: std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>) -> Self {
         self.encryption_with = Some((paths, agent));
         self
@@ -1094,7 +1091,9 @@ fn rewritten_skills(encryption: &EncryptionContext, raw: Vec<WireSkill>) -> anyh
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
     use crate::memory::model::{content_hash, skill_hash, Scope};
+    use crate::memory::test_rows;
     use serde_json::json;
     use std::collections::BTreeMap;
 
@@ -1128,24 +1127,87 @@ mod tests {
         );
     }
 
-    #[test]
-    fn invalidate_wire() {
-        let op = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 1790000000, superseded_by: Some("mem_new".into()) };
-        assert_eq!(op_to_wire(&op), json!({"op": "invalidate", "id": "mem_old", "invalid_at": 1790000000, "superseded_by": "mem_new"}));
-        let bare = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 5, superseded_by: None };
-        assert_eq!(op_to_wire(&bare)["superseded_by"], serde_json::Value::Null);
-        // A replace's add carries valid_at to the relay.
-        let mut m = sample();
-        m.valid_at = Some(1690000000);
-        assert_eq!(op_to_wire(&PendingOp::AddMemory { memory: m })["memory"]["valid_at"], 1690000000);
+    /// `ops` as they go out, sealed under `test_rows`' key.
+    fn wire(ops: &[PendingOp]) -> Vec<Value> {
+        let dir = tempfile::tempdir().unwrap();
+        let mut device = UnlockedDevice::new(dir.path());
+        device.set_key(EncryptionMode::On, test_rows::KID, test_rows::KEY);
+        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
+        sealed_ops(&context, ops).unwrap()
     }
 
-    fn sample() -> Memory {
-        Memory {
-            id: "mem_1".into(), scope: Scope::Project, project: "github.com/acme/dialf".into(), machine: String::new(),
-            content: "DialF uses TCP 8765".into(), content_hash: content_hash("DialF uses TCP 8765"),
+    const REPO: &str = "github.com/acme/dialf";
+    const PROJECT: &str = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
+
+    /// Each scope with the fields its rows and ops carry.
+    fn scopes() -> [(Scope, Value); 4] {
+        let hash = test_rows::repo_hash(REPO);
+        [
+            (Scope::Global, json!({"scope": "global", "host": "", "project": "", "repo": ""})),
+            (Scope::Host("m1".into()), json!({"scope": "host", "host": "m1", "project": "", "repo": ""})),
+            (Scope::Project(PROJECT.into()), json!({"scope": "project", "host": "", "project": PROJECT, "repo": ""})),
+            (Scope::Repo(REPO.into()), json!({"scope": "repo", "host": "", "project": "", "repo": hash})),
+        ]
+    }
+
+    /// The scope fields of `row`.
+    fn fields(row: &Value) -> Value {
+        json!({"scope": row["scope"], "host": row["host"], "project": row["project"], "repo": row["repo"]})
+    }
+
+    #[test]
+    fn memory_ops_carry_the_scope_fields_and_sealed_text() {
+        let fact = |scope: Scope| Memory {
+            id: "mem_1".into(), scope, content: "DialF uses TCP 8765".into(), content_hash: content_hash("DialF uses TCP 8765"),
             confidence: "high".into(), source_agent: "claude".into(), source_machine: "nixps-0001".into(),
-            created_at: 1700000000, seq: 0, ..Default::default()
+            created_at: 1700000000, valid_at: Some(1690000000), ..Default::default()
+        };
+        for (scope, carried) in scopes() {
+            let add = wire(&[PendingOp::AddMemory { memory: fact(scope) }]).remove(0);
+            let row = &add["memory"];
+            assert_eq!((&add["op"], fields(row)), (&json!("add"), carried));
+            assert_eq!((&row["id"], &row["valid_at"], &row["source_machine"]), (&json!("mem_1"), &json!(1690000000), &json!("nixps-0001")));
+            assert!(row["content"].as_str().unwrap().starts_with("e1.0123abcd."));
+            assert!(row["content_hash"].as_str().unwrap().starts_with("h1.0123abcd."));
+        }
+        let invalidate = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 1790000000, superseded_by: Some("mem_new".into()) };
+        let bare = PendingOp::InvalidateMemory { id: "mem_old".into(), invalid_at: 5, superseded_by: None };
+        assert_eq!(wire(&[invalidate, bare, PendingOp::DeleteMemory { id: "mem_x".into() }]), [
+            json!({"op": "invalidate", "id": "mem_old", "invalid_at": 1790000000, "superseded_by": "mem_new"}),
+            json!({"op": "invalidate", "id": "mem_old", "invalid_at": 5, "superseded_by": null}),
+            json!({"op": "delete", "id": "mem_x"}),
+        ]);
+    }
+
+    #[test]
+    fn skill_ops_carry_the_scope_fields_and_sealed_files() {
+        let files = BTreeMap::from([("SKILL.md".to_string(), b"hello".to_vec())]);
+        for (scope, carried) in scopes() {
+            let skill = Skill {
+                scope: scope.clone(), name: "demo".into(), version: 2,
+                content_hash: skill_hash(&files), files: files.clone(),
+                source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
+            };
+            let ops = wire(&[
+                PendingOp::PushSkill { skill, base_version: 1 },
+                PendingOp::DeleteSkill { scope: scope.clone(), name: "demo".into() },
+                PendingOp::PurgeSkill { scope: scope.clone(), name: "demo".into(), versions: None },
+                PendingOp::PurgeSkill { scope, name: "demo".into(), versions: Some(vec![2]) },
+            ]);
+            let row = &ops[0]["skill"];
+            assert_eq!((&ops[0]["op"], &ops[0]["base_version"], fields(row)), (&json!("push"), &json!(1), carried.clone()));
+            assert_eq!(row["files_encoding"], "e1-text");
+            assert!(row["files"].as_object().unwrap().iter().all(|(path, file)| {
+                path.starts_with("e1.0123abcd.") && file.as_str().unwrap().starts_with("e1.0123abcd.")
+            }));
+            let with = |rest: Value| {
+                let mut op = carried.clone();
+                op.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
+                op
+            };
+            assert_eq!(ops[1], with(json!({"op": "delete", "name": "demo"})));
+            assert_eq!(ops[2], with(json!({"op": "purge", "name": "demo", "versions": null})));
+            assert_eq!(ops[3], with(json!({"op": "purge", "name": "demo", "versions": [2]})));
         }
     }
 
@@ -1159,65 +1221,9 @@ mod tests {
     }
 
     #[test]
-    fn memory_ops_wire() {
-        let add = op_to_wire(&PendingOp::AddMemory { memory: sample() });
-        assert_eq!(add["op"], "add");
-        assert_eq!(add["memory"]["id"], "mem_1");
-        assert_eq!(add["memory"]["scope"], "project");
-        let del = op_to_wire(&PendingOp::DeleteMemory { id: "mem_x".into() });
-        assert_eq!(del, json!({"op": "delete", "id": "mem_x"}));
-    }
-
-    #[test]
-    fn skill_ops_wire() {
-        let mut files = BTreeMap::new();
-        files.insert("SKILL.md".to_string(), b"hello".to_vec());
-        let skill = Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version: 2,
-            content_hash: skill_hash(&files), files,
-            source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
-        };
-        let push = op_to_wire(&PendingOp::PushSkill { skill, base_version: 1 });
-        assert_eq!(push["op"], "push");
-        assert_eq!(push["base_version"], 1);
-        // Plain (the account's mode permits it): base64, said so.
-        assert_eq!(push["skill"]["files_encoding"], "base64");
-        assert_eq!(push["skill"]["files"]["SKILL.md"], "aGVsbG8=");
-        let del = op_to_wire(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "demo".into() });
-        assert_eq!(del, json!({"op": "delete", "scope": "global", "project": "", "name": "demo"}));
-        let purge_all = op_to_wire(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "demo".into(), versions: None });
-        assert_eq!(purge_all["versions"], serde_json::Value::Null);
-        let purge_one = op_to_wire(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "demo".into(), versions: Some(vec![2]) });
-        assert_eq!(purge_one["versions"], json!([2]));
-    }
-
-    /// Once a sync read an encrypting state, a state that isn't (the tests'
-    /// plain baseline) or names another data account is refused; a
-    /// new key under the same account is not a switch. Before that, a sync
-    /// that started off goes on as it did.
-    #[test]
-    fn a_sync_never_switches_from_sealed_to_plain_text() {
-        let refused = |floor: &mut SyncFloor, encrypts, account| match floor.admit(encrypts, account) {
-            Err(ApiError::Encryption(note)) => note == NO_PLAIN_AFTER_SEALED,
-            _ => false,
-        };
-        let mut floor = SyncFloor::default();
-        assert!(floor.admit(false, "acct-1").is_ok());
-        assert!(floor.admit(false, "acct-1").is_ok());
-        assert!(floor.admit(true, "acct-1").is_ok());
-        assert!(floor.admit(true, "acct-1").is_ok());
-        assert!(refused(&mut floor, false, "acct-1"));
-        assert!(refused(&mut floor, true, "acct-2"));
-        assert!(refused(&mut floor, false, "astation-id-when-unverified"));
-        // Still refused later: the floor never lowers.
-        assert!(refused(&mut floor, false, "acct-1"));
-        assert!(floor.admit(true, "acct-1").is_ok());
-    }
-
-    #[test]
     fn op_result_defaults() {
         let r: OpResult = serde_json::from_value(json!({"ok": true})).unwrap();
-        assert!(r.ok && r.canonical_id.is_none() && !r.superseded_concurrent);
+        assert!(r.ok && r.canonical_id.is_none());
     }
 
     #[test]
@@ -1233,13 +1239,15 @@ mod tests {
 
     #[test]
     fn skill_history_request_urls() {
-        let r = skill_versions_request("https://relay.example/", "inst 1", Scope::Project, "github.com/a/b", "deploy check");
+        let r = skill_versions_request("https://relay.example/", "inst 1", &RowScope::for_host("m1").unwrap(), "deploy check");
         assert_eq!(r.method, "GET");
-        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=project&project=github.com%2Fa%2Fb&name=deploy%20check");
+        assert_eq!(r.url, "https://relay.example/api/skills/versions?id=inst%201&scope=host&host=m1&project=&repo=&name=deploy%20check");
         assert!(r.body.is_none());
+        let repo = test_rows::repo_hash(REPO);
+        let scope = test_rows::row_scope(&Scope::Repo(REPO.into()));
         assert_eq!(
-            skill_version_request("https://relay.example", "i", Scope::Global, "", "demo", 4).url,
-            "https://relay.example/api/skills/version?id=i&scope=global&project=&name=demo&version=4"
+            skill_version_request("https://relay.example", "i", &scope, "demo", 4).url,
+            format!("https://relay.example/api/skills/version?id=i&scope=repo&host=&project=&repo={repo}&name=demo&version=4")
         );
         let info: SkillVersionInfo = serde_json::from_value(json!({"version": 2, "created_at": 5})).unwrap();
         assert_eq!((info.file_count, info.deleted, info.purged, info.source_agent.as_str()), (0, false, false, ""));

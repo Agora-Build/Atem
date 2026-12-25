@@ -58,3 +58,5 @@ mod custody_unlock_tests;
 mod perf_tests;
 #[cfg(test)]
 pub(crate) mod fake_station_skills;
+#[cfg(test)]
+pub(crate) mod test_rows;

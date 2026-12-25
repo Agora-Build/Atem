@@ -263,9 +263,8 @@ struct Applied {
 /// the whole batch queued as it was, and the next sync sends it again, as
 /// after a sync that stopped between the POST and its results. Memory ops
 /// are idempotent on the relay (add by id, delete, invalidate); a re-sent
-/// skill push meets its own applied version, which `check_conflicts` finds
-/// (a Station that renumbers, as before Astation PR #76, appends it again). It opens
-/// that transaction itself, so it must not be called inside
+/// skill push meets its own applied version, which `check_conflicts` finds.
+/// It opens that transaction itself, so it must not be called inside
 /// `Store::in_transaction` (not nestable).
 ///
 /// Returns the notes, and what stays queued for a refusal for now.
@@ -366,9 +365,6 @@ fn apply_paired_results(store: &Store, sent: &[(i64, PendingOp)], results: &[OpR
                         s.version = v;
                         s.seq = r.seq.unwrap_or(s.seq);
                         store.put_skill(&s)?;
-                    }
-                    if r.superseded_concurrent {
-                        notes.push(concurrent_note(skill, r.version.unwrap_or(skill.version)));
                     }
                 }
                 _ => {}
@@ -2005,7 +2001,10 @@ pub async fn restore_skill(store: &Store, client: &KnowledgeClient, atem_id: &st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::model::{content_hash, skill_hash};
+    use crate::memory::model::{content_hash, skill_hash, WireMemory};
+    use crate::memory::test_rows::{client, open_memory, open_skill, seal_memory, seal_skill};
+    use atem_client::rows::scope::RowScope;
+    use atem_client::rows::skill::SealedFiles;
     use std::collections::BTreeMap;
     use std::path::Path;
     use std::sync::{Arc, Mutex};
@@ -2099,20 +2098,24 @@ mod tests {
     const P: &str = "m1:/home/u/.claude/projects/x/memory/";
 
     fn h(file: &str, scope: Scope, content: &str) -> Harvested {
-        Harvested { origin: format!("{}{}", P, file), scope, content: content.into(), hash: content_hash(content) }
+        Harvested { origin: format!("{}{}", P, file), scope: Some(scope), content: content.into(), hash: content_hash(content) }
+    }
+
+    fn dialf() -> Scope {
+        Scope::Repo("github.com/acme/dialf".into())
     }
 
     fn harvest(s: &Store, items: &[Harvested]) -> HarvestSummary {
-        harvest_into_store(s, items, P, "github.com/acme/dialf", "m1").unwrap()
+        harvest_into_store(s, items, P, "m1").unwrap()
     }
 
     #[test]
     fn new_harvest_adds_and_queues() {
         let s = Store::open_in_memory().unwrap();
-        let sum = harvest(&s, &[h("a.md", Scope::Project, "DialF uses TCP 8765")]);
+        let sum = harvest(&s, &[h("a.md", dialf(), "DialF uses TCP 8765")]);
         assert_eq!(sum.added, 1);
         let live = s.live_memories().unwrap();
-        assert_eq!(live[0].project, "github.com/acme/dialf");
+        assert_eq!(live[0].scope, dialf());
         assert_eq!(live[0].source_agent, "claude");
         assert!(matches!(s.pending().unwrap()[0].1, PendingOp::AddMemory { .. }));
     }
@@ -2130,7 +2133,7 @@ mod tests {
     #[test]
     fn credential_is_held_back_once() {
         let s = Store::open_in_memory().unwrap();
-        let items = [h("k.md", Scope::Project, "OpenAI key sk-abcdefghijklmnopqrstuvwx")];
+        let items = [h("k.md", dialf(), "OpenAI key sk-abcdefghijklmnopqrstuvwx")];
         let sum = harvest(&s, &items);
         assert_eq!(sum.held_back.len(), 1);
         assert!(sum.held_back[0].contains("sk-…"));
@@ -2144,7 +2147,7 @@ mod tests {
     fn duplicate_content_reuses_existing_memory() {
         let s = Store::open_in_memory().unwrap();
         let existing = Memory {
-            id: "mem_old".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_old".into(), scope: Scope::Global,
             content: "Prefers ripgrep".into(), content_hash: content_hash("Prefers ripgrep"), confidence: "high".into(),
             source_agent: "cli".into(), source_machine: "m2".into(), created_at: 1, seq: 3, ..Default::default()
         };
@@ -2178,124 +2181,6 @@ mod tests {
         assert_eq!(s.harvest_get(&format!("{}a.md", P)).unwrap().unwrap().memory_id, live[0].id);
     }
 
-    /// After the one-time reset of what earlier builds pulled (review of
-    /// the last round of PR B, M-1): a harvested fact kept because it holds
-    /// its file's text is replaced when the file is edited (invalidated,
-    /// never left live beside its successor), and a file whose fact was
-    /// dropped (its text no longer the file's) is harvested again as new.
-    #[test]
-    fn harvest_after_the_reset_replaces_a_kept_fact_and_takes_a_dropped_ones_file_again() {
-        let td = tempfile::tempdir().unwrap();
-        let db = td.path().join("knowledge.db");
-        let (kept, dropped) = {
-            let s = Store::open(&db).unwrap();
-            harvest(
-                &s,
-                &[
-                    h("a.md", Scope::Global, "v1 fact"),
-                    h("b.md", Scope::Global, "b fact"),
-                ],
-            );
-            for (n, _) in s.pending().unwrap() {
-                s.ack(n).unwrap();
-            }
-            let id = |file: &str| {
-                s.harvest_get(&format!("{}{}", P, file))
-                    .unwrap()
-                    .unwrap()
-                    .memory_id
-            };
-            let (kept, dropped) = (id("a.md"), id("b.md"));
-            s.set_memory_seq(&kept, 5).unwrap();
-            // A pull replaced b's text since.
-            s.upsert_memory(&Memory {
-                seq: 6,
-                ..valid(&dropped, "the relay's text")
-            })
-            .unwrap();
-            s.test_conn()
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    [crate::memory::store::RELAY_ROWS_RESET],
-                )
-                .unwrap();
-            (kept, dropped)
-        };
-        let s = Store::open(&db).unwrap();
-        assert!(s.get_memory(&kept).unwrap().is_some());
-        assert!(s.get_memory(&dropped).unwrap().is_none());
-        let sum = harvest(
-            &s,
-            &[
-                h("a.md", Scope::Global, "v2 fact"),
-                h("b.md", Scope::Global, "b fact"),
-            ],
-        );
-        assert_eq!((sum.added, sum.invalidated), (2, 1));
-        let old = s.get_memory(&kept).unwrap().unwrap();
-        assert!(
-            old.invalid_at.is_some(),
-            "the edited file's old fact is invalidated"
-        );
-        let mut live: Vec<String> = s
-            .live_memories()
-            .unwrap()
-            .into_iter()
-            .map(|m| m.content)
-            .collect();
-        live.sort();
-        assert_eq!(live, ["b fact", "v2 fact"]);
-    }
-
-    /// The one-time reset's dropped skill versions are tombstones (review of
-    /// the last round of PR B, M-2): the next apply removes the directory
-    /// Atem wrote for one, and keeps one the user edited (its `.atem-skill`
-    /// marker no longer matches), as for any deleted skill.
-    #[test]
-    fn the_reset_removes_the_skill_directories_atem_wrote_for_dropped_versions() {
-        let td = tempfile::tempdir().unwrap();
-        let (_home, ctx) = test_ctx();
-        std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
-        let db = td.path().join("knowledge.db");
-        let dir = |name: &str| ctx.home.join(".claude/skills").join(name);
-        {
-            let s = Store::open(&db).unwrap();
-            s.put_skill(&Skill {
-                seq: 3,
-                ..skill_v1("pulled", "# pulled", "m2")
-            })
-            .unwrap();
-            s.put_skill(&Skill {
-                seq: 4,
-                ..skill_v1("edited", "# edited", "m2")
-            })
-            .unwrap();
-            s.put_skill(&skill_v1("mine", "# written here", "m1"))
-                .unwrap();
-            apply_all(&s, &ctx).unwrap();
-            assert!(dir("pulled").join("SKILL.md").exists());
-            std::fs::write(dir("edited").join("SKILL.md"), "# my edit").unwrap();
-            s.test_conn()
-                .execute(
-                    "DELETE FROM sync_state WHERE key = ?1",
-                    [crate::memory::store::RELAY_ROWS_RESET],
-                )
-                .unwrap();
-        }
-        let s = Store::open(&db).unwrap();
-        apply_all(&s, &ctx).unwrap();
-        assert!(!dir("pulled").exists(), "removed");
-        assert_eq!(
-            std::fs::read_to_string(dir("edited").join("SKILL.md")).unwrap(),
-            "# my edit",
-            "kept"
-        );
-        assert!(
-            dir("mine").join("SKILL.md").exists(),
-            "this machine's own version kept"
-        );
-    }
-
     #[test]
     fn deleted_file_invalidates_its_memory() {
         let s = Store::open_in_memory().unwrap();
@@ -2324,7 +2209,7 @@ mod tests {
     fn changed_file_does_not_invalidate_shared_memory() {
         let s = Store::open_in_memory().unwrap();
         let existing = Memory {
-            id: "mem_cli".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_cli".into(), scope: Scope::Global,
             content: "Prefers ripgrep".into(), content_hash: content_hash("Prefers ripgrep"), confidence: "high".into(),
             source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, seq: 3, ..Default::default()
         };
@@ -2442,6 +2327,7 @@ mod tests {
         for (error, kept) in [
             ("invalid memory", true),
             ("id conflict", true),
+            (crate::memory::api::OUT_OF_SCOPE, true),
             ("memory does not match the account encryption mode, maybe", true),
             ("possible credential: jwt", false),
             ("reserved token", false),
@@ -2530,6 +2416,7 @@ mod tests {
     fn a_permanent_skill_refusal_is_acked_with_its_reason() {
         let answers = [
             (refused("invalid skill"), "invalid skill"),
+            (refused(crate::memory::api::OUT_OF_SCOPE), "out of scope"),
             (refused("invalid base64"), "invalid base64"),
             (refused("possible credential: SKILL.md: jwt"), "possible credential: SKILL.md: jwt"),
             (refused("invalid skill version"), "invalid skill version"),
@@ -2581,7 +2468,7 @@ mod tests {
             let skill = skill_v1("deploy", "# a leaked value", "m1");
             s.put_skill(&skill).unwrap();
             s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-            s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: versions.clone() }).unwrap();
+            s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: versions.clone() }).unwrap();
             let sent = s.pending().unwrap();
             apply_push_results(&s, &sent, &[refused(FOR_NOW[1]), landed()]).unwrap();
             let want = if stays { sent[..1].to_vec() } else { Vec::new() };
@@ -2592,7 +2479,7 @@ mod tests {
         let skill = skill_v1("deploy", "# deploy steps", "m1");
         s.put_skill(&skill).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
         apply_push_results(&s, &s.pending().unwrap(), &[refused(FOR_NOW[2]), landed()]).unwrap();
         assert_eq!(s.pending_count().unwrap(), 0);
     }
@@ -2615,7 +2502,7 @@ mod tests {
             match (m, p.split('?').next().unwrap()) {
                 ("POST", "/api/memory/batch") => {
                     let results: Vec<_> = body["ops"].as_array().unwrap().iter()
-                        .map(|op| if refusing && op["memory"]["content"] == "port 8765" { refused(FOR_NOW[0]) } else { r.op(op) })
+                        .map(|op| if refusing && op["memory"]["id"] == "mem_port 8765" { refused(FOR_NOW[0]) } else { r.op(op) })
                         .collect();
                     (200, serde_json::json!({"results": results}))
                 }
@@ -2661,11 +2548,11 @@ mod tests {
         // Each op sent at most once: skill3's edit not at all.
         let posts = |log: &RelayLog| log.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").map(|(_, p, body)| (
             p.split('?').next().unwrap().to_string(),
-            body["ops"].as_array().unwrap().iter().map(|op| op["memory"]["content"].as_str().or(op["skill"]["name"].as_str()).unwrap().to_string()).collect::<Vec<_>>(),
+            body["ops"].as_array().unwrap().iter().map(|op| op["memory"]["id"].as_str().or(op["skill"]["name"].as_str()).unwrap().to_string()).collect::<Vec<_>>(),
         )).collect::<Vec<_>>();
         let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
         assert_eq!(posts(&log), vec![
-            ("/api/memory/batch".to_string(), names(&["port 8765", "other fact"])),
+            ("/api/memory/batch".to_string(), names(&["mem_port 8765", "mem_other fact"])),
             ("/api/skills/batch".to_string(), (0..8).map(|i| format!("skill{i}")).collect()),
             ("/api/skills/batch".to_string(), names(&["skill8", "skill9"])),
         ]);
@@ -2677,9 +2564,9 @@ mod tests {
         assert_eq!(out.pushed, 3);
         assert_eq!(s.pending_count().unwrap(), 0);
         let r = relay.lock().unwrap();
-        assert_eq!(r.rows.values().filter(|m| m.content == "port 8765").count(), 1);
+        assert_eq!(r.rows.keys().collect::<Vec<_>>(), ["mem_other fact", "mem_port 8765"]);
         for i in 0..10 {
-            let stored = r.latest_skill(&format!("skill{i}")).unwrap();
+            let stored = open_skill(r.latest_skill(&format!("skill{i}")).unwrap().clone());
             let want = if i == 3 { (2, edit.files["SKILL.md"].clone()) } else { (1, format!("# skill {i}").into_bytes()) };
             assert_eq!((stored.version, stored.files["SKILL.md"].clone()), want);
         }
@@ -2743,7 +2630,7 @@ mod tests {
     }
 
     fn on(kid: &str) -> SealState {
-        SealState::for_test(crate::memory::crypto::EncryptionMode::On, Some(kid), true)
+        SealState::for_test(crate::memory::crypto::EncryptionMode::On, Some(kid))
     }
 
     /// Refused for now at every sync: kept while that lasts less than
@@ -2833,7 +2720,7 @@ mod tests {
                 if ops.len() > 1 {
                     return (413, serde_json::json!({"error": "request body too large"}));
                 }
-                if refusing.load(std::sync::atomic::Ordering::SeqCst) && ops[0]["memory"]["content"] == "port 9000" {
+                if refusing.load(std::sync::atomic::Ordering::SeqCst) && ops[0]["op"] == "add" && content_of(&ops[0]) == "port 9000" {
                     return (200, serde_json::json!({"results": [{"ok": false, "error": FOR_NOW[0]}]}));
                 }
             }
@@ -2852,7 +2739,7 @@ mod tests {
         assert_eq!(out.pushed, 2, "{:?}", out.notes);
         let singles: Vec<String> = log.lock().unwrap().iter()
             .filter(|(m, p, body)| m == "POST" && p.starts_with("/api/memory/batch?") && body["ops"].as_array().unwrap().len() == 1)
-            .map(|(_, _, body)| body["ops"][0]["memory"]["content"].as_str().or(body["ops"][0]["id"].as_str()).unwrap().to_string())
+            .map(|(_, _, body)| content_of(&body["ops"][0]))
             .collect();
         assert_eq!(singles, vec!["alpha", "port 9000", "omega"]);
         let left: Vec<String> = s.pending().unwrap().into_iter().map(|(_, op)| match op {
@@ -2904,7 +2791,7 @@ mod tests {
     fn pulled_memories_upsert_and_tombstone() {
         let s = Store::open_in_memory().unwrap();
         let mut a = Memory {
-            id: "mem_a".into(), scope: Scope::Global, project: String::new(), machine: String::new(),
+            id: "mem_a".into(), scope: Scope::Global,
             content: "A".into(), content_hash: content_hash("A"), confidence: "medium".into(),
             source_agent: "codex".into(), source_machine: "hal".into(), created_at: 1, seq: 5, ..Default::default()
         };
@@ -2927,17 +2814,17 @@ mod tests {
             let mut files = BTreeMap::new();
             files.insert("SKILL.md".to_string(), format!("v{}", v).into_bytes());
             Skill {
-                scope: Scope::Global, project: String::new(), name: "demo".into(), version: v,
+                scope: Scope::Global, name: "demo".into(), version: v,
                 content_hash: skill_hash(&files), files,
                 source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted, seq: v * 10,
             }
         };
         apply_pulled_skills(&s, &[mk(2, false)]).unwrap();
         apply_pulled_skills(&s, &[mk(1, true)]).unwrap(); // older version (e.g. purged) → ignored
-        assert_eq!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().version, 2);
+        assert_eq!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().version, 2);
         assert_eq!(apply_pulled_skills(&s, &[mk(3, false)]).unwrap(), 30);
         apply_pulled_skills(&s, &[mk(3, true)]).unwrap(); // latest purged → deleted
-        assert!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().deleted);
+        assert!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().deleted);
     }
 
     // ─────────────── relay round trips (local stub relay) ───────────────
@@ -3039,24 +2926,14 @@ mod tests {
 
     pub(super) fn test_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false };
+        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false, projects: BTreeMap::new(), applied: vec![Scope::Host("m1".into()), Scope::Global] };
         (td, ctx)
-    }
-
-    /// The tests' plain baseline (`plain_for_test`: encryption off), in a
-    /// profile that doesn't exist, never the user's. The sync's logic is
-    /// tested on it; an unverified device syncs nothing.
-    fn client(base: &str, account: &str) -> KnowledgeClient {
-        let nowhere = std::env::temp_dir().join(format!("atem-sync-{}", uuid::Uuid::new_v4()));
-        let paths = crate::paths::CredPaths::in_dir(&nowhere);
-        KnowledgeClient::new(base.to_string(), "inst".into(), "sess".into(), account.into())
-            .plain_for_test(paths)
     }
 
     fn queue_memories(s: &Store, contents: &[&str]) {
         for c in contents {
             let m = Memory {
-                id: format!("mem_{}", c), scope: Scope::Global, project: String::new(), machine: String::new(),
+                id: format!("mem_{}", c), scope: Scope::Global,
                 content: c.to_string(), content_hash: content_hash(c), confidence: "high".into(),
                 source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, seq: 0, ..Default::default()
             };
@@ -3065,22 +2942,19 @@ mod tests {
         }
     }
 
-    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: false, directory: false };
+    pub(super) const NO_HARVEST: SyncOptions = SyncOptions { harvest: None, directory: false };
 
     #[tokio::test]
     async fn pulled_replacement_leaves_the_block_but_stays_in_history() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|m, p, _| {
             if m == "GET" && p.starts_with("/api/memory?") && p.contains("since=0&") {
-                let row = |id: &str, content: &str, invalid_at: serde_json::Value, superseded_by: serde_json::Value, seq: i64| serde_json::json!({
-                    "id": id, "scope": "global", "project": "", "machine": "", "content": content,
-                    "content_hash": content_hash(content), "confidence": "high", "source_agent": "cli",
-                    "source_machine": "m2", "created_at": 1, "deleted": false, "deleted_at": null,
-                    "valid_at": null, "invalid_at": invalid_at, "superseded_by": superseded_by, "seq": seq,
-                });
                 return (200, serde_json::json!({"memories": [
-                    row("mem_new", "DialF listens on TCP 9000", serde_json::Value::Null, serde_json::Value::Null, 2),
-                    row("mem_old", "DialF listens on TCP 8765", serde_json::json!(1_790_000_000), serde_json::json!("mem_new"), 3),
+                    seal_memory(Memory { seq: 2, ..valid("mem_new", "DialF listens on TCP 9000") }),
+                    seal_memory(Memory {
+                        invalid_at: Some(1_790_000_000), superseded_by: Some("mem_new".into()), seq: 3,
+                        ..valid("mem_old", "DialF listens on TCP 8765")
+                    }),
                 ]}));
             }
             empty_pulls(m, p).unwrap()
@@ -3112,7 +2986,7 @@ mod tests {
     async fn unauthorized_keeps_everything_queued_with_one_reconnect_note() {
         let s = Store::open_in_memory().unwrap();
         queue_memories(&s, &["a"]);
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "x".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "x".into() }).unwrap();
         let (base, _log) = stub_relay(Box::new(|_, _, _| (401, serde_json::json!({"error": "invalid or unbound session"})))).await;
         let (_td, ctx) = test_ctx();
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
@@ -3162,13 +3036,13 @@ mod tests {
     async fn single_op_413_stays_queued_and_stops_its_group() {
         let s = Store::open_in_memory().unwrap();
         queue_memories(&s, &["a", "huge", "c"]);
-        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "x".into() }).unwrap();
+        s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "x".into() }).unwrap();
         let (base, log) = stub_relay(Box::new(|m, p, body| {
             if let Some(r) = empty_pulls(m, p) {
                 return r;
             }
             let ops = body["ops"].as_array().unwrap();
-            if ops.len() > 1 || ops[0]["memory"]["content"] == "huge" {
+            if ops.len() > 1 || ops[0]["memory"]["id"] == "mem_huge" {
                 return (413, serde_json::json!({"error": "request body too large"}));
             }
             ok_results(p, body)
@@ -3188,6 +3062,11 @@ mod tests {
         assert_eq!(s.get_state(LAST_SYNC_AT).unwrap(), 0);
     }
 
+    /// The text of an `add`'s fact.
+    fn content_of(add: &serde_json::Value) -> String {
+        open_memory(serde_json::from_value(add["memory"].clone()).unwrap()).content
+    }
+
     /// A relay that dedups the add of `dup_content` onto `mem_canon` and
     /// accepts everything else; 413s any batch bigger than `max_ops`.
     fn dedup_relay(dup_content: &'static str, max_ops: usize) -> Box<Handler> {
@@ -3200,7 +3079,7 @@ mod tests {
                 return (413, serde_json::json!({"error": "request body too large"}));
             }
             let results: Vec<_> = ops.iter().enumerate().map(|(i, o)| {
-                if o["op"] == "add" && o["memory"]["content"] == dup_content {
+                if o["op"] == "add" && content_of(o) == dup_content {
                     serde_json::json!({"ok": true, "seq": i + 1, "canonical_id": "mem_canon"})
                 } else {
                     serde_json::json!({"ok": true, "seq": i + 1})
@@ -3333,15 +3212,9 @@ mod tests {
     #[tokio::test]
     async fn switching_account_pulls_from_zero() {
         let s = Store::open_in_memory().unwrap();
-        s.set_state(MEMORY_CURSOR, 99).unwrap(); // legacy, unkeyed: ignored
-        s.set_state(SKILL_CURSOR, 99).unwrap();
         let (base, log) = stub_relay(Box::new(|m, p, _| {
             if m == "GET" && p.starts_with("/api/memory?") && p.contains("since=0&") {
-                let row = serde_json::json!({
-                    "id": "mem_r", "scope": "global", "project": "", "machine": "", "content": "remote",
-                    "content_hash": content_hash("remote"), "confidence": "high", "source_agent": "codex",
-                    "source_machine": "m2", "created_at": 1, "deleted": false, "seq": 7,
-                });
+                let row = seal_memory(Memory { seq: 7, ..valid("mem_r", "remote") });
                 return (200, serde_json::json!({"memories": [row]}));
             }
             empty_pulls(m, p).unwrap()
@@ -3354,20 +3227,20 @@ mod tests {
         let mem_sinces: Vec<String> = log.lock().unwrap().iter()
             .filter(|(_, p, _)| p.starts_with("/api/memory?"))
             .map(|(_, p, _)| p.split('&').find(|kv| kv.starts_with("since=")).unwrap().to_string()).collect();
-        // a: from 0 (legacy 99 ignored); b: its own cursor, from 0; a again: resumes at 7.
+        // a: from 0; b: its own cursor, from 0; a again: resumes at 7.
         assert_eq!(mem_sinces, vec!["since=0", "since=0", "since=7"]);
         assert_eq!(s.get_state(&memory_cursor_key("ast-b")).unwrap(), 7);
         let skill_first = log.lock().unwrap().iter().find(|(_, p, _)| p.starts_with("/api/skills?")).unwrap().1.clone();
         assert!(skill_first.contains("since=0&"), "{}", skill_first);
     }
 
-    fn remote_skill(version: i64, body: &str, deleted: bool) -> serde_json::Value {
+    fn remote_skill(version: i64, body: &str, deleted: bool) -> crate::memory::skill_wire::WireSkill {
         let mut files = BTreeMap::new();
         if !deleted {
             files.insert("SKILL.md".to_string(), body.as_bytes().to_vec());
         }
-        crate::memory::fake_station_skills::row(&Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version,
+        seal_skill(Skill {
+            scope: Scope::Global, name: "demo".into(), version,
             content_hash: skill_hash(&files), files, source_agent: "codex".into(), source_machine: "m2".into(),
             created_at: 1_790_000_000, deleted, seq: version * 10,
         })
@@ -3405,13 +3278,13 @@ mod tests {
     async fn restore_pushes_old_files_as_a_new_version() {
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(history_relay()).await;
-        let sk = restore_skill(&s, &client(&base, "ast-a"), "m1", Scope::Global, "", "demo", 4).await.unwrap();
+        let sk = restore_skill(&s, &client(&base, "ast-a"), "m1", &Scope::Global, "demo", 4).await.unwrap();
         assert_eq!(sk.version, 6);
         assert_eq!(sk.files.get("SKILL.md").unwrap(), b"# v4 body");
         assert_eq!((sk.source_agent.as_str(), sk.source_machine.as_str(), sk.deleted), ("cli", "m1", false));
         let p = s.pending().unwrap();
         assert!(matches!(&p[0].1, PendingOp::PushSkill { skill, base_version: 5 } if skill.version == 6 && skill.content_hash == skill_hash(&skill.files)));
-        assert_eq!(s.get_skill(Scope::Global, "", "demo").unwrap().unwrap().version, 6);
+        assert_eq!(s.get_skill(&Scope::Global, "demo").unwrap().unwrap().version, 6);
     }
 
     #[tokio::test]
@@ -3420,7 +3293,7 @@ mod tests {
         let (base, _log) = stub_relay(history_relay()).await;
         let c = client(&base, "ast-a");
         for (v, want) in [(1, "was purged"), (3, "delete marker"), (2, "possible credentials"), (9, "has no version 9")] {
-            let err = restore_skill(&s, &c, "m1", Scope::Global, "", "demo", v).await.unwrap_err().to_string();
+            let err = restore_skill(&s, &c, "m1", &Scope::Global, "demo", v).await.unwrap_err().to_string();
             assert!(err.contains(want), "{v}: {err}");
         }
         assert_eq!(s.pending_count().unwrap(), 0);
@@ -3429,38 +3302,35 @@ mod tests {
     #[tokio::test]
     async fn restore_offline_says_so_plainly() {
         let s = Store::open_in_memory().unwrap();
-        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), "m1", Scope::Global, "", "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &client("http://127.0.0.1:1", "ast-a"), "m1", &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), SKILL_HISTORY_OFFLINE);
     }
 
     #[test]
     fn concurrent_push_note_points_to_history() {
-        let s = Store::open_in_memory().unwrap();
-        let mut files = BTreeMap::new();
-        files.insert("SKILL.md".to_string(), b"# s".to_vec());
-        let mk = |scope: Scope, project: &str| Skill {
-            scope, project: project.into(), name: "demo".into(), version: 2, content_hash: skill_hash(&files),
-            files: files.clone(), source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, deleted: false, seq: 0,
+        let note = |scope: Scope| {
+            let files = BTreeMap::from([("SKILL.md".to_string(), b"# s".to_vec())]);
+            let skill = Skill {
+                scope, name: "demo".into(), version: 2, content_hash: skill_hash(&files), files,
+                source_agent: "cli".into(), source_machine: "m1".into(), created_at: 1, deleted: false, seq: 0,
+            };
+            concurrent_note(&skill, 3)
         };
-        s.enqueue(&PendingOp::PushSkill { skill: mk(Scope::Global, ""), base_version: 1 }).unwrap();
-        s.enqueue(&PendingOp::PushSkill { skill: mk(Scope::Project, "github.com/a/b"), base_version: 1 }).unwrap();
-        let sent = s.pending().unwrap();
-        let r = OpResult { ok: true, version: Some(3), seq: Some(9), superseded_concurrent: true, ..Default::default() };
-        let notes = apply_push_results(&s, &sent, &[r.clone(), r]).unwrap();
-        assert_eq!(notes[0], "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo`.");
-        assert!(notes[1].ends_with("See them with `atem skill history demo --scope project`."), "{}", notes[1]);
+        assert_eq!(note(Scope::Global), "skill demo: another machine pushed an edit at the same time; both versions are kept and v3 is now the latest. See them with `atem skill history demo --scope global`.");
+        let repo = note(Scope::Repo("github.com/a/b".into()));
+        assert!(repo.ends_with("See them with `atem skill history demo --repo github.com/a/b`."), "{repo}");
     }
 
     #[test]
     fn skill_history_errors_are_plain() {
-        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, "demo", v).to_string();
+        let msg = |e: ApiError, v: Option<i64>| skill_history_error(e, &Scope::Global, "demo", v).to_string();
         assert_eq!(msg(ApiError::Http(401, "{\"error\":\"invalid or unbound session\"}".into()), Some(4)), SKILL_HISTORY_UNAUTHORIZED);
         assert_eq!(msg(ApiError::Http(401, "x".into()), None), SKILL_HISTORY_UNAUTHORIZED);
         assert!(SKILL_HISTORY_UNAUTHORIZED.contains("Astation (latest version)") && !SKILL_HISTORY_UNAUTHORIZED.contains("queued"));
         assert_eq!(msg(ApiError::Http(503, "x".into()), None), SKILL_HISTORY_UNAVAILABLE);
         assert!(!SKILL_HISTORY_UNAVAILABLE.contains("queued"));
         assert_eq!(msg(ApiError::Http(404, "{\"error\":\"no such skill version\"}".into()), Some(9)),
-            "Skill demo has no version 9. See `atem skill history demo`.");
+            "Skill demo has no version 9. See `atem skill history demo --scope global`.");
         // A 404 that isn't the Station's own "no such skill version" (a
         // route the relay doesn't have) is reported as the error it is.
         assert_eq!(msg(ApiError::Http(404, "404 page not found".into()), Some(9)), "relay returned 404: 404 page not found");
@@ -3475,7 +3345,7 @@ mod tests {
         for i in 0..120 {
             queue_memories(&s, &[format!("f{i:03}").as_str()]);
             if i % 10 == 9 {
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: format!("s{i:03}") }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: format!("s{i:03}") }).unwrap();
             }
         }
         let (base, log) = stub_relay(Box::new(|m, p, body| empty_pulls(m, p).unwrap_or_else(|| ok_results(p, body)))).await;
@@ -3499,34 +3369,34 @@ mod tests {
 
     /// A relay that keeps its memory rows, so an op sent again meets what its
     /// first send did: an add of an id it has is a no-op, an add of a fact it
-    /// has under another id (same scope, project, machine and content hash,
-    /// still valid) is deduped onto that row (`canonical_id`), and
-    /// invalidation is final (a repeat changes nothing). Skills travel as
-    /// the Station's skill file transport carries them
-    /// (`fake_station_skills`) and are numbered as the Station numbers them
-    /// (`versioning`): by default its compare-and-set (Astation PR #76 at
-    /// 89a2d50), each push stored at exactly its version when its base is
-    /// the skill's latest version, tombstones and purged rows included, else
-    /// a `version_conflict` with `current_version`; or renumbered as
-    /// `max(version) + 1` like the Station before it. Every version stays a
-    /// row. Every write takes the next seq; pulls page by seq.
+    /// has under another id (same scope fields and content hash, still valid)
+    /// is deduped onto that row (`canonical_id`), and invalidation is final (a
+    /// repeat changes nothing). Skills are checked and numbered as the Station
+    /// does (`fake_station_skills`), and every version stays a row. Rows are
+    /// kept as they were sent, sealed. Every write takes the next seq; pulls
+    /// page by seq.
     #[derive(Default)]
     pub(super) struct KeepingRelay {
-        pub(super) rows: BTreeMap<String, Memory>,
-        pub(super) skills: BTreeMap<i64, Skill>,
+        pub(super) rows: BTreeMap<String, WireMemory>,
+        pub(super) skills: BTreeMap<i64, WireSkill>,
         next_seq: i64,
         pub(super) ops_received: usize,
-        pub(super) versioning: crate::memory::fake_station_skills::Versioning,
         /// The seqs of purged skill rows (`/api/skills/version` answers 410).
         purged: HashSet<i64>,
     }
 
-    impl KeepingRelay {
-        pub(super) fn with(versioning: crate::memory::fake_station_skills::Versioning) -> Self {
-            Self { versioning, ..Default::default() }
-        }
+    fn no_files() -> SealedFiles {
+        SealedFiles::read(BTreeMap::new()).unwrap()
+    }
 
-        pub(super) fn put(&mut self, mut m: Memory) -> i64 {
+    /// `scope` with its repo's hash replaced (a migration's rewrite; `""` for
+    /// any other scope).
+    fn rewritten(scope: &RowScope, repo: &str) -> RowScope {
+        RowScope::read(scope.scope(), scope.host(), scope.project(), repo).unwrap()
+    }
+
+    impl KeepingRelay {
+        pub(super) fn put(&mut self, mut m: WireMemory) -> i64 {
             self.next_seq += 1;
             m.seq = self.next_seq;
             self.rows.insert(m.id.clone(), m);
@@ -3537,11 +3407,11 @@ mod tests {
             self.ops_received += 1;
             match op["op"].as_str().unwrap() {
                 "add" => {
-                    let m: Memory = serde_json::from_value(op["memory"].clone()).unwrap();
+                    let m: WireMemory = serde_json::from_value(op["memory"].clone()).unwrap();
                     if let Some(r) = self.rows.get(&m.id) {
                         return serde_json::json!({"ok": true, "seq": r.seq});
                     }
-                    let key = |r: &Memory| (r.scope, r.project.clone(), r.machine.clone(), r.content_hash.clone());
+                    let key = |r: &WireMemory| (r.scope.clone(), r.content_hash.clone());
                     if let Some(r) = self.rows.values().find(|r| r.is_valid() && key(r) == key(&m)) {
                         return serde_json::json!({"ok": true, "seq": r.seq, "canonical_id": r.id});
                     }
@@ -3558,17 +3428,13 @@ mod tests {
                     }
                     serde_json::json!({"ok": true})
                 }
-                // An encryption migration's rewrite of a row's protected fields.
+                // An encryption migration's rewrite of a row's sealed fields.
                 "rewrite" => {
                     let mut r = self.rows[op["id"].as_str().unwrap()].clone();
-                    for field in ["project", "content", "content_hash"] {
-                        let value = op[field].as_str().unwrap().to_string();
-                        match field {
-                            "project" => r.project = value,
-                            "content" => r.content = value,
-                            _ => r.content_hash = value,
-                        }
-                    }
+                    let text = |field: &str| op[field].as_str().unwrap().to_string();
+                    r.scope = rewritten(&r.scope, &text("repo"));
+                    r.content = text("content");
+                    r.content_hash = text("content_hash");
                     serde_json::json!({"ok": true, "seq": self.put(r)})
                 }
                 "delete" => serde_json::json!({"ok": true}),
@@ -3577,22 +3443,27 @@ mod tests {
         }
 
         fn page(&self, since: i64, limit: usize) -> serde_json::Value {
-            let mut rows: Vec<&Memory> = self.rows.values().filter(|r| r.seq > since).collect();
+            let mut rows: Vec<&WireMemory> = self.rows.values().filter(|r| r.seq > since).collect();
             rows.sort_by_key(|r| r.seq);
             rows.truncate(limit);
             serde_json::json!({"memories": rows})
         }
 
-        fn latest_skill(&self, name: &str) -> Option<&Skill> {
+        pub(super) fn latest_skill(&self, name: &str) -> Option<&WireSkill> {
             self.skills.values().filter(|s| s.name == name).max_by_key(|s| s.version)
         }
 
-        /// The stored row of `scope`, `project` (as stored), `name` at `version`.
-        pub(super) fn skill_at(&self, scope: &str, project: &str, name: &str, version: i64) -> Option<&Skill> {
-            self.skills.values().find(|s| s.scope.as_str() == scope && s.project == project && s.name == name && s.version == version)
+        /// The stored row of `name` in `scope` at `version`.
+        pub(super) fn skill_at(&self, scope: &RowScope, name: &str, version: i64) -> Option<&WireSkill> {
+            self.skills.values().find(|s| s.scope == *scope && s.name == name && s.version == version)
         }
 
-        pub(super) fn put_skill(&mut self, mut skill: Skill) -> i64 {
+        /// `skill` put as another machine sealed it.
+        pub(super) fn put_skill(&mut self, skill: Skill) -> i64 {
+            self.put_row(seal_skill(skill))
+        }
+
+        pub(super) fn put_row(&mut self, mut skill: WireSkill) -> i64 {
             self.next_seq += 1;
             skill.seq = self.next_seq;
             self.skills.insert(skill.seq, skill);
@@ -3601,27 +3472,28 @@ mod tests {
 
         pub(super) fn skill_op(&mut self, op: &serde_json::Value) -> serde_json::Value {
             self.ops_received += 1;
-            let key = |s: &Skill| (s.scope.as_str().to_string(), s.project.clone(), s.name.clone());
-            let named = (
-                op["scope"].as_str().unwrap_or("").to_string(),
-                op["project"].as_str().unwrap_or("").to_string(),
-                op["name"].as_str().unwrap_or("").to_string(),
-            );
+            let key = |s: &WireSkill| (s.scope.clone(), s.name.clone());
+            let named = |repo: &str| {
+                let text = |field: &str| op[field].as_str().unwrap();
+                (RowScope::read(text("scope"), text("host"), text("project"), text(repo)).unwrap(), text("name").to_string())
+            };
             match op["op"].as_str().unwrap() {
                 "push" => {}
                 // As the Station: a tombstone appended at the next version
                 // (nothing for a skill it doesn't have).
                 "delete" => {
+                    let named = named("repo");
                     let Some(latest) = self.skills.values().filter(|s| key(s) == named).max_by_key(|s| s.version).cloned() else {
                         return serde_json::json!({"ok": true, "version": 0, "seq": 0});
                     };
                     let version = latest.version + 1;
-                    let tombstone = Skill { version, files: BTreeMap::new(), content_hash: String::new(), deleted: true, ..latest };
-                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_skill(tombstone)});
+                    let tombstone = WireSkill { version, files: no_files(), content_hash: String::new(), deleted: true, ..latest };
+                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_row(tombstone)});
                 }
                 // As the Station: the chosen versions (all without a list)
                 // blanked, each under a new seq.
                 "purge" => {
+                    let named = named("repo");
                     let chosen: Option<Vec<i64>> = serde_json::from_value(op["versions"].clone()).unwrap_or(None);
                     let seqs: Vec<i64> = self.skills.values()
                         .filter(|s| key(s) == named && chosen.as_ref().is_none_or(|v| v.contains(&s.version)))
@@ -3629,37 +3501,33 @@ mod tests {
                         .collect();
                     for seq in seqs {
                         let mut row = self.skills.remove(&seq).unwrap();
-                        row.files.clear();
+                        row.files = no_files();
                         row.content_hash.clear();
                         row.deleted = true;
-                        let seq = self.put_skill(row);
+                        let seq = self.put_row(row);
                         self.purged.insert(seq);
                     }
                     return serde_json::json!({"ok": true});
                 }
                 "rewrite" => {
-                    let (name, version) = (op["name"].as_str().unwrap(), op["version"].as_i64().unwrap());
-                    let seq = self.skills.values().find(|k| k.name == name && k.version == version).unwrap().seq;
+                    let (named, version) = (named("old_repo"), op["version"].as_i64().unwrap());
+                    let seq = self.skills.values().find(|k| key(k) == named && k.version == version).unwrap().seq;
                     let mut skill = self.skills.remove(&seq).unwrap();
-                    skill.project = op["project"].as_str().unwrap().into();
-                    skill.files = crate::memory::model::b64map::deserialize(&op["files"]).unwrap();
+                    skill.scope = rewritten(&skill.scope, op["repo"].as_str().unwrap());
+                    skill.files = SealedFiles::read(serde_json::from_value(op["files"].clone()).unwrap()).unwrap();
                     skill.content_hash = op["content_hash"].as_str().unwrap().into();
-                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_skill(skill)});
+                    return serde_json::json!({"ok": true, "version": version, "seq": self.put_row(skill)});
                 }
                 other => panic!("unexpected skill op {other}"),
             }
-            let mut skill: Skill = serde_json::from_value(op["skill"].clone()).unwrap();
-            let existing: Vec<(i64, bool)> = self.skills.values()
-                .filter(|s| (s.scope, &s.project, &s.name) == (skill.scope, &skill.project, &skill.name))
-                .map(|s| (s.version, s.deleted))
-                .collect();
-            let (version, superseded) = match crate::memory::fake_station_skills::push_version(self.versioning, op, existing) {
-                Ok(placed) => placed,
-                Err(conflict) => return conflict,
+            let mut skill: WireSkill = serde_json::from_value(op["skill"].clone()).unwrap();
+            let existing: Vec<i64> = self.skills.values().filter(|s| key(s) == key(&skill)).map(|s| s.version).collect();
+            skill.version = match crate::memory::fake_station_skills::push_version(op, existing) {
+                Ok(version) => version,
+                Err(answer) => return answer,
             };
-            skill.version = version;
-            let seq = self.put_skill(skill);
-            serde_json::json!({"ok": true, "version": version, "seq": seq, "superseded_concurrent": superseded})
+            let version = skill.version;
+            serde_json::json!({"ok": true, "version": version, "seq": self.put_row(skill)})
         }
 
         fn skill_page(&self, since: i64, limit: usize) -> serde_json::Value {
@@ -3683,7 +3551,8 @@ mod tests {
                 ("GET", "/api/skills/version") => {
                     let text = |k: &str| query.split('&').find_map(|kv| kv.strip_prefix(k)?.strip_prefix('='))
                         .map(|v| urlencoding::decode(v).unwrap().into_owned()).unwrap_or_default();
-                    let stored = r.skill_at(&text("scope"), &text("project"), &text("name"), arg("version").unwrap_or(0));
+                    let scope = RowScope::read(&text("scope"), &text("host"), &text("project"), &text("repo")).unwrap();
+                    let stored = r.skill_at(&scope, &text("name"), arg("version").unwrap_or(0));
                     let purged = stored.is_some_and(|s| r.purged.contains(&s.seq));
                     crate::memory::fake_station_skills::version_answer(stored, purged)
                 }
@@ -3729,8 +3598,8 @@ mod tests {
         let mut old = valid("mem_old", "port 8765");
         {
             let mut r = relay.lock().unwrap();
-            r.put(valid("mem_canon", "beta")); // another machine added "beta" first
-            old.seq = r.put(old.clone()); // synced from here earlier
+            r.put(seal_memory(valid("mem_canon", "beta"))); // another machine added "beta" first
+            old.seq = r.put(seal_memory(old.clone())); // synced from here earlier
         }
         let s = Store::open(&db).unwrap();
         s.upsert_memory(&old).unwrap();
@@ -3777,7 +3646,7 @@ mod tests {
         // This store holds the relay's rows exactly, the canonical rewrite done.
         assert_eq!(s.history_memories().unwrap().len(), r.rows.len());
         for row in r.rows.values() {
-            assert_eq!(s.get_memory(&row.id).unwrap().as_ref(), Some(row), "{}", row.id);
+            assert_eq!(s.get_memory(&row.id).unwrap(), Some(open_memory(row.clone())), "{}", row.id);
         }
         assert_eq!(s.harvest_get("m1:/x/beta.md").unwrap().unwrap().memory_id, "mem_canon");
         assert_eq!(s.get_state(&memory_cursor_key("ast-a")).unwrap(), r.next_seq);
@@ -3795,7 +3664,7 @@ mod tests {
             for i in 1..=total {
                 let mut m = valid(&format!("mem_r{i:03}"), &format!("remote fact {i}"));
                 m.source_machine = "m2".into();
-                r.put(m);
+                r.put(seal_memory(m));
             }
         }
         let s = Store::open(&db).unwrap();
@@ -3829,200 +3698,18 @@ mod tests {
         let r = relay.lock().unwrap();
         assert_eq!(s.history_memories().unwrap().len(), total);
         for row in r.rows.values() {
-            assert_eq!(s.get_memory(&row.id).unwrap().as_ref(), Some(row), "{}", row.id);
+            assert_eq!(s.get_memory(&row.id).unwrap(), Some(open_memory(row.clone())), "{}", row.id);
         }
-    }
-
-    /// v0.8.3's `knowledge.db` schema, verbatim (`git show
-    /// v0.8.3:src/memory/store.rs`, `SCHEMA` then `FTS_SCHEMA`; v0.8.3
-    /// applied no other migration to a database it created).
-    const V0_8_3_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS memories (
-  id TEXT PRIMARY KEY, scope TEXT NOT NULL, project TEXT NOT NULL, machine TEXT NOT NULL,
-  content TEXT NOT NULL, content_hash TEXT NOT NULL, confidence TEXT NOT NULL,
-  source_agent TEXT NOT NULL, source_machine TEXT NOT NULL, created_at INTEGER NOT NULL,
-  deleted_at INTEGER, valid_at INTEGER, invalid_at INTEGER, superseded_by TEXT,
-  seq INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS skills (
-  scope TEXT NOT NULL, project TEXT NOT NULL, name TEXT NOT NULL,
-  version INTEGER NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL,
-  PRIMARY KEY (scope, project, name));
-CREATE TABLE IF NOT EXISTS pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS harvest_map (
-  origin TEXT PRIMARY KEY, memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS replacements (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
-CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-  content, content='memories', content_rowid='rowid', tokenize='trigram');
-CREATE TRIGGER IF NOT EXISTS memories_fts_ai AFTER INSERT ON memories BEGIN
-  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_ad AFTER DELETE ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-END;
-CREATE TRIGGER IF NOT EXISTS memories_fts_au AFTER UPDATE OF content ON memories BEGIN
-  INSERT INTO memories_fts(memories_fts, rowid, content) VALUES ('delete', old.rowid, old.content);
-  INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
-END;
-";
-
-    /// Every v0.8.4 user upgrades a `knowledge.db` v0.8.3 wrote: its queue
-    /// (a memory add, a replace's add and invalidation, a skill push, a
-    /// delete), in v0.8.3's exact schema and payloads, opens with the new
-    /// columns, every op readable in its order, opens again unchanged, and
-    /// one sync sends and acks all of it.
-    #[tokio::test]
-    async fn a_v0_8_3_queue_upgrades_in_place_and_syncs() {
-        let td = tempfile::tempdir().unwrap();
-        let db = td.path().join("knowledge.db");
-        let (alpha, new, old) = (content_hash("alpha fact"), content_hash("port 9000"), content_hash("port 8765"));
-        let skill_md = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"# deploy steps");
-        let deploy_hash = skill_v1("deploy", "# deploy steps", "m1").content_hash;
-        // As v0.8.3 wrote them (`PendingOp`, `Memory` and `Skill` serde are
-        // unchanged since; literal here so a later change can't follow).
-        let payloads = [
-            format!(r#"{{"op":"add_memory","memory":{{"id":"mem_alpha","scope":"global","project":"","machine":"","content":"alpha fact","content_hash":"{alpha}","confidence":"high","source_agent":"cli","source_machine":"m1","created_at":1,"valid_at":null,"invalid_at":null,"superseded_by":null,"seq":0}}}}"#),
-            format!(r#"{{"op":"add_memory","memory":{{"id":"mem_new","scope":"global","project":"","machine":"","content":"port 9000","content_hash":"{new}","confidence":"high","source_agent":"cli","source_machine":"m1","created_at":2,"valid_at":null,"invalid_at":null,"superseded_by":null,"seq":0}}}}"#),
-            r#"{"op":"invalidate_memory","id":"mem_old","invalid_at":1790000000,"superseded_by":"mem_new"}"#.to_string(),
-            format!(r#"{{"op":"push_skill","skill":{{"scope":"global","project":"","name":"deploy","version":1,"files":{{"SKILL.md":"{skill_md}"}},"content_hash":"{deploy_hash}","source_agent":"cli","source_machine":"m1","created_at":1,"deleted":false,"seq":0}},"base_version":0}}"#),
-            r#"{"op":"delete_memory","id":"mem_gone"}"#.to_string(),
-        ];
-        {
-            let c = rusqlite::Connection::open(&db).unwrap();
-            c.execute_batch(V0_8_3_SCHEMA).unwrap();
-            let row = "INSERT INTO memories (id, scope, project, machine, content, content_hash, confidence, source_agent, source_machine, created_at, deleted_at, valid_at, invalid_at, superseded_by, seq)
-                       VALUES (?1, 'global', '', '', ?2, ?3, 'high', 'cli', 'm1', 1, ?4, NULL, ?5, ?6, ?7)";
-            for (id, content, hash, deleted_at, invalid_at, superseded_by, seq) in [
-                ("mem_old", "port 8765", old.as_str(), None, Some(1_790_000_000i64), Some("mem_new"), 1),
-                ("mem_gone", "", "", Some(5i64), None, None, 2),
-                ("mem_alpha", "alpha fact", alpha.as_str(), None, None, None, 0),
-                ("mem_new", "port 9000", new.as_str(), None, None, None, 0),
-            ] {
-                c.execute(row, rusqlite::params![id, content, hash, deleted_at, invalid_at, superseded_by, seq]).unwrap();
-            }
-            let skill = serde_json::to_string(&skill_v1("deploy", "# deploy steps", "m1")).unwrap();
-            c.execute("INSERT INTO skills (scope, project, name, version, deleted, data) VALUES ('global', '', 'deploy', 1, 0, ?1)", [skill]).unwrap();
-            for payload in &payloads {
-                c.execute("INSERT INTO pending_ops (payload) VALUES (?1)", [payload]).unwrap();
-            }
-        }
-        let want: Vec<PendingOp> = payloads.iter().map(|p| serde_json::from_str(p).unwrap()).collect();
-        assert!(matches!(&want[3], PendingOp::PushSkill { skill, base_version: 0 } if skill.files["SKILL.md"] == b"# deploy steps"));
-        let columns = |s: &Store| -> Vec<String> {
-            let mut stmt = s.test_conn().prepare("PRAGMA table_info(pending_ops)").unwrap();
-            stmt.query_map([], |r| r.get::<_, String>(1)).unwrap().map(Result::unwrap).collect()
-        };
-        let opened = |s: &Store| {
-            assert_eq!(columns(s), ["n", "payload", "refused_for_now", "refused_since", "refused_run", "refused_state"]);
-            let queued = s.pending().unwrap();
-            assert_eq!(queued.iter().map(|(_, op)| op.clone()).collect::<Vec<_>>(), want);
-            assert!(queued.windows(2).all(|w| w[0].0 < w[1].0));
-            assert!(queued.iter().all(|(n, _)| s.refused_for_now(*n).unwrap() == RefusedRun::default()));
-            assert!(s.held_skills().unwrap().is_empty());
-            queued
-        };
-        let s = Store::open(&db).unwrap();
-        let queued = opened(&s);
-        drop(s);
-        // Opened again: nothing changes.
-        let s = Store::open(&db).unwrap();
-        assert_eq!(opened(&s), queued);
-        assert_eq!(s.search_memories(&crate::memory::store::SearchQuery { text: "alpha".into(), scope: None, project: None, history: false, limit: 10 }).unwrap().len(), 1);
-
-        let relay = Arc::new(Mutex::new(KeepingRelay::default()));
-        {
-            let mut r = relay.lock().unwrap();
-            r.put(valid("mem_old", "port 8765"));
-            r.put(valid("mem_gone", "gone"));
-        }
-        let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
-        let (_td, ctx) = test_ctx();
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert!(out.notes.is_empty() && !out.relay_error && out.pushed == 5, "{:?}", out.notes);
-        assert_eq!(s.pending_count().unwrap(), 0);
-        let posted: Vec<usize> = posted_ops(&log).iter().map(Vec::len).collect();
-        assert_eq!(posted, vec![4, 1]);
-        let r = relay.lock().unwrap();
-        assert!(r.rows.contains_key("mem_alpha") && r.rows.contains_key("mem_new"));
-        assert_eq!((r.rows["mem_old"].invalid_at, r.rows["mem_old"].superseded_by.as_deref()), (Some(1_790_000_000), Some("mem_new")));
-        assert_eq!(r.latest_skill("deploy").unwrap().files["SKILL.md"], b"# deploy steps");
-        drop(r);
-        drop(s);
-        assert_eq!(opened_count(&db), 0);
-    }
-
-    fn opened_count(db: &Path) -> usize {
-        Store::open(db).unwrap().pending_count().unwrap()
     }
 
     pub(super) fn skill_v1(name: &str, body: &str, machine: &str) -> Skill {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), body.as_bytes().to_vec());
         Skill {
-            scope: Scope::Global, project: String::new(), name: name.into(), version: 1,
+            scope: Scope::Global, name: name.into(), version: 1,
             content_hash: skill_hash(&files), files, source_agent: "cli".into(), source_machine: machine.into(),
             created_at: 1, deleted: false, seq: 0,
         }
-    }
-
-    /// The Station before Astation PR #76, which renumbers every push (plain skills, so
-    /// the renumbered rows stay readable here).
-    #[tokio::test]
-    async fn a_crash_while_skill_push_results_are_applied_leaves_every_skill_op_queued() {
-        let td = tempfile::tempdir().unwrap();
-        let (db, image) = (td.path().join("knowledge.db"), td.path().join("crash/knowledge.db"));
-        let relay = Arc::new(Mutex::new(KeepingRelay::with(crate::memory::fake_station_skills::Versioning::Renumbered)));
-        relay.lock().unwrap().put_skill(skill_v1("beta", "# beta from m2", "m2")); // another machine pushed beta first
-        let s = Store::open(&db).unwrap();
-        for name in ["alpha", "beta", "gamma"] {
-            let skill = skill_v1(name, &format!("# {name}"), "m1");
-            s.put_skill(&skill).unwrap();
-            s.enqueue(&PendingOp::PushSkill { skill, base_version: 0 }).unwrap();
-        }
-        let queued = s.pending().unwrap();
-        let skills_before = s.all_skills().unwrap();
-        // At op 2's ack: op 1 was acked, op 2's result applied (beta moved to the relay's v2).
-        arm_crash(&s, &db, &image, &format!(
-            "CREATE TEMP TRIGGER crash_mid_skill_batch BEFORE DELETE ON pending_ops WHEN old.n = {} BEGIN SELECT crash(); END;", queued[1].0));
-        let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
-        let (_home, ctx) = test_ctx();
-        let err = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap_err();
-        assert!(format!("{err:#}").contains("injected crash"), "{err:#}");
-        assert_eq!(relay.lock().unwrap().ops_received, 3); // the relay applied the batch
-        drop(s);
-
-        // As the crash left the disk, and after the error's rollback: no
-        // skill op acked, none of the batch's results applied.
-        let as_before = |s: &Store| {
-            assert_eq!(s.pending().unwrap(), queued);
-            assert_eq!(s.all_skills().unwrap(), skills_before);
-            assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 0);
-            assert_eq!(s.get_state(LAST_SYNC_AT).unwrap(), 0);
-        };
-        as_before(&Store::open(&db).unwrap());
-        let s = Store::open(&image).unwrap();
-        as_before(&s);
-
-        // The next sync sends the batch again and completes. The relay
-        // appends every push as a new version (designs/atem-memory.md), so the
-        // re-sent pushes are new versions, each flagged concurrent.
-        let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
-        assert!(!out.relay_error && !out.offline, "{:?}", out.notes);
-        assert_eq!(out.pushed, 3);
-        assert_eq!(out.notes.len(), 3, "{:?}", out.notes);
-        assert!(out.notes.iter().all(|n| n.contains("another machine pushed an edit at the same time")), "{:?}", out.notes);
-        assert_eq!(s.pending_count().unwrap(), 0);
-        assert!(s.get_state(LAST_SYNC_AT).unwrap() > 0);
-        let r = relay.lock().unwrap();
-        assert_eq!(r.ops_received, 6);
-        let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
-        assert_eq!((versions("alpha"), versions("beta"), versions("gamma")), (vec![1, 2], vec![1, 2, 3], vec![1, 2]));
-        // This store holds each skill's latest relay version exactly.
-        assert_eq!(s.all_skills().unwrap().len(), 3);
-        for name in ["alpha", "beta", "gamma"] {
-            assert_eq!(s.get_skill(Scope::Global, "", name).unwrap().as_ref(), r.latest_skill(name), "{name}");
-        }
-        assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), r.next_seq);
     }
 
     #[tokio::test]
@@ -4069,7 +3756,7 @@ END;
         let r = relay.lock().unwrap();
         assert_eq!(s.all_skills().unwrap().len(), total);
         for row in r.skills.values() {
-            assert_eq!(s.get_skill(row.scope, &row.project, &row.name).unwrap().as_ref(), Some(row), "{}", row.name);
+            assert_eq!(s.get_skill(&Scope::Global, &row.name).unwrap(), Some(open_skill(row.clone())), "{}", row.name);
         }
     }
 
@@ -4080,9 +3767,9 @@ END;
         let s = Store::open_in_memory().unwrap();
         let (base, _log) = stub_relay(Box::new(|_, _, _| (404, serde_json::json!("404 page not found")))).await;
         let c = client(&base, "ast-a");
-        let err = restore_skill(&s, &c, "m1", Scope::Global, "", "demo", 4).await.unwrap_err();
+        let err = restore_skill(&s, &c, "m1", &Scope::Global, "demo", 4).await.unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
-        let err = c.skill_versions(Scope::Global, "", "demo").await.map_err(|e| skill_history_error(e, "demo", None)).unwrap_err();
+        let err = c.skill_versions(&Scope::Global, "demo").await.map_err(|e| skill_history_error(e, &Scope::Global, "demo", None)).unwrap_err();
         assert_eq!(err.to_string(), "relay returned 404: \"404 page not found\"");
         assert_eq!(s.pending_count().unwrap(), 0);
     }
@@ -4128,7 +3815,7 @@ END;
         let r = relay.lock().unwrap();
         let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
         assert_eq!((versions("alpha"), versions("beta"), versions("gamma")), (vec![1], vec![1, 2], vec![1]));
-        assert_eq!(s.get_skill(Scope::Global, "", "beta").unwrap().unwrap().files[&"SKILL.md".to_string()], b"# beta");
+        assert_eq!(s.get_skill(&Scope::Global, "beta").unwrap().unwrap().files[&"SKILL.md".to_string()], b"# beta");
         // Each conflict cost one GET of the conflicting version: beta's
         // before the crash, then all three.
         let gets = log.lock().unwrap().iter().filter(|(m, p, _)| m == "GET" && p.starts_with("/api/skills/version?")).count();
@@ -4157,7 +3844,7 @@ END;
         assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
         assert_eq!(out.notes[0], "skill deploy: the Station reports a version conflict, but reading v1 to check it failed; it stays queued for the next sync.");
         assert_eq!(s.pending().unwrap(), queued);
-        assert_eq!(s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().version, 1);
+        assert_eq!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().version, 1);
         assert_eq!(skill_requests(&log), [("POST", "/api/skills/batch"), ("GET", "/api/skills/version"), ("GET", "/api/skills")]
             .map(|(m, p)| (m.to_string(), p.to_string())));
     }
@@ -4232,7 +3919,7 @@ END;
         let r = relay.lock().unwrap();
         let versions = |name: &str| r.skills.values().filter(|k| k.name == name).map(|k| k.version).collect::<Vec<_>>();
         assert_eq!((versions("deploy"), versions("other")), (vec![1], vec![1]));
-        assert_eq!(r.latest_skill("deploy").unwrap().files, edit.files);
+        assert_eq!(open_skill(r.latest_skill("deploy").unwrap().clone()).files, edit.files);
         // Never stored, so nothing was read to check it.
         assert!(!skill_requests(&log).iter().any(|(_, p)| p == "/api/skills/version"));
     }
@@ -4259,31 +3946,31 @@ END;
             if purge {
                 // As `atem skill rm deploy --purge --all-versions`.
                 s.put_skill(&local).unwrap();
-                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: None }).unwrap();
+                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: None }).unwrap();
             } else {
                 // As `atem skill rm deploy`.
                 local.version += 1;
                 s.put_skill(&local).unwrap();
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
             }
             let (_td, ctx) = test_ctx();
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty() && !out.relay_error, "purge {purge}: {:?}", out.notes);
             assert_eq!(s.pending_count().unwrap(), 0, "purge {purge}");
-            assert!(s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted, "purge {purge}");
+            assert!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted, "purge {purge}");
             // Nothing goes later either.
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty(), "purge {purge}: {:?}", out.notes);
             {
                 let r = relay.lock().unwrap();
                 assert!(r.latest_skill("deploy").unwrap().deleted, "purge {purge}");
-                assert!(r.skills.values().all(|k| k.files.values().all(|bytes| bytes != b"# deploy with a leaked value")), "purge {purge}");
+                assert!(r.skills.values().all(|k| open_skill(k.clone()).files.values().all(|bytes| bytes != b"# deploy with a leaked value")), "purge {purge}");
             }
             // Another device has it deleted too.
             let other = Store::open_in_memory().unwrap();
             let (_td2, ctx2) = test_ctx();
             run_sync(&other, Some(&client(&base, "ast-a")), &ctx2, &NO_HARVEST).await.unwrap();
-            assert!(other.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted, "purge {purge}");
+            assert!(other.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted, "purge {purge}");
         }
     }
 
@@ -4313,11 +4000,11 @@ END;
             tombstone.content_hash.clear();
             if purge {
                 s.put_skill(&tombstone).unwrap();
-                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: None }).unwrap();
+                s.enqueue(&PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: None }).unwrap();
             } else {
                 tombstone.version += 1;
                 s.put_skill(&tombstone).unwrap();
-                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, project: String::new(), name: "deploy".into() }).unwrap();
+                s.enqueue(&PendingOp::DeleteSkill { scope: Scope::Global, name: "deploy".into() }).unwrap();
             }
             // `atem skill add` again, on the local tombstone.
             let base_version = tombstone.version;
@@ -4338,8 +4025,8 @@ END;
             let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
             assert!(out.notes.is_empty() && !out.relay_error, "purge {purge}: {:?}", out.notes);
             let r = relay.lock().unwrap();
-            assert_eq!(r.latest_skill("deploy").unwrap().files, readd.files, "purge {purge}");
-            assert!(r.skills.values().all(|k| k.files.values().all(|bytes| bytes != b"# first edit, withdrawn")), "purge {purge}");
+            assert_eq!(open_skill(r.latest_skill("deploy").unwrap().clone()).files, readd.files, "purge {purge}");
+            assert!(r.skills.values().all(|k| open_skill(k.clone()).files.values().all(|bytes| bytes != b"# first edit, withdrawn")), "purge {purge}");
         }
     }
 
@@ -4375,11 +4062,11 @@ END;
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(!out.relay_error, "{:?}", out.notes);
         assert!(out.notes.iter().any(|n| n.starts_with("skill target: another machine pushed an edit (v1) while this machine's edit waits to sync")), "{:?}", out.notes);
-        let local = s.get_skill(Scope::Global, "", "target").unwrap().unwrap();
+        let local = s.get_skill(&Scope::Global, "target").unwrap().unwrap();
         assert_eq!(local.files["SKILL.md"], b"# target from this machine");
         assert_eq!(s.get_state(&skill_cursor_key("ast-a")).unwrap(), 201);
-        assert!(s.has_queued_push(Scope::Global, "", "target").unwrap());
-        assert!(!s.has_queued_push(Scope::Global, "", "filler000").unwrap());
+        assert!(s.has_queued_push(&Scope::Global, "target").unwrap());
+        assert!(!s.has_queued_push(&Scope::Global, "filler000").unwrap());
     }
 
     /// The attempted version was purged (410): its content is gone, so it
@@ -4391,7 +4078,7 @@ END;
         {
             let mut r = relay.lock().unwrap();
             r.put_skill(skill_v1("beta", "# beta from m2", "m2"));
-            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "project": "", "name": "beta", "versions": [1]}));
+            r.skill_op(&serde_json::json!({"op": "purge", "scope": "global", "host": "", "project": "", "repo": "", "name": "beta", "versions": [1]}));
         }
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "beta");
@@ -4455,7 +4142,7 @@ END;
         let mut versions: Vec<i64> = r.skills.values().filter(|k| k.name == "beta").map(|k| k.version).collect();
         versions.sort();
         assert_eq!(versions, vec![1, 2, 3]);
-        assert_eq!(r.latest_skill("beta").unwrap().files, second.files);
+        assert_eq!(open_skill(r.latest_skill("beta").unwrap().clone()).files, second.files);
     }
 
     // ─────────────── skill files on the wire (F8) ───────────────
@@ -4486,22 +4173,22 @@ END;
     /// the purge go; `--all-versions` always goes.
     #[tokio::test]
     async fn a_version_purge_waits_until_the_skills_edits_have_synced() {
-        let refused = |s: &Store, scope: Scope, project: &str, name: &str| {
-            check_purge(s, scope, project, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
+        let refused = |s: &Store, scope: &Scope, name: &str| {
+            check_purge(s, scope, name, Some(&[1])).map(|()| String::new()).unwrap_or_else(|e| e.to_string())
         };
         let s = Store::open_in_memory().unwrap();
         queue_skill(&s, "deploy");
-        let project = Skill { scope: Scope::Project, project: "github.com/acme/dialf".into(), ..skill_v1("lint", "# lint", "m1") };
+        let project = Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint", "m1") };
         s.put_skill(&project).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill: project, base_version: 0 }).unwrap();
         assert_eq!(
-            refused(&s, Scope::Global, "", "deploy"),
-            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history deploy` before purging a version. Nothing was purged; `--all-versions` purges every version now."
+            refused(&s, &Scope::Global, "deploy"),
+            "Skill deploy has an edit on this machine that hasn't synced yet, so its version numbers can still change (a concurrent edit moves it past another machine's version). Run `atem sync`, then check `atem skill history deploy --scope global` before purging a version. Nothing was purged; `--all-versions` purges every version now."
         );
-        assert!(refused(&s, Scope::Project, "github.com/acme/dialf", "lint").contains("`atem skill history lint --scope project`"));
+        assert!(refused(&s, &Scope::Repo("github.com/acme/dialf".into()), "lint").contains("`atem skill history lint --repo github.com/acme/dialf`"));
         // Another skill, and every version, are not held up.
-        assert_eq!(refused(&s, Scope::Global, "", "other"), "");
-        assert!(check_purge(&s, Scope::Global, "", "deploy", None).is_ok());
+        assert_eq!(refused(&s, &Scope::Global, "other"), "");
+        assert!(check_purge(&s, &Scope::Global, "deploy", None).is_ok());
 
         // A conflict that stays unsettled keeps the push queued: still refused.
         let (base, _log) = stub_relay(Box::new(|m, p, _| {
@@ -4517,21 +4204,21 @@ END;
         let (_td, ctx) = test_ctx();
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.relay_error, "{:?}", out.notes);
-        assert_ne!(refused(&s, Scope::Global, "", "deploy"), "");
+        assert_ne!(refused(&s, &Scope::Global, "deploy"), "");
 
         // Coalesced past another machine's v1: the edit goes as v2 next sync.
         let relay = Arc::new(Mutex::new(KeepingRelay::default()));
         relay.lock().unwrap().put_skill(skill_v1("deploy", "# deploy from m2", "m2"));
-        relay.lock().unwrap().put_skill(Skill { scope: Scope::Project, project: "github.com/acme/dialf".into(), ..skill_v1("lint", "# lint from m2", "m2") });
+        relay.lock().unwrap().put_skill(Skill { scope: Scope::Repo("github.com/acme/dialf".into()), ..skill_v1("lint", "# lint from m2", "m2") });
         let (base, _log) = stub_relay(keeping_relay(relay.clone())).await;
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(out.rebased == 2, "{:?}", out.notes);
-        assert_ne!(refused(&s, Scope::Global, "", "deploy"), "");
+        assert_ne!(refused(&s, &Scope::Global, "deploy"), "");
         // Once it has synced, the history is final: the purge may go.
         let out = run_sync(&s, Some(&client(&base, "ast-a")), &ctx, &NO_HARVEST).await.unwrap();
         assert!(!out.relay_error && s.pending_count().unwrap() == 0, "{:?}", out.notes);
-        assert_eq!(refused(&s, Scope::Global, "", "deploy"), "");
-        assert_eq!(refused(&s, Scope::Project, "github.com/acme/dialf", "lint"), "");
+        assert_eq!(refused(&s, &Scope::Global, "deploy"), "");
+        assert_eq!(refused(&s, &Scope::Repo("github.com/acme/dialf".into()), "lint"), "");
     }
 
     /// A failed skill request is an error as before and is never sent

@@ -64,7 +64,10 @@ pub enum CryptOp {
     },
     /// `scope` as a row carries it: under the current key, or under the
     /// held key `kid` names.
-    RowScope { scope: Scope, kid: Option<String> },
+    RowScope {
+        scope: Scope,
+        kid: Option<String>,
+    },
 }
 
 /// One result of a `Crypt` request, in the order of the ops.
@@ -134,9 +137,11 @@ impl CryptOp {
             Self::SealSkill { files, .. } => {
                 seal_len(files.iter().flat_map(|f| [f.path.len(), f.bytes.len()]))
             }
-            Self::OpenSkill { files, .. } => {
-                open_len(files.iter().flat_map(|(path, file)| [path.len(), file.len()]))
-            }
+            Self::OpenSkill { files, .. } => open_len(
+                files
+                    .iter()
+                    .flat_map(|(path, file)| [path.len(), file.len()]),
+            ),
             Self::SealVault { text, .. } => seal_len([text.len()]),
             Self::OpenVault { text, .. } => open_len([text.len()]),
             Self::RowScope { scope, .. } => open_len([scope.id().len()]),
@@ -341,7 +346,10 @@ mod tests {
         let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         for (scope, row) in [
             (Scope::Global, RowScope::global()),
-            (Scope::Host("h-1".into()), RowScope::for_host("h-1").unwrap()),
+            (
+                Scope::Host("h-1".into()),
+                RowScope::for_host("h-1").unwrap(),
+            ),
             (
                 Scope::Project(project.into()),
                 RowScope::for_project(project).unwrap(),
@@ -461,7 +469,10 @@ mod tests {
                 .map(|e| e.to_string())
         };
         assert_eq!(refused(&on()), None);
-        assert_eq!(refused(&status(&[KID], Some(KeyMode::Enabling), &[KID])), None);
+        assert_eq!(
+            refused(&status(&[KID], Some(KeyMode::Enabling), &[KID])),
+            None
+        );
         assert_eq!(refused(&status(&[], None, &[])).unwrap(), NO_KEY_YET);
         let older = status(&[NEXT, KID], Some(KeyMode::On), &[KID]);
         assert_eq!(refused(&older).unwrap(), MISSING_KEY, "never an older kid");
@@ -487,7 +498,9 @@ mod tests {
                 id: "mem_1".into(),
                 content: content.clone(),
             };
-            one(&keys, status, op).map(|_| ()).map_err(|e| e.to_string())
+            one(&keys, status, op)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
         };
         let both = [NEXT, KID];
         assert_eq!(open(&status(&both, Some(KeyMode::Enabling), &both)), Ok(()));

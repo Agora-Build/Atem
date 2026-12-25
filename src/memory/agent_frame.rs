@@ -359,7 +359,9 @@ tagged!(CryptOut {
 pub(crate) fn decode_crypt(head: Head, body: &[u8]) -> Result<(String, Vec<CryptOp>)> {
     let mut body = Fields(body);
     let astation_id = String::get(&mut body)?;
-    let ops = (0..head.count).map(|_| CryptOp::get(&mut body)).collect::<Result<_>>()?;
+    let ops = (0..head.count)
+        .map(|_| CryptOp::get(&mut body))
+        .collect::<Result<_>>()?;
     body.end()?;
     Ok((astation_id, ops))
 }
@@ -380,7 +382,9 @@ pub(crate) fn json_reply(json: &[u8]) -> SecretBytes {
 /// The results of a `REPLY_CRYPTED` body.
 pub(crate) fn decode_crypted(head: Head, body: &[u8]) -> Result<Vec<CryptOut>> {
     let mut body = Fields(body);
-    let results = (0..head.count).map(|_| CryptOut::get(&mut body)).collect::<Result<_>>()?;
+    let results = (0..head.count)
+        .map(|_| CryptOut::get(&mut body))
+        .collect::<Result<_>>()?;
     body.end()?;
     Ok(results)
 }
@@ -388,47 +392,66 @@ pub(crate) fn decode_crypted(head: Head, body: &[u8]) -> Result<Vec<CryptOut>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::model::Skill;
+    use crate::memory::test_rows::{open_op, repo_op, seal_op, seal_skill};
 
     fn head_of(frame: &[u8]) -> [u8; HEADER] {
         frame[..HEADER].try_into().unwrap()
     }
 
+    /// An op of each kind, with a scope of each kind and a file that isn't
+    /// text.
     fn mixed_ops() -> Vec<CryptOp> {
+        let sealed = seal_skill(skill());
+        let project = "3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e";
         vec![
-            CryptOp::seal("mem-1", "content", b"SECRET \x00\xff bytes"),
-            CryptOp::open("mem-1", "content", "e1.0123abcd.AAAA"),
-            CryptOp::keyed_hash(b"github.com/agora/atem"),
-            CryptOp::keyed_hash_under(b"github.com/agora/atem", "89abcdef"),
-            CryptOp::seal("", "", b""),
+            CryptOp::SealFact {
+                id: "mem-1".into(),
+                scope: Scope::Project(project.into()),
+                content: Zeroizing::new("SECRET fact".into()),
+            },
+            CryptOp::OpenFact {
+                id: "mem-1".into(),
+                content: "e1.0123abcd.AAAA".into(),
+            },
+            CryptOp::SealSkill {
+                scope: Scope::Host("m1".into()),
+                name: "demo".into(),
+                version: u64::MAX,
+                files: vec![SkillFile {
+                    path: Zeroizing::new("a.bin".into()),
+                    bytes: Zeroizing::new(b"\x00\xff bytes".to_vec()),
+                }],
+            },
+            CryptOp::OpenSkill {
+                scope: sealed.scope,
+                name: "demo".into(),
+                version: 2,
+                files: sealed.files,
+            },
+            seal_op("", ""),
+            open_op("v-1", "e1.0123abcd.AAAA"),
+            repo_op("github.com/agora/atem", None),
+            repo_op("github.com/agora/atem", Some("89abcdef")),
         ]
     }
 
-    /// What an op holds, to compare ops that went through a frame.
-    fn shape(op: &CryptOp) -> (u8, String, String, Vec<u8>, Option<String>) {
-        match op {
-            CryptOp::Seal {
-                record,
-                field,
-                plain,
-            } => (SEAL, record.clone(), field.clone(), plain.to_vec(), None),
-            CryptOp::Open {
-                record,
-                field,
-                value,
-            } => (
-                OPEN,
-                record.clone(),
-                field.clone(),
-                value.clone().into(),
-                None,
-            ),
-            CryptOp::KeyedHash { value, kid } => (
-                HASH,
-                String::new(),
-                String::new(),
-                value.to_vec(),
-                kid.clone(),
-            ),
+    fn skill() -> Skill {
+        let files = [
+            ("SKILL.md".to_string(), b"# hi".to_vec()),
+            ("empty".into(), Vec::new()),
+        ];
+        Skill {
+            scope: Scope::Repo("github.com/agora/atem".into()),
+            name: "demo".into(),
+            version: 2,
+            files: files.into(),
+            content_hash: String::new(),
+            source_agent: "cli".into(),
+            source_machine: "m1".into(),
+            created_at: 1,
+            deleted: false,
+            seq: 0,
         }
     }
 
@@ -436,44 +459,60 @@ mod tests {
     fn a_request_frame_carries_every_op_raw_and_exactly_sized() {
         let ops = mixed_ops();
         let frame = crypt_request("astation-1", &ops).unwrap();
-        // Raw: the plain text is in the frame as it is, never base64.
-        assert!(frame.windows(9).any(|w| w == b"SECRET \x00\xff"));
+        // Raw: the plain bytes are in the frame as they are, never base64.
+        assert!(frame.windows(8).any(|w| w == b"\x00\xff bytes"));
         let head = request_head(&head_of(&frame)).unwrap();
         assert_eq!((head.kind, head.count), (REQUEST_CRYPT, ops.len()));
         assert_eq!(HEADER + head.len, frame.len(), "one allocation of its size");
         let (astation, back) = decode_crypt(head, &frame[HEADER..]).unwrap();
         assert_eq!(astation, "astation-1");
-        assert_eq!(
-            back.iter().map(shape).collect::<Vec<_>>(),
-            ops.iter().map(shape).collect::<Vec<_>>()
+        assert!(crypt_request("astation-1", &back).unwrap()[..] == frame[..]);
+        assert!(
+            matches!(&back[2], CryptOp::SealSkill { files, .. } if *files[0].bytes == b"\x00\xff bytes")
         );
+        assert!(matches!(&back[7], CryptOp::RowScope { kid: Some(kid), .. } if kid == "89abcdef"));
     }
 
     #[test]
     fn a_reply_frame_carries_every_result() {
+        let sealed = seal_skill(skill());
         let results = vec![
-            CryptOut::Sealed("e1.0123abcd.AAAA".into()),
-            CryptOut::Opened(SecretBytes::copy_of(b"opened \x00 bytes")),
-            CryptOut::Hashed("h1.0123abcd.00".into()),
-            CryptOut::Opened(SecretBytes::default()),
+            CryptOut::Fact {
+                scope: RowScope::for_host("m1").unwrap(),
+                content: "e1.0123abcd.AAAA".into(),
+                content_hash: "h1.0123abcd.00".into(),
+            },
+            CryptOut::Skill {
+                scope: sealed.scope.clone(),
+                files: sealed.files,
+                content_hash: sealed.content_hash,
+            },
+            CryptOut::RowScope {
+                scope: sealed.scope,
+            },
+            CryptOut::Sealed {
+                text: String::new(),
+            },
+            CryptOut::Opened {
+                text: Zeroizing::new("opened".into()),
+            },
+            CryptOut::Files {
+                files: vec![SkillFile {
+                    path: Zeroizing::new("a.bin".into()),
+                    bytes: Zeroizing::new(b"\x00\xff".to_vec()),
+                }],
+            },
+            CryptOut::Unopened { why: "why".into() },
         ];
+        let count = results.len();
         let frame = crypted_reply(&results);
-        let head = reply_head(&head_of(&frame), 4).unwrap();
+        let head = reply_head(&head_of(&frame), count).unwrap();
         assert_eq!(HEADER + head.len, frame.len());
         let back = decode_crypted(head, &frame[HEADER..]).unwrap();
-        let mut back = back.into_iter();
-        assert_eq!(
-            back.next().unwrap().into_text().unwrap(),
-            "e1.0123abcd.AAAA"
-        );
-        assert_eq!(
-            &back.next().unwrap().into_plain().unwrap()[..],
-            b"opened \x00 bytes"
-        );
-        assert_eq!(back.next().unwrap().into_text().unwrap(), "h1.0123abcd.00");
-        assert!(back.next().unwrap().into_plain().unwrap().is_empty());
+        assert!(crypted_reply(&back)[..] == frame[..]);
+        assert!(matches!(&back[5], CryptOut::Files { files } if *files[0].bytes == b"\x00\xff"));
         // A reply to another count, or of another kind, is refused.
-        assert!(reply_head(&head_of(&frame), 3).is_err());
+        assert!(reply_head(&head_of(&frame), count - 1).is_err());
         let refusal = json_reply(br#"{"v":2,"ok":false,"error":"locked"}"#);
         let head = reply_head(&head_of(&refusal), 4).unwrap();
         assert_eq!((head.kind, head.count), (REPLY_JSON, 0));
@@ -485,34 +524,35 @@ mod tests {
 
     #[test]
     fn the_bounds_are_the_batches_encryption_contexts_make() {
-        // 1,024 keyed hashes (a tag, a length, the value each) for the
-        // astation id "a" (a length and one byte): exactly 2 MiB of body.
-        let op = |n: usize| CryptOp::keyed_hash(&vec![b'x'; n]);
-        let batch = |last: usize| -> Vec<CryptOp> {
-            let mut ops: Vec<CryptOp> = (0..1023).map(|_| op(2042)).collect();
-            ops.push(op(last));
-            ops
+        // Two seals, the last of a length that makes the body `len` bytes.
+        let batch = |len: usize| {
+            let short = crypt_request("a", &[seal_op("r", "x"), seal_op("r", "")]).unwrap();
+            let text = "x".repeat(len - (short.len() - HEADER));
+            [seal_op("r", "x"), seal_op("r", &text)]
         };
-        let at_limit = 2042 + (2 << 20) - (1024 * (1 + 4 + 2042) + 4 + 1);
-        let frame = crypt_request("a", &batch(at_limit)).unwrap();
+        let frame = crypt_request("a", &batch(2 << 20)).unwrap();
         assert_eq!(frame.len() - HEADER, 2 << 20, "exactly at the limit");
         let head = request_head(&head_of(&frame)).unwrap();
-        assert_eq!(decode_crypt(head, &frame[HEADER..]).unwrap().1.len(), 1024);
-        // One byte more, or one op more, doesn't go as a frame.
-        assert!(crypt_request("a", &batch(at_limit + 1)).is_none());
-        let more: Vec<CryptOp> = (0..1025).map(|_| op(1)).collect();
-        assert!(crypt_request("a", &more).is_none());
-        assert!(crypt_request("a", &[]).is_none(), "no empty frame");
-        // One op alone may be bigger, up to 6 MiB: 20 bytes of ids, tag and
-        // lengths, then the plain text.
-        let big = CryptOp::seal("r", "f", &vec![7; (6 << 20) - 20]);
-        let frame = crypt_request("a", std::slice::from_ref(&big)).unwrap();
+        assert_eq!(decode_crypt(head, &frame[HEADER..]).unwrap().1.len(), 2);
+        // One byte more, or one op more than 1,024, is refused.
+        assert!(crypt_request("a", &batch((2 << 20) + 1)).is_err());
+        let ops = |n: usize| (0..n).map(|_| seal_op("r", "x")).collect::<Vec<_>>();
+        assert!(crypt_request("a", &ops(1024)).is_ok());
+        assert!(crypt_request("a", &ops(1025)).is_err());
+        assert!(crypt_request("a", &[]).is_err(), "no empty frame");
+        // One op alone may be bigger, up to 6 MiB.
+        let alone = |len: usize| {
+            let short = crypt_request("a", &[seal_op("r", "")]).unwrap();
+            crypt_request(
+                "a",
+                &[seal_op("r", &"x".repeat(len - (short.len() - HEADER)))],
+            )
+        };
+        let frame = alone(6 << 20).unwrap();
         assert_eq!(frame.len() - HEADER, 6 << 20);
         let head = request_head(&head_of(&frame)).unwrap();
-        let (_, back) = decode_crypt(head, &frame[HEADER..]).unwrap();
-        assert_eq!(back[0].field_len(), big.field_len());
-        let bigger = CryptOp::seal("r", "f", &vec![7; (6 << 20) - 19]);
-        assert!(crypt_request("a", &[bigger]).is_none());
+        assert!(decode_crypt(head, &frame[HEADER..]).is_ok());
+        assert!(alone((6 << 20) + 1).is_err());
     }
 
     /// A header with these fields.
@@ -565,8 +605,12 @@ mod tests {
         longer.push(0);
         assert!(decode_crypt(head, &longer).is_err(), "a byte past the end");
         let reply = crypted_reply(&[
-            CryptOut::Sealed("e1.x".into()),
-            CryptOut::Opened(SecretBytes::copy_of(b"hi")),
+            CryptOut::Sealed {
+                text: "e1.x".into(),
+            },
+            CryptOut::Opened {
+                text: Zeroizing::new("hi".into()),
+            },
         ]);
         let head = reply_head(&head_of(&reply), 2).unwrap();
         for cut in 0..reply.len() - HEADER {
@@ -576,7 +620,7 @@ mod tests {
 
     #[test]
     fn wrong_lengths_tags_and_counts_are_refused() {
-        let frame = crypt_request("a", &[CryptOp::seal("r", "f", b"plain")]).unwrap();
+        let frame = crypt_request("a", &[seal_op("r", "plain")]).unwrap();
         let head = request_head(&head_of(&frame)).unwrap();
         let body = frame[HEADER..].to_vec();
         // The astation id's length is 4 bytes at the start of the body.
@@ -586,7 +630,7 @@ mod tests {
         let mut tag = body.clone();
         tag[5] = 9;
         let error = decode_crypt(head, &tag).err().unwrap();
-        assert!(format!("{error:#}").contains("unknown op"), "{error:#}");
+        assert!(error.to_string().contains("unknown CryptOp 9"), "{error}");
         // The header names two ops, the body holds one.
         let two = Head { count: 2, ..head };
         assert!(decode_crypt(two, &body).is_err());
@@ -594,9 +638,9 @@ mod tests {
         let mut name = body.clone();
         name[4] = 0xFF;
         assert!(decode_crypt(head, &name).is_err());
-        let reply = crypted_reply(&[CryptOut::Hashed("h1".into())]);
+        let reply = crypted_reply(&[CryptOut::Sealed { text: "e1".into() }]);
         let mut bad = reply[HEADER..].to_vec();
-        bad[0] = 7;
+        bad[0] = 99;
         let head = reply_head(&head_of(&reply), 1).unwrap();
         assert!(decode_crypted(head, &bad).is_err());
     }

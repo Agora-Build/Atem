@@ -1888,7 +1888,7 @@ fn local_task(message: &Message, task_id: &str, target: wire::Target) -> hw::Wor
 
 #[cfg(test)]
 mod publication_tests {
-    /// A `--vault` naming Atem's project-name directory is refused for
+    /// A `--vault` naming Atem's directory of repo names is refused for
     /// good, never retried (review of #312, M3).
     #[test]
     fn the_directory_as_context_is_refused_not_retried() {

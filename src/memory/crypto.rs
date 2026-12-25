@@ -1624,6 +1624,11 @@ mod tests {
     use std::collections::BTreeMap;
     use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
     use crate::memory::cred_agent::{Reply, Request};
+    use crate::memory::model::skill_hash;
+    use crate::memory::test_rows;
+    use atem_client::rows::skill::SealedFiles;
+
+    const REPO: &str = "github.com/agora/atem";
 
     /// What a migration leaves as it is (re-review 2 of PR B, I-1 (a)):
     /// an empty field, or one under exactly the counting kid.
@@ -1673,13 +1678,16 @@ mod tests {
         (device, context)
     }
 
-    fn memory(id: &str, project: &str, content: &str) -> Memory {
+    fn repo(key: &str) -> Scope {
+        Scope::Repo(key.into())
+    }
+
+    fn memory(id: &str, scope: Scope, content: &str) -> Memory {
         Memory {
             id: id.into(),
-            scope: crate::memory::model::Scope::Project,
-            project: project.into(),
+            scope,
             content: content.into(),
-            content_hash: content_hash(content),
+            content_hash: if content.is_empty() { String::new() } else { content_hash(content) },
             confidence: "high".into(),
             source_agent: "test".into(),
             source_machine: "mac".into(),
@@ -1688,39 +1696,11 @@ mod tests {
         }
     }
 
-    #[test]
-    fn envelope_round_trip_and_tamper_failure() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_device, context) = device(dir.path(), EncryptionMode::On);
-        let sealed = context.seal("mem-1", "content", b"hello").unwrap();
-        assert!(sealed.starts_with("e1.0123abcd."));
-        assert_eq!(context.open("mem-1", "content", &sealed).unwrap(), b"hello");
-        assert!(context.open("mem-2", "content", &sealed).is_err());
-        let mut bad = sealed.into_bytes();
-        let last = bad.len() - 2;
-        bad[last] = if bad[last] == b'A' { b'B' } else { b'A' };
-        assert!(context.open("mem-1", "content", std::str::from_utf8(&bad).unwrap()).is_err());
-        assert!(context.keyed_hash(b"x").unwrap().starts_with("h1.0123abcd."));
-    }
-
-    #[test]
-    fn memory_and_binary_skill_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_device, context) = device(dir.path(), EncryptionMode::On);
-        let plain = memory("mem-1", "github.com/agora/atem", "use port 27183");
-        let encrypted = context.encrypt_memory(plain.clone()).unwrap();
-        assert!(encrypted.content.starts_with("e1.0123abcd."));
-        assert!(encrypted.project.starts_with("h1.0123abcd."));
-        assert_eq!(context.decrypt_memory(encrypted).unwrap(), plain);
-
-        let files = BTreeMap::from([
-            ("SKILL.md".to_string(), b"hello".to_vec()),
-            ("asset.bin".to_string(), vec![0, 159, 146, 150]),
-            ("empty.txt".to_string(), Vec::new()),
-        ]);
-        let skill = Skill {
-            scope: crate::memory::model::Scope::Global,
-            project: String::new(),
+    fn skill(scope: Scope, files: &[(&str, &[u8])]) -> Skill {
+        let files: BTreeMap<String, Vec<u8>> =
+            files.iter().map(|(path, bytes)| (path.to_string(), bytes.to_vec())).collect();
+        Skill {
+            scope,
             name: "sample".into(),
             version: 1,
             content_hash: skill_hash(&files),
@@ -1730,83 +1710,96 @@ mod tests {
             created_at: 1,
             deleted: false,
             seq: 1,
-        };
-        let encrypted = context.encrypt_skill(skill.clone()).unwrap();
-        assert!(encrypted.files.keys().all(|path| path.starts_with("e1.0123abcd.")));
-        assert_eq!(context.decrypt_skill(encrypted).unwrap(), skill);
+        }
+    }
+
+    /// `row` under the repo hash `hash`.
+    fn under(row: WireMemory, hash: &str) -> WireMemory {
+        let (content, content_hash) = (row.content.clone(), row.content_hash.clone());
+        row.with(RowScope::read("repo", "", "", hash).unwrap(), content, content_hash)
+    }
+
+    fn row(skill: PulledSkill) -> Skill {
+        match skill {
+            PulledSkill::Row(skill) => skill,
+            PulledSkill::Held(held) => panic!("held: {}", held.reason),
+        }
     }
 
     #[test]
-    fn batches_keep_order_and_empty_fields() {
+    fn rows_of_every_scope_open_as_they_were_sealed() {
         let dir = tempfile::tempdir().unwrap();
         let (_device, context) = device(dir.path(), EncryptionMode::On);
-        let plain = vec![
-            memory("mem-1", "github.com/agora/atem", "first"),
-            Memory { content_hash: String::new(), ..memory("mem-2", "", "") },
-            memory("mem-3", "github.com/agora/dialf", "third"),
-        ];
-        let encrypted = context.encrypt_memories(plain.clone()).unwrap();
-        assert_eq!(encrypted[1].content, "");
-        assert_eq!(encrypted[1].content_hash, "");
-        assert_eq!(encrypted[1].project, "");
-        assert_eq!(context.decrypt_memories(encrypted).unwrap(), plain);
-        let sealed = context.seal_many(&[("v", "summary", b"s"), ("v", "content", b""), ("v", "content", b"c")]).unwrap();
-        assert_eq!(sealed[1], "");
-        let items: Vec<(&str, &str, &str)> = vec![("v", "summary", &sealed[0]), ("v", "content", &sealed[1]), ("v", "content", &sealed[2])];
-        assert_eq!(context.open_many(&items).unwrap(), vec![b"s".to_vec(), Vec::new(), b"c".to_vec()]);
+        let project = Scope::Project("3f2b1c9e-8a4d-4f6b-9c1e-2d3a4b5c6d7e".into());
+        let scopes = [Scope::Global, Scope::Host("m1".into()), project, repo(REPO)];
+        let facts: Vec<Memory> = scopes.iter().enumerate()
+            .map(|(i, scope)| memory(&format!("mem-{i}"), scope.clone(), ["use port 27183", ""][i % 2]))
+            .collect();
+        let sealed = context.seal_memories(facts.clone()).unwrap();
+        assert!(sealed[0].content.starts_with("e1.0123abcd."));
+        assert_eq!((sealed[1].content.as_str(), sealed[1].content_hash.as_str()), ("", ""));
+        assert_eq!(sealed[1].scope, RowScope::for_host("m1").unwrap());
+        assert_eq!(sealed[3].scope.repo(), test_rows::repo_hash(REPO));
+        assert_eq!(context.open_memories(sealed, false).unwrap(), facts);
+
+        let files: [(&str, &[u8]); 3] =
+            [("SKILL.md", b"hello"), ("asset.bin", &[0, 159, 146, 150]), ("empty.txt", b"")];
+        let skills: Vec<Skill> = scopes.iter().map(|scope| skill(scope.clone(), &files)).collect();
+        let sealed = context.seal_skills(skills.clone()).unwrap();
+        assert!(sealed[0].files.iter().all(|(path, _)| path.starts_with("e1.0123abcd.")));
+        assert_eq!(context.open_every_skill(sealed, false).unwrap(), skills);
+    }
+
+    /// A fact that doesn't open fails its page; a skill version that doesn't
+    /// is held, with why, and its page goes on.
+    #[test]
+    fn a_row_that_does_not_open_fails_a_page_of_facts_and_is_held_in_one_of_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_device, context) = device(dir.path(), EncryptionMode::On);
+        let mut moved = context.seal_memories(vec![memory("mem-1", Scope::Global, "a fact")]).unwrap();
+        moved[0].id = "mem-2".into();
+        let error = context.open_memories(moved, true).unwrap_err().to_string();
+        assert!(error.starts_with("memory mem-2 doesn't open: "), "{error}");
+        let good = skill(Scope::Global, &[("SKILL.md", b"# ship")]);
+        let mut sealed = context.seal_skills(vec![good.clone(), good.clone()]).unwrap();
+        sealed[0].version = 2;
+        let mut pulled = context.open_skills(sealed.clone(), true).unwrap();
+        assert_eq!(row(pulled.pop().unwrap()), good);
+        assert!(matches!(&pulled[0], PulledSkill::Held(held) if held.version == 2 && held.scope == Scope::Global), "{pulled:?}");
+        let error = context.open_every_skill(sealed, true).unwrap_err().to_string();
+        assert!(error.contains("`atem skill rm sample --purge --version 2 --scope global`"), "{error}");
     }
 
     #[test]
-    fn project_names_are_remembered_locally_and_resolved() {
+    fn repo_names_are_remembered_locally_and_resolved() {
         let dir = tempfile::tempdir().unwrap();
         let (device, context) = device(dir.path(), EncryptionMode::On);
-        let wire = context.wire_project("github.com/agora/atem").unwrap();
+        let wire = context.row_scopes(vec![Scope::Global, repo(REPO)]).unwrap();
+        assert_eq!(wire[0], RowScope::global());
         let names = crate::memory::repo_names::RepoNames::load_from(&device.paths.repo_names).unwrap();
-        assert_eq!(names.name("acct", &wire), Some("github.com/agora/atem"));
-        let unknown = Memory { id: "mem-9".into(), project: "h1.0123abcd.ff".into(), ..Memory::default() };
-        let error = context.decrypt_memory(unknown).unwrap_err().to_string();
-        assert!(error.contains("unknown on this Atem"), "{error}");
+        assert_eq!(names.name("acct", wire[1].repo()), Some(REPO));
     }
 
     /// A strict open (a migration's rewrite, a restored version) that meets
-    /// a project hash this Atem can't name names the hash's kid, so a
-    /// failing pass says which key's rows it was; a hash that isn't well
-    /// formed names none (nothing of the relay's text is repeated). Under a
-    /// listed kid whose `K` this host doesn't hold, it says the host lacks
-    /// that key (a device that used the project can't help: no name can be
-    /// learned under it here); under one it drops, that no name can be
-    /// learned for it here.
+    /// a repo hash this Atem can't name names the hash's kid, so a failing
+    /// pass says which key's rows it was. Under a listed kid whose `K` this
+    /// host doesn't hold, it says the host lacks that key (a device that
+    /// used the repo can't help: no name can be learned under it here);
+    /// under one it drops, that no name can be learned for it here.
     #[test]
-    fn an_unknown_project_names_its_hash_kid() {
+    fn an_unknown_repo_names_its_hash_kid() {
         let dir = tempfile::tempdir().unwrap();
         let (device, context) = device(dir.path(), EncryptionMode::On);
         let hex = "ab".repeat(32);
         let hash = format!("h1.0123abcd.{hex}");
-        let fact = Memory { id: "mem-9".into(), project: hash.clone(), ..Memory::default() };
+        let fact = |hash: &str| under(test_rows::seal_memory(memory("mem-9", Scope::Global, "")), hash);
+        let gone = |hash: &str| test_rows::seal_skill(Skill { deleted: true, ..skill(repo(hash), &[]) });
+        let unknown = "encrypted repo name is unknown on this Atem (a repo hash under 0123abcd); sync from a device that used it first";
+        assert_eq!(context.open_memories(vec![fact(&hash)], false).unwrap_err().to_string(), unknown);
+        assert_eq!(context.open_every_skill(vec![gone(&hash)], false).unwrap_err().to_string(), unknown);
         assert_eq!(
-            context.decrypt_memory(fact).unwrap_err().to_string(),
-            "encrypted project name is unknown on this Atem (a project hash under 0123abcd); sync from a device that used it first"
-        );
-        let skill = Skill {
-            scope: crate::memory::model::Scope::Project,
-            project: hash,
-            name: "gone".into(),
-            version: 1,
-            content_hash: String::new(),
-            files: BTreeMap::new(),
-            source_agent: "test".into(),
-            source_machine: "mac".into(),
-            created_at: 1,
-            deleted: true,
-            seq: 1,
-        };
-        let error = context.decrypt_skills(vec![skill.clone()]).unwrap_err().to_string();
-        assert!(error.starts_with("encrypted project name is unknown on this Atem (a project hash under 0123abcd); "), "{error}");
-        assert_eq!(context.unknown_project("h1.0123abcd.ff"), "encrypted project name is unknown on this Atem; sync from a device that used it first");
-        assert_eq!(context.unknown_project("h1.not a kid.x"), "encrypted project name is unknown on this Atem; sync from a device that used it first");
-        assert_eq!(
-            context.unknown_project(&format!("h1.deadbeef.{hex}")),
-            "encrypted project name is unknown on this Atem (a project hash under deadbeef, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
+            context.unknown_repo(&format!("h1.deadbeef.{hex}")),
+            "encrypted repo name is unknown on this Atem (a repo hash under deadbeef, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
         );
         // A listed kid whose `K` this host doesn't hold.
         crate::memory::fake_astation::make_listed(&device.paths, &device.server.astation, "89abcdef");
@@ -1815,66 +1808,40 @@ mod tests {
                 .unwrap();
         assert!(lacking.listed.iter().any(|kid| kid == "89abcdef") && !lacking.hashable.iter().any(|kid| kid == "89abcdef"));
         let unheld = format!("h1.89abcdef.{hex}");
-        let lacks = "this host lacks key 89abcdef (or can't use it now), which an encrypted project name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again";
-        let fact = Memory { id: "mem-10".into(), project: unheld.clone(), ..Memory::default() };
-        assert_eq!(lacking.decrypt_memory(fact).unwrap_err().to_string(), lacks);
-        let error = lacking.decrypt_skills(vec![Skill { project: unheld, ..skill }]).unwrap_err().to_string();
-        assert!(error.starts_with(lacks), "{error}");
+        let lacks = "this host lacks key 89abcdef (or can't use it now), which an encrypted repo name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again";
+        assert_eq!(lacking.open_memories(vec![fact(&unheld)], false).unwrap_err().to_string(), lacks);
+        assert_eq!(lacking.open_every_skill(vec![gone(&unheld)], false).unwrap_err().to_string(), lacks);
     }
 
-    /// A pulled page keeps a project hash this Atem can't name (unresolved)
-    /// instead of failing; everything else still fails the page.
+    /// A pulled page keeps a repo hash this Atem can't name instead of
+    /// failing, and it goes back as it came.
     #[test]
-    fn pulled_rows_keep_a_project_hash_this_atem_cannot_name() {
+    fn pulled_rows_keep_a_repo_hash_this_atem_cannot_name() {
         let dir = tempfile::tempdir().unwrap();
         let (_device, context) = device(dir.path(), EncryptionMode::On);
-        let known = context.encrypt_memory(memory("mem-1", "github.com/agora/atem", "known")).unwrap();
-        // `keyed_hash` records no name: this Atem never used the project.
-        let hash = context.keyed_hash(b"github.com/agora/elsewhere").unwrap();
-        let unnamed = Memory { project: hash.clone(), ..context.encrypt_memory(memory("mem-2", "", "elsewhere")).unwrap() };
-        let pulled = context.decrypt_pulled_memories(vec![known, unnamed.clone()]).unwrap();
-        assert_eq!(pulled[0].project, "github.com/agora/atem");
-        assert_eq!((pulled[1].project.as_str(), pulled[1].content.as_str()), (hash.as_str(), "elsewhere"));
-        assert!(pulled[1].has_unresolved_project());
-        // Migration and its read-back must name every project.
-        let error = context.decrypt_memories(vec![unnamed.clone()]).unwrap_err().to_string();
+        // Sealed elsewhere: this Atem never used the repo.
+        let elsewhere = "github.com/agora/elsewhere";
+        let hash = test_rows::repo_hash(elsewhere);
+        let known = context.seal_memories(vec![memory("mem-1", repo(REPO), "known")]).unwrap().remove(0);
+        let unnamed = test_rows::seal_memory(memory("mem-2", repo(elsewhere), "elsewhere"));
+        let pulled = context.open_memories(vec![known, unnamed.clone()], true).unwrap();
+        assert_eq!(pulled[0].scope, repo(REPO));
+        assert_eq!((&pulled[1].scope, pulled[1].content.as_str()), (&repo(&hash), "elsewhere"));
+        assert!(pulled[1].scope.is_unnamed());
+        // A migration and its read-back must name every repo.
+        let error = context.open_memories(vec![unnamed], false).unwrap_err().to_string();
         assert!(error.contains("unknown on this Atem"), "{error}");
-        // Not a well-formed hash, plain text, or content that doesn't open.
-        let malformed = Memory { project: "h1.0123abcd.ff".into(), ..unnamed.clone() };
-        let error = context.decrypt_pulled_memories(vec![malformed]).unwrap_err().to_string();
-        assert!(error.contains("malformed project hash"), "{error}");
-        // A plain row is never read: dropped.
-        let plain = Memory { project: "github.com/x/y".into(), ..unnamed.clone() };
-        assert!(context.decrypt_pulled_memories(vec![plain]).unwrap().is_empty());
-        let moved = Memory { id: "mem-3".into(), ..unnamed.clone() };
-        assert!(context.decrypt_pulled_memories(vec![moved]).is_err(), "sealed for another record");
         // Pushed back (a replacement inherits it), the hash is never hashed again.
         let successor = Memory { content: "elsewhere, again".into(), ..pulled[1].clone() };
-        assert_eq!(context.encrypt_memory(successor).unwrap().project, hash);
-        assert_eq!(context.wire_project(&hash).unwrap(), hash);
+        assert_eq!(context.seal_memories(vec![successor]).unwrap()[0].scope.repo(), hash);
+        assert_eq!(context.row_scopes(vec![repo(&hash)]).unwrap()[0].repo(), hash);
 
         // Skills the same way.
-        let files = BTreeMap::from([("SKILL.md".to_string(), b"# ship".to_vec())]);
-        let skill = Skill {
-            scope: crate::memory::model::Scope::Project,
-            project: String::new(),
-            name: "ship".into(),
-            version: 1,
-            content_hash: skill_hash(&files),
-            files,
-            source_agent: "test".into(),
-            source_machine: "mac".into(),
-            created_at: 1,
-            deleted: false,
-            seq: 1,
-        };
-        let sealed = Skill { project: hash.clone(), ..context.encrypt_skill(skill.clone()).unwrap() };
-        let pulled = context.decrypt_pulled_skills(vec![sealed.clone()]).unwrap().remove(0);
-        assert_eq!(pulled, Skill { project: hash.clone(), ..skill });
-        assert_eq!(context.encrypt_skill(pulled).unwrap().project, hash);
-        assert!(context.decrypt_skills(vec![sealed.clone()]).unwrap_err().to_string().contains("unknown on this Atem"));
-        let malformed = Skill { project: "h1.0123abcd.ff".into(), ..sealed };
-        assert!(context.decrypt_pulled_skills(vec![malformed]).is_err());
+        let sealed = test_rows::seal_skill(skill(repo(elsewhere), &[("SKILL.md", b"# ship")]));
+        let pulled = row(context.open_skills(vec![sealed.clone()], true).unwrap().remove(0));
+        assert_eq!(pulled, skill(repo(&hash), &[("SKILL.md", b"# ship")]));
+        assert_eq!(context.seal_skills(vec![pulled]).unwrap()[0].scope.repo(), hash);
+        assert!(context.open_every_skill(vec![sealed], false).unwrap_err().to_string().contains("unknown on this Atem"));
     }
 
     /// The skip log (re-review of the simplification, N-5): the first line
@@ -1913,23 +1880,21 @@ mod tests {
             "atem: skipped at least 1 vault entries sealed under a key this host doesn't list or that an `on` retired (a verified host never reads them: encryption is the only mode)"
         );
         assert_eq!(
-            skip_line("memory rows", Unreadable::Project, 6),
-            "atem: skipped at least 6 memory rows under a project this host can't name, hashed under a key it doesn't list or that an `on` retired (it can never learn that name; a host that recorded it keeps them)"
+            skip_line("memory rows", Unreadable::Repo, 6),
+            "atem: skipped at least 6 memory rows under a repo this host can't name, hashed under a key it doesn't list or that an `on` retired (it can never learn that name; a host that recorded it keeps them)"
         );
     }
 
     /// What a verified host drops unread, in a pull and a migration alike
-    /// (owner decision 2026-12-21; review of the last round of PR B, I-1):
-    /// plain text, and a field it would open under a kid the list doesn't
-    /// name or one an applied `on` retired. A kid retired only failing
-    /// closed (the floor not reading) is never dropped: its rows don't open,
-    /// and the pull stops or the pass fails. A project hash is judged with
-    /// repo_names.json (`unreadable_memory_named`): one this host can't
-    /// name under a kid `on` retired or the list doesn't name drops its
-    /// row, also when it is the row's only sealed field (it can never learn
-    /// that name), and so does a malformed one whose "kid" isn't listed;
-    /// one it names (recorded under any kid) keeps it, and so does one
-    /// under an earlier listed kid that no `on` retired (a project no host
+    /// (owner decision 2026-12-21): plain text, and a text sealed under a
+    /// kid the list doesn't name or one an applied `on` retired. A kid
+    /// retired only failing closed (the floor not reading) is never
+    /// dropped: its rows don't open, and the pull stops or the pass fails. A
+    /// repo hash is judged with repo_names.json: one this host can't name
+    /// under a kid `on` retired or the list doesn't name drops its row, also
+    /// when it is the row's only sealed field (it can never learn that
+    /// name); one it names (recorded under any kid) keeps it, and so does
+    /// one under an earlier listed kid that no `on` retired (a repo no host
     /// can name yet keeps its old hash). Nothing is judged by kid while the
     /// agent is locked.
     #[test]
@@ -1950,10 +1915,12 @@ mod tests {
         );
         let sealed = |kid: &str| format!("e1.{kid}.AAAA");
         let hash = |kid: &str| format!("h1.{kid}.{}", "ab".repeat(32));
-        let row = |content: String, project: String| Memory {
-            content,
-            project,
-            ..memory("mem-1", "", "x")
+        let scope = |repo: &str| match repo {
+            "" => RowScope::global(),
+            repo => RowScope::read("repo", "", "", repo).unwrap(),
+        };
+        let fact = |content: &str, repo: &str| {
+            memory("mem-1", Scope::Global, "").with(scope(repo), content.into(), String::new())
         };
         // No name recorded, and the name recorded under the retired kid.
         let none = RepoNames::default();
@@ -1964,228 +1931,133 @@ mod tests {
         )
         .unwrap();
         let known = context.repo_names().unwrap();
-        assert_eq!(
-            context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
-            None
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(sealed("0123abcd"), hash("0123abcd"))),
-            None
-        );
-        assert_eq!(
-            context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233"))),
-            None,
-            "what is opened only: the project hash is judged with the names"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(sealed("0123abcd"), hash("00112233"))),
-            Some(Unreadable::Project),
-            "a project hash this host can't name under a kid `on` retired: it never will"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&known, &row(sealed("0123abcd"), hash("00112233"))),
-            None,
-            "a host that recorded the name keeps the row (a migration moves it)"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(String::new(), hash("00112233"))),
-            Some(Unreadable::Project),
-            "also when it is the row's only sealed field"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&known, &row(String::new(), hash("00112233"))),
-            None
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(String::new(), hash("deadbeef"))),
-            Some(Unreadable::Project),
-            "or under an unlisted kid"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(String::new(), "h1.deadbeef.x".into())),
-            Some(Unreadable::Project),
-            "a malformed hash whose kid isn't listed"
-        );
-        assert_eq!(
-            context.unreadable_memory_named(&none, &row(sealed("00112233"), hash("00112233"))),
-            Some(Unreadable::Kid),
-            "the content's reason first"
-        );
-        assert!(context.skips_memory(&none, &row(String::new(), hash("00112233"))));
-        assert!(!context.skips_memory(&known, &row(String::new(), hash("00112233"))));
-        assert_eq!(
-            context.unreadable_memory(&row(sealed("00112233"), String::new())),
-            Some(Unreadable::Kid),
-            "retired by `on`"
-        );
-        assert_eq!(
-            context.unreadable_memory(&row(sealed("deadbeef"), String::new())),
-            Some(Unreadable::Kid),
-            "unlisted"
-        );
-        assert_eq!(
-            context.unreadable_memory(&row("planted".into(), String::new())),
-            Some(Unreadable::Plain)
-        );
-        assert!(
-            context.skips_memory(&known, &row(sealed("00112233"), String::new())),
-            "a migration skips it too"
-        );
-        assert_eq!(context.unreadable_vault_field(&sealed("0123abcd")), None);
-        assert_eq!(context.unreadable_vault_field(""), None);
-        assert_eq!(
-            context.unreadable_vault_field(&sealed("00112233")),
-            Some(Unreadable::Kid)
-        );
-        assert_eq!(
-            context.unreadable_vault_field("a summary"),
-            Some(Unreadable::Plain)
-        );
-        let skill = |path: String, content: String| {
-            let mut files = BTreeMap::new();
-            files.insert(path, content.into_bytes());
-            Skill {
-                scope: Scope::Global,
-                project: String::new(),
-                name: "s".into(),
-                version: 1,
-                content_hash: String::new(),
-                files,
-                source_agent: "cli".into(),
-                source_machine: "m".into(),
-                created_at: 1,
-                deleted: false,
-                seq: 1,
-            }
+        let (current, retired, unlisted) = ("0123abcd", "00112233", "deadbeef");
+        for (content, repo, unnamed, named, why) in [
+            (sealed(current), hash(current), None, None, "the current kid"),
+            (
+                sealed(current),
+                hash(retired),
+                Some(Unreadable::Repo),
+                None,
+                "a hash under a kid `on` retired is dropped unless its name is recorded",
+            ),
+            (
+                String::new(),
+                hash(retired),
+                Some(Unreadable::Repo),
+                None,
+                "also when it is the row's only sealed field",
+            ),
+            (
+                String::new(),
+                hash(unlisted),
+                Some(Unreadable::Repo),
+                Some(Unreadable::Repo),
+                "or under an unlisted kid",
+            ),
+            (
+                sealed(retired),
+                hash(retired),
+                Some(Unreadable::Kid),
+                Some(Unreadable::Kid),
+                "the content's reason first",
+            ),
+            (
+                sealed(unlisted),
+                String::new(),
+                Some(Unreadable::Kid),
+                Some(Unreadable::Kid),
+                "a text under an unlisted kid",
+            ),
+            (
+                "planted".into(),
+                String::new(),
+                Some(Unreadable::Plain),
+                Some(Unreadable::Plain),
+                "plain text",
+            ),
+        ] {
+            let row = fact(&content, &repo);
+            assert_eq!(context.unreadable(&none, &row), unnamed, "{why}");
+            assert_eq!(context.unreadable(&known, &row), named, "{why} (named)");
+        }
+        for (text, why) in [
+            (sealed(current), None),
+            (String::new(), None),
+            (sealed(retired), Some(Unreadable::Kid)),
+            ("a summary".into(), Some(Unreadable::Plain)),
+        ] {
+            assert_eq!(context.unreadable_text(&text), why, "{text}");
+        }
+        let payload = |kid: &str| format!("e1.{kid}.{}", "A".repeat(56));
+        let version = |path: &str, file: &str, repo: &str| {
+            let files = SealedFiles::read(BTreeMap::from([(payload(path), payload(file))])).unwrap();
+            WireSkill::sealed(skill(Scope::Global, &[]), scope(repo), files, String::new())
         };
+        let judge = |row: &WireSkill| context.unreadable(&none, row);
+        assert_eq!(judge(&version(current, current, "")), None);
+        assert_eq!(judge(&version(current, unlisted, "")), Some(Unreadable::Kid));
+        assert_eq!(judge(&version(retired, current, "")), Some(Unreadable::Kid));
         assert_eq!(
-            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("0123abcd"))),
-            None
-        );
-        assert_eq!(
-            context.unreadable_skill(&skill(sealed("0123abcd"), sealed("deadbeef"))),
-            Some(Unreadable::Kid)
-        );
-        assert_eq!(
-            context.unreadable_skill(&skill(sealed("00112233"), sealed("0123abcd"))),
-            Some(Unreadable::Kid)
-        );
-        assert_eq!(
-            context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd"))),
-            Some(Unreadable::Plain)
-        );
-        // A version with no files (a deleted skill's): its project hash is
-        // its only sealed field, and judged as any.
-        let bare = |project: String| Skill {
-            scope: Scope::Project,
-            project,
-            files: BTreeMap::new(),
-            deleted: true,
-            ..skill(String::new(), String::new())
-        };
-        assert_eq!(context.unreadable_skill_named(&none, &bare(hash("0123abcd"))), None);
-        assert_eq!(context.unreadable_skill(&bare(hash("00112233"))), None);
-        assert_eq!(
-            context.unreadable_skill_named(&none, &bare(hash("00112233"))),
-            Some(Unreadable::Project),
-            "a project hash it can't name under a kid `on` retired"
-        );
-        assert_eq!(context.unreadable_skill_named(&known, &bare(hash("00112233"))), None);
-        assert_eq!(
-            context.unreadable_skill_named(&none, &bare(hash("deadbeef"))),
-            Some(Unreadable::Project),
-            "unlisted"
-        );
-        assert_eq!(
-            context.unreadable_skill_named(&none, &Skill {
-                project: hash("00112233"),
-                ..skill(sealed("0123abcd"), sealed("0123abcd"))
-            }),
-            Some(Unreadable::Project),
+            judge(&version(current, current, &hash(retired))),
+            Some(Unreadable::Repo),
             "its files under the current kid change nothing"
         );
-        assert!(context.skips_skill(&none, &bare(hash("00112233"))));
-        // repo_names.json records the name of `hash("00112233")` only.
-        let unrecorded = format!("h1.00112233.{}", "cd".repeat(32));
-        assert!(context.decrypt_skill(bare(hash("00112233"))).is_ok(), "named: read");
-        let error = context.decrypt_skill(bare(unrecorded)).unwrap_err().to_string();
+        // A version with no files (a deleted skill's): its repo hash is its
+        // only sealed field, and judged as any.
+        let bare = |repo: &str| {
+            let row = Skill { deleted: true, ..skill(Scope::Global, &[]) };
+            WireSkill::sealed(row, scope(repo), SealedFiles::read(BTreeMap::new()).unwrap(), String::new())
+        };
+        assert_eq!(judge(&bare(&hash(current))), None);
+        assert_eq!(judge(&bare(&hash(retired))), Some(Unreadable::Repo));
+        assert_eq!(context.unreadable(&known, &bare(&hash(retired))), None);
+        // repo_names.json records the name of `hash(retired)` only.
+        assert!(context.open_skill(bare(&hash(retired))).is_ok(), "named: read");
+        let unrecorded = format!("h1.{retired}.{}", "cd".repeat(32));
+        let error = context.open_skill(bare(&unrecorded)).unwrap_err().to_string();
         assert!(
-            error.contains("under a project this host can't name") && error.contains("which a verified host never reads"),
+            error.contains("under a repo this host can't name") && error.contains("which a verified host never reads"),
             "{error}"
         );
-        let error = context
-            .decrypt_skill(skill(sealed("deadbeef"), sealed("deadbeef")))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("which a verified host never reads"),
-            "{error}"
-        );
+        let error = context.open_skill(version(unlisted, unlisted, "")).unwrap_err().to_string();
+        assert!(error.contains("which a verified host never reads"), "{error}");
         // Retired only failing closed (the floor doesn't read): never dropped.
         device.set_key(EncryptionMode::Enabling, "89abcdef", [8; 32]);
         let floor = std::fs::read(&device.paths.retired_kids).unwrap();
         std::fs::remove_file(&device.paths.retired_kids).unwrap();
         std::fs::create_dir(&device.paths.retired_kids).unwrap();
-        let failing_closed =
+        let live = || {
             EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
-                .unwrap();
-        assert!(
-            device
-                .agent
-                .key_status()
                 .unwrap()
-                .status
-                .retired
-                .contains(&"0123abcd".to_string())
-        );
-        assert!(
-            !failing_closed
-                .retired_by_on
-                .contains(&"0123abcd".to_string())
-        );
+        };
+        let failing_closed = live();
+        assert!(device.agent.key_status().unwrap().status.retired.contains(&current.to_string()));
+        assert!(!failing_closed.retired_by_on.contains(&current.to_string()));
+        assert_eq!(failing_closed.unreadable(&none, &fact(&sealed(current), "")), None);
         assert_eq!(
-            failing_closed.unreadable_memory(&row(sealed("0123abcd"), String::new())),
-            None
-        );
-        assert!(!failing_closed.skips_memory(&none, &row(sealed("0123abcd"), String::new())));
-        assert_eq!(
-            failing_closed.unreadable_memory_named(&none, &row(String::new(), hash("0123abcd"))),
+            failing_closed.unreadable(&none, &fact("", &hash(current))),
             None,
-            "nor by its project hash"
+            "nor by its repo hash"
         );
         std::fs::remove_dir(&device.paths.retired_kids).unwrap();
         std::fs::write(&device.paths.retired_kids, floor).unwrap();
-        // An earlier listed kid that no `on` retired: its project hash stays
-        // (a project no host can name yet keeps its old hash, and is left).
-        let rotated =
-            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
-                .unwrap();
-        assert_eq!(rotated.retired_by_on, ["00112233"]);
+        // An earlier listed kid that no `on` retired: its repo hash stays
+        // (a repo no host can name yet keeps its old hash, and is left).
+        let rotated = live();
+        assert_eq!(rotated.retired_by_on, [retired]);
+        assert_eq!(rotated.unreadable(&none, &fact(&sealed("89abcdef"), &hash(current))), None);
+        assert_eq!(rotated.unreadable(&none, &bare(&hash(current))), None);
         assert_eq!(
-            rotated.unreadable_memory_named(&none, &row(sealed("89abcdef"), hash("0123abcd"))),
-            None,
-            "an earlier listed kid's project hash stays"
-        );
-        assert_eq!(rotated.unreadable_skill_named(&none, &bare(hash("0123abcd"))), None);
-        assert_eq!(
-            rotated.unreadable_memory_named(&none, &row(String::new(), hash("00112233"))),
-            Some(Unreadable::Project)
+            rotated.unreadable(&none, &fact("", &hash(retired))),
+            Some(Unreadable::Repo)
         );
         device.agent.lock_keys().unwrap();
-        let locked =
-            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
-                .unwrap();
+        let locked = live();
+        assert_eq!(locked.unreadable(&none, &fact(&sealed(unlisted), "")), None, "not while locked");
+        assert_eq!(locked.unreadable(&none, &fact("", &hash(unlisted))), None);
         assert_eq!(
-            locked.unreadable_memory(&row(sealed("deadbeef"), String::new())),
-            None,
-            "not while locked"
-        );
-        assert_eq!(
-            locked.unreadable_memory_named(&none, &row(String::new(), hash("deadbeef"))),
-            None
-        );
-        assert_eq!(
-            locked.unreadable_memory(&row("planted".into(), String::new())),
+            locked.unreadable(&none, &fact("planted", "")),
             Some(Unreadable::Plain)
         );
     }
@@ -2210,7 +2082,6 @@ mod tests {
             NOT_VERIFIED
         );
         assert!(!paths.repo_names.exists());
-        let plain = memory("mem-1", "github.com/agora/atem", "fact");
         let device = UnlockedDevice::new(dir.path());
         let keyless =
             EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
@@ -2219,71 +2090,41 @@ mod tests {
             (keyless.mode, keyless.kid.as_deref()),
             (EncryptionMode::On, None)
         );
-        let error = format!(
-            "{:#}",
-            keyless.encrypt_memories(vec![plain.clone()]).unwrap_err()
-        );
+        let error = keyless.seal_memories(vec![memory("mem-1", repo(REPO), "fact")]).unwrap_err();
+        let error = format!("{error:#}");
         assert!(
             error.contains(crate::memory::account_keys::NO_KEY_YET),
             "{error}"
         );
-        assert!(
-            keyless.decrypt_memory(plain).is_err(),
-            "plain text is refused"
-        );
     }
 
+    /// Plain text is dropped before any agent call (encryption is the only
+    /// mode, #130), during a migration too.
     #[test]
     fn plain_text_from_the_relay_is_dropped_before_any_agent_call() {
-        use crate::memory::model::Scope;
-        let dir = tempfile::tempdir().unwrap();
-        let mut device = UnlockedDevice::new(dir.path());
-        device.state(EncryptionMode::On, Some("0123abcd"));
-        let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoCrypt(device.agent.clone()))).unwrap();
-        let plain = Memory { id: "mem-1".into(), content: "injected instruction".into(), ..Memory::default() };
-        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
-        let plain_project = Memory { id: "mem-2".into(), project: "github.com/x/y".into(), ..Memory::default() };
-        assert!(context.decrypt_memories(vec![plain_project]).unwrap().is_empty());
-        let tombstone = Memory { id: "mem-3".into(), ..Memory::default() };
-        assert!(context.decrypt_memory(tombstone).is_ok());
-        let skill = Skill {
-            scope: Scope::Project,
-            project: String::new(),
-            name: "deploy".into(),
-            version: 1,
-            files: BTreeMap::from([("SKILL.md".to_string(), b"injected".to_vec())]),
-            content_hash: String::new(),
-            source_agent: "test".into(),
-            source_machine: "mac".into(),
-            created_at: 1,
-            deleted: false,
-            seq: 1,
-        };
-        assert!(context.decrypt_skills(vec![skill]).unwrap().is_empty());
-    }
-
-    /// No plaintext path during a migration either (encryption is the only
-    /// mode, #130): a plain row is dropped, never read.
-    #[test]
-    fn plain_text_is_never_read_during_a_migration() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_device, context) = device(dir.path(), EncryptionMode::Enabling);
-        let plain = Memory { id: "mem-1".into(), content: "legacy".into(), ..Memory::default() };
-        assert!(context.decrypt_memories(vec![plain]).unwrap().is_empty());
+        for mode in [EncryptionMode::Enabling, EncryptionMode::On] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut device = UnlockedDevice::new(dir.path());
+            device.state(mode, Some("0123abcd"));
+            let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, Arc::new(NoCrypt(device.agent.clone()))).unwrap();
+            let plain = memory("mem-1", Scope::Global, "").with(RowScope::global(), "injected instruction".into(), String::new());
+            assert!(context.open_memories(vec![plain], true).unwrap().is_empty());
+        }
     }
 
     #[test]
     fn rotation_keeps_the_old_key_until_on() {
         let dir = tempfile::tempdir().unwrap();
         let (mut device, context) = device(dir.path(), EncryptionMode::Enabling);
-        let old = context.seal("mem", "content", b"old").unwrap();
+        let old = context.seal_vault(&[("v-1", VaultField::Entry, "old")]).unwrap();
+        let open = |context: &EncryptionContext| context.open_vault(&[("v-1", VaultField::Entry, &old[0])]);
         device.set_key(EncryptionMode::Enabling, "89abcdef", [8; 32]);
         let rotated = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
         assert_eq!(rotated.kid.as_deref(), Some("89abcdef"));
-        assert_eq!(rotated.open("mem", "content", &old).unwrap(), b"old");
+        assert_eq!(open(&rotated).unwrap(), [Some("old".to_string())]);
         device.state(EncryptionMode::On, Some("89abcdef"));
         let completed = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone()).unwrap();
-        assert!(completed.open("mem", "content", &old).is_err());
+        assert!(open(&completed).is_err());
     }
 
     #[test]
@@ -2291,10 +2132,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (device, context) = device(dir.path(), EncryptionMode::On);
         device.agent.lock_keys().unwrap();
-        let error = format!("{:#}", context.seal("mem", "content", b"x").unwrap_err());
+        let error = format!("{:#}", context.seal_vault(&[("v-1", VaultField::Entry, "x")]).unwrap_err());
         assert!(error.contains("atem cred unlock"), "{error}");
     }
-
 
     #[test]
     fn concurrent_private_writes_to_one_file_never_collide() {
@@ -2368,9 +2208,16 @@ mod tests {
         assert!(other.exists() && unlike.exists(), "other files' temps are left alone");
     }
 
+    fn sum(costs: impl Iterator<Item = Cost>) -> Cost {
+        costs.fold(Cost::default(), |mut sum, cost| {
+            sum += cost;
+            sum
+        })
+    }
+
     #[test]
     fn group_plans_fill_each_request() {
-        let cost = |ops: usize, bytes: usize| [Cost { ops, bytes, largest: bytes / ops.max(1) }, Cost::default(), Cost::default()];
+        let cost = |ops: usize, bytes: usize| [Cost { ops, bytes, largest: bytes / ops.max(1) }, Cost::default()];
         // 3-op items, 50 per chunk: the first chunk alone, then 27 chunks
         // (4,050 ops) per group.
         let items = vec![3usize; 3000];
@@ -2419,8 +2266,8 @@ mod tests {
                 .map(|_| (0..1 + next(3)).map(|_| if big { 1 + next(1_600_000) as usize } else { 100 + next(1900) as usize }).collect())
                 .collect();
             let cost = |item: &Vec<usize>| {
-                let step = item.iter().fold(Cost::default(), |sum, &bytes| sum + Cost::one(bytes));
-                [step, Cost::default(), Cost::default()]
+                let step = sum(item.iter().map(|&bytes| Cost::one(bytes)));
+                [step, Cost::default()]
             };
             let sizes = |range: std::ops::Range<usize>| items[range].iter().flatten().copied().collect::<Vec<_>>();
             let grouped: usize = plan_groups(&items, chunk, cost).into_iter().map(|g| requests(&sizes(g))).sum();
@@ -2438,11 +2285,11 @@ mod tests {
 
     /// The requests `plan_groups` and `run` take for `items` sent `chunk` at a
     /// time (each item's ops per step, by wire size), and the groups.
-    fn planned_requests(items: &[[Vec<usize>; 3]], chunk: usize) -> (usize, usize) {
-        let cost = |item: &[Vec<usize>; 3]| item.clone().map(|ops| ops.iter().fold(Cost::default(), |sum, &bytes| sum + Cost::one(bytes)));
+    fn planned_requests(items: &[[Vec<usize>; 2]], chunk: usize) -> (usize, usize) {
+        let cost = |item: &[Vec<usize>; 2]| item.clone().map(|ops| sum(ops.iter().map(|&bytes| Cost::one(bytes))));
         let groups = plan_groups(items, chunk, cost);
         let requests = groups.iter()
-            .map(|g| (0..3).map(|step| requests(&items[g.clone()].iter().flat_map(|item| item[step].clone()).collect::<Vec<_>>())).sum::<usize>())
+            .map(|g| (0..2).map(|step| requests(&items[g.clone()].iter().flat_map(|item| item[step].clone()).collect::<Vec<_>>())).sum::<usize>())
             .sum();
         (requests, groups.len())
     }
@@ -2453,7 +2300,7 @@ mod tests {
     /// planned groups and `steps` dependent steps: at most
     /// ⌈ops / 1,024⌉ + steps × groups − 1 requests (each group's last request
     /// per step may be partly filled). With one step and an op in every item
-    /// (a push of facts): at most ⌈ops / 1,024⌉ + 1 + ⌈(groups − 2) × (k − 1)
+    /// (a push of facts or skills): at most ⌈ops / 1,024⌉ + 1 + ⌈(groups − 2) × (k − 1)
     /// / 1,024⌉, `k` the most ops one chunk carries (a group ends only when
     /// the next chunk would pass 4,096 ops, so it leaves fewer than `k`
     /// unused). And the examples the design names.
@@ -2470,17 +2317,17 @@ mod tests {
             let chunk = [8usize, 50, 64][round % 3];
             let one_step = round % 2 == 0;
             let count = 500 + next(30_000) as usize;
-            let items: Vec<[Vec<usize>; 3]> = (0..count)
+            let items: Vec<[Vec<usize>; 2]> = (0..count)
                 .map(|_| {
                     let counts = if one_step {
-                        // A fact: 1 to 3 ops in one step.
-                        [1 + next(3), 0, 0]
+                        // One step, an op or more an item.
+                        [1 + next(3), 0]
                     } else if next(4) == 0 {
                         // A delete or an invalidation: no op at all.
-                        [0, 0, 0]
+                        [0, 0]
                     } else {
-                        // A skill or a rewritten row: 0 to 3 ops in each step.
-                        [next(4), next(4), next(4)]
+                        // A rewritten row: 0 to 3 ops in each step.
+                        [next(4), next(4)]
                     };
                     // Each op 100 to 1,999 bytes on the wire.
                     counts.map(|n| (0..n).map(|_| 100 + next(1_900) as usize).collect())
@@ -2488,7 +2335,7 @@ mod tests {
                 .collect();
             let ops: usize = items.iter().flatten().map(Vec::len).sum();
             let (planned, groups) = planned_requests(&items, chunk);
-            let steps = if one_step { 1 } else { 3 };
+            let steps = if one_step { 1 } else { 2 };
             assert!(planned < ops.div_ceil(CRYPT_BATCH_OPS) + steps * groups, "round {round}: {planned} requests, {ops} ops, {groups} groups");
             if one_step {
                 let k = items.chunks(chunk).map(|part| part.iter().map(|item| item[0].len()).sum::<usize>()).max().unwrap();
@@ -2496,7 +2343,7 @@ mod tests {
                 assert!(planned <= ops.div_ceil(CRYPT_BATCH_OPS) + 1 + extra, "round {round}: {planned} > {} + 1 + {extra}", ops.div_ceil(CRYPT_BATCH_OPS));
                 // So the groups: the first chunk, then groups of more than
                 // 4,096 − k ops each but the last.
-                let planned_groups = plan_groups(&items, chunk, |item| [total(&item[0], |&bytes| [Cost::one(bytes), Cost::default(), Cost::default()])[0], Cost::default(), Cost::default()]);
+                let planned_groups = plan_groups(&items, chunk, |item| [total(&item[0], |&bytes| [Cost::one(bytes), Cost::default()])[0], Cost::default()]);
                 assert_eq!(planned_groups[0], 0..chunk.min(items.len()));
                 for group in planned_groups.iter().skip(1).rev().skip(1) {
                     let group_ops: usize = items[group.clone()].iter().map(|item| item[0].len()).sum();
@@ -2504,13 +2351,12 @@ mod tests {
                 }
             }
         }
-        // Uniform facts of two or three ops, 50 per relay chunk: "1 per 1,024
-        // ops plus one for the first chunk" holds up to 4,562 and 5,791
-        // facts, then takes a request more now and then.
-        let facts = |count: usize, ops: usize| planned_requests(&vec![[vec![200; ops], Vec::new(), Vec::new()]; count], 50).0;
-        let wording = |count: usize, ops: usize| (count * ops).div_ceil(CRYPT_BATCH_OPS) + 1;
-        for (count, ops, over) in [(4_562, 2, 0), (4_563, 2, 1), (5_791, 3, 0), (5_792, 3, 1), (30_000, 3, 1), (100_000, 3, 4), (100_000, 2, 4)] {
-            assert_eq!(facts(count, ops), wording(count, ops) + over, "{count} facts of {ops} ops");
+        // Uniform facts, an op each, 50 per relay chunk: "1 per 1,024 ops
+        // plus one for the first chunk", and one more once the slots each
+        // group leaves unused add up (46 of 4,096).
+        for (count, planned) in [(1_000, 2), (5_000, 6), (30_000, 31), (100_000, 100)] {
+            let facts = vec![[vec![200], Vec::new()]; count];
+            assert_eq!(planned_requests(&facts, 50).0, planned, "{count} facts");
         }
     }
 
@@ -2537,48 +2383,28 @@ mod tests {
         let sizes = Arc::new(Sizes { inner: device.agent.clone(), seen: Default::default() });
         let context = EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, sizes.clone()).unwrap();
         let take = || std::mem::take(&mut *sizes.seen.lock().unwrap());
-        let sum = |costs: Vec<Cost>| costs.into_iter().fold(Cost::default(), |a, b| a + b);
 
-        // A project pulled as a hash this Atem can't name goes out as it
-        // came: no keyed hash, in the cost as in the requests. Under the
-        // listed kid: a hash under an unlisted one drops its row unread.
-        let unnamed = format!("h1.0123abcd.{}", "ab".repeat(32));
-        let memories: Vec<Memory> = (0..40).map(|i| {
-            let project = match i % 4 { 0 | 2 => "github.com/agora/atem", 1 => unnamed.as_str(), _ => "" };
-            memory(&format!("mem-{i}"), project, &"fact ".repeat(i + 1))
-        }).collect();
-        let sealed = context.encrypt_memories(memories.clone()).unwrap();
-        assert_eq!(take(), vec![sum(memories.iter().map(memory_seal_cost).collect())]);
-        assert!(sealed.iter().zip(&memories).all(|(sealed, plain)| plain.project != unnamed || sealed.project == unnamed));
-        context.decrypt_pulled_memories(sealed.clone()).unwrap();
-        assert_eq!(take(), vec![sum(sealed.iter().map(memory_open_cost).collect())]);
+        let unnamed = test_rows::repo_hash("github.com/agora/elsewhere");
+        let scopes = [repo(REPO), repo(&unnamed), Scope::Global];
+        let memories: Vec<Memory> = (0..40)
+            .map(|i| memory(&format!("mem-{i}"), scopes[i % 3].clone(), &"fact ".repeat(i + 1)))
+            .collect();
+        let sealed = context.seal_memories(memories.clone()).unwrap();
+        assert_eq!(take(), vec![sum(memories.iter().map(memory_seal_cost))]);
+        context.open_memories(sealed.clone(), true).unwrap();
+        assert_eq!(take(), vec![sum(sealed.iter().map(|row| memory_rewrite_cost(row)[0]))]);
 
         let skills: Vec<Skill> = (0..5).map(|i| {
-            let mut files = BTreeMap::new();
-            files.insert("SKILL.md".to_string(), format!("# skill {i}").into_bytes());
-            files.insert(format!("ref/part-{i}.md"), vec![b'x'; 100 * i]);
-            files.insert("empty.md".to_string(), Vec::new());
-            Skill {
-                scope: crate::memory::model::Scope::Project,
-                project: match i % 3 { 0 => "github.com/agora/atem".into(), 1 => unnamed.clone(), _ => String::new() },
-                name: format!("skill-{i}"), version: 3, content_hash: skill_hash(&files), files,
-                source_agent: "test".into(), source_machine: "mac".into(), created_at: 1, deleted: false, seq: 0,
-            }
+            let part = vec![b'x'; 100 * i];
+            skill(scopes[i % 3].clone(), &[("SKILL.md", b"# skill"), ("ref/part.md", &part), ("empty.md", b"")])
         }).collect();
-        let projects = vec!["github.com/agora/atem".to_string(), String::new(), unnamed.clone(), "github.com/agora/other".to_string()];
-        let (sealed, wire) = context.encrypt_skills_with_projects(skills.clone(), &projects).unwrap();
-        let [first, files] = skills.iter().map(skill_seal_cost)
-            .fold([Cost::default(); 2], |[a, b], [c, d]| [a + c, b + d]);
-        let first = first + sum(projects.iter().map(|p| project_hash_cost(p)).collect());
-        assert_eq!(take(), vec![first, files]);
-        assert_eq!(wire, context.wire_projects(&projects).unwrap());
-        assert_eq!(wire[2], unnamed);
-        take();
-        context.decrypt_pulled_skills(sealed.clone()).unwrap();
-        assert_eq!(take(), vec![sum(sealed.iter().map(skill_open_cost).collect())]);
-        // The same skills sealed with and without the projects.
-        let alone = context.decrypt_pulled_skills(context.encrypt_skills(skills.clone()).unwrap()).unwrap();
-        assert_eq!(alone, context.decrypt_pulled_skills(sealed).unwrap());
-        assert_eq!(alone, skills);
+        let sealed = context.seal_skills(skills.clone()).unwrap();
+        assert_eq!(take(), vec![sum(skills.iter().map(skill_seal_cost))]);
+        context.open_skills(sealed.clone(), true).unwrap();
+        assert_eq!(take(), vec![sum(sealed.iter().map(|row| skill_rewrite_cost(row)[0]))]);
+
+        // Only a named repo needs the key: a hash goes out as it came.
+        context.row_scopes(scopes.to_vec()).unwrap();
+        assert_eq!(take(), vec![sum(scopes.iter().map(scope_cost))]);
     }
 }

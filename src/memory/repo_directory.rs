@@ -2,7 +2,7 @@
 //! repo names"; e2e-encryption.md): the repo keys the account's hosts use, so
 //! that a host that never used a repo can still name its `h1.` hash, and one
 //! host can finish a key's migration (`remaining` 0) for the whole account.
-//! Only hosts write it.
+//! A manager's app adds a repo it saves the first row for, too.
 //!
 //! **The store** (everything about it is in this module, so a dedicated
 //! Station store could replace it): a reserved vault per account, in the
@@ -10,7 +10,7 @@
 //! to [`NAME`]. Each entry is one repo key (`repo_names.json`'s, never a
 //! label), sealed as the shared core seals a directory entry
 //! (`atem_client::rows::directory`). Only the names are hidden: the relay
-//! sees which vault the hosts read, how many entries it has and how long each
+//! sees which vault that is, how many entries it has and how long each
 //! is. The Station doesn't stop two hosts from making one at
 //! once (or a data-account merge from bringing two together): a reader takes
 //! the names of every such vault, a writer appends to the oldest (the first

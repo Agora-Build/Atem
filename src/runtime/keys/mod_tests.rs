@@ -259,13 +259,13 @@ fn each_memory_key_line() {
     assert_eq!(
         status_line(&left, Some(1), None, 3),
         format!(
-            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left)"
+            "{KID} (migrated but for 3 rows under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left)"
         )
     );
     assert_eq!(
         status_line(&left, None, None, 1),
         format!(
-            "{KID} (migrated but for 1 row under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
+            "{KID} (migrated but for 1 row under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left: {NO_RUNTIME})"
         )
     );
     // A later pass that failed says so too (what to do may be in it).
@@ -281,7 +281,7 @@ fn each_memory_key_line() {
             3
         ),
         format!(
-            "{KID} (migrated but for 3 rows under projects this host has never used; a host that used them, or the project-name directory, finishes them; a manager's on waits until none are left; the last pass failed 2 min ago: remove that version; tried again in 8 min)"
+            "{KID} (migrated but for 3 rows under repos this host has never used; a host that used them, or the directory of repo names, finishes them; a manager's on waits until none are left; the last pass failed 2 min ago: remove that version; tried again in 8 min)"
         )
     );
     assert_eq!(

@@ -18,7 +18,8 @@ use crate::profile::Sources;
 use crate::runtime::session_project::Projects;
 
 /// `--scope project` on a host in no project.
-pub const NO_PROJECT: &str = "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
+pub const NO_PROJECT: &str =
+    "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
 
 /// `--scope repo` in a folder with no Git remote.
 pub const NO_REMOTE: &str = "This folder has no Git remote, so it has no repo scope. Use another --scope, or name a repo with --repo <remote>.";
@@ -73,7 +74,11 @@ impl Here {
 
     /// In this process's folder.
     pub fn current(allow_tracked: bool) -> Result<Here> {
-        Here::at(&Sources::current()?, &std::env::current_dir()?, allow_tracked)
+        Here::at(
+            &Sources::current()?,
+            &std::env::current_dir()?,
+            allow_tracked,
+        )
     }
 
     fn projects(&self) -> Projects<'_> {
@@ -96,7 +101,9 @@ impl Here {
     fn applied(&self, profile: &Path) -> Vec<Scope> {
         let key = self.repo_key();
         let in_folders = |root: &Path| {
-            let folders = crate::runtime::host_work::Config::load(profile).config.roots();
+            let folders = crate::runtime::host_work::Config::load(profile)
+                .config
+                .roots();
             crate::runtime::workspace_launch::locate_local(&folders, root).is_some()
         };
         let mut applied = Vec::new();
@@ -155,8 +162,12 @@ impl Here {
             Some("project") => match self.project().await? {
                 Some(id) => Ok(Scope::Project(id)),
                 None => {
-                    let addresses: Vec<&str> = self.ctx.projects.values().map(String::as_str).collect();
-                    bail!("No single project matches here. Pick one with --project: {}.", addresses.join(", "))
+                    let addresses: Vec<&str> =
+                        self.ctx.projects.values().map(String::as_str).collect();
+                    bail!(
+                        "No single project matches here. Pick one with --project: {}.",
+                        addresses.join(", ")
+                    )
                 }
             },
             Some(other) => bail!("no scope {other:?}"),

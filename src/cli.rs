@@ -2436,13 +2436,18 @@ mod tests {
 
     #[test]
     fn cli_vault_new_parses() {
-        let cli = Cli::try_parse_from(["atem", "vault", "new", "--summary", "ctx"]).unwrap();
-        match cli.command {
-            Some(Commands::Vault { command: VaultCommands::New { summary } }) => {
-                assert_eq!(summary, "ctx");
+        let new = |args: &[&str]| {
+            let args = ["atem", "vault", "new", "--summary", "ctx"].iter().chain(args);
+            match Cli::try_parse_from(args).unwrap().command {
+                Some(Commands::Vault { command: VaultCommands::New { summary, scope } }) => {
+                    assert_eq!(summary, "ctx");
+                    scope
+                }
+                _ => panic!("expected vault new"),
             }
-            _ => panic!("expected vault new"),
-        }
+        };
+        assert!(new(&[]).is_none());
+        assert_eq!(new(&["--project", "atem-dev"]).project.as_deref(), Some("atem-dev"));
     }
 
     #[test]
@@ -2465,16 +2470,16 @@ mod tests {
             Some(Commands::Vault { command }) => command,
             _ => panic!("expected a vault command"),
         };
-        assert!(gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "atem.projects"])));
+        assert!(gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "atem.repos"])));
         assert!(gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--summary", "atem.projects",
+            "atem", "vault", "write", "v-1", "--summary", "atem.repos",
         ])));
         assert!(gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--text", "x", "--summary", "atem.projects",
+            "atem", "vault", "write", "v-1", "--text", "x", "--summary", "atem.repos",
         ])));
         assert!(!gives_reserved_summary(&parse(&["atem", "vault", "new", "--summary", "notes"])));
         assert!(!gives_reserved_summary(&parse(&[
-            "atem", "vault", "write", "v-1", "--text", "atem.projects",
+            "atem", "vault", "write", "v-1", "--text", "atem.repos",
         ])));
     }
 

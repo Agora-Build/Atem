@@ -1,12 +1,14 @@
 # Atem Memory — shared memory and skills for AI coding agents
 
-Status: built. MVP: Atem #23, #24; relay Astation #19. Phase 1.1 (**Fact
-validity**, **Search**, **Skill history and restore**): relay side (migrations
-0004/0005) merged and deployed (Astation PR #22); atem side merged in #26
-(2026-09-30). **Not implemented:** Phases 2–4 ("Phasing") and the two
+Status: built. **Not implemented:** Phases 2–4 ("Phasing") and the two
 "Future" sections.
 Spans two repos: **Atem** (CLI, local store, adapters, sync client) and
-**Astation** (relay-server `/api/memory`, `/api/skills` + Postgres).
+**Astation** (relay-server `/api/memory`, `/api/skills`).
+
+The scope of a fact and a skill, its fields on the wire, which hosts are sent
+it, where a host applies it and the flags that give it are the contract
+[memory-and-vault-scopes.md](memory-and-vault-scopes.md). This design covers
+the rest.
 
 ## Goal
 
@@ -41,9 +43,8 @@ machine yet.
 - **Credential values.** Memory and skills never carry API keys, tokens, or
   passwords. They may **name** a credential (see "Credential references").
   Credential management is a separate feature, `atem cred`
-  ([e2e-encryption.md](e2e-encryption.md), "Credentials"), not the vault;
-  reading a value with it is not implemented yet. Atem blocks anything that looks like a secret value before it's
-  stored (see "Security").
+  ([credentials.md](credentials.md)), not the vault. Atem blocks anything
+  that looks like a secret value before it's stored (see "Security").
 - `atemd` daemon, agent hooks, and an `atem mcp` server: Phase 2.
 - Distilling session transcripts with an LLM, and merging or synthesizing
   memories: Phase 3. The MVP only dedupes.
@@ -51,170 +52,87 @@ machine yet.
   added and the old one is marked invalid (see "Fact validity").
 - Syncing settings, MCP config, or hooks: Phase 4.
 
-## Relationship to vault
+## Repo names
 
-This work does not modify `atem vault`. Memory reuses the vault's code and
-patterns: the pure request-builder client module, the relay handler shape,
-Postgres migrations, and the `seq` sync cursor.
+A `repo` scope is on the wire as the keyed hash of the repo key
+(`h1.<kid>.<hex>`). Each host keeps the hash → key names it computed itself
+in `cred/repo_names.json`, and learns others from the account's directory of
+repo names ([e2e-encryption.md](e2e-encryption.md), "The directory of repo
+names").
 
-Credentials are managed by their own feature, `atem cred`, with its own
-design ([e2e-encryption.md](e2e-encryption.md), "Credentials"); the vault
-gets no credential commands. Memory and the credential feature stay separate,
-and they're connected only by **reference**:
+A repo key is lowercase ([projects.md](projects.md), section 5). What atem
+**shows** keeps the spelling of the remote it runs in: `repo Atem`. Another
+repo shows its key's last segment.
 
-- Memory and skills can say which credential to use, and the agent
-  fetches the value when it needs it.
-- **Not implemented:** `atem cred get`, the command that fetches it.
-- When Phase 4 syncs settings or MCP definitions, it syncs them **without**
-  credential values. Those fields become references that the credential
-  feature resolves.
+### Repos not known here yet
 
-## Scopes
-
-| Scope | Meaning | Example | Injected into |
-|---|---|---|---|
-| `global` | Useful everywhere | "Run tests before committing" | Global agent files, every machine |
-| `project` | One project | "DialF uses TCP 8765" | That project's files, every machine |
-| `machine` | One machine | "nixps runs NixOS + Niri" | Global agent files, **that machine only** |
-
-`machine` is keyed by `atem_id` and keeps machine-specific facts from leaking
-into other machines' context. Skills use `global` and `project` only.
-
-### Project identity
-
-The project key is the **normalized git `origin` URL**, so two repos that
-share a folder name don't collide:
-
-- `git@github.com:Agora-Build/Atem.git` and
-  `https://github.com/Agora-Build/Atem` both become
-  `github.com/agora-build/atem`.
-- Normalization strips the scheme, any `user@`, and `.git`, turns `:` into
-  `/`, and lowercases the whole string.
-
-If there's no remote, the key is `local:<git top-level dir name>`. If there's
-no git, it's `local:<cwd name>`. `--project <key>` overrides.
-
-The key is lowercased only for **matching**, so clones whose remotes differ
-in case (`agora-build/atem` vs `Agora-Build/Atem`) still share one project.
-What atem **shows** keeps the remote's own spelling:
-the short name
-`project:Atem` in `memory list`, `search`, history and `skill list`. A project
-other than the one you're in has no remote to read, so it shows its stored
-(lowercase) key's last segment.
-
-### Projects not known here yet
-
-With end-to-end encryption on, the relay only sees a project's keyed hash
-(`h1.<kid>.<hex>`; see designs/e2e-encryption.md "What gets encrypted"), and
-each atem keeps the hash → key names it computed itself in
-`cred/project_names.json`. A machine that never used a project has no name
-for its hash, so a pulled fact or skill of that project is **unresolved**:
+A host that never used a repo has no name for its hash, so a pulled fact or
+skill of that repo is **unnamed**:
 
 - The pull keeps it as it is, under the hash, and moves the cursor on. One
-  fact from a repo this machine never opened never stops Memory or skill
-  sync, and skills are still pulled after memories.
-- It is never applied: no managed block and no skill directory, whatever its
-  scope. (A project key never has the hash's shape: it is `<host>/<path>`,
-  and `/` is neither hex nor a kid character, or `local:<folder>`.)
-- `memory list --all`, `memory search` and `skill list` show it as
-  `project:(not known here yet)`, also inside that project's checkout until
-  a sync runs there; `atem status` counts these under "not known".
-- Once this machine has the name, the next `atem sync` resolves it: the row
-  moves to the project key and is applied like any other. When a hash under
-  the current key has no name, the sync first hashes under that key, and
-  records, the checkout it runs in and every project key this machine knows
-  only under an earlier key (after a rotation), so running `atem sync` (or
-  any command that syncs) in that checkout is enough; a push or skill
-  history there records it too. A sync that pulled such a row also reads
-  the account's project-name directory, the project keys every host
-  publishes there (at its migration passes, and at a sync that has names
-  not yet published), sealed in a reserved vault (`atem.projects`;
-  [e2e-encryption.md](e2e-encryption.md), "The project-name directory"),
-  and names the row from it with no sync in that checkout. A sync with no
-  such row and nothing to publish makes no directory request. A skill already stored under the key stays
-  unless the resolved one is later: a higher version, or the same version
-  with a higher seq (a purge rewrites its version in place, so a purge
-  pulled under the name wins over the older copy).
-- A hash this machine can never name is dropped for skills: another key's
-  (after a rotation), or any while encryption is off or being turned off
-  (`disabling`). The migration that
-  rotated or turned off encryption delivered every live row again, with a
-  fresh seq, under the current key or in plain text. Facts are kept: that
-  migration rewrites each one by id.
-- Pushing it back never changes the project: a replacement inherits the
-  hash. At push time a hash this machine has named since goes out under its
-  name (hashed under the current key, or plain while encryption is off);
-  one it still can't name goes out exactly as it came, never hashed again,
-  so devices that know the project read it under its name. One narrow case:
-  an old-key hash pushed after a rotation's migration snapshot is never
-  rewritten, so a later migration stops unless the device running it still
-  knows that project's name.
+  fact from a repo this machine never opened never stops the sync.
+- It is never applied. `memory list --all`, `memory search` and `skill list`
+  show it as `repo (not known here yet)`, and `atem status` counts these.
+- Once this machine has the name, the next sync resolves it: the row moves to
+  the repo key and is applied like any other. When a hash under the current
+  key has no name, the sync first hashes, and records, the checkout it runs
+  in and every repo this machine knows only under an earlier key (after a
+  rotation). So `atem sync` in that checkout is enough. A sync that pulled
+  such a row also reads the directory, which names it with no sync there. A
+  sync with no such row and nothing to publish makes no directory request.
+- A skill already stored under the repo key stays unless the resolved one is
+  later: a higher version, or the same version with a higher seq (a purge
+  rewrites its version in place, so a purge wins over the older copy).
+- A hash under a key the account retired is dropped for skills: the rotation's
+  migration delivered every live row again, with a fresh seq, under the
+  current key. Facts are kept: that migration rewrites each one by id.
+- Pushing it back never changes the repo: a replacement inherits the hash. A
+  hash this machine has named since goes out under its name, hashed under the
+  current key. One it still can't name goes out exactly as it came, so hosts
+  that know the repo read it under its name.
 
-Only a well-formed hash is kept this way. Anything else still fails the page
-as before: a project that isn't `h1.` while encryption is on, or a malformed
-`h1.` value. A skill version whose files don't open is held (next section);
-a fact that doesn't open still fails its page. A migration (a key rotation)
-migrates the rows whose project it can name and leaves the others as they
-are, counting them in its report's `remaining`; a host that can name them,
-or one that learns the names, finishes them
-([e2e-encryption.md](e2e-encryption.md), "Rows under projects the host
-can't name").
+A row whose scope fields don't fit the contract's table fails its page. A
+migration (a key rotation) rewrites the rows whose repo it can name and leaves
+the others as they are, counting them in its report's `remaining`
+([e2e-encryption.md](e2e-encryption.md), "Rows under repos the host can't
+name").
 
 ### Skill versions that don't open here (held)
 
-A sealed skill file is bound to `scope:name:version` (designs/e2e-encryption.md
-"What gets encrypted"), so a row stored under a version its files weren't
-sealed under can't be opened by any device. Since the Station keeps each
-push's version ("Relay API" below), that happens only with rows a Station
-renumbered before its compare-and-set, or a corrupted row. Owner decision on
-[Atem #130](https://github.com/Agora-Build/Atem/issues/130): hold it and
-keep pulling.
+A sealed skill file is bound to `<scope>:<name>:<version>`, so a row whose
+files weren't sealed for its version can't be opened by any device. It is
+held, and the pull goes on (owner decision on
+[Atem #130](https://github.com/Agora-Build/Atem/issues/130)).
 
-- **Which rows.** A pulled skill row is held when its files fail to
-  authenticate, or are malformed inside a well-formed row. It is never
-  applied, installed or injected.
-  - A row that breaks the skill file transport's rules (encoding, envelope
-    shape) still refuses the page.
-  - The pull still stops, as before, on a locked cred agent, a missing key,
-    or a plain project or plain file path while encryption is on.
-  - A plain file value under a sealed path reaches the cred agent, fails
-    there as a malformed field, and the row is held.
-  - It also stops on a row under a key id this device doesn't hold: a
-    device that hasn't received a key rotation. The note says to run
-    `atem cred unlock` to receive the key. The row stays to be pulled again,
-    rather than being skipped.
-  - The cred agent gives no error kind, only text. The content failures are
-    matched against the constants the agent itself uses
-    (`account_keys::FIELD_CONTENT_FAILURES`). Anything else stops the pull:
-    it fails closed.
-  - A fact that doesn't open keeps today's behaviour: it fails its page.
-- **The pull goes on.** The held row commits with its page (`held_skills`
-  in `knowledge.db`: scope, project, name, version, seq and the reason; no
-  files and no plain text), and the cursor moves past it.
-  - A page opens in one `Crypt` request as before. Only when that request
-    fails because of a row's content is the page bisected, each half opened
-    again, to find the rows to hold. One such row among n costs about
-    2·log₂(n) requests more (about 16 for a page of 200), and only after a
-    failure.
-  - `project_names.json` is read once for the whole pull.
-  - A held version that a version this machine already read replaces isn't
-    recorded at all.
-- **Reported.** The sync prints one note per newly held version ("… can't
-  open on this machine and are held: deploy v2 (encrypted field
-  authentication failed) …"), once. `atem status` has an
-  `unreadable:` line with the count and the versions while any is held.
+- **Which rows.** A pulled skill row whose files fail to authenticate, or are
+  malformed inside a well-formed row. It is never applied or installed. The
+  cred agent answers such a row by itself, with why, and opens the rest of the
+  request.
+  - A row that breaks the wire's rules (its files' encoding, an unsealed file,
+    its scope fields) still refuses the page.
+  - The pull still stops on a locked cred agent, a missing key, or a row under
+    a key id this device doesn't hold yet. The note says to run `atem cred
+    unlock` to receive the key. The row is pulled again rather than skipped.
+  - A fact that doesn't open fails its page.
+- **The pull goes on.** The held row commits with its page (`held_skills` in
+  `knowledge.db`: scope, name, version, seq and the reason; no files), and the
+  cursor moves past it. A held version that a version this machine already
+  read replaces isn't recorded.
+- **Reported.** The sync prints one note per newly held version, once. `atem
+  status` has an `unreadable:` line with the count and the versions while any
+  is held.
 - **Cleared.** The hold goes when a readable version of that skill at or
   above it is applied: a later version, a tombstone, or that version purged.
-  A held row's project moves with its skills when its hash is named, and goes
-  with them when the hash can never be named.
+  A held row's repo is named with its skills, and it goes with them when its
+  hash can never be named.
 
 ## Identity & auth
 
 **Astation is the control plane.** Atem Memory works only on machines paired
 with, and approved by, your Astation.
 
-- The account is the paired Astation. Every machine paired with the same
-  Astation shares memory and skills.
+- The account is the paired Astation. Which of the account's machines share a
+  fact or a skill is its scope.
 - Pair once per machine with `atem pair`. An unpaired machine can't read,
   write, or sync.
 - Pairing bindings are durable and survive relay restarts — they're stored
@@ -228,9 +146,10 @@ with, and approved by, your Astation.
   control but can't grant memory or vault access.
 - **Not implemented:** login-based accounts, a possible follow-up (see
   [agora-account-grouping.md](agora-account-grouping.md)).
-- atem sends `Authorization: session <session_id>` (the pairing session for
-  the paired Astation, from the pairing record `pairing/pairing.enc`) plus
-  `?id=<instance_id>`. Wire JSON is otherwise unchanged.
+- Every call carries `Authorization: session <session_id>` (the pairing
+  session, from the pairing record `pairing/pairing.enc`) and `?id=`
+  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Who calls"). An
+  unverified device has no such id and makes no call.
 
 ## Capture: how agents learn from each other
 
@@ -255,8 +174,11 @@ MVP.
 - **What a file contains:** frontmatter with `name` and `description`, plus a
   type under `metadata.type` or a top-level `type`. The memory's `content` is
   the file body.
-- **Scope:** type `user` or `feedback` becomes `global`; `project` or
-  `reference` becomes `project` for the current repo.
+- **Scope:** type `project` or `reference` gets the `repo` scope, and `user`
+  or `feedback` the default scope: the project, else the host. While the scope
+  can't be told (a folder with no Git remote has no `repo`; a session no
+  runtime can place has no default), the file isn't harvested, and a note says
+  so.
 - **Edits and deletes:** a local `harvest_map` maps
   `origin = <atem_id>:<file path>` to a memory id, a content hash, and a
   status (`synced`, `held_back`, or `excluded`). If the file's content
@@ -276,78 +198,43 @@ MVP.
   for now stays queued (see "Sync algorithm"). A purged memory's file is recorded as
   `excluded`, so it isn't harvested again. Either status is cleared, and
   the file checked again, only when its content changes.
-- **No echo:** when atem applies memory to Claude on a machine, it skips
-  project-scope memories that Claude on that same machine produced. Those
-  are already in Claude's native memory for that project, so Claude doesn't
-  see them twice; global and machine memories it produced are still written
-  to `~/.claude/CLAUDE.md`, because the native memory is per project.
+- **No echo:** when atem applies memory to Claude on a machine, it skips the
+  `repo` facts that Claude on that same machine produced. Those are already in
+  Claude's native memory of that checkout, so Claude doesn't see them twice.
+  The facts it produced in another scope are still written, because the native
+  memory isn't loaded in other checkouts.
 - **On by default,** with a config switch `[memory] harvest_claude = false`
   to turn it off and a `--no-harvest` flag. Every sync prints what it
   harvested.
 
 ## Data model
 
-### Server (Postgres, relay-server)
+### On the relay
 
-Every insert or tombstone takes a fresh value from a global sequence, and
-that value is the sync cursor. This matches the deployed migration
-`relay-server/migrations/0002_knowledge.sql`, as changed by `0004_memory_validity.sql` and `0005_skill_purged.sql`. Times are unix seconds.
+The Station keeps two kinds of rows. Every insert, change or tombstone takes a
+fresh value from one global sequence, `seq`, and that value is the pull cursor.
+Times are unix seconds.
 
-```sql
-CREATE SEQUENCE knowledge_seq;
+A **fact** carries the scope fields and:
 
-CREATE TABLE memories (
-    id             TEXT PRIMARY KEY,         -- mem_<uuid v4, no dashes>, generated by the client
-    account_id     TEXT NOT NULL,
-    scope          TEXT NOT NULL,            -- global | project | machine
-    project        TEXT NOT NULL DEFAULT '', -- '' unless scope = project
-    machine        TEXT NOT NULL DEFAULT '', -- '' unless scope = machine (atem_id)
-    content        TEXT NOT NULL,
-    content_hash   TEXT NOT NULL,            -- h1. keyed hash of the exact content
-    confidence     TEXT NOT NULL DEFAULT 'medium',  -- high | medium | low
-    source_agent   TEXT NOT NULL,            -- claude | codex | cli
-    source_machine TEXT NOT NULL,            -- atem_id
-    created_at     BIGINT NOT NULL,
-    seq            BIGINT NOT NULL DEFAULT nextval('knowledge_seq'),
-    -- added by 0004 (see "Fact validity"); the `deleted` boolean was dropped:
-    deleted_at     BIGINT,                   -- tombstone time; NULL = not deleted
-    valid_at       BIGINT,                   -- when the fact became true; NULL = created_at
-    invalid_at     BIGINT,                   -- when it stopped being true; NULL = still valid
-    superseded_by  TEXT                      -- id of the memory that replaced it
-);
-CREATE INDEX memories_account_seq ON memories (account_id, seq);
-CREATE UNIQUE INDEX memories_dedup ON memories
-    (account_id, scope, project, machine, content_hash)
-    WHERE deleted_at IS NULL AND invalid_at IS NULL;
+| Field | Value |
+|---|---|
+| `id` | `mem_<uuid v4, no dashes>`, generated by the client |
+| `content`, `content_hash` | Sealed, and the keyed hash of the exact text |
+| `confidence` | `high`, `medium` or `low` |
+| `source_agent`, `source_machine` | `claude`, `codex`, `cli` or `astation`, and who saved it |
+| `created_at`, `seq` | |
+| `deleted_at` | When it was deleted, or none |
+| `valid_at`, `invalid_at`, `superseded_by` | See "Fact validity" |
 
-CREATE TABLE skill_versions (
-    account_id     TEXT NOT NULL,
-    scope          TEXT NOT NULL,            -- global | project
-    project        TEXT NOT NULL DEFAULT '',
-    name           TEXT NOT NULL,            -- directory name
-    version        BIGINT NOT NULL,          -- 1, 2, 3 …; the latest live version wins
-    files          JSONB NOT NULL,           -- {"SKILL.md": "<b64>", "scripts/x.sh": "<b64>"}
-    content_hash   TEXT NOT NULL,            -- over sorted (path, bytes)
-    source_agent   TEXT NOT NULL,
-    source_machine TEXT NOT NULL,
-    created_at     BIGINT NOT NULL,
-    deleted        BOOLEAN NOT NULL DEFAULT false,  -- a tombstone is a version too
-    seq            BIGINT NOT NULL DEFAULT nextval('knowledge_seq'),
-    purged         BOOLEAN NOT NULL DEFAULT false,  -- added by 0005: files erased by purge
-    PRIMARY KEY (account_id, scope, project, name, version)
-);
-CREATE INDEX skill_versions_account_seq ON skill_versions (account_id, seq);
-```
+A **skill version** carries the scope fields and `name`, `version` (1, 2, 3 …),
+`files`, `files_encoding`, `content_hash`, `source_agent`, `source_machine`,
+`created_at`, `deleted` (a tombstone is a version too) and `seq`.
 
-- `project` and `machine` store `''` instead of NULL so the dedup index
-  compares them normally.
-- **Deleting a memory clears its text.** The tombstone sets `deleted_at = <now>`,
-  blanks `content` and `content_hash`, and takes a new `seq`, so the text
-  doesn't stay on the server. Deleted memories keep no history; invalidated
-  ones do (see "Fact validity").
-- **Memory `content_hash`:** on the wire, the keyed hash of the fact's exact
-  text ([memory-and-vault-scopes.md](memory-and-vault-scopes.md)).
-- **Skills** are edited, unlike memories. Each push adds a version, and older
+- **Deleting a fact clears its text.** The tombstone keeps the row's id and
+  time, and blanks `content` and `content_hash`. Deleted facts keep no
+  history; invalidated ones do (see "Fact validity").
+- **Skills** are edited, unlike facts. Each push adds a version, and older
   versions are kept so nothing is lost, unless they're purged (see "Removing
   a credential that slipped through"). If two machines push the same skill
   concurrently, both versions are kept and the later writer's is the latest
@@ -355,9 +242,7 @@ CREATE INDEX skill_versions_account_seq ON skill_versions (account_id, seq);
   to 1 MB total.
 - **Skills are text-only.** Every file must be UTF-8 text; no binary file
   ever reaches the relay, because the secret check can't scan binary and
-  refuses it (see "Security"). The server stores each file's bytes as
-  base64. On the wire (the skill file transport, below) a sealed file is
-  its `e1.` text and a plain one base64.
+  refuses it (see "Security").
 
 ### Local (SQLite, each machine)
 
@@ -365,10 +250,10 @@ CREATE INDEX skill_versions_account_seq ON skill_versions (account_id, seq);
 file mode 0600. The file is created with mode 0600 before it's opened, so
 there's no window where it's readable by others:
 
-- `memories` and `skills`: mirrors of the server rows (latest skill version
-  only). `memories` has the same `deleted_at` and validity columns, plus the
-  `memories_fts` search index (see "Search"). Opening an older
-  `knowledge.db` migrates it in place (`deleted` → `deleted_at`).
+- `memories` and `skills`: the opened rows this host was sent (latest skill
+  version only), each scope as its name and id (`scope`, `scope_id`), plus the
+  `memories_fts` search index (see "Search"). A row in another host's scope,
+  or of a project this host isn't in, is never stored.
 - `replacements`: a local-only record of which memory this machine wrote
   to replace which (see "Two replacements of the same fact").
 - `pending_ops`: an outbound queue of `add`/`delete`/`invalidate` memory and
@@ -385,42 +270,23 @@ there's no window where it's readable by others:
 |---|---|
 | `POST /api/memory/batch` | Push memory ops (`add`, `delete`, `invalidate`). Returns per-op results. |
 | `GET /api/memory?since=<seq>&limit=<n>` | Pull memory rows (tombstones and invalidations included, with the validity fields) with `seq > since`. |
-| `POST /api/skills/batch` | Push skill ops (`push`, `delete`, `purge`; `rewrite` during an encryption migration). |
+| `POST /api/skills/batch` | Push skill ops (`push`, `delete`, `purge`; `rewrite` during a key rotation's migration). |
 | `GET /api/skills?since=<seq>&limit=<n>` | Pull skill versions with `seq > since`. |
 | `GET /api/skills/versions`, `GET /api/skills/version` | Skill history and one old version's files (see "Skill history and restore"). |
 
-**The skill file transport** (F8 of
-[Atem #130](https://github.com/Agora-Build/Atem/issues/130)). The contract is
-Astation's `designs/protocol/skill-file-wire.md` in
-[Astation PR #76](https://github.com/Agora-Build/Astation/pull/76), pinned at
-89a2d50; the vectors are in `designs/protocol/fixtures/skills-wire/`. Owner
-decision: the Station and atem ship together, with one set of routes, no
-`wire_version`, and no compatibility path, probing or fallback.
+**Skill files.** Every skill row returned, every `push.skill` and every
+`rewrite` carries `files_encoding: "e1-text"` next to `files`: every path is
+its sealed `e1.` text, and every value the file's, or exactly `""` for an
+empty file (never sealed). A missing or unknown encoding refuses the whole
+batch with 400 `unsupported skill files encoding; update Atem`, and malformed
+files with 400 `invalid skill files encoding`. atem refuses the same rows: a
+pulled page with one isn't applied. The vectors are in
+`designs/protocol/fixtures/skills-wire/`.
 
-- **Files.** Every skill row returned, every `push.skill` and every
-  `rewrite` carries `files_encoding` next to `files`:
-  - `e1-text`: every path is a sealed `e1.` envelope, and every value is
-    the envelope's own text (encoded once, not base64 of it), or exactly
-    `""` for an empty file (never sealed). atem sends this for a sealed
-    skill.
-  - `base64`: canonical padded standard base64 of the bytes. atem sends
-    this for a plain skill, and only while the account's mode permits plain
-    text (`off`, or `disabling`'s rewrite back). The Station serves it for
-    plain, binary or partly migrated history.
-- **Refusals.** A missing, unknown or non-string encoding refuses the whole
-  batch with 400 `unsupported skill files encoding; update Atem`. Malformed
-  files, including plain entries in an `e1-text` row, get 400 `invalid skill
-  files encoding`. atem refuses the same rows: a pulled page with one isn't
-  applied, and atem never sends one.
-- **Errors.** A `/version` 404 whose body is the Station's `no such skill
-  version` is a missing version, and 410 is a purged one. Any other error,
-  including a 404 for a route the relay doesn't have, is reported as it
-  is. A POST whose outcome is unknown is sent again only in the same format.
-- **Unchanged:** the stored rows (the Station keeps base64 of the same
-  bytes), ciphertext and associated data, `content_hash`, versions, `seq`,
-  the 16 MiB batch and 16-op limits, and quotas. A 1 MiB sealed file is
-  1.33× its size on the wire instead of 1.78× (see `designs/e2e-encryption.md`
-  "Performance").
+**Errors.** A `/version` 404 whose body is the Station's `no such skill
+version` is a missing version, and 410 is a purged one. Any other error,
+including a 404 for a route the relay doesn't have, is reported as it is. A
+batch holds at most 16 MiB and 16 skill ops.
 
 Rules:
 
@@ -431,10 +297,8 @@ Rules:
   Within one batch, a later `delete`/`invalidate` that names the
   deduplicated id (as `id` or `superseded_by`) is rewritten to the
   `canonical_id`; atem rewrites its still-queued ops the same way.
-- **A skill push keeps its version** (the contract's compare-and-set,
-  Astation PR #76 at 89a2d50; owner decision on
-  [Atem #130](https://github.com/Agora-Build/Atem/issues/130), comment
-  6726291208).
+- **A skill push keeps its version** (compare-and-set; owner decision on
+  [Atem #130](https://github.com/Agora-Build/Atem/issues/130)).
   - **The rule.** Each push carries `skill.version = base_version + 1`, the
     version its files were sealed under. Both are within JavaScript's safe
     integers; an invalid pair gets the op error `invalid skill version`.
@@ -515,16 +379,12 @@ Rules:
       queues an edit or acks a push during the pull is seen.
   - **Unchanged.** Deletes carry no version (a tombstone has no envelopes),
     and the Station appends them as `max + 1`. Purges name existing versions.
-  - **Before the compare-and-set** (the Station before Astation PR #76),
-    every push was renumbered as `max + 1` (`superseded_concurrent: true`
-    when `base_version` was behind). A sealed push renumbered there is a row
-    no device can open, which is held (see "Skill versions that don't open
-    here").
 - **Skill `purge`** erases the files of the chosen versions: `files` becomes
   `{}`, `content_hash` becomes `''`, and each row takes a new `seq` so every
   machine sees the change. Purging the latest version also deletes the skill.
-- Every endpoint is limited to the caller's `account_id` and runs the secret
-  check again on the server.
+- Every endpoint is limited to the caller's account and to the scopes it is
+  sent ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What
+  Station sends").
 - Deleting an unknown or already-deleted memory id returns ok (idempotent),
   so a delete retried after a crash is harmless.
 
@@ -532,22 +392,27 @@ Rules:
 
 There's no per-agent trait object. `enum Agent { Claude, Codex }` carries
 everything that differs between agents as data — `global_memory_file`,
-`project_memory_file`, `skills_root` (per scope), and `instructions` (the
+`checkout_memory_file`, `skills_root` (per scope), and `instructions` (the
 credential line for both, plus the Codex capture line for Codex) — and one
 shared `apply_memory`/`apply_skills` code path does the discovery, writing,
 and safety checks for every agent.
 
 ### Memory targets (managed block)
 
-| Memory | Claude | Codex |
+Which scopes apply is the contract's
+([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What a host
+applies"). `global` and `host` facts go to the user's own files, and `repo` and
+`project` facts to the checkout's:
+
+| Fact | Claude | Codex |
 |---|---|---|
-| `global` + this machine's `machine` | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` |
-| `project` (current repo) | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
+| `global`, `host` | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` |
+| `repo`, `project` | `<repo>/CLAUDE.local.md` | `<repo>/AGENTS.md`, only if not tracked by git |
 
 ```markdown
 <!-- atem:memory:begin (managed by atem — edits here are overwritten) -->
-- DialF advertises _dialfd._tcp and listens on TCP 8765.
-- DialF's OpenAI key is the vault credential `dialf/openai`.
+- (repo DialF) DialF advertises _dialfd._tcp and listens on TCP 8765.
+- (project voice) The OpenAI key is the credential `OPENAI_API_KEY`.
 
 Credentials are never stored in memory. Save a credential's name, never its
 value, and never paste a credential value into memory, skills, or instruction
@@ -555,8 +420,11 @@ files.
 <!-- atem:memory:end -->
 ```
 
+Each fact begins with its scope: `global`, `host`, `project <address>` or
+`repo <name>`.
+
 Every block ends with this standing instruction for Claude and Codex, so a
-credential named in memory is always fetched from the vault, never copied.
+credential named in memory is always fetched when it is used, never copied.
 
 - Nothing outside the markers is ever changed. If the markers are missing,
   the block is appended. If the file doesn't exist, it's created.
@@ -572,7 +440,7 @@ credential named in memory is always fetched from the vault, never copied.
   facts are left out, the block's last line says how many and points the
   agent to `atem memory search "<query>"` (see "Search").
 - For Codex, each entry starts with the fact's short id (the first 8
-  characters after `mem_`, e.g. `- [1a2b3c4d] DialF uses TCP 8765`), and
+  characters after `mem_`, e.g. `- [1a2b3c4d] (host) DialF uses TCP 8765`), and
   the block also includes the capture and replace instruction lines
   described earlier, placed just before the credential instruction.
 
@@ -580,12 +448,18 @@ credential named in memory is always fetched from the vault, never copied.
 
 | Skill scope | Claude | Codex |
 |---|---|---|
-| `global` | `~/.claude/skills/<name>/` | `~/.agents/skills/<name>/` |
-| `project` | `<repo>/.claude/skills/<name>/` | `<repo>/.agents/skills/<name>/` |
+| `global`, `host` | `~/.claude/skills/<name>/` | `~/.agents/skills/<name>/` |
+| `repo`, `project` | `<repo>/.claude/skills/<name>/` | `<repo>/.agents/skills/<name>/` |
 
-- Every directory atem writes gets a `.atem-skill` marker file (name,
+- Skills that share a name get other directory names
+  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What a host
+  applies"). The user's own directory serves every checkout, so there a skill
+  gives way to a closer one of any repo or project of this host.
+- Every directory atem writes gets a `.atem-skill` marker file (scope, name,
   version, hash). atem **never overwrites a skill directory it didn't
   create.** A name clash with an unmanaged skill is reported as skipped.
+- A directory atem wrote for a skill that is deleted, no longer applies here
+  or has another name now is removed, unless the user edited it.
 - **Drift:** if a managed skill on disk no longer matches the hash atem
   last wrote there, someone edited it locally. atem won't overwrite it. The
   report says so and suggests `atem skill add <dir>` to push the edit.
@@ -595,7 +469,9 @@ credential named in memory is always fetched from the vault, never copied.
 
 ### Rules for writing into repos
 
-- **Never write into a file tracked by git.** Project `CLAUDE.md` and
+- **Only into a checkout inside this host's `folders`.** Elsewhere no `repo`
+  or `project` row applies.
+- **Never write into a file tracked by git.** A repo's `CLAUDE.md` and
   `AGENTS.md` are often committed, and this repo commits `CLAUDE.md`. Before
   every write into a repo, atem runs `git ls-files --error-unmatch` and skips
   tracked paths with a warning. Passing `--allow-tracked` overrides this.
@@ -646,7 +522,7 @@ after):**
   word and `.claude/skills/canary/SKILL.md` in a scratch repo, ran
   `claude -p "What is the canary word? Also list your available skills."`:
   response contained `PERSIMMON` and listed `canary` among available skills.
-  Confirms `project_memory_file` = `<repo>/CLAUDE.local.md` and project
+  Confirms `checkout_memory_file` = `<repo>/CLAUDE.local.md` and project
   `skills_root` = `<repo>/.claude/skills/`.
 - Global memory/skills (inspected, not modified) — `~/.claude/CLAUDE.md`
   exists (it's this machine's real global instructions file) and
@@ -670,7 +546,7 @@ live `codex exec` canary test would have required editing the user's real
   cwd, checking `AGENTS.override.md` then `AGENTS.md` (then any
   `project_doc_fallback_filenames`) in each directory, concatenating them
   global-first, cwd-last (closer to cwd = higher precedence). Confirms
-  `project_memory_file` = `<repo>/AGENTS.md`.
+  `checkout_memory_file` = `<repo>/AGENTS.md`.
 - Skills directories: per
   [OpenAI's skills guide](https://learn.chatgpt.com/docs/build-skills) (the
   redirect target of `developers.openai.com/codex/skills`), the personal/
@@ -689,7 +565,7 @@ live `codex exec` canary test would have required editing the user's real
   (`@openai/codex`).
 
 No `Agent::*` path function (`src/memory/adapters.rs`) needs to change:
-`global_memory_file`/`project_memory_file`/`skills_root` for both `Claude`
+`global_memory_file`/`checkout_memory_file`/`skills_root` for both `Claude`
 and `Codex` already match verified reality.
 
 ## CLI
@@ -697,20 +573,19 @@ and `Codex` already match verified reality.
 ```
 atem sync [--no-harvest]            # harvest → push → pull → apply (memory + skills)
 
-atem memory add "<content>" [--scope global|project|machine] [--project <key>]
-                            [--confidence high|medium|low] [--valid-at <date>]
+atem memory add "<content>" [<scope>] [--confidence high|medium|low] [--valid-at <date>]
 atem memory replace <id> "<new>" [--valid-at <date>]   # add new, invalidate old
 atem memory invalidate <id> [--at <date>]
-atem memory list   [--scope …] [--project <key>] [--all] [--history [<id>]] [--full]
-atem memory search "<query>" [--scope …] [--project <key>] [--history] [--limit <n>] [--full]
+atem memory list   [<scope> | --all] [--history [<id>]] [--full]
+atem memory search "<query>" [<scope>] [--history] [--limit <n>] [--full]
                                     # FTS5 + BM25, trigram (works for CJK)
 atem memory rm <id>
 
-atem skill add <dir> [--scope global|project] [--name <n>]
+atem skill add <dir> [<scope>] [--name <n>]
 atem skill list
-atem skill rm <name> [--scope …]
-atem skill history <name> [--scope …]              # every version (asks the relay)
-atem skill restore <name> --version <n> [--scope …]  # re-push version n as a new version
+atem skill rm <name> [<scope>]
+atem skill history <name> [<scope>]              # every version (asks the relay)
+atem skill restore <name> --version <n> [<scope>]  # re-push version n as a new version
 
 atem memory rm <id> --purge         # remove a leaked credential (see Security)
 atem skill rm <name> --purge --version <n> | --all-versions
@@ -719,20 +594,25 @@ atem status                         # its Memory: lines: pending ops, last sync,
                                     # held-back memories, local-only memories (never
                                     # synced: refused by the relay, or --force),
                                     # facts with more than one valid successor,
-                                    # rows of projects not known here yet,
+                                    # rows of repos not known here yet,
                                     # held skill versions that don't open here
 ```
 
+- `<scope>` is one of `--scope repo|project|host|global`, `--repo <remote>` and
+  `--project <address>`; with none, the default scope
+  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Adding").
+  `memory list` with none shows the facts that apply where it runs, and with
+  one exactly that scope. `memory search` with none searches every fact this
+  host holds. `skill add` of a directory Atem wrote keeps that skill's scope and
+  name when none is given.
 - `<date>` is `YYYY-MM-DD` (midnight UTC) or unix seconds. `<id>` for `replace`, `invalidate`, `rm` and `list --history` is a full id or a unique prefix, with or without `mem_` (the Codex block's short id works), or the listing form `<head>…<tail>` (`..` works in place of `…`).
-- `list` and `search` show one row per memory: the id abbreviated to the short id plus its last 4 characters (`8245ecf6…e6fe`), and the content cut to fit. `--all` widens *which* memories are shown; `--full` shows *everything* about each one, one field per line: the whole id, status (`valid` / `replaced` / `invalidated`), where, confidence, source agent @ machine, `created_at`, `valid_at`, `invalid_at`, `replaced_by`, the relay `seq`, and the content with its line breaks.
+- `list` and `search` show one row per memory: the id abbreviated to the short id plus its last 4 characters (`8245ecf6…e6fe`), and the content cut to fit. `--all` shows every fact this host holds; `--full` shows *everything* about each one, one field per line: the whole id, status (`valid` / `replaced` / `invalidated`), where, confidence, source agent @ machine, `created_at`, `valid_at`, `invalid_at`, `replaced_by`, the relay `seq`, and the content with its line breaks.
 
-- `memory add` defaults to `--scope project` inside a git repo and
-  `--scope global` outside one.
 - Commands that change something write locally, queue the change, then try a
   best-effort sync. That sync fails silently when offline and is retried on
   the next command.
-- `sync` always handles global targets, and project targets when
-  the current directory is in a repo.
+- `sync` always handles the user's own files, and a checkout's when the
+  current directory is in one.
 - Every command refuses to run without an active Astation pairing, and says
   so plainly.
 
@@ -745,37 +625,23 @@ atem status                         # its Memory: lines: pending ops, last sync,
    ops the server answered, in one local transaction per request, committed
    before the ops count as pushed (an interrupted one leaves the request's ops
    queued, sent again next time). A per-op refusal is either for now or for
-   good. The Station's contract doesn't say which: its route header (Astation
-   `knowledge_routes.rs` at 9eb5320) calls every per-op refusal permanent,
-   and `skill-file-wire.md` at 89a2d50 says only that policy and store
-   refusals are per op and transient failures are a 503. Treating the three
-   encryption-mode texts as for now is Atem's own (owner) decision; Atem
-   asked Astation for a stable per-op retry flag (Atem #130).
+   good. The Station's contract doesn't say which; treating the three
+   encryption-mode texts as for now is Atem's own (owner) decision.
 
    | Refusal (the op's `error`) | Kind | What Atem does |
    |---|---|---|
-   | `memory does not match the account encryption mode`, `skill does not match the account encryption mode` (the route's check against the account's mode and key as the Station read them for the batch), `content does not match the account encryption mode` (the store's repeat of it in its write transaction) | for now, unless the op's own value is the cause (below): a mode change, a key rotation or a migration racing the push, or a device behind the account's state | queued as it was, with a note; nothing more of that skill or memory goes out in that sync (`Held`: a later push, delete or purge of the skill; the memory's delete or invalidation, or a replacement's invalidation naming it as the successor), so it is sent once per sync and nothing of it lands first; other skills and memories go on; the sync is incomplete; sealed again and sent at the next sync, under the mode and key Atem has then |
+   | `memory does not match the account encryption mode`, `skill does not match the account encryption mode` (the route's check against the account's mode and key as the Station read them for the batch), `content does not match the account encryption mode` (the store's repeat of it in its write transaction) | for now, unless the op's own value is the cause (below): a key rotation or a migration racing the push, or a device behind the account's state | queued as it was, with a note; nothing more of that skill or memory goes out in that sync (`Held`: a later push, delete or purge of the skill; the memory's delete or invalidation, or a replacement's invalidation naming it as the successor), so it is sent once per sync and nothing of it lands first; other skills and memories go on; the sync is incomplete; sealed again and sent at the next sync, under the key Atem has then |
    | the same texts, when the op's own value is the cause | for good | acked, with a note naming the op and why |
    | `version_conflict` | settled (see "Relay API") | |
-   | `invalid memory`, `invalid skill`, `invalid base64`, `invalid skill version`, `reserved token`, `possible credential: …`, `id conflict`, any other text or none | for good | acked (never sent again), with a note naming the op and the reason. A refused memory add stays on this machine only: never synced, still injected here like any local fact, its harvested file still linked; the note quotes its first line (only while the fact is still live here: one deleted or purged here since is neither kept nor quoted), and `atem status` counts these under "local only". Except a refusal by the relay's secret check (`possible credential: …`, `reserved token`): that fact is removed here and its harvested file recorded `held_back` (knowledge.db holds no secret, and the token would break the managed blocks), and the note doesn't quote it. A refused skill push keeps its local copy, as before |
+   | `out of scope` | for good | acked, with a note naming the op ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "What Station sends"); a fact stays on this machine only, as below |
+   | `invalid memory`, `invalid skill`, `invalid skill version`, `reserved token`, `possible credential: …`, `id conflict`, any other text or none | for good | acked (never sent again), with a note naming the op and the reason. A refused memory add stays on this machine only: never synced, still injected here like any local fact, its harvested file still linked; the note quotes its first line (only while the fact is still live here: one deleted or purged here since is neither kept nor quoted), and `atem status` counts these under "local only". Except a refusal by the relay's secret check (`possible credential: …`, `reserved token`): that fact is removed here and its harvested file recorded `held_back` (knowledge.db holds no secret, and the token would break the managed blocks), and the note doesn't quote it. A refused skill push keeps its local copy, as before |
 
    Atem judges a mode refusal against the op as it went out (the Station
-   allows a field only as its mode does: while it encrypts, an envelope or
-   keyed hash under its current key; while off, a value that doesn't start
-   with `e1.` or, for a hash, `h1.`; while disabling, either):
-   - **Sealed:** for good when its project is a hash under another key than
-     the rest of the op: a project this machine can't name, kept as an
-     earlier key's hash after a rotation, which the current key never
-     accepts; it stays on this machine only (naming the project later
-     renames the local row, never queues it again). Otherwise for now: the
-     Station's key or mode moved.
-   - **Plain, from a device that isn't verified:** for now; the note says to
-     run `atem pair` (it goes sealed once the device is verified).
-   - **Plain, under a signed `off` or `disabling`:** for good when a value
-     starts like a sealed one, which the Station refuses while off: a fact's
-     text, a skill file's name or text starting with `e1.`, or a project kept
-     as a hash (it can't be named while encryption is off). Otherwise for
-     now (the Station already encrypts).
+   takes only values under its current key): for good when its repo is a hash
+   under another key than the rest of the op, a repo this machine can't name,
+   kept as an earlier key's hash after a rotation. It stays on this machine
+   only; naming the repo later renames the local row and never queues it
+   again. Otherwise for now: the Station's key or mode moved.
 
    **Retry limit.** A refusal for now that repeats at
    `REFUSED_FOR_NOW_SYNCS` (5) syncs in a row, the first of them at least
@@ -824,31 +690,29 @@ atem status                         # its Memory: lines: pending ops, last sync,
        that is the only extra `Crypt` work a conflict costs.
      - A conflict that couldn't be settled stays queued and stops the push.
 
-   While the account is encrypted, the ops are sealed ahead of their requests,
-   in groups of whole requests (at most four cred-agent `Crypt` requests'
-   worth per step: 1,024 ops and 2 MiB each; skills take two dependent
-   steps, paths then files), the next group while the request before it is
-   in flight. The first group is the first request alone, so it is sent as
+   The ops are sealed ahead of their requests, in groups of whole requests (at
+   most four cred-agent `Crypt` requests' worth: 1,024 ops and 2 MiB each; a
+   fact and a skill version are one op each), the next group while the request
+   before it is in flight. The first group is the first request alone, so it is sent as
    soon as it is sealed (this can cost one `Crypt` request more than packing
-   it with the next ones; wall time comes first). The agent splits each step of a group into as few requests as
-   its limits allow, and a group never takes more requests than sealing its
+   it with the next ones; wall time comes first). A group is split into as few
+   requests as the limits allow, and a group never takes more requests than sealing its
    requests one at a time would; a request with an op over the agent's limit
    for one op is a group of its own. A request sends an op as sealed ahead
    only while it is still exactly the queued op as it would be sealed now (an
    earlier request's `canonical_id` rewrite, or another writer, may have
-   changed or removed it, and a project hash it carries may have been named
-   since: see "Projects not known here yet") and the account's mode, key and
-   data account are unchanged; otherwise it is sealed again first, under a
-   new key or from plain text to sealed, never from sealed to plain text
-   (see "No switch to plain text within a sync" below). Before a request with ops sealed by an earlier
+   changed or removed it, and a repo hash it carries may have been named
+   since: see "Repos not known here yet") and the account's key and data
+   account are unchanged; otherwise it is sealed again first, under the new
+   key. Before a request with ops sealed by an earlier
    `Crypt` request is sent, the cred agent must still be unlocked (a status
    on the agent connection), so `atem cred lock` stops the push within one
    request, as when each request was sealed just before it was sent; a
    `Crypt` request made just before the send (a group, or the request's ops
    sealed again) shows that already, and a request refused as too large and
    resent one op at a time checks before each op the agent sealed earlier.
-   Ops whose sealing needs no agent (a memory's delete or invalidation, a
-   global skill's delete or purge) are sealed by no `Crypt` request: they
+   Ops whose sealing needs no agent (a memory's delete or invalidation, the
+   delete or purge of a skill in another scope than `repo`) are sealed by no `Crypt` request: they
    never wait for the check and go out while the agent is locked, as before
    sealing ahead, and a push of only such ops never contacts (so never
    starts) the agent. A group that fails to seal stops the push with that
@@ -867,101 +731,61 @@ atem status                         # its Memory: lines: pending ops, last sync,
    loss of this device's verification is still applied (its plain text is
    already in the process): at most one page more than when each page was
    opened just before it was applied; the next page's open is refused, or
-   follows a new key (never a state that accepts plain text in a sync that
-   started encrypted: see below). Cursors are
+   follows a new key. Cursors are
    kept per account (`memory_cursor:<astation_id>`,
    `skill_cursor:<astation_id>`), so pairing with a different Astation
-   pulls that account from 0; the legacy unkeyed cursor is ignored.
+   pulls that account from 0.
    "Last sync" is recorded only when push and pull both finish with no
    network or HTTP error. Pulled invalidations set `invalid_at` and
    `superseded_by` locally (a local invalidation not yet on the relay is
-   kept); the search index follows through triggers. A row of a project this
-   machine can't name is kept unresolved (see "Projects not known
-   here yet"); it never stops the pull, and neither does a skill version
+   kept); the search index follows through triggers. A row in another
+   host's scope, or of a project this host isn't in, is dropped. A row of a
+   repo this machine can't name is kept unnamed (see "Repos not known here
+   yet"); it never stops the pull, and neither does a skill version
    that doesn't open here, which is held (see "Skill versions that don't
    open here"). While a push of a skill is queued, its pulled rows never
    replace the local copy (see "Relay API").
-4. **Resolve** unresolved rows whose project name is now known (recorded in
-   `project_names.json`, or learned now: the checkout the sync runs in, and
-   after a rotation the projects this machine already knows), and drop
-   skills under a hash it can never name. Any failure here (the name
-   lookup, the cred agent or the store) only leaves them unresolved, with a
-   note.
+4. **Resolve** unnamed rows whose repo is now known (recorded in
+   `repo_names.json`, or learned now: the checkout the sync runs in, the
+   directory of repo names, and after a rotation the repos this machine
+   already knows), and drop skills under a hash it can never name. Any
+   failure here (the name lookup, the cred agent or the store) only leaves
+   them unnamed, with a note.
 5. **Apply** memory blocks and skills to every discovered agent, and print
-   the report. Invalid facts and unresolved rows are skipped; plain text
-   never reached the store ("Injection into agents: encryption only").
+   the report. Invalid facts, and rows whose scope doesn't apply here, are
+   skipped.
 
-**No switch to plain text within a sync.** The account's encryption state
-is read again at every chunk sealed and every page opened (so a new key is
-followed). Once a sync has read it as encrypting (`on` or `enabling`: at the
-sync's start, or at any seal or open since), a later read of a state that
-would send or accept plain text stops it: this device's verification
-removed (an unpair: an unverified device syncs nothing) or another data
-account. K rotation v2 has no `off` or `disabling` state. No signed state
-at all is an error as before, which stops it too.
-- **Push:** the chunk it would have sealed again is never sent, and nothing
-  after it; nothing more is acked. The chunk in flight, sealed before the
-  change, has its results applied first. The rest stays queued.
-- **Pull:** the page it would have opened is never applied (its rows are
-  never accepted as plain text), and the cursor stays at the last page
-  applied.
-- The resolve step ("Projects not known here yet") stops the same way, so
-  a skill of a project not known here, pulled under the key, is kept
-  unresolved (resolving it under `off` would take its hash for stale and
-  drop it, with the cursor already past it).
-- The note says the sync started end-to-end encrypted and the state changed
-  during it, and to check `atem status`, then sync again. The sync is
-  incomplete ("last sync" isn't recorded). The next sync starts from the new
-  state.
-- An unverified device never starts one ("Injection into agents:
-  encryption only").
-- The encryption migration's steps (the memory and skill rewrite, the vault
-  rewrite, each read-back) each read the state once and use it for every
-  batch; they never re-read it per batch, so a rewrite under `enabling`
-  never writes plain text.
+**One account within a sync.** The account's key state is read again at every
+chunk sealed and every page opened, so a new key is followed. A read that finds
+this device unverified, or verified with another data account than the sync
+began with, stops the sync: nothing more is sent, acked or applied, and the rest
+stays queued. The chunk in flight has its results applied first. The note says
+to check `atem status`, then sync again, and "last sync" isn't recorded.
 
-## Injection into agents: encryption only (built)
-
-**Built (K rotation v2, #234 PR B; owner, 2026-12-21).** Encryption is the
-only mode ([e2e-encryption.md](e2e-encryption.md#injection-into-agents),
-Atem issue #130); the transition gate and the forced migration's quarantine
-planned on 2026-11-08 are dropped.
+## Only sealed rows
 
 - **A verified host never reads plain text.** A memory row, skill version or
-  vault field the relay serves in plain text is dropped unread: never
-  applied, sealed or migrated, with one rate-limited runtime.log line, and a
-  pull's cursor passes it. A row sealed under a kid an applied `on`
-  retired, or under a kid the committed list doesn't name, is dropped the
-  same way, by a pull and a migration (any other listed kid it can't open
-  stops the pull or fails the pass); when the list later names a kid it didn't before (a host whose
-  list lagged behind a rotation), the pull cursors start over and the rows
-  are read again.
+  vault text the relay serves unsealed never reaches the store or an agent: a
+  fact or a vault's text is dropped unread, with one rate-limited runtime.log
+  line, and the pull's cursor passes it; a skill row with an unsealed file
+  refuses its page. A row sealed under a kid an applied `on` retired, or under
+  a kid the committed list doesn't name, is dropped the same way, by a pull and
+  a migration (any other listed kid it can't open stops the pull or fails the
+  pass). When the list later names a kid it didn't before (a host whose list
+  lagged behind a rotation), the pull cursors start over and the rows are read
+  again.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
   verified. Run `atem pair` first." Local commands (`memory add`,
   `list`, `search`, `skill add`, `list`) still work on what the
-  store holds, `atem sync` still applies it before it refuses, and changes stay queued until the device is verified.
-- **What earlier builds pulled is dropped once.** At its first open by this
-  build, `knowledge.db` drops every memory row and skill version with a
-  relay `seq` that no queued change names, the held skills and its pull
-  cursors, with one log line; the next sync pulls everything again under
-  these rules. What exists only on this machine stays: a row the relay
-  never stored (`seq` 0: a fact refused for good, one added with
-  `--force`, a skill version written here), the unsent queue and what it
-  names, and a harvested fact whose text is still its Claude memory file's
-  (so an edited file replaces it). A harvest link whose fact was dropped is
-  removed, so harvest takes the file again; a dropped skill's directory Atem
-  wrote is removed at the next apply unless the user edited it (the
-  `.atem-skill` marker). A fact this machine pushed that the relay holds
-  only in plain text doesn't come back. A relay-served row an earlier build
-  stored with `seq` 0 stays (a small residual).
-- **Signed writes and the anti-rollback check follow.** Build step 3 and the
-  check on pulled rows
-  ([e2e-encryption.md](e2e-encryption.md#anti-rollback-check-on-pulled-rows-planned))
-  are still required: encryption gives confidentiality and plain-text
-  rejection, not authenticity, so the relay can still replay an older
-  ciphertext, bring back a deleted fact, or retarget a row's scope, project
-  hash or validity under a key the host holds.
+  store holds, `atem sync` still applies it before it refuses, and changes stay
+  queued until the device is verified.
+- **Signed writes and the anti-rollback check follow**
+  ([e2e-encryption.md](e2e-encryption.md#anti-rollback-check-on-pulled-rows-planned)):
+  encryption gives confidentiality and plain-text rejection, not
+  authenticity, so the relay can still replay an older ciphertext, bring back
+  a deleted fact, or retarget a row's scope or validity under a key the host
+  holds.
 
 ## Security
 
@@ -982,7 +806,6 @@ planned on 2026-11-08 are dropped.
   - `--force` overrides the check for manual `add` only, never for
     harvesting. A forced memory is stored locally only: it is never queued
     for sync, so it never leaves the machine.
-- The relay runs the same check server-side.
 - `knowledge.db` is 0600 plaintext, like `config.toml`. It holds no secrets
   by construction.
 
@@ -993,10 +816,10 @@ does depends on where it finds one.
 
 | Where | What atem does |
 |---|---|
-| `atem memory add` | Refuses, shows the match masked (`sk-…a41f`), and suggests naming the vault credential instead |
+| `atem memory add` | Refuses, shows the match masked (`sk-…a41f`), and suggests naming the credential instead |
 | Harvested Claude memory | Holds the memory back: it isn't synced and Claude's file isn't changed. It's listed in the sync output and in `atem status` ("held back: 1 …"), and checked again only when the file changes |
 | `atem skill add` | Refuses the whole skill and shows `file:line` with the value masked. Syncing part of a skill would be worse than syncing none of it |
-| Settings and MCP config (Phase 4) | Keeps syncing, with the value stripped automatically and replaced by a vault reference |
+| Settings and MCP config (Phase 4) | Keeps syncing, with the value stripped automatically and replaced by a reference to the credential |
 | Keys already in files atem reads or writes (the memory targets, skill directories, and Claude's memory directory) | Never uploads them and never edits the file without asking. `atem sync` reports each one as a credential finding |
 
 atem holds the whole item back rather than stripping out just the matched
@@ -1035,41 +858,34 @@ If the detector misses a credential and it syncs:
 
 ### Moving credentials to the credential store (not implemented)
 
-Once `atem cred` manages credentials, atem will offer to move a detected value
-into it and replace it with a reference such as `dialf/openai`,
-asking you to confirm first. Until then, atem only reports findings and
-tells you what to do.
+atem will offer to move a detected value into the account's credentials and
+replace it with the credential's name, asking you to confirm first. Until
+then, atem only reports findings and tells you what to do.
 
 ### Credential references
 
-Memory and skills refer to a credential by its **vault name**. The value
-stays in the vault and is fetched at use time.
+Memory and skills refer to a credential by its **name**. Its value is read at
+use time with `atem cred get` ([credentials.md](credentials.md)).
 
 - **In memory:**
   ```
-  atem memory add "DialF's OpenAI key is the vault credential dialf/openai"
+  atem memory add "DialF's OpenAI key is the credential OPENAI_API_KEY"
   ```
 - **In a skill:** scripts read the value at run time; the key never
   appears in the file.
   ```sh
-  OPENAI_API_KEY="$(atem vault get dialf/openai)" ./deploy.sh
+  OPENAI_API_KEY="$(atem cred get OPENAI_API_KEY)" ./deploy.sh
   ```
-- **The secret check looks for values, not names.** A vault name like
-  `dialf/openai`, or the `atem vault get …` command, passes the check. A
-  pasted key like `sk-…` is still refused.
+- **The secret check looks for values, not names.** A credential's name, or
+  the `atem cred get …` command, passes the check. A pasted key like `sk-…` is
+  still refused.
 - **Values never flow back into the store.** If an agent fetches a
   credential and later writes it into Claude's memory or a skill file, the
   secret check blocks it on the next harvest or `skill add`.
 
-**Not implemented:** the command that fetches a value. `atem vault get <name>`
-above is a placeholder (the vault has no such command); the credential
-feature's design names it `atem cred get`. Until that ships, a name in
-memory is just text that tells the user and agent where the credential
-lives.
-
 ## Testing
 
-- **Pure units:** project-key normalization, scope defaults, content
+- **Pure units:** repo-key normalization, scope defaults and refusals, content
   normalization and hashing, frontmatter parsing, type-to-scope mapping,
   managed-block splice (idempotent, never changes text outside the markers,
   refuses broken markers), size-cap ordering, secret detection (including
@@ -1083,17 +899,17 @@ lives.
 - **Sealing ahead and prefetching** (`sync_pipeline_tests.rs`): `Crypt`
   requests per phase (a push in full groups, a pull and a read-back one per
   page, a migration in full groups; large skills never more requests than
-  one request at a time), an op rewritten, acked, or under a new mode or key
+  one request at a time), an op rewritten, acked, or under a new key
   after it was sealed (sealed again or dropped), a lock between two seals or
   during one (the push stops within one request; a refusal is not retried;
   deletes, invalidations and a global skill's purge still go, without
   contacting the agent),
   a page that fails to open or apply, or a crash, with the next one fetched
   or opened, a cursor moved by another writer, and what another connection
-  sees of the queue and cursor at each relay request. Rows of a project not
-  known here on a page opened ahead are kept unresolved, committed once with
+  sees of the queue and cursor at each relay request. Rows of a repo not
+  known here on a page opened ahead are kept unnamed, committed once with
   their page (dropped unapplied with it when the page before fails), and an
-  op whose project hash is named after it was sealed is sealed again under
+  op whose repo hash is named after it was sealed is sealed again under
   its name.
 - **Refusals:** a refusal for now keeps the op queued (a memory add stays
   live, its harvested file synced), sent once per sync, holds back only its
@@ -1103,12 +919,12 @@ lives.
   syncs nothing and is told to run `atem pair`, its queue kept; a
   refusal for good is acked with its note; what lands after a refusal for now in the same batch (a delete or
   purge withdraws it, an invalidation of its memory follows it); refusals
-  the op causes (an earlier key's project hash after a rotation) are
+  the op causes (an earlier key's repo hash after a rotation) are
   refused for good, while
   a well-formed op under a key the Station moved past is kept and lands
   later; the retry limit (five syncs and a day), a run restarting after a
   sync that didn't send the op or under a new state; a fact refused for good
-  (other than by the secret check) stays here, still injected, counted as
+  (other than by the secret check; `out of scope` too) stays here, still injected, counted as
   local only, and is never pushed again, while a credential refusal still
   removes it; a refused fact purged here since is neither kept nor quoted.
 - **Version purges:** `skill rm --purge --version` is refused while the skill has
@@ -1117,42 +933,35 @@ lives.
   again with the queue (an edit queued while it waited); `--all-versions`
   is never held up; the question names the version's author machine and
   time, or that it is already purged or a delete marker.
-- **No switch to plain text:** the state goes from on to off, to this
-  device unverified, to another data account, or to no signed state,
-  between two chunks of one push (the second chunk is never sent, nothing
-  plain reaches the relay) or between two pulled pages (the second page's
-  plain rows are never accepted), or after the last page and before the
-  resolve step (a skill of a project not known here is kept, not dropped as
-  stale); after on, a state that isn't encrypting or names another data
-  account is refused, and a sync that starts off is unchanged.
+- **One account within a sync:** another data account, or this device
+  unverified, between two chunks of one push (the second chunk is never sent)
+  or between two pulled pages (the second is never applied).
 - **Relay (Astation):** idempotent add, dedup to `canonical_id`, a
-  tombstone that clears the text, `since` paging, skill versioning and
-  `superseded_concurrent`, a skill's `purge` (files erased, latest-version purge
-  deletes the skill, new `seq`), account isolation, server-side secret
-  rejection, auth rejection.
+  tombstone that clears the text, `since` paging, skill versioning, a skill's
+  `purge` (files erased, latest-version purge deletes the skill, new `seq`),
+  account isolation, auth rejection.
 - **Credentials:** masked output, the whole skill refused, a held-back
   memory never pushed, a purge that reaches a second machine, and a purge on
   a locally edited skill that reports instead of deleting.
-- **Adapters:** a temp HOME and a temp git repo. Tracked-file refusal,
+- **Adapters:** a temp HOME and a temp git repo. What applies in each scope,
+  the names of skills that share one, tracked-file refusal,
   `.git/info/exclude` entries, unmanaged-skill clash, drift detection, and
   no echo to the machine that produced a memory.
 - **E2E (headline):** two isolated atem configs, A and B, on one account
   against a relay.
-  1. Claude on A saves a project memory.
+  1. Claude on A saves a `project` memory.
   2. A runs `atem sync`.
-  3. B runs `atem sync` in the same project's checkout.
+  3. B runs `atem sync` in the same repo's checkout.
   4. The fact appears in B's `CLAUDE.local.md` and in B's Codex target.
   5. A skill pushed from B appears under A's `~/.claude/skills/`.
-- **Projects not known here yet** (`src/memory/e2e_tests.rs`, encryption
-  on, two devices of one account): a page with one fact and one skill of a
-  project B never used applies the rest, keeps both unresolved and
-  unapplied (Claude and Codex, global-scope rows too), moves both cursors,
-  and the next sync goes on; they resolve and are applied once B records
-  the name or syncs from that checkout; a purge pulled under the name wins
-  over the older unresolved copy; after a rotation or turning encryption
-  off, skills under the old hash are dropped and known projects resolve; a
-  replacement pushed from B keeps the original hash, or goes out under the
-  name B learned since.
+- **Repos not known here yet** (`src/memory/e2e_tests.rs`, two devices of one
+  account): a page with one fact and one skill of a repo B never used applies
+  the rest, keeps both unnamed and unapplied, moves both cursors, and the next
+  sync goes on; they resolve and are applied once B records the name or syncs
+  from that checkout; a purge pulled under the name wins over the older unnamed
+  copy; after a rotation, skills under the old hash are dropped and known repos
+  resolve; a replacement pushed from B keeps the original hash, or goes out
+  under the name B learned since.
 - Phase 1.1 (Fact validity, Search, Skill history):
   - **Pure/local:** `replace` queues add then invalidate; invalidation is
     final (a second invalidate changes nothing); invalid facts are left out
@@ -1190,7 +999,7 @@ memory can be **invalidated**: it stops being injected, but it's kept.
 
 ### Fields
 
-Added to `memories` on both the server and the local store:
+On both the relay and the local store:
 
 | Field | Meaning |
 |---|---|
@@ -1202,36 +1011,11 @@ Added to `memories` on both the server and the local store:
 these three fields give the useful half of a bi-temporal model without
 four timestamps per row.
 
-The same migration replaces the `deleted` boolean with a `deleted_at`
-timestamp. It says both *that* and *when* a memory was deleted, which
-matters because a deletion clears the text, so the time is all that's left.
-It also matches `invalid_at`, so both ways a fact ends are recorded the same
-way.
+`deleted_at` says both *that* and *when* a fact was deleted, which matters
+because a deletion clears the text, so the time is all that's left.
 
-```sql
--- relay-server migration (next number after 0003)
-ALTER TABLE memories ADD COLUMN deleted_at    BIGINT;
-UPDATE memories SET deleted_at = extract(epoch FROM now())::bigint
-    WHERE deleted;                                              -- real time unknown
-ALTER TABLE memories ADD COLUMN valid_at      BIGINT;          -- NULL means created_at
-ALTER TABLE memories ADD COLUMN invalid_at    BIGINT;
-ALTER TABLE memories ADD COLUMN superseded_by TEXT;
-DROP INDEX memories_dedup;
-CREATE UNIQUE INDEX memories_dedup ON memories
-    (account_id, scope, project, machine, content_hash)
-    WHERE deleted_at IS NULL AND invalid_at IS NULL;
-ALTER TABLE memories DROP COLUMN deleted;
-```
-
-- The dedup index only covers valid facts, so a fact that becomes true
-  again (the port moves back) can be added again as a new memory.
-- Rows deleted before this migration get the migration time as
-  `deleted_at`; the real time was never stored.
-- The wire format keeps `deleted: true|false`, computed from `deleted_at`,
-  and adds `deleted_at`, so older atems keep working.
-- The local store makes the same change.
-- Skills keep their `deleted` boolean: a skill tombstone is its own version
-  row, so its `created_at` already is the deletion time.
+A fact is the same as another only while both are valid, so a fact that becomes
+true again (the port moves back) can be added again as a new memory.
 
 ### Operations
 
@@ -1245,14 +1029,13 @@ ALTER TABLE memories DROP COLUMN deleted;
 - `atem memory list --history [<id>]` includes invalid facts and shows each
   replacement chain, oldest first.
 
-New wire op for `POST /api/memory/batch`:
+The op of `POST /api/memory/batch`:
 
 ```json
 {"op": "invalidate", "id": "mem_…", "invalid_at": 1790000000, "superseded_by": "mem_…"}
 ```
 
-Memory rows returned by `GET /api/memory` gain `valid_at`, `invalid_at` and
-`superseded_by`. An invalidation takes a new `seq`, so every machine pulls
+An invalidation takes a new `seq`, so every machine that is sent the fact pulls
 it.
 
 ### Rules
@@ -1287,28 +1070,11 @@ LLM.
   shows each fact's short id so Codex can do this.
 - **You:** `replace` and `invalidate`.
 
-### Compatibility
-
-- The production relay is updated (Astation PR #22). A self-hosted relay
-  older than that rejects the unknown `invalidate` op with 400: that batch
-  and every memory change queued after the first invalidate wait, and sync
-  says "This relay doesn't support outdating facts yet — update the relay
-  (Astation)". Nothing is lost; it all goes out once the relay is updated.
-- An older atem's delete of a fact that newer atems invalidated erases
-  that fact's history text on the relay (the delete wins). Update every
-  machine.
-- An older atem ignores the new fields, so on that machine an invalid fact
-  still looks valid until it's updated. Nothing breaks, but the
-  release notes should say to update every machine.
-- After this version migrates `knowledge.db`, an older atem can't read
-  memories from it (the `deleted` column is gone). Update atem on every
-  machine; there's no downgrade.
-
 ## Search
 
 Status: built (phase 1.1).
 
-Every paired machine already keeps a full copy of its account's memories in
+Every paired machine already keeps every fact it is sent in
 `knowledge.db`, so search runs **locally**. It works offline, costs nothing,
 and sends nothing to the relay.
 
@@ -1331,8 +1097,8 @@ and sends nothing to the relay.
   stays local.
 - **Short queries:** trigram needs at least 3 characters. Shorter queries,
   such as a 2-character Chinese word, fall back to a substring match.
-- `atem memory search "<query>" [--scope …] [--project <key>] [--history]
-  [--limit <n>]`. Valid facts only unless `--history`.
+- `atem memory search "<query>" [<scope>] [--history] [--limit <n>]`. Valid
+  facts only unless `--history`.
 
 ### Search and the injection cap
 
@@ -1354,8 +1120,8 @@ latest version. The other version is kept on the relay, but there's no way
 to see or get it back. These two commands fix that.
 
 ```
-atem skill history <name> [--scope …]            # list every version
-atem skill restore <name> --version <n> [--scope …]
+atem skill history <name> [<scope>]            # list every version
+atem skill restore <name> --version <n> [<scope>]
 ```
 
 `history` prints one line per version, newest first (times in UTC; the relay doesn't record which pushes were concurrent):
@@ -1384,22 +1150,20 @@ Where the data comes from: the local store keeps only the latest version of
 each skill, so both commands ask the relay. They need a connection and say
 so plainly when offline.
 
-Relay endpoints, with the same auth and account isolation as the other
-skill routes (the skill file transport, above):
+Relay endpoints, with the same auth as the other skill routes. `<scope>` is the
+four scope fields:
 
 | Method & path | Returns |
 |---|---|
-| `GET /api/skills/versions?scope=&project=&name=` | `{"versions":[{version, created_at, source_agent, source_machine, file_count, deleted, purged}]}`, newest first. No file contents. |
-| `GET /api/skills/version?scope=&project=&name=&version=<n>` | `{"skill": <skill row with files and files_encoding>}`. 404 `no such skill version` for an unknown version; 410 `skill version purged` for a purged one. |
+| `GET /api/skills/versions?<scope>&name=` | `{"versions":[{version, created_at, source_agent, source_machine, file_count, deleted, purged}]}`, newest first. No file contents. |
+| `GET /api/skills/version?<scope>&name=&version=<n>` | `{"skill": <skill row with files and files_encoding>}`. 404 `no such skill version` for an unknown version; 410 `skill version purged` for a purged one. |
 
-`purged` comes from `skill_versions.purged` (migration 0005), set by
-`purge`. A purged version and a delete marker are otherwise stored the same
-way (`deleted = true`, `files = {}`, `content_hash = ''`), so versions purged
-before 0005 report as `deleted`. `version` returns a delete marker with
-`deleted: true` and no files; `restore` refuses it.
+A delete marker is returned with `deleted: true` and no files; `restore`
+refuses it.
 
-The concurrent-push note has a pointer (with `--scope project` for project skills): *"… both versions are kept and v5
-is now the latest. See them with `atem skill history <name>`."*
+The concurrent-push note has a pointer, with the flag of the skill's scope: *"…
+both versions are kept and v5 is now the latest. See them with `atem skill
+history <name> --scope host`."*
 
 ## Future: binary files in skills (not implemented)
 
@@ -1464,11 +1228,11 @@ test.
 | **1 (MVP)** | Everything in this doc except the 1.1 items and the Future sections. Built |
 | **1.1** | Fact validity, local Search, and Skill history and restore. Built |
 | 2 (not implemented) | `atemd` plus session-start hooks (sync and apply automatically, which also fixes worktrees). An `atem mcp` server with `memory_add` and `memory_search` tools, so agents save and search memory directly; this matters most for Codex, whose hooks are weaker |
-| 3 (not implemented) | A guarded nightly clean-up pass: back up first, run the LLM, sanity-check the result, restore the backup on failure. It merges duplicates, promotes project facts that apply everywhere to global, and flags contradictions. Also harvest session transcripts into searchable history before Claude deletes them (30 days by default), and distill them into memory |
+| 3 (not implemented) | A guarded nightly clean-up pass: back up first, run the LLM, sanity-check the result, restore the backup on failure. It merges duplicates, widens the scope of facts that apply everywhere, and flags contradictions. Also harvest session transcripts into searchable history before Claude deletes them (30 days by default), and distill them into memory |
 | 4 (not implemented) | Settings, MCP definitions, and hooks, with portable and machine-local fields separated and credential values replaced by references to the credential feature. Gemini and OpenCode adapters |
 
 Credential management is a separate feature (`atem cred`), with its own
-design ([e2e-encryption.md](e2e-encryption.md)). It isn't a phase of this one.
+design ([credentials.md](credentials.md)). It isn't a phase of this one.
 
 ## Prior art
 
@@ -1497,4 +1261,4 @@ design ([e2e-encryption.md](e2e-encryption.md)). It isn't a phase of this one.
 - **Others surveyed:** rulesync, ruler, basic-memory, ai-memory,
   agentmemory, mem0/OpenMemory, the Anthropic memory MCP server, and
   Claude-only sync tools. None combines account-scoped relay sync, offline
-  copies on each machine, memory plus skills, and a machine scope.
+  copies on each machine, memory plus skills, and a host scope.

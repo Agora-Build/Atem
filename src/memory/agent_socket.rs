@@ -3075,14 +3075,6 @@ mod tests {
                     ciphertext: "AA==".into(),
                 },
             },
-            Request::Crypt {
-                astation_id: "a".into(),
-                ops: vec![
-                    crate::memory::account_keys::CryptOp::seal("r", "f", b"hi"),
-                    crate::memory::account_keys::CryptOp::open("r", "f", "e1.x.AA=="),
-                    crate::memory::account_keys::CryptOp::keyed_hash(b"p"),
-                ],
-            },
             Request::KeyStatus,
             Request::MigrationReport {
                 kid: "ab12cd34".into(),
@@ -3120,25 +3112,6 @@ mod tests {
             }
         });
         socket
-    }
-
-    #[test]
-    fn a_big_first_request_to_an_old_agent_says_to_stop_it() {
-        use crate::memory::account_keys::CryptOp;
-        let dir = short_dir();
-        let client = CredAgentClient::at(start_v1_agent(dir.path()));
-        // Over the step-2a agent's 1 MiB line limit: it hangs up unanswered.
-        let big = vec![7u8; 3 << 19];
-        let error = format!(
-            "{:#}",
-            client
-                .crypt("astation-1", vec![CryptOp::seal("r", "f", &big)])
-                .err()
-                .unwrap()
-        );
-        assert!(error.contains("speaks protocol v1"), "{error}");
-        assert!(error.contains("pkill"), "{error}");
-        assert!(!error.contains("another user"), "{error}");
     }
 
     #[test]
@@ -3187,57 +3160,6 @@ mod tests {
         );
         assert!(credentials.contains("pkill"), "{credentials}");
         assert!(credentials.contains("retry"), "{credentials}");
-    }
-
-    #[test]
-    fn crypt_requests_and_replies_parse_without_the_tagged_enum() {
-        use crate::memory::account_keys::CryptOp;
-        let request = Request::Crypt {
-            astation_id: "a".into(),
-            ops: vec![
-                CryptOp::seal("r", "f", b"hi"),
-                CryptOp::open("r", "f", "e1.x"),
-                CryptOp::keyed_hash(b"p"),
-            ],
-        };
-        let line = encode_request(&request).unwrap();
-        assert!(line.contains(r#""op":"crypt""#), "{}", *line);
-        assert!(
-            line.contains(r#"{"seal":{"record":"r","field":"f","plain":"aGk="}}"#),
-            "{}",
-            *line
-        );
-        match decode_request(line.trim()).unwrap() {
-            Request::Crypt { astation_id, ops } => {
-                assert_eq!(astation_id, "a");
-                assert_eq!(ops.len(), 3);
-            }
-            _ => panic!("expected a crypt request"),
-        }
-        let reply = decode_response(
-            r#"{"v":2,"ok":true,"reply":{"kind":"crypted","results":[{"sealed":"e1.x"},{"opened":"aGk="},{"hashed":"h1.y"}]}}"#,
-        )
-        .unwrap();
-        let Reply::Crypted { results } = reply else {
-            panic!("expected crypted");
-        };
-        let mut results = results.into_iter();
-        assert_eq!(results.next().unwrap().into_text().unwrap(), "e1.x");
-        assert_eq!(&*results.next().unwrap().into_plain().unwrap(), b"hi");
-        assert_eq!(results.next().unwrap().into_text().unwrap(), "h1.y");
-    }
-
-    #[test]
-    fn a_crypt_batch_bigger_than_a_mebibyte_reaches_the_agent() {
-        use crate::memory::account_keys::CryptOp;
-        use crate::memory::cred_agent::error_of;
-        let dir = short_dir();
-        let socket = start_agent(dir.path(), own_uid());
-        let client = CredAgentClient::at(socket);
-        let big = vec![b'x'; 3 << 20];
-        let error = error_of(client.crypt("a", vec![CryptOp::seal("r", "f", &big)]));
-        // The locked agent's answer, not a refused line.
-        assert!(error.contains("locked"), "{error}");
     }
 
     #[test]
@@ -3410,9 +3332,9 @@ mod tests {
             .unwrap();
         let mut agreed = String::new();
         BufReader::new(&framed).read_line(&mut agreed).unwrap();
-        assert!(agreed.contains("\"frames\":1"), "{agreed}");
+        assert!(agreed.contains("\"frames\":2"), "{agreed}");
         let frame =
-            agent_frame::crypt_request("astation", &[CryptOp::seal("r", "f", &vec![1; 1 << 20])])
+            agent_frame::crypt_request("astation", &[crate::memory::test_rows::seal_op("r", &"x".repeat(1 << 20))])
                 .unwrap();
         framed.write_all(&frame[..frame.len() / 2]).unwrap();
         // A line half sent.

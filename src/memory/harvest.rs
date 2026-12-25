@@ -132,13 +132,17 @@ mod tests {
         assert!(parse_memory_file("---\ntype: user\n---\n   \n").is_none());
     }
 
+    fn scopes() -> NoteScopes {
+        NoteScopes { repo: Some(Scope::Repo("github.com/acme/dialf".into())), default: Some(Scope::Host("host-1234".into())) }
+    }
+
     #[test]
-    fn maps_types_to_scopes() {
-        assert_eq!(type_to_scope("user"), Some(Scope::Global));
-        assert_eq!(type_to_scope("feedback"), Some(Scope::Global));
-        assert_eq!(type_to_scope("project"), Some(Scope::Project));
-        assert_eq!(type_to_scope("reference"), Some(Scope::Project));
-        assert_eq!(type_to_scope("journal"), None);
+    fn a_notes_type_gives_its_scope() {
+        let scopes = scopes();
+        for (ty, scope) in [("user", &scopes.default), ("feedback", &scopes.default), ("project", &scopes.repo), ("reference", &scopes.repo)] {
+            assert_eq!(scopes.of(ty).as_ref(), Some(scope), "{ty}");
+        }
+        assert_eq!(scopes.of("journal"), None);
     }
 
     #[test]
@@ -150,17 +154,17 @@ mod tests {
         std::fs::write(d.join("b.md"), "---\ntype: user\n---\nPrefers ripgrep\n").unwrap();
         std::fs::write(d.join("c.md"), "---\ntype: journal\n---\nskip me\n").unwrap();
         std::fs::write(d.join("notes.txt"), "---\ntype: user\n---\nnope\n").unwrap();
-        let got = harvest_dir(d, "host-1234").unwrap();
+        let got = harvest_dir(d, "host-1234", &scopes()).unwrap();
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].scope, Scope::Project);
+        assert_eq!(got[0].scope, scopes().repo);
         assert_eq!(got[0].content, "DialF uses TCP 8765");
         assert_eq!(got[0].origin, format!("host-1234:{}", d.join("a.md").display()));
         assert!(got[0].origin.starts_with(&origin_prefix("host-1234", d)));
-        assert_eq!(got[1].scope, Scope::Global);
+        assert_eq!(got[1].scope, scopes().default);
     }
 
     #[test]
     fn missing_dir_harvests_nothing() {
-        assert!(harvest_dir(Path::new("/nonexistent/atem-test"), "m").unwrap().is_empty());
+        assert!(harvest_dir(Path::new("/nonexistent/atem-test"), "m", &scopes()).unwrap().is_empty());
     }
 }

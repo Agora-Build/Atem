@@ -36,7 +36,7 @@ pub const REFRESH_MS: u64 = 15_000;
 /// How long after a migration pass that failed the next one is tried, and
 /// how often, while a report left rows, the runtime looks whether a pass
 /// could name more (`Migrated::Unchanged` when it couldn't: only the
-/// project-name directory is read).
+/// directory of repo names is read).
 pub const MIGRATION_RETRY_MS: u64 = 10 * 60_000;
 
 /// While a report left rows and nothing a pass names them with changed,
@@ -180,7 +180,7 @@ impl Migration {
     /// newly held kid names rows under it), or [`MIGRATION_BACKSTOP_MS`]
     /// after it (or with no record of it, a new runtime's); else one asked
     /// to skip unless the names it names rows with changed (`unchanged`: the
-    /// names this host records, the project-name directory's). A report that
+    /// names this host records, the directory of repo names'). A report that
     /// left nothing is never run again for its kid while it is served.
     pub fn due(&self, report: &KeyReport, now: u64) -> Option<Due> {
         let status = &report.status;
@@ -391,12 +391,12 @@ pub fn runtime_silent(line: String) -> String {
     line.replace(NO_RUNTIME, RUNTIME_SILENT)
 }
 
-/// The rows a migration left, and why, in words: "N rows under projects
-/// this host has never used; a host that used them, or the project-name
-/// directory, finishes them".
+/// The rows a migration left, and why, in words: "N rows under repos this
+/// host has never used; a host that used them, or the directory of repo
+/// names, finishes them".
 pub fn left_rows(remaining: u64) -> String {
     format!(
-        "{remaining} row{} under projects this host has never used; a host that used them, or the project-name directory, finishes them",
+        "{remaining} row{} under repos this host has never used; a host that used them, or the directory of repo names, finishes them",
         if remaining == 1 { "" } else { "s" }
     )
 }

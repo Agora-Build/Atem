@@ -347,11 +347,18 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill]) -> Vec<ReportLine
         let Some((root, checkout)) = agent.skills_dir(ctx, level) else { continue };
         let installs = installs(ctx, skills, level);
         report.extend(remove_left(&root, checkout, level, &installs, skills, ctx));
-        for (name, s) in installs {
-            report.push(if valid_skill_name(&s.name) {
-                apply_one_skill(&root.join(name), checkout, s, ctx)
-            } else {
+        for (at, (name, s)) in installs.iter().enumerate() {
+            let dir = root.join(name);
+            // The one whose own name it is has it, else the first.
+            let taken = installs.iter().enumerate().any(|(other, (theirs, o))| {
+                other != at && theirs == name && (o.name == *name || (s.name != *name && other < at))
+            });
+            report.push(if !valid_skill_name(&s.name) {
                 line(Mark::Clash, display_path(&root, ctx), format!("skipped: invalid skill name {:?}", s.name))
+            } else if taken {
+                line(Mark::Clash, display_path(&dir, ctx), format!("skipped: another skill has that name ({})", ctx.label(&s.scope)))
+            } else {
+                apply_one_skill(&dir, checkout, s, ctx)
             });
         }
     }
@@ -427,15 +434,14 @@ fn apply_one_skill(dir: &Path, checkout: Option<&Path>, s: &Skill, ctx: &Ctx) ->
 mod tests {
     use super::*;
     use crate::memory::model::{content_hash, skill_hash};
-    use std::collections::BTreeMap;
     use std::process::Command;
 
     #[test]
     fn invalid_facts_are_not_applied() {
         let (_td, ctx) = setup();
-        let mut old = m(Scope::Global, "", "", "DialF listens on TCP 8765", "cli", "x");
+        let mut old = m(Scope::Global, "DialF listens on TCP 8765", "cli", "x");
         old.invalid_at = Some(5);
-        let new = m(Scope::Global, "", "", "DialF listens on TCP 9000", "cli", "x");
+        let new = m(Scope::Global, "DialF listens on TCP 9000", "cli", "x");
         apply_memory(Agent::Claude, &ctx, &[old, new]);
         let text = read(ctx.home.join(".claude/CLAUDE.md"));
         assert!(text.contains("TCP 9000") && !text.contains("TCP 8765"));
@@ -459,23 +465,42 @@ mod tests {
             repo: Some(RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
+            projects: [(DIALF, "dialf"), (OPS, "ops"), (WEB, "web")]
+                .map(|(id, address)| (id.to_string(), address.to_string()))
+                .into(),
+            applied: vec![dialf(), project(DIALF), project(OPS), Scope::Host("nixps-0001".into()), Scope::Global],
         };
         (td, ctx)
     }
 
-    fn m(scope: Scope, project: &str, machine: &str, content: &str, agent: &str, src: &str) -> Memory {
+    /// This host's projects: the checkout's repo is in the first two.
+    const DIALF: &str = "11111111-1111-4111-8111-111111111111";
+    const OPS: &str = "22222222-2222-4222-8222-222222222222";
+    const WEB: &str = "33333333-3333-4333-8333-333333333333";
+    /// A project it isn't in.
+    const OTHER: &str = "44444444-4444-4444-8444-444444444444";
+
+    fn dialf() -> Scope {
+        Scope::Repo("github.com/acme/dialf".into())
+    }
+
+    fn project(id: &str) -> Scope {
+        Scope::Project(id.into())
+    }
+
+    fn m(scope: Scope, content: &str, agent: &str, src: &str) -> Memory {
         Memory {
-            id: format!("mem_{}", content_hash(content)), scope, project: project.into(), machine: machine.into(),
+            id: format!("mem_{}", content_hash(content)), scope,
             content: content.into(), content_hash: content_hash(content), confidence: "medium".into(),
             source_agent: agent.into(), source_machine: src.into(), created_at: 1, seq: 0, ..Default::default()
         }
     }
 
-    fn sk(scope: Scope, project: &str, name: &str, version: i64, body: &str) -> Skill {
+    fn sk(scope: Scope, name: &str, version: i64, body: &str) -> Skill {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), body.as_bytes().to_vec());
         Skill {
-            scope, project: project.into(), name: name.into(), version,
+            scope, name: name.into(), version,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
         }
@@ -486,21 +511,51 @@ mod tests {
     }
 
     #[test]
-    fn scopes_route_to_the_right_files() {
-        let (_td, ctx) = setup();
+    fn every_scope_that_applies_is_written_with_its_label() {
+        let (_td, mut ctx) = setup();
         let mems = vec![
-            m(Scope::Global, "", "", "Run tests before committing", "cli", "x"),
-            m(Scope::Machine, "", "nixps-0001", "nixps runs NixOS + Niri", "cli", "x"),
-            m(Scope::Machine, "", "hal-0002", "HAL9000 has the GPU", "cli", "x"),
-            m(Scope::Project, "github.com/acme/dialf", "", "DialF uses TCP 8765", "cli", "x"),
-            m(Scope::Project, "github.com/acme/other", "", "Other uses 9999", "cli", "x"),
+            m(Scope::Global, "Run tests before committing", "cli", "x"),
+            m(Scope::Host("nixps-0001".into()), "nixps runs NixOS + Niri", "cli", "x"),
+            m(Scope::Host("hal-0002".into()), "HAL9000 has the GPU", "cli", "x"),
+            m(dialf(), "DialF uses TCP 8765", "cli", "x"),
+            m(Scope::Repo("github.com/acme/other".into()), "Other uses 9999", "cli", "x"),
+            // In two of the host's projects, both apply.
+            m(project(DIALF), "Release on Tuesdays", "cli", "x"),
+            m(project(OPS), "Page the ops channel", "cli", "x"),
+            m(project(WEB), "Web ships daily", "cli", "x"),
         ];
+        let entries = |path: PathBuf| -> Vec<String> {
+            read(path).lines().filter_map(|l| l.strip_prefix("- ")).map(str::to_string).collect()
+        };
         apply_memory(Agent::Claude, &ctx, &mems);
-        let global = read(ctx.home.join(".claude/CLAUDE.md"));
-        assert!(global.contains("Run tests before committing") && global.contains("nixps runs NixOS"));
-        assert!(!global.contains("HAL9000") && !global.contains("TCP 8765"));
-        let local = read(ctx.repo.as_ref().unwrap().root.join("CLAUDE.local.md"));
-        assert!(local.contains("DialF uses TCP 8765") && !local.contains("9999"));
+        let root = ctx.repo.as_ref().unwrap().root.clone();
+        let mut user = entries(ctx.home.join(".claude/CLAUDE.md"));
+        user.sort();
+        assert_eq!(user, ["(global) Run tests before committing", "(host) nixps runs NixOS + Niri"]);
+        let mut checkout = entries(root.join("CLAUDE.local.md"));
+        checkout.sort();
+        assert_eq!(checkout, [
+            "(project dialf) Release on Tuesdays",
+            "(project ops) Page the ops channel",
+            "(repo dialf) DialF uses TCP 8765",
+        ]);
+
+        // A checkout outside the host's folders: no repo's or project's row.
+        ctx.applied.retain(|scope| matches!(scope, Scope::Host(_) | Scope::Global));
+        apply_memory(Agent::Claude, &ctx, &mems);
+        assert!(entries(root.join("CLAUDE.local.md")).is_empty());
+        assert_eq!(entries(ctx.home.join(".claude/CLAUDE.md")).len(), 2);
+    }
+
+    #[test]
+    fn another_hosts_rows_and_those_of_a_project_it_isnt_in_are_not_kept() {
+        let (_td, ctx) = setup();
+        let hash = format!("h1.0123abcd.{}", "ab".repeat(32));
+        let kept = |row: Result<RowScope, atem_client::rows::RowRefusal>| ctx.sent(&row.unwrap());
+        assert!(ctx.sent(&RowScope::global()));
+        assert!(kept(RowScope::for_host("nixps-0001")) && !kept(RowScope::for_host("hal-0002")));
+        assert!(kept(RowScope::for_project(WEB)) && !kept(RowScope::for_project(OTHER)));
+        assert!(kept(RowScope::read("repo", "", "", &hash)));
     }
 
     #[test]
@@ -517,12 +572,12 @@ mod tests {
     #[test]
     fn codex_block_shows_short_ids_and_replace_line() {
         let (_td, ctx) = setup();
-        let mut f = m(Scope::Global, "", "", "Prefers ripgrep", "cli", "x");
+        let mut f = m(Scope::Global, "Prefers ripgrep", "cli", "x");
         f.id = "mem_1a2b3c4d5e6f".into();
         apply_memory(Agent::Codex, &ctx, std::slice::from_ref(&f));
         apply_memory(Agent::Claude, &ctx, &[f]);
         let codex = read(ctx.home.join(".codex/AGENTS.md"));
-        assert!(codex.contains("- [1a2b3c4d] Prefers ripgrep"), "{codex}");
+        assert!(codex.contains("- [1a2b3c4d] (global) Prefers ripgrep"), "{codex}");
         let (cap, rep, cred) = (
             codex.find(CODEX_CAPTURE_INSTRUCTION).unwrap(),
             codex.find(CODEX_REPLACE_INSTRUCTION).unwrap(),
@@ -530,14 +585,14 @@ mod tests {
         );
         assert!(cap < rep && rep < cred);
         let claude = read(ctx.home.join(".claude/CLAUDE.md"));
-        assert!(claude.contains("- Prefers ripgrep") && !claude.contains("[1a2b3c4d]") && !claude.contains(CODEX_REPLACE_INSTRUCTION));
+        assert!(claude.contains("- (global) Prefers ripgrep") && !claude.contains("[1a2b3c4d]") && !claude.contains(CODEX_REPLACE_INSTRUCTION));
     }
 
     #[test]
     fn claude_does_not_see_its_own_harvest_twice() {
         let (_td, ctx) = setup();
         let root = ctx.repo.as_ref().unwrap().root.clone();
-        let mems = vec![m(Scope::Project, "github.com/acme/dialf", "", "DialF uses TCP 8765", "claude", "nixps-0001")];
+        let mems = vec![m(Scope::Repo("github.com/acme/dialf".into()), "DialF uses TCP 8765", "claude", "nixps-0001")];
         apply_memory(Agent::Claude, &ctx, &mems);
         apply_memory(Agent::Codex, &ctx, &mems);
         assert!(!read(root.join("CLAUDE.local.md")).contains("TCP 8765"));
@@ -548,8 +603,8 @@ mod tests {
     fn claude_sees_its_own_global_harvest_in_global_file() {
         let (_td, ctx) = setup();
         let mems = vec![
-            m(Scope::Global, "", "", "Prefers ripgrep", "claude", "nixps-0001"),
-            m(Scope::Machine, "", "nixps-0001", "nixps runs NixOS", "claude", "nixps-0001"),
+            m(Scope::Global, "Prefers ripgrep", "claude", "nixps-0001"),
+            m(Scope::Host("nixps-0001".into()), "nixps runs NixOS", "claude", "nixps-0001"),
         ];
         apply_memory(Agent::Claude, &ctx, &mems);
         let global = read(ctx.home.join(".claude/CLAUDE.md"));
@@ -562,7 +617,7 @@ mod tests {
         let root = ctx.repo.as_ref().unwrap().root.clone();
         std::fs::write(root.join("AGENTS.md"), "team file\n").unwrap();
         run_git(&root, &["add", "AGENTS.md"]);
-        let mems = vec![m(Scope::Project, "github.com/acme/dialf", "", "DialF uses TCP 8765", "cli", "x")];
+        let mems = vec![m(Scope::Repo("github.com/acme/dialf".into()), "DialF uses TCP 8765", "cli", "x")];
         let report = apply_memory(Agent::Codex, &ctx, &mems);
         let line = report.iter().find(|l| l.target.ends_with("AGENTS.md") && !l.target.starts_with('~')).unwrap();
         assert_eq!(line.mark, Mark::Skipped);
@@ -605,7 +660,7 @@ mod tests {
         let victim = ctx.home.join("victim.txt");
         std::fs::write(&victim, "precious\n").unwrap();
         std::os::unix::fs::symlink(&victim, root.join(".AGENTS.md.atem-tmp")).unwrap();
-        let mems = vec![m(Scope::Project, "github.com/acme/dialf", "", "DialF uses TCP 8765", "cli", "x")];
+        let mems = vec![m(Scope::Repo("github.com/acme/dialf".into()), "DialF uses TCP 8765", "cli", "x")];
         apply_memory(Agent::Codex, &ctx, &mems);
         assert_eq!(read(victim), "precious\n");
         let agents = root.join("AGENTS.md");
@@ -623,7 +678,7 @@ mod tests {
         std::fs::write(&real, "# mine\n").unwrap();
         let link = ctx.home.join(".claude/CLAUDE.md");
         std::os::unix::fs::symlink("../dotfiles/CLAUDE.md", &link).unwrap();
-        let r = apply_memory(Agent::Claude, &ctx, &[m(Scope::Global, "", "", "Prefers ripgrep", "cli", "x")]);
+        let r = apply_memory(Agent::Claude, &ctx, &[m(Scope::Global, "Prefers ripgrep", "cli", "x")]);
         assert_eq!(r[0].mark, Mark::Applied, "{:?}", r[0]);
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         let text = read(real);
@@ -635,15 +690,11 @@ mod tests {
     }
 
     #[test]
-    fn rows_of_a_project_not_on_this_machine_are_never_applied() {
+    fn rows_of_a_repo_this_host_cant_name_are_never_applied() {
         let (_td, ctx) = setup();
         let unnamed = "h1.0123abcd.abababababababababababababababababababababababababababababababab";
-        let mems = vec![
-            m(Scope::Project, unnamed, "", "Elsewhere deploys on Fridays", "cli", "x"),
-            // A relay can't route an unnamed fact into the global block either.
-            m(Scope::Global, unnamed, "", "Global but unnamed", "cli", "x"),
-        ];
-        let skills = vec![sk(Scope::Project, unnamed, "ship", 1, "# ship"), sk(Scope::Global, unnamed, "lint", 1, "# lint")];
+        let mems = vec![m(Scope::Repo(unnamed.into()), "Elsewhere deploys on Fridays", "cli", "x")];
+        let skills = vec![sk(Scope::Repo(unnamed.into()), "ship", 1, "# ship")];
         for agent in Agent::all() {
             apply_memory(agent, &ctx, &mems);
             assert!(apply_skills(agent, &ctx, &skills).is_empty(), "{agent:?}");
@@ -652,16 +703,100 @@ mod tests {
         let text = [ctx.home.join(".claude/CLAUDE.md"), ctx.home.join(".codex/AGENTS.md"), repo.root.join("CLAUDE.local.md"), repo.root.join("AGENTS.md")]
             .into_iter().map(read).collect::<String>();
         assert!(text.contains("<!-- atem:memory"), "the blocks were written: {text}");
-        assert!(!text.contains("Fridays") && !text.contains("unnamed"), "{text}");
+        assert!(!text.contains("Fridays"), "{text}");
         for dir in [".claude/skills", ".agents/skills"] {
-            assert!(!ctx.home.join(dir).join("lint").exists() && !repo.root.join(dir).join("ship").exists(), "{dir}");
+            assert!(!repo.root.join(dir).join("ship").exists(), "{dir}");
         }
+    }
+
+    /// The directories under `root` and what each installed skill's text is.
+    fn installed(root: &Path) -> Vec<(String, String)> {
+        let mut dirs: Vec<(String, String)> = std::fs::read_dir(root).into_iter().flatten().flatten()
+            .map(|e| (e.file_name().to_string_lossy().to_string(), read(e.path().join("SKILL.md"))))
+            .collect();
+        dirs.sort();
+        dirs
+    }
+
+    fn named(names: &[(&str, &str)]) -> Vec<(String, String)> {
+        names.iter().map(|(name, text)| (name.to_string(), text.to_string())).collect()
+    }
+
+    #[test]
+    fn skills_that_share_a_name_keep_it_for_the_closest_scope() {
+        let (_td, ctx) = setup();
+        let host = || Scope::Host("nixps-0001".into());
+        let user = ctx.home.join(".claude/skills");
+        let checkout = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
+        let mut skills = vec![
+            sk(dialf(), "deploy", 1, "repo"),
+            sk(project(DIALF), "deploy", 1, "project"),
+            sk(host(), "deploy", 1, "host"),
+            sk(Scope::Global, "deploy", 1, "global"),
+            sk(host(), "lint", 1, "host"),
+            sk(Scope::Global, "lint", 1, "global"),
+        ];
+        apply_skills(Agent::Claude, &ctx, &skills);
+        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-project", "project")]));
+        assert_eq!(installed(&user), named(&[
+            ("deploy-global", "global"), ("deploy-host", "host"), ("lint", "host"), ("lint-global", "global"),
+        ]));
+
+        // Two projects' skills share it: each by its project's address.
+        skills.push(sk(project(OPS), "deploy", 1, "ops"));
+        apply_skills(Agent::Claude, &ctx, &skills);
+        assert_eq!(installed(&checkout), named(&[("deploy", "repo"), ("deploy-dialf", "project"), ("deploy-ops", "ops")]));
+
+        // The names go back once nothing else has them.
+        skills.retain(|s| s.scope == Scope::Global);
+        for scope in [dialf(), project(DIALF), project(OPS), host()] {
+            let mut gone = sk(scope, "deploy", 2, "");
+            gone.deleted = true;
+            skills.push(gone.clone());
+            gone.name = "lint".into();
+            skills.push(gone);
+        }
+        apply_skills(Agent::Claude, &ctx, &skills);
+        assert_eq!(installed(&checkout), named(&[]));
+        assert_eq!(installed(&user), named(&[("deploy", "global"), ("lint", "global")]));
+    }
+
+    #[test]
+    fn a_skill_named_as_another_ones_scoped_name_keeps_its_own() {
+        let (_td, ctx) = setup();
+        let skills = [
+            sk(Scope::Global, "deploy", 1, "global"),
+            sk(Scope::Host("nixps-0001".into()), "deploy", 1, "host"),
+            sk(Scope::Global, "deploy-global", 1, "its own name"),
+        ];
+        let r = apply_skills(Agent::Claude, &ctx, &skills);
+        assert_eq!(installed(&ctx.home.join(".claude/skills")), named(&[("deploy", "host"), ("deploy-global", "its own name")]));
+        let clash: Vec<_> = r.iter().filter(|l| l.mark == Mark::Clash).collect();
+        assert_eq!(clash.len(), 1);
+        assert_eq!(clash[0].detail, "skipped: another skill has that name (global)");
+    }
+
+    #[test]
+    fn a_skill_that_no_longer_applies_is_removed_from_the_checkout() {
+        let (_td, mut ctx) = setup();
+        let skills = [sk(dialf(), "run", 1, "# run"), sk(project(OPS), "page", 1, "# page")];
+        apply_skills(Agent::Claude, &ctx, &skills);
+        let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills");
+        assert_eq!(installed(&dir).len(), 2);
+        ctx.applied.retain(|scope| *scope != project(OPS));
+        apply_skills(Agent::Claude, &ctx, &skills);
+        assert_eq!(installed(&dir), named(&[("run", "# run")]));
+        // A directory of a skill this store doesn't have is left.
+        ctx.applied.push(project(OPS));
+        apply_skills(Agent::Claude, &ctx, &skills);
+        apply_skills(Agent::Claude, &ctx, &[]);
+        assert_eq!(installed(&dir).len(), 2);
     }
 
     #[test]
     fn skills_written_for_both_agents() {
         let (_td, ctx) = setup();
-        let skills = vec![sk(Scope::Global, "", "deploy-check", 3, "# deploy")];
+        let skills = vec![sk(Scope::Global, "deploy-check", 3, "# deploy")];
         let r1 = apply_skills(Agent::Claude, &ctx, &skills);
         let r2 = apply_skills(Agent::Codex, &ctx, &skills);
         assert_eq!(r1[0].mark, Mark::Applied);
@@ -676,7 +811,7 @@ mod tests {
         let dir = ctx.home.join(".claude/skills/review");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("SKILL.md"), "# mine").unwrap();
-        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "", "review", 1, "# theirs")]);
+        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "review", 1, "# theirs")]);
         assert_eq!(r[0].mark, Mark::Clash);
         assert_eq!(read(dir.join("SKILL.md")), "# mine");
     }
@@ -684,14 +819,14 @@ mod tests {
     #[test]
     fn drifted_skill_is_not_overwritten_or_removed() {
         let (_td, ctx) = setup();
-        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "", "demo", 1, "# v1")]);
+        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")]);
         let f = ctx.home.join(".claude/skills/demo/SKILL.md");
         std::fs::write(&f, "# my edit").unwrap();
-        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "", "demo", 2, "# v2")]);
+        let r = apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 2, "# v2")]);
         assert_eq!(r[0].mark, Mark::Skipped);
-        assert!(r[0].detail.contains("atem skill add"));
-        assert!(r[0].detail.contains("--scope global"), "{}", r[0].detail);
-        let mut gone = sk(Scope::Global, "", "demo", 3, "");
+        let at = ctx.home.join(".claude/skills/demo");
+        assert_eq!(r[0].detail, format!("skipped: edited locally — run `atem skill add {}` to push the edit", at.display()));
+        let mut gone = sk(Scope::Global, "demo", 3, "");
         gone.deleted = true;
         apply_skills(Agent::Claude, &ctx, &[gone]);
         assert_eq!(read(f), "# my edit");
@@ -700,8 +835,8 @@ mod tests {
     #[test]
     fn deleted_managed_skill_is_removed() {
         let (_td, ctx) = setup();
-        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "", "demo", 1, "# v1")]);
-        let mut gone = sk(Scope::Global, "", "demo", 2, "");
+        apply_skills(Agent::Claude, &ctx, &[sk(Scope::Global, "demo", 1, "# v1")]);
+        let mut gone = sk(Scope::Global, "demo", 2, "");
         gone.deleted = true;
         let r = apply_skills(Agent::Claude, &ctx, &[gone]);
         assert_eq!(r[0].detail, "removed");
@@ -709,11 +844,11 @@ mod tests {
     }
 
     #[test]
-    fn project_skill_only_in_matching_repo_and_excluded() {
+    fn a_repos_skill_is_only_in_its_checkout_and_excluded() {
         let (_td, ctx) = setup();
         let r = apply_skills(Agent::Claude, &ctx, &[
-            sk(Scope::Project, "github.com/acme/dialf", "dialf-run", 1, "# run"),
-            sk(Scope::Project, "github.com/acme/other", "other-run", 1, "# other"),
+            sk(Scope::Repo("github.com/acme/dialf".into()), "dialf-run", 1, "# run"),
+            sk(Scope::Repo("github.com/acme/other".into()), "other-run", 1, "# other"),
         ]);
         assert_eq!(r.len(), 1);
         let root = &ctx.repo.as_ref().unwrap().root;

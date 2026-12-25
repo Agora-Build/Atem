@@ -503,10 +503,9 @@ pub async fn list(all: bool) -> anyhow::Result<()> {
                 return reader.list(&order);
             }
             let mut known = vec![Scope::Global];
-            let names =
-                crate::memory::repo_names::RepoNames::load_from(&local.cred.repo_names)
-                    .map(|n| n.repos(local.list.account_id()))
-                    .unwrap_or_default();
+            let names = crate::memory::repo_names::RepoNames::load_from(&local.cred.repo_names)
+                .map(|n| n.repos(local.list.account_id()))
+                .unwrap_or_default();
             for key in order.iter().filter_map(repo_of).chain(names) {
                 if let Ok(scope) = Scope::repo(&key)
                     && !known.contains(&scope)

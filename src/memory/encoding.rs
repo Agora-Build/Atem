@@ -98,20 +98,13 @@ unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
 }
 
 /// Bytes that may be secret, wiped whole with [`wipe`] when dropped: made at
-/// their final size (`copy_of`, `zeroed`, `from_vec`, or
-/// `WipingBuf::into_secret`), they
+/// their final size (`zeroed`, `from_vec` or `WipingBuf::into_secret`), they
 /// can be written in place but never grow, so no reallocation leaves an
 /// unwiped copy behind.
 #[derive(Default)]
 pub(crate) struct SecretBytes(Vec<u8>);
 
 impl SecretBytes {
-    pub(crate) fn copy_of(bytes: &[u8]) -> Self {
-        let mut vec = Vec::with_capacity(bytes.len());
-        vec.extend_from_slice(bytes);
-        Self(vec)
-    }
-
     /// `len` zero bytes, to read into.
     pub(crate) fn zeroed(len: usize) -> Self {
         Self(vec![0; len])
@@ -121,12 +114,6 @@ impl SecretBytes {
     /// business): e.g. what an AEAD returned.
     pub(crate) fn from_vec(vec: Vec<u8>) -> Self {
         Self(vec)
-    }
-
-    /// Keeps the first `len` bytes; the rest stays in the allocation until
-    /// the drop wipes it.
-    pub(crate) fn truncate(&mut self, len: usize) {
-        self.0.truncate(len);
     }
 
     /// Wipes the whole allocation, used bytes and spare capacity.
@@ -277,14 +264,11 @@ mod tests {
         // SAFETY: marks the spare capacity, as an earlier, longer use would.
         unsafe { std::ptr::write_bytes(vec.as_mut_ptr().add(17), 0xAA, 4096 - 17) };
         let mut secret = SecretBytes::from_vec(vec);
-        secret.truncate(6);
-        assert_eq!(&secret[..], b"SECRET");
         let (ptr, capacity) = (secret.0.as_ptr(), secret.0.capacity());
         secret.wipe_all();
         // SAFETY: the allocation is still live and every byte was written.
         let all = unsafe { std::slice::from_raw_parts(ptr, capacity) };
         assert!(all.iter().all(|byte| *byte == 0));
-        assert_eq!(SecretBytes::copy_of(b"abc").0.capacity(), 3, "exact size");
         let mut buf = WipingBuf::with_capacity(8);
         buf.append(b"abcdef");
         assert_eq!(&buf.into_secret()[..], b"abcdef");

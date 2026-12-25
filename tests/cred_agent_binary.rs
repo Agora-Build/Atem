@@ -188,11 +188,14 @@ fn the_real_agent_answers_several_requests_on_one_connection() {
 
 /// A `Crypt` frame by hand (src/memory/agent_frame.rs): 0xFF, kind 1, the op
 /// count and the body length (little-endian), then the body: the astation id
-/// and one keyed hash (tag 3) of `value`, each field a 4-byte length first.
-fn keyed_hash_frame(kind: u8, value: &[u8]) -> Vec<u8> {
+/// and one op (tag 7) that asks for the row scope of repo `repo` under the
+/// current key (no kid: a list of none, its length 8 bytes), each text a
+/// 4-byte length first.
+fn repo_scope_frame(kind: u8, repo: &[u8]) -> Vec<u8> {
     let field = |bytes: &[u8]| [&(bytes.len() as u32).to_le_bytes()[..], bytes].concat();
     // 11 bytes: no length byte of the frames these tests send is a newline.
-    let body = [field(b"astation-01"), vec![3], field(value)].concat();
+    let head = [field(b"astation-01"), vec![7]].concat();
+    let body = [head, field(b"repo"), field(repo), vec![0; 8]].concat();
     let mut frame = vec![0xFF, kind];
     frame.extend_from_slice(&1u32.to_le_bytes());
     frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -233,11 +236,11 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
         .unwrap();
     replies.read_line(&mut line).unwrap();
     let status: serde_json::Value = serde_json::from_str(&line).unwrap();
-    assert_eq!(status["reply"]["frames"], 1, "{status}");
+    assert_eq!(status["reply"]["frames"], 2, "{status}");
     // A frame: the locked agent's refusal comes back as a JSON frame (kind
     // 2, no results) worded as on a line.
     (&stream)
-        .write_all(&keyed_hash_frame(1, b"SECRET"))
+        .write_all(&repo_scope_frame(1, b"SECRET"))
         .unwrap();
     let mut head = [0u8; 10];
     replies.read_exact(&mut head).unwrap();
@@ -259,7 +262,7 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     replies.read_line(&mut line).unwrap();
     assert!(line.contains("\"ok\":true"), "{line}");
     // A malformed frame (unknown kind) closes the connection unanswered.
-    (&stream).write_all(&keyed_hash_frame(9, b"x")).unwrap();
+    (&stream).write_all(&repo_scope_frame(9, b"x")).unwrap();
     let mut byte = [0u8; 1];
     assert!(matches!(replies.read(&mut byte), Ok(0) | Err(_)));
     // A connection that never agreed reads the same bytes as one line (the
@@ -268,7 +271,7 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     other
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
-    let mut frame = keyed_hash_frame(1, b"x");
+    let mut frame = repo_scope_frame(1, b"x");
     assert!(!frame.contains(&b'\n'), "{frame:?}");
     frame.push(b'\n');
     (&other).write_all(&frame).unwrap();
@@ -289,7 +292,7 @@ fn the_real_agent_reads_crypt_frames_on_a_connection_whose_status_offered_them()
     other_replies.read_line(&mut line).unwrap();
     let status: serde_json::Value = serde_json::from_str(&line).unwrap();
     assert_eq!(status["ok"], true, "{status}");
-    assert_eq!(status["reply"]["frames"], 1, "{status}");
+    assert_eq!(status["reply"]["frames"], 2, "{status}");
     // The agent still serves.
     assert_eq!(status_at(&socket).unwrap()["ok"], true);
 }

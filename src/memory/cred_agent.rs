@@ -419,7 +419,7 @@ pub struct KeyReport {
 }
 
 impl KeyReport {
-    fn to_wire(&self) -> KeyReportWire {
+    pub(crate) fn to_wire(&self) -> KeyReportWire {
         KeyReportWire {
             status: self.status.to_json(),
             migration: self.migration.as_ref().map(MigrationReport::to_json),
@@ -1557,8 +1557,7 @@ impl CredAgent {
                         label,
                     )?;
                 }
-                let names =
-                    super::repo_names::RepoNames::load_from(&self.paths.repo_names)?;
+                let names = super::repo_names::RepoNames::load_from(&self.paths.repo_names)?;
                 let report = super::credential_projects::seal_report(
                     &unlocked.keys,
                     &entry.data_account,
@@ -2740,7 +2739,10 @@ pub(crate) fn error_of<T>(result: Result<T>) -> String {
 #[cfg(test)]
 pub(crate) fn holds_k(agent: &dyn CredAgentApi, astation_id: &str) -> bool {
     agent
-        .crypt(astation_id, vec![CryptOp::seal("mem", "content", b"x")])
+        .crypt(
+            astation_id,
+            vec![crate::memory::test_rows::seal_op("v", "x")],
+        )
         .is_ok()
 }
 

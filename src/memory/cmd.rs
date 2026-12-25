@@ -930,12 +930,12 @@ mod tests {
     fn status_names_the_held_skill_versions() {
         assert_eq!(held_skills_line(&[]), None);
         let held = |name: &str, version| HeldSkill {
-            scope: Scope::Global, project: String::new(), name: name.into(), version, seq: 9,
+            scope: Scope::Global, name: name.into(), version, seq: 9,
             reason: "encrypted field authentication failed".into(),
         };
         assert_eq!(
             held_skills_line(&[held("deploy", 2), held("lint", 5)]).unwrap(),
-            "unreadable: 2 skill version(s) that don't open on this machine (deploy v2, lint v5); held, never installed, until a later version replaces them"
+            "unreadable: 2 skill version(s) that don't open on this host (deploy v2, lint v5); held, never installed, until a later version replaces them"
         );
     }
 
@@ -988,6 +988,7 @@ mod tests {
 
     #[test]
     fn history_chains_run_oldest_first() {
+        let (_td, ctx) = skill_ctx();
         let ms = vec![
             hist("mem_c", "port 9100", 30, None, None),
             hist("mem_x", "unrelated", 5, None, None),
@@ -996,23 +997,24 @@ mod tests {
         ];
         let chains: Vec<Vec<String>> = history_chains(&ms).into_iter().map(|c| c.into_iter().map(|m| m.id).collect()).collect();
         assert_eq!(chains, vec![vec!["mem_x".to_string()], vec!["mem_a".into(), "mem_b".into(), "mem_c".into()]]);
-        let lines = render_history(&history_chains(&ms), None, false);
+        let lines = render_history(&history_chains(&ms), &ctx, false);
         assert!(lines[0].starts_with("  1. x "), "{}", lines[0]);
         assert!(lines[1].starts_with("  2. a ") && lines[1].contains("1970-01-01 → 1970-01-01"), "{}", lines[1]);
         assert!(lines[2].starts_with("     b "), "{}", lines[2]);
         assert!(lines[3].starts_with("     c ") && lines[3].contains("→ now"), "{}", lines[3]);
-        let full = render_history(&history_chains(&ms), None, true);
+        let full = render_history(&history_chains(&ms), &ctx, true);
         assert!(full.iter().any(|l| l == "  2. mem_a"), "{:?}", full);
         assert!(full.iter().any(|l| l.contains("status:       replaced")), "{:?}", full);
         assert!(full.iter().any(|l| l.contains("replaced_by:  mem_b")), "{:?}", full);
-        assert_eq!(render_history(&[], None, false), vec!["(no memories)".to_string()]);
+        assert_eq!(render_history(&[], &ctx, false), vec!["(no memories)".to_string()]);
     }
 
     #[test]
     fn full_record_shows_every_timestamp_and_the_whole_content() {
+        let (_td, ctx) = skill_ctx();
         let mut m = hist("mem_8245ecf61c944756afcca86b8c16e6fe", "line one\nline two", 86_400, Some(2 * 86_400), Some("mem_next"));
         m.valid_at = Some(3_600 + 86_400);
-        let rec = full_record(&m, None);
+        let rec = full_record(&m, &ctx);
         assert_eq!(rec[0], "mem_8245ecf61c944756afcca86b8c16e6fe");
         let has = |s: &str| rec.iter().any(|l| l.contains(s));
         assert!(has("created_at:   1970-01-02 00:00"), "{:?}", rec);
@@ -1092,14 +1094,10 @@ mod tests {
         use clap::Parser;
         let ok = |args: &[&str]| crate::cli::Cli::try_parse_from(args).is_ok();
         assert!(ok(&["atem", "memory", "search", "tcp port"]));
-        assert!(ok(&["atem", "memory", "search", "端口", "--scope", "project", "--project", "github.com/a/b", "--history", "--limit", "5"]));
+        assert!(ok(&["atem", "memory", "search", "端口", "--repo", "github.com/a/b", "--history", "--limit", "5"]));
         assert!(!ok(&["atem", "memory", "search", "x", "--limit", "many"]));
-    }
-
-    #[test]
-    fn default_scope_depends_on_repo() {
-        assert_eq!(default_scope(true), Scope::Project);
-        assert_eq!(default_scope(false), Scope::Global);
+        assert!(!ok(&["atem", "memory", "search", "x", "--scope", "machine"]));
+        assert!(!ok(&["atem", "memory", "search", "x", "--scope", "repo", "--project", "dialf"]));
     }
 
     #[test]
@@ -1126,6 +1124,10 @@ mod tests {
         assert!(harvest_enabled_in("[memory]\nharvest_claude = true\n"));
     }
 
+    fn dialf() -> Scope {
+        Scope::Repo("github.com/acme/dialf".into())
+    }
+
     fn skill_ctx() -> (tempfile::TempDir, Ctx) {
         let td = tempfile::tempdir().unwrap();
         let base = td.path().canonicalize().unwrap();
@@ -1138,34 +1140,36 @@ mod tests {
             repo: Some(crate::memory::repo::RepoInfo { root, key: "github.com/acme/dialf".into(), label: "github.com/acme/dialf".into() }),
             atem_id: "nixps-0001".into(),
             allow_tracked: false,
+            projects: Default::default(),
+            applied: vec![dialf(), Scope::Host("nixps-0001".into()), Scope::Global],
         };
         (td, ctx)
     }
 
-    fn project_skill(name: &str) -> Skill {
+    fn repo_skill(name: &str) -> Skill {
         let mut files = std::collections::BTreeMap::new();
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         Skill {
-            scope: Scope::Project, project: "github.com/acme/dialf".into(), name: name.into(), version: 4,
+            scope: dialf(), name: name.into(), version: 4,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 0,
         }
     }
 
     #[test]
-    fn skill_add_from_managed_project_dir_keeps_project_scope() {
+    fn skill_add_from_a_managed_dir_keeps_its_scope_and_name() {
         let (_td, ctx) = skill_ctx();
-        let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills/dialf-run");
-        skills_fs::write_skill_dir(&dir, &project_skill("dialf-run")).unwrap();
+        // Installed under another name (`adapters::installs`).
+        let dir = ctx.repo.as_ref().unwrap().root.join(".claude/skills/dialf-run-repo");
+        skills_fs::write_skill_dir(&dir, &repo_skill("dialf-run")).unwrap();
         std::fs::write(dir.join("SKILL.md"), "# edited").unwrap();
-        let t = resolve_skill_add_target(&dir, None, None, &ctx).unwrap();
-        assert_eq!(t, SkillAddTarget {
-            scope: Scope::Project, project: "github.com/acme/dialf".into(), name: "dialf-run".into(), write_marker: true,
-        });
+        assert_eq!(marked_scope(&dir), Some(dialf()));
+        let t = resolve_skill_add_target(&dir, dialf(), None, &ctx).unwrap();
+        assert_eq!(t, SkillAddTarget { scope: dialf(), name: "dialf-run".into(), write_marker: true });
         // Explicitly pushing it somewhere else leaves this dir's marker alone.
-        let g = resolve_skill_add_target(&dir, Some(Scope::Global), None, &ctx).unwrap();
-        assert_eq!((g.scope, g.project.as_str(), g.write_marker), (Scope::Global, "", false));
-        let renamed = resolve_skill_add_target(&dir, None, Some("other".into()), &ctx).unwrap();
+        let g = resolve_skill_add_target(&dir, Scope::Global, Some("dialf-run".into()), &ctx).unwrap();
+        assert_eq!((g.scope, g.write_marker), (Scope::Global, false));
+        let renamed = resolve_skill_add_target(&dir, dialf(), Some("other".into()), &ctx).unwrap();
         assert!(!renamed.write_marker);
     }
 
@@ -1175,16 +1179,18 @@ mod tests {
         let own = ctx.home.join(".claude/skills/review");
         std::fs::create_dir_all(&own).unwrap();
         std::fs::write(own.join("SKILL.md"), "# mine").unwrap();
-        let t = resolve_skill_add_target(&own, None, None, &ctx).unwrap();
-        assert_eq!((t.scope, t.name.as_str(), t.write_marker), (Scope::Global, "review", true));
-        // Same dir pushed as a project skill isn't at that scope's location.
-        assert!(!resolve_skill_add_target(&own, Some(Scope::Project), None, &ctx).unwrap().write_marker);
+        assert_eq!(marked_scope(&own), None);
+        for scope in [Scope::Global, Scope::Host("nixps-0001".into())] {
+            let t = resolve_skill_add_target(&own, scope.clone(), None, &ctx).unwrap();
+            assert_eq!(t, SkillAddTarget { scope, name: "review".into(), write_marker: true });
+        }
+        // Same dir pushed as a repo's skill isn't at that scope's location.
+        assert!(!resolve_skill_add_target(&own, dialf(), None, &ctx).unwrap().write_marker);
         // A skill dir anywhere else stays unmanaged.
         let elsewhere = td.path().join("src/review");
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("SKILL.md"), "# mine").unwrap();
-        assert!(!resolve_skill_add_target(&elsewhere, None, None, &ctx).unwrap().write_marker);
-        assert!(resolve_skill_add_target(&own, Some(Scope::Machine), None, &ctx).is_err());
+        assert!(!resolve_skill_add_target(&elsewhere, Scope::Global, None, &ctx).unwrap().write_marker);
     }
 
     #[test]
@@ -1284,7 +1290,7 @@ mod tests {
         let mut files = std::collections::BTreeMap::new();
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         Skill {
-            scope: Scope::Global, project: String::new(), name: name.into(), version,
+            scope: Scope::Global, name: name.into(), version,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(), created_at: 1, deleted: false, seq: 1,
         }
@@ -1309,8 +1315,8 @@ mod tests {
         let mine = global_skill("deploy", 2);
         s.put_skill(&mine).unwrap();
         s.enqueue(&PendingOp::PushSkill { skill: mine.clone(), base_version: 1 }).unwrap();
-        let err = purge_skill(&s, Scope::Global, "", "deploy", Some(vec![1]), no_history, never).await.unwrap_err();
-        assert!(err.to_string().contains("Run `atem sync`, then check `atem skill history deploy`"), "{err}");
+        let err = purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![1]), no_history, never).await.unwrap_err();
+        assert!(err.to_string().contains("Run `atem sync`, then check `atem skill history deploy --scope global`"), "{err}");
         assert!(purges(&s).is_empty());
         // --all-versions goes.
         let asked = std::cell::RefCell::new(String::new());
@@ -1318,7 +1324,7 @@ mod tests {
             *asked.borrow_mut() = question.to_string();
             Ok(true)
         };
-        assert!(purge_skill(&s, Scope::Global, "", "deploy", None, no_history, yes).await.unwrap());
+        assert!(purge_skill(&s, &Scope::Global, "global", "deploy", None, no_history, yes).await.unwrap());
         assert!(asked.borrow().starts_with("Erase every version of skill 'deploy' (global)"), "{}", asked.borrow());
         assert_eq!(purges(&s).len(), 1);
 
@@ -1335,20 +1341,20 @@ mod tests {
             s.enqueue(&PendingOp::PushSkill { skill: edit, base_version: 2 }).unwrap();
             Ok(true)
         };
-        let err = purge_skill(&s, Scope::Global, "", "deploy", Some(vec![2]), history, edit_meanwhile).await.unwrap_err();
+        let err = purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), history, edit_meanwhile).await.unwrap_err();
         assert!(err.to_string().contains("hasn't synced yet"), "{err}");
         assert!(purges(&s).is_empty());
-        assert!(!s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted);
+        assert!(!s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted);
 
         // Nothing unsynced: the version purge is queued, the local copy
         // (that version) tombstoned; declining changes nothing.
         let s = Store::open_in_memory().unwrap();
         s.put_skill(&global_skill("deploy", 2)).unwrap();
-        assert!(!purge_skill(&s, Scope::Global, "", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(false)).await.unwrap());
+        assert!(!purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(false)).await.unwrap());
         assert!(purges(&s).is_empty());
-        assert!(purge_skill(&s, Scope::Global, "", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(true)).await.unwrap());
-        assert_eq!(purges(&s), vec![PendingOp::PurgeSkill { scope: Scope::Global, project: String::new(), name: "deploy".into(), versions: Some(vec![2]) }]);
-        assert!(s.get_skill(Scope::Global, "", "deploy").unwrap().unwrap().deleted);
+        assert!(purge_skill(&s, &Scope::Global, "global", "deploy", Some(vec![2]), || async { None }, |_: &str| Ok(true)).await.unwrap());
+        assert_eq!(purges(&s), vec![PendingOp::PurgeSkill { scope: Scope::Global, name: "deploy".into(), versions: Some(vec![2]) }]);
+        assert!(s.get_skill(&Scope::Global, "deploy").unwrap().unwrap().deleted);
     }
 
     #[test]
@@ -1374,7 +1380,10 @@ mod tests {
     fn restore_report_keeps_only_that_skills_lines() {
         use crate::memory::adapters::{Mark, ReportLine};
         let td = tempfile::tempdir().unwrap();
-        let ctx = Ctx { home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false };
+        let ctx = Ctx {
+            home: td.path().to_path_buf(), repo: None, atem_id: "m1".into(), allow_tracked: false,
+            projects: Default::default(), applied: vec![Scope::Host("m1".into()), Scope::Global],
+        };
         let l = |target: &str, detail: &str| ReportLine { mark: Mark::Clash, target: target.into(), detail: detail.into() };
         let report = vec![
             l("~/.claude/CLAUDE.md", "3 memories"),
@@ -1382,9 +1391,10 @@ mod tests {
             l("~/.agents/skills/demo", "skipped: unmanaged skill with same name"),
             l("~/.claude/skills/demo2", "v1"),
         ];
-        let got = skill_report_lines(&report, &ctx, Scope::Global, "demo");
+        let skills = [global_skill("demo", 1), global_skill("demo2", 1)];
+        let got = skill_report_lines(&report, &ctx, &skills, &Scope::Global, "demo");
         assert_eq!(got.len(), 2, "{got:?}");
         assert!(got[0].contains("edited locally") && got[1].contains("unmanaged skill"));
-        assert!(skill_report_lines(&report, &ctx, Scope::Project, "demo").is_empty());
+        assert!(skill_report_lines(&report, &ctx, &skills, &Scope::Host("m1".into()), "demo").is_empty());
     }
 }

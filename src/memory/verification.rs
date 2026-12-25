@@ -1473,12 +1473,11 @@ mod ceremony_tests {
         assert!(!key.may_open("0123abcd"));
         let context =
             EncryptionContext::for_astation_with(ASTATION_ID, &paths, agent.clone()).unwrap();
-        let plain = crate::memory::model::Memory {
-            id: "mem-1".into(),
-            content: "relay text".into(),
-            ..Default::default()
-        };
-        assert!(context.decrypt_memory(plain).is_err(), "plain text refused");
+        assert_eq!(
+            context.unreadable_text("relay text"),
+            Some(crate::memory::crypto::Unreadable::Plain),
+            "plain text refused"
+        );
         // The manager's same state over the channel counts.
         let signed =
             atem_client::account_key::SignedStatement::from_json(replayed.as_ref().unwrap())
@@ -1574,7 +1573,7 @@ mod ceremony_tests {
     }
 
     #[test]
-    fn a_first_verification_forgets_project_names_stored_before_it() {
+    fn a_first_verification_forgets_repo_names_stored_before_it() {
         let dir = tempfile::tempdir().unwrap();
         // A project name stored for the account before any Astation
         // verified it: not trusted, dropped by the first verification.
@@ -2324,7 +2323,7 @@ mod ceremony_tests {
     /// crash too); a re-pair under another account still drops a name
     /// stored before that account was verified.
     #[test]
-    fn a_custody_re_pair_of_the_same_account_keeps_its_project_names() {
+    fn a_custody_re_pair_of_the_same_account_keeps_its_repo_names() {
         for crash in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let (paths, agent, fake, _) = old_device_unlocked(dir.path());
