@@ -3471,6 +3471,14 @@ impl HostBridge {
         }
     }
 
+    /// Whether the worker still owes the answer to the write of the prompt
+    /// `request_id`: until then it may have written nothing.
+    pub(super) fn prompt_unanswered(&self, request_id: &str) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::Prompt(id) if id == request_id))
+    }
+
     /// Host-work's prompt `request_id`, `executing` at the start, still
     /// waits for its adopted worker's chat to be reconciled (R9.14 items 5,
     /// 6; `SessionHost::recover` has the order at a start). Until then its

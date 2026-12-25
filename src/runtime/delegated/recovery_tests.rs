@@ -217,7 +217,7 @@ fn recovery_runs_in_the_designs_order() {
         assert_eq!(steps[2], RecoveryStep::PendingIntents(vec![]));
         assert_eq!(
             reconciled(&steps, &accepted).as_deref(),
-            Some("delivered (host not ready)")
+            Some("delivered (agent working)")
         );
         assert_eq!(reconciled(&steps, &running).as_deref(), Some("working"));
         assert_eq!(reconciled(&steps, &late), None);
@@ -227,7 +227,7 @@ fn recovery_runs_in_the_designs_order() {
         assert_eq!(said(&rig, &accepted), "delivered (agent working)");
         assert_eq!(
             attempts(&rig, &accepted),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
         // The gate opens: once the running turn ends, it runs, once.
@@ -244,12 +244,12 @@ fn recovery_runs_in_the_designs_order() {
 
 /// Design I.6.3 (a live attempt, by its receipt):
 /// an attempt committed but never submitted (absent from the journal: a
-/// crash between the commit and the submit) ends `not_admitted`, and one
-/// the session host had `accepted` is withdrawn at recovery (R9.14 item 6)
-/// and ends `withdrawn`: both tasks wait again, neither attempt is
+/// crash between the commit and the submit) and one the
+/// session host had `accepted`, withdrawn at recovery (R9.14 item 6), both
+/// end `not_started`: both tasks wait again, neither attempt is
 /// live or sent again, and each task then runs once, on a new attempt. A
 /// third attempt `accepted` at the crash is a tablet's, whose removal was
-/// carried before it: its attempt ends `withdrawn` and the task is Cancelled,
+/// carried before it: its attempt ends so too and the task is Cancelled,
 /// `sender removed`, never a second attempt.
 #[test]
 fn a_task_whose_attempt_never_started_waits_again() {
@@ -290,13 +290,13 @@ fn a_task_whose_attempt_never_started_waits_again() {
         let removal = log.remove("dev-tablet");
         carry(&mut rig, &log, removal);
         let steps = restart(&mut rig, root, &os, false, false);
-        let waiting = Some("delivered (host not ready)");
+        let waiting = Some("delivered (agent working)");
         assert_eq!(reconciled(&steps, &absent).as_deref(), waiting);
         assert_eq!(reconciled(&steps, &accepted).as_deref(), waiting);
         assert_eq!(said(&rig, &removed), "cancelled (sender removed)");
         assert_eq!(
             attempts(&rig, &removed),
-            [(removed_attempt.clone(), Some("withdrawn".into()))]
+            [(removed_attempt.clone(), Some("not_started".into()))]
         );
         let receipt = rig
             .bridge
@@ -312,11 +312,11 @@ fn a_task_whose_attempt_never_started_waits_again() {
         );
         assert_eq!(
             attempts(&rig, &absent),
-            [(absent_attempt.clone(), Some("not_admitted".into()))]
+            [(absent_attempt.clone(), Some("not_started".into()))]
         );
         assert_eq!(
             attempts(&rig, &accepted),
-            [(accepted_attempt.clone(), Some("withdrawn".into()))]
+            [(accepted_attempt.clone(), Some("not_started".into()))]
         );
         for attempt in [&absent_attempt, &accepted_attempt, &removed_attempt] {
             assert!(!rig.bridge.start_view().is_live(attempt));
@@ -348,8 +348,8 @@ fn a_task_whose_attempt_never_started_waits_again() {
 /// Design I.6.3 (`rejected` → no side effect): an attempt whose receipt the
 /// session host rejected `session closed` before the crash (the session
 /// closed while it waited `accepted`), and host-work never saw it: at the
-/// recovery the attempt ends `rejected`, never sent again, and its task waits
-/// for its agent, `no agent running`. That agent there again, it runs, once.
+/// recovery the attempt ends `not_started`, never sent again, and its task
+/// waits for its agent, which works. That turn over, it runs, once.
 #[test]
 fn a_rejected_attempt_with_its_session_closed_waits_for_its_agent() {
     use crate::session_protocol::host::DETAIL_SESSION_CLOSED;
@@ -379,11 +379,11 @@ fn a_rejected_attempt_with_its_session_closed_waits_for_its_agent() {
         let steps = restart(&mut rig, root, &os, false, true);
         assert_eq!(
             reconciled(&steps, &waiting).as_deref(),
-            Some("delivered (no agent running)")
+            Some("delivered (agent working)")
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("rejected".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
         rig.bridge.start_view().gates.open_own_station(ORIGIN);

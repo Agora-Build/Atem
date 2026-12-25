@@ -578,14 +578,17 @@ waits, Delivered, with the first of these reasons that holds
 never on its sender's channel
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6):
 
-- **Attempts.** Each dispatch is an attempt with a fresh `receipt_id`,
+- **Attempts.** Each dispatch is an attempt with a fresh id,
   committed before its submit. The host-local `host-work` principal submits
   it with the sender's provenance on the receipt (`task_id`, `sender`;
   session-v1 R9.14), acquiring the lease only while nobody holds it: no
   takeover, no local-input exception, no typing into a running tool or
   approval dialog. The prompt is rendered anew with a fresh tag. An attempt
   that the start check refuses while it waits `accepted` is withdrawn, and
-  the task waits on or is Cancelled, by what refused it.
+  the task waits on or is Cancelled, by what refused it. A prompt the
+  session's worker never wrote (someone took control, or an approval or a
+  question came on the screen) is sent again, with a new attempt, once the
+  agent is free.
 - **The receipt** decides what follows: Consumed, then Working, then what
   "Results" below says when the turn ends. A turn whose end can't be known
   (its agent exited, its receipt gone) leaves the task Paused, `needs a

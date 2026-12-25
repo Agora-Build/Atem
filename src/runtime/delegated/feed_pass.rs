@@ -831,7 +831,7 @@ impl HostBridge {
         then: Reason,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
-        use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
+        use crate::runtime::delegated::attempts::AttemptEnd;
         let store = self.work.store.as_ref().unwrap();
         let Some(mut r) = store.work(task_id)? else {
             return Ok(());
@@ -851,19 +851,14 @@ impl HostBridge {
         else {
             return Ok(());
         };
-        let end = match self.host.attempt_receipt(attempt_id, task_id) {
-            // Absent from the journal: never admitted (I.6.3).
-            None => AttemptEnd::NotAdmitted,
-            Some(rc) => match attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref())) {
-                Some(AttemptEnd::Started) => return Ok(()),
-                Some(end) => end,
-                None => {
-                    self.withdraw_attempt(&mut r, &attempt, Some(then), cx)?;
-                    return Ok(());
-                }
-            },
-        };
-        self.end_attempt(&mut r, &attempt, end, Some(then))
+        let receipt = self.host.attempt_receipt(attempt_id, task_id);
+        match AttemptEnd::of(receipt.map(|rc| rc.state)) {
+            Some(AttemptEnd::Started) => Ok(()),
+            Some(end) => self.end_attempt(&mut r, &attempt, end, Some(then)),
+            None => self
+                .withdraw_attempt(&mut r, &attempt, Some(then), cx)
+                .map(|_| ()),
+        }
     }
 
     /// The gate's feed part into the start view when it changed, the

@@ -812,7 +812,7 @@ fn receipt_becomes(rig: &Rig, rid: &str, field: &str, value: &str) {
 /// ends; the session host asks the start check, which withdraws the attempt
 /// (`withdrawn by the host`) while host-work's store still shows the
 /// attempt live. Released, host-work reads the withdrawal: the task waits
-/// again, `host not ready`, one attempt `withdrawn`, its prompt never
+/// again, `host not ready`, that attempt not started, its prompt never
 /// written.
 #[test]
 #[cfg_attr(
@@ -890,7 +890,7 @@ fn a_freeze_at_the_start_withdraws_the_attempt() {
     wait_stored(&rig, &held["task_id"], "delivered", GATE_CLOSED);
     assert_eq!(
         attempts(&rig, &held["task_id"]),
-        [(attempt, Some("withdrawn".to_string()))]
+        [(attempt, Some("not_started".to_string()))]
     );
     assert!(!input(&rig).contains("FROZEN_AT_START"));
 }
@@ -1071,10 +1071,7 @@ fn sigkill_at_each_crash_point() {
     complete_turn(&rig, &first["task_id"]);
     assert_eq!(input(&rig).matches("KILLED_AT_COMMIT").count(), 1);
     let all = attempts(&rig, &first["task_id"]);
-    assert_eq!(
-        all[0],
-        (committed[0].0.clone(), Some("not_admitted".into()))
-    );
+    assert_eq!(all[0], (committed[0].0.clone(), Some("not_started".into())));
     assert_eq!(
         ends(&rig, &first["task_id"])[1..],
         [Some("started".to_string())]
@@ -1098,7 +1095,7 @@ fn sigkill_at_each_crash_point() {
     assert_eq!(input(&rig).matches("KILLED_AFTER_ACCEPTED").count(), 1);
     let all = attempts(&rig, &second["task_id"]);
     assert_eq!(all.len(), 2, "{all:?}");
-    assert_eq!(all[0], (accepted, Some("withdrawn".into())));
+    assert_eq!(all[0], (accepted, Some("not_started".into())));
     assert_eq!(all[1].1.as_deref(), Some("started"));
 
     // 3. After `executing`, before the dispatch (on the other session).
@@ -1163,7 +1160,7 @@ fn sigkill_at_each_crash_point() {
     wait_stored(&rig, &held["task_id"], "delivered", ON_HOLD);
     assert_eq!(
         attempts(&rig, &held["task_id"]),
-        [(withdrawn.clone(), Some("withdrawn".into()))]
+        [(withdrawn.clone(), Some("not_started".into()))]
     );
     receipt_becomes(&rig, &withdrawn, "detail", "withdrawn at recovery");
     within("the hold's result sent", || {
@@ -1360,7 +1357,7 @@ fn sigkill_at_each_crash_point() {
     receipt_becomes(&rig, &accepted, "detail", "withdrawn at recovery");
     assert_eq!(
         attempts(&rig, &held["task_id"]),
-        [(accepted, Some("withdrawn".into()))]
+        [(accepted, Some("not_started".into()))]
     );
     within("the Esc", || escs(&rig) == 1);
     std::fs::write(rig.fake.join("interrupt"), "").unwrap();
@@ -2409,7 +2406,7 @@ fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str) {
     assert_eq!(stored(rig, &t["task_id"])["reason"], REMOVED);
     assert_eq!(
         attempts(rig, &t["task_id"]),
-        [(attempt.to_string(), Some("withdrawn".to_string()))]
+        [(attempt.to_string(), Some("not_started".to_string()))]
     );
     let prompt = t["prompt"].as_str().unwrap();
     assert!(!input(rig).contains(prompt), "{prompt} written");

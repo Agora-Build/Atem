@@ -754,7 +754,7 @@ fn removal_ends_every_unfinished_task_of_the_sender() {
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
         escs_delivered(&mut rig, 1).await;
@@ -810,7 +810,7 @@ fn an_attempt_waiting_accepted_settles_from_its_withdrawal() {
         );
         assert_eq!(
             attempts(&rig, &narrowed),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         escs_delivered(&mut rig, 1).await;
         turn_interrupted(&mut rig, &running).await;
@@ -953,7 +953,7 @@ fn a_cancel_stops_what_runs_first() {
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert!(!rig.bridge.start_view().is_live(&attempt));
         assert_eq!(
@@ -979,6 +979,124 @@ fn a_cancel_stops_what_runs_first() {
         assert_eq!(escs(&rig), 1);
         assert!(!input(&rig).contains("CANCEL_WAITING"));
         assert_eq!(stored(&rig, &waiting), cancelled);
+    });
+}
+
+/// `prompt` is written to the rig's agent, which doesn't take it (its chat
+/// hears of no turn until [`agent_takes_prompts`]), and the phone cancels its
+/// task: Consumed until its turn has stopped. The task and its attempt.
+async fn cancelled_before_its_turn(
+    rig: &mut LocalRig,
+    phone: &Authority,
+    prompt: &str,
+    expires_at: u64,
+) -> (String, String) {
+    std::fs::write(rig.fake.join("hold-prompt"), "").unwrap();
+    let task = phone_task(rig, phone, prompt, expires_at);
+    rig.until(|r| said(r, &task) == "consumed" && input(r).contains(prompt))
+        .await;
+    assert_eq!(
+        status(ask(rig, phone, Q::Cancel(&task))).to_string(),
+        "consumed"
+    );
+    let attempt = stored_record(rig, &task).attempt_id.unwrap();
+    assert!(rig.bridge.host.recorded_turn(&attempt).is_none());
+    (task, attempt)
+}
+
+/// The rig's agent takes the prompt it was given: its chat works.
+async fn agent_takes_prompts(rig: &mut LocalRig) {
+    std::fs::remove_file(rig.fake.join("hold-prompt")).unwrap();
+    let sid = rig.sid.clone();
+    rig.until(|r| r.sessions[&sid].chat.status().state == ChatState::Working)
+        .await;
+}
+
+/// designs/messages-and-tasks.md §6, §10: Cancelled is said when the turn has
+/// stopped. The runtime restarts after a cancelled task's prompt was written
+/// and before its turn was journaled: its agent may run it still, so the task
+/// is Paused, `needs a decision`, not Cancelled (its turn goes on, no Esc
+/// written), and a second cancel, for one whose turn nobody can name, ends
+/// it. With its agent's process gone too, the turn has stopped: Cancelled at
+/// once.
+#[test]
+fn a_cancelled_task_whose_turn_a_restart_lost_isnt_cancelled_while_its_agent_runs() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let (task, attempt) =
+            cancelled_before_its_turn(&mut rig, &phone, "LOST_AT_THE_RESTART", start + HOUR).await;
+        let steps = restart(&mut rig, root, &os, false, true);
+        assert_eq!(
+            rig.bridge
+                .host
+                .attempt_receipt(&attempt, &task)
+                .unwrap()
+                .state,
+            wire::ReceiptState::OutcomeUnknown
+        );
+        let paused = "paused (needs a decision)";
+        assert_eq!(reconciled(&steps, &task).as_deref(), Some(paused));
+        agent_takes_prompts(&mut rig).await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &task), paused);
+        assert_eq!(escs(&rig), 0);
+        std::fs::write(rig.fake.join("complete"), "").unwrap();
+        rig.until(|r| r.sessions[&r.sid].chat.status().state == ChatState::Ready)
+            .await;
+        assert_eq!(said(&rig, &task), paused);
+        assert_eq!(
+            status(ask(&mut rig, &phone, Q::Cancel(&task))).to_string(),
+            "cancelled (by sender)"
+        );
+
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        let (gone, _) =
+            cancelled_before_its_turn(&mut rig, &phone, "GONE_AT_THE_RESTART", start + HOUR).await;
+        restart(&mut rig, root, &os, true, true);
+        assert_eq!(said(&rig, &gone), "cancelled (by sender)");
+    });
+}
+
+/// The same with no restart: the agent takes the cancelled task's prompt only
+/// after the chat stopped waiting for it (`ACCEPT_TIMEOUT`), and works on it:
+/// the task is Paused, `needs a decision`, not Cancelled.
+#[test]
+fn a_cancelled_task_whose_prompt_was_taken_late_isnt_cancelled_while_it_runs() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let (task, attempt) =
+            cancelled_before_its_turn(&mut rig, &phone, "TAKEN_LATE", start + HOUR).await;
+        let sid = rig.sid.clone();
+        let late = Instant::now() + Duration::from_secs(11);
+        let outs = rig.sessions.get_mut(&sid).unwrap().chat.tick(late);
+        rig.bridge.chat_outs(
+            sid.as_str(),
+            outs,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
+        assert_eq!(
+            rig.bridge
+                .host
+                .attempt_receipt(&attempt, &task)
+                .unwrap()
+                .state,
+            wire::ReceiptState::OutcomeUnknown
+        );
+        passes(&mut rig, 1);
+        assert_eq!(said(&rig, &task), "paused (needs a decision)");
+        agent_takes_prompts(&mut rig).await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &task), "paused (needs a decision)");
+        assert_eq!(escs(&rig), 0);
     });
 }
 
@@ -1024,7 +1142,7 @@ fn a_cancel_that_cant_withdraw_waits_for_the_restart() {
         assert_eq!(said(&rig, &waiting), "cancelled (by sender)");
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert!(!input(&rig).contains("HALT_WAITING"));
     });
@@ -1062,7 +1180,7 @@ fn end_attempt_keeps_a_finished_status() {
             .end_attempt(
                 &mut record,
                 &a,
-                AttemptEnd::NotAdmitted,
+                AttemptEnd::NotStarted,
                 Some(Reason::AgentNotReady),
             )
             .unwrap();
@@ -1070,7 +1188,7 @@ fn end_attempt_keeps_a_finished_status() {
         assert_eq!(record.state, stored(&rig, &task));
         assert_eq!(
             attempts(&rig, &task),
-            [(a.attempt_id.clone(), Some("not_admitted".into()))]
+            [(a.attempt_id.clone(), Some("not_started".into()))]
         );
     });
 }

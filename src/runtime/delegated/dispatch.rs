@@ -9,11 +9,12 @@
 //!   `accepted`, it waits for its turn and holds its session, unless what
 //!   ends it applies (a revocation, a removal, a narrowing off the target):
 //!   then it is withdrawn first and the task is Cancelled once the
-//!   withdrawal is confirmed (I.5.5); started, the attempts are over and the
-//!   task follows that receipt; withdrawn or never admitted, the attempt
-//!   ends with that proof and the task waits on, or takes the start check's
-//!   reason, kept with the attempt; one its agent didn't take is Paused,
-//!   `failed`;
+//!   withdrawal is confirmed (I.5.5); while the worker hasn't answered the
+//!   prompt's write, it stays live and the task Delivered; its prompt
+//!   written, the attempts are over and the task follows that receipt;
+//!   withdrawn, never admitted or never written, the attempt ends with that
+//!   proof and the task waits on with its start check's reason or its
+//!   agent's, for a fresh attempt;
 //! - **waiting** (Delivered), sent to an address, first gets its
 //!   agent (`target.rs`), then an attempt when conditions 1 to
 //!   6 hold (the deadline on the delegated clock): one `BEGIN IMMEDIATE`
@@ -35,10 +36,10 @@
 //! does to a running turn is `effects`' and `host_senders`'.
 use super::delegated_target::Placed;
 use super::*;
-use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
+use crate::runtime::delegated::attempts::{Attempt, AttemptEnd};
 use crate::runtime::delegated::start::{StartTask, may_start};
 use crate::runtime::delegated::wire_sender;
-use crate::session_protocol::host::{DETAIL_SESSION_CLOSED, Immutable, Provenance, Withdrawal};
+use crate::session_protocol::host::{Immutable, Provenance, Withdrawal};
 use crate::session_protocol::wire::ErrorCode;
 
 /// What a scheduling pass's tasks share with each other.
@@ -244,7 +245,7 @@ impl HostBridge {
             eprintln!("atem runtime: {sid}: {detail}: {error}");
             // Never submitted: the attempt ends, never admitted.
             let wait = Some(Reason::AgentNotReady);
-            return self.end_attempt(r, &attempt, AttemptEnd::NotAdmitted, wait);
+            return self.end_attempt(r, &attempt, AttemptEnd::NotStarted, wait);
         }
         // Only the task's live attempt, as committed.
         if !self
@@ -282,21 +283,20 @@ impl HostBridge {
         match refused {
             // Refused before anything was recorded: never admitted (or its
             // id another submitter's). A request the session host can never
-            // take is Paused, `failed`; any other is tried again with a fresh
-            // id.
+            // take is Paused, `failed` (a result's delivery, which no command
+            // shows, Cancelled); any other is tried again with a fresh id.
             Some(code)
                 if self
                     .host
                     .attempt_receipt(&attempt.attempt_id, &r.task.task_id)
                     .is_none() =>
             {
-                let end =
-                    attempt_end(SessionAnswer::Refused(code)).unwrap_or(AttemptEnd::NotAdmitted);
                 let reason = match code {
+                    ErrorCode::InvalidRequest if self.delivers_a_result(r)? => Reason::NotAccepted,
                     ErrorCode::InvalidRequest => Reason::Failed,
                     _ => Reason::AgentNotReady,
                 };
-                self.end_attempt(r, &attempt, end, Some(reason))
+                self.end_attempt(r, &attempt, AttemptEnd::NotStarted, Some(reason))
             }
             _ => self
                 .settle_attempt(r, &attempt, Some(now_d), cx)
@@ -305,10 +305,12 @@ impl HostBridge {
     }
 
     /// Settles the live attempt `a` of `r` from the session host's receipt
-    /// of it (design I.6.3, I.6.4): true while it is still live (`accepted`:
-    /// it waits for its turn, holding its session). Started, its end is
-    /// `started` and the task follows the receipt; with a proof of no
-    /// effect, it ends with it and the task takes the reason.
+    /// of it (design I.6.3, I.6.4): true while it is still live, holding its
+    /// session (`accepted`: it waits for its turn; or its prompt's write has
+    /// no answer yet). Started, its end is `started` and the task follows the
+    /// receipt; with a proof of no effect, it ends with it and the task waits
+    /// again, for the reason its start was refused for or its agent's; one a
+    /// person stopped meanwhile (an intent) isn't tried again.
     pub(super) fn settle_attempt(
         &mut self,
         r: &mut WorkRecord,
@@ -317,12 +319,10 @@ impl HostBridge {
         cx: &mut Cx,
     ) -> anyhow::Result<bool> {
         let receipt = self.host.attempt_receipt(&a.attempt_id, &r.task.task_id);
-        let end = match &receipt {
-            // Absent: never admitted (I.6.3).
-            None => Some(AttemptEnd::NotAdmitted),
-            Some(rc) => attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref())),
-        };
-        let Some(end) = end else {
+        if self.prompt_unanswered(&a.attempt_id) {
+            return Ok(true);
+        }
+        let Some(end) = AttemptEnd::of(receipt.map(|rc| rc.state)) else {
             // `accepted`, and what ends the task applies now: the attempt is
             // withdrawn first, and the task ends with the withdrawal (design
             // I.5.5, I.5.6).
@@ -338,31 +338,32 @@ impl HostBridge {
             self.give(r, reason)?;
             return Ok(true);
         };
-        let detail = receipt.as_ref().and_then(|rc| rc.detail.as_deref());
-        let next = match (end, detail) {
-            (AttemptEnd::Started, _) => {
-                self.end_started(r, a, cx)?;
-                return Ok(false);
+        if end == AttemptEnd::Started {
+            self.end_started(r, a, cx)?;
+            return Ok(false);
+        }
+        let store = self.work.store.as_ref().unwrap();
+        let next = if store.intent_of(&a.attempt_id)?.is_some() {
+            Some(Reason::Interrupted)
+        } else {
+            let refused = self.start_view().refused(&a.attempt_id);
+            let refused =
+                refused.or_else(|| may_start(&self.start_view(), &StartTask::of(r), now_d).err());
+            let blocker = self.delegated_session_blocker(r, cx);
+            match refused {
+                Some(reason) => Some(before_the_host(reason, blocker)),
+                None => blocker,
             }
-            // Its session is gone.
-            (AttemptEnd::Rejected, Some(DETAIL_SESSION_CLOSED)) => Some(Reason::NoAgentRunning),
-            // Its agent didn't take the request.
-            (AttemptEnd::Rejected, _) => Some(Reason::Failed),
-            // Withdrawn at its start (the reason the check refused it for),
-            // or never admitted: it waits again, unless what ends it applies
-            // now.
-            _ => self.start_view().refused(&a.attempt_id),
         };
-        let next = next.or_else(|| may_start(&self.start_view(), &StartTask::of(r), now_d).err());
         self.end_attempt(r, a, end, next)?;
         Ok(false)
     }
 
-    /// The live attempt `a` of `r` started (its receipt `executing` or past
-    /// it): the task's attempts are over, and it follows that receipt. One
-    /// `BEGIN IMMEDIATE` transaction writes the reconciled task and ends the
-    /// attempt `started`. What ends the task found it started: its intent
-    /// interrupts the turn.
+    /// The live attempt `a` of `r` started (its prompt written, or its
+    /// receipt past `executing`): the task's attempts are over, and it
+    /// follows that receipt. One `BEGIN IMMEDIATE` transaction writes the
+    /// reconciled task and ends the attempt `started`. What ends the task
+    /// found it started: its intent interrupts the turn.
     pub(super) fn end_started(
         &mut self,
         r: &mut WorkRecord,
@@ -433,11 +434,10 @@ impl HostBridge {
         let withdrawal = self.host.withdraw(&a.attempt_id, &immutable);
         let effects = self.host.take_effects();
         self.exec(effects, cx);
-        let end = match withdrawal {
-            Withdrawal::Started | Withdrawal::Halted => return Ok(false),
-            w => attempt_end(SessionAnswer::Withdrawal(w)).unwrap_or(AttemptEnd::Withdrawn),
-        };
-        self.end_attempt(r, a, end, next)?;
+        if matches!(withdrawal, Withdrawal::Started | Withdrawal::Halted) {
+            return Ok(false);
+        }
+        self.end_attempt(r, a, AttemptEnd::NotStarted, next)?;
         Ok(true)
     }
 
@@ -510,16 +510,23 @@ impl HostBridge {
             return Some(Reason::AgentNotReady);
         }
         // Another item's prompt is on its way in: its turn isn't known yet.
-        let holder = self.host.lease_holder(sid);
-        if holder.is_some() && holder == self.host_work_attachment() {
+        // (Host-work's lease outlives its request to the next pass: it says
+        // nothing.)
+        if self.host.has_open_request(wire::HOST_WORK_PRINCIPAL, sid) {
             return Some(Reason::AgentWorking);
         }
+        // Working too while it is to take another prompt.
         match s.chat.status().state {
-            ChatState::Ready => {}
-            ChatState::Working | ChatState::Waiting => return Some(Reason::AgentWorking),
+            ChatState::Ready if s.chat.takes_prompt() => {}
+            ChatState::Ready | ChatState::Working | ChatState::Waiting => {
+                return Some(Reason::AgentWorking);
+            }
             _ => return Some(Reason::AgentNotReady),
         }
-        if self.approvals.values().any(|p| p.sid == sid) {
+        // An approval open here, or its dialog on the agent's screen.
+        if self.approvals.values().any(|p| p.sid == sid)
+            || s.held == Some(crate::runtime::worker_protocol::Held::Approval)
+        {
             return Some(Reason::AgentWorking);
         }
         // Typed input, a question on the screen, a controller at its
@@ -527,7 +534,8 @@ impl HostBridge {
         let held = s.chat.has_unsent_input(s.draft_count())
             || super::super::prompt_block(s).is_some()
             || self.host.prompt_block(sid).is_some()
-            || holder.is_some();
+            || (self.host.lease_holder(sid))
+                .is_some_and(|h| Some(h) != self.host_work_attachment());
         held.then_some(Reason::AgentNotReady)
     }
 }

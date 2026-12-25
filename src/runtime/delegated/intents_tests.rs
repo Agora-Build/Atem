@@ -221,7 +221,7 @@ fn an_expiry_interrupts_a_running_turn() {
 /// task … expired"), PR 6 review n1: an attempt waiting `accepted` behind
 /// another turn is withdrawn once the delegated clock reaches its task's
 /// expiry, before its turn comes: the task is Cancelled, `expired`, its
-/// attempt ends `withdrawn`, its receipt is `rejected`
+/// attempt ends `not_started`, its receipt is `rejected`
 /// (`withdrawn by the host`), the intent is done, and nothing is written:
 /// no Esc, the running turn of the other task goes on, and the withdrawn
 /// prompt never reaches the agent.
@@ -252,7 +252,7 @@ fn an_intent_withdraws_an_unstarted_attempt_and_the_task_expires() {
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert_eq!(said(&rig, &waiting), "cancelled (expired)");
         assert_eq!(intent(&rig, &waiting), Some(true), "it was withdrawn");
@@ -296,7 +296,7 @@ fn a_host_whose_list_stopped_opening_withdraws_an_accepted_attempt_and_the_task_
         );
         assert_eq!(
             attempts(&rig, &waiting),
-            [(attempt.clone(), Some("withdrawn".into()))]
+            [(attempt.clone(), Some("not_started".into()))]
         );
         assert_eq!(said(&rig, &waiting), "cancelled (expired)");
         assert!(intent(&rig, &waiting) == Some(true));

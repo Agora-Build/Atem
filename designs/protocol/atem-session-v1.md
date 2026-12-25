@@ -2820,7 +2820,7 @@ the host:
   no `host_features`;
 - sends no push hint (R9.9), begins no custody rotation, applies no
   control record, and sends and admits no message or task (host-work-v1
-  §11.6: a remote sender's queued task waits, `device list update pending`);
+  §11.6: a remote sender's task waits, `host not ready`);
 - lets a turn that runs when the hold begins run on, and leaves local
   use as it is.
 
@@ -5550,9 +5550,8 @@ task's `task_status` push hints to its sender (R9.9) come with
    - **Who sees them:** whoever gets such a receipt today. That is the
      internal attachment, and any attachment with `view` of the target
      that names its `request_id` in `receipt_query` (§6; a scoped
-     principal only in scope, R9.6). The `request_id` is the attempt's
-     `receipt_id`, which `work_query` shows the task's sender and the owner
-     (host-work-v1 §11.2).
+     principal only in scope, R9.6). The `request_id` is the attempt's id,
+     which no host-work answer names (host-work-v1 §11.6).
    - **Compatibility.** The shared core's `Receipt` reader doesn't deny
      unknown fields, so a reader released before them ignores both. Every
      other receipt is written as before: the r8 and r9 fixtures are
@@ -5701,7 +5700,8 @@ task's `task_status` push hints to its sender (R9.9) come with
        when its turn ended with a known outcome, else `outcome_unknown`)
        and no Esc is written: a turn that may still run is not proven
        current, and the host never writes a blind Esc. The task is then
-       Paused, `needs a decision`.
+       Paused, `needs a decision`, whatever its intent was for; only with
+       its agent's process gone is it Cancelled for that.
 
    - **(as built; host-internal, no wire change)** The chat's half of
      step 1's turn check is today's Esc rule: chat-v1 shows the session

@@ -6,21 +6,15 @@
 //! - At most one attempt of a task is live (no end yet); the database
 //!   refuses a second live row too (`attempts_live`).
 //! - A new attempt is made only once the previous one is proven
-//!   side-effect-free: never admitted, withdrawn, rejected, or
-//!   `request_id_reused`. One that started (`executing` or past it) ends
-//!   the task's attempts for good.
+//!   side-effect-free ([`AttemptEnd::NotStarted`]): never admitted,
+//!   withdrawn, or `rejected`, its prompt never written included. One that
+//!   started ends the task's attempts for good.
 //! - An ended attempt is never submitted again under its id
 //!   ([`Store::may_submit`]): its end is durable, so this holds after a
 //!   restart; a new host identity moves the whole store aside.
 //! - The task's record names its latest attempt (`WorkRecord::attempt_id`).
-//!
-//! What the session host answers an attempt maps to its end in one place,
-//! [`attempt_end`].
 use crate::runtime::host_work::{Store, WorkRecord};
-use crate::session_protocol::host::{
-    DETAIL_WITHDRAWN_AT_RECOVERY, DETAIL_WITHDRAWN_BY_HOST, HostInterrupt, Withdrawal,
-};
-use crate::session_protocol::wire::{ErrorCode, ReceiptState};
+use crate::session_protocol::wire::ReceiptState;
 use anyhow::{Result, bail};
 use atem_client::session::items::Status;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -32,33 +26,33 @@ pub struct Attempt {
     pub attempt_id: String,
 }
 
-/// How an attempt ended. Every end but `Started` is a proof that it had no
-/// side effect, so the task may get a new attempt.
+/// How an attempt ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptEnd {
-    /// The session host never admitted it (refused before anything was
-    /// recorded; absent from the recovered journal).
-    NotAdmitted,
-    /// Host-work withdrew it before it started (session-v1 R9.14 items 3,
-    /// 4 and 6).
-    Withdrawn,
-    /// Its receipt is `rejected` for another reason.
-    Rejected,
-    /// It reached `executing` (or past it): the task's attempts are over.
+    /// Its prompt went to the agent: the task's attempts are over.
     Started,
-    /// Its id is recorded under another submitter (`request_id_reused`,
-    /// R9.14 item 7): never admitted.
-    Reused,
+    /// Proof that it had no side effect: the task may get a new attempt.
+    NotStarted,
 }
 
 impl AttemptEnd {
+    /// The end the session host's receipt of an attempt gives it, or none
+    /// while it is `accepted`. No receipt: it was never admitted (refused
+    /// before anything was recorded, or absent from the recovered journal).
+    pub fn of(receipt: Option<ReceiptState>) -> Option<Self> {
+        match receipt {
+            Some(ReceiptState::Accepted) => None,
+            None | Some(ReceiptState::Rejected) => Some(AttemptEnd::NotStarted),
+            Some(
+                ReceiptState::Executing | ReceiptState::Completed | ReceiptState::OutcomeUnknown,
+            ) => Some(AttemptEnd::Started),
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
-            AttemptEnd::NotAdmitted => "not_admitted",
-            AttemptEnd::Withdrawn => "withdrawn",
-            AttemptEnd::Rejected => "rejected",
             AttemptEnd::Started => "started",
-            AttemptEnd::Reused => "reused",
+            AttemptEnd::NotStarted => "not_started",
         }
     }
 }
@@ -85,66 +79,6 @@ impl std::fmt::Display for AttemptRefused {
 }
 
 impl std::error::Error for AttemptRefused {}
-
-/// What the session host answered about an attempt.
-#[derive(Debug)]
-pub enum SessionAnswer<'a> {
-    /// `submit_host_work` refused it with this `error` code, recording
-    /// nothing.
-    Refused(ErrorCode),
-    /// Its receipt: state and detail.
-    Receipt(ReceiptState, Option<&'a str>),
-    /// `SessionHost::withdraw` (R9.14 item 4).
-    Withdrawal(Withdrawal),
-    /// `SessionHost::host_interrupt` (R9.14 item 5).
-    // The mapping's own: the interrupt intents decide from the attempt's
-    // receipt (`intents::AttemptNow`), never from an interrupt's answer.
-    #[allow(dead_code)]
-    Interrupt(&'a HostInterrupt),
-}
-
-/// The end an answer gives the attempt, or none while it proves nothing
-/// yet (an `accepted` receipt, an interrupt that found no current turn):
-/// the receipt decides then.
-///
-/// - A submit refused before anything was recorded was never admitted;
-///   `request_id_reused` is `Reused` (a fresh id next).
-/// - A receipt `executing`, `completed` or `outcome_unknown` started; one
-///   `rejected` with host-work's withdrawal detail was withdrawn, any other
-///   `rejected` is `Rejected`.
-/// - A withdrawal `rejected`, `listed`, `list_full` or `halted` never runs:
-///   `Withdrawn`. A halted journal admits nothing until the restart, which
-///   rejects host-work's `accepted` requests (R9.14 item 6) and finds an
-///   unlisted one absent, so ending it here is what keeps its id from
-///   being submitted again. `reused` is `Reused`, `started` `Started`.
-/// - An interrupt that was written, or revoked a lease, passed the turn
-///   check: the attempt is executing (`Started`).
-pub fn attempt_end(answer: SessionAnswer<'_>) -> Option<AttemptEnd> {
-    match answer {
-        SessionAnswer::Refused(ErrorCode::RequestIdReused) => Some(AttemptEnd::Reused),
-        SessionAnswer::Refused(_) => Some(AttemptEnd::NotAdmitted),
-        SessionAnswer::Receipt(ReceiptState::Accepted, _) => None,
-        SessionAnswer::Receipt(
-            ReceiptState::Executing | ReceiptState::Completed | ReceiptState::OutcomeUnknown,
-            _,
-        ) => Some(AttemptEnd::Started),
-        SessionAnswer::Receipt(ReceiptState::Rejected, detail) => Some(match detail {
-            Some(DETAIL_WITHDRAWN_BY_HOST | DETAIL_WITHDRAWN_AT_RECOVERY) => AttemptEnd::Withdrawn,
-            _ => AttemptEnd::Rejected,
-        }),
-        SessionAnswer::Withdrawal(
-            Withdrawal::Rejected | Withdrawal::Listed | Withdrawal::ListFull | Withdrawal::Halted,
-        ) => Some(AttemptEnd::Withdrawn),
-        SessionAnswer::Withdrawal(Withdrawal::Reused) => Some(AttemptEnd::Reused),
-        SessionAnswer::Withdrawal(Withdrawal::Started) => Some(AttemptEnd::Started),
-        SessionAnswer::Interrupt(HostInterrupt::Written(_) | HostInterrupt::Revoked(_)) => {
-            Some(AttemptEnd::Started)
-        }
-        SessionAnswer::Interrupt(
-            HostInterrupt::NotCurrentTurn | HostInterrupt::NotExecuting | HostInterrupt::Halted,
-        ) => None,
-    }
-}
 
 impl Store {
     /// A `BEGIN IMMEDIATE` transaction on the store (design I.5.9): it
@@ -244,8 +178,8 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Whether an attempt of `task_id` reached `executing` (its row ended
-    /// `started`): the task started, whatever became of it since.
+    /// Whether an attempt of `task_id` ended `started`: the task started,
+    /// whatever became of it since.
     pub fn attempt_started(&self, task_id: &str) -> Result<bool> {
         Ok(self.db.query_row(
             r#"SELECT EXISTS(SELECT 1 FROM attempts WHERE task_id=?1 AND "end"='started')"#,
@@ -382,11 +316,11 @@ mod tests {
             Some(&first.attempt_id)
         );
         let mut ids = vec![first.attempt_id.clone()];
-        end(&store, &task, &first, AttemptEnd::Reused);
+        end(&store, &task, &first, AttemptEnd::NotStarted);
         for _ in 2..=12 {
             let a = new(&store, &task).unwrap();
             ids.push(a.attempt_id.clone());
-            end(&store, &task, &a, AttemptEnd::Reused);
+            end(&store, &task, &a, AttemptEnd::NotStarted);
         }
         for id in &ids {
             let parsed = uuid::Uuid::parse_str(id).unwrap();
@@ -419,7 +353,7 @@ mod tests {
                 .is_err(),
             "one live row per task"
         );
-        end(&store, &task, &first, AttemptEnd::NotAdmitted);
+        end(&store, &task, &first, AttemptEnd::NotStarted);
         assert_eq!(store.live_attempt(&task).unwrap(), None);
         // Another task's attempt is its own.
         let other = self::task(&store);
@@ -430,21 +364,18 @@ mod tests {
     }
 
     /// A new attempt only once the previous one is proven side-effect-free
-    /// (never admitted, withdrawn, rejected, or `request_id_reused`); one
+    /// (`NotStarted`), each with a fresh id; one
     /// that started ends the task's attempts for good. Only a task that
     /// waits to run has attempts.
     #[test]
     fn a_new_attempt_only_after_proof_of_no_effect() {
         let (_dir, store) = store();
         let task = task(&store);
-        for no_effect in [
-            AttemptEnd::NotAdmitted,
-            AttemptEnd::Withdrawn,
-            AttemptEnd::Rejected,
-            AttemptEnd::Reused,
-        ] {
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..4 {
             let a = new(&store, &task).unwrap();
-            end(&store, &task, &a, no_effect);
+            assert!(ids.insert(a.attempt_id.clone()), "a fresh id");
+            end(&store, &task, &a, AttemptEnd::NotStarted);
         }
         let started = new(&store, &task).unwrap();
         end(&store, &task, &started, AttemptEnd::Started);
@@ -459,117 +390,20 @@ mod tests {
         assert_eq!(refused(new(&store, &done)), AttemptRefused::NotWaiting);
     }
 
-    /// An attempt the session host answered `request_id_reused` (an id
-    /// recorded under another submitter, R9.14 item 7) was never admitted:
-    /// it ends `Reused`, and the next attempt takes a fresh id.
+    /// The end each receipt of an attempt gives it: `accepted` none yet,
+    /// none at all or `rejected` a proof of no effect.
     #[test]
-    fn request_id_reused_takes_a_fresh_id() {
-        let (_dir, store) = store();
-        let task = task(&store);
-        let end_of_reused = attempt_end(SessionAnswer::Refused(ErrorCode::RequestIdReused));
-        assert_eq!(end_of_reused, Some(AttemptEnd::Reused));
-        let mut seen = Vec::new();
-        for _ in 0..16 {
-            let a = new(&store, &task).unwrap();
-            assert!(!seen.contains(&a.attempt_id));
-            seen.push(a.attempt_id.clone());
-            end(&store, &task, &a, end_of_reused.unwrap());
-            assert!(!store.may_submit(&task, &a.attempt_id).unwrap());
-        }
-        assert!(new(&store, &task).is_ok());
-    }
-
-    /// Every answer of the session host an attempt can get, and the end it
-    /// gives the attempt (or none: it is still live, or the answer proves
-    /// nothing). Halted, listed and withdrawn attempts never run, so they
-    /// end.
-    #[test]
-    fn session_answers_map_to_attempt_ends() {
-        use AttemptEnd::*;
-        let (written, revoked) = (
-            HostInterrupt::Written(vec![]),
-            HostInterrupt::Revoked(vec![]),
-        );
-        let cases: Vec<(SessionAnswer, Option<AttemptEnd>)> = vec![
-            (
-                SessionAnswer::Refused(ErrorCode::RequestIdReused),
-                Some(Reused),
-            ),
-            (SessionAnswer::Refused(ErrorCode::Busy), Some(NotAdmitted)),
-            (
-                SessionAnswer::Refused(ErrorCode::LeaseHeld),
-                Some(NotAdmitted),
-            ),
-            (
-                SessionAnswer::Refused(ErrorCode::InvalidRequest),
-                Some(NotAdmitted),
-            ),
-            (
-                SessionAnswer::Refused(ErrorCode::SessionClosed),
-                Some(NotAdmitted),
-            ),
-            (SessionAnswer::Receipt(ReceiptState::Accepted, None), None),
-            (
-                SessionAnswer::Receipt(ReceiptState::Executing, None),
-                Some(Started),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::Completed, Some("done")),
-                Some(Started),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::OutcomeUnknown, None),
-                Some(Started),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::Rejected, Some("session closed")),
-                Some(Rejected),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::Rejected, None),
-                Some(Rejected),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_BY_HOST)),
-                Some(Withdrawn),
-            ),
-            (
-                SessionAnswer::Receipt(ReceiptState::Rejected, Some(DETAIL_WITHDRAWN_AT_RECOVERY)),
-                Some(Withdrawn),
-            ),
-            (
-                SessionAnswer::Withdrawal(Withdrawal::Rejected),
-                Some(Withdrawn),
-            ),
-            (
-                SessionAnswer::Withdrawal(Withdrawal::Listed),
-                Some(Withdrawn),
-            ),
-            (
-                SessionAnswer::Withdrawal(Withdrawal::ListFull),
-                Some(Withdrawn),
-            ),
-            (
-                SessionAnswer::Withdrawal(Withdrawal::Halted),
-                Some(Withdrawn),
-            ),
-            (SessionAnswer::Withdrawal(Withdrawal::Reused), Some(Reused)),
-            (
-                SessionAnswer::Withdrawal(Withdrawal::Started),
-                Some(Started),
-            ),
-            (SessionAnswer::Interrupt(&written), Some(Started)),
-            (SessionAnswer::Interrupt(&revoked), Some(Started)),
-            (
-                SessionAnswer::Interrupt(&HostInterrupt::NotCurrentTurn),
-                None,
-            ),
-            (SessionAnswer::Interrupt(&HostInterrupt::NotExecuting), None),
-            (SessionAnswer::Interrupt(&HostInterrupt::Halted), None),
-        ];
-        for (answer, expected) in cases {
-            let label = format!("{answer:?}");
-            assert_eq!(attempt_end(answer), expected, "{label}");
+    fn a_receipt_gives_its_attempt_an_end() {
+        use AttemptEnd::{NotStarted, Started};
+        for (receipt, expected) in [
+            (None, Some(NotStarted)),
+            (Some(ReceiptState::Accepted), None),
+            (Some(ReceiptState::Rejected), Some(NotStarted)),
+            (Some(ReceiptState::Executing), Some(Started)),
+            (Some(ReceiptState::Completed), Some(Started)),
+            (Some(ReceiptState::OutcomeUnknown), Some(Started)),
+        ] {
+            assert_eq!(AttemptEnd::of(receipt), expected, "{receipt:?}");
         }
     }
 
@@ -580,26 +414,11 @@ mod tests {
     #[test]
     fn an_ended_attempt_is_never_submittable_again() {
         let (dir, store) = store();
-        let ends = [
-            AttemptEnd::NotAdmitted,
-            AttemptEnd::Withdrawn,
-            AttemptEnd::Rejected,
-            AttemptEnd::Started,
-            AttemptEnd::Reused,
-        ];
-        let withdrawals = [
-            Withdrawal::Rejected,
-            Withdrawal::Listed,
-            Withdrawal::ListFull,
-            Withdrawal::Reused,
-            Withdrawal::Started,
-            Withdrawal::Halted,
-        ];
         let mut ended = Vec::new();
-        let answered = withdrawals
-            .into_iter()
-            .map(|w| attempt_end(SessionAnswer::Withdrawal(w)).expect("ends it"));
-        for e in ends.into_iter().chain(answered) {
+        for (e, other) in [
+            (AttemptEnd::Started, AttemptEnd::NotStarted),
+            (AttemptEnd::NotStarted, AttemptEnd::Started),
+        ] {
             let task = task(&store);
             let a = new(&store, &task).unwrap();
             assert!(store.may_submit(&task, &a.attempt_id).unwrap(), "live");
@@ -611,11 +430,6 @@ mod tests {
             );
             // The same end again is no change; another is refused.
             end(&store, &task, &a, e);
-            let other = if e == AttemptEnd::Started {
-                AttemptEnd::Rejected
-            } else {
-                AttemptEnd::Started
-            };
             let tx = store.immediate().unwrap();
             assert!(store.end_attempt(&tx, &task, &a.attempt_id, other).is_err());
             drop(tx);

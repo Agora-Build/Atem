@@ -73,7 +73,7 @@
 //!   a mailbox object can't be asked again. Its answer goes nowhere
 //!   (`admit_native.rs`).
 use super::*;
-use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
+use crate::runtime::delegated::attempts::AttemptEnd;
 use crate::runtime::delegated::authority::interrupter;
 use crate::runtime::delegated::effects::Followup;
 use crate::runtime::delegated::intents::{AttemptNow, Decision, Intent, decide};
@@ -783,16 +783,15 @@ impl HostBridge {
         else {
             return Ok(true);
         };
-        let end = match self.host.attempt_receipt(attempt, task) {
-            // Absent from the recovered journal: never admitted (I.6.3).
-            None => AttemptEnd::NotAdmitted,
-            Some(rc) if rc.state == ReceiptState::Rejected => {
-                attempt_end(SessionAnswer::Receipt(rc.state, rc.detail.as_deref()))
-                    .unwrap_or(AttemptEnd::Rejected)
+        // A person's stop (`work_interrupt`), when nothing ends the task.
+        let next = Some(Reason::Interrupted);
+        let receipt = self.host.attempt_receipt(attempt, task);
+        match AttemptEnd::of(receipt.map(|rc| rc.state)) {
+            Some(AttemptEnd::NotStarted) => {
+                self.end_attempt(&mut r, &a, AttemptEnd::NotStarted, next)?;
+                Ok(true)
             }
-            Some(_) => return self.withdraw_attempt(&mut r, &a, None, cx),
-        };
-        self.end_attempt(&mut r, &a, end, None)?;
-        Ok(true)
+            _ => self.withdraw_attempt(&mut r, &a, next, cx),
+        }
     }
 }

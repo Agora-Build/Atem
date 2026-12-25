@@ -145,7 +145,6 @@ impl Store {
     }
 
     /// Whether attempt `attempt_id` has an intent, and whether it is done.
-    #[cfg(test)]
     pub fn intent_of(&self, attempt_id: &str) -> Result<Option<bool>> {
         use rusqlite::OptionalExtension;
         Ok(self

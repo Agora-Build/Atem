@@ -598,7 +598,7 @@ fn an_attempt_withdrawn_for_the_stations_mailbox_is_made_again() {
             .await;
         assert_eq!(
             attempts(&rig, &task)[0],
-            (a.attempt_id.clone(), Some("withdrawn".into()))
+            (a.attempt_id.clone(), Some("not_started".into()))
         );
         complete(&mut rig, &task).await;
     });
@@ -1048,7 +1048,7 @@ fn withdrawals_at_the_start_settle_from_the_event() {
         assert_eq!(said(&rig, &held), "delivered (sender on hold)");
         assert_eq!(
             attempts(&rig, &held),
-            [(h.attempt_id.clone(), Some("withdrawn".into()))]
+            [(h.attempt_id.clone(), Some("not_started".into()))]
         );
         // The hold released, then a revocation between the dispatch of the
         // other task and its start.
@@ -1071,7 +1071,7 @@ fn withdrawals_at_the_start_settle_from_the_event() {
             .await;
         assert_eq!(
             attempts(&rig, &revoked),
-            [(last.attempt_id.clone(), Some("withdrawn".into()))]
+            [(last.attempt_id.clone(), Some("not_started".into()))]
         );
         // The held one too, which never got another attempt.
         assert_eq!(said(&rig, &held), "cancelled (sender removed)");
@@ -1240,5 +1240,155 @@ fn a_delegated_task_runs_in_any_session() {
         rig.until(|r| input(r).contains("ANY_SESSION")).await;
         complete(&mut rig, &task).await;
         assert_eq!(attempts(&rig, &task).len(), 1);
+    });
+}
+
+/// The worker writes nothing of what the next pass sends the rig's agent
+/// (another took control meanwhile: `dropped`), until [`writes_again`]: the
+/// epoch it has then.
+fn writes_nothing(rig: &mut LocalRig) -> u64 {
+    let sid = rig.sid.clone();
+    rig.sessions.get_mut(&sid).unwrap().outrun_input_epoch()
+}
+
+/// The end of [`writes_nothing`].
+fn writes_again(rig: &mut LocalRig, epoch: u64) {
+    let sid = rig.sid.clone();
+    let session = rig.sessions.get_mut(&sid).unwrap();
+    session.held = None;
+    session.held_all = false;
+    session.raise_input_epoch_to(epoch).unwrap();
+}
+
+/// The worker's answer to the prompt just sent it comes, that it wrote
+/// nothing: `dropped` as it is, for a question that came on the screen, or
+/// made the one it gives for an approval that came (`consumed`).
+async fn nothing_written(rig: &mut LocalRig, consumed: bool) {
+    use crate::runtime::worker_protocol::{APPROVAL_IN_DIALOG, Held};
+    let sid = rig.sid.clone();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut result = loop {
+        let session = rig.sessions.get_mut(&sid).unwrap();
+        session.pump();
+        if let Some(result) = session.take_results().pop() {
+            break result;
+        }
+        assert!(Instant::now() < deadline, "the worker never answered");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert!(result.dropped, "{result:?}");
+    let session = rig.sessions.get_mut(&sid).unwrap();
+    if consumed {
+        result.dropped = false;
+        result.no_effect = true;
+        result.consumed = true;
+        result.error = Some(APPROVAL_IN_DIALOG.into());
+        session.held = Some(Held::Approval);
+    } else {
+        session.held = Some(Held::Question);
+        session.held_all = true;
+    }
+    rig.bridge.write_result(
+        sid.as_str(),
+        result,
+        &mut Cx {
+            client: &rig.app.astation_client,
+            sessions: &mut rig.sessions,
+        },
+    );
+}
+
+/// designs/messages-and-tasks.md §6: until the worker answers the prompt's
+/// write the task is Delivered, its attempt live. The worker wrote nothing
+/// (someone took control, or an approval came on the screen, as the prompt
+/// was on its way): the attempt ends, not started, and the task waits for
+/// what its agent waits for, never Consumed, never Paused. It is tried again
+/// with a new id once the agent is free, and runs once.
+#[test]
+fn a_prompt_that_was_never_written_is_sent_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        for (consumed, prompt, waits_for) in [
+            (false, "DROPPED_PROMPT", "delivered (agent not ready)"),
+            (true, "CONSUMED_PROMPT", "delivered (agent working)"),
+        ] {
+            let epoch = writes_nothing(&mut rig);
+            let task = enqueue(&mut rig, &phone, prompt);
+            passes(&mut rig, 1);
+            let first = match &attempts(&rig, &task)[..] {
+                [(first, None)] => first.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(said(&rig, &task), "delivered", "nothing answered yet");
+            assert_eq!(stored(&rig, &task).n, 1);
+            nothing_written(&mut rig, consumed).await;
+            passes(&mut rig, 3);
+            assert_eq!(said(&rig, &task), waits_for);
+            assert_eq!(stored(&rig, &task).n, 2, "one change");
+            assert_eq!(
+                attempts(&rig, &task),
+                [(first.clone(), Some("not_started".into()))]
+            );
+            assert!(!rig.bridge.start_view().is_live(&first));
+            writes_again(&mut rig, epoch);
+            rig.until(|r| input(r).contains(prompt)).await;
+            complete(&mut rig, &task).await;
+            passes(&mut rig, 3);
+            let all = attempts(&rig, &task);
+            assert_eq!(all.len(), 2, "{all:?}");
+            assert_ne!(all[1].0, first);
+            assert_eq!(all[1].1.as_deref(), Some("started"));
+            assert_eq!(input(&rig).matches(prompt).count(), 1);
+        }
+    });
+}
+
+/// The phone stops the task from its mailbox while its prompt is on its way,
+/// and the worker writes nothing of it: Paused, `interrupted`, never tried
+/// again.
+#[test]
+fn a_stopped_task_whose_prompt_was_never_written_isnt_tried_again() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let host = mb_host(&mut rig, root, &os);
+        r9_link_up(&mut rig);
+        let epoch = writes_nothing(&mut rig);
+        let task = enqueue(&mut rig, &host.s.phone, "STOPPED_ON_ITS_WAY");
+        passes(&mut rig, 1);
+        assert_eq!(attempts(&rig, &task).len(), 1);
+        an_inbox(&rig, &an_interrupt(&task, None), start + HOUR);
+        an_admit(&mut rig);
+        assert_eq!(intent(&rig, &task), Some(false), "kept");
+        assert_eq!(said(&rig, &task), "delivered");
+        nothing_written(&mut rig, false).await;
+        writes_again(&mut rig, epoch);
+        passes(&mut rig, 5);
+        assert_eq!(said(&rig, &task), "paused (interrupted)");
+        assert_eq!(intent(&rig, &task), Some(true));
+        assert_eq!(attempts(&rig, &task).len(), 1);
+        assert!(!input(&rig).contains("STOPPED_ON_ITS_WAY"));
+    });
+}
+
+/// A prompt the session host refuses as invalid can never run: its task is
+/// Paused, `failed`, after one attempt, for a person to decide.
+#[test]
+fn a_prompt_refused_as_invalid_fails_its_task() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let mut task = rig.task();
+        // No receipt can name it (`Provenance::valid`).
+        task.task_id = "no uuid".into();
+        rig.enqueue(&task);
+        rig.until(|r| said(r, "no uuid") == "paused (failed)").await;
+        passes(&mut rig, 3);
+        let all = attempts(&rig, "no uuid");
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert_eq!(all[0].1.as_deref(), Some("not_started"));
+        assert!(!input(&rig).contains("COLLAB_TEST_PROMPT"));
     });
 }

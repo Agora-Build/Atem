@@ -441,7 +441,7 @@ pub fn needs_update_authorization_text(at: &UnknownAction) -> String {
 /// I.4.3, "Deferred entries"; step 4): the entry the carriage stopped
 /// before, and when the wait it depends on ends on this host, as
 /// estimated then (R9.5). While there is one, every unstarted delegated
-/// remote task waits (`device list update pending`). The host stores no
+/// remote task waits (`host not ready`). The host stores no
 /// deferred entry, so this names none: only where it stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeferredStop {

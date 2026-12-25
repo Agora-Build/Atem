@@ -25,6 +25,8 @@
 #                       arriving that the shared fixtures name (event
 #                       "transcribed <n>")
 #   run-<n>.json        {argv}: run as its own child, to its end (run-<n>.out)
+#   hold-prompt         while it exists, a prompt that reached the terminal
+#                       isn't taken: no hook, no transcript entry
 #   queue               Claude Code 2.1.302's queue (its content "tool", the
 #                       default, or "text"): a paste while a turn runs is no
 #                       new turn; its UserPromptSubmit fires at once (its
@@ -305,6 +307,8 @@ while True:
                 break
             text = buf[s + len(START):e].decode("utf-8", "replace")
             buf = buf[e + len(END):]
+            while os.path.exists(os.path.join(ctl, "hold-prompt")):
+                time.sleep(0.02)
             # Like a real agent's interface, show the prompt on the screen
             # (only when the test asks: `echo` in the control directory).
             if os.path.exists(os.path.join(ctl, "echo")):

@@ -1225,7 +1225,7 @@ fn an_attempt_the_effects_gate_withdraws_runs_later() {
         .await;
         assert_eq!(
             attempts(&rig, &accepted)[0],
-            (attempt, Some("withdrawn".to_string()))
+            (attempt, Some("not_started".to_string()))
         );
         waits(&mut rig, &accepted, "host not ready").await;
         rig.bridge.start_view().host_applied = Some((genesis, head));

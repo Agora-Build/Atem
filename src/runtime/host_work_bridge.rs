@@ -2212,23 +2212,40 @@ impl HostBridge {
     /// then Working, Paused while that turn waits for a person, and what its
     /// turn's end makes it ([`Self::task_turn_end`]). With the receipt gone
     /// (evicted or lost), or the outcome not known (its agent exited, the host
-    /// restarted), a person decides. `Some` when it completed with an answer
-    /// to store, written with the record by [`Self::save_turn_end`].
+    /// restarted), a person decides: what ends the task ends it only once its
+    /// agent's process is gone, since its turn may go on. A result's delivery
+    /// is Completed at its turn's end, however that ended, nothing captured.
+    /// `Some` when it completed with an answer to store, written with the
+    /// record by [`Self::save_turn_end`].
     pub(super) fn reconcile(
         &self,
         r: &mut WorkRecord,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::session_protocol::wire::ReceiptState;
-        let Some(receipt) = self.task_receipt(r) else {
-            r.turn_over(Reason::NeedsADecision);
+        let receipt = self
+            .task_receipt(r)
+            .filter(|rc| rc.state != ReceiptState::OutcomeUnknown);
+        let ended = receipt
+            .as_ref()
+            .is_none_or(|rc| rc.state == ReceiptState::Completed);
+        if ended && self.delivers_a_result(r)? {
+            r.state.enter(Status::Completed);
+            return Ok(None);
+        }
+        let Some(receipt) = receipt else {
+            let may_run = SessionId::parse(r.session_id())
+                .and_then(|sid| sessions.get(&sid))
+                .is_some_and(|s| s.process_gen == r.process_gen() && s.may_still_run());
+            match may_run {
+                true => r.state.set(Reason::NeedsADecision),
+                false => r.turn_over(Reason::NeedsADecision),
+            }
             return Ok(None);
         };
         match receipt.state {
             // Settled with its attempt (`settle_attempt`), not here.
-            ReceiptState::Accepted => {}
-            ReceiptState::Rejected => r.turn_over(Reason::Failed),
-            ReceiptState::OutcomeUnknown => r.turn_over(Reason::NeedsADecision),
+            ReceiptState::Accepted | ReceiptState::Rejected | ReceiptState::OutcomeUnknown => {}
             // After a restart, until its turn is matched to its worker's
             // chat: as it was.
             ReceiptState::Executing if self.host_work_reconciling(&receipt.request_id) => {}
@@ -2270,7 +2287,7 @@ impl HostBridge {
     /// Whether `r` carries a result back to its asker's agent (a local
     /// reply's, `collab::Delivered::Result`, or another host's,
     /// `Delivered::HostResult`): only `local`'s tasks do.
-    fn delivers_a_result(&self, r: &WorkRecord) -> anyhow::Result<bool> {
+    pub(super) fn delivers_a_result(&self, r: &WorkRecord) -> anyhow::Result<bool> {
         use crate::runtime::collab::results;
         use crate::runtime::delegated::results_back;
         let Some(store) = self.work.store.as_ref() else {
@@ -2291,8 +2308,7 @@ impl HostBridge {
     /// `sessions` (`history::turn_answer`), replacing a reply refused for
     /// good; Working while its session's history settles, unless what ends
     /// the task applies.
-    /// Whatever its explicit reply, an interrupted turn's stays readable. A
-    /// result's delivery is Completed at its turn's end, nothing captured.
+    /// Whatever its explicit reply, an interrupted turn's stays readable.
     fn task_turn_end(
         &self,
         r: &mut WorkRecord,
@@ -2301,10 +2317,6 @@ impl HostBridge {
     ) -> anyhow::Result<Option<TurnEnd>> {
         use crate::chat::history::{Answer, turn_answer};
         use crate::runtime::collab::results::{Binding, Reply, ReplyState, ResultRow};
-        if self.delivers_a_result(r)? {
-            r.state.enter(Status::Completed);
-            return Ok(None);
-        }
         if turn_interrupted(receipt) {
             r.turn_over(Reason::Interrupted);
             return Ok(None);

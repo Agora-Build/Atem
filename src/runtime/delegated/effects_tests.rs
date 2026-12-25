@@ -139,7 +139,7 @@ fn revoke_cancels_unstarted_and_withdraws_an_accepted_attempt() {
         );
         assert_eq!(
             attempts(&rig, &accepted),
-            [(attempt, Some("withdrawn".into()))]
+            [(attempt, Some("not_started".into()))]
         );
         assert!(stored(&rig, &running).in_turn());
         complete(&mut rig, &running).await;
@@ -316,7 +316,7 @@ fn a_hold_keeps_tasks_delivered_and_a_release_lets_them_run() {
         assert_eq!(said(&rig, &second), "delivered (sender on hold)");
         assert_eq!(
             attempts(&rig, &second),
-            [(withdrawn.clone(), Some("withdrawn".into()))]
+            [(withdrawn.clone(), Some("not_started".into()))]
         );
         feed(
             &mut rig,
@@ -331,7 +331,7 @@ fn a_hold_keeps_tasks_delivered_and_a_release_lets_them_run() {
         run(&mut rig, &second, "HOLD_SECOND").await;
         let ends = attempts(&rig, &second);
         assert_eq!(ends.len(), 2);
-        assert_eq!(ends[0], (withdrawn, Some("withdrawn".into())));
+        assert_eq!(ends[0], (withdrawn, Some("not_started".into())));
         assert_eq!(ends[1].1.as_deref(), Some("started"));
     });
 }
@@ -402,7 +402,10 @@ fn a_held_task_doesnt_hold_another_senders_or_a_local_task() {
         );
         passes(&mut rig, 1);
         assert_eq!(said(&rig, &held), "delivered (sender on hold)");
-        assert_eq!(attempts(&rig, &held), [(attempt, Some("withdrawn".into()))]);
+        assert_eq!(
+            attempts(&rig, &held),
+            [(attempt, Some("not_started".into()))]
+        );
         complete(&mut rig, &running).await;
         run(&mut rig, &next, "HELD_PHONE_NEXT").await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_HELD_TASK").await;
@@ -1351,7 +1354,10 @@ fn a_holds_withdrawal_is_made_after_a_crash() {
         rig.bridge.work.followups.clear();
         restart(&mut rig, root, &os, false, true);
         passes(&mut rig, 2);
-        assert_eq!(attempts(&rig, &task), [(attempt, Some("withdrawn".into()))]);
+        assert_eq!(
+            attempts(&rig, &task),
+            [(attempt, Some("not_started".into()))]
+        );
         assert_eq!(said(&rig, &task), "delivered (sender on hold)");
         assert!(!input(&rig).contains("CRASH_HELD"));
     });

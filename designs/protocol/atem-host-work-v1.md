@@ -896,7 +896,8 @@ the status, its reason and `n` together, and it is the only one that raises
 
 - A task just taken is Delivered with no reason: what it waits for is said
   once the host looked at it, in its next pass.
-- **Consumed** while its prompt's receipt is `executing` and the turn the
+- **Consumed** once its prompt was written to its agent (the session's worker
+  says so: until then it is Delivered, §11.6, "Attempts") and the turn the
   prompt became isn't known yet, **Working** once it is; a host that sees
   both at once skips Consumed. **Paused**, `waiting for approval` or `waiting
   for an answer`, while that turn waits for a person, Working again after.
@@ -910,7 +911,7 @@ Every task with an agent turn completes at its turn's end (owner decision
 message reply`) when it made one, else the turn's final answer; nobody
 completes a task from the sender's side. A result delivery (an answer handed,
 as data, to the session that sent the task) is no task with an answer: it is
-Completed when its turn ends and stores no reply.
+Completed when its turn ends, however that ended, and stores no reply.
 
 **The answer.** The receipt is the anchor: its prompt's turn and user
 message (session-v1 r8 §D). The answer is the turn's last assistant text in
@@ -936,9 +937,9 @@ offering no chat, one gone and one whose agent ended are never waited on.
 | Receipt `completed`, outcome `done` | Completed: with its explicit reply once submitted, else with the answer, stored as its one reply (`submitted` at once, no context), or with none when the turn wrote nothing |
 | The same, the answer unreadable | Paused, `answer not read` |
 | Receipt `completed`, outcome `interrupted` (session-v1 `interrupt`, Esc, a denial at the agent's prompt, `work_interrupt`) | Paused, `interrupted`; no answer is stored, and an explicit reply stays readable |
-| Receipt `rejected`: the agent didn't take the prompt | Paused, `failed` |
 | Receipt `outcome_unknown`, or no receipt any more | Paused, `needs a decision` |
-| Any ending without an answer once a stop that ends the task was recorded (its cancel, its expiry, what ended its sender: §11.6, "Stops") | Cancelled, with that stop's reason |
+| A turn that ended without an answer once a stop that ends the task was recorded (its cancel, its expiry, what ended its sender: §11.6, "Stops") | Cancelled, with that stop's reason |
+| Receipt `outcome_unknown`, or no receipt any more, once such a stop was recorded | Cancelled, with that stop's reason, when its agent's process is gone; else Paused, `needs a decision`: its turn may go on |
 | A crash after the receipt completed, before the answer was stored | the next pass reads the history as it is then (restored from the adopted worker's chat snapshot) |
 | A turn that ends `done` after a stop was recorded, before its Esc reached it | Completed, as any turn done: the work finished and its answer is valid |
 
@@ -6696,13 +6697,19 @@ rules into each host sender's task, and the start check asks them again.
   input is fixed. A resent submit returns the recorded receipt, so an
   attempt never runs twice. It is Atem-internal: a client reads only the
   task's status.
-- **One live attempt.** At most one attempt of a task is live at a time.
-  A new one is made only once the previous one is proven side-effect-free:
-  never admitted (no receipt in the recovered journal), withdrawn, or
-  refused by the session host before it recorded anything. An attempt that
-  reached `executing`, `completed` or `outcome_unknown`, or that its agent
-  rejected, ends the task's attempts for good. The task's expiry bounds
-  them.
+- **One live attempt.** At most one attempt of a task is live at a time,
+  and while the session's worker hasn't said whether it wrote the prompt, the
+  attempt is live and its task Delivered. A new one is made only once the
+  previous one is proven side-effect-free: never admitted (no receipt in the
+  recovered journal), withdrawn, refused by the session host before it
+  recorded anything, or `rejected` because the worker wrote nothing (someone
+  took control, or an approval or a question came on the screen meanwhile).
+  The task then waits for what its agent waits for; stopped meanwhile without
+  a reason of its own ("Stops"), it is Paused, `interrupted`. An attempt
+  whose prompt was written, or that ended `outcome_unknown`, ends the task's
+  attempts for good. The task's expiry bounds them.
+- **A prompt the session host refuses as invalid** can never run: its task is
+  Paused, `failed` (a result delivery Cancelled, `not accepted`).
 - **Restart.** Recovered `accepted` attempts are `rejected`, `withdrawn
   at recovery`, before anything is dispatched (session-v1 R9.14 item 6).
   Their tasks wait for a new attempt once the revocation
@@ -6741,6 +6748,8 @@ that interrupts.
 - **At a restart** a pending intent whose attempt is `rejected` at the
   recovery (`withdrawn at recovery`, or a `session closed` not yet
   processed) gives the task its reason.
+- **With no way to tell how the turn ended** (§4) the stop's reason ends the
+  task only once its agent's process is gone.
 - **A turn the host lost sight of** (Paused, `needs a decision`: its agent
   exited, or no turn state proves its turn ran or is current after a restart,
   session-v1 R9.14 item 6) gets no interrupt: the host can't identify it. So

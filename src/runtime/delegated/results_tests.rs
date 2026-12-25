@@ -557,6 +557,60 @@ fn a_result_is_delivered_once_as_data() {
     });
 }
 
+/// §8, "always gets it": the worker wrote nothing of the prompt that hands
+/// the answer over (a question came on the screen first): the delivery waits,
+/// its asker's agent gets it once it is free, and it was never Paused.
+#[test]
+fn an_answer_whose_prompt_was_never_written_is_delivered_later() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let task = rb_send(&mut rig);
+        rb_receive(&mut rig, &mut host, &[rb_answer(&task, "RB_LATER")]);
+        let delivery = rb_delivery(&rig, &task);
+        let epoch = writes_nothing(&mut rig);
+        passes(&mut rig, 1);
+        assert_eq!(attempts(&rig, &delivery).len(), 1);
+        nothing_written(&mut rig, false).await;
+        passes(&mut rig, 3);
+        assert_eq!(said(&rig, &delivery), "delivered (agent not ready)");
+        assert_eq!(rb_stands(&rig, &task), "queued");
+        writes_again(&mut rig, epoch);
+        rig.until(|r| input(r).contains("RB_LATER")).await;
+        complete(&mut rig, &delivery).await;
+        assert_eq!(attempts(&rig, &delivery).len(), 2);
+    });
+}
+
+/// The task that hands an answer over ends with its turn, however that ended:
+/// its agent exited in it, so nobody can tell. Completed, and no task waits
+/// for a decision no command could show.
+#[test]
+fn a_delivery_whose_turn_ends_unknown_is_completed() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let os = ManualOs::at(host_now().wall_ms);
+        let mut host = sp_host(&mut rig, root, &os);
+        let task = rb_send(&mut rig);
+        rb_receive(&mut rig, &mut host, &[rb_answer(&task, "RB_UNKNOWN")]);
+        let delivery = rb_delivery(&rig, &task);
+        rig.until(|r| said(r, &delivery) == "working").await;
+        let attempt = stored_record(&rig, &delivery).attempt_id.unwrap();
+        std::fs::write(rig.fake.join("exit"), "").unwrap();
+        rig.until(|r| {
+            r.bridge
+                .host
+                .attempt_receipt(&attempt, &delivery)
+                .is_some_and(|rc| rc.state == wire::ReceiptState::OutcomeUnknown)
+        })
+        .await;
+        passes(&mut rig, 1);
+        assert_eq!(said(&rig, &delivery), "completed");
+        assert_eq!(rig.bridge.tasks_status().unwrap().undecided, 0);
+    });
+}
+
 /// The answer of a host this list removed meanwhile, or of one no project
 /// with messaging holds with this host any more (the project removed, or its
 /// messaging off), is kept as data, never delivered; its receipt is the

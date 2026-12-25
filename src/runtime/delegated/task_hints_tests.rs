@@ -104,8 +104,9 @@ fn a_natives_task_is_hinted_to_its_sender_at_admission_and_settling() {
             .open(&s.log.keys, &enc("dev-phone"), "dev-phone")
             .unwrap();
         assert_eq!(opened.task_id, task);
-        // The pass that hints it gave it to its agent already.
-        assert_eq!((opened.status, opened.reason), (Status::Consumed, None));
+        // The pass that hints it handed it to its agent, which hasn't
+        // answered yet.
+        assert_eq!((opened.status, opened.reason), (Status::Delivered, None));
         assert!(first.open(&s.log.keys, &enc(MAC), MAC).is_err());
         rig.bridge
             .r9
