@@ -163,6 +163,13 @@ pub enum ClientMsg {
     /// Where the caller's credentials are looked up from (`atem cred`):
     /// which session it is in, by its verified process ancestry. → `caller`
     Caller,
+    /// The managers are asked for access to `reference`
+    /// (designs/credentials.md "Requests"), for the caller's session or a
+    /// terminal. → `cred_requested`
+    CredRequest {
+        reference: String,
+        why: String,
+    },
     /// → `status`: the Astation link, the session attachment, the journal
     /// and the sessions (`atem status`, `atem --version`; read-only).
     Status,
@@ -292,6 +299,7 @@ impl ClientMsg {
             ClientMsg::CredLock => "cred_lock",
             ClientMsg::HostLock { .. } => "host_lock",
             ClientMsg::Caller => "caller",
+            ClientMsg::CredRequest { .. } => "cred_request",
             ClientMsg::Status => "status",
             ClientMsg::Restart => "restart",
             ClientMsg::AstationOp { .. } => "astation_op",
@@ -712,9 +720,14 @@ pub enum RuntimeMsg {
     },
     /// The answer to `caller`: its session with the repo key of its
     /// workspace, when this host is in a live project that holds it, and the
-    /// id of its project, or `untold`, why those two can't be told yet;
-    /// nothing for a caller in no session.
+    /// id of its project, or `untold`, why those two can't be told yet, and
+    /// what the owner denied it; nothing for a caller in no session.
     Caller(crate::runtime::session_project::Caller),
+    /// The answer to `cred_request`: the open request; none when the owner
+    /// denied the caller's session one for the same reference.
+    CredRequested {
+        request_id: Option<String>,
+    },
     /// The answer to `status`.
     Status {
         status: RuntimeStatus,
@@ -984,6 +997,10 @@ mod tests {
                 },
             },
             ClientMsg::Caller,
+            ClientMsg::CredRequest {
+                reference: "FISH_AUDIO_DEMO_KEY".into(),
+                why: "Run the audio test".into(),
+            },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::Pair,
@@ -1067,6 +1084,14 @@ mod tests {
                 "ses-abcdefghijkl",
                 Err("why".into()),
             )),
+            RuntimeMsg::Caller(crate::runtime::session_project::Caller {
+                denied: vec!["FISH_AUDIO_DEMO_KEY".into()],
+                ..Default::default()
+            }),
+            RuntimeMsg::CredRequested { request_id: None },
+            RuntimeMsg::CredRequested {
+                request_id: Some("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into()),
+            },
             RuntimeMsg::Notice { text: "n".into() },
             RuntimeMsg::Print {
                 request_id: "r".into(),

@@ -62,6 +62,8 @@ mod agent_auth_bridge;
 pub use agent_auth_bridge::{Prepared, Ready, SignInWait};
 #[path = "collab_bridge.rs"]
 mod collab_bridge;
+#[path = "cred_requests_pass.rs"]
+mod cred_requests_pass;
 #[path = "custody/pass.rs"]
 mod custody_pass;
 #[path = "custody/unlock_pass.rs"]
@@ -81,9 +83,9 @@ mod lock_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
 pub(super) use lock_pass::Locks;
 #[cfg(test)]
-pub(super) use lock_pass::NoLock;
+pub(super) use lock_pass::NoReads;
 #[cfg(not(test))]
-pub(super) use lock_pass::StationLock;
+pub(super) use lock_pass::StationReads;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
 #[path = "delegated/host_key_pass.rs"]
@@ -2176,6 +2178,9 @@ impl HostBridge {
             )
             .and_then(|p| p.render(&tag))
             .map_err(|e| format!("the prompt could not be rendered: {e}")),
+            (Some(_), None) if r.atem_line => framing::Prompt::new(&r.task.prompt)
+                .render(&tag)
+                .map_err(|e| format!("the prompt could not be rendered: {e}")),
             (Some(paths), None) => {
                 let screenshots: Vec<framing::Screenshot> = r
                     .task
@@ -2648,6 +2653,8 @@ mod local_tests {
         include!("custody/bridge_tests.rs");
         // The lock state's pass (`lock_pass.rs`), with that agent.
         include!("lock_pass_tests.rs");
+        // The access requests (`cred_requests_pass.rs`), with both.
+        include!("cred_requests_tests.rs");
     }
     /// K rotation v2's keys pass in the bridge (review 2 of PR B, M8),
     /// beside the rig.

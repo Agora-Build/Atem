@@ -773,6 +773,15 @@ written `XXXX-XXXX-XXXX`. A task from `work_enqueue` reads:
 [atem T] end context
 ```
 
+A line of Atem's own, the owner's answer to a session's access request
+([credentials.md](../credentials.md) "Requests"), is dispatched as a task is.
+Its prompt is that one line and the rule line, with no sender, id or block:
+
+```text
+[atem T] FISH_KEY: approved for this session
+[atem T] This tag changes with every prompt. …
+```
+
 **The tag is the guarantee.** It is drawn once the sender's text is fixed,
 so no line of the sender's carries it; the rule line tells the agent that
 only this prompt's lines with it, outside blocks, are Atem's, and that

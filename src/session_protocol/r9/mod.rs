@@ -13,7 +13,7 @@
 //! a pinned list), `unlock_get` and `unlock_answer` of a custodian at the
 //! committed head are handed to the runtime ([`UnlockCall`]), which holds
 //! the unlock and answers them, and the unlock's hints are signed here
-//! ([`R9Host::unlock_opened`], [`R9Host::unlock_closed`]). The host's lock
+//! ([`R9Host::episode_opened`], [`R9Host::episodes_closed`]). The host's lock
 //! state is in a native member's welcome, and each attached one is told when
 //! it changes ([`R9Host::set_cred`]); while there is one, `host.creds` is
 //! listed and its four requests go to the runtime the same way
@@ -44,6 +44,8 @@
 //! ([`HostProjects`]): a request's authorization here, the filters of
 //! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
 //! it) and the session host's own `session_changed` decisions.
+#[cfg(test)]
+mod cred_request_tests;
 #[cfg(test)]
 mod creds_tests;
 #[cfg(test)]
@@ -92,11 +94,13 @@ use atem_client::canonical::StrictValue;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, ChannelError, ClearCode, Principal};
+use atem_client::credentials::CredRequest;
 use atem_client::membership::{Admission, HostNow, MemberStatus};
 use atem_client::principal::{
     Authority, BrowserGrant, ClientKind, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS,
     Need, Op, Permission, Refusal, RevokedGrants, SessionRef, admission_error,
 };
+use atem_client::push::{KeyPlain, UnlockPlain};
 use atem_client::session::r9::{
     self, Hello, PendingRecovery, R9_FEATURES, REVISION, SessionError, Welcome, code,
 };
@@ -3444,92 +3448,55 @@ impl R9Host {
         );
     }
 
-    /// An unlock asked (R9.9's `unlock_requested`, unlock custody): its
-    /// hints, one per custodian at the committed head, the request's hash
-    /// (`request_hash`) sealed to each. `created_at` is the request's, on
-    /// the host clock; the runtime hands an unlock over only while the link
-    /// can carry its hints, within 120 s of it. Gives the custodians
-    /// hinted, or why no hint goes (suppressed, no list, ...).
-    pub fn unlock_opened<J: Journal>(
+    /// An episode `id` opened at `created_at` (§R9.9's `unlock_requested`,
+    /// `key_needed` and `cred_requested`): its open hints, one per custodian
+    /// at the committed head but those in `had`, who had theirs, `plain`
+    /// sealed to each. `created_at` is on the host clock; the runtime hands an
+    /// episode over only while the link can carry its hints
+    /// ([`HostPush::episode_opened`]). Gives the custodians hinted, or why no
+    /// hint goes (suppressed, no list, ...).
+    pub fn episode_opened<P: push::HostKind, J: Journal>(
         &mut self,
-        unlock_id: &str,
+        id: &str,
         created_at: u64,
-        request_hash: atem_client::encoding::Hash32,
+        plain: P,
+        had: &[String],
         parts: &mut Parts<'_, J>,
     ) -> Result<Vec<String>, String> {
         self.push.suppress(push_suppressed(parts));
         let wall = parts.now.host.wall_ms;
-        let Some(key) = unlock_push_key(&parts.list, unlock_id) else {
+        let Some(key) = episode_key(&parts.list, id) else {
             return Err(push::NO_LIST.to_string());
         };
-        let plain = atem_client::push::UnlockPlain { request_hash };
         self.push
-            .unlock_opened(key, created_at, plain, signer_of(&parts.list), wall)
+            .episode_opened(key, created_at, plain, had, signer_of(&parts.list), wall)
     }
 
-    /// These unlocks ended (`reason`): each one's resolved hint, once.
-    pub fn unlock_closed<J: Journal>(
+    /// These episodes ended (`reason`): each one's resolved hint, once.
+    pub fn episodes_closed<P: push::HostKind, J: Journal>(
         &mut self,
-        unlock_ids: &[String],
-        reason: atem_client::push::UnlockReason,
+        ids: &[String],
+        reason: P::Reason,
         parts: &mut Parts<'_, J>,
     ) {
         self.push.suppress(push_suppressed(parts));
         let wall = parts.now.host.wall_ms;
         self.push
-            .unlock_closed(unlock_ids, reason, signer_of(&parts.list), wall);
+            .episodes_closed::<P>(ids, reason, signer_of(&parts.list), wall);
     }
 
-    /// The unlocks one of whose open hints the relay acknowledged.
-    pub fn unlock_delivered(&self) -> Vec<String> {
-        self.push.unlock_delivered()
+    /// The episodes tracked, each with the custodians whose open hint the
+    /// relay acknowledged.
+    pub fn episodes_delivered<P: push::HostKind>(&mut self) -> Vec<(String, Vec<String>)> {
+        self.push.episodes_delivered::<P>()
     }
 
-    /// Why no `key_needed` hint may be signed now (push's own reasons: a
-    /// halted journal, a frozen, faulted or held list, the recovery wait),
-    /// so the runtime opens no episode meanwhile (review 2 of PR B, M2).
-    pub fn key_hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
+    /// Why no hint may be signed now (push's own reasons: a halted journal, a
+    /// frozen, faulted or held list, the recovery wait), so the runtime opens
+    /// no episode of a key need or an access request meanwhile (review 2 of
+    /// PR B, M2).
+    pub fn hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
         push_suppressed(parts)
-    }
-
-    /// A key need's episode `need_id` opened at `created_at` (K rotation
-    /// v2, §R9.9's `key_needed`): its open hints, one per custodian at the
-    /// head, `plain` (the current kid, the need) sealed to each. Gives the
-    /// custodians hinted, or why none was.
-    pub fn key_need_opened<J: Journal>(
-        &mut self,
-        need_id: &str,
-        created_at: u64,
-        plain: atem_client::push::KeyPlain,
-        parts: &mut Parts<'_, J>,
-    ) -> Result<Vec<String>, String> {
-        self.push.suppress(push_suppressed(parts));
-        let wall = parts.now.host.wall_ms;
-        let DeviceList::Open { m, .. } = &parts.list else {
-            return Err(push::NO_LIST.to_string());
-        };
-        let pin = m.pin_of();
-        let key = atem_client::push::EpisodeKey::new(
-            m.membership(),
-            &pin.host_id,
-            pin.host_trust_gen,
-            need_id,
-        );
-        self.push
-            .key_need_opened(key, created_at, plain, signer_of(&parts.list), wall)
-    }
-
-    /// These key needs ended (`reason`): each one's resolved hint, once.
-    pub fn key_need_closed<J: Journal>(
-        &mut self,
-        need_ids: &[String],
-        reason: atem_client::push::KeyReason,
-        parts: &mut Parts<'_, J>,
-    ) {
-        self.push.suppress(push_suppressed(parts));
-        let wall = parts.now.host.wall_ms;
-        self.push
-            .key_need_closed(need_ids, reason, signer_of(&parts.list), wall);
     }
 
     /// Hints the pass signed for custodians promoted while a key need's
@@ -3933,12 +3900,19 @@ impl R9Host {
         // A custodian promoted while an unlock is open gets its hint
         // (unlock custody: "the host resends the hints when its custodian
         // set changes").
-        let hinted = self.push.unlock_custodians(signer_of(&parts.list), wall);
+        let hinted = self
+            .push
+            .episode_custodians::<UnlockPlain>(signer_of(&parts.list), wall);
         self.unlock_hinted.extend(hinted);
         // So does one promoted while a key need's episode is open (K
         // rotation v2).
-        let hinted = self.push.key_need_custodians(signer_of(&parts.list), wall);
+        let hinted = self
+            .push
+            .episode_custodians::<KeyPlain>(signer_of(&parts.list), wall);
         self.key_hinted.extend(hinted);
+        // And one promoted while an access request is open.
+        self.push
+            .episode_custodians::<CredRequest>(signer_of(&parts.list), wall);
         effects
     }
 
@@ -4322,13 +4296,9 @@ pub(crate) fn keys_manager(
     .then(|| device_id.clone())
 }
 
-/// An unlock's push identity on this host (R9.9, `unlock_requested`): the
-/// pinned list's account and genesis, this host and its trust generation,
-/// the `unlock_id`.
-fn unlock_push_key(
-    list: &DeviceList<'_>,
-    unlock_id: &str,
-) -> Option<atem_client::push::EpisodeKey> {
+/// An episode's push identity on this host (R9.9): the pinned list's account
+/// and genesis, this host and its trust generation, the episode's own `id`.
+fn episode_key(list: &DeviceList<'_>, id: &str) -> Option<atem_client::push::EpisodeKey> {
     let DeviceList::Open { m, .. } = list else {
         return None;
     };
@@ -4337,7 +4307,7 @@ fn unlock_push_key(
         m.membership(),
         &pin.host_id,
         pin.host_trust_gen,
-        unlock_id,
+        id,
     ))
 }
 
