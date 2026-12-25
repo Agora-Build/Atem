@@ -5,8 +5,7 @@ and profiles without directories, launches into existing workspaces (`{id}` or `
 cover any workspace, local launches inside a root, launch on message into
 an existing workspace, `workspace_list` and `workspace_browse` (feature
 `host.workspaces`). The Stage 1 wire was agreed
-with Astation on #120 comment 7476817767, with `host_routes` gaining the
-opt-in form `include_workspace: true`. Stage 2 adds created workspaces
+with Astation on #120 comment 7476817767. Stage 2 adds created workspaces
 (`{create}` in `host_launch`: an empty directory or a worktree of an
 allowed repo), `workspace_delete`, idle expiry, the pruning of bare clones
 and the `Workspaces:` line in `atem status`; its wire still needs
@@ -617,11 +616,7 @@ workspace's launch that expires waiting for anything else (its class, a
 removal's hold) fails "it expired before it could
 start". A delegated sender's launch is unchanged: it needs no channel.
 
-`host_profiles` and `work_enqueue` are unchanged. `host_routes` gains each
-session's `workspace_id` as an opt-in: a request with `include_workspace:
-true` gets `{kind: "workspace_routes"}`, under the existing features
-(`host.routes` and `host.workspaces`; Astation, #120 comment 7476817767).
-The ordinary reply is unchanged (§8).
+`host_profiles` and `work_enqueue` are unchanged.
 
 ## 5. Launching
 
@@ -671,12 +666,8 @@ A route stays what the owner writes: consent (`principals`) and addressing
 - **What a route covers.** It covers its profile's sessions in any workspace.
   With `paths`, only workspaces whose root-relative path starts with one of
   them. The directory no longer has to match exactly.
-- **`work_enqueue`** keeps `route_id` and `route_revision`, so a sender's
-  consent stays explicit and pinned.
-- **`host_routes`** lists each matching session with its workspace when
-  asked with `include_workspace: true` (`workspace_routes`, under the
-  existing features; Astation, #120 comment 7476817767). The ordinary reply
-  is unchanged.
+- **A task needs no route** ([messages-and-tasks.md](messages-and-tasks.md)
+  §2): `work_enqueue` reaches a session in any workspace, or in none.
 - **Launch on message** (`launch = "on_message"`) needs a workspace. The send
   names it with `--workspace ws-…` or `--path <root>/<path>`. `--create` is
   refused (`--create isn't available for a launch on message yet`): a
@@ -725,12 +716,6 @@ A route stays what the owner writes: consent (`principals`) and addressing
   (host-work-v1 §3, "Compatibility").
 - **The wire needs Astation's agreement before release:** `host_launch`'s
   required `workspace` field, paths on the wire and the new requests.
-- **`host_routes` and the strict reader.** The SDK's strict reader refuses
-  an unknown field, so `workspace_id` ships as the opt-in form
-  `include_workspace: true`, answered `{kind: "workspace_routes"}` with each
-  session's `workspace_id`, under the existing features (`host.routes` and
-  `host.workspaces`; Astation, #120 comment 7476817767). The ordinary reply
-  is unchanged.
 
 ### Stages
 
