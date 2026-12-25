@@ -1125,14 +1125,13 @@ mod tests {
 
     fn record(task: WorkTask, principal: &str, message: Option<MessageFrame>) -> WorkRecord {
         WorkRecord {
-            delegated: None,
+            delegated: crate::runtime::delegated::Admission::for_local(0),
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
             principal: principal.into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: Some(crate::runtime::host_work::AcceptedRoute {
                 route_id: "backend".into(),
                 route_revision: 1,
@@ -1152,7 +1151,6 @@ mod tests {
             task,
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message,
         }
     }

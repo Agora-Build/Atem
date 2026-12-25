@@ -3,36 +3,32 @@
 //! it, and host senders' side of it. It runs on every host with a pinned
 //! device list.
 //!
-//! Here: who sent a task ([`DelegatedSender`]: design I.1.3),
-//! the admission record it gets ([`Admission`],
-//! I.4.1), its attempts ([`attempts`], I.6.4), the start check and the
-//! gates ([`start`], [`gate`], I.4.3, I.5.8) and the same check of a
-//! launch at the spawn boundary
-//! ([`start::launch_check`], I.4.3 "Launches"), who may query, cancel or
-//! complete it ([`authority`], I.4.5), the interrupt intents
-//! that stop its attempt at its deadline ([`intents`], I.4.4, I.5.7), which
-//! `work_interrupt` shares (§11.2; the bridge serves it), the owner's
-//! alerts and the capacity limits on unknown outcomes ([`alerts`], I.4.6),
-//! the resolution of an unknown outcome ([`resolve`], I.4.6), §11.6's
-//! detail texts ([`details`]), the host's Station link with its own
-//! device-list fetch ([`station`], [`fetch`], I.5.8), and the control feed
-//! store ([`feeds`], I.5.4, I.5.5: records applied with the cursor in one
-//! transaction, the senders' standings), what the records do to the
-//! tasks, in that transaction ([`effects`], I.5.5 to I.5.7), and the
-//! acknowledgments of their results to the host's Station, written there
-//! too ([`acks`], I.5.8, §11.4). Host senders (`host:<host_id>`, design
-//! Part II; host-work-v1 §11.5): who they are
-//! and what they may do
-//! ([`host_senders`]); on the receiving host the mailbox ([`mailbox`],
-//! [`mailbox_store`]) and the admission of what it opens ([`admit`]); on
-//! the sending host the plan, the delivery rows and the puts
-//! ([`send_plan`], [`remote_send`], [`outbox`], [`puts`]); and the results
+//! Here: who sent a task ([`DelegatedSender`]: design I.1.3), the admission
+//! record it gets ([`Admission`], I.4.1), its attempts ([`attempts`], I.6.4),
+//! the start check and the gates ([`start`], [`gate`], I.4.3, I.5.8) and the
+//! same check of a launch at the spawn boundary ([`start::launch_check`], I.4.3
+//! "Launches"), who may query, cancel or complete it ([`authority`], I.4.5),
+//! the interrupt intents that stop its attempt at its deadline ([`intents`],
+//! I.4.4, I.5.7), which `work_interrupt` shares (§11.2; the bridge serves it),
+//! the owner's alerts and the capacity limits on unknown outcomes ([`alerts`],
+//! I.4.6), the resolution of an unknown outcome ([`resolve`], I.4.6), §11.6's
+//! detail texts ([`details`]), the host's Station link with its own device-list
+//! fetch ([`station`], [`fetch`], I.5.8), and the control feed store
+//! ([`feeds`], I.5.4, I.5.5: records applied with the cursor in one
+//! transaction, the senders' standings), what the records do to the tasks, in
+//! that transaction ([`effects`], I.5.5 to I.5.7), and the acknowledgments of
+//! their results to the host's Station, written there too ([`acks`], I.5.8,
+//! §11.4). Host senders (`host:<host_id>`, design Part II; host-work-v1 §11.5):
+//! who they are and what they may do ([`host_senders`]); on the receiving host
+//! the mailbox ([`mailbox`], [`mailbox_store`]) and the admission of what it
+//! opens ([`admit`]); on the sending host the plan, the delivery rows and the
+//! puts ([`send_plan`], [`remote_send`], [`outbox`], [`puts`]); and the results
 //! back on both ([`results_back`]). Natives' sealed objects (designs/
-//! offline-tasks.md): the native mailbox, a
-//! second client on the same Station link ([`mailbox`]) over its own tables
-//! ([`native_mail_store`], admission's early stops among them), and the
-//! admission of what it opens (the bridge's `admit_native.rs`: tasks with
-//! [`Admission::for_native`], closed records, stops and early stops).
+//! offline-tasks.md): the native mailbox, a second client on the same Station
+//! link ([`mailbox`]) over its own tables ([`native_mail_store`], admission's
+//! early stops among them), and the admission of what it opens (the bridge's
+//! `admit_native.rs`: tasks with [`Admission::for_native`], closed records,
+//! stops and early stops).
 pub mod acks;
 pub mod admit;
 pub mod alerts;
@@ -213,15 +209,14 @@ pub fn grant_issuer(list: &Membership, device_id: &str, key: &str) -> bool {
 }
 
 impl Admission {
-    /// The record of a host sender's task (design I.4.1) admitted
-    /// on `list`, its sender in the
-    /// membership epoch `epoch` ([`host_senders::host_sender_permits`]): its
-    /// principal `host:<host_id>` and principal key (the hex SHA-256 of its
-    /// newest `add_host` key, kept for audit: authorization follows the
-    /// `host_id`), no ops (a project's `messaging` is its whole grant) and
-    /// no expiry. None when `host_id` isn't a current host of
-    /// `list`. Mailbox admission (`admit_pass.rs`) is its caller; tests make
-    /// host senders' tasks with it too.
+    /// The record of a host sender's task (design I.4.1) admitted on `list`,
+    /// its sender in the membership epoch `epoch`
+    /// ([`host_senders::host_sender_permits`]): its principal `host:<host_id>`
+    /// and principal key (the hex SHA-256 of its newest `add_host` key, kept
+    /// for audit: authorization follows the `host_id`), no ops (a project's
+    /// `messaging` is its whole grant) and no expiry. None when `host_id` isn't
+    /// a current host of `list`. Mailbox admission (`admit_pass.rs`) is its
+    /// caller; tests make host senders' tasks with it too.
     pub fn for_host(list: &Membership, host_id: &str, epoch: u64) -> Option<Admission> {
         use atem_client::host_principal::{host_principal, host_principal_key};
         let key = &list.host(host_id)?.host_key;
@@ -318,6 +313,16 @@ impl Admission {
             device_list_seq: list.head().seq,
             mailbox: None,
         })
+    }
+}
+
+/// A task's sender as it is named outside this host's store (a receipt's
+/// provenance, an alert): `principal`, and for this host's own tasks
+/// (`local`) `host:<host_id>`, this host's id.
+pub fn wire_sender(principal: &str, host_id: &str) -> String {
+    match principal {
+        "local" => atem_client::host_principal::host_principal(host_id),
+        sender => sender.to_owned(),
     }
 }
 
@@ -491,14 +496,21 @@ mod tests {
                 issuer_key: phone_key,
             }
         );
-        assert_eq!(a.scope_at_admission["sessions"], json!(["ses-aaaaaaaaaaaa"]));
+        assert_eq!(
+            a.scope_at_admission["sessions"],
+            json!(["ses-aaaaaaaaaaaa"])
+        );
         assert_eq!(a.grant_expires_at, Some(wall + 600_000));
         let text = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Admission>(&text).unwrap(), a);
 
         let local = Admission::for_local(head);
         assert_eq!(
-            (local.principal.as_str(), &local.sender, local.device_list_seq),
+            (
+                local.principal.as_str(),
+                &local.sender,
+                local.device_list_seq
+            ),
             ("local", &DelegatedSender::Local, head)
         );
     }

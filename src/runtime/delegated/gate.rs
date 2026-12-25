@@ -57,18 +57,14 @@
 use super::{DelegatedSender, FeedRef};
 use std::collections::BTreeSet;
 
-/// Tests: whether a sender's gate is open now, a service's under
-/// the coverage given with it; `fetched`: the
-/// Station whose gate has its device-list part (`StartView::fetched`).
-/// The start check reads [`Gates::wait_for`], which also says which part
-/// holds it; the tests ask the gates and the feed sync alike through this.
+/// Tests: whether a sender's gate is open now, a service's under the coverage
+/// given with it; `fetched`: the Station whose gate has its device-list part
+/// (`StartView::fetched`). The start check reads [`Gates::wait_for`], which
+/// also says which part holds it; the tests ask the gates and the feed sync
+/// alike through this.
 #[cfg(test)]
 pub trait GateView {
-    fn open_for(
-        &self,
-        sender: &(DelegatedSender, Option<FeedRef>),
-        fetched: Option<&str>,
-    ) -> bool;
+    fn open_for(&self, sender: &(DelegatedSender, Option<FeedRef>), fetched: Option<&str>) -> bool;
 }
 
 /// Which part of a sender's gate holds it ([`Gates::wait_for`]).
@@ -211,8 +207,7 @@ impl Gates {
                 .as_deref()
                 .is_some_and(|own| self.station_open(own, fetched))
         };
-        let native_open =
-            |id: &str| own_open() || self.caught_up.contains(&format!("member:{id}"));
+        let native_open = |id: &str| own_open() || self.caught_up.contains(&format!("member:{id}"));
         match sender {
             DelegatedSender::Local => None,
             DelegatedSender::Browser { issuer, .. } => {
@@ -304,19 +299,32 @@ mod tests {
 
     const ORIGIN: &str = "https://station-dev.agora.build";
 
-    fn native(id: &str) -> DelegatedSender {
-        DelegatedSender::Native {
-            device_id: id.into(),
-        }
+    /// A sender, and the feed that covers it.
+    type Whose = (DelegatedSender, Option<FeedRef>);
+
+    fn native(id: &str) -> Whose {
+        let device_id = id.into();
+        (DelegatedSender::Native { device_id }, None)
     }
 
-    fn service(origin: &str) -> DelegatedSender {
-        DelegatedSender::Service {
-            device_id: "svc-bot".into(),
-            feed: FeedRef {
-                origin: origin.into(),
-                feed_id: "feed-1".into(),
-            },
+    /// The bot, covered by a feed of `origin`.
+    fn service(origin: &str) -> Whose {
+        let feed = FeedRef {
+            origin: origin.into(),
+            feed_id: "feed-1".into(),
+        };
+        let device_id = "svc-bot".into();
+        (DelegatedSender::Service { device_id }, Some(feed))
+    }
+
+    fn host(id: &str, epoch: u64) -> Whose {
+        let host_id = id.into();
+        (DelegatedSender::Host { host_id, epoch }, None)
+    }
+
+    impl Gates {
+        fn wait(&self, (sender, coverage): &Whose, fetched: Option<&str>) -> Option<GateWait> {
+            self.wait_for(sender, coverage.as_ref(), fetched)
         }
     }
 
@@ -379,10 +387,7 @@ mod tests {
     /// channel opens it, a caught-up native's included.
     #[test]
     fn a_host_sender_waits_for_the_own_stations_gate() {
-        let host = DelegatedSender::Host {
-            host_id: "host-b".into(),
-            epoch: 3,
-        };
+        let host = host("host-b", 3);
         let mut gates = Gates::default();
         gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
         gates.set_mailbox(true);
@@ -403,10 +408,7 @@ mod tests {
     /// start's recovery closes it with the Stations' gates.
     #[test]
     fn only_host_senders_wait_for_the_mailbox() {
-        let host = DelegatedSender::Host {
-            host_id: "host-b".into(),
-            epoch: 1,
-        };
+        let host = host("host-b", 1);
         let mut gates = Gates::default();
         gates.open_feed(ORIGIN);
         let fetched = Some(ORIGIN);
@@ -460,11 +462,7 @@ mod tests {
                         let case = format!(
                             "feed {feed}, fetched {fetched:?}, caught up {caught_up}, {part:?}"
                         );
-                        assert_eq!(
-                            gates.wait_for(&native("dev-phone"), fetched),
-                            want,
-                            "{case}"
-                        );
+                        assert_eq!(gates.wait(&native("dev-phone"), fetched), want, "{case}");
                         assert_eq!(
                             gates.open_for(&native("dev-phone"), fetched),
                             want.is_none(),
@@ -474,6 +472,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A browser grant's gate is its issuer's, without the native mailbox's
+    /// part (a browser has no mailbox): the host's own Station's, or the
+    /// issuer's caught-up channel. This host's own tasks have no gate.
+    #[test]
+    fn a_browser_grant_waits_as_its_issuer_and_local_never() {
+        let browser = |issuer: &str| {
+            let sender = DelegatedSender::Browser {
+                issuer: issuer.into(),
+                issuer_key: String::new(),
+            };
+            (sender, None)
+        };
+        let local = (DelegatedSender::Local, None);
+        let mut gates = Gates::default();
+        assert_eq!(
+            gates.wait(&browser("dev-phone"), None),
+            Some(GateWait::Station)
+        );
+        assert_eq!(gates.wait(&local, None), None);
+        gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
+        assert_eq!(gates.wait(&browser("dev-phone"), None), None);
+        assert_eq!(
+            gates.wait(&browser("dev-tablet"), None),
+            Some(GateWait::Station)
+        );
+        gates.open_own_station(ORIGIN);
+        gates.set_native_mail(
+            NativeMail::Closed,
+            BTreeSet::from(["dev-tablet".to_string()]),
+        );
+        assert_eq!(gates.wait(&browser("dev-tablet"), None), None);
     }
 
     /// designs/offline-tasks.md §3.7: a native's committed inbox rows
@@ -487,21 +518,17 @@ mod tests {
             gates.open_own_station(ORIGIN);
             gates.set_native_mail(part, BTreeSet::from(["dev-phone".to_string()]));
             assert_eq!(
-                gates.wait_for(&native("dev-phone"), None),
+                gates.wait(&native("dev-phone"), None),
                 Some(GateWait::Mailbox),
                 "{part:?}: its own row"
             );
-            assert_eq!(
-                gates.wait_for(&native("dev-tablet"), None),
-                None,
-                "{part:?}"
-            );
+            assert_eq!(gates.wait(&native("dev-tablet"), None), None, "{part:?}");
             // Behind a caught-up channel too.
             let mut gates = Gates::default();
             gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
             gates.set_native_mail(part, BTreeSet::from(["dev-phone".to_string()]));
             assert_eq!(
-                gates.wait_for(&native("dev-phone"), None),
+                gates.wait(&native("dev-phone"), None),
                 Some(GateWait::Mailbox),
                 "{part:?}: its own row behind its channel"
             );
@@ -515,28 +542,25 @@ mod tests {
     /// off stays off.
     #[test]
     fn only_natives_wait_for_the_native_mailbox() {
-        let host = DelegatedSender::Host {
-            host_id: "host-b".into(),
-            epoch: 1,
-        };
+        let host = host("host-b", 1);
         let mut gates = Gates::default();
         gates.open_own_station(ORIGIN);
         gates.set_native_mail(
             NativeMail::Closed,
             BTreeSet::from(["svc-bot".to_string(), "host-b".to_string()]),
         );
-        assert_eq!(gates.wait_for(&host, None), None);
-        assert_eq!(gates.wait_for(&service(ORIGIN), None), None);
+        assert_eq!(gates.wait(&host, None), None);
+        assert_eq!(gates.wait(&service(ORIGIN), None), None);
         assert_eq!(
-            gates.wait_for(&native("dev-tablet"), None),
+            gates.wait(&native("dev-tablet"), None),
             Some(GateWait::Mailbox)
         );
         // Host senders' own part closed: theirs is the Station's wait.
         gates.set_mailbox(false);
-        assert_eq!(gates.wait_for(&host, None), Some(GateWait::Station));
+        assert_eq!(gates.wait(&host, None), Some(GateWait::Station));
         gates.set_mailbox(true);
         gates.set_mailbox_undecided(BTreeSet::from(["host-b".to_string()]));
-        assert_eq!(gates.wait_for(&host, None), Some(GateWait::Station));
+        assert_eq!(gates.wait(&host, None), Some(GateWait::Station));
         // A recovery closes it.
         let mut gates = Gates::default();
         gates.set_caught_up(BTreeSet::from(["member:dev-phone".to_string()]));
@@ -544,7 +568,7 @@ mod tests {
         gates.close_stations();
         assert_eq!(gates.native_mail(), NativeMail::Closed);
         assert_eq!(
-            gates.wait_for(&native("dev-phone"), None),
+            gates.wait(&native("dev-phone"), None),
             Some(GateWait::Mailbox)
         );
     }
@@ -555,10 +579,7 @@ mod tests {
     /// pass. The mailbox part closed holds every host sender, rows or not.
     #[test]
     fn an_undecided_inbox_row_holds_only_its_own_sender() {
-        let host = |id: &str| DelegatedSender::Host {
-            host_id: id.into(),
-            epoch: 1,
-        };
+        let host = |id: &str| host(id, 1);
         let mut gates = Gates::default();
         gates.open_own_station(ORIGIN);
         gates.set_mailbox_undecided(BTreeSet::from(["host-b".to_string()]));

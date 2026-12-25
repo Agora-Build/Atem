@@ -319,7 +319,7 @@ fn an_a_mailbox_task_is_the_phones_delegated_task() {
         );
         let list = rig.bridge.membership.as_ref().unwrap().membership();
         assert_eq!(
-            r.delegated,
+            Some(r.delegated),
             Admission::for_native(
                 list,
                 AN_PHONE,
@@ -473,8 +473,7 @@ fn an_a_task_past_its_deadline_is_a_closed_expired_record() {
         let r = stored_record(&rig, &task);
         assert_eq!(r.task.expires_at, start + 1_000, "the envelope's deadline");
         assert_eq!(r.principal, PHONE);
-        let admission = r.delegated.clone().expect("delegated");
-        assert_eq!(admission.mailbox.unwrap().object_id, row.id);
+        assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
         assert_eq!(an_refusal(&rig, &row), None);
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
         assert_eq!(
@@ -625,7 +624,7 @@ fn an_a_refused_tasks_closed_row_becomes_not_admitted() {
         assert_eq!(r.task.expires_at, start + HOUR);
         assert!(r.task.prompt.is_empty() && r.task.context.is_empty());
         assert_eq!(r.principal, PHONE);
-        assert_eq!(r.delegated.unwrap().mailbox.unwrap().object_id, row.id);
+        assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
         let read = status(ask(&mut rig, &host.s.phone, Q::Query(&task)));
         assert_eq!(read.detail, details::NOT_ADMITTED_INVALID_TASK);
         // The same refusal again: nothing more.
@@ -979,10 +978,7 @@ fn an_interrupt_with_rollback_stops_and_queues_the_rollback() {
         assert_eq!(r.route, None);
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
-        assert_eq!(
-            r.delegated.clone().unwrap().mailbox.unwrap().object_id,
-            row.id
-        );
+        assert_eq!(r.delegated.mailbox.unwrap().object_id, row.id);
         let stops = intents(&rig, &task);
         assert_eq!(stops.len(), 1, "{stops:?}");
         assert_eq!(

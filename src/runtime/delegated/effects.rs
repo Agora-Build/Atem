@@ -276,14 +276,13 @@ mod tests {
         uuid::Uuid::new_v4().to_string()
     }
 
-    /// `principal`'s delegated task, `queued`: its id.
+    /// `principal`'s task, `queued`: its id.
     fn task_of(store: &Store, principal: &str) -> String {
         let task_id = uuid();
         let device_id = principal.split_once(':').unwrap().1.to_string();
         let r = WorkRecord {
             principal: principal.into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: None,
             project: "local:project".into(),
             digest: hw::digest(task_id.as_bytes()),
@@ -312,35 +311,27 @@ mod tests {
             },
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            delegated: Some(Admission {
+            delegated: Admission {
                 principal: principal.into(),
                 principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Service {
-                    device_id,
-                    feed: crate::runtime::delegated::FeedRef {
-                        origin: "https://station-dev.agora.build".into(),
-                        feed_id: "feed-1".into(),
-                    },
-                },
-                feed: None,
+                sender: DelegatedSender::Service { device_id },
                 ops_at_admission: vec!["notify".into(), "prompt".into()],
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: 3,
                 mailbox: None,
-            }),
+            },
         };
         store.enqueue(&r).unwrap();
         task_id
     }
 
-    /// Review m4: a record's actions read the delegated tasks they act on
+    /// Review m4: a record's actions read the tasks they act on
     /// once, and only its principal's (filtered in SQL, not parsed and
     /// dropped): one read of the work table for a revoke with its
     /// interrupt, naming the principal; another principal's task is left

@@ -202,7 +202,7 @@ impl Reply {
     }
 
     /// Drops its text and context a day after its task settled past its
-    /// deadline (`Store::drop_payloads`), or, a delegated task's, 30 days
+    /// deadline (`Store::drop_payloads`), or, a settled task's, 30 days
     /// after the task settled (`Store::drop_kept_replies`, design I.4.7):
     /// its binding and the ids, versions and digests of its references and
     /// snapshots stay, and its row's digest still identifies it.
@@ -867,9 +867,8 @@ mod tests {
         // Only the reply is stored; Atem's lines come from the records.
         assert_eq!(carrier.prompt, "contract verified");
         let record: crate::runtime::host_work::WorkRecord = serde_json::from_value(serde_json::json!({
-            "principal": "local", "control_gen": 1, "route_id": "a", "route_revision": 1,
-            "profile_id": "a", "profile_revision": 1, "project": "p", "digest": "",
-            "task": carrier,
+            "principal": "local", "project": "p", "digest": "", "task": carrier,
+            "delegated": crate::runtime::delegated::Admission::for_local(0),
             "status": {"task_id": carrier.task_id, "receipt_id": uuid::Uuid::new_v4().to_string(),
                 "state": "queued", "detail": "", "result": null},
         }))

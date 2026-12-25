@@ -39,14 +39,12 @@ fn calls(sent: &mut crate::websocket_client::SentForTest) -> Vec<Value> {
 }
 
 /// The custody plan's rows 7 and 13: custody runs on a host with a pinned
-/// device list (`custody_runs`), and on no other
-/// (the rig's stand-in for a pinned list, with no list to seal for, runs
-/// none).
+/// device list (`custody_runs`), and on no other.
 #[test]
 fn custody_runs_with_a_pinned_list() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        assert!(rig.bridge.list_pinned(), "the stand-in");
+        rig.unpin();
         assert!(!rig.bridge.custody_runs(), "no list pinned");
         pin_phone_log(&mut rig, root);
         assert!(rig.bridge.custody_runs(), "a pinned list");
@@ -63,7 +61,7 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         // No list pinned, and no store yet.
-        rig.bridge.list_pinned_in_test = false;
+        rig.unpin();
         let fresh = |rig: &mut LocalRig| {
             rig.bridge.work.store = None;
             rig.bridge.work.clock = None;
@@ -107,6 +105,7 @@ fn the_station_link_carries_custodys_puts() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.unpin();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         pass(&mut rig);
@@ -222,6 +221,7 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
+        rig.unpin();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.app.astation_client.socket_id_for_test(41);
@@ -422,7 +422,7 @@ fn a_store_that_cant_open_without_a_list_is_retried_after_a_minute() {
     use std::os::unix::fs::PermissionsExt;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        rig.bridge.list_pinned_in_test = false;
+        rig.unpin();
         assert!(!rig.bridge.custody_runs());
         let file = root.join("runtime/host-work.sqlite");
         rig.bridge.work.store = None;

@@ -1,15 +1,14 @@
-// Interaction authority and the event rules of delegated tasks (design
-// I.2, I.3, I.4.5; host-work-v1 §11.6; step 4's Decisions 13 and 15), in
-// the bridge: the rig's host with a pinned device list, the phone (a native
-// member holding `control`) and a bot (a service on this host, classified
-// on a control view whose feed of the host's own Station covers it, as PR
-// 10's feeds will), the fake agent, and the delegated clock on a manual OS.
+// Interaction authority and the event rules of tasks (design I.2, I.3,
+// I.4.5; host-work-v1 §11.6; step 4's Decisions 13 and 15), in the bridge:
+// the rig's host with a pinned device list, the phone (a native member
+// holding `control`), a browser grant of the phone's and a bot (a service on
+// this host, covered by a feed of the host's own Station in the start view),
+// the fake agent, and the delegated clock on a manual OS.
 // Included beside the dispatch's tests (`dispatch_tests.rs`), whose helpers
 // and imports it shares.
 
+use crate::runtime::delegated::FeedRef;
 use crate::runtime::delegated::gate::Gates;
-use crate::runtime::delegated::{ControlView, FeedRef};
-use crate::runtime::host_work::AUTHORIZATION_EXPIRED;
 use atem_client::canonical::StrictValue;
 use atem_client::membership::ServiceScope;
 
@@ -32,18 +31,6 @@ struct Senders {
 fn resolve(log: &TestLog, principal: atem_client::channel::Principal) -> Authority {
     use crate::session_protocol::membership::r9log::host_now as now;
     Authority::resolve(&log.log, &principal, None, "host", 1, &now(), &|_| false).unwrap()
-}
-
-/// A control view whose feed (of the host's own Station) covers the bot.
-struct CoversBot;
-
-impl ControlView for CoversBot {
-    fn standing(&self, principal: &str) -> SenderStanding {
-        SenderStanding {
-            coverage: (principal == BOT).then(bot_feed),
-            ..SenderStanding::default()
-        }
-    }
 }
 
 /// How the bot's grant is scoped: the rig's session and [`OTHER_SESSION`],
@@ -87,10 +74,8 @@ fn delegated_host(
     scope: BotScope,
     ops: &[&str],
 ) -> Senders {
-    use crate::session_protocol::membership::r9log::secret;
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
     use atem_client::channel::Principal;
-    rig.bridge.work.controls = Some(Box::new(CoversBot));
+    rig.bridge.work.controls_stood_in = true;
     let mut log = TestLog::genesis("acct", &secret("delegated astation"));
     log.add_host("host", 1, &secret("delegated host"));
     log.add_native("dev-phone", &["control", "view"]);
@@ -116,28 +101,7 @@ fn delegated_host(
         }
         BotScope::Host => log.add_service("svc-bot", &["host"], None, ops, bot_expiry),
     };
-    let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-        .paths
-        .pairing;
-    let pin = HostPin {
-        host_id: "host".into(),
-        host_trust_gen: 1,
-    };
-    MembershipHost::pin(
-        &pairing,
-        &rig.bridge.dir,
-        &pin,
-        &log.log,
-        &secret("delegated host"),
-    )
-    .unwrap();
-    rig.bridge.pairing = Some(pairing);
-    rig.bridge.reopen_list_if_changed(&mut Cx {
-        client: &rig.app.astation_client,
-        sessions: &mut rig.sessions,
-    });
-    rig.bridge.pairing = None;
-    assert!(rig.bridge.membership.is_some() && rig.bridge.host_key.is_some());
+    rig.pin(&root.join("profile"), &log, "delegated host");
     for (id, principal) in [("rm", PHONE), ("rs", BOT)] {
         rig.bridge
             .work
@@ -155,8 +119,8 @@ fn delegated_host(
             });
     }
     fresh_manual_clock(rig, os);
-    // The control feeds load as at a runtime's first pass (the tests'
-    // control view stands in for them).
+    // The control feeds load as at a runtime's first pass (the standings
+    // below stand in for them).
     rig.bridge.ensure_feeds();
     rig.bridge.start_view().gates.open_own_station(ORIGIN);
     rig.bridge.start_view().standings.insert(
@@ -311,29 +275,14 @@ fn reply_text(reply: Result<ResultBody, HostWorkError>) -> String {
     }
 }
 
-/// The bot enqueues `prompt`, its deadline `expires_at`: the task's id. A feed covers it (`CoversBot`), so the task
-/// is delegated, its admission frozen by the bridge.
+/// The bot enqueues `prompt`, its deadline `expires_at`: the task's id.
 fn bot_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> String {
     let mut req = phone_enqueue(rig, prompt);
     if let hw::Request::Enqueue { task, .. } = &mut req {
         task.expires_at = expires_at;
     }
     ask_req(rig, &s.bot, &req).unwrap();
-    let id = enqueued(&req);
-    let admission = stored_record(rig, &id)
-        .delegated
-        .expect("a covered bot's task");
-    assert_eq!(admission.principal, BOT);
-    id
-}
-
-/// What `f` does while no feed covers the bot: what the bot asks for then
-/// is v1.
-fn uncovered<T>(rig: &mut LocalRig, f: impl FnOnce(&mut LocalRig) -> T) -> T {
-    let controls = rig.bridge.work.controls.replace(Box::new(NoFeeds));
-    let out = f(rig);
-    rig.bridge.work.controls = controls;
-    out
+    enqueued(&req)
 }
 
 /// The phone enqueues `prompt` with its deadline at `expires_at`.
@@ -439,7 +388,7 @@ fn attempt_behind_the_turn(rig: &mut LocalRig, task: &str, prompt: &str) -> Stri
     tx.commit().unwrap();
     rig.bridge.start_view().register(
         &attempt.attempt_id,
-        crate::runtime::delegated::start::StartTask::of(&record).unwrap(),
+        crate::runtime::delegated::start::StartTask::of(&record),
     );
     let att = rig.bridge.host_work_attachment().unwrap().to_string();
     let (mut binding, _) = rig
@@ -476,12 +425,11 @@ fn attempt_behind_the_turn(rig: &mut LocalRig, task: &str, prompt: &str) -> Stri
     attempt.attempt_id
 }
 
-/// VII.A test 2, design I.2 and I.3.3 ("Grant or integration expires"):
-/// the bot's grant expires on the delegated clock with one task awaiting
-/// its result and another waiting (behind a closed gate). Neither fails:
-/// the awaiting one isn't `sender's authorization expired`, and the waiting
-/// one runs after the expiry, before its deadline. Nothing ran twice, and
-/// the expiry issued no control record.
+/// VII.A test 2, design I.2 and I.3.3 ("Grant or integration expires"): the
+/// bot's grant expires on the delegated clock with one task awaiting its result
+/// and another waiting (behind a closed gate). Neither fails: the awaiting one
+/// still awaits its result, and the waiting one runs after the expiry, before
+/// its deadline. Nothing ran twice, and the expiry issued no control record.
 #[test]
 fn expiry_neither_fails_nor_stops_accepted_tasks() {
     local_test(async |root| {
@@ -491,17 +439,6 @@ fn expiry_neither_fails_nor_stops_accepted_tasks() {
         let s = with_bot(&mut rig, root, &os, start + HOUR);
         let first = bot_task(&mut rig, &s, "EXPIRY_FIRST", start + 3 * HOUR);
         run_awaiting(&mut rig, &first, "EXPIRY_FIRST", "EXPIRY_REPLY").await;
-        // Its authorization recorded as already past on the wall clock too
-        // (v1's arm would fail it, by the wall clock, at once).
-        let mut record = stored_record(&rig, &first);
-        record.authorization_expires_at = Some(start - 1);
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&record)
-            .unwrap();
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "EXPIRY_SECOND", start + 3 * HOUR);
         blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
@@ -510,7 +447,6 @@ fn expiry_neither_fails_nor_stops_accepted_tasks() {
         passes(&mut rig, 5);
         let (state, detail) = settled(&rig, &first);
         assert_eq!(state, WorkState::AwaitingResult, "{detail}");
-        assert_ne!(detail, AUTHORIZATION_EXPIRED);
         assert_eq!(
             settled(&rig, &second),
             (
@@ -591,11 +527,8 @@ fn queries_refused_after_expiry_readable_after_renewal() {
 
 /// Design I.4.5 ("A changed `control_gen` no longer forbids these calls"),
 /// I.3.3: the phone's principal is fenced (its control generation moves
-/// on). Its delegated tasks are neither failed nor hidden: the one awaiting
-/// its result and its reply stay readable, the waiting one runs. A v1
-/// task (the bot's, no feed covering it, its principal fenced the same way)
-/// keeps v1's rules: failed, `sender's authority changed`, and `forbidden`
-/// to read.
+/// on). Its tasks are neither failed nor hidden: the one awaiting its result
+/// and its reply stay readable, the waiting one runs.
 #[test]
 fn control_gen_change_doesnt_forbid_reads() {
     local_test(async |root| {
@@ -609,21 +542,14 @@ fn control_gen_change_doesnt_forbid_reads() {
         rig.bridge.start_view().gates = Gates::default();
         let second = phone_task(&mut rig, &phone, "GEN_SECOND", start + HOUR);
         blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        let v1 = uncovered(&mut rig, |rig| bot_v1_task(rig, &s, "GEN_V1", start + HOUR));
-        for principal in [PHONE, BOT] {
-            let effects = rig.bridge.host.fence_principal(principal, 0);
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
-        }
-        rig.until(|r| stored_record(r, &v1).status.state == WorkState::Failed)
-            .await;
-        assert_eq!(settled(&rig, &v1).1, "sender's authority changed");
-        assert_eq!(ask(&mut rig, &s.bot, Q::Query(&v1)), forbidden());
+        let effects = rig.bridge.host.fence_principal(PHONE, 0);
+        rig.bridge.exec(
+            effects,
+            &mut Cx {
+                client: &rig.app.astation_client,
+                sessions: &mut rig.sessions,
+            },
+        );
         passes(&mut rig, 3);
         assert_eq!(settled(&rig, &first).0, WorkState::AwaitingResult);
         assert_eq!(settled(&rig, &second).0, WorkState::Blocked);
@@ -1012,12 +938,11 @@ fn attempts_waiting_accepted_settle_from_their_withdrawal() {
 }
 
 /// Step 4's Decision 15, design I.4.5 ("The owner"): a native member
-/// holding `control` at the head reads any delegated task, another
-/// sender's included, and its reply, but doesn't cancel it;
-/// it reads no v1 task, whose rule is v1's. A native without `control`
-/// reads nothing of another sender's.
+/// holding `control` at the head reads any task, another sender's or this
+/// host's own, and its reply, but doesn't cancel it. A native without
+/// `control` reads nothing of another sender's.
 #[test]
-fn owner_reads_any_delegated_task_not_v1_ones() {
+fn owner_reads_any_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1031,22 +956,17 @@ fn owner_reads_any_delegated_task_not_v1_ones() {
             s.mac.clone(),
             s.viewer.clone(),
         );
-        // The bot's message, delegated too.
         let (message, _) = message_from(&rig, BOT, "rs", "OWNER_MESSAGE", None);
         ask_req(&mut rig, &bot, &message).unwrap();
-        // The bot's v1 task and message (no feed covering it): no admission.
-        let v1 = uncovered(&mut rig, |rig| {
-            bot_v1_task(rig, &s, "OWNER_V1", start + HOUR)
-        });
-        let (v1_message, v1_message_task) = message_from(&rig, BOT, "rs", "OWNER_V1_MESSAGE", None);
-        uncovered(&mut rig, |rig| ask_req(rig, &bot, &v1_message)).unwrap();
-        assert_eq!(stored_record(&rig, &v1_message_task).delegated, None);
+        // A task of this host's own.
+        let own = rig.message();
+        rig.publish(&own);
+        let own = own.recipients[0].recipient_id.clone();
         for owner in [&phone, &mac] {
             assert!(matches!(
                 ask(&mut rig, owner, Q::Message(&message)),
                 Ok(ResultBody::Message { .. })
             ));
-            assert_eq!(ask(&mut rig, owner, Q::Message(&v1_message)), forbidden());
             assert_eq!(
                 status(ask(&mut rig, owner, Q::Query(&task))).state,
                 WorkState::AwaitingResult
@@ -1056,18 +976,16 @@ fn owner_reads_any_delegated_task_not_v1_ones() {
                 "OWNER_REPLY"
             );
             assert_eq!(ask(&mut rig, owner, Q::Cancel(&task)), forbidden());
-            assert_eq!(ask(&mut rig, owner, Q::Query(&v1)), forbidden());
-            assert_eq!(ask(&mut rig, owner, Q::Reply(&v1)), forbidden());
+            assert_eq!(status(ask(&mut rig, owner, Q::Query(&own))).task_id, own);
+            assert_eq!(ask(&mut rig, owner, Q::Cancel(&own)), forbidden());
         }
         assert_eq!(ask(&mut rig, &viewer, Q::Query(&task)), forbidden());
-        // Its sender reads them all, as before.
-        assert_eq!(status(ask(&mut rig, &bot, Q::Query(&v1))).task_id, v1);
-        for m in [&message, &v1_message] {
-            assert!(matches!(
-                ask(&mut rig, &bot, Q::Message(m)),
-                Ok(ResultBody::Message { .. })
-            ));
-        }
+        // Its sender reads its own, and none of another's.
+        assert!(matches!(
+            ask(&mut rig, &bot, Q::Message(&message)),
+            Ok(ResultBody::Message { .. })
+        ));
+        assert_eq!(ask(&mut rig, &bot, Q::Query(&own)), forbidden());
     });
 }
 
@@ -1151,16 +1069,14 @@ fn message_from(
     (req, task)
 }
 
-/// Step 4's Decision 13: a delegated sender's `message_publish` tasks (a
-/// mark task's too) are delegated, classified when the message is
-/// accepted: they get an admission record, wait behind the sender's earlier
-/// task (one sender's tasks keep their order) without holding the session,
-/// and run under `host-work` with no channel of the phone's. Their message
-/// stays readable with `message_query` under the same caller rule (a route
-/// change hides nothing), unlike a v1 message, whose tasks have no
-/// admission.
+/// A `message_publish`'s tasks (a mark task's too) go through the one engine
+/// as an enqueued one does: they get an admission record when the message is
+/// accepted, wait behind the sender's earlier task (one sender's tasks keep
+/// their order) without holding the session, and run under `host-work` with
+/// no channel of the phone's. Their message stays readable with
+/// `message_query` under the same caller rule: a route change hides nothing.
 #[test]
-fn message_tasks_of_delegated_senders_are_delegated() {
+fn a_messages_tasks_run_as_an_enqueued_one() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1188,10 +1104,7 @@ fn message_tasks_of_delegated_senders_are_delegated() {
             receipt.recipients[1].delivery,
             Delivery::Stored {}
         ));
-        let admission = stored_record(&rig, &task)
-            .delegated
-            .expect("a delegated sender's message task");
-        assert_eq!(admission.principal, PHONE);
+        assert_eq!(stored_record(&rig, &task).delegated.principal, PHONE);
         let route = stored_record(&rig, &task).route.expect("a message's route");
         assert_eq!((route.route_id.as_str(), route.route_revision), ("rm", 1));
         blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
@@ -1211,20 +1124,8 @@ fn message_tasks_of_delegated_senders_are_delegated() {
         };
         let (marked, mark_task) = phone_message(&rig, "", Some(mark));
         as_phone(&mut rig, &phone, &marked).unwrap();
-        assert!(stored_record(&rig, &mark_task).delegated.is_some());
         let mut record = stored_record(&rig, &mark_task);
-        record.status.state = WorkState::Cancelled;
-        rig.bridge
-            .work
-            .store
-            .as_ref()
-            .unwrap()
-            .save_work(&record)
-            .unwrap();
-        let (v1_publish, v1_task) = phone_message(&rig, "MESSAGE_V1", None);
-        as_phone(&mut rig, &phone, &v1_publish).unwrap();
-        as_v1(&rig, &v1_task);
-        let mut record = stored_record(&rig, &v1_task);
+        assert_eq!(record.delegated.principal, PHONE);
         record.status.state = WorkState::Cancelled;
         rig.bridge
             .work
@@ -1244,8 +1145,7 @@ fn message_tasks_of_delegated_senders_are_delegated() {
         let attempt = stored_record(&rig, &task).status.receipt_id;
         let receipt = rig.bridge.host.attempt_receipt(&attempt, &task).unwrap();
         assert_eq!(receipt.sender.as_deref(), Some(PHONE));
-        // A route change hides the v1 message from its sender, not the
-        // delegated one (its notice included: judged by its tasks' rule).
+        // Its notice included: judged by its tasks' rule.
         rig.bridge
             .work
             .config
@@ -1258,7 +1158,6 @@ fn message_tasks_of_delegated_senders_are_delegated() {
             ask(&mut rig, &phone, Q::Message(&publish)),
             Ok(ResultBody::Message { .. })
         ));
-        assert_eq!(ask(&mut rig, &phone, Q::Message(&v1_publish)), forbidden());
     });
 }
 
@@ -1549,11 +1448,10 @@ fn commit_bot_records(
     feeds.commit(tx).unwrap();
 }
 
-/// Decisions 13 and 16 with the control feeds (PR 10): the bridge's feed
-/// store loads with the device list; a service is delegated once a cover
-/// record covers it (`sender_class` reads the feeds, not `NoFeeds`); and
-/// what a record commits is in the start view at its commit, with no pass
-/// of host-work's in between (a pause included).
+/// Decision 16 with the control feeds (PR 10): the bridge's feed store loads
+/// with the device list; a service's tasks run once a cover record covers it;
+/// and what a record commits is in the start view at its commit, with no
+/// pass of host-work's in between (a pause included).
 #[test]
 fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
     use crate::runtime::delegated::feeds::{Feeds, signed_record};
@@ -1564,12 +1462,12 @@ fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         // The feeds, not the tests' stand-in.
-        rig.bridge.work.controls = None;
+        rig.bridge.work.controls_stood_in = false;
         rig.bridge.start_view().standings.clear();
         passes(&mut rig, 1);
         assert!(matches!(rig.bridge.work.feeds, Feeds::Loaded(_)));
-        // Never read in full yet (ruling T35d, B): unchecked, never v1.
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::Unchecked);
+        // Never read in full yet (ruling T35d, B): unchecked.
+        assert!(rig.bridge.controls_unchecked());
         let list = rig.bridge.membership.as_ref().unwrap().list_state();
         let apply = |rig: &mut LocalRig, action: ControlAction, seq: u64| {
             let rec = signed_record(
@@ -1600,24 +1498,18 @@ fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
         };
         assert_eq!(
             rig.bridge.start_view().standings[BOT].coverage,
-            Some(feed.clone()),
+            Some(feed),
             "at the commit"
         );
-        assert_eq!(
-            rig.bridge.sender_class(BOT),
-            SenderClass::Delegated(crate::runtime::delegated::DelegatedSender::Service {
-                device_id: "svc-bot".into(),
-                feed,
-            })
-        );
+        assert!(!rig.bridge.controls_unchecked());
         let task = bot_task(&mut rig, &s, "COVERED_BY_A_RECORD", start + HOUR);
         run(&mut rig, &task, "COVERED_BY_A_RECORD").await;
         apply(&mut rig, ControlAction::Hold, 2);
         assert!(rig.bridge.start_view().standings[BOT].held);
 
         // A store whose state doesn't read, loaded as after a new identity
-        // (Task 32 review m5, I1): the standings shown so far go, the bot
-        // is unchecked (never v1), and nothing delegated starts.
+        // (Task 32 review m5, I1): the standings shown so far go, the control
+        // state is unchecked, and no remote sender's task starts.
         rig.bridge
             .work
             .store
@@ -1634,10 +1526,6 @@ fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
         assert!(matches!(rig.bridge.work.feeds, Feeds::Damaged));
         assert!(rig.bridge.start_view().standings.is_empty());
         assert!(rig.bridge.start_view().controls_damaged);
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::Unchecked);
-        assert!(matches!(
-            rig.bridge.sender_class(PHONE),
-            SenderClass::Delegated(crate::runtime::delegated::DelegatedSender::Native { .. })
-        ));
+        assert!(rig.bridge.controls_unchecked());
     });
 }

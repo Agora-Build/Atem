@@ -1164,8 +1164,12 @@ fn the_native_part_reaches_the_start_view_as_the_link_tells_it() {
         let native = |id: &str| crate::runtime::delegated::DelegatedSender::Native {
             device_id: id.into(),
         };
-        let wait =
-            |rig: &LocalRig, id: &str| rig.bridge.start_view().gates.wait_for(&native(id), None);
+        let wait = |rig: &LocalRig, id: &str| {
+            rig.bridge
+                .start_view()
+                .gates
+                .wait_for(&native(id), None, None)
+        };
         assert_eq!(nm_part(&rig), NativePart::Closed(NATIVE_NO_HEADS.into()));
         assert_eq!(viewed(&rig), NativeMail::Closed);
         assert_eq!(wait(&rig, "dev-phone"), Some(GateWait::Mailbox));
@@ -1254,7 +1258,7 @@ fn rows_hold_their_native_with_none_announced_and_an_unloaded_store_holds_all() 
         nm_heads(&mut rig, None, None);
         assert_eq!(nm_part(&rig), NativePart::NotAnnounced);
         assert_eq!(
-            rig.bridge.start_view().gates.wait_for(&native, None),
+            rig.bridge.start_view().gates.wait_for(&native, None, None),
             Some(GateWait::Mailbox),
             "its committed row"
         );

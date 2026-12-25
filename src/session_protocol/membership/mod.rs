@@ -1586,7 +1586,7 @@ impl MembershipHost {
     }
 
     /// The deferral `membership_deferred` keeps (none without the file). One
-    /// that can't be read holds delegated work as a deferral at the next
+    /// that can't be read holds tasks as a deferral at the next
     /// `seq` naming no pending entry (fail closed), until a pending entry's
     /// wait ends or a carriage commits past it.
     fn read_deferred(&mut self) -> Option<DeferredStop> {

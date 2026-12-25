@@ -355,7 +355,7 @@ struct Attached {
     grant: Option<atem_client::SignedObject>,
     /// A native member's latest carriage (its `hello`'s, then each
     /// `membership` op's) left the host holding what it carried last (design
-    /// I.5.8, "Native senders"): its delegated tasks pass the revocation
+    /// I.5.8, "Native senders"): its tasks pass the revocation
     /// gate while this channel is open.
     caught_up: bool,
 }
@@ -1140,7 +1140,7 @@ impl R9Host {
     /// Design I.5.8 ("Native senders"): `principal` (a native member, with
     /// the auth key `key`, its raw bytes) holds an open channel whose
     /// `hello` carriage brought this host up to the native's own head: its
-    /// delegated tasks pass the revocation gate while it lasts. (The
+    /// tasks pass the revocation gate while it lasts. (The
     /// runtime reads them all at once, `caught_up_natives`.)
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn native_caught_up(&self, principal: &str, key: &[u8]) -> bool {
@@ -2292,7 +2292,7 @@ impl R9Host {
     ///
     /// Only services: a native member or a browser grant named here is
     /// ignored (a hold is signed by the service's own key). Nothing here
-    /// touches a delegated task: their attempts run under the `host-work`
+    /// touches a task: their attempts run under the `host-work`
     /// principal, which no fence names, and the hold's own effects on them
     /// are the record's.
     pub fn set_held_services<J: Journal>(
@@ -3222,7 +3222,7 @@ impl R9Host {
             .resolved(approval_id, &reason, signer_of(&parts.list), wall);
     }
 
-    /// A delegated native task was admitted or settled (designs/offline-
+    /// A native's task was admitted or settled (designs/offline-
     /// tasks.md §4.4; the bridge hands it over once its record is committed,
     /// so it is durable before any hint shows it): one `task_status` hint to
     /// its sender device, while that device is a native member holding

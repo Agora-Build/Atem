@@ -2,20 +2,20 @@
 //! session-v1 R9.14 item 3): whether a task may start, against what the
 //! host has committed.
 //!
-//! - **The view** ([`StartView`]) holds what the check reads: the device
-//!   list's state (frozen, held, faulted, deferred, its head and members),
-//!   the senders' standings (revoked, held, coverage), the routes of the
-//!   `runtime.toml` that loaded, the gates and the host's own device-list
-//!   fetch (their device-list part, [`StartView::fetched`]), the journal's
-//!   halt, the revoked browser grants and the delegated clock's last
-//!   reading. It sits behind `Arc<Mutex<_>>`, and what it shows is
-//!   updated at the moment it commits (step 4's Decision 16): the device
-//!   list tells it at each change, before any fence the change brings
-//!   reaches the session host (`MembershipHost::set_publisher`),
-//!   `runtime.toml` when it loads, the gates and the revoked grants after
-//!   each r9 call, the fetch after each of the Station's messages. So the check, asked inside the
-//!   session host's `accepted` → `executing` step, sees a freeze committed
-//!   earlier in the same call chain.
+//! - **The view** ([`StartView`]) holds what the check reads: the device list's
+//!   state (frozen, held, faulted, deferred, its head and members), the
+//!   senders' standings (revoked, held, coverage), the routes of the
+//!   `runtime.toml` that loaded, the gates and the host's own device-list fetch
+//!   (their device-list part, [`StartView::fetched`]), the journal's halt, the
+//!   revoked browser grants and the delegated clock's last reading. It sits
+//!   behind `Arc<Mutex<_>>`, and what it shows is updated at the moment it
+//!   commits (step 4's Decision 16): the device list tells it at each change,
+//!   before any fence the change brings reaches the session host
+//!   (`MembershipHost::set_publisher`), `runtime.toml` when it loads, the gates
+//!   and the revoked grants after each r9 call, the fetch after each of the
+//!   Station's messages. So the check, asked inside the session host's
+//!   `accepted` → `executing` step, sees a freeze committed earlier in the same
+//!   call chain.
 //! - **The check** ([`may_start`]) is conditions 2, 2a, 3, 4 and 5, and the
 //!   deadline on the delegated clock. It answers the event that stops the
 //!   task, if any ([`Event`]), whose state the task takes
@@ -36,7 +36,7 @@ use super::details;
 use super::fetch::ListPart;
 use super::gate::{GateWait, Gates};
 use super::host_senders::host_sender_permits;
-use super::{Admission, DelegatedSender, SenderStanding, grant_issuer};
+use super::{Admission, DelegatedSender, SenderStanding, grant_issuer, wire_sender};
 use crate::runtime::host_work::{Accepted, Config, Profile, WorkRecord, may_send_task};
 use crate::runtime::session_project::recorded_project;
 use crate::session_protocol::host::{StartCheck, StartRequest, StartVerdict};
@@ -365,14 +365,13 @@ impl StartView {
 ///    action (2), the gate closed (5), a native's gate open but for the
 ///    native mailbox's part (5, designs/offline-tasks.md §3.7): `blocked`.
 ///
-/// Expiry alone is ignored: a lapsed grant is judged as it stood (3). A
-/// browser grant names its ops and session for good, so what admitted the
-/// task still holds (3), and a task's deadline is never past the grant's
-/// expiry, so the deadline (4) is that expiry's check too.
-/// `local` passes 2, 3 and the gate: nobody revokes it.
-/// Before all of them, a task its host sender cancelled while its attempt
-/// waited never starts: `cancelled`, `cancelled before submission`
-/// (design II.8; review N1).
+/// Expiry alone is ignored: a lapsed grant is judged as it stood (3). A browser
+/// grant names its ops and session for good, so what admitted the task still
+/// holds (3), and a task's deadline is never past the grant's expiry, so the
+/// deadline (4) is that expiry's check too. `local` passes 2, 3 and the gate:
+/// nobody revokes it. Before all of them, a task its host sender cancelled
+/// while its attempt waited never starts: `cancelled`, `cancelled before
+/// submission` (design II.8; review N1).
 pub fn may_start(view: &StartView, task: &StartTask, now_d_ms: Option<u64>) -> Result<(), Event> {
     if task.cancelled {
         return Err(Event::Cancelled);
@@ -560,18 +559,19 @@ fn grant_revoked(view: &StartView, adm: &Admission) -> bool {
         .is_some_and(|(grant_id, revoked)| revoked.contains(grant_id, 0))
 }
 
-/// What makes it wait: the journal halted (2a), a control state that
-/// doesn't read (5), the sender held (2), a deferred entry or the list
-/// held at an unknown action (2), the gate closed (5: its Station's part
-/// or channel first, `GateClosed`, then, for a native's task, the native
-/// mailbox's part alone, `MailboxClosed`, designs/offline-tasks.md §3.7),
-/// and for a browser grant's the revoked grants that can't be read.
-/// The control state that doesn't read holds every task but `local`'s (fail
-/// closed), but of launches (`launch`) a service's only: a native's
-/// authority is the device list's, never a control record's (ruling T35a).
-/// Nor does the native mailbox's part hold a native's launch (Atem's
-/// reading): no native mailbox object names a launch (offline-tasks.md
-/// §1.5), and §3.7's reason is a stop of one of its tasks.
+/// What makes it wait: the journal halted (2a), a control state that doesn't
+/// read (5), the sender held (2), a deferred entry or the list held at an
+/// unknown action (2), the gate closed (5: its Station's part or channel first,
+/// `GateClosed`, then, for a native's task, the native mailbox's part alone,
+/// `MailboxClosed`, designs/offline-tasks.md §3.7), and for a browser grant's
+/// the revoked grants that can't be read. Of these only the halted journal
+/// holds `local`'s: the others are remote senders' stops. The control state
+/// that doesn't read holds every remote sender's task (fail closed), but of
+/// launches (`launch`) a service's only: a native's authority is the device
+/// list's, never a control record's (ruling T35a). Nor does the native
+/// mailbox's part hold a native's launch (Atem's reading): no native mailbox
+/// object names a launch (offline-tasks.md §1.5), and §3.7's reason is a stop
+/// of one of its tasks.
 fn waits(
     view: &StartView,
     list: &ListState,
@@ -582,14 +582,12 @@ fn waits(
     if view.halted {
         return Err(Event::Halted);
     }
+    if matches!(adm.sender, DelegatedSender::Local) {
+        return Ok(());
+    }
     // No sender's revocations can be checked (fail closed).
-    let unread = view.controls_damaged
-        && match adm.sender {
-            DelegatedSender::Local => false,
-            DelegatedSender::Native { .. } => !launch,
-            _ => true,
-        };
-    if unread {
+    let native = matches!(adm.sender, DelegatedSender::Native { .. });
+    if view.controls_damaged && !(launch && native) {
         return Err(Event::GateClosed);
     }
     if standing.held {
@@ -714,7 +712,7 @@ impl StartCheck for DelegatedStart {
             return StartVerdict::Withdraw;
         };
         let its = task.task_id == req.provenance.task_id
-            && task.admission.principal == req.provenance.sender
+            && wire_sender(&task.admission.principal, &view.host_id) == req.provenance.sender
             && task.target.session_id == req.session_id
             && task.target.process_gen == req.process_gen;
         if !its {

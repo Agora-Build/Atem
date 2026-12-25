@@ -1,7 +1,7 @@
 //! Launches at the spawn boundary (design I.4.3, "Launches"; host-work-v1
-//! §11.6, "Launches"): the `host_launch` of a native member, or of a service
-//! a feed covers, is checked against conditions 2, 2a, 3 (with `launch`), 4 and 5, and its
-//! expiry on the delegated clock, before its worker is spawned
+//! §11.6, "Launches"): the `host_launch` of a native member, or of a service a
+//! feed covers, is checked against conditions 2, 2a, 3 (with `launch`), 4 and
+//! 5, and its expiry on the delegated clock, before its worker is spawned
 //! ([`launch_check`]), so a refusal there proves that nothing ran.
 //!
 //! - **A reason that can clear** (the sender held, the gate closed, a
@@ -103,11 +103,10 @@ fn list_usable(view: &StartView) -> bool {
 impl HostBridge {
     /// The launch of `profile` by `a`, expiring at `expires_at`, with its
     /// permit `permit`: none for a service no feed covers, or with no open
-    /// device list; else its record
-    /// (with `a`'s, [`HostBridge::admission`]), the guard that fences it
-    /// after the spawn and its check at the spawn boundary. `busy` for a
-    /// service whose control state doesn't read (ruling T32b), and the
-    /// caller stores nothing.
+    /// device list; else its record (with `a`'s, [`HostBridge::admission`]),
+    /// the guard that fences it after the spawn and its check at the spawn
+    /// boundary. `busy` for a service whose control state doesn't read (ruling
+    /// T32b), and the caller stores nothing.
     pub(super) fn delegated_launch(
         &self,
         a: &Sender,

@@ -151,10 +151,49 @@ fn done() -> DispatchReport {
 
 /// Every message a client gets decodes with the shared reader, which
 /// checks a receipt's provenance rules (both or neither, a prompt only, a
-/// delegated sender).
+/// sender's form).
 fn decodes(message: &Value) {
     let bytes = serde_json::to_vec(&json!({"type": "session", "data": message})).unwrap();
     wire::decode(&bytes).unwrap_or_else(|e| panic!("{message} does not decode: {e:?}"));
+}
+
+/// A force send is refused `busy` while a task's turn runs, nothing recorded,
+/// though its sender took the lease over. A plain prompt is queued behind the
+/// task's.
+#[test]
+fn a_force_send_is_refused_busy_while_a_tasks_turn_runs() {
+    let mut rt = setup();
+    host_work(&mut rt, HW);
+    submit_host_work(&mut rt, HW, prompt_data(HW, 1), provenance(TASK, SENDER));
+    assert_eq!(
+        rt.host.receipt(&rid(1)).unwrap().state,
+        ReceiptState::Executing
+    );
+    acquire(&mut rt, "c1", C1, true);
+    got(&mut rt, "c1");
+    let send = |rt: &mut FakeRuntime, n: u64, force: bool| {
+        let mut data = prompt_data(C1, n);
+        if force {
+            data["deliver"] = json!("force_send");
+        }
+        rt.send("c1", &json!({"type": "session", "data": data}));
+        got(rt, "c1")
+    };
+    let refused = send(&mut rt, 2, true);
+    assert_eq!(error_code(&refused), "busy");
+    let error = refused.iter().find(|m| m["op"] == "error").unwrap();
+    assert_eq!(error["detail"], DETAIL_TASK_RUNNING);
+    assert!(rt.host.receipt(&rid(2)).is_none());
+    send(&mut rt, 3, false);
+    assert_eq!(
+        rt.host.receipt(&rid(3)).unwrap().state,
+        ReceiptState::Accepted
+    );
+    // The task's turn over: the force send goes.
+    let fx = rt.host.dispatch_report(&rid(1), done());
+    rt.apply(fx);
+    send(&mut rt, 4, true);
+    assert!(rt.host.receipt(&rid(4)).is_some());
 }
 
 #[test]
@@ -214,7 +253,7 @@ fn host_work_principal_is_never_fenced_by_a_freeze_or_fault() {
     );
 
     // A device-list fault, naming it or not: the journal halts (the start
-    // check stops delegated tasks then), and it keeps everything.
+    // check stops tasks then), and it keeps everything.
     let fx = rt
         .host
         .membership_fault(Some(&[HOST_WORK_PRINCIPAL.to_string()]));
@@ -293,8 +332,8 @@ fn host_work_receipts_carry_task_id_and_sender() {
         (r.task_id.as_deref(), r.sender.as_deref()),
         (Some(TASK), Some(SENDER))
     );
-    // Each delegated sender form: a service and a host sender.
-    for (n, sender) in [(2, "service:svc-1"), (3, "host:host-b")] {
+    // Each other sender's form.
+    for (n, sender) in [(2, "service:svc-1"), (3, "host:host-b"), (4, "browser:g-1")] {
         submit_host_work(&mut rt, HW, prompt_data(HW, n), provenance(TASK2, sender));
         let r = rt.host.receipt(&rid(n)).unwrap();
         assert_eq!(r.sender.as_deref(), Some(sender));
@@ -305,11 +344,10 @@ fn host_work_receipts_carry_task_id_and_sender() {
     got(&mut rt, HOST_WORK_PRINCIPAL);
 
     // Refused, nothing recorded: a provenance that breaks the rules (no
-    // UUID v4 task, a sender that is no delegated sender) …
+    // UUID v4 task, no sender's form) …
     let bad = [
         provenance("not-a-uuid", SENDER),
         provenance(TASK, "local"),
-        provenance(TASK, "browser:g-1"),
         provenance(TASK, HOST_WORK_PRINCIPAL),
         provenance(TASK, "member:"),
         provenance(TASK, "member:a b"),

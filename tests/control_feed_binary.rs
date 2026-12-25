@@ -75,7 +75,8 @@ const OTHER_FEED: &str = "Station sent a page that doesn't answer its call (anot
 const OTHER_ORIGIN: &str = "Station sent a page that doesn't answer its call (another origin)";
 const UNSOLICITED: &str = "Station sent a page for a call this host never made";
 /// The stored control state that doesn't read (`HostBridge::feeds_status`).
-const DAMAGED: &str = "the stored control state doesn't read; no delegated task starts. Restore ";
+const DAMAGED: &str =
+    "the stored control state doesn't read; no remote sender's task starts. Restore ";
 /// The host's deadline for a `control_sync` (`sync::SYNC_TIMEOUT_MS`: the
 /// Station's 30 s and a 5 s grace).
 const SYNC_DEADLINE: u64 = 35_000;
@@ -900,7 +901,7 @@ fn auth_required_again(rig: &Rig, n: u8) {
 
 // ── r9 clients and their tasks ──
 
-/// Task `tid`'s admission record (`None`: v1).
+/// Task `tid`'s admission record.
 fn admission(rig: &Rig, tid: &Value) -> Value {
     record(rig, tid)["delegated"].clone()
 }
@@ -2297,12 +2298,12 @@ fn rolled_back_across_a_crash() {
 
 /// Task 32 review I1 (ruling T32b), whole runtime: a stored control part
 /// that doesn't read fails the feeds' load at the next start. The service
-/// is then `busy` (never v1: its revocation, hold and coverage can't be
+/// is then `busy` (its revocation, hold and coverage can't be
 /// checked): since ruling T35c its `hello` already (`revocations not yet
 /// checked`), so no request of it reaches host work (whose own `busy`, with
 /// nothing stored, is the bridge's tests'); `atem status` names the way
 /// out. The row repaired and the runtime started again, the same service
-/// is what its control state says: covered, so delegated.
+/// is what its control state says: covered.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3439,11 +3440,10 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 
 /// VII.A test 4, its second half ("Kill the runtime during the sync and
 /// repeat"; Task 35 review, notes for Task 37: no partial cursor, tasks or
-/// intents; a restart with a damaged control state and a revoked service
-/// holding a pre-cover v1 task): the runtime is killed (`SIGKILL`) during
-/// the sync that brings a revoke of the service, three times. The phone's
-/// task is in its turn; behind it wait a task of the service's admitted
-/// before its cover (v1) and a delegated one. The kills: with the `control_sync`
+/// intents; a restart with a damaged control state and a revoked service):
+/// the runtime is killed (`SIGKILL`) during the sync that brings a revoke of
+/// the service, three times. The phone's task is in its turn; behind it
+/// waits a task of the service's. The kills: with the `control_sync`
 /// in flight; while the revoke's page is applied (crash point
 /// `crash_during_record_application`, the record's effects written in the
 /// open transaction); and right after that page's commit, before its
@@ -3451,17 +3451,13 @@ fn revoke_while_offline_then_reconnect_never_starts() {
 /// `crash_after_page_commit`). The first two leave nothing of the page:
 /// the stored cursor, the service's control part, the tasks, the intents
 /// and the book as they were, nothing counted. The third leaves all of it:
-/// the cursor past the revoke, the service revoked, the delegated task
-/// cancelled, the revoke's result owed, unsent. Started again with that
-/// control state damaged: the service's `hello` is `busy`, and when the
-/// phone's turn ends the service's v1 task isn't dispatched (it waits for a
-/// channel the service can't get). Repaired: the revoke's result goes once
-/// (counted once, its row marked sent) and the service's `hello` is refused
-/// as revoked. The revoke's fence, lost with the third run, is written at
-/// the load (Task 37 review I1): the v1 task ends as without the crash
-/// (`failed`, `sender's authority changed`, §11.1) and holds its session no
-/// more, so a later task of the phone's runs there. Neither queued task
-/// ever ran; the turn ran once.
+/// the cursor past the revoke, the service revoked, its task cancelled, the
+/// revoke's result owed, unsent. Started again with that control state
+/// damaged: the service's `hello` is `busy`. Repaired: the revoke's result
+/// goes once (counted once, its row marked sent) and the service's `hello`
+/// is refused as revoked. The revoke's fence, lost with the third run, is
+/// written at the load (Task 37 review I1). A later task of the phone's runs
+/// on the session; the queued one never ran; the turn ran once.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -3471,7 +3467,7 @@ fn kill_during_the_sync_and_repeat() {
     let mut rig = Rig::full(Via::Astation);
     rig.prove();
     let principal = format!("service:{SVC}");
-    let (launch, running, v1, queued, covered, at, revoke) = {
+    let (launch, running, queued, covered, at, revoke) = {
         let mut r = Router::on(&rig.astation, rig.link());
         // The feed read once (empty): services are admitted.
         rig.open_gate();
@@ -3481,12 +3477,6 @@ fn kill_during_the_sync_and_repeat() {
         let running = task(IDS, &launch, "SYNC_KILLED_RUNNING", HOUR);
         enqueue(&mut phone, &mut r, &running);
         in_turn(&rig, &running["task_id"], "SYNC_KILLED_RUNNING");
-        // Before its cover the service's task keeps v1.
-        let v1 = task(IDS, &launch, "SYNC_KILLED_V1", HOUR);
-        enqueue(&mut svc, &mut r, &v1);
-        assert!(admission(&rig, &v1["task_id"]).is_null(), "v1");
-        wait_stored(&rig, &v1["task_id"], "blocked", BEHIND);
-        // Covered: its next task is delegated.
         rig.cover_and_open();
         let queued = task(IDS, &launch, "SYNC_KILLED_QUEUED", HOUR);
         enqueue(&mut svc, &mut r, &queued);
@@ -3500,18 +3490,18 @@ fn kill_during_the_sync_and_repeat() {
                 interrupt_running: false,
             },
         );
-        (launch, running, v1, queued, covered, at, revoke)
-    };
-    let waits = |rig: &Rig, t: &Value, prompt: &str, when: &str| {
-        assert_eq!(stored(rig, &t["task_id"])["state"], "blocked", "{when}");
-        never_ran(rig, &t["task_id"], prompt);
+        (launch, running, queued, covered, at, revoke)
     };
     // Nothing of the revoke's page: what a death before its commit leaves.
     let nothing_of_the_page = |rig: &Rig, when: &str| {
         assert_eq!(stored_cursor(rig), Some(at - 1), "{when}");
         assert_eq!(rig.part(&principal), Some(covered.clone()), "{when}");
-        waits(rig, &queued, "SYNC_KILLED_QUEUED", when);
-        waits(rig, &v1, "SYNC_KILLED_V1", when);
+        assert_eq!(
+            stored(rig, &queued["task_id"])["state"],
+            "blocked",
+            "{when}"
+        );
+        never_ran(rig, &queued["task_id"], "SYNC_KILLED_QUEUED");
         assert!(all_intents(rig).is_empty(), "{when}");
         assert!(ack_row(rig, &revoke).is_none(), "{when}");
         assert!(
@@ -3561,7 +3551,8 @@ fn kill_during_the_sync_and_repeat() {
         (&status["state"], &status["detail"]),
         (&json!("cancelled"), &json!(REVOKED))
     );
-    waits(&rig, &v1, "SYNC_KILLED_V1", "after the commit");
+    let (control, generation) = control_state(&rig, &principal).expect("its control state");
+    assert!(control, "the fence lost with the run");
     assert_eq!(
         ack_row(&rig, &revoke),
         Some((
@@ -3570,8 +3561,7 @@ fn kill_during_the_sync_and_repeat() {
         ))
     );
     assert!(counted(&rig).is_empty(), "{:?}", counted(&rig));
-    // 4. Started with that control state damaged: the service is busy, and
-    // its v1 task isn't dispatched when the turn ends.
+    // 4. Started with that control state damaged: the service is busy.
     rig.set_part(&principal, "{damaged");
     rig.start_again();
     rig.status_feeds(DAMAGED);
@@ -3587,7 +3577,6 @@ fn kill_during_the_sync_and_repeat() {
     }
     complete_turn(&rig, &running["task_id"]);
     rig.two_passes();
-    waits(&rig, &v1, "SYNC_KILLED_V1", "damaged");
     assert!(counted(&rig).is_empty());
     // 5. Repaired: the result goes once; the service stays refused.
     rig.kill();
@@ -3607,11 +3596,11 @@ fn kill_during_the_sync_and_repeat() {
         refused_hello(&mut r, IDS, &rig.log, SVC, true),
         ("unauthorized".to_string(), Some("revoked".to_string()))
     );
-    // The v1 task ends as without the crash (§11.1: the revoke's fence ends
-    // it), the fence written at the load (its followup was lost with the
-    // run), and holds its session no more: a later task runs.
-    wait_stored(&rig, &v1["task_id"], "failed", "sender's authority changed");
-    never_ran(&rig, &v1["task_id"], "SYNC_KILLED_V1");
+    // The fence was written at the load, its followup lost with the run.
+    assert_eq!(
+        control_state(&rig, &principal),
+        Some((false, generation + 1))
+    );
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let later = task(IDS, &launch, "AFTER_THE_FENCE", HOUR);
     enqueue(&mut phone, &mut r, &later);
@@ -3619,7 +3608,6 @@ fn kill_during_the_sync_and_repeat() {
     complete_turn(&rig, &later["task_id"]);
     assert_eq!(input(&rig).matches("SYNC_KILLED_RUNNING").count(), 1);
     never_ran(&rig, &queued["task_id"], "SYNC_KILLED_QUEUED");
-    never_ran(&rig, &v1["task_id"], "SYNC_KILLED_V1");
     assert_eq!(acks_naming(&rig, &revoke), 1);
     assert!(rig.station().ack_refusals().is_empty());
 }

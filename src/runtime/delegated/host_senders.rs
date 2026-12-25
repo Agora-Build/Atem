@@ -1,8 +1,7 @@
-//! Host senders on the receiving host (designs/projects.md §6;
-//! host-work-v1 §11.5, §11.6):
-//! another Atem host of the account, `host:<host_id>`, sending work through
-//! the Station mailbox; and what the device list's entries do to the tasks
-//! they end, those of browser grants included.
+//! Host senders on the receiving host (designs/projects.md §6; host-work-v1
+//! §11.5, §11.6): another Atem host of the account, `host:<host_id>`, sending
+//! work through the Station mailbox; and what the device list's entries do to
+//! the tasks they end, those of browser grants included.
 //!
 //! - **Who it is** ([`host_standing`]): a current host of the device list
 //!   (an `add_host`, no `remove_host` since), with the membership epoch it
@@ -130,10 +129,10 @@ pub fn host_standing(
     Ok(epoch)
 }
 
-/// Host-work's applied device-list `seq` in `db` for the list whose genesis
-/// is `genesis`: the last entry whose effects on tasks are durable; 0 when none was written (the table not made yet). A row of
-/// another list is damage (a store is one identity's, its list's): an
-/// error, never a count restarted.
+/// Host-work's applied device-list `seq` in `db` for the list whose genesis is
+/// `genesis`: the last entry whose effects on tasks are durable; 0 when none
+/// was written (the table not made yet). A row of another list is damage (a
+/// store is one identity's, its list's): an error, never a count restarted.
 pub fn applied_seq(db: &Connection, genesis: &Hash32) -> Result<u64> {
     let made: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_senders_applied')",
@@ -169,10 +168,9 @@ pub fn set_applied_seq(tx: &Transaction, genesis: &Hash32, seq: u64) -> Result<(
     Ok(())
 }
 
-/// A device-list entry's stop of a task whose attempt was live when the
-/// entry reached it (`WorkRecord::list_stop`): the entry's
-/// `seq` and the event, written in [`list_effects`]' transaction, the first
-/// stopping entry's only.
+/// A device-list entry's stop of a task whose attempt was live when the entry
+/// reached it (`WorkRecord::list_stop`): the entry's `seq` and the event,
+/// written in [`list_effects`]' transaction, the first stopping entry's only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListStop {
     pub seq: u64,
@@ -290,8 +288,7 @@ fn ended(
         (DelegatedSender::Browser { issuer, .. }, Action::SetRoles { device_id, change }) => {
             let control =
                 matches!(change, RolesChange::Native(roles) if roles.contains(&Role::Control));
-            (issuer == device_id && !control && adm.device_list_seq < seq)
-                .then_some(Event::Removed)
+            (issuer == device_id && !control && adm.device_list_seq < seq).then_some(Event::Removed)
         }
         _ => None,
     }

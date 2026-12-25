@@ -169,7 +169,7 @@ const RESOLVE_WAIT: Duration = Duration::from_secs(30);
 pub async fn task(command: crate::cli::TaskCommands) -> Result<()> {
     use super::protocol::LocalResolution;
     use crate::cli::{ResolveCommands, TaskCommands};
-    crate::auth::require_pairing("delegated tasks")?;
+    crate::auth::require_pairing("tasks")?;
     let mut client = RuntimeClient::connect_existing_with(NO_RUNTIME_FOR_TASKS).await?;
     match command {
         TaskCommands::List { unknown } => {
@@ -213,7 +213,7 @@ pub async fn task(command: crate::cli::TaskCommands) -> Result<()> {
 
 /// Why `atem task` found nothing to talk to.
 const NO_RUNTIME_FOR_TASKS: &str =
-    "no Atem runtime is running; delegated tasks are listed and resolved through it";
+    "no Atem runtime is running; tasks are listed and resolved through it";
 
 /// One line of `atem task list --unknown`: the task, its session, its
 /// sender, the reason and when (`when` formats the host's Unix ms).

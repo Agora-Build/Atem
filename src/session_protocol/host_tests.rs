@@ -2530,12 +2530,11 @@ fn a_force_send_starts_beside_the_executing_prompt() {
     );
 }
 
-/// Refused `busy` with its own text, nothing recorded and no lease moved:
+/// Refused `busy` with its own text, nothing recorded and no lease moved,
 /// while the runtime says something on the screen would take the Enter
-/// (`set_force_send_block`), and while a task's turn runs (`mark_task`, or
-/// a `host-work` prompt). A plain prompt then is admitted as before.
+/// (`set_force_send_block`). While a task's turn runs: `host_work_tests.rs`.
 #[test]
-fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
+fn a_force_send_is_refused_busy_while_the_screen_holds_it() {
     let mut rt = setup();
     for block in [DETAIL_APPROVAL_WAITING, DETAIL_QUESTION_ON_SCREEN] {
         rt.host.set_force_send_block(S1, Some(block));
@@ -2549,33 +2548,6 @@ fn a_force_send_is_refused_busy_while_the_screen_or_a_task_holds_it() {
     }
     rt.host.set_force_send_block(S1, None);
     let epoch = hold(&mut rt, "c1", S1);
-    let m = submit(&rt, "c1", S1, epoch, 2, "prompt");
-    rt.send("c1", &m);
-    got(&mut rt, "c1");
-    rt.host.mark_task(&rid(2));
-    let m = force_send(&rt, Some(epoch), 3, Some("force_send"));
-    rt.send("c1", &m);
-    let reply = only(&mut rt, "c1");
-    assert_error(&reply, "busy");
-    assert_eq!(reply["detail"], DETAIL_TASK_RUNNING);
-    assert!(rt.host.receipt(&rid(3)).is_none());
-    // A plain prompt is queued behind the task's, as ever.
-    let m = submit(&rt, "c1", S1, epoch, 4, "prompt");
-    rt.send("c1", &m);
-    assert_eq!(
-        rt.host.receipt(&rid(4)).unwrap().state,
-        ReceiptState::Accepted
-    );
-    // The task's turn over: the force send goes.
-    rt.dispatch_report(
-        &rid(2),
-        DispatchReport::Completed {
-            detail: Some(DETAIL_TURN_DONE.into()),
-            turn_id: None,
-            user_message_id: None,
-        },
-    );
-    got(&mut rt, "c1");
     let m = force_send(&rt, Some(epoch), 5, Some("force_send"));
     rt.send("c1", &m);
     assert!(rt.host.receipt(&rid(5)).is_some());

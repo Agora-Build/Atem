@@ -164,7 +164,7 @@
 //!   `RuntimeClient` never passes it on (as every `ATEM_TEST_*`); release
 //!   builds compile it out.
 //! - `<ATEM_TEST_PTY_FAULTS dir>/crash_after_attempt_commit`: the runtime
-//!   kills itself (`SIGKILL`) right after the next delegated attempt's row
+//!   kills itself (`SIGKILL`) right after the next attempt's row
 //!   committed, before its submit (VII.A test 7).
 //! - VII.A test 7's other crash points (Task 37), each a marker in the same
 //!   directory, used once: the runtime kills itself (`SIGKILL`) at the
@@ -884,7 +884,7 @@ pub fn fail_next_partial() -> bool {
     false
 }
 
-/// The runtime kills itself right after the next delegated attempt's
+/// The runtime kills itself right after the next attempt's
 /// commit, before its submit (`<ATEM_TEST_PTY_FAULTS dir>/
 /// crash_after_attempt_commit`, once).
 #[cfg_attr(test, allow(dead_code))]

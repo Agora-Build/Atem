@@ -1008,10 +1008,10 @@ impl Config {
     /// The route or profile approval a message's or a local task was
     /// accepted under (`a`) is no longer this one: the route is gone or has
     /// another revision or profile, no longer names the task's principal,
-    /// or its profile has another revision (host-work v1, and the delegated
-    /// start check's condition 4). A profile names no project: a task's is
-    /// its session's workspace's, fixed at launch. A task sent to a session
-    /// has no route ([`AcceptedRoute`]): nothing here changes it.
+    /// or its profile has another revision (the start check's condition 4).
+    /// A profile names no project: a task's is its session's workspace's,
+    /// fixed at launch. A task sent to a session has no route
+    /// ([`AcceptedRoute`]): nothing here changes it.
     ///
     /// A host sender is named by no route: its consent is the device
     /// list's (designs/projects.md section 6), which the start check reads
@@ -1338,13 +1338,14 @@ pub struct WorkRecord {
     /// Who sent the task and what it was admitted under (design I.1.3,
     /// I.4.1), frozen before the enqueue was answered.
     pub delegated: crate::runtime::delegated::Admission,
-    /// A task of unknown outcome whose deadline passed unresolved (design I.4.6, host-work-v1 §11.6 "Unknown outcomes"):
-    /// it stays `outcome_unknown`, with its alert, until it is resolved (no
-    /// reply moves it any more: `apply_reply`, and a reply then is refused
-    /// `expired`), and no longer holds its session (`work_waits` has no row
-    /// for it, so no pass reads it again). Set once, by `Store::settle_due`,
-    /// and kept as a fact of its history once the task is resolved (the
-    /// triggers read it only with `outcome_unknown`).
+    /// A task of unknown outcome whose deadline passed unresolved (design
+    /// I.4.6, host-work-v1 §11.6 "Unknown outcomes"): it stays
+    /// `outcome_unknown`, with its alert, until it is resolved (no reply moves
+    /// it any more: `apply_reply`, and a reply then is refused `expired`), and
+    /// no longer holds its session (`work_waits` has no row for it, so no pass
+    /// reads it again). Set once, by `Store::settle_due`, and kept as a fact of
+    /// its history once the task is resolved (the triggers read it only with
+    /// `outcome_unknown`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deadline_passed: bool,
     /// A host sender's or a native's mailbox `cancel` that reached the
@@ -1694,7 +1695,7 @@ pub(super) fn kept_table_scans(db: &Connection, sql: &str) -> (Vec<String>, Vec<
         .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .filter(|w| !w.is_empty())
         .collect();
-    let mut names: HashSet<&str> = KEPT.into_iter().collect();
+    let mut names: BTreeSet<&str> = KEPT.into_iter().collect();
     for pair in words.windows(2) {
         if KEPT.contains(&pair[0]) && pair[1].chars().any(|c| c.is_ascii_lowercase()) {
             names.insert(pair[1]);
@@ -2658,20 +2659,19 @@ impl Store {
     }
 
     /// Closes what settled a day past its deadline (`PAYLOAD_RETENTION_MS`,
-    /// `payloads_due`): its payloads go and every record stays, so every
-    /// query and retry is answered as before, but it no longer counts
-    /// toward `MAX_RECORDS`. Payloads: a task's prompt and context text
+    /// `payloads_due`): its payloads go and every record stays, so every query
+    /// and retry is answered as before, but it no longer counts toward
+    /// `MAX_RECORDS`. Payloads: a task's prompt and context text
     /// (`WorkRecord::drop_payload`); its reply's text and context
-    /// (`Reply::drop_payload`) only once its 30 days after the settling
-    /// passed, until then kept in its own budget (design I.4.7;
-    /// `kept_bytes`, `drop_kept_replies`), the task closed all the same; a
-    /// message's text and context text, and those
-    /// of its local outbox envelope and publication; the uploads that only
-    /// closed tasks name (their bytes and cached PNG; the tasks keep their
-    /// descriptors). A launch carries none. Each record leaves
-    /// `open_records` in the same transaction. A live task is never touched, nor what it needs; an
-    /// upload no task ever named stays (its own bound holds it). Returns
-    /// whose payloads it dropped.
+    /// (`Reply::drop_payload`) only once its 30 days after the settling passed,
+    /// until then kept in its own budget (design I.4.7; `kept_bytes`,
+    /// `drop_kept_replies`), the task closed all the same; a message's text and
+    /// context text, and those of its local outbox envelope and publication;
+    /// the uploads that only closed tasks name (their bytes and cached PNG; the
+    /// tasks keep their descriptors). A launch carries none. Each record leaves
+    /// `open_records` in the same transaction. A live task is never touched,
+    /// nor what it needs; an upload no task ever named stays (its own bound
+    /// holds it). Returns whose payloads it dropped.
     pub fn drop_payloads(&self, now: u64) -> Result<Dropped> {
         let due = self.payloads_due(now.saturating_sub(PAYLOAD_RETENTION_MS))?;
         if due == Due::default() {
@@ -2798,11 +2798,11 @@ impl Store {
         })
     }
 
-    /// The replies kept past their task's payload drop (`drop_payloads`,
-    /// design I.4.7): those whose 30 days after their task settled passed
-    /// (`KEPT_REPLY_MS`) drop their text and context; then, while the rest hold more than `budget` bytes,
-    /// the oldest go first, before their time. Records, digests and states
-    /// stay.
+    /// The replies kept past their task's payload drop (`drop_payloads`, design
+    /// I.4.7): those whose 30 days after their task settled passed
+    /// (`KEPT_REPLY_MS`) drop their text and context; then, while the rest hold
+    /// more than `budget` bytes, the oldest go first, before their time.
+    /// Records, digests and states stay.
     pub fn drop_kept_replies(&self, now: u64, budget: u64) -> Result<KeptDropped> {
         let tx = self.db.unchecked_transaction()?;
         let drop = |id: &str| -> Result<()> {
@@ -3088,18 +3088,33 @@ mod tests {
     fn counts(dropped: Dropped) -> (usize, usize, usize) {
         (dropped.tasks, dropped.messages, dropped.uploads)
     }
+    /// The admission record of a task of [`task`]'s sender, a native
+    /// member.
+    fn admission() -> crate::runtime::delegated::Admission {
+        use crate::runtime::delegated::{Admission, DelegatedSender};
+        Admission {
+            principal: "member:phone".into(),
+            principal_key: "ab".repeat(32),
+            sender: DelegatedSender::Native {
+                device_id: "phone".into(),
+            },
+            ops_at_admission: vec!["notify".into(), "prompt".into()],
+            scope_at_admission: serde_json::Value::Null,
+            grant_expires_at: None,
+            device_list_seq: 3,
+            mailbox: None,
+        }
+    }
     fn task() -> WorkRecord {
         let task_id = uuid::Uuid::new_v4().to_string();
         WorkRecord {
-            delegated: None,
+            delegated: admission(),
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
             principal: "member:phone".into(),
             attachment_owner: String::new(),
-            control_gen: 1,
-            authorization_expires_at: None,
             message: None,
             route: Some(AcceptedRoute {
                 route_id: "backend".into(),
@@ -3596,7 +3611,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_deduplicates_and_never_replays_interrupted_dispatch_intent() {
+    fn queue_deduplicates_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let mut record = task();
         let store = Store::open(dir.path()).unwrap();
@@ -3610,16 +3625,11 @@ mod tests {
         drop(store);
         let store = Store::open(dir.path()).unwrap();
         store.recover(&BTreeMap::new(), &|_| false).unwrap();
-        assert_eq!(
-            store
-                .work(&record.task.task_id)
-                .unwrap()
-                .unwrap()
-                .status
-                .state,
-            WorkState::OutcomeUnknown
-        );
         assert!(!store.enqueue(&record).unwrap());
+        // What became of its prompt is for the bridge to settle, from its
+        // receipt (`recover_attempt`).
+        let stored = store.work(&record.task.task_id).unwrap().unwrap();
+        assert_eq!(stored.status.state, WorkState::Submitting);
     }
 
     /// `n` tasks awaiting their result, written directly (the queue's own
@@ -3718,11 +3728,8 @@ mod tests {
             }
             ids.push(r.task.task_id);
         }
-        assert_eq!(store.settle_overdue(999, |_| None).unwrap(), 0);
-        assert_eq!(
-            store.settle_overdue(1_000, |_| None).unwrap(),
-            MAX_QUEUED - 1
-        );
+        assert!(store.settle_due(999).unwrap().is_empty());
+        assert_eq!(store.settle_due(1_000).unwrap().len(), MAX_QUEUED - 1);
         for (n, id) in ids.iter().enumerate() {
             let r = store.work(id).unwrap().unwrap();
             if n == 7 {
@@ -3751,157 +3758,30 @@ mod tests {
         assert_eq!(grant(&ids[3]), "ended");
         assert!(store.enqueue(&task()).unwrap());
         // Nothing more is due: nothing is written.
-        assert_eq!(store.settle_overdue(1_999, |_| None).unwrap(), 0);
-        assert_eq!(store.settle_overdue(2_000, |_| None).unwrap(), 1);
+        assert!(store.settle_due(1_999).unwrap().is_empty());
+        assert_eq!(store.settle_due(2_000).unwrap(), [ids[7].clone()]);
     }
 
-    /// The admission record of a task of [`task`]'s sender, a native
-    /// member: a delegated sender's.
-    fn admission() -> crate::runtime::delegated::Admission {
-        use crate::runtime::delegated::{Admission, DelegatedSender};
-        Admission {
-            principal: "member:phone".into(),
-            principal_key: "ab".repeat(32),
-            sender: DelegatedSender::Native {
-                device_id: "phone".into(),
-            },
-            feed: None,
-            ops_at_admission: vec!["notify".into(), "prompt".into()],
-            scope_at_admission: serde_json::Value::Null,
-            grant_expires_at: None,
-            device_list_seq: 3,
-            mailbox: None,
-        }
-    }
-
-    /// A task awaiting its result, delegated or not, due at `expires_at`
-    /// (its authorization expiring at `auth`), written directly.
-    fn waiting_task(store: &Store, delegated: bool, expires_at: u64, auth: Option<u64>) -> String {
-        let mut r = task();
-        r.task.expires_at = expires_at;
-        r.authorization_expires_at = auth;
-        r.status.state = WorkState::AwaitingResult;
-        r.delegated = delegated.then(admission);
-        store
-            .db
-            .execute(
-                "INSERT INTO work(id,record,state) VALUES(?1,?2,'awaiting_result')",
-                params![r.task.task_id, serde_json::to_string(&r).unwrap()],
-            )
-            .unwrap();
-        r.task.task_id
-    }
-
-    /// Task 19 review M7: `work_waits` keeps whether a task is delegated,
-    /// so `settle_due` takes v1 rows by the wall clock and delegated rows by
-    /// the delegated clock's `D`, each through an index on its due time: with
-    /// `D` ahead, a v1 row due between the wall clock and `D` is never read,
-    /// and a delegated row is due at its deadline only (its authorization
-    /// expiry ends nothing, design I.2).
+    /// `settle_due` reads what is due through an index, never the whole
+    /// table.
     #[test]
-    fn settle_due_takes_v1_rows_by_the_wall_clock_and_delegated_rows_by_d() {
+    fn the_due_waits_are_read_through_an_index() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let v1 = [
-            waiting_task(&store, false, 1_500, None),
-            waiting_task(&store, false, 1_500, None),
-        ];
-        let delegated = waiting_task(&store, true, 1_500, Some(900));
-        let state = |id: &str| store.work(id).unwrap().unwrap().status.state;
-        let due: Vec<(String, i64, i64)> = {
-            let mut q = store
-                .db
-                .prepare("SELECT id,due_ms,delegated FROM work_waits ORDER BY id")
-                .unwrap();
-            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .unwrap()
-                .map(Result::unwrap)
-                .collect()
-        };
-        for (id, due_ms, flag) in due {
-            assert_eq!(due_ms, 1_500, "{id}: its deadline");
-            assert_eq!(flag == 1, id == delegated, "{id}");
-        }
-        // Both statements read through an index, never the whole table.
-        for sql in [DUE_BY_WALL, DUE_BY_D] {
-            let plan: Vec<String> = store
-                .db
-                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-                .unwrap()
-                .query_map(
-                    rusqlite::params_from_iter(std::iter::repeat_n(0, sql.matches('?').count())),
-                    |r| r.get(3),
-                )
-                .unwrap()
-                .map(Result::unwrap)
-                .collect();
-            assert!(
-                plan.iter().all(|step| step.starts_with("SEARCH")),
-                "{sql}: {plan:?}"
-            );
-        }
-        assert_eq!(store.settle_due(1_000, Some(1_400)).unwrap(), 0);
-        assert_eq!(store.settle_due(1_000, Some(2_000)).unwrap(), 1);
-        assert_eq!(state(&delegated), WorkState::Expired);
-        assert!(v1.iter().all(|id| state(id) == WorkState::AwaitingResult));
-        assert_eq!(store.settle_due(1_500, None).unwrap(), 2);
-    }
-
-    /// A task whose outcome is unknown (a restart in its turn, a launch of
-    /// unknown outcome) expires at its deadline too: it holds its session's
-    /// queue until then, never for good, and nothing is resubmitted. Its
-    /// open return grant ends with it.
-    #[test]
-    fn a_task_with_an_unknown_outcome_expires_at_its_deadline() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        let mut r = task();
-        r.principal = "local".into();
-        r.task.expires_at = 1_000;
-        assert!(store.enqueue(&r).unwrap());
-        r.status.state = WorkState::OutcomeUnknown;
-        r.status.detail = "submission interrupted".into();
-        store.save_work(&r).unwrap();
-        store
-            .db
-            .execute(
-                "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}','open')",
-                [&r.task.task_id],
-            )
-            .unwrap();
-        assert_eq!(store.settle_overdue(999, |_| None).unwrap(), 0);
-        let session = r.task.target.session_id.clone();
-        assert!(store.holds_unknown_outcome(&session).unwrap());
+        let (steps, scans) = kept_table_scans(&store.db, DUE_WAITS);
+        assert!(scans.is_empty(), "{steps:?}");
         assert!(
-            store.active_tasks().unwrap().is_empty(),
-            "none read per pass"
+            steps.iter().all(|step| step.starts_with("SEARCH")),
+            "{steps:?}"
         );
-        assert_eq!(store.settle_due(999, None).unwrap(), 0);
-        assert_eq!(store.settle_due(1_000, None).unwrap(), 1);
-        let expired = store.work(&r.task.task_id).unwrap().unwrap();
-        assert_eq!(
-            (expired.status.state, expired.status.detail.as_str()),
-            (WorkState::Expired, "expired with its outcome unknown")
-        );
-        assert!(!store.holds_unknown_outcome(&session).unwrap());
-        let grant: String = store
-            .db
-            .query_row(
-                "SELECT state FROM return_grants WHERE task_id=?1",
-                [&r.task.task_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(grant, "ended");
     }
 
-    /// A delegated task (or a v1 one) of unknown outcome on `session`, its
-    /// deadline `expires_at`, its detail `write interrupted`: its id.
-    fn unknown_on(store: &Store, session: &str, delegated: bool, expires_at: u64) -> String {
+    /// A task of unknown outcome on `session`, its deadline `expires_at`, its
+    /// detail `write interrupted`: its id.
+    fn unknown_on(store: &Store, session: &str, expires_at: u64) -> String {
         let mut r = task();
         r.task.target.session_id = session.into();
         r.task.expires_at = expires_at;
-        r.delegated = delegated.then(admission);
         assert!(store.enqueue(&r).unwrap());
         r.status.state = WorkState::OutcomeUnknown;
         r.status.detail = "write interrupted".into();
@@ -3922,74 +3802,74 @@ mod tests {
     }
 
     /// Design I.4.6, host-work-v1 §11.6 ("Unknown outcomes"): at its
-    /// deadline on the delegated clock, a delegated task of unknown outcome
-    /// doesn't expire: it stops holding its session (`work_waits` has no row
-    /// for it any more), its detail `deadline passed; outcome unknown`,
-    /// written once; no later pass reads or writes it. A v1 task of unknown
-    /// outcome on the same session expires at its deadline on the wall
-    /// clock, as before.
+    /// deadline on the delegated clock, a task of unknown outcome, whoever
+    /// sent it, doesn't expire: it stops holding its session (`work_waits`
+    /// has no row for it any more), its detail `deadline passed; outcome
+    /// unknown`, written once; its open return grant ends; no later pass
+    /// reads or writes it.
     #[test]
-    fn a_delegated_unknown_outcome_stops_holding_at_its_deadline_a_v1_one_expires() {
-        use crate::runtime::delegated::details::DEADLINE_PASSED_OUTCOME_UNKNOWN;
+    fn an_unknown_outcome_stops_holding_its_session_at_its_deadline() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let session = crate::session::SessionId::new().to_string();
-        let delegated = unknown_on(&store, &session, true, 1_500);
-        let v1 = unknown_on(&store, &session, false, 1_500);
+        let first = unknown_on(&store, &session, 1_500);
+        let later = unknown_on(&store, &session, 2_000);
+        store
+            .db
+            .execute(
+                "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}','open')",
+                [&first],
+            )
+            .unwrap();
+        let stored = |id: &str| -> String {
+            store
+                .db
+                .query_row("SELECT record FROM work WHERE id=?1", [id], |r| r.get(0))
+                .unwrap()
+        };
         let state = |id: &str| {
             let r = store.work(id).unwrap().unwrap();
             (r.status.state, r.status.detail)
         };
-        let mut both = vec![delegated.clone(), v1.clone()];
-        both.sort();
-        assert_eq!(wait_rows(&store), both);
-        assert!(store.holds_unknown_outcome(&session).unwrap());
-        // `D` reaches the deadline, the wall clock doesn't.
-        assert_eq!(store.settle_due(1_000, Some(1_500)).unwrap(), 1);
-        assert_eq!(
-            state(&delegated),
-            (
-                WorkState::OutcomeUnknown,
-                DEADLINE_PASSED_OUTCOME_UNKNOWN.into()
-            )
+        let passed = (
+            WorkState::OutcomeUnknown,
+            DEADLINE_PASSED_OUTCOME_UNKNOWN.to_string(),
         );
-        assert!(store.work(&delegated).unwrap().unwrap().deadline_passed);
+        assert!(!stored(&first).contains("deadline_passed"));
+        assert!(
+            store.active_tasks().unwrap().is_empty(),
+            "none read per pass"
+        );
+        assert!(store.settle_due(1_499).unwrap().is_empty());
+        assert_eq!(wait_rows(&store).len(), 2);
+        assert!(store.settle_due(1_500).unwrap().is_empty(), "none expires");
+        assert_eq!(state(&first), passed);
+        assert!(store.work(&first).unwrap().unwrap().deadline_passed);
         assert_eq!(
-            state(&v1),
+            state(&later),
             (WorkState::OutcomeUnknown, "write interrupted".into())
         );
-        assert_eq!(wait_rows(&store), vec![v1.clone()]);
-        assert!(store.holds_unknown_outcome(&session).unwrap(), "the v1 one");
-        // The wall clock reaches it: the v1 one expires; the delegated one
-        // isn't read again.
-        let before: String = store
+        assert_eq!(wait_rows(&store), [later.clone()]);
+        assert!(store.holds_unknown_outcome(&session).unwrap(), "the later");
+        let grant: String = store
             .db
-            .query_row("SELECT record FROM work WHERE id=?1", [&delegated], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT state FROM return_grants WHERE task_id=?1",
+                [&first],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(store.settle_due(1_500, Some(9_000)).unwrap(), 1);
-        assert_eq!(state(&v1), (WorkState::Expired, EXPIRED_UNKNOWN.into()));
+        assert_eq!(grant, "ended");
+        let before = stored(&first);
+        store.settle_due(2_000).unwrap();
+        assert_eq!(state(&later), passed);
         assert!(!store.holds_unknown_outcome(&session).unwrap());
         assert!(wait_rows(&store).is_empty());
-        assert_eq!(store.settle_due(9_000, Some(9_000)).unwrap(), 0);
-        let after: String = store
-            .db
-            .query_row("SELECT record FROM work WHERE id=?1", [&delegated], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        assert_eq!(after, before);
-        // A v1 record is written as before: no new field.
-        assert!(!after.is_empty());
-        let v1_record: String = store
-            .db
-            .query_row("SELECT record FROM work WHERE id=?1", [&v1], |r| r.get(0))
-            .unwrap();
-        assert!(!v1_record.contains("deadline_passed"), "{v1_record}");
+        store.settle_due(9_000).unwrap();
+        assert_eq!(stored(&first), before);
     }
 
-    /// Design I.4.6 ("Capacity"), host-work-v1 §11.6: a delegated task of
+    /// Design I.4.6 ("Capacity"), host-work-v1 §11.6: a task of
     /// unknown outcome that nobody resolved drops its prompt and context a
     /// day after its deadline, with the upload only it names, and stops
     /// being an open record (it no longer counts toward `MAX_RECORDS`). It
@@ -4011,7 +3891,6 @@ mod tests {
             media_type: "image/png".into(),
         };
         let mut r = task();
-        r.delegated = Some(admission());
         r.attachment_owner = owner.clone();
         r.task.attachments = vec![upload.clone()];
         r.task.expires_at = 1_000;
@@ -4047,7 +3926,7 @@ mod tests {
                 .unwrap()
         };
         // Its deadline, on the delegated clock: unresolved, holding nothing.
-        assert_eq!(store.settle_due(900, Some(1_000)).unwrap(), 1);
+        assert!(store.settle_due(1_000).unwrap().is_empty());
         assert_eq!(now(&store), unresolved);
         // A day after it, less a millisecond: nothing goes.
         assert_eq!(
@@ -4089,7 +3968,12 @@ mod tests {
             store.drop_payloads(5 * PAYLOAD_RETENTION_MS).unwrap(),
             Dropped::default()
         );
-        assert_eq!(store.settle_due(5 * PAYLOAD_RETENTION_MS, None).unwrap(), 0);
+        assert!(
+            store
+                .settle_due(5 * PAYLOAD_RETENTION_MS)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(now(&store), unresolved);
         // It can still be resolved, which ends its alert.
         let tx = store.immediate().unwrap();
@@ -4112,16 +3996,15 @@ mod tests {
         assert_eq!(store.unresolved().unwrap().0, 0);
     }
 
-    /// A task of `delegated` (or a v1 one) whose deadline is at 1 000, with
-    /// the reply `text` its agent submitted, its memory reference and its
-    /// published context, as `collab_reply` and the publication pass commit
-    /// it; the task then awaits its result. Its id.
-    fn replied(store: &Store, delegated: bool, text: &str) -> String {
+    /// A task whose deadline is at 1 000, with the reply `text` its agent
+    /// submitted, its memory reference and its published context, as
+    /// `collab_reply` and the publication pass commit it; the task then awaits
+    /// its result. Its id.
+    fn replied(store: &Store, text: &str) -> String {
         use crate::runtime::collab::results::{self, Binding, Reply, ResultRow, Submission};
         use crate::runtime::collab_context::ContextSpec;
         let mut r = task();
         r.task.expires_at = 1_000;
-        r.delegated = delegated.then(admission);
         assert!(store.enqueue(&r).unwrap());
         let reply = Reply {
             binding: Binding {
@@ -4197,38 +4080,34 @@ mod tests {
         )
     }
 
-    /// Design I.4.7 ("Retention"): a delegated task's reply text and context
+    /// Design I.4.7 ("Retention"): a task's reply text and context
     /// are kept 30 days after the task settles, past the day after its
     /// deadline when its task's own payloads go and the task closes (it is
     /// no open record then). A reply stored after its task settled (one
     /// after a `failed` resolution) is kept 30 days from then. Then they
-    /// drop as a v1 reply's: its binding, digest and state stay. A v1
-    /// task's reply goes with its task, as before; so does the reply of a
-    /// delegated task not settled yet (unresolved), as today.
+    /// drop; the reply's binding, digest and state stay. The reply of a task
+    /// not settled yet (unresolved) goes with its task.
     #[test]
-    fn delegated_reply_text_kept_30_days_after_settling() {
+    fn reply_text_kept_30_days_after_settling() {
         use crate::runtime::delegated::details;
         use crate::session_protocol::membership::host_now;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let v1 = replied(&store, false, "the v1 reply");
-        let delegated = replied(&store, true, "the delegated reply");
-        let unresolved = replied(&store, true, "the unresolved one's reply");
+        let settled = replied(&store, "the settled one's reply");
+        let unresolved = replied(&store, "the unresolved one's reply");
         // Settled: completed by their senders; the unresolved one's outcome
         // became unknown (a reply refused at publication would leave it so).
         let before = host_now().wall_ms;
-        settle_as(&store, &v1, WorkState::Completed);
-        settle_as(&store, &delegated, WorkState::Completed);
+        settle_as(&store, &settled, WorkState::Completed);
         let after = host_now().wall_ms;
         let mut r = store.work(&unresolved).unwrap().unwrap();
         r.status.state = WorkState::OutcomeUnknown;
         r.status.detail = details::AGENT_EXITED.into();
         store.save_work(&r).unwrap();
-        // A delegated task resolved `failed`, and the reply its agent
+        // A task resolved `failed`, and the reply its agent
         // stored after that (design I.4.6): kept from when it was stored.
         let mut late = task();
         late.task.expires_at = 1_000;
-        late.delegated = Some(admission());
         assert!(store.enqueue(&late).unwrap());
         late.status.state = WorkState::Failed;
         store.save_work(&late).unwrap();
@@ -4255,10 +4134,9 @@ mod tests {
             tx.commit().unwrap();
         }
         let stored_to = host_now().wall_ms;
-        // A v1 reply has no retention of its own, nor has an unsettled one.
-        assert_eq!(retain_until(&store, &v1), None);
+        // An unsettled one has no retention of its own.
         assert_eq!(retain_until(&store, &unresolved), None);
-        let until = retain_until(&store, &delegated).expect("kept from its settling");
+        let until = retain_until(&store, &settled).expect("kept from its settling");
         assert!(
             (before + KEPT_REPLY_MS..=after + KEPT_REPLY_MS).contains(&until),
             "{until}"
@@ -4268,39 +4146,28 @@ mod tests {
             (stored_from + KEPT_REPLY_MS..=stored_to + KEPT_REPLY_MS).contains(&late_until),
             "{late_until}"
         );
-        let delegated_digest = reply_of(&store, &delegated).4;
+        let digest = reply_of(&store, &settled).4;
         // A day after their deadline: every task's own payloads go and the
-        // tasks close; the v1 reply and the unresolved one's go with them,
-        // the settled delegated replies stay whole.
+        // tasks close; the unresolved one's reply goes with it, the settled
+        // ones' stay whole.
         assert_eq!(
             counts(store.drop_payloads(1_000 + PAYLOAD_RETENTION_MS).unwrap()),
-            (4, 0, 0)
+            (3, 0, 0)
         );
         assert_eq!(open_records(&store.db, "work").unwrap(), 0);
-        for id in [&v1, &delegated, &unresolved, &late_id] {
+        for id in [&settled, &unresolved, &late_id] {
             assert_eq!(store.work(id).unwrap().unwrap().task.prompt, "");
         }
-        assert_eq!(
-            reply_of(&store, &v1),
-            (
-                String::new(),
-                String::new(),
-                String::new(),
-                true,
-                reply_of(&store, &v1).4,
-                "submitted".into()
-            )
-        );
-        assert!(reply_of(&store, &unresolved).3, "dropped as today");
+        assert!(reply_of(&store, &unresolved).3, "dropped with its task");
         let kept = (
-            "the delegated reply".to_string(),
+            "the settled one's reply".to_string(),
             "the reply's context".to_string(),
             "a remembered fact".to_string(),
             false,
-            delegated_digest.clone(),
+            digest.clone(),
             "submitted".to_string(),
         );
-        assert_eq!(reply_of(&store, &delegated), kept);
+        assert_eq!(reply_of(&store, &settled), kept);
         let late_text = || {
             crate::runtime::collab::results::load(&store.db, &late_id)
                 .unwrap()
@@ -4315,8 +4182,8 @@ mod tests {
                 .unwrap(),
             KeptDropped::default()
         );
-        assert_eq!(reply_of(&store, &delegated), kept);
-        // Then it goes, as a v1 reply goes: its digest and state stay.
+        assert_eq!(reply_of(&store, &settled), kept);
+        // Then it goes: its digest and state stay.
         assert_eq!(
             store.drop_kept_replies(until, KEPT_REPLY_BUDGET).unwrap(),
             KeptDropped {
@@ -4325,13 +4192,13 @@ mod tests {
             }
         );
         assert_eq!(
-            reply_of(&store, &delegated),
+            reply_of(&store, &settled),
             (
                 String::new(),
                 String::new(),
                 String::new(),
                 true,
-                delegated_digest,
+                digest,
                 "submitted".into()
             )
         );
@@ -4363,9 +4230,9 @@ mod tests {
         let text = |c: char| c.to_string().repeat(10_000);
         // Stored a, b, c; settled b, c, a (oldest first: b).
         let (a, b, c) = (
-            replied(&store, true, &text('a')),
-            replied(&store, true, &text('b')),
-            replied(&store, true, &text('c')),
+            replied(&store, &text('a')),
+            replied(&store, &text('b')),
+            replied(&store, &text('c')),
         );
         for id in [&a, &b, &c] {
             settle_as(&store, id, WorkState::Completed);
@@ -4475,10 +4342,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
         let text = |c: char| c.to_string().repeat(10_000);
-        let (a, b) = (
-            replied(&store, true, &text('a')),
-            replied(&store, true, &text('b')),
-        );
+        let (a, b) = (replied(&store, &text('a')), replied(&store, &text('b')));
         for id in [&a, &b] {
             settle_as(&store, id, WorkState::Completed);
         }
@@ -4524,10 +4388,8 @@ mod tests {
                 WorkState::AwaitingResult,
                 "json_set(record,'$.status.state','nonsense')",
             ),
-            (
-                WorkState::Queued,
-                "json_set(record,'$.status.state','nonsense')",
-            ),
+            // An earlier build's: no admission record.
+            (WorkState::Queued, "json_remove(record,'$.delegated')"),
             (
                 WorkState::Completed,
                 "json_set(record,'$.status.state','nonsense')",
@@ -4597,8 +4459,9 @@ mod tests {
                 .is_empty()
         );
         // Not JSON, or an object without a deadline: at once, and once.
-        assert_eq!(store.settle_overdue(999, |_| None).unwrap(), 2);
-        assert_eq!(store.settle_overdue(999, |_| None).unwrap(), 0);
+        for _ in 0..2 {
+            assert!(store.settle_due(999).unwrap().is_empty(), "none expires");
+        }
         for id in &ids[..2] {
             assert_eq!((state(id), grant(id)), ("failed".into(), "ended".into()));
             assert!(!open(id), "closed");
@@ -4615,7 +4478,7 @@ mod tests {
         assert!(!open(&ids[3]));
         // Awaiting its result: at its deadline.
         assert_eq!(state(&ids[2]), "awaiting_result");
-        assert_eq!(store.settle_due(1_000, None).unwrap(), 1);
+        assert!(store.settle_due(1_000).unwrap().is_empty());
         assert_eq!(detail(&ids[2]), unreadable);
         assert_eq!(grant(&ids[2]), "ended");
         // Settled before: closed as it is when its payloads are due (or
@@ -4633,74 +4496,6 @@ mod tests {
             ("expired".into(), "{not json".into())
         );
         assert!(store.open_tasks().unwrap().is_empty());
-        assert_eq!(store.settle_overdue(2_000, |_| None).unwrap(), 0);
-    }
-
-    /// Before its deadline, a task awaiting its result or of unknown outcome
-    /// whose sender's authority is gone fails with the reason given, its
-    /// return grant ended whether open or consumed; the others stay. What
-    /// the unsettled tasks name is read without opening the store for
-    /// writing.
-    #[test]
-    fn tasks_whose_senders_authority_is_gone_fail() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(Store::named_principals_at(dir.path()).unwrap().is_empty());
-        let store = Store::open(dir.path()).unwrap();
-        let mut ids = Vec::new();
-        for (principal, state, grant) in [
-            ("service:gone", WorkState::AwaitingResult, "consumed"),
-            ("service:gone", WorkState::OutcomeUnknown, "open"),
-            ("member:kept", WorkState::AwaitingResult, "open"),
-        ] {
-            let mut r = task();
-            r.principal = principal.into();
-            assert!(store.enqueue(&r).unwrap());
-            r.status.state = state;
-            store.save_work(&r).unwrap();
-            store
-                .db
-                .execute(
-                    "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}',?2)",
-                    params![r.task.task_id, grant],
-                )
-                .unwrap();
-            ids.push(r.task.task_id);
-        }
-        let mut asked = Vec::new();
-        let settled = store
-            .settle_overdue(99, |accepted| {
-                asked.push(accepted.clone());
-                (accepted.principal == "service:gone").then_some("gone")
-            })
-            .unwrap();
-        assert_eq!(settled, 2);
-        assert_eq!(asked.len(), 3);
-        assert!(asked.contains(&store.work(&ids[2]).unwrap().unwrap().accepted()));
-        for (n, id) in ids.iter().enumerate() {
-            let r = store.work(id).unwrap().unwrap();
-            let grant: String = store
-                .db
-                .query_row(
-                    "SELECT state FROM return_grants WHERE task_id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            if n < 2 {
-                assert_eq!(
-                    (r.status.state, r.status.detail.as_str()),
-                    (WorkState::Failed, "gone")
-                );
-                assert_eq!(grant, "ended");
-            } else {
-                assert_eq!(r.status.state, WorkState::AwaitingResult);
-                assert_eq!(grant, "open");
-            }
-        }
-        assert_eq!(
-            Store::named_principals_at(dir.path()).unwrap(),
-            HashSet::from(["member:kept".to_string()])
-        );
     }
 
     fn snapshot(text: &str) -> ContextSnapshot {
@@ -4853,8 +4648,8 @@ mod tests {
                 ],
             )
             .unwrap();
-        // Settled, a day past its deadline: its payloads go, its reply's
-        // too, and the upload only it names.
+        // Settled, a day past its deadline: its payloads go, and the upload
+        // only it names; its reply's 30 days later.
         let settled = put(
             WorkRecord {
                 // A message's task: its mark is the sender's text too.
@@ -5068,6 +4863,9 @@ mod tests {
         }
         let stored_reply =
             |r: &WorkRecord| results::load(&store.db, &r.task.task_id).unwrap().unwrap();
+        assert_eq!(stored_reply(&settled).reply.text, "the reply");
+        let far = i64::MAX as u64;
+        store.drop_kept_replies(far, KEPT_REPLY_BUDGET).unwrap();
         let row = stored_reply(&settled);
         assert!(row.reply.dropped);
         assert_eq!(
@@ -5192,6 +4990,7 @@ mod tests {
             }
         );
         assert_eq!(counts(store.drop_payloads(now).unwrap()), (3, 0, 1));
+        store.drop_kept_replies(far, KEPT_REPLY_BUDGET).unwrap();
         assert!(stored_reply(&carried).reply.dropped);
         assert!(!cache(&kept_upload).exists());
         assert_eq!(rows, tables.iter().map(|t| count(t)).collect::<Vec<_>>());
@@ -5314,21 +5113,11 @@ mod tests {
     /// The payload pass, the cap counts and the open-record readers read
     /// `open_records` first and the record tables only by their primary
     /// key: a closed record is never stepped over or parsed again, however
-    /// many there are. The readers of one state go through `work_state`.
+    /// many there are.
     #[test]
     fn closed_records_are_never_stepped_over() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        for sql in [TASKS_IN, NAMED_PRINCIPALS] {
-            let (steps, scans) = kept_table_scans(&store.db, sql);
-            assert!(scans.is_empty(), "{sql}: {steps:?}");
-            assert!(
-                steps
-                    .iter()
-                    .any(|s| s == "SEARCH work USING INDEX work_state (state=?)"),
-                "{sql}: {steps:?}"
-            );
-        }
         for sql in [
             DUE_TASKS,
             DUE_MESSAGES,
@@ -5534,7 +5323,7 @@ mod tests {
         record = store.message(&message.message_id).unwrap().unwrap();
         let receipt = store.message_receipt(&record).unwrap();
         assert!(
-            matches!(&receipt.recipients[0].delivery, Delivery::Work { work } if work.state == WorkState::OutcomeUnknown)
+            matches!(&receipt.recipients[0].delivery, Delivery::Work { work } if work.state == WorkState::Submitting)
         );
         message.text.push('!');
         assert_ne!(record.receipt.digest, message.digest());

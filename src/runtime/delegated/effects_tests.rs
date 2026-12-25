@@ -1,4 +1,4 @@
-// What control records do to delegated tasks, in the bridge (Task 35;
+// What control records do to tasks, in the bridge (Task 35;
 // design I.5.5 to I.5.7, I.5.9; host-work-v1 §11.1, §11.6): the rig's host
 // with the phone and the bot (`with_bot`), the bot's records served by the
 // host's own Station's feed and read through the bridge's sync (`feed`: the
@@ -447,46 +447,125 @@ fn a_held_task_doesnt_hold_another_senders_or_a_local_task() {
     });
 }
 
-/// Design I.5.5 step 5, I.1.3 (Decision 13): a `cover` makes the bot's
-/// future tasks delegated, from its feed; a task it had already keeps the
-/// rules it was admitted under (v1: no admission record).
+/// Design I.5.5 step 5, I.1.3: a service no feed covers has nobody to say
+/// whether it is revoked. Its tasks wait, `revocations not yet checked`, and
+/// it can cancel them; a `cover` opens its gate, for the tasks it had too.
 #[test]
-fn cover_makes_a_service_delegated_for_future_tasks_only() {
+fn an_uncovered_services_tasks_wait_for_its_cover() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        // The feeds alone decide (no control view standing in), read in
-        // full once (an empty feed: ruling T35d, B), the bot uncovered.
-        rig.bridge.work.controls = None;
+        // The feeds alone decide, read in full once (an empty feed: ruling
+        // T35d, B), the bot uncovered.
+        rig.bridge.work.controls_stood_in = false;
         rig.bridge.start_view().standings.clear();
         feed(&mut rig, &s.log, &[]);
-        assert_eq!(rig.bridge.sender_class(BOT), SenderClass::V1);
-        let before = phone_enqueue(&rig, "COVER_BEFORE");
+        let waits = bot_task(&mut rig, &s, "COVER_WAITS", start + HOUR);
+        let cancelled = bot_task(&mut rig, &s, "COVER_CANCELLED", start + HOUR);
+        for task in [&waits, &cancelled] {
+            blocked(&mut rig, task, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        }
+        local_task_runs(&mut rig, "LOCAL_PAST_THE_UNCOVERED").await;
         let bot = s.bot.clone();
-        ask_req(&mut rig, &bot, &before).unwrap();
-        let before = enqueued(&before);
-        assert!(stored_record(&rig, &before).delegated.is_none(), "v1");
+        assert_eq!(
+            status(ask(&mut rig, &bot, Q::Cancel(&cancelled))).state,
+            WorkState::Cancelled
+        );
         feed(
             &mut rig,
             &s.log,
             &[&bot_record(&s.log, ControlAction::Cover, 1)],
         );
-        let after = bot_task(&mut rig, &s, "COVER_AFTER", start + HOUR);
-        let admission = stored_record(&rig, &after).delegated.unwrap();
-        assert_eq!(
-            admission.feed,
-            Some(FeedRef {
-                origin: ORIGIN.into(),
-                feed_id: OWN_FEED.into()
-            })
-        );
-        assert!(
-            stored_record(&rig, &before).delegated.is_none(),
-            "admitted under v1, it stays v1"
-        );
+        run(&mut rig, &waits, "COVER_WAITS").await;
+        assert!(!input(&rig).contains("COVER_CANCELLED"));
     });
+}
+
+/// A browser grant of the phone's for this host (`notify`, `prompt` and
+/// `view`), as its channel resolves it on `s`'s list: its id and authority.
+fn phones_browser(s: &mut Senders) -> (String, Authority) {
+    let (id, wall) = (uuid::Uuid::new_v4().to_string(), host_now().wall_ms);
+    let ops = ["notify", "prompt", "view"];
+    let ends = wall + BROWSER_MS;
+    let (grant, _) = (s.log).grant("dev-phone", &id, "host", 1, None, &ops, wall, ends);
+    let grant = atem_client::principal::BrowserGrant::parse(grant).unwrap();
+    let browser = Authority::of_grant(&grant, &s.log.log, "host", 1, wall, &|_| false).unwrap();
+    (id, browser)
+}
+
+/// How long [`phones_browser`]'s grant and the tasks of [`browser_tasks`]
+/// last.
+const BROWSER_MS: u64 = 600_000;
+
+/// `browser`'s two tasks, one running (its turn journaled) and one waiting
+/// behind it: their ids.
+async fn browser_tasks(rig: &mut LocalRig, browser: &Authority, start: u64) -> (String, String) {
+    let running = phone_task(rig, browser, "BROWSER_RUNNING", start + BROWSER_MS);
+    turn_journaled(rig, &running, "BROWSER_RUNNING").await;
+    let queued = phone_task(rig, browser, "BROWSER_QUEUED", start + BROWSER_MS);
+    blocked(rig, &queued, BEHIND).await;
+    (running, queued)
+}
+
+/// designs/messages-and-tasks.md §6: a `revoke_grant` ends the browser
+/// grant's waiting task, `cancelled`, `sender revoked`, as a service's
+/// `revoke` does; its running turn goes on, and completes its task.
+#[test]
+fn a_revoked_grants_waiting_task_ends_and_its_running_one_goes_on() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        r9_link_up(&mut rig);
+        let mut phone = hello_as(&mut rig, &s.log, "phone-1", phone_identity()).unwrap();
+        let (grant_id, browser) = phones_browser(&mut s);
+        let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
+        let (_, frame) = phone.revoke_grant(&grant_id, 1).unwrap();
+        envelope_in(&mut rig, &envelope::frame("phone-1", &frame));
+        rig.until(|r| settled(r, &queued) == outcome(Event::Revoked))
+            .await;
+        passes(&mut rig, 3);
+        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
+        assert!(intents(&rig, &running).is_empty());
+        complete(&mut rig, &running).await;
+        assert!(!input(&rig).contains("BROWSER_QUEUED"));
+    });
+}
+
+/// designs/messages-and-tasks.md §6, §10: a device-list entry that removes a
+/// browser grant's issuer, or takes its `control`, ends the grant's waiting
+/// task at once, `cancelled`, `sender revoked`, and interrupts its running
+/// turn.
+#[test]
+fn a_browsers_tasks_end_with_its_issuers_control() {
+    for removed in [true, false] {
+        local_test(async |root| {
+            let mut rig = LocalRig::new(root).await;
+            let start = host_now().wall_ms;
+            let os = ManualOs::at(start);
+            let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+            r9_link_up(&mut rig);
+            let (_, browser) = phones_browser(&mut s);
+            let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
+            let entry = match removed {
+                true => s.log.remove("dev-phone"),
+                false => s.log.set_native_roles("dev-phone", &["view"]),
+            };
+            carry(&mut rig, &s.log, entry);
+            passes(&mut rig, 1);
+            assert_eq!(settled(&rig, &queued), outcome(Event::Removed));
+            intent_of_entry(&rig, &running, s.log.log.head().seq);
+            escs_delivered(&mut rig, 1).await;
+            turn_interrupted(&mut rig, &running).await;
+            rig.until(|r| settled(r, &running).0 == WorkState::Failed)
+                .await;
+            assert_eq!(settled(&rig, &running).1, "turn interrupted");
+            assert!(!input(&rig).contains("BROWSER_QUEUED"));
+        });
+    }
 }
 
 /// A service's `hello` on the bridge's r9 engine (channel `handle`, its
@@ -773,7 +852,7 @@ fn a_damaged_control_state_answers_every_service_request_busy() {
         let os = ManualOs::at(start);
         let s = covered_bot(&mut rig, root, &os, start);
         let task = bot_task(&mut rig, &s, "DAMAGED_TASK", start + HOUR);
-        rig.bridge.work.controls = None;
+        rig.bridge.work.controls_stood_in = false;
         rig.bridge
             .work
             .store
@@ -938,17 +1017,14 @@ fn a_revoke_leaves_awaiting_and_unknown_outcomes_alone() {
     });
 }
 
-/// The feeds alone decide (no control view standing in), the bot covered by
-/// the host's own Station's feed: [`with_bot`]'s rig as a runtime has it.
+/// The feeds alone decide, the bot covered by the host's own Station's feed:
+/// [`with_bot`]'s rig as a runtime has it.
 fn fed_bot(rig: &mut LocalRig, root: &Path, os: &ManualOs, start: u64) -> Senders {
     let s = with_bot(rig, root, os, start + 3 * HOUR);
-    rig.bridge.work.controls = None;
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     feed(rig, &s.log, &[&bot_record(&s.log, ControlAction::Cover, 1)]);
-    assert!(matches!(
-        rig.bridge.sender_class(BOT),
-        SenderClass::Delegated(_)
-    ));
+    assert!(!rig.bridge.controls_unchecked());
     s
 }
 
@@ -1168,6 +1244,47 @@ fn a_store_that_cant_be_opened_says_so_in_the_status_not_the_receipt_fault() {
     });
 }
 
+/// A store that can't be made (none was there) refuses a service too: no
+/// revocation can be read. Its `hello` is `busy`; a native's isn't.
+#[test]
+fn a_service_is_refused_busy_while_the_store_cant_be_made() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        rig.bridge.work.controls_stood_in = false;
+        r9_link_up(&mut rig);
+        rig.bridge.work.store = None;
+        let state = root.join("runtime");
+        for name in [
+            "host-work.sqlite",
+            "host-work.sqlite-wal",
+            "host-work.sqlite-shm",
+        ] {
+            let _ = std::fs::remove_file(state.join(name));
+        }
+        // A link to nowhere: no store there, and none can be made.
+        std::os::unix::fs::symlink(root.join("nowhere"), state.join("host-work.sqlite")).unwrap();
+        rig.bridge.work.feeds = Feeds::Unloaded;
+        rig.bridge.work.kept = None;
+        let path = root.join("runtime.toml");
+        std::fs::write(&path, rig_toml_head(root)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        rig.bridge.work.available = true;
+        rig.bridge.work.refresh = Instant::now();
+        passes(&mut rig, 1);
+        assert!(rig.bridge.work.store.is_none());
+        assert!(rig.bridge.controls_unchecked());
+        assert_eq!(
+            refusal(service_hello(&mut rig, &s.log, "bot-1", "svc-bot")),
+            unchecked()
+        );
+        hello_as(&mut rig, &s.log, "phone-1", phone_identity()).unwrap();
+    });
+}
+
 /// Review I2 (D9, ruling T35c): the r9 engine's revoked services come back
 /// from the stored control state, never from memory. After a restart the
 /// stored state loads, and the revoked bot's `hello` is refused
@@ -1356,7 +1473,7 @@ fn services_are_busy_until_a_fresh_stores_first_complete_read() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.work.controls = None;
+        rig.bridge.work.controls_stood_in = false;
         rig.bridge.start_view().standings.clear();
         r9_link_up(&mut rig);
         passes(&mut rig, 1);
@@ -1399,7 +1516,7 @@ fn a_hosting_hosts_fresh_store_keeps_a_control_state_from_its_open() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let _s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.work.controls = None;
+        rig.bridge.work.controls_stood_in = false;
         rig.bridge.start_view().standings.clear();
         // A first pairing's store: none yet.
         rig.bridge.work.store = None;
@@ -1692,7 +1809,7 @@ fn atem_status_says_why_services_are_refused() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        rig.bridge.work.controls = None;
+        rig.bridge.work.controls_stood_in = false;
         let line = |rig: &LocalRig| rig.bridge.feeds_status().unwrap_or_default();
         rig.bridge.station = Some(crate::runtime::delegated::station::Station::new());
         passes(&mut rig, 1);
@@ -1734,69 +1851,46 @@ fn a_bridge_starts_refusing_services() {
     });
 }
 
-/// The bot enqueues `prompt` while no feed covers it:
-/// a v1 task (no admission record), its deadline `expires_at`.
-fn bot_v1_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> String {
-    let mut req = phone_enqueue(rig, prompt);
-    if let hw::Request::Enqueue { task, .. } = &mut req {
-        task.expires_at = expires_at;
-    }
-    ask_req(rig, &s.bot, &req).unwrap();
-    let id = enqueued(&req);
-    assert!(stored_record(rig, &id).delegated.is_none(), "a v1 task");
-    id
-}
-
 /// The bot, no feed covering it yet (the feeds alone decide, read once),
-/// welcomed on channel `bot-1` (its control state granted), its v1 task of
-/// `V1_BEHIND` queued behind the phone's turn, then its channel gone: the
-/// phone's running task and the v1 task.
-async fn a_v1_task_behind_the_phones_turn(
-    rig: &mut LocalRig,
-    s: &Senders,
-    start: u64,
-) -> (String, String) {
-    rig.bridge.work.controls = None;
+/// welcomed on channel `bot-1` (its control state granted), its task of
+/// `PRE_COVER` waiting for a cover while the phone's turn runs, then its
+/// channel gone: the phone's running task and the bot's.
+async fn a_pre_cover_task(rig: &mut LocalRig, s: &Senders, start: u64) -> (String, String) {
+    rig.bridge.work.controls_stood_in = false;
     rig.bridge.start_view().standings.clear();
     feed(rig, &s.log, &[]);
-    assert!(matches!(rig.bridge.sender_class(BOT), SenderClass::V1));
     r9_link_up(rig);
     service_hello(rig, &s.log, "bot-1", "svc-bot").unwrap();
     let busy = phone_running(rig, s, "PHONE_BUSY", start).await;
-    let v1 = bot_v1_task(rig, s, "V1_BEHIND", start + HOUR);
-    blocked(rig, &v1, BEHIND).await;
+    let waits = bot_task(rig, s, "PRE_COVER", start + HOUR);
+    blocked(rig, &waits, details::REVOCATIONS_NOT_YET_CHECKED).await;
     envelope_in(rig, &envelope::close("bot-1", Some("client_gone")));
     passes(rig, 1);
     assert!(!attached(rig, BOT));
-    (busy, v1)
+    (busy, waits)
 }
 
-/// The v1 task ended `failed`, `sender's authority changed` (host-work-v1
-/// §11.1: a v1 task the service had follows v1's rules, which the revoke's
-/// fence ends), never run, and the session isn't held: the phone's turn
-/// ends and a later task of the phone's runs on it.
-async fn ended_by_the_fence(rig: &mut LocalRig, s: &Senders, busy: &str, v1: &str, start: u64) {
-    rig.until(|r| settled(r, v1) == (WorkState::Failed, details::AUTHORITY_CHANGED.to_string()))
-        .await;
+/// The pre-cover task doesn't run and doesn't hold the session: the phone's
+/// turn (`busy`) ends and a later task of the phone's runs.
+async fn the_phone_goes_on(rig: &mut LocalRig, s: &Senders, busy: &str, start: u64) {
     complete(rig, busy).await;
     let later = phone_task(rig, &s.phone, "PHONE_LATER", start + HOUR);
     run(rig, &later, "PHONE_LATER").await;
-    assert!(!input(rig).contains("V1_BEHIND"));
+    assert!(!input(rig).contains("PRE_COVER"));
 }
 
-/// Host-work-v1 §11.1 ("The effects on tasks, as built in step 4"; Task 37
-/// review I1): a revoke of a service with no live channel still runs its
-/// §H fence (`control_gen` raised), which ends the v1 task it had from
-/// before its cover: `failed`, `sender's authority changed`; a later task
-/// on that session then runs.
+/// Host-work-v1 §11.1 (Task 37 review I1): a revoke of a service with no
+/// live channel cancels the task it had from before its cover, and still
+/// runs its §H fence (`control_gen` raised); a later task on that session
+/// then runs.
 #[test]
-fn a_revoke_ends_a_channelless_services_pre_cover_v1_task() {
+fn a_revoke_ends_a_channelless_services_pre_cover_task() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let (busy, v1) = a_v1_task_behind_the_phones_turn(&mut rig, &s, start).await;
+        let (busy, waits) = a_pre_cover_task(&mut rig, &s, start).await;
         let before = rig.bridge.host.control_gen(BOT);
         feed(
             &mut rig,
@@ -1808,7 +1902,8 @@ fn a_revoke_ends_a_channelless_services_pre_cover_v1_task() {
         );
         passes(&mut rig, 2);
         assert_eq!(rig.bridge.host.control_gen(BOT), before + 1);
-        ended_by_the_fence(&mut rig, &s, &busy, &v1, start).await;
+        assert_eq!(settled(&rig, &waits), outcome(Event::Revoked));
+        the_phone_goes_on(&mut rig, &s, &busy, start).await;
     });
 }
 
@@ -1816,9 +1911,8 @@ fn a_revoke_ends_a_channelless_services_pre_cover_v1_task() {
 /// its followups: the fence, a followup in memory, is lost with the run.
 /// At the next start the loaded control state shows the service revoked
 /// while the session host still grants it `control`: the fence is written
-/// then, once, and the service's pre-cover v1 task ends as without the
-/// crash (`failed`, `sender's authority changed`), not held until its
-/// deadline; a later task on that session runs.
+/// then, once. The service's pre-cover task ended with the record's own
+/// transaction; a later task on that session runs.
 #[test]
 fn a_revokes_fence_lost_to_a_crash_is_written_at_the_next_load() {
     local_test(async |root| {
@@ -1826,7 +1920,7 @@ fn a_revokes_fence_lost_to_a_crash_is_written_at_the_next_load() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
-        let (busy, v1) = a_v1_task_behind_the_phones_turn(&mut rig, &s, start).await;
+        let (busy, waits) = a_pre_cover_task(&mut rig, &s, start).await;
         let before = rig.bridge.host.control_gen(BOT);
         feed(
             &mut rig,
@@ -1854,7 +1948,8 @@ fn a_revokes_fence_lost_to_a_crash_is_written_at_the_next_load() {
         // later task); its `heads` tell no native mailbox again.
         no_native_mailbox(&mut rig);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        ended_by_the_fence(&mut rig, &s, &busy, &v1, start).await;
+        assert_eq!(settled(&rig, &waits), outcome(Event::Revoked));
+        the_phone_goes_on(&mut rig, &s, &busy, start).await;
         // Once: another start writes no fence more.
         restart(&mut rig, root, &os, false, true);
         passes(&mut rig, 2);

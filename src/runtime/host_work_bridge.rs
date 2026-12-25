@@ -6,8 +6,8 @@ use crate::runtime::delegated::start::StartView;
 use crate::runtime::delegated::{Admission, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
-    AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth,
-    LaunchRecord, MessageFrame, Profile, Store, WorkRecord, may_send_task,
+    AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord, MessageFrame, Profile,
+    Store, WorkRecord, may_send_task,
 };
 use crate::runtime::session_project::recorded_project;
 use crate::runtime::workspace_launch::ResolvedWorkspace;
@@ -240,7 +240,8 @@ struct PendingLaunch {
     workspace: ResolvedWorkspace,
     expires_at: u64,
     permit: Arc<AtomicBool>,
-    /// A launch checked at the spawn boundary, never fenced by its sender's authority (`delegated_launches`).
+    /// A launch checked at the spawn boundary, never fenced by its sender's
+    /// authority (`delegated_launches`).
     delegated: Option<delegated_launches::DelegatedLaunch>,
     /// Waiting on a sign-in, or let through by one (designs/agent-auth.md
     /// §4): fenced on its principal, never the channel it came on, which
@@ -380,7 +381,7 @@ pub(super) struct State {
     pub(super) creds: crate::runtime::cred_launch::Resolver,
     /// The delegated clock (host-work-v1 §11.6), beside the store whose
     /// `clock` table holds its record: built once the store is open. While it
-    /// is `None`, as with a damaged record, delegated work waits.
+    /// is `None`, as with a damaged record, tasks wait.
     clock: Option<HostClock>,
     /// When the clock next takes a reading (`clock_pass`).
     clock_due: Instant,
@@ -964,7 +965,7 @@ impl HostBridge {
     /// The host's device list while it is open and serving (pinned, opened,
     /// with its channel key; not held, frozen or faulted): the only list a
     /// task is admitted on (design I.1.3).
-    fn open_list(&self) -> Option<&atem_client::membership::Membership> {
+    pub(super) fn open_list(&self) -> Option<&atem_client::membership::Membership> {
         match (&self.membership, &self.membership_error, &self.host_key) {
             (Some(m), None, Some(_))
                 if !m.unpaired()
@@ -1347,18 +1348,18 @@ impl HostBridge {
     }
 
     /// Whether `session` is one `route` (of `profile`) targets
-    /// (designs/agent-workspaces.md §6): the profile's provider, in a
-    /// workspace the route covers (under a configured root and, with its
-    /// `paths`, under one of them; `session_in_route`), its repo key
-    /// known from its record (host-work-v1 §4, "Enqueue"): a key, or none
-    /// when its workspace's couldn't be read (ruling R10). A session with
-    /// none matches as any other (Atem's reading, for Astation): it is in
-    /// no `projects` scope, so a scoped caller's own scope check never
-    /// takes it (`authority_session`). The matching
-    /// shared by a message's agent recipients and their later checks, local
-    /// collaboration's candidates, directory and origins, and host senders'
-    /// admission (`host_target_ok`). The dispatch keeps its own (`delegated_session_blocker`: the task's recorded project, a
-    /// profile that may be gone).
+    /// (designs/agent-workspaces.md §6): the profile's provider, in a workspace
+    /// the route covers (under a configured root and, with its `paths`, under
+    /// one of them; `session_in_route`), its repo key known from its record
+    /// (host-work-v1 §4, "Enqueue"): a key, or none when its workspace's
+    /// couldn't be read (ruling R10). A session with none matches as any other
+    /// (Atem's reading, for Astation): it is in no `projects` scope, so a
+    /// scoped caller's own scope check never takes it (`authority_session`).
+    /// The matching shared by a message's agent recipients and their later
+    /// checks, local collaboration's candidates, directory and origins, and
+    /// host senders' admission (`host_target_ok`). The dispatch keeps its own
+    /// (`delegated_session_blocker`: the task's recorded project, a profile
+    /// that may be gone).
     fn session_matches(
         &self,
         session: &BrokerSession,
@@ -1458,7 +1459,7 @@ impl HostBridge {
     }
 
     /// The delegated clock's `D` now: none without a clock, with a damaged
-    /// record, or with no reading at all (delegated work waits then). Taken
+    /// record, or with no reading at all (tasks wait then). Taken
     /// once a scheduling pass, and every 100 ms whatever the pass does,
     /// hosting on or off (Task 19 review M3), into the start view with the
     /// journal's halt.
@@ -2830,7 +2831,6 @@ impl HostBridge {
             if let Some(reply) = self.collab_reply_of(&r.task.task_id) {
                 collab_bridge::apply_reply(r, &reply);
             }
-            self.collab_early_end(r)?;
             return Ok(None);
         }
         r.status.detail = if r.status.state == WorkState::Submitted && r.turn_id.is_some() {
@@ -2920,9 +2920,9 @@ impl HostBridge {
                 .and_then(|sid| sessions.get(&sid))
                 .filter(|s| s.process_gen == r.task.target.process_gen)
         });
-        // Its deadline bounds the wait (on `D`): past it, a history still settling isn't read, and the answer couldn't
-        // be (a worker that never answers holds neither the task nor its
-        // session's queue).
+        // Its deadline bounds the wait (on `D`): past it, a history still
+        // settling isn't read, and the answer couldn't be (a worker that never
+        // answers holds neither the task nor its session's queue).
         let settled = |s: &BrokerSession| {
             !s.history_settling() || self.reply_past_deadline(r, host_now().wall_ms, &mut None)
         };
@@ -3033,7 +3033,6 @@ impl HostBridge {
                 .is_none_or(|result| result.turn_id == turn)
         }))
     }
-
 }
 
 /// The control feeds' publisher into the start view (Decision 16): the
@@ -3137,8 +3136,8 @@ mod local_tests {
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
         include!("delegated/needs_update_tests.rs");
-        // Results at the turn's end (designs/task-results.md §1.12), v1
-        // and delegated, on the helpers above.
+        // Results at the turn's end (designs/task-results.md §1.12), on the
+        // helpers above.
         include!("turn_results_tests.rs");
     }
     /// Unlock custody's plumbing (#234, the custody plan's row 7), beside
@@ -3181,6 +3180,7 @@ mod local_tests {
     use crate::runtime::adopt::SpawnRequest;
     use crate::runtime::broker::{InProcess, Launcher};
     use crate::runtime::protocol::LaunchEnv;
+    use crate::session_protocol::membership::r9log::{TestLog, secret};
     use atem_client::session::messages::{Delivery, Destination, Message, Recipient};
 
     struct LocalRig {
@@ -3234,6 +3234,40 @@ mod local_tests {
         }
     }
 
+    /// The rig's own device list: this host, three member devices holding
+    /// `control`, and two services no control feed covers.
+    fn rig_log() -> TestLog {
+        let mut log = TestLog::genesis("acct", &secret("rig astation"));
+        log.add_host("host", 1, &secret("rig host"));
+        for device in ["dev-phone", "other", "tablet"] {
+            log.add_native(device, &["control", "view"]);
+        }
+        let expires_at = host_now().wall_ms + 24 * 3_600_000;
+        for service in RIG_SERVICES {
+            log.add_service(service, &["host"], None, &["launch", "view"], expires_at);
+        }
+        log
+    }
+
+    /// The services on [`rig_log`]: a launch of theirs keeps to its channel.
+    const RIG_SERVICES: [&str; 2] = ["svc-rig", "svc-rig-2"];
+
+    /// `service`'s authority on the rig's own device list.
+    fn rig_service(service: &str) -> Authority {
+        Authority::resolve(
+            &rig_log().log,
+            &atem_client::channel::Principal::Service {
+                device_id: service.into(),
+            },
+            None,
+            "host",
+            1,
+            &host_now(),
+            &|_| false,
+        )
+        .unwrap()
+    }
+
     impl LocalRig {
         /// The rig's project directory (where its session runs) as a
         /// `host_launch` workspace: `{root, path}`, the rig's root and
@@ -3245,6 +3279,90 @@ mod local_tests {
                     path: "project".into(),
                 },
             )
+        }
+
+        /// `log` pinned in the profile `profile` (this host at trust
+        /// generation 1, its key from `host_secret`), and opened as the
+        /// runtime opens a list pinned while it runs. Nothing else of the
+        /// pairing takes part.
+        ///
+        /// It starts on an empty store with no Station link, as another
+        /// pairing does.
+        fn pin(&mut self, profile: &Path, log: &TestLog, host_secret: &str) {
+            use crate::session_protocol::membership::{HostPin, MembershipHost};
+            self.fresh_store();
+            self.bridge.station = None;
+            let pin = HostPin {
+                host_id: "host".into(),
+                host_trust_gen: 1,
+            };
+            let secret = secret(host_secret);
+            let pairing = crate::profile::Sources::in_dir(profile).paths.pairing;
+            MembershipHost::pin(&pairing, &self.bridge.dir, &pin, &log.log, &secret).unwrap();
+            self.bridge.pairing = Some(pairing);
+            self.reopen_list();
+            self.bridge.pairing = None;
+            assert!(self.bridge.membership.is_some() && self.bridge.host_key.is_some());
+        }
+
+        /// An empty store in place of the rig's, bound to the rig's host.
+        fn fresh_store(&mut self) {
+            let state = self.root.join("runtime");
+            let work = &mut self.bridge.work;
+            work.store = None;
+            for name in ["", "-wal", "-shm", "-journal"] {
+                let _ = std::fs::remove_file(state.join(format!("host-work.sqlite{name}")));
+            }
+            let store = Store::open(&state).unwrap();
+            if let Some(clock) = work.clock.as_mut() {
+                clock.moved(&store);
+            }
+            work.store = Some(store);
+            work.feeds = Feeds::Unloaded;
+            work.kept = None;
+            work.reverified = None;
+            work.host_applied = None;
+            work.mail = Default::default();
+            work.native_mail = Default::default();
+            work.retired = Default::default();
+            let identity = self.bridge.work_host();
+            assert!(self.bridge.work_store_ready(&identity));
+        }
+
+        /// The rig with no device list, as a host that was never paired.
+        fn unpin(&mut self) {
+            let nothing = crate::profile::Sources::in_dir(&self.root.join("unpaired"));
+            self.bridge.pairing = Some(nothing.paths.pairing);
+            self.reopen_list();
+            self.bridge.pairing = None;
+            self.bridge.station = None;
+            // The journal keeps the rig's list's mark, as an unpaired host's
+            // wouldn't.
+            self.bridge.membership_error = None;
+            assert!(!self.bridge.list_pinned());
+        }
+
+        fn reopen_list(&mut self) {
+            self.bridge.reopen_list_if_changed(&mut Cx {
+                client: &self.app.astation_client,
+                sessions: &mut self.sessions,
+            });
+        }
+
+        /// `config` as the runtime loads it, and what else a native's launch
+        /// waits for at the spawn boundary, at once: a reading of the
+        /// delegated clock and this host's own Station's gate open. The
+        /// control state counts as read, with no feed covering a service.
+        fn launches_spawn(&mut self, config: Config) {
+            self.bridge.work.config = config;
+            self.bridge.work.controls_stood_in = true;
+            self.bridge.clock_pass();
+            self.bridge.take_reading();
+            self.bridge.refresh_start_view();
+            let mut view = self.bridge.start_view();
+            view.gates
+                .open_own_station("https://station-dev.agora.build");
+            assert!(view.now_d_ms.is_some(), "a reading of the clock");
         }
 
         /// The rig's device list stops opening, as one that failed to open
@@ -3290,9 +3408,6 @@ mod local_tests {
             let app = App::new();
             let mut bridge =
                 HostBridge::open(&root.join("runtime/journal"), None, Clock::default()).unwrap();
-            // A host with a pinned device list: collaboration runs nowhere
-            // else.
-            bridge.list_pinned_in_test = true;
             let cwd = root.join("project");
             std::fs::create_dir_all(&cwd).unwrap();
             let fake = root.join("fake");
@@ -3367,6 +3482,8 @@ principals = ["local"]
                 fake,
                 root: root.to_path_buf(),
             };
+            // A host with a pinned device list: no task runs anywhere else.
+            rig.pin(&root.join("runtime/rig-profile"), &rig_log(), "rig host");
             // The first agent on a cold machine (CI's x86_64 macOS job under
             // Rosetta) can take minutes to start; this only bounds a failure.
             rig.until_within(Duration::from_secs(300), |r| {
@@ -3553,19 +3670,13 @@ principals = ["local"]
                         .contains("COLLAB_TEST_PROMPT")
             })
             .await;
-            rig.publish(&message); // immutable retry, never a second submission
             std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| r.work(&message).status.state == WorkState::Completed)
                 .await;
             let work = rig.work(&message);
-            assert_eq!(
-                rig.bridge
-                    .host
-                    .receipt(&work.status.receipt_id)
-                    .unwrap()
-                    .state,
-                wire::ReceiptState::Completed
-            );
+            let receipt = rig.bridge.host.receipt(&work.status.receipt_id).unwrap();
+            assert_eq!(receipt.state, wire::ReceiptState::Completed);
+            assert_eq!(receipt.sender.as_deref(), Some("host:host"));
             assert_eq!(
                 std::fs::read_to_string(rig.fake.join("input"))
                     .unwrap()
@@ -3668,7 +3779,8 @@ principals = ["local"]
                 .await;
             assert_eq!(
                 rig.bridge.host.lease_holder(rig.sid.as_str()),
-                Some(rig.bridge.local_attachment())
+                rig.bridge.host_work_attachment(),
+                "the host's own, free by then"
             );
             rig.bridge
                 .local_input(
@@ -3786,7 +3898,7 @@ principals = ["local"]
                 .await;
             idle(&mut rig, 300).await;
             let (grants, results) = (writes(&rig, "return_grants"), writes(&rig, "results"));
-            assert_eq!(results, 1, "the reply, once");
+            assert_eq!(results, 2, "the reply, then until when it is kept");
             // Nothing changes: nothing is written, pass after pass.
             idle(&mut rig, 800).await;
             assert_eq!(writes(&rig, "return_grants"), grants);
@@ -3826,8 +3938,8 @@ principals = ["local"]
 
     /// A queued local task whose target route or profile approval changed
     /// fails at once ("route changed") instead of holding its session's
-    /// queue until it expires, the one in its turn once that ends; the
-    /// session's next task goes on.
+    /// queue until it expires. The one in its turn goes on, and completes
+    /// with its answer; the session's next task goes on.
     #[test]
     fn a_queued_local_task_whose_route_changed_fails_and_frees_its_session() {
         local_test(async |root| {
@@ -3846,13 +3958,11 @@ principals = ["local"]
             rig.until(|r| r.work(&queued).status.state == WorkState::Failed)
                 .await;
             assert_eq!(rig.work(&queued).status.detail, "route changed");
-            // The turn in progress is not touched; once it ends, its task
-            // fails too: it can't await a result under the old route.
+            // The turn in progress is not touched, and its answer counts.
             assert_eq!(rig.work(&first).status.state, WorkState::Submitted);
             std::fs::write(rig.fake.join("complete"), "").unwrap();
-            rig.until(|r| r.work(&first).status.state == WorkState::Failed)
+            rig.until(|r| r.work(&first).status.state == WorkState::Completed)
                 .await;
-            assert_eq!(rig.work(&first).status.detail, "route changed");
             let mut next = rig.message();
             next.text = "UNDER_THE_NEW_REVISION".into();
             if let Destination::Agent { route_revision, .. } = &mut next.recipients[0].destination {
@@ -3868,28 +3978,20 @@ principals = ["local"]
         });
     }
 
-    /// A task of `principal` (accepted at `control_gen`) to the rig's
-    /// session, written as it is in `state` with a receipt no host has; its
-    /// id.
-    fn insert_task(
-        rig: &LocalRig,
-        principal: &str,
-        control_gen: u64,
-        state: WorkState,
-        expires_at: u64,
-    ) -> String {
+    /// A task of this host's own (`local`) to the rig's session, written as
+    /// it is in `state` with a receipt no host has; its id.
+    fn insert_task(rig: &LocalRig, state: WorkState, expires_at: u64) -> String {
         let message = rig.message();
         let mut task = message.task(&message.recipients[0]).unwrap();
         task.expires_at = expires_at;
         let record = WorkRecord {
-            delegated: None,
+            delegated: Admission::for_local(0),
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            principal: principal.into(),
+            principal: "local".into(),
             attachment_owner: String::new(),
-            control_gen,
             route: Some(AcceptedRoute {
                 route_id: "r".into(),
                 route_revision: 1,
@@ -3909,7 +4011,6 @@ principals = ["local"]
             task,
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
         };
         rig.bridge
@@ -3962,39 +4063,6 @@ principals = ["local"]
             .welcome_r9(&att, rig.bridge.clock.now())
             .unwrap();
         att
-    }
-
-    /// A submitted task whose receipt was rejected names the receipt's own
-    /// reason: here its sender's control was revoked before the held prompt
-    /// was dispatched.
-    #[test]
-    fn a_rejected_receipt_gives_the_task_its_reason() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            rig.bridge.host.hold_dispatch(true);
-            let message = rig.message();
-            rig.publish(&message);
-            rig.until(|r| r.work(&message).status.state == WorkState::Submitted)
-                .await;
-            let effects = rig.bridge.host.fence_principal("local", 0);
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
-            rig.until(|r| r.work(&message).status.state == WorkState::Failed)
-                .await;
-            assert_eq!(rig.work(&message).status.detail, "control revoked");
-            assert!(
-                !rig.fake.join("input").is_file() || {
-                    !std::fs::read_to_string(rig.fake.join("input"))
-                        .unwrap()
-                        .contains("COLLAB_TEST_PROMPT")
-                }
-            );
-        });
     }
 
     /// Two local tasks of the rig's session: one completed at its turn's
@@ -4059,17 +4127,15 @@ principals = ["local"]
     /// record, so it opens held), then the session host's part (every
     /// remote principal and `local` fenced in memory, the journal halted).
     fn device_list_fault(rig: &mut LocalRig) {
-        use crate::session_protocol::membership::r9log::{TestLog, secret};
         use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
         let pairing = crate::paths::ProfilePaths::in_dir(&rig.root).pairing;
         let journal = rig.root.join("runtime/journal");
-        let mut log = TestLog::genesis("acct", &secret("rig astation"));
-        log.add_host("host", 1, &secret("rig host"));
+        let list = rig.bridge.membership.as_ref().unwrap().membership().clone();
         let pin = HostPin {
             host_id: "host".into(),
             host_trust_gen: 1,
         };
-        MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
+        MembershipHost::pin(&pairing, &journal, &pin, &list, &secret("rig host")).unwrap();
         std::fs::write(
             rig.root.join("pairing/membership.fault"),
             br#"{"v":1,"runtime_epoch":1,"file":"membership.json","at":1}"#,
@@ -4336,14 +4402,14 @@ principals = ["local"]
     /// A session journal halted by a failed write, the device list usable,
     /// is a pause, not a change of `local`'s authority: `local` is fenced in
     /// memory only, its tasks wait (none is failed) and its durable control
-    /// generation, the one they were accepted under, is what the restart
-    /// brings back.
+    /// generation, the one its return grants were made under, is what the
+    /// restart brings back.
     #[test]
     fn a_halted_session_journal_pauses_local_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (done, queued) = completed_and_blocked(&mut rig).await;
-            let accepted = rig.work(&queued).control_gen;
+            let accepted = rig.bridge.host.control_gen("local");
             rig.bridge.host.journal_mut().fail_append_of(1, false);
             let effects = rig.bridge.host.fence_principal("service:other", 0);
             rig.bridge.exec(
@@ -4373,86 +4439,38 @@ principals = ["local"]
         });
     }
 
-    /// Forgetting a principal's control state is no revocation, and can't
-    /// hide one: the host keeps the control state of every principal a task
-    /// names (browser principals are forgotten otherwise once nothing of
-    /// theirs is live).
-    #[test]
-    fn principals_named_by_tasks_keep_their_control_state() {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            rig.bridge.work.config.routes[0].principals =
-                vec!["local".into(), "browser:a".into(), "browser:b".into()];
-            let now = host_now().wall_ms;
-            // `b` was fenced once before its task was accepted.
-            let effects = rig.bridge.host.fence_principal("browser:b", 0);
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
-            let a = insert_task(&rig, "browser:a", 1, WorkState::Blocked, now + 60_000);
-            let b = insert_task(&rig, "browser:b", 2, WorkState::Blocked, now + 60_000);
-            idle(&mut rig, 300).await;
-            // `a` is fenced; then another principal's control write, which
-            // forgets browser principals nothing names.
-            let effects = rig.bridge.host.fence_principal("browser:a", 0);
-            rig.bridge.exec(
-                effects,
-                &mut Cx {
-                    client: &rig.app.astation_client,
-                    sessions: &mut rig.sessions,
-                },
-            );
-            controller(&mut rig);
-            assert_eq!(rig.bridge.host.control_gen("browser:a"), 2);
-            assert_eq!(rig.bridge.host.control_gen("browser:b"), 2);
-            rig.until(|r| stored(r, &a).state == WorkState::Failed)
-                .await;
-            assert_eq!(stored(&rig, &a).detail, "sender's authority changed");
-            idle(&mut rig, 300).await;
-            assert_eq!(stored(&rig, &b).state, WorkState::Blocked);
-        });
-    }
-
     /// A submitted task whose receipt the session host no longer has is of
-    /// unknown outcome, and then expires at its deadline, freeing its
-    /// session for the next task.
+    /// unknown outcome, and stops holding its session at its deadline: the
+    /// next task runs, and it stays unresolved.
     #[test]
     fn a_submitted_task_whose_receipt_is_gone_ends() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            let control = rig.bridge.host.control_gen("local");
-            let lost = insert_task(
-                &rig,
-                "local",
-                control,
-                WorkState::Submitted,
-                host_now().wall_ms + 1_500,
-            );
+            let deadline = host_now().wall_ms + 1_500;
+            let lost = insert_task(&rig, WorkState::Submitted, deadline);
             rig.until(|r| stored(r, &lost).state == WorkState::OutcomeUnknown)
                 .await;
-            assert_eq!(stored(&rig, &lost).detail, "receipt no longer available");
+            assert_eq!(stored(&rig, &lost).detail, details::OUTCOME_NOT_ESTABLISHED);
             let next = rig.message();
             rig.publish(&next);
             rig.until(|r| {
                 r.work(&next).status.detail == "waiting for an earlier task on this session"
             })
             .await;
-            rig.until(|r| stored(r, &lost).state == WorkState::Expired)
-                .await;
-            assert_eq!(
-                stored(&rig, &lost).detail,
-                crate::runtime::host_work::EXPIRED_UNKNOWN
-            );
             rig.until(|r| {
                 std::fs::read_to_string(r.fake.join("input"))
                     .unwrap_or_default()
                     .contains("COLLAB_TEST_PROMPT")
             })
             .await;
+            let lost = stored(&rig, &lost);
+            assert_eq!(
+                (lost.state, lost.detail.as_str()),
+                (
+                    WorkState::OutcomeUnknown,
+                    details::DEADLINE_PASSED_OUTCOME_UNKNOWN
+                )
+            );
         });
     }
 
@@ -4616,14 +4634,13 @@ principals = ["local"]
             let mut task = message.task(&message.recipients[0]).unwrap();
             task.expires_at = old;
             let record = WorkRecord {
-                delegated: None,
+                delegated: Admission::for_local(0),
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
                 rollback_of: None,
-                principal: "member:owner".into(),
+                principal: "local".into(),
                 attachment_owner: String::new(),
-                control_gen: 0,
                 route: Some(AcceptedRoute {
                     route_id: "r".into(),
                     route_revision: 1,
@@ -4643,7 +4660,6 @@ principals = ["local"]
                 task,
                 turn_id: None,
                 user_message_id: None,
-                authorization_expires_at: None,
                 message: None,
             };
             store
@@ -4764,35 +4780,12 @@ principals = ["local"]
         crate::session_protocol::membership::r9log::TestLog,
         Authority,
     ) {
-        use crate::session_protocol::membership::r9log::{TestLog, host_now as now, secret};
-        use crate::session_protocol::membership::{HostPin, MembershipHost};
+        use crate::session_protocol::membership::r9log::host_now as now;
         use atem_client::channel::Principal;
         let mut log = TestLog::genesis("acct", &secret("delegated astation"));
         log.add_host("host", 1, &secret("delegated host"));
         log.add_native("dev-phone", &["control", "view"]);
-        let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
-            .paths
-            .pairing;
-        let pin = HostPin {
-            host_id: "host".into(),
-            host_trust_gen: 1,
-        };
-        MembershipHost::pin(
-            &pairing,
-            &rig.bridge.dir,
-            &pin,
-            &log.log,
-            &secret("delegated host"),
-        )
-        .unwrap();
-        rig.bridge.pairing = Some(pairing);
-        rig.bridge.reopen_list_if_changed(&mut Cx {
-            client: &rig.app.astation_client,
-            sessions: &mut rig.sessions,
-        });
-        // Nothing else of the pairing takes part in these tests.
-        rig.bridge.pairing = None;
-        assert!(rig.bridge.membership.is_some() && rig.bridge.host_key.is_some());
+        rig.pin(&root.join("profile"), &log, "delegated host");
         rig.bridge
             .work
             .config
@@ -4882,15 +4875,6 @@ principals = ["local"]
         )
     }
 
-    /// The task `id` as a v1 sender's record is (a browser grant's, say):
-    /// with no admission.
-    fn as_v1(rig: &LocalRig, id: &str) {
-        let mut record = stored_record(rig, id);
-        record.delegated = None;
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        store.save_work(&record).unwrap();
-    }
-
     fn enqueued(req: &hw::Request) -> String {
         match req {
             hw::Request::Enqueue { task, .. } => task.task_id.clone(),
@@ -4898,19 +4882,17 @@ principals = ["local"]
         }
     }
 
-    /// Design I.4.1, Decision 13: a native member's `work_enqueue`
-    /// stores its admission record with the task,
-    /// durable before the reply (another connection reads it then): the
-    /// sender, its key, the target, no route, the ops and
-    /// scope it held, no grant expiry (a native's authority doesn't
-    /// expire) and the device list's seq. The reply is `work`, `queued`.
-    /// With no gate open
-    /// (no feeds, no channel of the phone's) the task waits `blocked`,
-    /// `revocations not yet checked`, never sent on the v1 path, and its
-    /// admission doesn't change.
+    /// Design I.4.1, Decision 13: a native member's `work_enqueue` stores its
+    /// admission record with the task, durable before the reply (another
+    /// connection reads it then): the sender, its key, the target, no route,
+    /// the ops and scope it held, no grant expiry (a native's authority doesn't
+    /// expire) and the device list's seq. The reply is `work`, `queued`. With
+    /// no gate open (no feeds, no channel of the phone's) the task waits
+    /// `blocked`, `revocations not yet checked`, and its admission doesn't
+    /// change.
     #[test]
     fn admission_record_freezes_target_grant_and_list_seq() {
-        use crate::runtime::delegated::{Admission, DelegatedSender, details};
+        use crate::runtime::delegated::DelegatedSender;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (seq, phone) = pin_phone(&mut rig, root);
@@ -4932,7 +4914,6 @@ principals = ["local"]
                 sender: DelegatedSender::Native {
                     device_id: "dev-phone".into(),
                 },
-                feed: None,
                 ops_at_admission: atem_client::principal::op_names(&Op::ALL.into_iter().collect())
                     .into_iter()
                     .map(String::from)
@@ -4942,7 +4923,7 @@ principals = ["local"]
                 device_list_seq: seq,
                 mailbox: None,
             };
-            assert_eq!(record.delegated.as_ref(), Some(&admission));
+            assert_eq!(record.delegated, admission);
             let hw::Request::Enqueue { task, .. } = &req else {
                 unreachable!()
             };
@@ -4968,7 +4949,7 @@ principals = ["local"]
             idle(&mut rig, 300).await;
             let after = stored_record(&rig, &task_id);
             assert_eq!(after.status.state, WorkState::Blocked);
-            assert_eq!(after.delegated.as_ref(), Some(&admission));
+            assert_eq!(after.delegated, admission);
             assert!(
                 !std::fs::read_to_string(rig.fake.join("input"))
                     .unwrap_or_default()
@@ -4977,19 +4958,15 @@ principals = ["local"]
         });
     }
 
-    /// Design I.6.4: a delegated task's `receipt_id` is its
-    /// current attempt's id: the id fixed at enqueue until its first
-    /// attempt, then the latest attempt's, ended or not. A v1 task has no
-    /// attempts.
+    /// Design I.6.4: a task's `receipt_id` is its current attempt's id: the
+    /// id fixed at enqueue until its first attempt, then the latest
+    /// attempt's, ended or not.
     #[test]
     fn work_query_shows_the_current_attempt_id() {
         use crate::runtime::delegated::attempts::AttemptEnd;
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (_, phone) = pin_phone(&mut rig, root);
-            let v1 = phone_enqueue(&rig, "V1_TASK_PROMPT");
-            as_phone(&mut rig, &phone, &v1).unwrap();
-            as_v1(&rig, &enqueued(&v1));
             let req = phone_enqueue(&rig, "DELEGATED_TASK_PROMPT");
             let task_id = enqueued(&req);
             let ResultBody::Work { work } = as_phone(&mut rig, &phone, &req).unwrap() else {
@@ -5032,14 +5009,6 @@ principals = ["local"]
             let second = attempt(&rig);
             assert_ne!(second.attempt_id, first.attempt_id);
             assert_eq!(query(&mut rig, &task_id).receipt_id, second.attempt_id);
-            // The v1 task keeps the one id fixed at its enqueue.
-            let v1_id = enqueued(&v1);
-            let before = query(&mut rig, &v1_id).receipt_id;
-            let store = rig.bridge.work.store.as_ref().unwrap();
-            let tx = store.immediate().unwrap();
-            assert!(store.new_attempt(&tx, &v1_id).is_err());
-            drop(tx);
-            assert_eq!(query(&mut rig, &v1_id).receipt_id, before);
         });
     }
 
@@ -5052,10 +5021,22 @@ principals = ["local"]
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             let (_, phone) = pin_phone(&mut rig, root);
-            let local = rig.bridge.local_attachment().to_string();
             let host = rig.bridge.work_host();
-            let message = rig.message();
-            rig.publish(&message);
+            // The phone's own message, on its route.
+            let mut message = rig.message();
+            message.sender = phone.name();
+            message.from_session = None;
+            let Destination::Agent { route_id, .. } = &mut message.recipients[0].destination else {
+                unreachable!()
+            };
+            *route_id = "rm".into();
+            let publish = |message: &Message| hw::Request::Publish {
+                v: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                host: host.clone(),
+                message: message.clone(),
+            };
+            assert!(as_phone(&mut rig, &phone, &publish(&message)).is_ok());
             let mut task = message.task(&message.recipients[0]).unwrap();
             task.task_id = uuid::Uuid::new_v4().to_string();
             let enqueue = |task: &hw::WorkTask| hw::Request::Enqueue {
@@ -5063,16 +5044,6 @@ principals = ["local"]
                 id: uuid::Uuid::new_v4().to_string(),
                 host: host.clone(),
                 task: task.clone(),
-            };
-            let request = |rig: &mut LocalRig, req: &hw::Request| {
-                rig.bridge.work_request(
-                    &local,
-                    req,
-                    &mut Cx {
-                        client: &rig.app.astation_client,
-                        sessions: &mut rig.sessions,
-                    },
-                )
             };
             assert!(as_phone(&mut rig, &phone, &enqueue(&task)).is_ok());
             // Both settle before they are dispatched.
@@ -5084,9 +5055,9 @@ principals = ["local"]
             };
             assert!(as_phone(&mut rig, &phone, &cancel(&task.task_id)).is_ok());
             let sent = &message.recipients[0].recipient_id;
-            assert!(request(&mut rig, &cancel(sent)).is_ok());
+            assert!(as_phone(&mut rig, &phone, &cancel(sent)).is_ok());
             let recorded = as_phone(&mut rig, &phone, &enqueue(&task)).unwrap();
-            let published = rig.publish(&message);
+            let published = as_phone(&mut rig, &phone, &publish(&message)).unwrap();
             let dropped = rig
                 .bridge
                 .work
@@ -5098,7 +5069,10 @@ principals = ["local"]
             assert_eq!((dropped.tasks, dropped.messages), (2, 1));
             assert_eq!(rig.work(&message).task.prompt, "");
             assert_eq!(as_phone(&mut rig, &phone, &enqueue(&task)), Ok(recorded));
-            assert_eq!(rig.publish(&message), published);
+            assert_eq!(
+                as_phone(&mut rig, &phone, &publish(&message)),
+                Ok(published)
+            );
             let mut other = task.clone();
             other.prompt.push('!');
             assert_eq!(
@@ -5108,14 +5082,8 @@ principals = ["local"]
             let mut other = message.clone();
             other.text.push('!');
             assert_eq!(
-                rig.bridge.local_publish(
-                    &other,
-                    &mut Cx {
-                        client: &rig.app.astation_client,
-                        sessions: &mut rig.sessions,
-                    },
-                ),
-                Err("request_id_reused")
+                as_phone(&mut rig, &phone, &publish(&other)),
+                Err("request_id_reused".into())
             );
         });
     }
@@ -5477,9 +5445,9 @@ principals = ["local"]
         });
     }
 
-    /// A host whose device list goes away runs no collaboration: `local`
-    /// loses its authority, so a queued local task fails and is never
-    /// dispatched, and a new send is refused with the fix.
+    /// A host whose device list goes away runs no collaboration: a queued local
+    /// task fails and is never dispatched, and a new send is refused with the
+    /// fix.
     #[test]
     fn collaboration_needs_a_pinned_device_list() {
         local_test(async |root| {
@@ -5491,14 +5459,11 @@ principals = ["local"]
             let mut second = rig.message();
             second.text = "QUEUED_BEHIND_THE_FIRST".into();
             rig.publish(&second);
-            rig.bridge.list_pinned_in_test = false;
-            rig.until(|r| r.work(&second).status.state == WorkState::Failed)
-                .await;
-            assert_eq!(
-                rig.work(&second).status.detail,
-                "sender's authority changed"
-            );
+            rig.unpin();
             std::fs::write(rig.fake.join("complete"), "").unwrap();
+            // The queued one waits: nothing is dispatched without a list.
+            idle(&mut rig, 500).await;
+            assert!(!rig.work(&second).status.state.terminal());
             let error = rig
                 .bridge
                 .collab_send(
@@ -5525,26 +5490,10 @@ principals = ["local"]
     /// list failed to open.
     #[test]
     fn list_pinned_reads_the_real_list_and_its_error() {
-        use crate::session_protocol::membership::r9log::{TestLog, host_now, secret};
-        use crate::session_protocol::membership::{HostFences, HostPin, MembershipHost};
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
-            rig.bridge.list_pinned_in_test = false;
-            assert!(!rig.bridge.list_pinned());
-            let pairing = crate::paths::ProfilePaths::in_dir(root).pairing;
-            let journal = root.join("runtime/journal");
-            let mut log = TestLog::genesis("acct", &secret("rig astation"));
-            log.add_host("host", 1, &secret("rig host"));
-            let pin = HostPin {
-                host_id: "host".into(),
-                host_trust_gen: 1,
-            };
-            MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("rig host")).unwrap();
-            let mut fences = HostFences::new(&mut rig.bridge.host);
-            let (m, _) = MembershipHost::open(&pairing, &journal, 1, &host_now(), &mut fences)
-                .unwrap()
-                .unwrap();
-            rig.bridge.membership = Some(m);
+            rig.unpin();
+            rig.pin(&root.join("runtime/rig-profile"), &rig_log(), "rig host");
             assert!(rig.bridge.list_pinned());
             rig.bridge.membership_error = Some("damaged".into());
             assert!(!rig.bridge.list_pinned());
@@ -5739,21 +5688,17 @@ principals = ["local"]
                 .collect();
             // What each of those runs is among them.
             for seen in [
-                "WHERE state='submitting'",
-                "WHERE state='outcome_unknown'",
                 "CROSS JOIN launches l",
                 "FROM return_grants g",
                 "FROM grant_dues WHERE due_ms",
                 "CROSS JOIN work w ON w.id=g.task_id WHERE g.task_id=",
                 "FROM work_waits WHERE due_ms",
                 "FROM work_waits WHERE session_id",
-                "route,project FROM work_waits",
                 "CROSS JOIN publications p",
                 "FROM results WHERE digest",
                 "ORDER BY created_ms DESC,rowid DESC LIMIT 32",
                 "FROM outbox o\n    WHERE message_id=",
                 "CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY",
-                "FROM open_records o CROSS JOIN work w ON w.id=o.id\n    WHERE o.kind='work' AND",
             ] {
                 assert!(
                     statements.iter().any(|sql| sql.contains(seen)),
@@ -5870,14 +5815,13 @@ principals = ["local"]
             task.expires_at = host_now().wall_ms + 3_600_000;
             task.prompt = "x".repeat(prompt);
             let record = WorkRecord {
-                delegated: None,
+                delegated: Admission::for_local(0),
                 deadline_passed: false,
                 cancel_id: None,
                 list_stop: None,
                 rollback_of: None,
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
-                control_gen,
                 route: Some(AcceptedRoute {
                     route_id: "r".into(),
                     route_revision: 1,
@@ -5897,7 +5841,6 @@ principals = ["local"]
                 task,
                 turn_id: Some("turn-0".into()),
                 user_message_id: None,
-                authorization_expires_at: None,
                 message: None,
             };
             tx.execute(
@@ -5982,19 +5925,16 @@ principals = ["local"]
     /// Spec section 17, "Scaling": a 100 ms pass where nothing relevant
     /// changed reads no task awaiting its result and no return grant: beside
     /// 4,000 of them (4 KiB prompts) it runs exactly the VM steps it runs
-    /// beside 500. A changed input (here: none recorded yet) checks every
-    /// task again in that pass, and makes every grant due, looked at 256 a
-    /// pass.
+    /// beside 500. A changed input (here: none recorded yet) makes every
+    /// grant due, looked at 256 a pass.
     #[test]
     fn a_pass_where_nothing_changed_does_the_same_work_beside_thousands_of_awaiting_tasks() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
             // The payload pass (once a minute) is not this pass.
             rig.bridge.work.cleanup = Instant::now() + Duration::from_secs(3600);
-            // The delegated clock ahead of the wall clock, as its sibling in
-            // dispatch_tests has it: level with it, a pass looks for delegated
-            // tasks due in between only when `D` reads a millisecond later.
-            let os = delegated_tests::ManualOs::at(host_now().wall_ms + 2 * 3_600_000);
+            // No clock record written within the measured passes.
+            let os = delegated_tests::ManualOs::at(host_now().wall_ms);
             delegated_tests::fresh_manual_clock(&mut rig, &os);
             rig.bridge.work.clock_due = Instant::now() + Duration::from_secs(3600);
             count_store_steps(&rig);
@@ -6010,7 +5950,7 @@ principals = ["local"]
             let (recheck, _) = one_pass(&mut rig);
             assert!(
                 recheck > more[0] + 4000 * 10,
-                "{recheck} steps re-check 4000 tasks"
+                "{recheck} steps make 4000 grants due"
             );
             assert!(drain(&mut rig) >= 4000 / 256 - 1);
             assert_eq!(one_pass(&mut rig).0, more[0]);
@@ -6099,10 +6039,6 @@ principals = ["local"]
                     "INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,session_id,
                     process_gen,record) VALUES(?1,?1,?1,'r',?2,'p','{}')",
                     session,
-                ),
-                (
-                    "INSERT INTO closed_records(kind,id,at_ms) VALUES('work',?1,0)",
-                    "",
                 ),
             ] {
                 let params: &[&dyn rusqlite::ToSql] = if sql.contains("?2") {
@@ -6241,13 +6177,7 @@ principals = ["local"]
     fn queued_with_grant(rig: &LocalRig) -> String {
         use crate::runtime::collab::results::{self, Origin, ReturnGrant};
         let control_gen = rig.bridge.host.control_gen("local");
-        let id = insert_task(
-            rig,
-            "local",
-            control_gen,
-            WorkState::Queued,
-            host_now().wall_ms + 60_000,
-        );
+        let id = insert_task(rig, WorkState::Queued, host_now().wall_ms + 60_000);
         let task = stored_record(rig, &id);
         let store = rig.bridge.work.store.as_ref().unwrap();
         let tx = store.db.unchecked_transaction().unwrap();
@@ -6341,10 +6271,10 @@ principals = ["local"]
     }
 
     /// A task whose record can't be read stops no pass and no hosting: a
-    /// waiting one (not JSON, so `work_waits` has no deadline for it) and
-    /// a queued one (a shape this build doesn't know) are settled once,
-    /// failed with "record unreadable", their return grants ended, and the
-    /// queue goes on: a local task behind them is dispatched.
+    /// waiting one (not JSON, so `work_waits` has no deadline for it) and a
+    /// queued one (an earlier build's, with no admission record) are settled
+    /// once, failed with "record unreadable", their return grants ended, and
+    /// the queue goes on: a local task behind them is dispatched.
     #[test]
     fn a_task_whose_record_cant_be_read_stops_no_pass() {
         local_test(async |root| {
@@ -6358,17 +6288,11 @@ principals = ["local"]
             )
             .unwrap();
             db.execute(
-                "UPDATE work SET record=json_set(record,'$.status.state','nonsense') WHERE id=?1",
+                "UPDATE work SET record=json_remove(record,'$.delegated') WHERE id=?1",
                 [&queued],
             )
             .unwrap();
-            let behind = insert_task(
-                &rig,
-                "local",
-                rig.bridge.host.control_gen("local"),
-                WorkState::Queued,
-                host_now().wall_ms + 60_000,
-            );
+            let behind = insert_task(&rig, WorkState::Queued, host_now().wall_ms + 60_000);
             let state = |r: &LocalRig, id: &str| -> String {
                 r.bridge
                     .work
@@ -6385,140 +6309,6 @@ principals = ["local"]
                 assert_eq!(state(&rig, id), "failed");
                 assert_eq!(grant_state(&rig, id), "ended");
             }
-        });
-    }
-
-    /// The principals a store's unfinished tasks name are kept from the
-    /// bridge's open on (`HostBridge::open`), before any control write: a
-    /// browser principal fenced before the restart keeps its control state
-    /// through another principal's control write, so its task, accepted at
-    /// that generation, isn't failed.
-    #[test]
-    fn principals_named_by_tasks_are_kept_from_the_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let _profile = crate::test_profile::use_dir(dir.path());
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let journal = dir.path().join("runtime/journal");
-            let state = dir.path().join("runtime");
-            let host = HostTarget {
-                account_id: "acct".into(),
-                atem_device_id: "host".into(),
-                host_trust_gen: 1,
-            };
-            let task_id = uuid::Uuid::new_v4().to_string();
-            {
-                let mut bridge = HostBridge::open(&journal, None, Clock::default()).unwrap();
-                // `browser:b` was fenced once; its task came after.
-                let _ = bridge.host.fence_principal("browser:b", 0);
-                assert_eq!(bridge.host.control_gen("browser:b"), 2);
-                let store = Store::open(&state).unwrap();
-                store.bind(&host).unwrap();
-                store
-                    .enqueue(&WorkRecord {
-                        delegated: None,
-                        deadline_passed: false,
-                        cancel_id: None,
-                        list_stop: None,
-                        rollback_of: None,
-                        principal: "browser:b".into(),
-                        attachment_owner: String::new(),
-                        control_gen: 2,
-                        route: Some(AcceptedRoute {
-                            route_id: "r".into(),
-                            route_revision: 1,
-                            profile_id: "p".into(),
-                            profile_revision: 1,
-                        }),
-                        project: "local:project".into(),
-                        digest: hw::digest(b"task"),
-                        task: hw::WorkTask {
-                            task_id: task_id.clone(),
-                            workflow_id: uuid::Uuid::new_v4().to_string(),
-                            target: wire::Target {
-                                account_id: host.account_id.clone(),
-                                atem_device_id: host.atem_device_id.clone(),
-                                host_trust_gen: host.host_trust_gen,
-                                session_id: SessionId::new().to_string(),
-                                process_gen: uuid::Uuid::new_v4().to_string(),
-                            },
-                            expires_at: host_now().wall_ms + 60_000,
-                            prompt: "kept".into(),
-                            context: vec![],
-                            attachments: vec![],
-                        },
-                        status: WorkStatus {
-                            task_id: task_id.clone(),
-                            receipt_id: uuid::Uuid::new_v4().to_string(),
-                            state: WorkState::Queued,
-                            detail: String::new(),
-                            result: None,
-                            resolved: None,
-                        },
-                        turn_id: None,
-                        user_message_id: None,
-                        authorization_expires_at: None,
-                        message: None,
-                    })
-                    .unwrap();
-            }
-            let app = App::new();
-            let mut sessions = BTreeMap::new();
-            let mut cx = Cx {
-                client: &app.astation_client,
-                sessions: &mut sessions,
-            };
-            let mut bridge = HostBridge::open(&journal, None, Clock::default()).unwrap();
-            // Another principal's control write, which forgets the browser
-            // principals nothing names.
-            let effects = bridge.host.fence_principal("service:other", 0);
-            bridge.exec(effects, &mut cx);
-            assert_eq!(bridge.host.control_gen("browser:b"), 2);
-            assert!(bridge.adopt_identity(
-                &Identity {
-                    account_id: host.account_id.clone(),
-                    atem_device_id: host.atem_device_id.clone(),
-                    host_trust_gen: host.host_trust_gen,
-                },
-                &mut cx
-            ));
-            let config = Config::parsed(&format!(
-                r#"{head}
-[[profiles]]
-id = "p"
-revision = 1
-label = "p"
-provider = "claude"
-[[routes]]
-id = "r"
-revision = 1
-profile_id = "p"
-principals = ["browser:b"]
-"#,
-                head = rig_toml_head(dir.path())
-            ));
-            bridge.work.config = config;
-            bridge.work.store = Some(Store::open(&state).unwrap());
-            // Hosting is on with a pinned device list.
-            bridge.list_pinned_in_test = true;
-            // The session journal's recovery, which a tick runs.
-            bridge.recovered = true;
-            for _ in 0..3 {
-                bridge.work.scheduled = Instant::now();
-                bridge.work_pass(&mut cx);
-            }
-            let task = bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .work(&task_id)
-                .unwrap()
-                .unwrap();
-            assert_eq!(task.status.state, WorkState::Blocked, "{:?}", task.status);
         });
     }
 

@@ -231,7 +231,6 @@ fn a_reply_completes_a_message_task_of_unknown_outcome() {
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let (publish, task) = phone_message(&rig, "MESSAGE_REPLY_MOVES", None);
         as_phone(&mut rig, &phone, &publish).unwrap();
-        assert!(stored_record(&rig, &task).delegated.is_some());
         assert!(stored_record(&rig, &task).message.is_some());
         turn_journaled(&mut rig, &task, "MESSAGE_REPLY_MOVES").await;
         hold_host_work(&mut rig);
@@ -522,32 +521,28 @@ fn another_resolution_is_request_id_reused() {
     });
 }
 
-/// Host-work-v1 §11.2: `work_resolve` settles only a delegated sender's
-/// task of unknown outcome. A v1 task of unknown outcome (no admission) is `forbidden` to its sender and to the owner,
-/// and keeps v1: it expires at `expires_at` (the wall clock). A delegated
-/// task that isn't `outcome_unknown` (waiting, awaiting its result) is
-/// `forbidden`, as are a task the host doesn't have and `local`.
+/// Host-work-v1 §11.2: `work_resolve` settles only a task of unknown
+/// outcome: one that isn't (waiting, awaiting its result) is `forbidden`,
+/// as are a task the host doesn't have and `local`'s asking for one that is.
 #[test]
-fn resolve_of_a_v1_task_is_forbidden() {
+fn resolve_of_a_task_not_of_unknown_outcome_is_forbidden() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         rig.bridge.start_view().gates = Gates::default();
-        // The phone's v1 task.
-        let v1 = phone_task(&mut rig, &s.phone, "V1_UNKNOWN", start + HOUR);
-        as_v1(&rig, &v1);
-        make_unknown(&rig, &v1, "submission interrupted");
-        // A delegated one, waiting; another awaiting its result.
-        let waiting = phone_task(&mut rig, &s.phone, "DELEGATED_WAITING", start + HOUR);
-        let awaiting = unknown_outcomes(&rig, &stored_record(&rig, &waiting), PHONE, 1).remove(0);
+        // One waiting, one awaiting its result, one of unknown outcome.
+        let waiting = phone_task(&mut rig, &s.phone, "RESOLVE_WAITING", start + HOUR);
+        let template = stored_record(&rig, &waiting);
+        let awaiting = unknown_outcomes(&rig, &template, PHONE, 1).remove(0);
+        let unknown = unknown_outcomes(&rig, &template, PHONE, 1).remove(0);
         let mut record = stored_record(&rig, &awaiting);
         record.status.state = WorkState::AwaitingResult;
         let store = rig.bridge.work.store.as_ref().unwrap();
         store.save_work(&record).unwrap();
         let never = uuid::Uuid::new_v4().to_string();
-        for task in [&v1, &waiting, &awaiting, &never] {
+        for task in [&waiting, &awaiting, &never] {
             for who in [&s.phone, &s.mac] {
                 for resolution in [failure("no"), done_with("no", 1)] {
                     assert_eq!(
@@ -561,7 +556,7 @@ fn resolve_of_a_v1_task_is_forbidden() {
         }
         // `local`.
         let local = rig.bridge.local_attachment().to_string();
-        let req = resolve_req(&rig, &v1, &failure("no"));
+        let req = resolve_req(&rig, &unknown, &failure("no"));
         assert_eq!(
             rig.bridge.work_request(
                 &local,
@@ -574,25 +569,11 @@ fn resolve_of_a_v1_task_is_forbidden() {
             forbidden()
         );
         assert_eq!(
-            settled(&rig, &v1),
-            (WorkState::OutcomeUnknown, "submission interrupted".into())
+            settled(&rig, &unknown),
+            (WorkState::OutcomeUnknown, details::AGENT_EXITED.into())
         );
         assert_eq!(settled(&rig, &waiting).0, WorkState::Queued);
         assert_eq!(settled(&rig, &awaiting).0, WorkState::AwaitingResult);
-        // The v1 one expires at its deadline, on the wall clock.
-        let mut record = stored_record(&rig, &v1);
-        record.task.expires_at = host_now().wall_ms - 1;
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        store.save_work(&record).unwrap();
-        passes(&mut rig, 1);
-        assert_eq!(
-            settled(&rig, &v1),
-            (
-                WorkState::Expired,
-                crate::runtime::host_work::EXPIRED_UNKNOWN.into()
-            )
-        );
-        assert_eq!(stored_record(&rig, &v1).status.resolved, None);
     });
 }
 

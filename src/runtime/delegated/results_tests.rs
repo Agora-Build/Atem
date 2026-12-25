@@ -1276,10 +1276,10 @@ fn a_delivery_that_ends_undelivered_says_why() {
             ),
             (
                 WorkState::OutcomeUnknown,
-                "receipt no longer available",
+                "outcome could not be established",
                 "unknown",
                 false,
-                "delivery outcome unknown: receipt no longer available",
+                "delivery outcome unknown: outcome could not be established",
             ),
             (
                 WorkState::Completed,

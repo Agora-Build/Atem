@@ -149,8 +149,6 @@
 //! - **The start view** ([`super::gate::Gates`]) gets the feed part as it
 //!   changes ([`FeedSync::take_gates`]), so the start check reads it at
 //!   once (Decision 16).
-#[cfg(test)]
-use super::{DelegatedSender, FeedRef};
 use super::acks::Acked;
 use super::effects::{Followup, act};
 use super::feeds::{FeedStore, ListNotServing, NotOwnStation, Reapplied};
@@ -158,6 +156,8 @@ use super::fetch::{HEADS_PACE_MS, REFUSAL_BACKOFF_MS, STALL_PAUSE_MS};
 #[cfg(test)]
 use super::gate::GateView;
 use super::station::StationLink;
+#[cfg(test)]
+use super::{DelegatedSender, FeedRef};
 use crate::runtime::host_clock::{HostClock, StationTime};
 use crate::runtime::host_work::Store;
 use crate::session_protocol::membership::ListState;

@@ -2858,6 +2858,14 @@ impl Online {
         }
     }
 
+    /// The Station's feed covers `service` from now on: until it does, the
+    /// service's tasks wait, `revocations not yet checked`.
+    pub fn cover(&self, service: &str) {
+        let mut station = self.station.lock().unwrap();
+        let record = station.record_for(service, ControlAction::Cover);
+        station.append(record);
+    }
+
     /// [`Online::start`] on a fake Astation whose relay challenges no host
     /// ([`FakeAstation::start`]), for the r9 rigs: the Station serves the
     /// link Astation authenticated with no route proof (so a host whose

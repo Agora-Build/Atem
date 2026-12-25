@@ -10,7 +10,7 @@
 //!   receipt database healthy: a record's standing is published at its
 //!   commit whatever host-work's pass does (Decision 16). A runtime started
 //!   without a pinned device list loads the feeds once one is pinned; until
-//!   then nothing syncs, services are `busy` and no delegated task starts
+//!   then nothing syncs, services are `busy` and no remote sender's task starts
 //!   (fail closed).
 //! - **Re-verification** (Task 32 review). The pending records are applied
 //!   again once at start after the load, and whenever the device list the
@@ -827,7 +827,7 @@ impl HostBridge {
     ) -> anyhow::Result<()> {
         use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
         use crate::runtime::delegated::start::Event;
-        use crate::session_protocol::host::{Immutable, Provenance, Withdrawal};
+        use crate::session_protocol::host::{Immutable, Withdrawal};
         let store = self.work.store.as_ref().unwrap();
         let Some(mut r) = store.work(task_id)? else {
             return Ok(());
@@ -869,10 +869,7 @@ impl HostBridge {
                         let immutable = Immutable {
                             target: r.task.target.clone(),
                             payload_digest: String::new(),
-                            provenance: Provenance {
-                                task_id: task_id.to_string(),
-                                sender: r.principal.clone(),
-                            },
+                            provenance: self.provenance(&r),
                         };
                         let withdrawal = self.host.withdraw(attempt_id, &immutable);
                         let effects = self.host.take_effects();
@@ -934,7 +931,7 @@ impl HostBridge {
             .join("host-work.sqlite");
         if matches!(self.work.feeds, Feeds::Damaged) {
             return Some(format!(
-                "the stored control state doesn't read; no delegated task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
+                "the stored control state doesn't read; no remote sender's task starts. Restore {} from a backup, or pair this host again (a new identity starts a fresh store), then run `atem runtime restart`; services are refused (busy) until it reads",
                 store.display()
             ));
         }

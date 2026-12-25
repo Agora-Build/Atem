@@ -53,8 +53,8 @@ otherwise (`host feature not available`) before anything is sealed.
 
 ## 3. What the host does
 
-The checks of today's `work_interrupt` come first (`host.delegated`, a
-delegated task, the caller's authority). Then, with `rollback`:
+The checks of today's `work_interrupt` come first (`host.delegated`, the
+caller's authority). Then, with `rollback`:
 
 - **A task that started and is still running:** the Esc, as today. The
   rollback task is queued to the **same session** and runs **next**: right
@@ -170,10 +170,8 @@ before an older build runs on it.
   the task is queued and fails as any task to an ended session does. The
   client may send a rollback task of its own (`work_enqueue`) to another
   session in the same workspace.
-- **Interrupt and delegated tasks.** Phone tasks are delegated, and
-  `work_interrupt` follows the delegated rules (the sender holding
-  `interrupt`, or the owner). For a v1 task, `work_interrupt` is `forbidden`
-  as today, with or without `rollback`.
+- **Who may interrupt.** `work_interrupt`'s rule, whoever sent the task:
+  its sender holding `interrupt`, or the owner.
 - **Offline.** While the host is offline, the same request travels as an
   `interrupt` envelope with the same optional `rollback: {task_id}`
   (offline-tasks.md §1.5, on its own branch).

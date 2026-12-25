@@ -66,14 +66,12 @@ fn work_interrupt_by_the_sender_with_interrupt() {
     });
 }
 
-/// Decision 15, design I.4.5: the owner (a native member holding `control`
-/// at the head: the Mac) interrupts any delegated task's running turn,
-/// here the bot's, whose grant has no `interrupt`. A second owner's request
-/// while the first's write waits for the worker's answer writes nothing
-/// (one write in flight per attempt) and still answers the status. A viewer
-/// (`view` only) is `forbidden`. A v1 task is
-/// `forbidden` to the owner and to its own sender: only a delegated task is
-/// interrupted on the host's authority.
+/// Decision 15, design I.4.5: the owner (a native member holding `control` at
+/// the head: the Mac) interrupts any task's running turn, here the bot's, whose
+/// grant has no `interrupt`. A second owner's request while the first's write
+/// waits for the worker's answer writes nothing (one write in flight per
+/// attempt) and still answers the status. A viewer (`view` only) is
+/// `forbidden`.
 #[test]
 fn work_interrupt_by_the_owner() {
     local_test(async |root| {
@@ -83,11 +81,6 @@ fn work_interrupt_by_the_owner() {
         let s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let task = bot_task(&mut rig, &s, "OWNER_INTERRUPT", start + HOUR);
         turn_journaled(&mut rig, &task, "OWNER_INTERRUPT").await;
-        // The phone's v1 task: no admission.
-        let v1 = phone_task(&mut rig, &s.phone, "OWNER_V1", start + HOUR);
-        as_v1(&rig, &v1);
-        assert_eq!(ask(&mut rig, &s.mac, Q::Interrupt(&v1)), forbidden());
-        assert_eq!(ask(&mut rig, &s.phone, Q::Interrupt(&v1)), forbidden());
         let attempt = stored_record(&rig, &task).status.receipt_id;
         let before = stored_record(&rig, &task).status;
         assert_eq!(ask(&mut rig, &s.viewer, Q::Interrupt(&task)), forbidden());
@@ -658,7 +651,7 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         assert_eq!(r.task.workflow_id, of.task.workflow_id);
         assert!(r.task.context.is_empty() && r.task.attachments.is_empty());
         assert_eq!(r.task.prompt, framing::rollback_line(&task, false));
-        assert!(r.delegated.is_some(), "the phone's, delegated");
+        assert_eq!(r.delegated.principal, PHONE);
         assert_eq!(r.rollback_of.clone().unwrap().task_id, task);
         assert!(r.task.expires_at >= start + hw::MAX_LIFETIME_MS);
         assert!(r.task.expires_at <= host_now().wall_ms + hw::MAX_LIFETIME_MS);
@@ -880,7 +873,7 @@ fn a_services_rollback_task_is_its_own() {
         status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)));
         let r = rollback_record(&rig, &rb).expect("stored");
         assert_eq!((r.principal.as_str(), r.route), (BOT, None));
-        assert!(r.delegated.is_some());
+        assert_eq!(r.delegated.principal, BOT);
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
     });

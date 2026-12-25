@@ -1,18 +1,17 @@
-//! The requests about a task, in the bridge (design
-//! I.4.5, I.4.6, I.5.5, I.5.6; host-work-v1 §11.2 "Authority"; step 4's
-//! Decision 15): who may query, cancel or resolve it and read its
-//! reply (the interaction rule, [`interaction`]), a cancel that withdraws a
-//! live attempt in the session host before the task is cancelled, and
-//! `work_resolve` ([`resolve`]). The requests of this host's own agents and
-//! terminal (`local`) don't come here: the bridge answers them for the
-//! task's own session or the owner's terminal (`collab_reply`,
+//! The requests about a task, in the bridge (design I.4.5, I.4.6, I.5.5, I.5.6;
+//! host-work-v1 §11.2 "Authority"; step 4's Decision 15): who may query, cancel
+//! or resolve it and read its reply (the interaction rule, [`interaction`]), a
+//! cancel that withdraws a live attempt in the session host before the task is
+//! cancelled, and `work_resolve` ([`resolve`]). The requests of this host's own
+//! agents and terminal (`local`) don't come here: the bridge answers them for
+//! the task's own session or the owner's terminal (`collab_reply`,
 //! `collab_cancel`).
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::{Caller, Grounds, Refused, every_caller, interaction};
 use crate::runtime::delegated::resolve::{ResolveRefusal, resolve};
 use crate::runtime::delegated::start::Event;
-use crate::session_protocol::host::{Immutable, Provenance, Withdrawal};
+use crate::session_protocol::host::{Immutable, Withdrawal};
 use crate::session_protocol::wire::ReceiptState;
 
 /// A task cancelled before its prompt was submitted.
@@ -114,14 +113,14 @@ impl HostBridge {
         Ok(())
     }
 
-    /// Who `a` is to the task `r` (design I.4.5, Decision 15): its sender
-    /// with current authority, or the owner.
-    /// A service sender is `Refused::Unchecked` (`busy`) while the control
-    /// state can't be read (ruling T32b); the owner still reads.
-    /// Read on the host's device list while it is open and serving, the
-    /// sender's control standing, and a grant's expiry against the later of
-    /// the wall clock (what resolved the caller's channel authority) and the
-    /// delegated clock's `D`, which never trails it in a real build.
+    /// Who `a` is to the task `r` (design I.4.5, Decision 15): its sender with
+    /// current authority, or the owner. A service sender is
+    /// `Refused::Unchecked` (`busy`) while the control state can't be read
+    /// (ruling T32b); the owner still reads. Read on the host's device list
+    /// while it is open and serving, the sender's control standing, and a
+    /// grant's expiry against the later of the wall clock (what resolved the
+    /// caller's channel authority) and the delegated clock's `D`, which never
+    /// trails it in a real build.
     pub(super) fn delegated_caller(&self, a: &Sender, r: &WorkRecord) -> Result<Caller, Refused> {
         self.delegated_caller_by(a, r, interaction)
     }
@@ -169,13 +168,12 @@ impl HostBridge {
         )
     }
 
-    /// Who `a` is to a message whose agent recipients became the tasks
-    /// `tasks`, for `message_query` and a
-    /// `message_publish` retry: the tasks' caller rule, every one of them
-    /// (the owner, or the sender with current authority over each); why
-    /// not when it may not: a refusal that stands (`forbidden`) before one
-    /// that can't be decided yet (`busy`), whatever the recipients' order
-    /// (`every_caller`, Task 32 re-review N3).
+    /// Who `a` is to a message whose agent recipients became the tasks `tasks`,
+    /// for `message_query` and a `message_publish` retry: the tasks' caller
+    /// rule, every one of them (the owner, or the sender with current authority
+    /// over each); why not when it may not: a refusal that stands (`forbidden`)
+    /// before one that can't be decided yet (`busy`), whatever the recipients'
+    /// order (`every_caller`, Task 32 re-review N3).
     pub(super) fn delegated_message_caller(
         &self,
         a: &Sender,
@@ -248,10 +246,7 @@ impl HostBridge {
                 let immutable = Immutable {
                     target: r.task.target.clone(),
                     payload_digest: String::new(),
-                    provenance: Provenance {
-                        task_id: task_id.clone(),
-                        sender: r.principal.clone(),
-                    },
+                    provenance: self.provenance(&r),
                 };
                 let withdrawal = self.host.withdraw(&id, &immutable);
                 let effects = self.host.take_effects();
@@ -279,18 +274,18 @@ impl HostBridge {
         Ok(r.status)
     }
 
-    /// `work_resolve` (design I.4.5, I.4.6, host-work-v1 §11.2) of `task_id`
-    /// as `resolution`, from `a`. A task its caller may name, the task's
-    /// sender with current authority or the owner (the interaction rule,
+    /// `work_resolve` (design I.4.5, I.4.6, host-work-v1 §11.2) of `task_id` as
+    /// `resolution`, from `a`. A task its caller may name, the task's sender
+    /// with current authority or the owner (the interaction rule,
     /// `delegated_caller`), else `forbidden`: one the host doesn't have,
-    /// `local` (the host's own command is not this op); `busy` while the rule can't be decided yet (a service while
-    /// the control state doesn't read, ruling T32b; a `projects` comparison
-    /// not made yet), as for the task's other requests. Its launch project
-    /// is registered first, as `work_query` registers it (ruling T20c): an
-    /// unresolved task's record closes a day after its deadline, so a start
-    /// doesn't. Then [`resolve`]'s rule, in one `BEGIN IMMEDIATE`
-    /// transaction committed before the answer: the task and its alert's
-    /// end are durable before anything shows them.
+    /// `local` (the host's own command is not this op); `busy` while the rule
+    /// can't be decided yet (a service while the control state doesn't read,
+    /// ruling T32b; a `projects` comparison not made yet), as for the task's
+    /// other requests. Its launch project is registered first, as `work_query`
+    /// registers it (ruling T20c): an unresolved task's record closes a day
+    /// after its deadline, so a start doesn't. Then [`resolve`]'s rule, in one
+    /// `BEGIN IMMEDIATE` transaction committed before the answer: the task and
+    /// its alert's end are durable before anything shows them.
     pub(super) fn work_resolve(
         &mut self,
         a: &Sender,

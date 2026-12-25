@@ -572,13 +572,13 @@ fn no_list_and_a_halted_journal_alone_still_fence_a_delegated_launch() {
     });
 }
 
-/// V1 senders keep hosting §5's rules: the `host_launch` of a service no
-/// feed covers is v1's (no check, no delegated record), so its sender's
-/// absent channel fences it at once and it is handed out to fail at its
-/// guard, `outcome_unknown`; its stored record has v1's fields only, and its
+/// The `host_launch` of a service no feed covers is guarded by its sender's
+/// channel (hosting §5): no check at the spawn boundary, no admission on its
+/// record. Its sender's absent channel fences it at once, and it is handed
+/// out to fail at its guard, `outcome_unknown`; its stored record has its
 /// workspace and sign-in report (designs/agent-auth.md §3).
 #[test]
-fn v1_launches_unchanged() {
+fn an_uncovered_services_launch_is_guarded_by_its_channel() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -593,7 +593,8 @@ fn v1_launches_unchanged() {
         );
         // The rig's profile `p`, which the bot may launch.
         configure(&mut rig, root, &phone_toml(root, 1).replace(PHONE, BOT));
-        let id = uncovered(&mut rig, |rig| phone_launch(rig, &s.bot, 60_000));
+        rig.bridge.start_view().standings.clear();
+        let id = phone_launch(&mut rig, &s.bot, 60_000);
         assert!(rig.bridge.work.pending[&id].delegated.is_none());
         let launches = rig.bridge.take_remote_launches();
         assert_eq!(launches.len(), 1, "fenced: no channel of its sender");
@@ -601,11 +602,7 @@ fn v1_launches_unchanged() {
         assert!(!rig.bridge.work.pending[&id].permit.load(Ordering::SeqCst));
         assert!(!(launches[0].guard)());
         let error = spawn(&mut rig, root, &launches[0]).await.expect("fenced");
-        assert_eq!(
-            error.to_string(),
-            "remote launch authorization changed",
-            "v1's refusal"
-        );
+        assert_eq!(error.to_string(), "remote launch authorization changed");
         assert_eq!(launch_state(&rig, &id), LaunchState::OutcomeUnknown);
         let stored: serde_json::Value = serde_json::from_str(
             &rig.bridge
@@ -692,11 +689,12 @@ fn a_launch_waits_without_a_reading_of_the_delegated_clock() {
 }
 
 /// PR 11 (PR 8's launches under PR 10's ruling T32b): while the control
-/// state doesn't read, a covered service's class can't be decided, so its
-/// `host_launch` is `busy` before anything is stored, as its `work_enqueue`
-/// is: never a v1 launch (fenced by its channel, not checked at the spawn
-/// boundary), never `starting`. Once the state reads again (repaired, then
-/// a restart) the same service's launch is a delegated one.
+/// state doesn't read, whether a feed covers a service can't be decided, so
+/// its `host_launch` is `busy` before anything is stored, as its
+/// `work_enqueue` is: never one of a service no feed covers (fenced by its
+/// channel, not checked at the spawn boundary), never `starting`. Once the
+/// state reads again (repaired, then a restart) the same service's launch is
+/// checked at the spawn boundary.
 #[test]
 fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
     use crate::runtime::delegated::feeds::Feeds;

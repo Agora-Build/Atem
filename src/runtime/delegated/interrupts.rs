@@ -4,7 +4,7 @@
 //! bridge's own entries, so the chat's half of the turn check always runs
 //! (Task 15's rulings T15a, T15c).
 //!
-//! - **The deadline** (I.4.4): a delegated task whose attempt waits to start
+//! - **The deadline** (I.4.4): a task whose attempt waits to start
 //!   or runs (`submitting`, `submitted`) when the delegated clock's `D`
 //!   reaches its deadline gets an intent with reason `deadline` for its
 //!   current attempt, committed in its own `BEGIN IMMEDIATE` transaction
@@ -56,14 +56,14 @@
 //!   again by `carry_out_intents`, and by `work_interrupt` before it
 //!   decides (Task 27 review m3): the stream never grows. The drive
 //!   hook reads a copy of its own (Task 16b review m7).
-//! - **`work_interrupt`** (feature `host.delegated`; design I.4.5;
-//!   host-work-v1 §11.2): the task's sender holding `interrupt`, or the
-//!   owner, interrupts a task's turn while it is the session's current turn, through the same entries and the same record of this
-//!   run's writes (`Runs`), so a turn gets one Esc from it and a pending
-//!   intent together (ruling T27a: one Esc per attempt and turn, from any
-//!   source). A one-shot request: no intent, nothing repeated, and the
-//!   turn it ends reads `turn interrupted`. Not served after a
-//!   receipt-database fault or with the session journal halted (`busy`).
+//! - **`work_interrupt`** (feature `host.delegated`; design I.4.5; host-work-v1
+//!   §11.2): the task's sender holding `interrupt`, or the owner, interrupts a
+//!   task's turn while it is the session's current turn, through the same
+//!   entries and the same record of this run's writes (`Runs`), so a turn gets
+//!   one Esc from it and a pending intent together (ruling T27a: one Esc per
+//!   attempt and turn, from any source). A one-shot request: no intent, nothing
+//!   repeated, and the turn it ends reads `turn interrupted`. Not served after
+//!   a receipt-database fault or with the session journal halted (`busy`).
 //! - **`work_interrupt` with `rollback`** (feature `host.interrupt_rollback`;
 //!   owner decision 2026-12-15, for Astation's agreement; host-work-v1
 //!   §11.2): a task that started gets, besides the Esc of a turn still
@@ -88,7 +88,7 @@ use crate::runtime::delegated::authority::interrupter;
 use crate::runtime::delegated::intents::{
     AttemptNow, Decision, Intent, IntentReason, intents_pass,
 };
-use crate::session_protocol::host::{HostInterrupt, Immutable, Provenance, Withdrawal};
+use crate::session_protocol::host::{HostInterrupt, Immutable, Withdrawal};
 
 /// Design I.4.4: the task `r` waits to start or runs
 /// (`submitting`, `submitted`: an attempt `accepted`, or its turn) at its
@@ -433,15 +433,14 @@ impl HostBridge {
         })
     }
 
-    /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`;
-    /// design I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the
-    /// task's sender holding `interrupt` with current authority or the owner
-    /// ([`interrupter`]): anything else is `forbidden` (a task the host
-    /// doesn't have, `local`), or `busy` while the
-    /// rule can't be decided yet (a service while the control state doesn't
-    /// read, ruling T32b; a `projects` comparison not made yet, its launch
-    /// project registered first, ruling T20c), as for the task's other
-    /// requests.
+    /// `work_interrupt` of `task_id` from `a` (feature `host.delegated`; design
+    /// I.4.5; host-work-v1 §11.2; session-v1 R9.14 item 5). Only the task's
+    /// sender holding `interrupt` with current authority or the owner
+    /// ([`interrupter`]): anything else is `forbidden` (a task the host doesn't
+    /// have, `local`), or `busy` while the rule can't be decided yet (a service
+    /// while the control state doesn't read, ruling T32b; a `projects`
+    /// comparison not made yet, its launch project registered first, ruling
+    /// T20c), as for the task's other requests.
     ///
     /// When the task's current attempt (`receipt_id`) runs the session's
     /// current turn (`attempt_state`'s `Running`: executing, rebound, and
@@ -554,22 +553,20 @@ impl HostBridge {
         Ok(ResultBody::Work { work: answer })
     }
 
-    /// `work_interrupt`'s checks of `a`'s request about the task
-    /// `r` (its launch project already kept, `keep_task_project`), with
-    /// `rollback` asked of `host` (the request's), each as
-    /// [`HostBridge::work_interrupt`] makes them, before anything is
-    /// written: the rule (`interrupter`'s code, `busy` while it can't be
-    /// decided yet, ruling T32b), a rollback of a
-    /// rollback task, the same request again (a plain interrupt then), one
-    /// rollback task per task,
-    /// the attempt now, a task that never started (answered `not running`,
-    /// nothing done: [`Interrupt::NotRunning`]), and the rollback task
-    /// checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
-    /// with room for it. Shared by a channel's `work_interrupt` and a
-    /// native's `interrupt` from its native mailbox (designs/offline-tasks.md
-    /// §3.5), which differ only in their order: a channel's Esc goes first
-    /// and its rollback task is stored after; a mailbox's rollback task is
-    /// stored with the row's removal, and its Esc goes after that commits.
+    /// `work_interrupt`'s checks of `a`'s request about the task `r` (its
+    /// launch project already kept, `keep_task_project`), with `rollback` asked
+    /// of `host` (the request's), each as [`HostBridge::work_interrupt`] makes
+    /// them, before anything is written: the rule (`interrupter`'s code, `busy`
+    /// while it can't be decided yet, ruling T32b), a rollback of a rollback
+    /// task, the same request again (a plain interrupt then), one rollback task
+    /// per task, the attempt now, a task that never started (answered `not
+    /// running`, nothing done: [`Interrupt::NotRunning`]), and the rollback
+    /// task checked as a `work_enqueue` of `a` ([`HostBridge::rollback_task`])
+    /// with room for it. Shared by a channel's `work_interrupt` and a native's
+    /// `interrupt` from its native mailbox (designs/offline-tasks.md §3.5),
+    /// which differ only in their order: a channel's Esc goes first and its
+    /// rollback task is stored after; a mailbox's rollback task is stored with
+    /// the row's removal, and its Esc goes after that commits.
     pub(super) fn interrupt_plan(
         &mut self,
         a: &Sender,
@@ -927,10 +924,7 @@ impl HostBridge {
                 let immutable = Immutable {
                     target: r.task.target.clone(),
                     payload_digest: String::new(),
-                    provenance: Provenance {
-                        task_id: task.to_string(),
-                        sender: r.principal.clone(),
-                    },
+                    provenance: self.provenance(&r),
                 };
                 let withdrawal = self.host.withdraw(attempt, &immutable);
                 let effects = self.host.take_effects();

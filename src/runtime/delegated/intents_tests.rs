@@ -1,6 +1,6 @@
 // Interrupt intents and the deadline interrupt in the bridge (design I.4.4,
 // I.5.7, I.6.2 step 3; session-v1 R9.14 item 5; host-work-v1 §11.6): the
-// rig's host with a pinned device list, the phone's delegated tasks on the
+// rig's host with a pinned device list, the phone's tasks on the
 // fake agent, the delegated clock on a manual OS (deadlines move only with
 // it, never with real time). Included beside the dispatch's, the
 // lifecycle's and the recovery's tests, whose helpers and imports it

@@ -1279,32 +1279,31 @@ marks a task turn:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a
-  message's agent recipient's `recipient_id`, a delegated or host
-  sender's task id, a local collaboration task's). A result delivery (a
-  reply delivered as data to the session that sent its task, local or
-  another host's) is no task turn and carries none (the coordinator's
-  ruling on the task-6 review; outside what was agreed with Astation).
-  `prompt`: the sender's own text as the host stores it, without Atem's
-  framing (the message's text keeps that, with the task's context, mark
-  and screenshots), redacted as chat-v1 text is; absent when blank or no
-  longer kept (a day after the task settled past its deadline, its
-  payloads dropped). snake_case, as r8's additions are.
+- `task_id`: the task's id (a `work_enqueue` task's `task_id`, a message's
+  agent recipient's `recipient_id`, a host sender's task id, a local
+  collaboration task's). A result delivery (a reply delivered as data to the
+  session that sent its task, local or another host's) is no task turn and
+  carries none (the coordinator's ruling on the task-6 review; outside what
+  was agreed with Astation). `prompt`: the sender's own text as the host
+  stores it, without Atem's framing (the message's text keeps that, with the
+  task's context, mark and screenshots), redacted as chat-v1 text is; absent
+  when blank or no longer kept (a day after the task settled past its
+  deadline, its payloads dropped). snake_case, as r8's additions are.
 - Every attachment that may open the chat gets it, view-only ones too:
   the sender's text is in the message they see, and the stored prompt
   carries no framing tag (a tag is drawn after the text is fixed; a tag
   masked for them is masked in `task` too).
-- How the host finds the message: the prompt's receipt (a v1 task's,
-  fixed at its enqueue; a delegated task's current attempt) names the
-  user message the chat pairs with it, a late one too (the chat's
-  acceptance timed out, the receipt `outcome_unknown`, and the agent's
-  record of the prompt arrived after: the chat still pairs it with the
-  prompt); the host then stores the task's `user_message_id`. A history the host replaced from its worker's (an
-  adopted worker after a broker restart, a reload, §C), which never
-  carries marks, is marked again from what it stored, for the session's
-  process. A task turn whose user message the host never saw (a task
-  accepted before this feature, one evicted before it was stored) carries
-  none; an evicted message takes its mark with it.
+- How the host finds the message: the prompt's receipt (the task's current
+  attempt) names the user message the chat pairs with it, a late one too
+  (the chat's acceptance timed out, the receipt `outcome_unknown`, and the
+  agent's record of the prompt arrived after: the chat still pairs it with
+  the prompt); the host then stores the task's `user_message_id`. A history
+  the host replaced from its worker's (an adopted worker after a broker
+  restart, a reload, §C), which never carries marks, is marked again from
+  what it stored, for the session's process. A task turn whose user message
+  the host never saw (a task accepted before this feature, one evicted
+  before it was stored) carries none; an evicted message takes its mark with
+  it.
 - **Bounds**: `content_bytes` counts the mark (its strings plus 64 bytes),
   and the 1 MiB serialized bound holds: a user message is ≤ 128 KiB of
   content, its mark's prompt ≤ 32 KiB.
@@ -2814,7 +2813,7 @@ the host:
   no `host_features`;
 - sends no push hint (R9.9), begins no custody rotation, applies no
   control record, and sends and admits no message or task (host-work-v1
-  §11.6: a queued delegated task waits, `device list update pending`);
+  §11.6: a remote sender's queued task waits, `device list update pending`);
 - lets a turn that runs when the hold begins run on, and leaves local
   use as it is.
 
@@ -4617,26 +4616,22 @@ it has neither `state` nor `session_id`, `process_gen` or `approval_id`:
   "sender":…, "session_id":…, "task_id":…})`:
   - the task, a UUID v4;
   - its session id;
-  - its sender: a delegated sender, `member:<id>`, `service:<id>` or
-    `host:<id>`, as host-work-v1 §11.3's alert names it;
+  - its sender, as host-work-v1 §11.3's alert names it: `member:<id>`,
+    `service:<id>`, `browser:<grant_id>` or `host:<id>`;
   - why the outcome is unknown: 1-256 bytes, not blank (something besides
     White_Space; amended for step 4, **agreed with Astation
     (2026-11-13, #120 comment 6848326392)**), no control or Cf
     character.
 
-  Only a delegated sender's task raises an alert. A task of `local`, a
-  browser grant or a service no feed covers keeps v1 (its unknown outcome
-  expires) and gets no hint. A recipient refuses facts naming `local` or a
-  browser grant, at open (`malformed`): the relay can't see them. A
-  `service:` sender passes, since only the host knows whether a feed covers
-  it. The body names the alert, never the task: nothing the owner reads is
-  in the clear. No new label: it is the push hint's own, and the seal's.
-  **Atem's choices, agreed with Astation (2026-11-11, #120 comment
-  6810116314):** the sealed facts (the
-  design's "the host, session, task and sender, and why": the host is the
-  body's `host_id`), their bounds, the `kind` discriminator, and an
-  `alert_id` (the host's own UUID v4, the `alert_id` of `alert_list`) as
-  the identity.
+  Any task may raise an alert; the host's own is from `host:<its own
+  host_id>`. A recipient refuses facts naming `local`, at open
+  (`malformed`): the relay can't see them. The body names the alert, never
+  the task: nothing the owner reads is in the clear. No new label: it is the
+  push hint's own, and the seal's. **Atem's choices, agreed with Astation
+  (2026-11-11, #120 comment 6810116314):** the sealed facts (the design's
+  "the host, session, task and sender, and why": the host is the body's
+  `host_id`), their bounds, the `kind` discriminator, and an `alert_id` (the
+  host's own UUID v4, the `alert_id` of `alert_list`) as the identity.
 - Identity: `(account_id, genesis_hash, host_id, host_trust_gen, alert_id)`
   plus `recipient.device_id`; every match and deduplication uses all of it. A
   `push_ack` entry is `{"kind":"outcome_unknown", "account_id", "genesis_hash",
@@ -4779,7 +4774,7 @@ and apps take, #120 7899896242; built in the shared core,
 `atem_client::push`, and on the host, listed wherever `host.delegated` is
 in every build, offline-tasks.md §8 row 9; exported by the bindings through
 `verify_push_hint`, `PushHint::task()` and `HintContent::TaskStatus`). A
-delegated native task's sender device learns, while it is offline, that
+native task's sender device learns, while it is offline, that
 its task was taken or settled. A fourth body of the same `type` and label,
 told apart by `kind`, with neither `state` nor an approval's, an alert's or
 an unlock's ids:
@@ -5540,54 +5535,54 @@ sets versus sequences (R9.2). Still open:
 
 ### R9.14 Delegated host work (items 1-7 and item 8's `host_enc_key_get` and `host_enc_key_new`; a release opt-in, default off)
 
-The delegated host-work design (agreed revision 6b, I.7) revises session-v1 so that Atem runs a delegated
-sender's task itself, under a host-local principal, while the sender is
-offline. Host-work's side (the task lifecycle, its states and details, the
-clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6. **In this
-version it is a release opt-in, default off:** a host lists
-`host.delegated` and `host.senders` when its private `runtime.toml`
-says `[host_senders] enabled = true` (read at the runtime's start;
-host-work-v1 §11 names the three modes a start decides), and `host.alerts`
-only in a debug build with the hook below. Items 1 to 7 are built (step 4
-of the design's order of work, complete on 2026-11-14 with the lifecycle
-of host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in
-debug builds also by one started with the hook
-`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`,
-which a debug build's runtime reads once, from its own environment, when
-it starts (no client passes `ATEM_TEST_*` to a runtime it starts). Only
-such a runtime lists `host.delegated` and, with it, `host.task_hints`
-(and, with the hook, `host.alerts`) in its `welcome`. Release builds compile the hook out; a runtime that isn't opted
-in has no `host-work` principal and admits nothing delegated (one in
-§11's controls-only mode keeps only the control feeds' enforcement for
-services and lets delegated tasks admitted earlier finish or expire).
-Item 8 is refused by a host that doesn't list `host.senders` (below),
-its two key ops by one that lists neither it nor `host.native_mail`.
-`host.senders` comes with the opt-in (or the same hook, only with
-`host.delegated`): such a host lists it with hosting on and answers
-`host_enc_key_get` and `host_enc_key_new`. `host.native_mail` comes with `host.delegated` in the on mode,
-`[delegated]` alone included (designs/offline-tasks.md §3.1; the debug
-hook's `-host.native_mail` turns it off): such a host lists it with
-hosting on and answers `host_enc_key_get` and `host_enc_key_new`. The shared core has the
-wire: the principal's name, the receipt fields and their reader, and the op
-and its answer. Each choice that fills in the design is marked. Astation
-agreed R9.14 (2026-11-11, #120
-comment 6810116314), except the two questions still marked open (item 1's
-UI question, item 8's request for a new key) and what step 4 added since,
-each marked where it is: item 1's leases (no prompt that doesn't acquire,
-none after a restart) and item 3's fail-closed rules (Atem's choices, for
-Astation to confirm); item 1's lease kept while a request is open, item
-4's refusal-list rules (with §I.2's), item 5's delivery after a restart
-and item 6's reconciliation of `executing` prompts (changed agreed
-meaning, needs Astation's agreement). Astation then agreed items 1 to 7
-with those step-4 amendments, and answered item 1's UI question (a generic
-controller label until receipt provenance names the task; no holder
-field), on 2026-11-13 (#120 comment 6848326392): each is marked agreed
-below. Item 8's request stays open.
+The delegated host-work design (agreed revision 6b, I.7) revises session-v1
+so that Atem runs every task itself, under a host-local principal, while its
+sender is offline. Host-work's side (the task lifecycle, its states and
+details, the clocks) is [atem-host-work-v1.md](atem-host-work-v1.md) §11.6.
+**In this version it is a release opt-in, default off:** a host lists
+`host.delegated` and `host.senders` when its private `runtime.toml` says
+`[host_senders] enabled = true` (read at the runtime's start; host-work-v1
+§11 names the three modes a start decides), and `host.alerts` only in a
+debug build with the hook below. Items 1 to 7 are built (step 4 of the
+design's order of work, complete on 2026-11-14 with the lifecycle of
+host-work-v1 §11.6 that uses them) and run by an opted-in runtime; in debug
+builds also by one started with the hook
+`ATEM_TEST_HOST_FEATURES=host.delegated[,host.alerts]`, which a debug
+build's runtime reads once, from its own environment, when it starts (no
+client passes `ATEM_TEST_*` to a runtime it starts). Only such a runtime
+lists `host.delegated` and, with it, `host.task_hints` (and, with the hook,
+`host.alerts`) in its `welcome`. Release builds compile the hook out; a
+runtime that isn't opted in has no `host-work` principal and admits nothing
+delegated (one in §11's controls-only mode keeps only the control feeds'
+enforcement for services and lets delegated tasks admitted earlier finish or
+expire). Item 8 is refused by a host that doesn't list `host.senders`
+(below), its two key ops by one that lists neither it nor
+`host.native_mail`. `host.senders` comes with the opt-in (or the same hook,
+only with `host.delegated`): such a host lists it with hosting on and
+answers `host_enc_key_get` and `host_enc_key_new`. `host.native_mail` comes
+with `host.delegated` in the on mode, `[delegated]` alone included
+(designs/offline-tasks.md §3.1; the debug hook's `-host.native_mail` turns
+it off): such a host lists it with hosting on and answers `host_enc_key_get`
+and `host_enc_key_new`. The shared core has the wire: the principal's name,
+the receipt fields and their reader, and the op and its answer. Each choice
+that fills in the design is marked. Astation agreed R9.14 (2026-11-11, #120
+comment 6810116314), except the two questions still marked open (item 1's UI
+question, item 8's request for a new key) and what step 4 added since, each
+marked where it is: item 1's leases (no prompt that doesn't acquire, none
+after a restart) and item 3's fail-closed rules (Atem's choices, for
+Astation to confirm); item 1's lease kept while a request is open, item 4's
+refusal-list rules (with §I.2's), item 5's delivery after a restart and item
+6's reconciliation of `executing` prompts (changed agreed meaning, needs
+Astation's agreement). Astation then agreed items 1 to 7 with those step-4
+amendments, and answered item 1's UI question (a generic controller label
+until receipt provenance names the task; no holder field), on 2026-11-13
+(#120 comment 6848326392): each is marked agreed below. Item 8's request
+stays open.
 
 **Offline phone tasks** (designs/offline-tasks.md; built, its §8 rows 1
 to 9; host-work-v1 §11.5, "Native envelopes" to "The task hint"). A
 native member's task put into the host's native mailbox while the host
-was offline is a delegated task like a channel-sent one
+was offline is a task like a channel-sent one
 (`Admission::for_native`, with its mailbox provenance): items 1 to 7 run it
 the same way, under the same `host-work` principal, and its stops by mail
 take their channel ops' paths (`work_cancel`, `work_interrupt` with or
@@ -5612,7 +5607,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
    - **It never loses `control`.** Its §H `control_gen` stays 1, and no
      fence reaches it: not a device-list commit, freeze or fault (R9.3,
      R9.4), and not §H's revocation. A frozen, faulted or held device list
-     or a halted journal stops delegated tasks through the start check
+     or a halted journal stops its tasks through the start check
      (item 3) instead. The exemption from fences doesn't exempt it from
      that check.
    - **Leases.** Each prompt it submits acquires the lease with the prompt
@@ -5641,7 +5636,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
      not only for one turn, and releases it at the first pass after the
      last one settled.
    - **Approvals.** The runtime answers no approval through this
-     attachment. A delegated turn's approval cards go, as today, to the
+     attachment. A task's turn's approval cards go, as today, to the
      attachments with `control` (§G; design I.4.2).
 
 2. **Provenance on receipts.** A `receipt`, and each receipt in
@@ -5650,17 +5645,17 @@ task's `task_status` push hint to its sender (R9.9) comes with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the delegated task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
-   | `sender` | the principal that enqueued the task: `member:<device_id>`, `service:<device_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]` |
+   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
+   | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the
-     host-work principal submits. They are omitted otherwise, never
-     `null`. `sender` is never `local`, a `browser:` principal or
-     `host-work` itself: none of them is a delegated sender (design I.1.3).
-     A reader refuses a receipt that breaks these rules, as it refuses any
-     malformed receipt. These rules are **Atem's choice, agreed with Astation (2026-11-11, #120
-     comment 6810116314)**: the design says only that the receipt gains `task_id` and
-     `sender`, "present only on the host-work principal's receipts".
+     host-work principal submits. They are omitted otherwise, never `null`.
+     `sender` is never `local` or `host-work` itself. A reader refuses a
+     receipt that breaks these rules, as it refuses any malformed receipt.
+     These rules are **Atem's choice, agreed with Astation (2026-11-11, #120
+     comment 6810116314)**: the design says only that the receipt gains
+     `task_id` and `sender`, "present only on the host-work principal's
+     receipts".
    - **Admission metadata, like §H's principal.** They are recorded with
      `accepted`, never change after it, and are in neither the payload
      digest nor the immutable request (§6).

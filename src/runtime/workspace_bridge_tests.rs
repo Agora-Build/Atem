@@ -45,18 +45,7 @@ fn ws_configure(rig: &mut LocalRig, routes: &str) {
     let path = rig.root.join("runtime.toml");
     std::fs::write(&path, text).unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let config = Config::loaded(&rig.root);
-    // The start view gets it at once too, as `work_config` gives it: a
-    // launch's check may run before the next scheduling pass.
-    rig.bridge.start_view().config = config.clone();
-    rig.bridge.work.config = config;
-    // The control state read, no feed covering a service: its work is v1.
-    rig.bridge.work.controls = Some(Box::new(crate::runtime::delegated::NoFeeds));
-    // And the host's own Station's gate open: a native's launch spawns.
-    rig.bridge
-        .start_view()
-        .gates
-        .open_own_station("https://station-dev.agora.build");
+    rig.launches_spawn(Config::loaded(&rig.root));
 }
 
 /// `a`'s `host_launch` of profile `p` in `workspace`: its request id and
@@ -568,59 +557,6 @@ fn ws_routes_reach_sessions_by_workspace() {
         ] {
             assert_eq!((matches(sid, r), matches(sid, rp)), (by_r, by_rp), "{sid}");
         }
-        // A task's project is its session's workspace's, fixed at launch:
-        // a record of another project than its session's is no task the
-        // route takes (`work_permitted`, which `work_enqueue` and every
-        // later check run).
-        let host = rig.bridge.work_host();
-        let mut record = WorkRecord {
-            principal: "local".into(),
-            attachment_owner: Sender::Local.owner(),
-            control_gen: rig.bridge.host.control_gen("local"),
-            route: Some(AcceptedRoute {
-                route_id: "r".into(),
-                route_revision: 1,
-                profile_id: "p".into(),
-                profile_revision: 1,
-            }),
-            project: "local:proj-a".into(),
-            digest: hw::digest(b"ws"),
-            task: hw::WorkTask {
-                task_id: uuid::Uuid::new_v4().to_string(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                target: wire::Target {
-                    account_id: host.account_id,
-                    atem_device_id: host.atem_device_id,
-                    host_trust_gen: host.host_trust_gen,
-                    session_id: a.to_string(),
-                    process_gen: rig.sessions[&a].process_gen.clone(),
-                },
-                expires_at: host_now().wall_ms + 60_000,
-                prompt: "ws".into(),
-                context: vec![],
-                attachments: vec![],
-            },
-            status: WorkStatus {
-                task_id: String::new(),
-                receipt_id: String::new(),
-                state: WorkState::Queued,
-                detail: String::new(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
-            authorization_expires_at: None,
-            message: None,
-            delegated: None,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-        };
-        assert!(rig.bridge.work_permitted(&record, &Sender::Local));
-        record.project = "local:proj-ab".into();
-        assert!(!rig.bridge.work_permitted(&record, &Sender::Local));
         // A root no longer configured: none of its sessions is reached.
         rig.bridge.work.config.folders = vec![
             outside_dir
@@ -884,27 +820,7 @@ fn ws_service_log(ops: &[&str], scoped: bool) -> TestLog {
 
 /// `log`, pinned by the rig's host.
 fn ws_pin(rig: &mut LocalRig, log: &TestLog) {
-    use crate::session_protocol::membership::{HostPin, MembershipHost};
-    let pairing = crate::profile::Sources::in_dir(&rig.root.join("profile"))
-        .paths
-        .pairing;
-    MembershipHost::pin(
-        &pairing,
-        &rig.bridge.dir,
-        &HostPin {
-            host_id: "host".into(),
-            host_trust_gen: 1,
-        },
-        &log.log,
-        &secret("workspaces host"),
-    )
-    .unwrap();
-    rig.bridge.pairing = Some(pairing);
-    rig.bridge.reopen_list_if_changed(&mut Cx {
-        client: &rig.app.astation_client,
-        sessions: &mut rig.sessions,
-    });
-    rig.bridge.pairing = None;
+    rig.pin(&rig.root.join("profile"), log, "workspaces host");
 }
 
 /// `svc-proj`'s authority on `log`.
@@ -1361,7 +1277,6 @@ fn ws_a_scoped_services_messages_reach_no_session() {
 /// is that session's.
 #[test]
 fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
-    use crate::runtime::delegated::{Admission, DelegatedSender};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(
@@ -1396,7 +1311,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
         let hw::Request::Enqueue { task, .. } = &enqueue else {
             unreachable!()
         };
-        let mut record = rig
+        let record = rig
             .bridge
             .work
             .store
@@ -1419,8 +1334,7 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
                 .any(|c| c.route_id == "r" && c.session_id == sid.as_str()),
             "local collaboration reaches it"
         );
-        // The delegated start check: a task of project `""` is the
-        // session's.
+        // The dispatch's check: a task of project `""` is the session's.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
             rig.bridge.delegated_session_blocker(
                 record,
@@ -1431,20 +1345,6 @@ fn ws_a_session_with_no_project_is_routed_for_unscoped_callers_only() {
             )
         };
         let unavailable = Some("target session unavailable");
-        assert_ne!(blocker(&mut rig, &record), unavailable);
-        record.delegated = Some(Admission {
-            principal: "member:dev-phone".into(),
-            principal_key: String::new(),
-            sender: DelegatedSender::Native {
-                device_id: "dev-phone".into(),
-            },
-            feed: None,
-            ops_at_admission: vec![],
-            scope_at_admission: serde_json::Value::Null,
-            grant_expires_at: None,
-            device_list_seq: 1,
-            mailbox: None,
-        });
         assert_ne!(blocker(&mut rig, &record), unavailable);
     });
 }
@@ -1571,25 +1471,6 @@ fn ws_close(rig: &mut LocalRig, attachment: &str) {
         .work
         .channels
         .retain(|(att, _)| att != attachment);
-}
-
-/// Another native member holding `control`, `dev-tablet`.
-fn ws_tablet() -> Authority {
-    let mut log = TestLog::genesis("acct", &secret("workspaces astation"));
-    log.add_host("host", 1, &secret("workspaces host"));
-    log.add_native("dev-tablet", &["control", "view"]);
-    Authority::resolve(
-        &log.log,
-        &Principal::Native {
-            device_id: "dev-tablet".into(),
-        },
-        None,
-        "host",
-        1,
-        &now(),
-        &|_| false,
-    )
-    .unwrap()
 }
 
 /// Passes until launch `id` no longer waits for its workspace (handed to
@@ -2218,8 +2099,8 @@ fn ws_a_launch_whose_workspace_never_got_ready_recovers_failed() {
                 .unwrap()
                 .handed
         );
-        let phone = ws_phone();
-        let (waited, _) = ws_create(&mut rig, Some(&phone), named("waited"));
+        let bot = rig_service("svc-rig");
+        let (waited, _) = ws_create(&mut rig, Some(&bot), named("waited"));
         rig.until(|r| {
             r.bridge
                 .work
@@ -2335,30 +2216,30 @@ fn ws_a_create_follows_its_sender_to_another_channel() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
-        let (phone, tablet) = (ws_phone(), ws_tablet());
+        let (bot, other) = (rig_service("svc-rig"), rig_service("svc-rig-2"));
         let named = |name: &str| CreateSpec {
             name: Some(name.into()),
             ..CreateSpec::default()
         };
         // Its channel closed during the preparation, another one open.
-        ws_channel(&mut rig, "att-ws", &phone);
-        let (moved, answer) = ws_create(&mut rig, Some(&phone), named("moved"));
+        ws_channel(&mut rig, "att-ws", &bot);
+        let (moved, answer) = ws_create(&mut rig, Some(&bot), named("moved"));
         assert!(answer.is_ok(), "{answer:?}");
         ws_close(&mut rig, "att-ws");
-        ws_channel(&mut rig, "att-phone-2", &phone);
+        ws_channel(&mut rig, "att-bot-2", &bot);
         ws_created(&mut rig, &moved).await;
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].workspace.dir, root.join("moved"));
         let pending = &rig.bridge.work.pending[&moved];
-        assert_eq!(pending.attachment, "att-phone-2");
+        assert_eq!(pending.attachment, "att-bot-2");
         assert!(pending.permit.load(Ordering::SeqCst), "not fenced");
 
-        // No channel of its principal at its hand-off: it waits, the
-        // tablet's channel never taking it.
-        ws_close(&mut rig, "att-phone-2");
-        ws_channel(&mut rig, "att-tablet", &tablet);
-        let (waits, answer) = ws_create(&mut rig, Some(&phone), named("waits"));
+        // No channel of its principal at its hand-off: it waits, the other
+        // service's channel never taking it.
+        ws_close(&mut rig, "att-bot-2");
+        ws_channel(&mut rig, "att-other", &other);
+        let (waits, answer) = ws_create(&mut rig, Some(&bot), named("waits"));
         assert!(answer.is_ok(), "{answer:?}");
         rig.until(|r| {
             r.bridge
@@ -2379,12 +2260,12 @@ fn ws_a_create_follows_its_sender_to_another_channel() {
             LaunchState::Starting
         );
         // Its principal connects again: it goes, over that channel.
-        ws_channel(&mut rig, "att-phone-3", &phone);
+        ws_channel(&mut rig, "att-bot-3", &bot);
         ws_created(&mut rig, &waits).await;
         let handed = rig.bridge.take_remote_launches();
         assert_eq!(handed.len(), 1);
         assert_eq!(handed[0].workspace.dir, root.join("waits"));
-        assert_eq!(rig.bridge.work.pending[&waits].attachment, "att-phone-3");
+        assert_eq!(rig.bridge.work.pending[&waits].attachment, "att-bot-3");
     });
 }
 
@@ -2397,21 +2278,16 @@ fn ws_a_create_whose_sender_never_came_back_fails_at_its_expiry() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
-        let (phone, tablet) = (ws_phone(), ws_tablet());
-        ws_channel(&mut rig, "att-tablet", &tablet);
+        let (bot, other) = (rig_service("svc-rig"), rig_service("svc-rig-2"));
+        ws_channel(&mut rig, "att-other", &other);
         let spec = WorkspaceSpec::Create {
             create: CreateSpec {
                 name: Some("late".into()),
                 ..CreateSpec::default()
             },
         };
-        let (late, answer) = ws_launch_until(
-            &mut rig,
-            Some(&phone),
-            "p",
-            spec,
-            host_now().wall_ms + 3_000,
-        );
+        let (late, answer) =
+            ws_launch_until(&mut rig, Some(&bot), "p", spec, host_now().wall_ms + 3_000);
         assert!(answer.is_ok(), "{answer:?}");
         rig.until(|r| {
             r.bridge
@@ -2443,19 +2319,19 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         ws_configure(&mut rig, "");
-        let phone = ws_phone();
-        ws_channel(&mut rig, "att-ws", &phone);
+        let bot = rig_service("svc-rig");
+        ws_channel(&mut rig, "att-ws", &bot);
         let named = CreateSpec {
             name: Some("fenced".into()),
             ..CreateSpec::default()
         };
-        let (id, answer) = ws_create(&mut rig, Some(&phone), named);
+        let (id, answer) = ws_create(&mut rig, Some(&bot), named);
         assert!(answer.is_ok(), "{answer:?}");
         // Fenced during the preparation (its channel closed with it), then
         // back on a new channel.
         ws_close(&mut rig, "att-ws");
-        let accepted = rig.bridge.host.control_gen("member:dev-phone");
-        let effects = rig.bridge.host.fence_principal("member:dev-phone", 0);
+        let accepted = rig.bridge.host.control_gen("service:svc-rig");
+        let effects = rig.bridge.host.fence_principal("service:svc-rig", 0);
         rig.bridge.exec(
             effects,
             &mut Cx {
@@ -2463,8 +2339,8 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
                 sessions: &mut rig.sessions,
             },
         );
-        assert!(rig.bridge.host.control_gen("member:dev-phone") > accepted);
-        ws_channel(&mut rig, "att-phone-2", &phone);
+        assert!(rig.bridge.host.control_gen("service:svc-rig") > accepted);
+        ws_channel(&mut rig, "att-bot-2", &bot);
         ws_created(&mut rig, &id).await;
         let status = ws_record(&rig, &id).unwrap().status;
         assert_eq!(status.state, LaunchState::Failed);

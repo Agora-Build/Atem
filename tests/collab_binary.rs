@@ -1837,8 +1837,8 @@ fn a_task_whose_senders_route_changed_completes_and_keeps_its_reply() {
 }
 
 /// The task's route changes (a new revision) while its turn runs: only the
-/// return grant ends. The turn finishes, the reply is stored and never
-/// delivered, and the task then fails ("route changed").
+/// return grant ends. The turn finishes and completes the task with its
+/// reply, which is never delivered.
 #[test]
 fn a_route_change_mid_turn_ends_only_the_return_grant() {
     let mut rig = Rig::new();
@@ -1866,12 +1866,9 @@ fn a_route_change_mid_turn_ends_only_the_return_grant() {
         &["message", "reply", "--task", &task, "an answer for nobody"],
     );
     assert_eq!(reply["code"], 0, "{reply}");
-    private(&b.join("complete"), "");
-    within("the task failed", || {
-        rig.status(&id)["tasks"][0]["state"] == "failed"
-    });
+    end_turn(&rig, &id, &b);
     let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["detail"], "route changed", "{status}");
+    assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
     assert_eq!(status["result"]["state"], "submitted", "{status}");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
@@ -1951,10 +1948,11 @@ fn a_task_awaiting_its_replys_context_expires_at_its_deadline() {
 }
 
 /// A restart in the task's turn leaves its outcome unknown, and with no
-/// reply it holds its session's queue only until its deadline: then it
-/// expires (nothing is resubmitted) and the session takes the next task.
+/// reply it holds its session's queue only until its deadline: the session
+/// then takes the next task, and nothing is resubmitted. The task stays of
+/// unknown outcome until somebody resolves it.
 #[test]
-fn a_task_whose_outcome_is_unknown_expires_and_frees_its_session() {
+fn a_task_whose_outcome_is_unknown_frees_its_session_at_its_deadline() {
     let mut rig = Rig::new();
     let (_, a) = rig.launch("a", "sender");
     let (session, b) = rig.launch("b", "recipient");
@@ -1973,18 +1971,15 @@ fn a_task_whose_outcome_is_unknown_expires_and_frees_its_session() {
     });
     // Its deadline is up to 12 s after the send.
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while rig.status(&id)["tasks"][0]["state"] != "expired" {
+    while rig.status(&id)["tasks"][0]["detail"] != "deadline passed; outcome unknown" {
         assert!(
             std::time::Instant::now() < deadline,
-            "timed out waiting for the task to expire"
+            "timed out waiting for the task's deadline"
         );
         std::thread::sleep(Duration::from_millis(100));
     }
     let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(
-        status["detail"], "expired with its outcome unknown",
-        "{status}"
-    );
+    assert_eq!(status["state"], "outcome_unknown", "{status}");
     within("the next task", || {
         std::fs::read_to_string(b.join("input"))
             .unwrap_or_default()

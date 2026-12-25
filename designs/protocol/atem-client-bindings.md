@@ -755,22 +755,21 @@ A phone receiving a hint (APNs/FCM payload):
 2. `book.offer(hint)` on its `PushHintBook` (`accepted` → show,
    `idempotent` → already shown, `ignored_after_resolved`, or refused
    `duplicate`/`bad_sealed`); a resolved hint replaces the notification;
-3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an
-   approval hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
-   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a
-   `task_status` hint's `TaskStatus{task_id, state, detail}` (HPKE open by the
-   provider; refused for another device or `enc_key` before anything is
-   opened). Facts that aren't a delegated sender's UUID v4 task are refused
-   `malformed` at open (`r9-vectors-push-hint`'s
-   `outcome_unknown_invalid_facts`). A `reason` that is blank (nothing but
-   White_Space) or carries a control or Cf character is refused `malformed`
-   at open too, and one over 256 bytes is refused (amended for step 4,
-   **agreed with Astation (2026-11-13, #120 comment 6848326392)**: a blank one is new; `outcome_unknown_invalid_facts`
-   carries one, a delegated task's reason of a space, a no-break space
-   and an ideographic space, with no control or format character, so
-   only the blank rule refuses it: the deferred vector Astation asked
-   for). A
-   locked device shows a generic hint instead.
+3. `hint.open(provider, enc_key_id, device_id)` → `HintContent`: an approval
+   hint's `Approval{tool, summary}`, an `outcome_unknown` hint's
+   `OutcomeUnknown{task_id, session_id, sender, reason}`, or a `task_status`
+   hint's `TaskStatus{task_id, state, detail}` (HPKE open by the provider;
+   refused for another device or `enc_key` before anything is opened). Facts
+   that name no sender's task (§11.3) are refused `malformed` at open
+   (`r9-vectors-push-hint`'s `outcome_unknown_invalid_facts`). A `reason`
+   that is blank (nothing but White_Space) or carries a control or Cf
+   character is refused `malformed` at open too, and one over 256 bytes is
+   refused (amended for step 4, **agreed with Astation (2026-11-13, #120
+   comment 6848326392)**: a blank one is new;
+   `outcome_unknown_invalid_facts` carries one, a delegated task's reason of
+   a space, a no-break space and an ideographic space, with no control or
+   format character, so only the blank rule refuses it: the deferred vector
+   Astation asked for). A locked device shows a generic hint instead.
 
 `verify_push_hint` takes both kinds of hint (the body's `kind`, which only
 the planned `outcome_unknown` hint of `host.alerts` has, tells them apart;

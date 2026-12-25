@@ -633,13 +633,12 @@ mod tests {
         (dir, store)
     }
 
-    /// A delegated task, enqueued: its id.
+    /// A task, enqueued: its id.
     fn task(store: &Store) -> String {
         let task_id = uuid();
         let r = WorkRecord {
             principal: "member:dev-phone".into(),
             attachment_owner: String::new(),
-            control_gen: 1,
             route: None,
             project: "local:project".into(),
             digest: hw::digest(task_id.as_bytes()),
@@ -668,25 +667,23 @@ mod tests {
             },
             turn_id: None,
             user_message_id: None,
-            authorization_expires_at: None,
             message: None,
             deadline_passed: false,
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
-            delegated: Some(Admission {
+            delegated: Admission {
                 principal: "member:dev-phone".into(),
                 principal_key: "ab".repeat(32),
                 sender: DelegatedSender::Native {
                     device_id: "dev-phone".into(),
                 },
-                feed: None,
                 ops_at_admission: vec!["notify".into(), "prompt".into()],
                 scope_at_admission: serde_json::Value::Null,
                 grant_expires_at: None,
                 device_list_seq: 3,
                 mailbox: None,
-            }),
+            },
         };
         store.enqueue(&r).unwrap();
         task_id

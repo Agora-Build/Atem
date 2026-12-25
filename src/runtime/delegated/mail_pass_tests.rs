@@ -315,10 +315,13 @@ fn mb_store(rig: &LocalRig) -> crate::runtime::delegated::mailbox::Observed {
 fn mb_gate(rig: &LocalRig) -> bool {
     use crate::runtime::delegated::gate::GateView;
     rig.bridge.start_view().gates.open_for(
-        &DelegatedSender::Host {
-            host_id: "host-b".into(),
-            epoch: 1,
-        },
+        &(
+            DelegatedSender::Host {
+                host_id: "host-b".into(),
+                epoch: 1,
+            },
+            None,
+        ),
         Some(ORIGIN),
     )
 }

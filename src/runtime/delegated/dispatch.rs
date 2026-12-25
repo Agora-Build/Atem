@@ -23,9 +23,10 @@
 //!   checked after the commit), with its provenance, in the same
 //!   synchronous step, after the session host's clock moved. It goes
 //!   through the normal dispatch, so its turn is journaled.
-//! - **blocked for a hold, a closed gate or a deferred entry** doesn't hold
-//!   its session (§11.6), so later tasks of other senders may pass it; the sender's own later tasks there wait behind
-//!   it, so one sender's tasks keep their order.
+//! - **blocked for a hold, a closed gate or a deferred entry** doesn't hold its
+//!   session (§11.6), so later tasks of other senders may pass it; the sender's
+//!   own later tasks there wait behind it, so one sender's tasks keep their
+//!   order.
 //!
 //! The events of design I.3.3 reach a task through the start check's
 //! conditions (`may_start`, `Event::outcome`): its sender's grant expiring
@@ -38,6 +39,7 @@
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::start::{Event, StartTask, may_start};
+use crate::runtime::delegated::wire_sender;
 use crate::session_protocol::host::{
     DETAIL_SESSION_CLOSED, DETAIL_TRUST_CHANGED, Immutable, Provenance, Withdrawal,
 };
@@ -275,11 +277,7 @@ impl HostBridge {
         let data = json!({"v": 1, "op": "submit", "id": id, "binding": binding,
             "request_id": attempt.attempt_id, "kind": "prompt", "payload": {"text": prompt},
             "acquire": true});
-        let provenance = Provenance {
-            task_id: r.task.task_id.clone(),
-            sender: r.principal.clone(),
-        };
-        let effects = self.host.submit_host_work(&att, data, provenance);
+        let effects = self.host.submit_host_work(&att, data, self.provenance(r));
         // Its user message carries the task's mark (designs/task-results.md
         // §3.2): only once admitted.
         self.note_task_prompt(&attempt.attempt_id, r);
@@ -440,10 +438,7 @@ impl HostBridge {
         let immutable = Immutable {
             target: r.task.target.clone(),
             payload_digest: String::new(),
-            provenance: Provenance {
-                task_id: r.task.task_id.clone(),
-                sender: r.principal.clone(),
-            },
+            provenance: self.provenance(r),
         };
         let withdrawal = self.host.withdraw(&a.attempt_id, &immutable);
         let effects = self.host.take_effects();
@@ -455,6 +450,15 @@ impl HostBridge {
         };
         self.end_attempt(r, a, end, event.outcome())?;
         Ok(true)
+    }
+
+    /// What the receipts of `r`'s attempts say of it: its id and its sender
+    /// ([`wire_sender`]).
+    pub(super) fn provenance(&self, r: &WorkRecord) -> Provenance {
+        Provenance {
+            task_id: r.task.task_id.clone(),
+            sender: wire_sender(&r.principal, &self.host.context().atem_device_id),
+        }
     }
 
     /// Where a task that may get another attempt goes: the event that stops
@@ -525,13 +529,13 @@ impl HostBridge {
         self.work.store.as_ref().unwrap().save_work(r)
     }
 
-    /// Condition 6 (design I.4.3): the session is live, with chat, `ready`,
-    /// no draft, no lease held, no approval open, and is the one the
-    /// task was admitted to (its process and its launch project: `""` matches a session recorded with none, ruling R10, only for a
-    /// task admitted under no `projects` scope; a scoped sender's task
-    /// never reaches such a session). A message's task also needs its
-    /// route to reach it (its profile's provider, a workspace the route
-    /// covers). What it waits for, if it waits.
+    /// Condition 6 (design I.4.3): the session is live, with chat, `ready`, no
+    /// draft, no lease held, no approval open, and is the one the task was
+    /// admitted to (its process and its launch project: `""` matches a session
+    /// recorded with none, ruling R10, only for a task admitted under no
+    /// `projects` scope; a scoped sender's task never reaches such a session).
+    /// A message's task also needs its route to reach it (its profile's
+    /// provider, a workspace the route covers). What it waits for, if it waits.
     pub(super) fn delegated_session_blocker(
         &self,
         r: &WorkRecord,

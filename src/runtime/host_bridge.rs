@@ -1453,7 +1453,7 @@ impl HostBridge {
     /// The start view's device list follows `self.membership`: a list that
     /// opened tells it its state at every change (a new one is given the
     /// publisher here), and none (unpaired, failed, being reopened) leaves
-    /// it without one, so no delegated task starts.
+    /// it without one, so no task starts.
     fn sync_list_view(&mut self) {
         match self.membership.as_mut() {
             Some(m) if m.has_publisher() => {}
@@ -2040,7 +2040,7 @@ impl HostBridge {
         self.restart_channels(cx);
         let pinned = pinned.map(|(account, pin, _)| (account, pin));
         self.membership = None;
-        // No delegated task starts while the list is reopened.
+        // No task starts while the list is reopened.
         self.sync_list_view();
         self.membership_error = None;
         self.host_key = None;
@@ -2810,13 +2810,12 @@ impl HostBridge {
 
     /// `local` still has the authority of a verified host: paired, a pinned
     /// device list (read from the list itself, `list_pinned`) that is neither
-    /// frozen nor faulted, a usable session journal.
-    /// Without it `sync_local` fences `local`. A new host identity, an
-    /// unpairing or a device list that went unusable is a real change of
-    /// authority; a plain session-journal halt fences `local` in memory
-    /// only (the restart that ends the halt brings back its durable control
-    /// state).
-    /// A failed receipt database is not part of it (`collab_paused`).
+    /// frozen nor faulted, a usable session journal. Without it `sync_local`
+    /// fences `local`. A new host identity, an unpairing or a device list that
+    /// went unusable is a real change of authority; a plain session-journal
+    /// halt fences `local` in memory only (the restart that ends the halt
+    /// brings back its durable control state). A failed receipt database is not
+    /// part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
             && self.list_pinned()
@@ -2884,16 +2883,15 @@ impl HostBridge {
         }
     }
 
-    /// Keeps the `host-work` principal's internal attachment (session-v1
-    /// R9.14 item 1): made through the
-    /// session host's connect and welcome path as `local`'s is, with `view`
-    /// and `control`, never over a link. It is new at every start (a new
-    /// bridge) and after the session host dropped it (a new identity
-    /// restarts the host). Unlike `local`'s it is never fenced: a frozen,
-    /// faulted or held device list, or a halted journal, stops the
+    /// Keeps the `host-work` principal's internal attachment (session-v1 R9.14
+    /// item 1): made through the session host's connect and welcome path as
+    /// `local`'s is, with `view` and `control`, never over a link. It is new at
+    /// every start (a new bridge) and after the session host dropped it (a new
+    /// identity restarts the host). Unlike `local`'s it is never fenced: a
+    /// frozen, faulted or held device list, or a halted journal, stops the
     /// tasks through the start check. A halted journal welcomes nobody, so a
-    /// missing one waits for the restart. None is made on a host with no
-    /// pinned device list: no task runs there.
+    /// missing one waits for the restart. None is made on a host with no pinned
+    /// device list: no task runs there.
     fn sync_host_work(&mut self, cx: &mut Cx) {
         if self.host_work_attachment().is_some() || !self.list_pinned() {
             return;

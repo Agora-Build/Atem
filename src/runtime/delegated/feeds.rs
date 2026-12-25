@@ -34,16 +34,15 @@
 //! - **Loading** ([`FeedStore::load`]) reads the parts of the host's pinned
 //!   device list ([`ControlState::from_parts`]): a part of another list (an
 //!   unexpected mismatch under this pairing), or a part of the current list
-//!   that doesn't read, fails the load, and the caller keeps delegated work
-//!   stopped (never an empty state in its place: [`Feeds::Damaged`]). A
-//!   store starts empty only when it is new, which a new host identity (a
-//!   new pairing or verification, the only pairing change that permits a
-//!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
-//!   moved aside.
-//!   The `control_*` tables are made by the first load on a host with a
-//!   pinned device list (and by a new identity's store replacing one that
-//!   kept a control state); without a pinned list only a store that has
-//!   them is loaded (its load adds a later build's tables beside them).
+//!   that doesn't read, fails the load, and the caller keeps remote senders'
+//!   work stopped (never an empty state in its place: [`Feeds::Damaged`]). A
+//!   store starts empty only when it is new, which a new host identity (a new
+//!   pairing or verification, the only pairing change that permits a fresh
+//!   state: Astation on #120, 2026-11-13) makes it: the old one is moved aside.
+//!   The `control_*` tables are made by the first load on a host with a pinned
+//!   device list (and by a new identity's store replacing one that kept a
+//!   control state); without a pinned list only a store that has them is loaded
+//!   (its load adds a later build's tables beside them).
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list
@@ -57,8 +56,8 @@
 //!   most one line an hour per source ([`ALERT_EVERY_MS`]), a feed's
 //!   origin; what came within the hour is reported with its count when the
 //!   hour has passed.
-//! - **The standings** ([`FeedStore::standing`]) are the committed state's, and go
-//!   to the start view's publisher at each commit (Decision 16), whatever
+//! - **The standings** ([`FeedStore::standing`]) are the committed state's, and
+//!   go to the start view's publisher at each commit (Decision 16), whatever
 //!   host-work's pass does.
 use super::acks::{AckBook, Acked, Claim, DueAck};
 use super::station::StationLink;
@@ -400,7 +399,7 @@ impl FeedStore {
     /// The control feeds `store` holds for `list`, the host's pinned device
     /// list (see the module docs). Parts of another list are logged and
     /// deleted; anything of the current list that doesn't read is an
-    /// error: the caller keeps delegated work stopped.
+    /// error: the caller keeps remote senders' work stopped.
     pub fn load(store: &Store, list: &Membership) -> Result<FeedStore> {
         let db = &store.db;
         Self::prepare(store)?;
@@ -1460,7 +1459,7 @@ pub enum Feeds {
     Unloaded,
     Loaded(Box<FeedStore>),
     /// The stored control state of the pinned list couldn't be read: no
-    /// delegated task starts until it is repaired (fail closed).
+    /// remote sender's task starts until it is repaired (fail closed).
     Damaged,
 }
 

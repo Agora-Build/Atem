@@ -797,23 +797,22 @@ impl HostBridge {
     }
 
     /// Launch `request`, its workspace ready, handed to the launcher as any
-    /// launch is ([`HostBridge::hand_launch`]), its record naming the
-    /// project read from the workspace, once its class is decided (waits
-    /// while it can't be: never a v1 launch in its place), its sender is
-    /// connected, and its caller's scope holds that project (one the scope
-    /// doesn't hold, or a project that couldn't be read for a caller scoped
-    /// to `projects`, fails it). A delegated
-    /// sender's launch goes as accepted (no channel of its sender needed:
-    /// design I.4.3); any other is bound to its principal's current
-    /// authority on a live channel ([`HostBridge::create_sender`]: the one
-    /// it came on, or another, as after a reconnect), checked as at a new
-    /// launch, and with none it waits for one (Atem's reading, for
-    /// Astation); its principal's control generation must still be the one
-    /// it was accepted under ([`CONTROL_CHANGED`] else: a §H fence during
-    /// the preparation rejects it, whatever channel it would go on). Past
-    /// its expiry, still waiting, it fails ([`EXPIRED_UNREADY`], or with its
-    /// workspace ready [`SENDER_AWAY`] when it waited for its sender, else
-    /// [`EXPIRED_WAITING`]); its workspace stays, as any created one.
+    /// launch is ([`HostBridge::hand_launch`]), its record naming the project
+    /// read from the workspace, once its admission is decided (waits while it
+    /// can't be), its sender is connected, and its caller's scope holds that
+    /// project (one the scope doesn't hold, or a project that couldn't be read
+    /// for a caller scoped to `projects`, fails it). A delegated sender's
+    /// launch goes as accepted (no channel of its sender needed: design I.4.3);
+    /// any other is bound to its principal's current authority on a live
+    /// channel ([`HostBridge::create_sender`]: the one it came on, or another,
+    /// as after a reconnect), checked as at a new launch, and with none it
+    /// waits for one (Atem's reading, for Astation); its principal's control
+    /// generation must still be the one it was accepted under
+    /// ([`CONTROL_CHANGED`] else: a §H fence during the preparation rejects it,
+    /// whatever channel it would go on). Past its expiry, still waiting, it
+    /// fails ([`EXPIRED_UNREADY`], or with its workspace ready [`SENDER_AWAY`]
+    /// when it waited for its sender, else [`EXPIRED_WAITING`]); its workspace
+    /// stays, as any created one.
     fn hand_create(&mut self, request: &str, now: u64) {
         let Some(create) = self.work.creates.get(request) else {
             return;

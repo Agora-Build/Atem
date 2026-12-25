@@ -55,21 +55,15 @@ pub struct Alert {
     pub created_at: u64,
 }
 
-/// A task id as an alert names it: a UUID v4. Only a delegated sender's
-/// task raises an alert (design I.1.3, I.4.6), and a remote
-/// task's id is a UUID v4. A local selector's UUID v5 task keeps v1, whose
-/// unknown outcomes expire. A host sender's selector task (its UUID v5) is
-/// delegated too: an alert checks its task id with its sender
+/// A task id as an alert names it: a UUID v4. A host's selector task has a
+/// UUID v5: an alert checks its task id with its sender
 /// ([`super::wire::is_delegated_task_id`]).
 pub fn valid_task_id(task_id: &str) -> bool {
     is_uuid_v4(task_id)
 }
 
-/// A task's sender as an alert names it: the delegated sender that enqueued
-/// it, `member:<id>`, `service:<id>` or `host:<host_id>` (an id of 1-128
-/// bytes of `[A-Za-z0-9._:-]`; [`is_delegated_sender`], as a receipt's
-/// provenance names it). Never `local` or a browser grant: their tasks keep
-/// v1 and raise no alert.
+/// A task's sender as an alert names it: as a receipt's provenance does
+/// ([`is_delegated_sender`]).
 pub fn valid_sender(sender: &str) -> bool {
     is_delegated_sender(sender)
 }
@@ -481,12 +475,10 @@ mod tests {
         assert!(refused(
             &|d| d["result"]["alerts"][0]["created_at"] = json!(1u64 << 53)
         ));
-        // Only a delegated sender's task raises an alert: a
-        // UUID v4 task of a `member:`, `service:` or `host:` sender. `local`
-        // and browser grants keep v1, whose unknown outcomes expire.
+        // A sender is one a receipt names, never `local` or the host-work
+        // principal; its task's id is a UUID v4.
         for (field, value) in [
             ("sender", json!("local")),
-            ("sender", json!("browser:grant-1")),
             ("sender", json!("host-work")),
             ("task_id", json!("6ba7b810-9dad-51d1-80b4-00c04fd430c8")),
         ] {

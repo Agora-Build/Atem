@@ -33,13 +33,13 @@ const HOST: &str = "host-delegated";
 const ACCOUNT: &str = "acct-delegated";
 /// A native member holding `control`: a delegated sender.
 const PHONE: &str = "dev-phone";
-/// The service the tests launch sessions with (`svc-work`); delegated only
-/// while the fake Station's feed covers it.
+/// The service the tests launch sessions with (`svc-work`); its tasks start
+/// only while the fake Station's feed covers it.
 const SVC: &str = "svc-work";
 /// After a fetch whose carriage moved nothing, the host fetches nothing at
 /// a `heads` for this long (its monotonic clock).
 const STALL_PAUSE: u64 = 30_000;
-/// The browser grant the route lists (v1's lifecycle).
+/// The browser grant the route lists.
 const GRANT: &str = "5f0c8a52-2c1e-4b7a-9d3e-1a2b3c4d5e6f";
 const MIN: u64 = 60_000;
 const HOUR: u64 = 60 * MIN;
@@ -519,11 +519,6 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
             format!("service:{SVC}"),
             "{admission}"
         );
-        assert_eq!(
-            admission["feed"]["origin"],
-            rig.station_origin(),
-            "{admission}"
-        );
     }
     in_turn(&rig, &first["task_id"], "EXPIRY_FIRST");
     wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
@@ -566,20 +561,17 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
     }
 }
 
-/// VII.A test 11 (design I.1.3): a browser grant's task and a service no feed
-/// covers keep v1's lifecycle: no admission record, they wait for their
-/// sender's channel, and neither runs: the service's fails at its grant's
-/// expiry (`sender's authorization expired`), the browser's expires at its
-/// deadline, which is never later than its grant's expiry.
+/// VII.A test 11 (design I.1.3, I.5.8): with their channels gone, a browser
+/// grant's task runs through the host's own Station's gate, and the task of
+/// a service no feed covers waits, `revocations not yet checked`, without
+/// holding the session, until its cover: it then runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_CLOCK hook"
+    ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn browser_and_uncovered_service_keep_v1() {
-    const EXPIRED: &str = "sender's authorization expired";
-    let mut rig = Rig::prepared(20 * MIN, false);
-    rig.with_clock();
+fn a_browsers_task_runs_and_an_uncovered_services_waits_for_its_cover() {
+    let mut rig = Rig::prepared(4 * HOUR, false);
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
@@ -588,21 +580,13 @@ fn browser_and_uncovered_service_keep_v1() {
     rig.station_online(false);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
-    // The session is busy with a task of the service's.
-    let busy = task(IDS, &launch, "V1_BUSY", 2 * HOUR);
-    enqueue(&mut svc, &mut r, &busy);
-    in_turn(&rig, &busy["task_id"], "V1_BUSY");
-    let wall = rig.clock().wall();
-    let (grant, key) = rig.log.grant(
-        MAC,
-        GRANT,
-        HOST,
-        1,
-        None,
-        &["view", "notify", "prompt"],
-        wall,
-        wall + 30 * MIN,
-    );
+    let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
+    let busy = task(IDS, &launch, "ENGINE_BUSY", HOUR);
+    enqueue(&mut phone, &mut r, &busy);
+    in_turn(&rig, &busy["task_id"], "ENGINE_BUSY");
+    let wall = r9log::host_now().wall_ms;
+    let ops = ["view", "notify", "prompt"];
+    let (grant, key) = (rig.log).grant(MAC, GRANT, HOST, 1, None, &ops, wall, wall + 30 * MIN);
     let mut browser = Dev::admitted(
         &mut r,
         "relay",
@@ -610,45 +594,50 @@ fn browser_and_uncovered_service_keep_v1() {
         &rig.log,
         &Identity::browser(grant, key).unwrap(),
     );
-    let from_svc = task(IDS, &launch, "V1_SERVICE", 2 * HOUR);
+    let from_svc = task(IDS, &launch, "ENGINE_SERVICE", HOUR);
     // A browser grant's task ends no later than the grant (contract §2).
-    let from_browser = task(IDS, &launch, "V1_BROWSER", 28 * MIN);
+    let from_browser = task(IDS, &launch, "ENGINE_BROWSER", 28 * MIN);
     enqueue(&mut svc, &mut r, &from_svc);
     enqueue(&mut browser, &mut r, &from_browser);
-    for t in [&busy, &from_svc, &from_browser] {
-        assert!(!delegated(&rig, &t["task_id"]), "v1: no admission record");
-    }
     svc.close(&mut r);
     browser.close(&mut r);
+    wait_stored(&rig, &from_svc["task_id"], "blocked", GATE_CLOSED);
+    wait_stored(&rig, &from_browser["task_id"], "blocked", BEHIND);
     complete_turn(&rig, &busy["task_id"]);
-    // They wait for their channel.
-    wait_stored(
-        &rig,
-        &from_svc["task_id"],
-        "blocked",
-        "waiting for the sender's authorized channel and current route",
+    in_turn(&rig, &from_browser["task_id"], "ENGINE_BROWSER");
+    complete_turn(&rig, &from_browser["task_id"]);
+    assert_eq!(
+        receipt_sender(&rig, &mut phone, &mut r, &launch, &from_browser["task_id"]),
+        format!("browser:{GRANT}")
     );
-    // The service's grant expires (20 minutes), the browser's not yet (30).
-    rig.clock().set_wall((25 * MIN) as i64);
-    wait_stored(&rig, &from_svc["task_id"], "failed", EXPIRED);
-    wait_stored(
-        &rig,
-        &from_browser["task_id"],
-        "blocked",
-        "waiting for the sender's authorized channel and current route",
-    );
-    rig.clock().set_wall((35 * MIN) as i64);
-    wait_stored(
-        &rig,
-        &from_browser["task_id"],
-        "expired",
-        "expired before submission",
-    );
-    let text = input(&rig);
-    assert!(!text.contains("V1_SERVICE") && !text.contains("V1_BROWSER"));
-    for t in [&from_svc, &from_browser] {
-        assert!(attempts(&rig, &t["task_id"]).is_empty());
+    assert_eq!(stored(&rig, &from_svc["task_id"])["detail"], GATE_CLOSED);
+    never_ran(&rig, &from_svc["task_id"], "ENGINE_SERVICE");
+    {
+        let mut station = rig.station();
+        let cover = station.record_for(SVC, ControlAction::Cover);
+        station.append(cover);
     }
+    in_turn(&rig, &from_svc["task_id"], "ENGINE_SERVICE");
+    complete_turn(&rig, &from_svc["task_id"]);
+}
+
+/// The sender that the receipt of `task`'s attempt names, as `dev` reads it
+/// over its channel (`receipt_query`; session-v1 R9.14 item 2).
+fn receipt_sender(
+    rig: &Rig,
+    dev: &mut Dev,
+    r: &mut Router,
+    launch: &Value,
+    task: &Value,
+) -> String {
+    let sid = launch["session_id"].as_str().unwrap();
+    dev.list(r, sid);
+    let attempt = stored(rig, task)["receipt_id"].clone();
+    let read = json!({"op": "receipt_query", "binding": dev.read(sid), "request_ids": [attempt]});
+    let answer = dev.request(r, read);
+    let receipt = &answer["receipts"][0];
+    assert_eq!(receipt["task_id"], *task, "{answer}");
+    receipt["sender"].as_str().unwrap().to_string()
 }
 
 /// A local session launched from this host's terminal, its agent the fake
@@ -713,8 +702,7 @@ fn local_tasks(rig: &Rig) -> Vec<Value> {
 /// task never waits for a gate. The phone's task waits `revocations not
 /// yet checked` (the phone gone, its Station silent: its gate closed) without
 /// holding its session, and a local agent's task to that session runs past
-/// it and keeps stage 1's lifecycle: no admission record, completed at
-/// its turn's end. The phone's never runs.
+/// it, completed at its turn's end. The phone's never runs.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -766,10 +754,6 @@ fn local_tasks_never_wait_for_a_gate() {
     let local = local_tasks(&rig);
     assert_eq!(local.len(), 1, "{local:?}");
     let tid = local[0]["task"]["task_id"].clone();
-    assert!(
-        !delegated(&rig, &tid),
-        "stage 1's task: no admission record"
-    );
     complete_turn(&rig, &tid);
     assert_eq!(stored(&rig, &tid)["state"], "completed");
     assert_eq!(
@@ -2008,9 +1992,7 @@ fn a_done_whose_client_goes_away_resolves_nothing_and_says_so() {
     let (out, err, ok) = rig.sandbox.atem(&["task", "list", "--unknown"]);
     assert!(!ok, "{out}");
     assert!(
-        err.contains(
-            "no Atem runtime is running; delegated tasks are listed and resolved through it"
-        ),
+        err.contains("no Atem runtime is running; tasks are listed and resolved through it"),
         "{err}"
     );
     rig.with_station();
@@ -2681,6 +2663,11 @@ fn pause_holds_and_resume_releases() {
     assert_eq!(local.len(), 1, "{local:?}");
     let tid = local[0]["task"]["task_id"].clone();
     complete_turn(&rig, &tid);
+    // A receipt names this host's own task's sender by the host's id.
+    assert_eq!(
+        receipt_sender(&rig, &mut phone, &mut r, &launch, &tid),
+        format!("host:{HOST}")
+    );
     assert_eq!(stored(&rig, &held["task_id"])["detail"], PAUSED);
     never_ran(&rig, &held["task_id"], "PAUSE_HELD");
     // The release: it runs.
@@ -3310,7 +3297,7 @@ fn launch_failed(rig: &Rig, rid: &str, sid: &str, detail: &str) {
 /// can't clear ends it `failed` at once, never `outcome_unknown`, nothing
 /// spawned: the Station's revoke of a waiting launch (`sender revoked`),
 /// and, on another host, a frozen device list (`sender's authority
-/// changed`). (A receipt-database fault keeps v1's fence: see the report.)
+/// changed`). (A receipt-database fault fences it: hosting §5.)
 #[test]
 #[cfg_attr(
     not(debug_assertions),

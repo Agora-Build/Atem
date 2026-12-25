@@ -46,7 +46,7 @@
 //!   5. **Capacity:** the unresolved outcomes (`unresolved_capacity`), then
 //!      the store's room (`Store::work_room`): closed, with the limit's
 //!      text.
-//!   6. **The record:** a delegated task with `Admission::for_native` and
+//!   6. **The record:** a task with `Admission::for_native` and
 //!      the mailbox provenance, `queued`; its early stops in the same
 //!      transaction.
 //!
@@ -54,40 +54,36 @@
 //!   [`details`]'s, compared with §3.4's table. A refused task's `closed`
 //!   row becomes `not admitted: <reason>` after the same dedup (by a digest
 //!   of what the row holds) and the standing.
-//! - **Stops** (§3.5), each the sender's own delegated task's, after its
-//!   standing (else a refusal row), an `outcome_unknown` task reconciled
-//!   first as the channel's ops do: a `cancel` by `work_cancel`'s delegated
-//!   rule (an attempt that hasn't started gets the durable cancel mark,
-//!   `WorkRecord::cancel_id`, and its withdrawal after the commit), through
-//!   the rule host senders' admission uses (`mailbox_cancel`); an
-//!   `interrupt` by `work_interrupt`'s own checks and effects
-//!   (`HostBridge::interrupt_plan`, `store_stop`, `interrupt_now`),
-//!   its `rollback` included: the rollback task and its durable stop are
-//!   stored with the row's removal, and the Esc of a turn shown running
-//!   goes once that commits; a rollback part refused refuses the whole
-//!   stop. A plain `interrupt` of a turn not shown running yet (its prompt
-//!   not taken, `AttemptNow::NotShown`) gets the same durable stop intent
-//!   (#265's, `IntentReason::Stop`) with the row's removal, which settles
-//!   it: the intent writes one Esc when the turn shows (one per attempt
-//!   and turn) and ends with the attempt if it never does (a mailbox
-//!   object can't be asked again). A plain `interrupt` of a turn shown
-//!   running is at most once only across a crash between the row's commit
-//!   and its Esc: the Esc goes after the commit, never twice (a second Esc
-//!   could read as Claude Code's rewind);
-//!   the reports of earlier Escs are read before the row is decided, and
-//!   while the session journal is halted one of a running turn waits,
-//!   uncounted (M3). Only a restart ends a halt, and the start's
-//!   reconciliation then decides the row: while it still matches the turn
-//!   to its adopted worker's chat (`AttemptNow::Reconciling`) a plain
-//!   `interrupt` waits too, uncounted, as an intent does (a mailbox object
-//!   can't be asked again, unlike a channel request; bounded by the
-//!   reconciliation's own `RECONCILE_MS`); then the Esc goes when that turn
-//!   was rebound, still running (its worker adopted), and a turn that
-//!   ended or an agent gone (`outcome_unknown`) gets nothing, the row
+//! - **Stops** (§3.5), each the sender's own task's, after its standing (else a
+//!   refusal row), an `outcome_unknown` task reconciled first as the channel's
+//!   ops do: a `cancel` by `work_cancel`'s delegated rule (an attempt that
+//!   hasn't started gets the durable cancel mark, `WorkRecord::cancel_id`, and
+//!   its withdrawal after the commit), through the rule host senders' admission
+//!   uses (`mailbox_cancel`); an `interrupt` by `work_interrupt`'s own checks
+//!   and effects (`HostBridge::interrupt_plan`, `store_stop`, `interrupt_now`),
+//!   its `rollback` included: the rollback task and its durable stop are stored
+//!   with the row's removal, and the Esc of a turn shown running goes once that
+//!   commits; a rollback part refused refuses the whole stop. A plain
+//!   `interrupt` of a turn not shown running yet (its prompt not taken,
+//!   `AttemptNow::NotShown`) gets the same durable stop intent (#265's,
+//!   `IntentReason::Stop`) with the row's removal, which settles it: the intent
+//!   writes one Esc when the turn shows (one per attempt and turn) and ends
+//!   with the attempt if it never does (a mailbox object can't be asked again).
+//!   A plain `interrupt` of a turn shown running is at most once only across a
+//!   crash between the row's commit and its Esc: the Esc goes after the commit,
+//!   never twice (a second Esc could read as Claude Code's rewind); the reports
+//!   of earlier Escs are read before the row is decided, and while the session
+//!   journal is halted one of a running turn waits, uncounted (M3). Only a
+//!   restart ends a halt, and the start's reconciliation then decides the row:
+//!   while it still matches the turn to its adopted worker's chat
+//!   (`AttemptNow::Reconciling`) a plain `interrupt` waits too, uncounted, as
+//!   an intent does (a mailbox object can't be asked again, unlike a channel
+//!   request; bounded by the reconciliation's own `RECONCILE_MS`); then the Esc
+//!   goes when that turn was rebound, still running (its worker adopted), and a
+//!   turn that ended or an agent gone (`outcome_unknown`) gets nothing, the row
 //!   gone, so it never outlives the reconciliation. A stop of another
-//!   principal's task,
-//!   or of a task outside the delegated lifecycle, changes nothing. A
-//!   stop's answer goes nowhere: the task's state shows it.
+//!   principal's task, or of a task outside the delegated lifecycle, changes
+//!   nothing. A stop's answer goes nowhere: the task's state shows it.
 //! - **Early stops:** a stop whose task isn't here yet is kept (`native_stops`:
 //!   its kind, expiry and signed head, no plaintext, M2), bound to its
 //!   sender, until its object's expiry, at most 32 per sender
@@ -907,21 +903,19 @@ impl HostBridge {
         settled.is_ok()
     }
 
-    /// The early stops a native's mailbox kept for its new task
-    /// `record`, taken in `tx` before the task is stored
-    /// (designs/offline-tasks.md §3.5; §6.2: early stops make a stop placed
-    /// before its task still apply): a `cancel` still in effect (its
-    /// sender's standing at the head it was signed at, unexpired) cancels
-    /// it (`cancelled before submission`); an `interrupt` finds a task
-    /// just stored not running, so it changes nothing. For every new task
-    /// a native's own may be: a
-    /// channel `work_enqueue` ([`HostBridge::store_enqueued_task`]) and a
-    /// rollback task an `interrupt` with `rollback` queues, on either
-    /// transport (`store_stop`; final review I1). A task's admission from
-    /// the mailbox takes them itself (`native_write`). Nothing for another
-    /// task, or while the native mailbox doesn't run. `false` when stops
-    /// are kept but there is no committed list to judge them: nothing
-    /// taken, the caller stores nothing now.
+    /// The early stops a native's mailbox kept for its new task `record`, taken
+    /// in `tx` before the task is stored (designs/offline-tasks.md §3.5; §6.2:
+    /// early stops make a stop placed before its task still apply): a `cancel`
+    /// still in effect (its sender's standing at the head it was signed at,
+    /// unexpired) cancels it (`cancelled before submission`); an `interrupt`
+    /// finds a task just stored not running, so it changes nothing. For every
+    /// new task a native's own may be: a channel `work_enqueue`
+    /// ([`HostBridge::store_enqueued_task`]) and a rollback task an `interrupt`
+    /// with `rollback` queues, on either transport (`store_stop`; final review
+    /// I1). A task's admission from the mailbox takes them itself
+    /// (`native_write`). Nothing for another task, or while the native mailbox
+    /// doesn't run. `false` when stops are kept but there is no committed list
+    /// to judge them: nothing taken, the caller stores nothing now.
     pub(super) fn take_native_stops(
         &self,
         tx: &Transaction,

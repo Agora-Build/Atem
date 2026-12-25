@@ -33,8 +33,8 @@ pub const READING_ITS_ANSWER: &str = "turn ended; reading its answer";
 /// denial at the agent's prompt, another viewer's interrupt, session-v1
 /// `interrupt`, `work_interrupt`). Matchable.
 pub const TURN_INTERRUPTED: &str = "turn interrupted";
-/// `expired`: the deadline's interrupt ended the turn (delegated, design
-/// I.4.4); host-work-v1 §11.6's text.
+/// `expired`: the deadline's interrupt ended the turn (design I.4.4);
+/// host-work-v1 §11.6's text.
 pub use crate::runtime::delegated::details::INTERRUPTED_AT_DEADLINE;
 
 /// The beginning of the detail of a task whose explicit reply was refused

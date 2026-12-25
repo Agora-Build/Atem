@@ -23,9 +23,9 @@ use rusqlite::OptionalExtension;
 /// stored the turn it became.
 pub(super) const IN_TURN: &str = "in the agent's turn";
 
-/// A local task awaiting its result (or of unknown outcome) whose return
-/// grant ended early, its sender gone: it still takes a reply, kept and
-/// never delivered; it expires at its deadline otherwise.
+/// A local task awaiting its result whose return grant ended early, its
+/// sender gone: it still takes a reply, kept and never delivered; it expires
+/// at its deadline otherwise.
 pub(super) const SENDER_GONE: &str = "sender gone; reply kept, not delivered";
 
 /// The same, its sending session still running but its route no longer
@@ -77,9 +77,10 @@ pub(super) fn apply_reply(task: &mut WorkRecord, reply: &ResultRow) {
 }
 
 /// Whether `task` takes its agent's reply (spec section 10): in its turn,
-/// awaiting its result or of unknown outcome; and one resolved `failed` (design I.4.6: the reply is stored, the task stays `failed`),
-/// named with `--task` as its prompt says (a reply without it goes to a
-/// task still waiting for one, `collab_reply_task`).
+/// awaiting its result or of unknown outcome; and one resolved `failed` (design
+/// I.4.6: the reply is stored, the task stays `failed`), named with `--task` as
+/// its prompt says (a reply without it goes to a task still waiting for one,
+/// `collab_reply_task`).
 fn takes_reply(task: &WorkRecord) -> bool {
     matches!(
         task.status.state,
@@ -306,15 +307,14 @@ impl HostBridge {
             .map(str::to_string)
     }
 
-    /// `atem message reply`: the calling session's reply to a task sent to
-    /// it, by any sender, while the task is in its turn, awaits its result
-    /// or its outcome is unknown (spec section 10), or, a delegated
-    /// sender's, once it was resolved `failed` (`takes_reply`; design
-    /// I.4.6: stored, the task stays `failed`). The reply is committed,
-    /// bound to the task, session, process and the task's own turn, before
-    /// this returns; its context is published, and it is delivered to a
-    /// local sender, later and only outside a pause. A pause refuses new
-    /// sends, never a reply.
+    /// `atem message reply`: the calling session's reply to a task sent to it,
+    /// by any sender, while the task is in its turn, awaits its result or its
+    /// outcome is unknown (spec section 10), or once it was resolved `failed`
+    /// (`takes_reply`; design I.4.6: stored, the task stays `failed`). The
+    /// reply is committed, bound to the task, session, process and the task's
+    /// own turn, before this returns; its context is published, and it is
+    /// delivered to a local sender, later and only outside a pause. A pause
+    /// refuses new sends, never a reply.
     pub fn collab_reply(
         &mut self,
         from: &SessionId,
@@ -551,8 +551,7 @@ impl HostBridge {
         let now = host_now().wall_ms;
         let due =
             results::publishing_due(&self.work.store.as_ref().unwrap().db, now, !local_waits)?;
-        // The delegated clock's `D`, read once a pass if a delegated task's
-        // reply needs it.
+        // The delegated clock's `D`, read once a pass if a reply needs it.
         let mut d = None;
         for (row, attempts) in due {
             let store = self.work.store.as_ref().unwrap();
@@ -838,18 +837,18 @@ impl HostBridge {
     /// consumed and every ended one whose task waits for its result is due
     /// at once first.
     ///
-    /// One that is no longer live ends, and nothing is delivered under it
-    /// any more (a delivery still queued is cancelled). An early end (its
-    /// sender's process ended, the sender's route changed) ends only the
-    /// grant, its reason recorded: the task goes on through the queue and
-    /// its agent may still reply, stored and readable, never delivered
-    /// (`collab_early_end`). A change of the task's own route fails a task
-    /// that hasn't started (the start check). A
-    /// grant that ran out ends with its task, which expires at its deadline
-    /// (`Store::settle_due`). An open, live grant permits the one delivery
-    /// of a submitted reply, its turn's answer included (where the origin
-    /// route opts in). A grant is written only when its state changes (when
-    /// it is looked at next is kept beside it). Runs only outside a pause.
+    /// One that is no longer live ends, and nothing is delivered under it any
+    /// more (a delivery still queued is cancelled). An early end (its sender's
+    /// process ended, the sender's route changed) ends only the grant, its
+    /// reason recorded: the task goes on through the queue and its agent may
+    /// still reply, stored and readable, never delivered (`collab_early_end`).
+    /// A change of the task's own route fails a task that hasn't started (the
+    /// start check). A grant that ran out ends with its task, which expires at
+    /// its deadline (`Store::settle_due`). An open, live grant permits the one
+    /// delivery of a submitted reply, its turn's answer included (where the
+    /// origin route opts in). A grant is written only when its state changes
+    /// (when it is looked at next is kept beside it). Runs only outside a
+    /// pause.
     fn collab_result_pass(
         &mut self,
         sessions: &BTreeMap<SessionId, BrokerSession>,
@@ -957,8 +956,7 @@ impl HostBridge {
     ) -> Result<Option<u64>> {
         let store = self.work.store.as_ref().unwrap();
         if state == "ended" {
-            // Ended before its deadline, and now awaiting a result (or of
-            // unknown outcome).
+            // Ended before its deadline, and now awaiting a result.
             if now < grant.expires_at && self.collab_early_end(&mut task)? {
                 store.save_work(&task)?;
             }
@@ -1051,17 +1049,14 @@ impl HostBridge {
         })
     }
 
-    /// A local task awaiting its result (or of unknown outcome) whose return
-    /// grant ended early says why (spec section 10, "Ending early"; the
-    /// reason recorded when the grant ended): its sender gone, or its
-    /// sender's route changed. Neither is a cancellation: the task stays as
-    /// it is and takes a reply, kept and never delivered; it expires at its
-    /// deadline. Whether its detail changed.
+    /// A local task awaiting its result whose return grant ended early says
+    /// why (spec section 10, "Ending early"; the reason recorded when the
+    /// grant ended): its sender gone, or its sender's route changed. Neither
+    /// is a cancellation: the task stays as it is and takes a reply, kept
+    /// and never delivered; it expires at its deadline. One of unknown
+    /// outcome keeps saying why it is unknown. Whether its detail changed.
     pub(super) fn collab_early_end(&self, task: &mut WorkRecord) -> Result<bool> {
-        if !matches!(
-            task.status.state,
-            WorkState::AwaitingResult | WorkState::OutcomeUnknown
-        ) {
+        if task.status.state != WorkState::AwaitingResult {
             return Ok(false);
         }
         let Some(store) = self.work.store.as_ref() else {

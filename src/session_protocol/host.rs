@@ -616,7 +616,7 @@ pub struct StartRequest<'a> {
     pub request_id: &'a str,
     pub session_id: &'a str,
     pub process_gen: &'a str,
-    /// The delegated task and sender it attempts (R9.14 item 2).
+    /// The task and sender it attempts (R9.14 item 2).
     pub provenance: &'a Provenance,
 }
 
@@ -1446,7 +1446,7 @@ impl<J: Journal> SessionHost<J> {
     ///
     /// The `host-work` principal is never fenced (session-v1 R9.14 item 1):
     /// its `control_gen` stays 1, and a frozen, faulted or held device list
-    /// or a halted journal stops delegated tasks through the start check.
+    /// or a halted journal stops tasks through the start check.
     fn fence(&mut self, principal: &str, raise: bool, fence_seq: u64, all_attachments: bool) {
         if is_host_work(principal) {
             return;
@@ -4297,9 +4297,9 @@ impl<J: Journal> SessionHost<J> {
         }
     }
 
-    /// Why a force send to `sid` is refused now: a task's turn runs there
-    /// (an executing prompt of the `host-work` principal), else what the runtime last said is on the
-    /// agent's screen (`set_force_send_block`).
+    /// Why a force send to `sid` is refused now: a task's turn runs there (an
+    /// executing prompt of the `host-work` principal), else what the runtime
+    /// last said is on the agent's screen (`set_force_send_block`).
     fn force_send_refusal(&self, sid: &str) -> Option<&'static str> {
         let task = self.receipts_of(sid).any(|e| {
             e.stored.kind == ReceiptKind::Prompt

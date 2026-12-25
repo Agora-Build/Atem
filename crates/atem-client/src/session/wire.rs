@@ -532,8 +532,8 @@ pub struct Receipt {
         skip_serializing_if = "Option::is_none"
     )]
     pub task_id: Option<String>,
-    /// …and the sender that asked: `member:<id>`, `service:<id>` or
-    /// `host:<host_id>`. Both or neither, and only on a `prompt` receipt.
+    /// …and the sender that asked ([`is_delegated_sender`]). Both or
+    /// neither, and only on a `prompt` receipt.
     #[serde(
         default,
         deserialize_with = "present",
@@ -542,12 +542,12 @@ pub struct Receipt {
     pub sender: Option<String>,
 }
 
-/// A delegated sender as a receipt names it (R9.14): a native member, a
-/// service or a host sender, an id of 1–128 bytes of `[A-Za-z0-9._:-]`.
-/// Never `local`, a browser or the host-work principal: none of them is
-/// delegated (design I.1.3).
+/// A task's sender as a receipt names it (R9.14): a native member, a
+/// service, a browser grant or a host, an id of 1–128 bytes of
+/// `[A-Za-z0-9._:-]`. The host's own tasks are from `host:<its own id>`;
+/// `local` and the host-work principal never are a sender here.
 pub fn is_delegated_sender(sender: &str) -> bool {
-    ["member:", "service:", "host:"]
+    ["member:", "service:", "browser:", "host:"]
         .iter()
         .any(|prefix| sender.strip_prefix(prefix).is_some_and(is_opaque_id))
 }

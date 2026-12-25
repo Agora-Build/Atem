@@ -278,27 +278,12 @@ pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::delegated::{FeedRef, SenderClass, classify};
     use crate::session_protocol::membership::r9log::{TestLog, auth, host_now, secret};
     use atem_client::KeyProvider;
 
     const HOST: &str = "host-i";
     const S1: &str = "ses-aaaaaaaaaaaa";
     const S2: &str = "ses-bbbbbbbbbbbb";
-
-    struct Covers;
-
-    impl crate::runtime::delegated::ControlView for Covers {
-        fn standing(&self, _: &str) -> SenderStanding {
-            SenderStanding {
-                coverage: Some(FeedRef {
-                    origin: "https://station-dev.agora.build".into(),
-                    feed_id: "feed-1".into(),
-                }),
-                ..SenderStanding::default()
-            }
-        }
-    }
 
     /// Task 32 re-review N3: a message's tasks answer as one: a definitive
     /// refusal (`forbidden`) wins over one that can't be decided yet
@@ -365,28 +350,19 @@ mod tests {
 
     /// `principal`'s task as admitted on `log`'s head.
     fn admitted(log: &TestLog, principal: &str) -> Admission {
-        let (who, sender) = match principal.strip_prefix("member:") {
-            Some(id) => (
-                Principal::Native {
-                    device_id: id.into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
-            None => (
-                Principal::Service {
-                    device_id: principal.strip_prefix("service:").unwrap().into(),
-                },
-                classify(principal, &log.log, &Covers),
-            ),
+        let who = match principal.strip_prefix("member:") {
+            Some(id) => Principal::Native {
+                device_id: id.into(),
+            },
+            None => Principal::Service {
+                device_id: principal.strip_prefix("service:").unwrap().into(),
+            },
         };
         let mut now = host_now();
         now.wall_ms = 0;
         let authority =
             Authority::resolve(&log.log, &who, None, HOST, 1, &now, &|_| false).unwrap();
-        let SenderClass::Delegated(sender) = sender else {
-            panic!("{principal} is delegated");
-        };
-        Admission::freeze(&authority, sender, log.log.head().seq)
+        Admission::freeze(&authority, &log.log).unwrap()
     }
 
     fn ask(
