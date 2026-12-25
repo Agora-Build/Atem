@@ -30,7 +30,7 @@ cargo test -p atem-core -p atem-core-ffi       # token library and C ABI
 cargo test                         # everything (slow)
 
 python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures    # independent check of the shared vectors
-python3 -I scripts/gen-<cred|custody|host-lock|key|repos>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
+python3 -I scripts/gen-<cred|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
 ./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]   # binding conformance (KOTLINC, JNA_JAR, WASM_BINDGEN from env)
 ./scripts/check-atem-core-ffi.sh                # atem-core's C ABI from C (and Swift on macOS)
 ./scripts/ci-debug-hooks.sh <1|2> [--dry-run]   # CI's debug-only tests, in two shards

@@ -1,0 +1,739 @@
+{
+  "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`.",
+  "inputs": {
+    "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
+    "k": {
+      "7a3c9e10": {
+        "label": "K-gen-3",
+        "secret": "44f6bf2c49660d8025954e67cd0921095e9f17f6f754f0860127d0cdc3a8c3ae"
+      },
+      "b982533d": {
+        "label": "K-gen-2",
+        "secret": "b4de934ef65d84d7d59aaa8ac52cae52637309d16a45d3deacf1d65f9960ff1c"
+      }
+    },
+    "kid": "7a3c9e10"
+  },
+  "scopes": [
+    {
+      "name": "global",
+      "scope": {
+        "scope": "global",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_host",
+      "scope": {
+        "scope": "host",
+        "host": "Genie-dc1649f-956631ec",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_project",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_repo",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+      },
+      "repo_key": "github.com/agora-build/atem"
+    }
+  ],
+  "scopes_refused": [
+    {
+      "name": "no_scope",
+      "scope": {
+        "scope": "",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_scope_the_table_doesnt_have",
+      "scope": {
+        "scope": "machine",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_capital",
+      "scope": {
+        "scope": "Global",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "global_with_a_host",
+      "scope": {
+        "scope": "global",
+        "host": "Genie-dc1649f-956631ec",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "global_with_a_project",
+      "scope": {
+        "scope": "global",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      }
+    },
+    {
+      "name": "global_with_a_repo",
+      "scope": {
+        "scope": "global",
+        "host": "",
+        "project": "",
+        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+      }
+    },
+    {
+      "name": "a_host_scope_with_no_host",
+      "scope": {
+        "scope": "host",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_host_that_isnt_an_atem_id",
+      "scope": {
+        "scope": "host",
+        "host": "Genie_1",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_host_of_129_bytes",
+      "scope": {
+        "scope": "host",
+        "host": "ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_host_and_a_project",
+      "scope": {
+        "scope": "host",
+        "host": "Genie-dc1649f-956631ec",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_host_scope_with_only_a_project",
+      "scope": {
+        "scope": "host",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_project_scope_with_no_project",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_project_by_its_address",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "truck-genie",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_project_in_capitals",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3F0C9A52-7D1E-4B8A-9C46-2E5D8F71A0B3",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_project_and_a_repo",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+      }
+    },
+    {
+      "name": "a_repo_scope_with_no_repo",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": ""
+      }
+    },
+    {
+      "name": "a_repo_by_its_key",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": "github.com/agora-build/atem"
+      }
+    },
+    {
+      "name": "a_repo_hash_with_no_kid",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": "h1..46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+      }
+    },
+    {
+      "name": "a_repo_hash_of_63_characters",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588c"
+      }
+    },
+    {
+      "name": "a_repo_hash_in_capitals",
+      "scope": {
+        "scope": "repo",
+        "host": "",
+        "project": "",
+        "repo": "h1.7a3c9e10.46DA04E7D0DAE4D2B3CD78BA756F5538E3D5621B2307123CA9D22B283C3588CF"
+      }
+    },
+    {
+      "name": "a_repo_and_a_host",
+      "scope": {
+        "scope": "repo",
+        "host": "Genie-dc1649f-956631ec",
+        "project": "",
+        "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+      }
+    }
+  ],
+  "repo_keys_refused": [
+    "",
+    "atem",
+    "a sentence",
+    "local:atem",
+    "github.com/Agora-Build/atem",
+    "github.com//agora-build/atem",
+    "github.com/agora-build/atem.git",
+    "github.com:22/agora-build/atem",
+    "user:token@github.com/agora-build/atem",
+    "git@github.com:agora-build/atem.git",
+    "github.com/a b",
+    "github.com/a​b",
+    "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+  ],
+  "fact": {
+    "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+    "scope": {
+      "scope": "repo",
+      "host": "",
+      "project": "",
+      "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf"
+    },
+    "content": "The Station listens on port 3000 — déployé.",
+    "sealed": {
+      "record": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+      "field": "content",
+      "plain_hex": "5468652053746174696f6e206c697374656e73206f6e20706f7274203330303020e280942064c3a9706c6f79c3a92e",
+      "nonce": "3522aa7fcb870b96488b40d9aba141f14cc934b30d27185c",
+      "text": "e1.7a3c9e10.NSKqf8uHC5ZIi0DZq6FB8UzJNLMNJxhcpJDXgHyt49YL150B48Zg9NQhdatdSZATIQgaqNBciYFwVir3EeMg8r44xPZzLmhmnoCq+YdRRt8te07r7Ti9"
+    },
+    "content_hash": "h1.7a3c9e10.137cc14f860adb977f4b6e5432a7eb312dbc0c9bba32e1247a92ff9fe4782d9b"
+  },
+  "skill": {
+    "scope": {
+      "scope": "project",
+      "host": "",
+      "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+      "repo": ""
+    },
+    "skill": "deploy",
+    "version": 3,
+    "record": "project:deploy:3",
+    "files": [
+      {
+        "path": "SKILL.md",
+        "bytes_hex": "23206465706c6f790a52756e2074686520636865636b732066697273742e0a",
+        "sealed_path": {
+          "record": "project:deploy:3",
+          "field": "path",
+          "plain_hex": "534b494c4c2e6d64",
+          "nonce": "7c23c54da3574e74c6a758b22b9579cc1b2e6dc097894a1b",
+          "text": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ"
+        },
+        "sealed_file": {
+          "record": "project:deploy:3",
+          "field": "file:e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ",
+          "plain_hex": "23206465706c6f790a52756e2074686520636865636b732066697273742e0a",
+          "nonce": "8da37cf9353e49ed88f1eb17a9299de75d32054ec42cd5a8",
+          "text": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+        }
+      },
+      {
+        "path": "reference/.gitkeep",
+        "bytes_hex": "",
+        "sealed_path": {
+          "record": "project:deploy:3",
+          "field": "path",
+          "plain_hex": "7265666572656e63652f2e6769746b656570",
+          "nonce": "44f7d93db3028d37b32e66747344ac8e2319433201d4fc0e",
+          "text": "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q=="
+        },
+        "sealed_file": {
+          "record": "project:deploy:3",
+          "field": "file:e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==",
+          "plain_hex": "",
+          "nonce": "c175a7c3991a29bfda3d47e31dada1a48a30d54d37f4cacc",
+          "text": ""
+        }
+      }
+    ],
+    "content_hash": "h1.7a3c9e10.eaef13ef7fe78b15b1530daf717ab60c8f372ae5e94dc2f6c5e816b6423f42ed"
+  },
+  "skills_refused": [
+    {
+      "name": "another_version",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 4,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "another_skill",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy2",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "another_scope",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "global",
+        "host": "",
+        "project": "",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "another_kid",
+      "kid": "b982533d",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": ""
+      },
+      "code": "unavailable_kid"
+    },
+    {
+      "name": "a_path_as_its_file",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ"
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "a_file_as_its_path",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "another_paths_file",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkbhJw1iPPeOgIv5HvGrf51B": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts="
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "a_file_bound_to_the_plain_path",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.+wTis7kiFZlwkB8XgMWkjLqbf24TWeraCwZGWWjj1jbw+YKO1lTYeYtN71YhixjXumGAhFvwT7Vmr2heZScqSxdNtvCaKwU="
+      },
+      "code": "auth_failed"
+    },
+    {
+      "name": "a_path_that_opens_twice",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": "",
+        "e1.7a3c9e10.3h2TP1pN/uPU+rQaoJRPFOJATFF9wFLMXgO6q0qBjkbhJw1iPPeOgIv5HvGrf51B": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+3xsVfKOUtm5IfEu56FUbvI="
+      },
+      "code": "bad_row"
+    },
+    {
+      "name": "a_plain_path",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "e1.7a3c9e10.jaN8+TU+Se2I8esXqSmd510yBU7ELNWovbEF4LUkCBx8pQPQSA/XxwKg0n8XAQVvR1HhKE+lJBFbE/1GkNRZO7yYVENu9Ts=",
+        "e1.7a3c9e10.RPfZPbMCjTezLmZ0c0SsjiMZQzIB1PwOyTEptFM6/3lHLRKTeLAfozdF81/vSudKrKh2gfygOJAo/Q==": "",
+        "notes.md": "e1.7a3c9e10.EXQtnSqu0L8y4ffKz6EpXPJXJNvCKHNRTixhUdKi+3xsVfKOUtm5IfEu56FUbvI="
+      },
+      "code": "bad_row"
+    },
+    {
+      "name": "a_plain_file",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.fCPFTaNXTnTGp1iyK5V5zBsubcCXiUobaUPfYSy1ROpZCZ4iyaCErrtzzxYTc0xZ": "# deploy"
+      },
+      "code": "bad_row"
+    },
+    {
+      "name": "no_path",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "": ""
+      },
+      "code": "bad_row"
+    },
+    {
+      "name": "a_path_that_isnt_utf8",
+      "kid": "7a3c9e10",
+      "scope": {
+        "scope": "project",
+        "host": "",
+        "project": "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3",
+        "repo": ""
+      },
+      "skill": "deploy",
+      "version": 3,
+      "files": {
+        "e1.7a3c9e10.XBwjKfFWOfSPgoaGItj99xaOP+yyPqCWe8fCNaLjPHU1vfEH3wDyBbA=": ""
+      },
+      "code": "bad_row"
+    }
+  ],
+  "skill_seals_refused": [
+    {
+      "name": "a_path_twice",
+      "paths": [
+        "SKILL.md",
+        "notes.md",
+        "SKILL.md"
+      ]
+    },
+    {
+      "name": "no_path",
+      "paths": [
+        "SKILL.md",
+        ""
+      ]
+    }
+  ],
+  "vault": {
+    "id": "v-8ut37j7X",
+    "summary": {
+      "plain": "Release notes, v0.20.0",
+      "sealed": {
+        "record": "v-8ut37j7X",
+        "field": "summary",
+        "plain_hex": "52656c65617365206e6f7465732c2076302e32302e30",
+        "nonce": "4ebfa5c6b1b3d2886d0b3a3efeccf2a55801d9ab8259230a",
+        "text": "e1.7a3c9e10.Tr+lxrGz0ohtCzo+/szypVgB2auCWSMK/A1PJN9rIJPr9wDCxB4BR9txUt9dnuyEOmT9uxJyC8lcxg6cT7k="
+      }
+    },
+    "entries": [
+      {
+        "plain": "First: update the Station.",
+        "sealed": {
+          "record": "v-8ut37j7X",
+          "field": "content",
+          "plain_hex": "46697273743a20757064617465207468652053746174696f6e2e",
+          "nonce": "dce4316175397e7ece1ed295b4a385102d6948cf0efe94a1",
+          "text": "e1.7a3c9e10.3OQxYXU5fn7OHtKVtKOFEC1pSM8O/pShApiNHBhp/7MgHaZjxVmADoqEGaI3ZtcBwjYXdHVx86hhky637EODSMi2"
+        }
+      },
+      {
+        "plain": "Then the apps → the hosts.",
+        "sealed": {
+          "record": "v-8ut37j7X",
+          "field": "content",
+          "plain_hex": "5468656e20746865206170707320e286922074686520686f7374732e",
+          "nonce": "d2f722f23cdcad5d3cb8f463dd3d2420f9e14593741f0114",
+          "text": "e1.7a3c9e10.0vci8jzcrV08uPRj3T0kIPnhRZN0HwEUNqLYAMXB4EZVxSeLRe14buombQfCkjVEGLQkH7e26PjYwkkzKLQbFLno8qo="
+        }
+      }
+    ]
+  },
+  "directory": {
+    "id": "v-r3p0sDir",
+    "summary": {
+      "plain": "atem.repos",
+      "sealed": {
+        "record": "v-r3p0sDir",
+        "field": "summary",
+        "plain_hex": "6174656d2e7265706f73",
+        "nonce": "3f41b9e4c0a1bdbfebc3047fdfad59d2610c06ea8389263c",
+        "text": "e1.7a3c9e10.P0G55MChvb/rwwR/361Z0mEMBuqDiSY8Nux14aggREAA0ymLad0X2PHO8w860DloGUY="
+      }
+    },
+    "entries": [
+      {
+        "plain": "github.com/agora-build/atem",
+        "sealed": {
+          "record": "v-r3p0sDir",
+          "field": "content",
+          "plain_hex": "6769746875622e636f6d2f61676f72612d6275696c642f6174656d",
+          "nonce": "7a066a99edaece0f73d6a9499199124e9ad51052eba383e8",
+          "text": "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINH8udkx86YURUERRQCVEQq0VNAhWfUkAx2cAQFl7eEPQ=="
+        }
+      },
+      {
+        "plain": "gitlab.example/tools/build",
+        "sealed": {
+          "record": "v-r3p0sDir",
+          "field": "content",
+          "plain_hex": "6769746c61622e6578616d706c652f746f6f6c732f6275696c64",
+          "nonce": "a02fab38df0132a30c0c33555d426385bec919aeac4a65e2",
+          "text": "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi20cKwSsbjfhessNZsGHWxQINwmpLe1R43zuUCv6inhIDpZT7gGHPQxih"
+        }
+      }
+    ],
+    "read": {
+      "entries": [
+        "e1.7a3c9e10.egZqme2uzg9z1qlJkZkSTprVEFLro4Po3rmyN1O2g7QbuINH8udkx86YURUERRQCVEQq0VNAhWfUkAx2cAQFl7eEPQ==",
+        "e1.7a3c9e10.oC+rON8BMqMMDDNVXUJjhb7JGa6sSmXi20cKwSsbjfhessNZsGHWxQINwmpLe1R43zuUCv6inhIDpZT7gGHPQxih",
+        "e1.7a3c9e10.PQ9UIFlEzwn2FZfJ7P71pZ88rSOeFZE8MjpG15z1TwCDnP/458k8awySVT6IGnCLKLwITm1LeiftKhnQIDOo2DQH+w==",
+        "e1.7a3c9e10.OS6zUsx9AHJPCxGDb9uY8AgJRpwaVltpV5YFEpp7PZHphcBgzOt+H40dC3lWhMvPFDg=",
+        "e1.b982533d.VLden9cnfiluUHfLEPK1wbfb5cRD53Lld8s85U/w/Yi1yjVMIh5AZqk+aSESJL09PKXj9V1thE9XHu9GXj79Qz5NpQ==",
+        "e1.7a3c9e10.P0G55MChvb/rwwR/361Z0mEMBuqDiSY8Nux14aggREAA0ymLad0X2PHO8w860DloGUY=",
+        ""
+      ],
+      "names": [
+        {
+          "repo": "h1.7a3c9e10.1dbb5e114ae262df4e29ed768259c9d1eea0dc6369dbf2a69ea30c9b597a8f56",
+          "name": "gitlab.example/tools/build"
+        },
+        {
+          "repo": "h1.7a3c9e10.46da04e7d0dae4d2b3cd78ba756f5538e3d5621b2307123ca9d22b283c3588cf",
+          "name": "github.com/agora-build/atem"
+        }
+      ],
+      "skipped": 4
+    }
+  },
+  "texts_refused": [
+    {
+      "name": "a_fact_of_another_id",
+      "row": "fact",
+      "kid": "7a3c9e10",
+      "id": "mem_e07c2a1b4d5f46988b3d6a9f10c2e574",
+      "text": "e1.7a3c9e10.NSKqf8uHC5ZIi0DZq6FB8UzJNLMNJxhcpJDXgHyt49YL150B48Zg9NQhdatdSZATIQgaqNBciYFwVir3EeMg8r44xPZzLmhmnoCq+YdRRt8te07r7Ti9",
+      "code": "auth_failed"
+    },
+    {
+      "name": "a_fact_under_another_kid",
+      "row": "fact",
+      "kid": "b982533d",
+      "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+      "text": "e1.7a3c9e10.NSKqf8uHC5ZIi0DZq6FB8UzJNLMNJxhcpJDXgHyt49YL150B48Zg9NQhdatdSZATIQgaqNBciYFwVir3EeMg8r44xPZzLmhmnoCq+YdRRt8te07r7Ti9",
+      "code": "unavailable_kid"
+    },
+    {
+      "name": "a_fact_not_sealed",
+      "row": "fact",
+      "kid": "7a3c9e10",
+      "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+      "text": "plain text",
+      "code": "malformed"
+    },
+    {
+      "name": "a_fact_that_isnt_utf8",
+      "row": "fact",
+      "kid": "7a3c9e10",
+      "id": "mem_5b1e0c7a9d2f4e3688a1c4f07be9d215",
+      "text": "e1.7a3c9e10.qRkhMeuJAxSPd8aJ+YfnqLjLZ2lk/ekK51VDCvOMdCO5ST/5uzvRPZk=",
+      "code": "bad_row"
+    },
+    {
+      "name": "a_summary_of_another_vault",
+      "row": "summary",
+      "kid": "7a3c9e10",
+      "id": "v-2kd91mQa",
+      "text": "e1.7a3c9e10.Tr+lxrGz0ohtCzo+/szypVgB2auCWSMK/A1PJN9rIJPr9wDCxB4BR9txUt9dnuyEOmT9uxJyC8lcxg6cT7k=",
+      "code": "auth_failed"
+    },
+    {
+      "name": "an_entry_as_the_summary",
+      "row": "summary",
+      "kid": "7a3c9e10",
+      "id": "v-8ut37j7X",
+      "text": "e1.7a3c9e10.3OQxYXU5fn7OHtKVtKOFEC1pSM8O/pShApiNHBhp/7MgHaZjxVmADoqEGaI3ZtcBwjYXdHVx86hhky637EODSMi2",
+      "code": "auth_failed"
+    },
+    {
+      "name": "a_summary_under_another_kid",
+      "row": "summary",
+      "kid": "b982533d",
+      "id": "v-8ut37j7X",
+      "text": "e1.7a3c9e10.Tr+lxrGz0ohtCzo+/szypVgB2auCWSMK/A1PJN9rIJPr9wDCxB4BR9txUt9dnuyEOmT9uxJyC8lcxg6cT7k=",
+      "code": "unavailable_kid"
+    },
+    {
+      "name": "an_entry_of_another_vault",
+      "row": "entry",
+      "kid": "7a3c9e10",
+      "id": "v-2kd91mQa",
+      "text": "e1.7a3c9e10.3OQxYXU5fn7OHtKVtKOFEC1pSM8O/pShApiNHBhp/7MgHaZjxVmADoqEGaI3ZtcBwjYXdHVx86hhky637EODSMi2",
+      "code": "auth_failed"
+    },
+    {
+      "name": "the_summary_as_an_entry",
+      "row": "entry",
+      "kid": "7a3c9e10",
+      "id": "v-8ut37j7X",
+      "text": "e1.7a3c9e10.Tr+lxrGz0ohtCzo+/szypVgB2auCWSMK/A1PJN9rIJPr9wDCxB4BR9txUt9dnuyEOmT9uxJyC8lcxg6cT7k=",
+      "code": "auth_failed"
+    },
+    {
+      "name": "an_entry_under_another_kid",
+      "row": "entry",
+      "kid": "b982533d",
+      "id": "v-8ut37j7X",
+      "text": "e1.7a3c9e10.3OQxYXU5fn7OHtKVtKOFEC1pSM8O/pShApiNHBhp/7MgHaZjxVmADoqEGaI3ZtcBwjYXdHVx86hhky637EODSMi2",
+      "code": "unavailable_kid"
+    }
+  ]
+}

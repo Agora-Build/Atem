@@ -40,6 +40,7 @@ SHIPPED_VECTORS=(
   host-work/requests-v1.json:host-work-requests-v1.json
   host-work/items-v1.json:host-work-items-v1.json
   projects/project-repos-v1.json:projects-project-repos-v1.json
+  rows/rows-v1.json:rows-rows-v1.json
   session/descriptors-v1.json:session-descriptors-v1.json
   session/submit-v1.json:session-submit-v1.json
   session/identity-v1.json:session-identity-v1.json

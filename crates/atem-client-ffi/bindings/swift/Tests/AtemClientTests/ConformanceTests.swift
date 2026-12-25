@@ -9,8 +9,9 @@
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the Swift binding, the
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the Swift binding, the
 // same checks as the Kotlin
 // (bindings/kotlin/Conformance.kt) and WASM (bindings/js/conformance.mjs)
 // runs. ATEM_FIXTURES names the fixtures directory.
@@ -6625,10 +6626,134 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("malformed") { _ = try projectReposAccept(document: utf8("{}"), reposHash: "AB", projectId: "") }
         }
 
+        // -------------------------------------- memory, skill and vault rows
+        let rw = try load("rows/rows-v1")
+        let rwKeys = o(o(rw["inputs"])["k"])
+        let rwKid = s(o(rw["inputs"])["kid"])
+        func rwK(_ kid: String) -> Data { unhex(s(o(rwKeys[kid])["secret"])) }
+        let rwKey = rwK(rwKid)
+        func rowScope(_ v: Any?) -> RowScopeData {
+            let f = o(v)
+            return RowScopeData(scope: s(f["scope"]), host: s(f["host"]), project: s(f["project"]), repo: s(f["repo"]))
+        }
+        func sealedText(_ v: Any?) -> String { s(o(v)["text"]) }
+        // A freshly sealed text, opened as the record and field of a listed one.
+        func boundAs(_ text: String, _ v: Any?) throws {
+            let listed = o(v)
+            let plain = try fieldOpen(kid: rwKid, accountKey: rwKey, record: s(listed["record"]), field: s(listed["field"]), text: text)
+            try eq(hex(plain), s(listed["plain_hex"]))
+        }
+        check("rows: the four scope fields, built, read and refused") {
+            for c in a(rw["scopes"]).map(o) {
+                let want = rowScope(c["scope"])
+                let built: RowScopeData
+                switch want.scope {
+                case "global": built = rowScopeGlobal()
+                case "host": built = try rowScopeHost(atemId: want.host)
+                case "project": built = try rowScopeProject(projectId: want.project)
+                default: built = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: s(c["repo_key"]))
+                }
+                try eq(built, want, s(c["name"]))
+                try rowScopeCheck(scope: want)
+            }
+            for c in a(rw["scopes_refused"]).map(o) {
+                let scope = rowScope(c["scope"])
+                try eq(try fieldCode { try rowScopeCheck(scope: scope) }, "bad_row", s(c["name"]))
+                let sealed = try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: "mem-1", scope: scope, content: "text") }
+                try eq(sealed, "bad_row", s(c["name"]))
+            }
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: rwKey, repoKey: key) }, "bad_row", key)
+            }
+            try eq(try fieldCode { _ = try rowScopeRepo(kid: rwKid, accountKey: Data(count: 31), repoKey: "github.com/a/b") }, "bad_key")
+        }
+        check("rows: a fact, sealed, hashed and opened") {
+            let c = o(rw["fact"])
+            let (id, content) = (s(c["id"]), s(c["content"]))
+            let scope = rowScope(c["scope"])
+            try eq(try factOpen(kid: rwKid, accountKey: rwKey, id: id, content: sealedText(c["sealed"])), content)
+            let sealed = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: content)
+            try eq(sealed.scope, scope)
+            try eq(sealed.contentHash, s(c["content_hash"]))
+            try boundAs(sealed.content, c["sealed"])
+            try eq(try fieldCode { _ = try factSeal(kid: rwKid, accountKey: rwKey, id: id, scope: scope, content: "") }, "bad_row")
+        }
+        check("rows: a skill version, sealed, hashed and opened") {
+            let c = o(rw["skill"])
+            let (scope, name, version) = (rowScope(c["scope"]), s(c["skill"]), u(c["version"]))
+            let files = a(c["files"]).map(o)
+            let plain = files.map { SkillFileData(path: s($0["path"]), bytes: unhex(s($0["bytes_hex"]))) }
+            func seal(_ files: [SkillFileData]) throws -> SealedSkillData {
+                try skillSeal(kid: rwKid, accountKey: rwKey, scope: scope, name: name, version: version, files: files)
+            }
+            let sealed = try seal(plain)
+            try eq(sealed.contentHash, s(c["content_hash"]))
+            var listed: [String: String] = [:]
+            for f in files { listed[sealedText(f["sealed_path"])] = sealedText(f["sealed_file"]) }
+            for row in [listed, sealed.files] {
+                try eq(row.values.filter { $0.isEmpty }.count, 1, "the empty file")
+                let opened = try skillOpen(kid: rwKid, accountKey: rwKey, scope: scope, name: name, version: version, files: row)
+                try eq(opened, plain)
+            }
+            for r in a(rw["skills_refused"]).map(o) {
+                let kid = s(r["kid"])
+                let (other, row) = (rowScope(r["scope"]), r["files"] as! [String: String])
+                let got = try fieldCode {
+                    _ = try skillOpen(kid: kid, accountKey: rwK(kid), scope: other, name: s(r["skill"]), version: u(r["version"]), files: row)
+                }
+                try eq(got, s(r["code"]), s(r["name"]))
+            }
+            for r in a(rw["skill_seals_refused"]).map(o) {
+                let files = a(r["paths"]).map { SkillFileData(path: s($0), bytes: utf8("text")) }
+                try eq(try fieldCode { _ = try seal(files) }, "bad_row", s(r["name"]))
+            }
+        }
+        check("rows: a vault and the directory of repo names") {
+            for name in ["vault", "directory"] {
+                let c = o(rw[name])
+                let directory = name == "directory"
+                let id = s(c["id"])
+                let listed = o(c["summary"])
+                let summary = s(listed["plain"])
+                try eq(summary == repoDirectorySummary(), directory)
+                try eq(try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(listed["sealed"])), summary)
+                try boundAs(try vaultSummarySeal(kid: rwKid, accountKey: rwKey, id: id, summary: summary), listed["sealed"])
+                for entry in a(c["entries"]).map(o) {
+                    let plain = s(entry["plain"])
+                    try eq(try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: sealedText(entry["sealed"])), plain)
+                    let fresh = try directory
+                        ? repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: plain)
+                        : vaultEntrySeal(kid: rwKid, accountKey: rwKey, id: id, content: plain)
+                    try boundAs(fresh, entry["sealed"])
+                }
+            }
+            let id = s(o(rw["directory"])["id"])
+            let read = o(o(rw["directory"])["read"])
+            let got = try repoDirectoryRead(kid: rwKid, accountKey: rwKey, id: id, entries: a(read["entries"]).map { s($0) })
+            var names: [String: String] = [:]
+            for n in a(read["names"]).map(o) { names[s(n["repo"])] = s(n["name"]) }
+            try eq(got.names, names)
+            try eq(UInt64(got.skipped), u(read["skipped"]))
+            for key in a(rw["repo_keys_refused"]).map({ s($0) }) {
+                try eq(try fieldCode { _ = try repoDirectoryEntrySeal(kid: rwKid, accountKey: rwKey, id: id, repoKey: key) }, "bad_row", key)
+            }
+            for c in a(rw["texts_refused"]).map(o) {
+                let (kid, record, text) = (s(c["kid"]), s(c["id"]), s(c["text"]))
+                let code = try fieldCode {
+                    switch s(c["row"]) {
+                    case "fact": _ = try factOpen(kid: kid, accountKey: rwK(kid), id: record, content: text)
+                    case "summary": _ = try vaultSummaryOpen(kid: kid, accountKey: rwK(kid), id: record, text: text)
+                    default: _ = try vaultEntryOpen(kid: kid, accountKey: rwK(kid), id: record, text: text)
+                    }
+                }
+                try eq(code, s(c["code"]), s(c["name"]))
+            }
+        }
+
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 235)
+        XCTAssertEqual(passed, 239)
     }
 }
 

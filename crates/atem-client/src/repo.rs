@@ -161,9 +161,15 @@ pub fn repo_key_hash_from_mac(kid: &str, mac: &[u8]) -> Result<String> {
 /// The software form: `h1.<kid>.<hex HMAC-SHA256(k, repo key)>` under
 /// `key` (a `K` generation and its kid).
 pub fn repo_key_hash(key: &BackupKey, repo_key: &str) -> Result<String> {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key.k[..]).expect("HMAC accepts 32 bytes");
-    mac.update(repo_key_hash_input(repo_key));
-    repo_key_hash_from_mac(&key.kid, &mac.finalize().into_bytes())
+    keyed_hash(&key.kid, &key.k, repo_key_hash_input(repo_key))
+}
+
+/// The keyed hash of any value a row carries one of (a repo key, a fact's
+/// content; [`crate::rows`]).
+pub(crate) fn keyed_hash(kid: &str, key: &[u8; 32], value: &[u8]) -> Result<String> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts 32 bytes");
+    mac.update(value);
+    repo_key_hash_from_mac(kid, &mac.finalize().into_bytes())
 }
 
 /// Whether `text` is a keyed hash's form: `h1.<kid>.<64 lowercase hex>`.
