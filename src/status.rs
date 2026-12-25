@@ -2834,7 +2834,7 @@ pub(crate) mod tests {
             "{:?}",
             broken.notes
         );
-        std::fs::remove_file(&cred.device_keys).unwrap();
+        std::fs::remove_file(&cred.device_keys_sealed).unwrap();
         write_device_keys(dir.path());
         // Since the cutover a pairing starts its custody state: custody
         // pending until its first rotation (the plain keys on disk).

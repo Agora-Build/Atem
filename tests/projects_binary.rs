@@ -292,6 +292,7 @@ fn connect_service(router: &mut Router, rig: &Rig) -> Channel {
                     handle,
                     attached,
                     custodian: Custodian::new("svc-web"),
+                    cred: None,
                 };
             }
             Err((code, _)) if code == "busy" && Instant::now() < deadline => {
