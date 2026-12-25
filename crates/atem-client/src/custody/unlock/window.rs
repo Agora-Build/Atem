@@ -8,7 +8,7 @@
 //!    distinct stale-key confirmation, which states the key's age in days,
 //!    the host and the date `created_at` + 24 hours ([`StaleKey`]): "The
 //!    age, the host and the date are normative; the wording is the app's"
-//!    ([`StaleKey::text`] is the vectors' example). Auto-unlock never
+//!    ([`StaleKey::text`] is the vectors' example). An automatic unlock never
 //!    releases beyond W.
 //! 2. **The keep-alive.** An unlocked host rotates at least every
 //!    [`KEEP_ALIVE_MS`] (24 hours), so while it is in use its newest copy is

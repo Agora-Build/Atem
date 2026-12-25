@@ -42,7 +42,7 @@
 use std::collections::VecDeque;
 use std::sync::mpsc;
 
-use atem_client::custody::unlock::{GrantCode, GrantRefusal, Step};
+use atem_client::custody::unlock::{Ask, AskedBy, GrantCode, GrantRefusal, Step};
 use atem_client::encoding::Hash32;
 use atem_client::push::{RELAY_SKEW_MS, UnlockReason};
 use atem_client::session::r9::{SessionError, code};
@@ -275,7 +275,14 @@ impl Carrier {
                 let pending = self
                     .unlocks
                     .pending(&get.unlock_id, now)
-                    .and_then(|(r, s)| UnlockPending::new(&get.id, &get.unlock_id, &r, &s).ok());
+                    .and_then(|(r, s)| {
+                        let ask = Ask {
+                            by: AskedBy::Person,
+                            why: None,
+                            machine: None,
+                        };
+                        UnlockPending::new(&get.id, &get.unlock_id, &r, &s, ask).ok()
+                    });
                 return match pending {
                     Some(pending) => reply(pending.to_json().to_string().into_bytes()),
                     None => reply(UnlockError::StaleTarget.to_error(Some(&get.id)).to_bytes()),

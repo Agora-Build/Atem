@@ -4551,36 +4551,6 @@
       "note": "C1: beyond W only through the stale-key confirmation, which states the age in days and the date"
     },
     {
-      "name": "auto-within-window",
-      "custodian": "dev-mac",
-      "head": 7,
-      "held": "e2-dev-mac",
-      "request": "for-epoch-2",
-      "custodian_wall": 1793264160000,
-      "custodian_high_water": 0,
-      "mode": "auto",
-      "window_ms": 604800000,
-      "expect": {
-        "outcome": "auto_release",
-        "confirmations": []
-      }
-    },
-    {
-      "name": "auto-past-the-window",
-      "custodian": "dev-mac",
-      "head": 7,
-      "held": "e2-dev-mac",
-      "request": "past-window",
-      "custodian_wall": 1793868901000,
-      "custodian_high_water": 0,
-      "mode": "auto",
-      "window_ms": 604800000,
-      "expect": {
-        "outcome": "copy_too_old"
-      },
-      "note": "C1: auto-unlock never releases beyond W"
-    },
-    {
       "name": "clock-set-back",
       "custodian": "dev-mac",
       "head": 7,

@@ -140,8 +140,9 @@ pub enum Need {
     /// answer drafts a device-list entry only a manager signs).
     HostEncKey,
     /// `unlock_get` and `unlock_answer` (unlock custody's carrier,
-    /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`): a
-    /// `native` member; the host also checks that it is a custodian at its
+    /// e2e-encryption.md "Unlock custody (#234)", feature `host.unlock`),
+    /// and `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
+    /// ([`crate::session::creds`], feature `host.creds`): a `native` member; the host also checks that it is a custodian at its
     /// committed head when it handles the request
     /// ([`crate::session::unlock::may_unlock`]: in effect, holding `manage`,
     /// with a P-256 `auth_key`), as for `host_enc_key_get`. A service or a
@@ -187,7 +188,11 @@ impl Need {
             ("session", crate::session::host_senders_status::REQUEST) => Need::HostSendersStatus,
             ("session", "alert_list") => Need::Alerts,
             ("session", "host_enc_key_get" | "host_enc_key_new") => Need::HostEncKey,
-            ("session", "unlock_get" | "unlock_answer") => Need::Unlock,
+            (
+                "session",
+                "unlock_get" | "unlock_answer" | "cred_requests" | "cred_answer" | "host_lock"
+                | "unlock_begin",
+            ) => Need::Unlock,
             ("session", "key_get" | "key_put") => Need::Keys,
             // Agent workspaces (`host.workspaces`, designs/agent-workspaces.md
             // §4): listing and browsing them, and choosing or creating one

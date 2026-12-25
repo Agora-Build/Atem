@@ -76,9 +76,20 @@
 //!   HPKE open, the bridge), the Station's put check and deletions, a
 //!   custodian's checks of an unlock request, its release log and its grant
 //!   (`UnlockGrantRequest`, purpose `UnlockGrant`, a fresh confirmation
-//!   every time, finished at the list and clock after the prompt), the
+//!   every time, or `UnlockGrantRoutine` for an automatic unlock, finished
+//!   at the list and clock after the prompt), the
 //!   host's check of a grant, and the `host.unlock` ops' messages; the
 //!   `unlock_requested` hint is [`push`]'s;
+//! - [`auto_unlock`]: what an unlock says of itself (`ask`, its machine
+//!   proof) and automatic unlock (designs/credentials.md "Unlock"):
+//!   `unlock_check_request_auto` decides whether a custodian's app grants a
+//!   request with no confirmation, or which condition sends it to a person;
+//! - [`cred_requests`]: credential requests and a host's lock state
+//!   (designs/credentials.md "Requests", "Lock states"): the access request
+//!   and its `cred_requested` hint, the answers to the `host.creds` ops
+//!   (`ClientConnection::send_cred_requests`, `send_cred_answer`,
+//!   `send_host_lock` and `send_unlock_begin` send them), and `CredState`,
+//!   a welcome's `cred` and a `cred_changed`'s;
 //! - [`account_key`]: K rotation v2 (e2e-encryption.md "K rotation v2
 //!   (#234)"): the current kid at a log's head, a manager's state and grant
 //!   (`KeyStatementRequest`, purpose `KeyState` or `KeyGrant`, both
@@ -131,8 +142,10 @@ uniffi::setup_scaffolding!();
 mod macros;
 
 pub mod account_key;
+pub mod auto_unlock;
 pub mod connection;
 pub mod control;
+pub mod cred_requests;
 pub mod credentials;
 pub mod custody;
 pub mod encoding;

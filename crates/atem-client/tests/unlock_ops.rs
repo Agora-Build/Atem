@@ -9,8 +9,8 @@ mod support;
 
 use atem_client::channel::Principal;
 use atem_client::custody::unlock::{
-    Answer, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, RequestRefusal, Step,
-    UNLOCK_TTL_MS,
+    Answer, Ask, AskedBy, DeniedCode, GrantCode, GrantRefusal, GrantWire, HeldKid, RequestRefusal,
+    Step, UNLOCK_TTL_MS,
 };
 use atem_client::encoding::Hash32;
 use atem_client::membership::{Action, Entry, HostNow, Membership, Role, RolesChange};
@@ -60,6 +60,14 @@ fn grant() -> GrantWire {
 
 fn request() -> Vec<u8> {
     b"an atem-unlock-request-v1 statement".to_vec()
+}
+
+fn person() -> Ask {
+    Ask {
+        by: AskedBy::Person,
+        why: None,
+        machine: None,
+    }
 }
 
 /// The feature and who may send its ops.
@@ -142,11 +150,12 @@ fn unlock_get_is_read_exactly() {
     assert!(UnlockGet::decode(b"not json").is_err());
 }
 
-/// `unlock_pending{re, unlock_id, request, signature}`: the request's exact
-/// bytes (1 byte to 1 KiB) and its 64-byte signature, standard base64.
+/// `unlock_pending{re, unlock_id, request, signature, ask}`: the request's
+/// exact bytes (1 byte to 1 KiB) and its 64-byte signature, standard base64,
+/// and the unlock's `ask` (its forms: `tests/cred_requests.rs`).
 #[test]
 fn unlock_pending_is_read_exactly() {
-    let pending = UnlockPending::new(RE, UNLOCK_ID, &request(), &[9; 64]).unwrap();
+    let pending = UnlockPending::new(RE, UNLOCK_ID, &request(), &[9; 64], person()).unwrap();
     let message = pending.to_json();
     let data = &message["data"];
     assert_eq!(message["type"], "session");
@@ -156,7 +165,8 @@ fn unlock_pending_is_read_exactly() {
     assert_eq!(data["unlock_id"], UNLOCK_ID);
     assert_eq!(data["request"], STANDARD.encode(request()));
     assert_eq!(data["signature"], STANDARD.encode([9u8; 64]));
-    assert_eq!(data.as_object().unwrap().len(), 7);
+    assert_eq!(data["ask"], json!({"by": "person"}));
+    assert_eq!(data.as_object().unwrap().len(), 8);
     assert_ne!(pending.id, RE, "an answer's own fresh id");
     let read = UnlockPending::from_data(data).unwrap();
     assert_eq!(read, pending);
@@ -190,12 +200,36 @@ fn unlock_pending_is_read_exactly() {
         Ok(Incoming::UnlockPending(p)) if *p == pending
     ));
     // At the bounds.
-    assert!(UnlockPending::new(RE, UNLOCK_ID, &[7; 1024], &[9; 64]).is_ok());
-    assert!(UnlockPending::new(RE, UNLOCK_ID, &[7; 1025], &[9; 64]).is_err());
-    assert!(UnlockPending::new(RE, UNLOCK_ID, &[], &[9; 64]).is_err());
-    assert!(UnlockPending::new(RE, V5, &request(), &[9; 64]).is_err());
-    assert!(UnlockPending::new("re", UNLOCK_ID, &request(), &[9; 64]).is_err());
-    let at_bound = UnlockPending::new(RE, UNLOCK_ID, &[7; 1024], &[9; 64]).unwrap();
+    assert!(UnlockPending::new(RE, UNLOCK_ID, &[7; 1024], &[9; 64], person()).is_ok());
+    assert!(UnlockPending::new(RE, UNLOCK_ID, &[7; 1025], &[9; 64], person()).is_err());
+    assert!(UnlockPending::new(RE, UNLOCK_ID, &[], &[9; 64], person()).is_err());
+    assert!(UnlockPending::new(RE, V5, &request(), &[9; 64], person()).is_err());
+    assert!(UnlockPending::new("re", UNLOCK_ID, &request(), &[9; 64], person()).is_err());
+    // An `ask` its reader would refuse isn't written.
+    for (ask, field) in [
+        (
+            Ask {
+                by: AskedBy::Session {
+                    session_id: "ses-1".into(),
+                },
+                ..person()
+            },
+            "session_id",
+        ),
+        (
+            Ask {
+                why: Some(" ".into()),
+                ..person()
+            },
+            "why",
+        ),
+    ] {
+        assert_eq!(
+            UnlockPending::new(RE, UNLOCK_ID, &request(), &[9; 64], ask),
+            Err(field)
+        );
+    }
+    let at_bound = UnlockPending::new(RE, UNLOCK_ID, &[7; 1024], &[9; 64], person()).unwrap();
     assert!(UnlockPending::from_data(&at_bound.to_json()["data"]).is_ok());
     for (what, m) in [
         (
@@ -206,6 +240,11 @@ fn unlock_pending_is_read_exactly() {
         (
             "no signature",
             edited(&message, &|m| remove(m, "signature")),
+        ),
+        ("no ask", edited(&message, &|m| remove(m, "ask"))),
+        (
+            "an ask of nobody",
+            edited(&message, &|m| m["data"]["ask"] = json!({})),
         ),
         (
             "a request_id",

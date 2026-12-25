@@ -607,7 +607,7 @@ fn recheck(
         ));
     }
     let held = require_held(list, Some(checked.held()), &request.device_id)?;
-    let verdict = release_verdict(request, held, now_ms, checked.mode())?;
+    let verdict = release_verdict(request, held, now_ms, checked.release())?;
     if verdict.confirmations() != checked.verdict().confirmations() {
         return Err(RequestRefusal::new(
             DeniedCode::CopyTooOld,

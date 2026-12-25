@@ -2547,6 +2547,22 @@ fn push_hint() {
         run.get(field);
     }
     run.pass("astation_message*: run by tests/astation_message_hint.rs");
+    // The cred_requested entries (designs/credentials.md "Requests"): their
+    // runner is tests/cred_request_hint.rs
+    // (`the_push_hint_files_cred_vectors`).
+    for field in [
+        "cred_cross_kind",
+        "cred_note",
+        "cred_requested",
+        "cred_requested_acks",
+        "cred_requested_details",
+        "cred_requested_invalid",
+        "cred_requested_invalid_acks",
+        "cred_requested_sequences",
+    ] {
+        run.get(field);
+    }
+    run.pass("cred_*: run by tests/cred_request_hint.rs");
     run.finish();
 }
 
@@ -9926,6 +9942,7 @@ fn welcome_cases(log: &Membership) -> Vec<Value> {
         channel_id: s(&load("r9-vectors-channel-handshake"), "channel_id").into(),
         verifier: None,
         display_name: None,
+        cred: None,
     };
     let with = |verifier: Option<VerifierInventory>| {
         let mut w = base.clone();

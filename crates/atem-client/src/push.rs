@@ -103,6 +103,21 @@
 //! duplicate. The other verifiers refuse it `malformed`, and its verifier
 //! theirs.
 //!
+//! A seventh kind, **`cred_requested`** (designs/credentials.md "Requests",
+//! feature `host.creds`), tells every custodian at the host's committed head
+//! that an agent asks for access to a credential: an open hint per custodian
+//! ([`cred_request_hint`], the request itself sealed to its `enc_key`) and
+//! one resolved hint when the request ends ([`cred_request_resolved_hint`]:
+//! `approved`, `denied` or `ended`). It is built and carried as an
+//! `unlock_requested` hint is, under its own identity ([`CredRequestKey`],
+//! [`Identity::CredRequestOpen`], [`Identity::CredRequestResolved`]), but for
+//! its window: the request stays open for 24 hours and a hint for 15
+//! minutes, so every hint's window, the resolved one's too, starts when the
+//! host signs it. A custodian gets one open hint per request; the request
+//! stays readable over the host's channel ([`crate::session::creds`]) after
+//! that. [`HostCredRequest`] is the host's record of one request. The other
+//! verifiers refuse it `malformed`, and its verifier theirs.
+//!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
 //! `recipient.device_id` for a hint and `device_id` for a seen; every match,
@@ -115,6 +130,7 @@ use zeroize::Zeroizing;
 use crate::SignedObject;
 use crate::account_key::KeyNeed;
 use crate::canonical::jcs;
+use crate::credentials::CredRequest;
 use crate::custody::custodians;
 use crate::custody::unlock::{Ended, UNLOCK_TTL_MS};
 use crate::domain;
@@ -163,6 +179,9 @@ pub const TASK_KIND: &str = "task_status";
 pub const KEY_KIND: &str = "key_needed";
 /// The `kind` of the `astation_message` hint (and of its ack entry).
 pub const ASTATION_MESSAGE_KIND: &str = "astation_message";
+/// The `kind` of the `cred_requested` hint, open and resolved (and of their
+/// ack entries).
+pub const CRED_REQUEST_KIND: &str = "cred_requested";
 /// A `task_status` hint's sealed `detail` is at most this long: an alert's
 /// reason's bound, so the hint stays a small push payload. The host cuts a
 /// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
@@ -503,6 +522,71 @@ impl KeyNeedKey {
     }
 }
 
+/// The access request a `cred_requested` hint is about: its `request_id`
+/// within the host's account, genesis and trust generation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CredRequestKey {
+    pub account_id: String,
+    /// Lowercase hex (a public value: ordered for maps).
+    pub genesis_hash: String,
+    pub host_id: String,
+    pub host_trust_gen: u64,
+    /// The request's UUID v4.
+    pub request_id: String,
+}
+
+impl CredRequestKey {
+    /// The request `request_id` of host `host_id` (at `host_trust_gen`) of the
+    /// account `log` names.
+    pub fn new(log: &Membership, host_id: &str, host_trust_gen: u64, request_id: &str) -> Self {
+        CredRequestKey {
+            account_id: log.account_id().into(),
+            genesis_hash: log.genesis_hash().to_hex(),
+            host_id: host_id.into(),
+            host_trust_gen,
+            request_id: request_id.into(),
+        }
+    }
+
+    fn fields(&self, out: &mut Map<String, Value>) {
+        out.insert("account_id".into(), json!(self.account_id));
+        out.insert("genesis_hash".into(), json!(self.genesis_hash));
+        out.insert("host_id".into(), json!(self.host_id));
+        out.insert("host_trust_gen".into(), json!(self.host_trust_gen));
+        out.insert("request_id".into(), json!(self.request_id));
+    }
+
+    /// The five fields, read strictly: non-empty account and host, the
+    /// genesis as 64 lowercase hex, a generation from 1 to 2^53−1, a
+    /// lowercase UUID v4.
+    fn read(o: &Map<String, Value>) -> Result<CredRequestKey> {
+        let s = |k: &'static str| -> Result<String> {
+            o.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(Error::Malformed(k))
+        };
+        Ok(CredRequestKey {
+            account_id: s("account_id")?,
+            genesis_hash: Hash32::from_hex(&s("genesis_hash")?)?.to_hex(),
+            host_id: s("host_id")?,
+            host_trust_gen: o
+                .get("host_trust_gen")
+                .and_then(Value::as_u64)
+                .filter(|g| (1..=crate::canonical::MAX_SAFE_INTEGER).contains(g))
+                .ok_or(Error::Malformed("host_trust_gen"))?,
+            request_id: s("request_id").and_then(|id| {
+                if is_uuid_v4(&id) {
+                    Ok(id)
+                } else {
+                    Err(Error::Malformed("request_id"))
+                }
+            })?,
+        })
+    }
+}
+
 /// The full identity (`push_ack` entries name it).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Identity {
@@ -555,11 +639,19 @@ pub enum Identity {
         created_at: u64,
         device_id: String,
     },
+    /// A `cred_requested` hint for one custodian.
+    CredRequestOpen {
+        key: CredRequestKey,
+        device_id: String,
+    },
+    /// An access request's resolved hint.
+    CredRequestResolved {
+        key: CredRequestKey,
+    },
 }
 
 impl Identity {
-    /// The approval an identity is about; none for an alert's, an unlock's
-    /// or a task's.
+    /// The approval an identity is about; none for another kind's.
     pub fn key(&self) -> Option<&ApprovalKey> {
         match self {
             Identity::Open { key, .. }
@@ -571,7 +663,19 @@ impl Identity {
             | Identity::Task { .. }
             | Identity::KeyOpen { .. }
             | Identity::KeyResolved { .. }
-            | Identity::AstationMessage { .. } => None,
+            | Identity::AstationMessage { .. }
+            | Identity::CredRequestOpen { .. }
+            | Identity::CredRequestResolved { .. } => None,
+        }
+    }
+
+    /// The access request a `cred_requested` hint's identity is about.
+    pub fn cred_request_key(&self) -> Option<&CredRequestKey> {
+        match self {
+            Identity::CredRequestOpen { key, .. } | Identity::CredRequestResolved { key } => {
+                Some(key)
+            }
+            _ => None,
         }
     }
 
@@ -666,6 +770,17 @@ impl Identity {
                 o.insert("created_at".into(), json!(created_at));
                 o.insert("device_id".into(), json!(device_id));
             }
+            Identity::CredRequestOpen { key, device_id } => {
+                o.insert("kind".into(), json!(CRED_REQUEST_KIND));
+                key.fields(&mut o);
+                o.insert("state".into(), json!("open"));
+                o.insert("device_id".into(), json!(device_id));
+            }
+            Identity::CredRequestResolved { key } => {
+                o.insert("kind".into(), json!(CRED_REQUEST_KIND));
+                key.fields(&mut o);
+                o.insert("state".into(), json!("resolved"));
+            }
         }
         Value::Object(o)
     }
@@ -724,6 +839,26 @@ impl Identity {
                     8,
                 ),
                 Some("resolved") => (Identity::KeyResolved { key }, 7),
+                _ => return Err(Error::Malformed("ack state")),
+            };
+            if o.len() != n {
+                return Err(Error::Malformed("unknown field in an ack"));
+            }
+            return Ok(identity);
+        }
+        // A `cred_requested` hint's ack: an unlock's, with `request_id`
+        // (designs/credentials.md "Requests").
+        if o.get("kind").and_then(Value::as_str) == Some(CRED_REQUEST_KIND) {
+            let key = CredRequestKey::read(o)?;
+            let (identity, n) = match o.get("state").and_then(Value::as_str) {
+                Some("open") => (
+                    Identity::CredRequestOpen {
+                        key,
+                        device_id: device()?,
+                    },
+                    8,
+                ),
+                Some("resolved") => (Identity::CredRequestResolved { key }, 7),
                 _ => return Err(Error::Malformed("ack state")),
             };
             if o.len() != n {
@@ -3315,6 +3450,445 @@ fn key_identity(key: &KeyNeedKey, state: &KeyHintState) -> Identity {
     }
 }
 
+// ------------------------------------------ the cred_requested hint
+
+/// The sealed plaintext of an open `cred_requested` hint: the request
+/// itself, as its `jcs`.
+fn cred_request_plain(request: &CredRequest) -> Result<Zeroizing<Vec<u8>>> {
+    request
+        .check()
+        .map_err(|_| Error::Malformed("an access request"))?;
+    Ok(Zeroizing::new(jcs(&request.to_json())?.into_bytes()))
+}
+
+/// Exactly a canonical request (anything else refused).
+fn read_cred_request(plain: &[u8]) -> Result<CredRequest> {
+    let value = crate::canonical::parse_payload(plain)?;
+    let request =
+        CredRequest::from_json(&value).map_err(|_| Error::Malformed("an access request"))?;
+    if *cred_request_plain(&request)? != plain {
+        return Err(Error::Malformed("plaintext not canonical"));
+    }
+    Ok(request)
+}
+
+/// Why an access request ended: the resolved hint's `reason`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CredRequestReason {
+    /// A custodian approved it.
+    Approved,
+    /// A custodian denied it.
+    Denied,
+    /// Its session ended, or its 24 hours passed.
+    Ended,
+}
+
+impl CredRequestReason {
+    pub const ALL: [CredRequestReason; 3] = [
+        CredRequestReason::Approved,
+        CredRequestReason::Denied,
+        CredRequestReason::Ended,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CredRequestReason::Approved => "approved",
+            CredRequestReason::Denied => "denied",
+            CredRequestReason::Ended => "ended",
+        }
+    }
+
+    /// Exactly one of the three.
+    pub fn of_str(reason: &str) -> Option<CredRequestReason> {
+        CredRequestReason::ALL
+            .into_iter()
+            .find(|r| r.as_str() == reason)
+    }
+}
+
+/// `info = enc(["atem-push-seal-v1", account_id, genesis_hash, host_id,
+/// u64(host_trust_gen), "cred_requested", request_id, u64(created_at),
+/// u64(expires_at), device_id, enc_kid])`: an unlock's layout (11 fields)
+/// with this kind and the `request_id`, so no kind's sealed part opens as
+/// another's.
+pub fn cred_request_seal_info(
+    key: &CredRequestKey,
+    created_at: u64,
+    expires_at: u64,
+    device_id: &str,
+    enc_kid: &str,
+) -> Result<Vec<u8>> {
+    let genesis = Hash32::from_hex(&key.genesis_hash)?;
+    Ok(enc(&[
+        domain::PUSH_SEAL.as_bytes(),
+        key.account_id.as_bytes(),
+        genesis.as_bytes(),
+        key.host_id.as_bytes(),
+        &u64_field(key.host_trust_gen),
+        CRED_REQUEST_KIND.as_bytes(),
+        key.request_id.as_bytes(),
+        &u64_field(created_at),
+        &u64_field(expires_at),
+        device_id.as_bytes(),
+        enc_kid.as_bytes(),
+    ]))
+}
+
+/// The fields every `cred_requested` hint has, at the window that starts at
+/// `created_at`: a UUID v4 `request_id`, times within 2^53−1.
+fn cred_request_head(
+    key: &CredRequestKey,
+    state: &str,
+    created_at: u64,
+) -> Result<Map<String, Value>> {
+    if !is_uuid_v4(&key.request_id) {
+        return Err(Error::Malformed("request_id"));
+    }
+    let expires_at = created_at.saturating_add(MAX_HINT_LIFETIME_MS);
+    if expires_at > crate::canonical::MAX_SAFE_INTEGER {
+        return Err(Error::Malformed("created_at"));
+    }
+    let mut o = Map::new();
+    o.insert("type".into(), json!("atem-push-hint"));
+    o.insert("v".into(), json!(1));
+    o.insert("kind".into(), json!(CRED_REQUEST_KIND));
+    key.fields(&mut o);
+    o.insert("created_at".into(), json!(created_at));
+    o.insert("expires_at".into(), json!(expires_at));
+    o.insert("state".into(), json!(state));
+    Ok(o)
+}
+
+/// One open hint, its seal made by `seal` from the custodian's key, the
+/// `info` and the plaintext.
+#[allow(clippy::too_many_arguments)]
+fn sign_cred_request(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &CredRequestKey,
+    created_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    request: &CredRequest,
+    seal: impl FnOnce(&[u8; 32], &[u8], &[u8]) -> Result<Sealed>,
+) -> Result<SignedObject> {
+    if request.request_id != key.request_id {
+        return Err(Error::Malformed("request_id"));
+    }
+    let mut o = cred_request_head(key, "open", created_at)?;
+    let kid = enc_kid(enc_key)?;
+    let expires_at = created_at + MAX_HINT_LIFETIME_MS;
+    let info = cred_request_seal_info(key, created_at, expires_at, device_id, &kid)?;
+    let recipient = enc_key.as_32().ok_or(Error::BadKey)?;
+    let sealed = seal(recipient, &info, &cred_request_plain(request)?)?;
+    o.insert(
+        "recipient".into(),
+        json!({"device_id": device_id, "enc_kid": kid}),
+    );
+    o.insert("sealed_hash".into(), json!(sealed.hash().to_hex()));
+    Ok(
+        SignedObject::sign(provider, host_key, Value::Object(o))?.with_sealed(SealedPart {
+            enc: sealed.enc.to_vec(),
+            ct: sealed.ct,
+        }),
+    )
+}
+
+/// The host signs one open `cred_requested` hint for the custodian
+/// `device_id`, the `request` that `key` names sealed to its `enc_key`
+/// (with `host_channel_key` behind `provider`). Its window is exactly
+/// 900,000 ms ([`MAX_HINT_LIFETIME_MS`]) from `created_at`, when it is
+/// signed.
+pub fn cred_request_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &CredRequestKey,
+    created_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    request: &CredRequest,
+) -> Result<SignedObject> {
+    sign_cred_request(
+        provider,
+        host_key,
+        key,
+        created_at,
+        device_id,
+        enc_key,
+        request,
+        |recipient, info, plain| hpke::seal(recipient, info, b"", plain),
+    )
+}
+
+/// `cred_request_hint` with the HPKE ephemeral `DeriveKeyPair(ikm_e)`
+/// (known-answer vectors only).
+#[cfg(feature = "test-vectors")]
+#[allow(clippy::too_many_arguments)]
+pub fn cred_request_hint_with_ikm(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &CredRequestKey,
+    created_at: u64,
+    device_id: &str,
+    enc_key: &PublicKey,
+    request: &CredRequest,
+    ikm_e: &[u8; 32],
+) -> Result<SignedObject> {
+    sign_cred_request(
+        provider,
+        host_key,
+        key,
+        created_at,
+        device_id,
+        enc_key,
+        request,
+        |recipient, info, plain| hpke::seal_with_ikm(recipient, info, b"", plain, ikm_e),
+    )
+}
+
+/// The host signs a request's resolved hint: its identity, why it ended and
+/// when; no recipient and no sealed part. It closes every custodian's card.
+/// Its window starts at `resolved_at`: the request may end hours after its
+/// open hints did.
+pub fn cred_request_resolved_hint(
+    provider: &dyn KeyProvider,
+    host_key: &KeyId,
+    key: &CredRequestKey,
+    reason: CredRequestReason,
+    resolved_at: u64,
+) -> Result<SignedObject> {
+    let mut o = cred_request_head(key, "resolved", resolved_at)?;
+    o.insert("reason".into(), json!(reason.as_str()));
+    o.insert("resolved_at".into(), json!(resolved_at));
+    SignedObject::sign(provider, host_key, Value::Object(o))
+}
+
+/// A `cred_requested` hint's own part: an open's custodian and seal, or a
+/// resolved's reason and time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CredRequestHintState {
+    Open {
+        device_id: String,
+        enc_kid: String,
+        sealed_hash: Hash32,
+    },
+    Resolved {
+        reason: CredRequestReason,
+        resolved_at: u64,
+    },
+}
+
+/// A verified `cred_requested` hint. Its fields are private: only
+/// [`CredRequestHint::verify`] makes one, so a hint can only be opened (its
+/// decryption `info` built from its fields) after its signature verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredRequestHint {
+    object: SignedObject,
+    key: CredRequestKey,
+    created_at: u64,
+    expires_at: u64,
+    state: CredRequestHintState,
+}
+
+/// The fields every `cred_requested` hint has; an open adds `recipient` and
+/// `sealed_hash`, a resolved `reason` and `resolved_at`.
+const CRED_REQUEST_FIELDS: [&str; 11] = [
+    "type",
+    "v",
+    "kind",
+    "account_id",
+    "genesis_hash",
+    "host_id",
+    "host_trust_gen",
+    "request_id",
+    "created_at",
+    "expires_at",
+    "state",
+];
+
+impl CredRequestHint {
+    pub fn object(&self) -> &SignedObject {
+        &self.object
+    }
+    pub fn key(&self) -> &CredRequestKey {
+        &self.key
+    }
+    pub fn created_at(&self) -> u64 {
+        self.created_at
+    }
+    pub fn expires_at(&self) -> u64 {
+        self.expires_at
+    }
+    pub fn state(&self) -> &CredRequestHintState {
+        &self.state
+    }
+
+    /// §R9.9's verification, in an open approval hint's order: exact fields
+    /// (an unknown field, another `kind` or `state`, another kind's ids, a
+    /// `reason` no request ends with, a `request_id` that isn't a lowercase
+    /// UUID v4: `malformed`), signature by the host's newest key, binding,
+    /// `expires_at > created_at` and ≤ 15 min (`invalid_times`), skew (the
+    /// verifier's rule; the relay's only for an open), staleness
+    /// (`expires_at + 300 s`). The sealed part is checked by
+    /// [`HintBook::offer_cred_request`] after the duplicate check, and by
+    /// [`CredRequestHint::open`].
+    pub fn verify(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<CredRequestHint, Refusal> {
+        Self::verify_reporting(object, log, now_ms, verifier).map_err(|(r, _)| r)
+    }
+
+    /// [`CredRequestHint::verify`], also naming the hint's identity in a refusal
+    /// once its signature verified (binding, times, skew, staleness): the
+    /// relay acknowledges every hint it can identify.
+    pub fn verify_reporting(
+        object: &SignedObject,
+        log: &Membership,
+        now_ms: u64,
+        verifier: Verifier,
+    ) -> std::result::Result<CredRequestHint, Reported> {
+        let unidentified = |r: Refusal| (r, None);
+        if object.body_type() != "atem-push-hint" {
+            return Err(unidentified(Refusal::Malformed("type")));
+        }
+        let o = object
+            .body()
+            .as_object()
+            .ok_or(unidentified(Refusal::Malformed("body")))?;
+        if o.get("kind").and_then(Value::as_str) != Some(CRED_REQUEST_KIND) {
+            return Err(unidentified(Refusal::Malformed("kind")));
+        }
+        let open = match o.get("state").and_then(Value::as_str) {
+            Some("open") => true,
+            Some("resolved") => false,
+            _ => return Err(unidentified(Refusal::Malformed("state"))),
+        };
+        let own: [&str; 2] = if open {
+            ["recipient", "sealed_hash"]
+        } else {
+            ["reason", "resolved_at"]
+        };
+        if o.len() != CRED_REQUEST_FIELDS.len() + own.len()
+            || !o
+                .keys()
+                .all(|k| CRED_REQUEST_FIELDS.contains(&k.as_str()) || own.contains(&k.as_str()))
+        {
+            return Err(unidentified(Refusal::Malformed("fields")));
+        }
+        let key =
+            CredRequestKey::read(o).map_err(|_| unidentified(Refusal::Malformed("identity")))?;
+        let created_at = u64_of(o, "created_at").map_err(unidentified)?;
+        let expires_at = u64_of(o, "expires_at").map_err(unidentified)?;
+        let state = if open {
+            let (device_id, enc_kid, sealed_hash) = open_recipient(o).map_err(unidentified)?;
+            CredRequestHintState::Open {
+                device_id,
+                enc_kid,
+                sealed_hash,
+            }
+        } else {
+            CredRequestHintState::Resolved {
+                reason: o
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .and_then(CredRequestReason::of_str)
+                    .ok_or(unidentified(Refusal::Malformed("reason")))?,
+                resolved_at: u64_of(o, "resolved_at").map_err(unidentified)?,
+            }
+        };
+        let identity = cred_request_identity(&key, &state);
+        check_binding(
+            object,
+            (
+                &key.account_id,
+                &key.genesis_hash,
+                &key.host_id,
+                key.host_trust_gen,
+            ),
+            log,
+        )
+        .map_err(|(r, signed)| (r, signed.then(|| Box::new(identity.clone()))))?;
+        check_times(created_at, expires_at, now_ms, verifier, open)
+            .map_err(|r| (r, Some(Box::new(identity.clone()))))?;
+        Ok(CredRequestHint {
+            object: object.clone(),
+            key,
+            created_at,
+            expires_at,
+            state,
+        })
+    }
+
+    /// An open hint carries its sealed part, the one `sealed_hash` names; a
+    /// resolved hint carries none.
+    pub fn check_sealed(&self) -> std::result::Result<(), Refusal> {
+        match (&self.state, self.object.sealed()) {
+            (CredRequestHintState::Open { sealed_hash, .. }, Some(sealed))
+                if Hash32::of_enc(&[&sealed.enc, &sealed.ct]) == *sealed_hash =>
+            {
+                Ok(())
+            }
+            (CredRequestHintState::Resolved { .. }, None) => Ok(()),
+            _ => Err(Refusal::BadSealed),
+        }
+    }
+
+    pub fn identity(&self) -> Identity {
+        cred_request_identity(&self.key, &self.state)
+    }
+
+    /// The custodian opens its sealed part with its `enc_key` behind
+    /// `provider` (`enc_key_id`), as `device_id`, and gets the request.
+    /// A hint for another device or another `enc_key` (its `enc_kid`), or a
+    /// resolved hint, is refused before opening; a request with another
+    /// `request_id` than the hint's, after it.
+    pub fn open(
+        &self,
+        provider: &dyn KeyProvider,
+        enc_key_id: &KeyId,
+        device_id: &str,
+    ) -> Result<CredRequest> {
+        let CredRequestHintState::Open {
+            device_id: recipient,
+            enc_kid: kid,
+            ..
+        } = &self.state
+        else {
+            return Err(Error::Malformed("a resolved hint has no sealed part"));
+        };
+        if recipient != device_id {
+            return Err(Error::Malformed("not this device's hint"));
+        }
+        let ours = enc_kid(&provider.public_key(enc_key_id)?)?;
+        if !crate::encoding::ct_eq(ours.as_bytes(), kid.as_bytes()) {
+            return Err(Error::Malformed("not this enc_key's hint"));
+        }
+        self.check_sealed().map_err(|_| Error::OpenFailed)?;
+        let sealed = self.object.sealed().ok_or(Error::OpenFailed)?;
+        let info =
+            cred_request_seal_info(&self.key, self.created_at, self.expires_at, device_id, kid)?;
+        let plain = provider.hpke_open(enc_key_id, &sealed.enc, &sealed.ct, &info, b"")?;
+        let request = read_cred_request(&plain)?;
+        if request.request_id != self.key.request_id {
+            return Err(Error::Malformed("request_id"));
+        }
+        Ok(request)
+    }
+}
+
+fn cred_request_identity(key: &CredRequestKey, state: &CredRequestHintState) -> Identity {
+    match state {
+        CredRequestHintState::Open { device_id, .. } => Identity::CredRequestOpen {
+            key: key.clone(),
+            device_id: device_id.clone(),
+        },
+        CredRequestHintState::Resolved { .. } => Identity::CredRequestResolved { key: key.clone() },
+    }
+}
+
 // --------------------------------------------- the astation_message hint
 
 /// An `astation_message` hint's sealed `text` is at most this long: the
@@ -3717,6 +4291,9 @@ pub struct HintBook {
     /// The accepted `astation_message` hints, one per `hint_id` and device:
     /// nothing resolves or replaces one.
     astation_messages: BTreeMap<(TaskHintKey, String), AstationMessageHint>,
+    /// The accepted `cred_requested` hints, open and resolved.
+    cred_requests: BTreeMap<Identity, CredRequestHint>,
+    cred_requests_resolved: BTreeSet<CredRequestKey>,
 }
 
 impl HintBook {
@@ -3949,6 +4526,45 @@ impl HintBook {
             .find(|h| h.object == *object)
     }
 
+    /// Offers a verified `cred_requested` hint: a resolved hint dominates
+    /// its request's opens whatever order they arrive in; the same identity
+    /// with other bytes is [`Refusal::Duplicate`] (the first stays); a new
+    /// one must carry its sealed part if open, none if resolved
+    /// ([`CredRequestHint::check_sealed`]).
+    pub fn offer_cred_request(
+        &mut self,
+        hint: CredRequestHint,
+    ) -> std::result::Result<Accepted, Refusal> {
+        let identity = hint.identity();
+        if matches!(hint.state, CredRequestHintState::Open { .. })
+            && self.cred_requests_resolved.contains(&hint.key)
+        {
+            return Ok(Accepted::IgnoredAfterResolved);
+        }
+        if let Some(stored) = self.cred_requests.get(&identity) {
+            return if stored.object == hint.object {
+                Ok(Accepted::Idempotent)
+            } else {
+                Err(Refusal::Duplicate)
+            };
+        }
+        hint.check_sealed()?;
+        if matches!(hint.state, CredRequestHintState::Resolved { .. }) {
+            self.cred_requests_resolved.insert(hint.key.clone());
+        }
+        self.cred_requests.insert(identity, hint);
+        Ok(Accepted::Accepted)
+    }
+
+    /// The accepted `cred_requested` hint with exactly these bytes, if any.
+    pub fn stored_cred_request(&self, object: &SignedObject) -> Option<&CredRequestHint> {
+        self.cred_requests.values().find(|h| h.object == *object)
+    }
+
+    pub fn is_cred_request_resolved(&self, key: &CredRequestKey) -> bool {
+        self.cred_requests_resolved.contains(key)
+    }
+
     pub fn is_resolved(&self, key: &ApprovalKey) -> bool {
         self.resolved.contains(key)
     }
@@ -4007,6 +4623,15 @@ impl HintBook {
         });
         self.astation_messages
             .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
+        // An access request goes with its last hint, as an unlock does.
+        let live: BTreeSet<CredRequestKey> = self
+            .cred_requests
+            .values()
+            .filter(|h| h.expires_at + CLIENT_SKEW_MS > now_ms)
+            .map(|h| h.key.clone())
+            .collect();
+        self.cred_requests.retain(|_, h| live.contains(&h.key));
+        self.cred_requests_resolved.retain(|k| live.contains(k));
     }
 }
 
@@ -4190,11 +4815,10 @@ struct AlertState {
     sent: BTreeSet<(String, Stage)>,
 }
 
-/// One unlock's push state at the relay: each custodian's hint on the
-/// schedule of an open hint ([`stages`], [`send_now`]) from its own signed
-/// `created_at`, guarded by its `expires_at` (a custodian promoted while the
-/// unlock is open gets a hint signed later, ending with the unlock); a
-/// resolved hint cancels what is left and replaces what went, as an
+/// One unlock's push state at the relay, or one access request's: each
+/// custodian's hint on the schedule of an open hint ([`stages`], [`send_now`]) from its own signed
+/// `created_at`, guarded by its `expires_at` (a custodian promoted while it
+/// is open gets a hint signed later); a resolved hint cancels what is left and replaces what went, as an
 /// approval's does. There is no seen.
 #[derive(Debug, Clone, Default)]
 struct UnlockRelayState {
@@ -4253,6 +4877,9 @@ pub struct RelayLedger {
     /// The `astation_message` hints, by message and device, on a task
     /// hint's schedule (collapse id: `hint_id`).
     astation_messages: BTreeMap<(TaskHintKey, String), TaskRelayState>,
+    /// The `cred_requested` hints' requests, on an unlock's schedule
+    /// (collapse id: `request_id`).
+    cred_requests: BTreeMap<CredRequestKey, UnlockRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -4296,6 +4923,17 @@ impl RelayLedger {
             };
             return (verdict, Some(stored.identity()));
         }
+        if let Some(stored) = self.book.stored_cred_request(object) {
+            let verdict = match stored.state {
+                CredRequestHintState::Open { .. }
+                    if self.book.is_cred_request_resolved(&stored.key) =>
+                {
+                    Verdict::IgnoredAfterResolved
+                }
+                _ => Verdict::Idempotent,
+            };
+            return (verdict, Some(stored.identity()));
+        }
         if let Some(stored) = self.book.stored_task(object) {
             let verdict = if self.book.is_task_superseded(stored) {
                 Verdict::IgnoredAfterResolved
@@ -4322,6 +4960,9 @@ impl RelayLedger {
         }
         if object.body().get("kind").and_then(Value::as_str) == Some(ASTATION_MESSAGE_KIND) {
             return self.receive_astation_message(object, log, now);
+        }
+        if object.body().get("kind").and_then(Value::as_str) == Some(CRED_REQUEST_KIND) {
+            return self.receive_cred_request(object, log, now);
         }
         if object.body().get("kind").is_some() {
             return self.receive_alert(object, log, now);
@@ -4451,6 +5092,45 @@ impl RelayLedger {
                         .insert(device_id, (created_at, expires_at, now));
                 }
                 UnlockHintState::Resolved { .. } => unlock.resolved = true,
+            }
+        }
+        (verdict, Some(identity))
+    }
+
+    /// A `cred_requested` hint arrives: verified as the relay does
+    /// ([`Verifier::Relay`]: the skew bound for an open), offered to the
+    /// book (a resolved dominating its opens, identical bytes idempotent,
+    /// other bytes under its identity refused, a missing or mismatched
+    /// sealed part refused) and scheduled for its custodian.
+    fn receive_cred_request(
+        &mut self,
+        object: &SignedObject,
+        log: &Membership,
+        now: u64,
+    ) -> (Verdict, Option<Identity>) {
+        let hint = match CredRequestHint::verify_reporting(object, log, now, Verifier::Relay) {
+            Ok(h) => h,
+            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
+        };
+        let identity = hint.identity();
+        let key = hint.key.clone();
+        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
+        let state = hint.state.clone();
+        let verdict = match self.book.offer_cred_request(hint) {
+            Err(r) => return (Verdict::Refused(r), Some(identity)),
+            Ok(Accepted::Idempotent) => Verdict::Idempotent,
+            Ok(Accepted::IgnoredAfterResolved) => Verdict::IgnoredAfterResolved,
+            Ok(Accepted::Accepted) => Verdict::Accepted,
+        };
+        if verdict == Verdict::Accepted {
+            let request = self.cred_requests.entry(key).or_default();
+            match state {
+                CredRequestHintState::Open { device_id, .. } => {
+                    request
+                        .recipients
+                        .insert(device_id, (created_at, expires_at, now));
+                }
+                CredRequestHintState::Resolved { .. } => request.resolved = true,
             }
         }
         (verdict, Some(identity))
@@ -4688,7 +5368,9 @@ impl RelayLedger {
                 }
             }
         }
-        for (key, u) in &mut self.unlocks {
+        let unlocks = self.unlocks.iter_mut().map(|(k, u)| (&k.unlock_id, u));
+        let requests = self.cred_requests.iter_mut();
+        for (id, u) in unlocks.chain(requests.map(|(k, u)| (&k.request_id, u))) {
             if u.resolved {
                 if !u.replaced {
                     u.replaced = true;
@@ -4697,7 +5379,7 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: "replace",
                             due_at: now,
-                            collapse_id: key.unlock_id.clone(),
+                            collapse_id: id.clone(),
                         });
                     }
                 }
@@ -4714,7 +5396,7 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: stage.kind(),
                             due_at: due.max(*accepted_at),
-                            collapse_id: key.unlock_id.clone(),
+                            collapse_id: id.clone(),
                         });
                     }
                 }
@@ -4760,7 +5442,8 @@ impl RelayLedger {
                     .min()
             })
         });
-        let unlocks = self.unlocks.values().filter(|u| !u.resolved).flat_map(|u| {
+        let unlocks = self.unlocks.values().chain(self.cred_requests.values());
+        let unlocks = unlocks.filter(|u| !u.resolved).flat_map(|u| {
             u.recipients
                 .iter()
                 .filter_map(move |(d, (created_at, expires_at, _))| {
@@ -5227,6 +5910,108 @@ impl HostKeyNeed {
     }
 }
 
+/// One access request's push state on the host (designs/credentials.md
+/// "Requests"): the request, the custodians it signed a hint for, and
+/// whether it ended.
+///
+/// - [`HostCredRequest::open_hints`] signs one hint for each custodian at
+///   the head it is given that it hasn't hinted yet: all of them at the
+///   start; called again while the request is open, the custodians promoted
+///   since, never twice to one (a second hint of one identity is another
+///   ephemeral's bytes, which the relay refuses `duplicate`). Each hint's
+///   window starts at the call's `now`; nothing once the request ended.
+/// - [`HostCredRequest::close`] signs its resolved hint once: at the first
+///   answer, at the end of its session or of its 24 hours.
+///
+/// The sends and resends are [`Outbox::send_cred_request_hints`]'s.
+#[derive(Debug, Clone)]
+pub struct HostCredRequest {
+    pub key: CredRequestKey,
+    pub request: CredRequest,
+    hinted: BTreeSet<String>,
+    closed: bool,
+}
+
+impl HostCredRequest {
+    /// The open `request` that `key` names. `Err` for a request outside its
+    /// rules, or another `request_id` than the key's.
+    pub fn new(key: CredRequestKey, request: CredRequest) -> Result<Self> {
+        cred_request_plain(&request)?;
+        if key.request_id != request.request_id {
+            return Err(Error::Malformed("request_id"));
+        }
+        Ok(HostCredRequest {
+            key,
+            request,
+            hinted: BTreeSet::new(),
+            closed: false,
+        })
+    }
+
+    /// The open hints this call signs: one per custodian at `log`'s head not
+    /// hinted yet, by device id, signed at `now`. Its hints go out within
+    /// 120 s of `now` ([`RELAY_SKEW_MS`]): the relay refuses an open hint
+    /// first seen further from its `created_at`, so the host calls it when
+    /// its Station link can carry them at once.
+    pub fn open_hints(
+        &mut self,
+        provider: &dyn KeyProvider,
+        host_key: &KeyId,
+        log: &Membership,
+        now: u64,
+    ) -> Result<Vec<SignedObject>> {
+        if self.closed || now >= self.request.expires_at {
+            return Ok(Vec::new());
+        }
+        let new: Vec<_> = custodians(log)
+            .into_iter()
+            .filter(|c| !self.hinted.contains(&c.device_id))
+            .collect();
+        let hints = new
+            .iter()
+            .map(|c| {
+                cred_request_hint(
+                    provider,
+                    host_key,
+                    &self.key,
+                    now,
+                    &c.device_id,
+                    &c.enc_key,
+                    &self.request,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.hinted.extend(new.into_iter().map(|c| c.device_id));
+        Ok(hints)
+    }
+
+    /// The resolved hint, the first time (`None` once it was closed).
+    pub fn close(
+        &mut self,
+        provider: &dyn KeyProvider,
+        host_key: &KeyId,
+        reason: CredRequestReason,
+        resolved_at: u64,
+    ) -> Result<Option<SignedObject>> {
+        if self.closed {
+            return Ok(None);
+        }
+        let object =
+            cred_request_resolved_hint(provider, host_key, &self.key, reason, resolved_at)?;
+        self.closed = true;
+        Ok(Some(object))
+    }
+
+    /// The custodians it signed a hint for, by device id.
+    pub fn hinted(&self) -> impl Iterator<Item = &String> {
+        self.hinted.iter()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pending {
     object: SignedObject,
@@ -5374,6 +6159,26 @@ impl Outbox {
         push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
     }
 
+    /// Queues `cred_requested` hints, open or resolved, resent like any hint
+    /// until their identity is acknowledged, their request's resolved hint
+    /// is, or `expires_at + 300 s` passes; returns the `push_hint` message
+    /// to send now.
+    pub fn send_cred_request_hints(&mut self, hints: &[CredRequestHint], now: u64) -> Value {
+        for h in hints {
+            self.order += 1;
+            self.pending.insert(
+                h.identity(),
+                Pending {
+                    object: h.object.clone(),
+                    next_at: now + RESEND_MS,
+                    live_until: h.expires_at + CLIENT_SKEW_MS,
+                    order: self.order,
+                },
+            );
+        }
+        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
+    }
+
     /// Queues a seen; returns the `push_seen` message to send now.
     pub fn send_seen(&mut self, seen: &Seen, expires_at: u64, now: u64) -> Value {
         self.order += 1;
@@ -5390,7 +6195,7 @@ impl Outbox {
     }
 
     /// A `push_ack`: each named identity is done; an acknowledged resolved
-    /// hint ends everything of its approval, or of its unlock.
+    /// hint ends everything of its approval, unlock, need or request.
     pub fn on_ack(&mut self, acks: &[Identity]) {
         for ack in acks {
             self.pending.remove(ack);
@@ -5403,6 +6208,10 @@ impl Outbox {
                 }
                 Identity::KeyResolved { key } => {
                     self.pending.retain(|id, _| id.key_need() != Some(key));
+                }
+                Identity::CredRequestResolved { key } => {
+                    self.pending
+                        .retain(|id, _| id.cred_request_key() != Some(key));
                 }
                 _ => {}
             }

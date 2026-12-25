@@ -110,6 +110,7 @@ fn welcome_info(w: &Welcome) -> WelcomeInfo {
         scope_json: w.scope.as_ref().map(|s| canonical_lossy(&s.to_json())),
         verifier: w.verifier().map(Into::into),
         display_name: w.display_name.as_ref().map(|n| n.as_str().to_owned()),
+        cred: w.cred.as_ref().map(crate::cred_requests::state_info),
         json: canonical_lossy(&w.to_json()),
     }
 }
@@ -265,6 +266,9 @@ fn event_info(event: Event) -> ClientEvent {
         Event::HostSendersStatus(status) => ClientEvent::HostSendersStatus {
             re: status.re,
             state: status.state.as_str().into(),
+        },
+        Event::CredChanged(cred) => ClientEvent::CredChanged {
+            cred: crate::cred_requests::state_info(&cred),
         },
         Event::Error(e) => error_event(&e, false),
         Event::Fenced(e) => error_event(&e, true),
@@ -920,7 +924,8 @@ impl ClientConnection {
     /// arrives as a `session` `Family` event (`unlock_pending_read`) only
     /// when its request's SHA-256 is the hint's `request_hash`; another
     /// request fails `on_frame` `malformed` ("not the hinted request") and
-    /// closes the channel: show the owner nothing. Refusals arrive as
+    /// closes the channel: show the owner nothing. So does one that doesn't
+    /// read or names another host than the channel's. Refusals arrive as
     /// `ClientEvent::Error` with `re` this `id`.
     pub fn send_unlock_get(
         &self,
@@ -980,6 +985,60 @@ impl ClientConnection {
             .map(crate::account_key::grant_wire_of)
             .collect();
         self.request(|a| a.send_key_put(state.as_ref(), &grants, now_ms))
+    }
+
+    /// `cred_requests` (feature `host.creds`; designs/credentials.md
+    /// "Requests"): a custodian reads the access requests the host has open.
+    /// Refused (`Request` "host feature not available", nothing sealed) to a
+    /// host that doesn't list `host.creds`. The answer, a
+    /// `cred_requests_result` echoing this request's `id`, arrives as a
+    /// `session` `Family` event (`cred_requests_result_read`); one that
+    /// answers nothing asked fails `on_frame` `malformed` and closes the
+    /// channel, as for the three below. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_cred_requests(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_cred_requests(now_ms))
+    }
+
+    /// `cred_answer` (feature `host.creds`): the owner's answer to the
+    /// access request `request_id`. On an approval commit the credential to
+    /// the Station first. The answer, a `cred_answer_result`, arrives as a
+    /// `session` `Family` event (`cred_answer_result_read`): `Ended` when
+    /// the request already had an answer or had ended.
+    pub fn send_cred_answer(
+        &self,
+        request_id: String,
+        answer: crate::cred_requests::CredAnswer,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let answer = crate::cred_requests::answer_of(answer);
+        self.request(|a| a.send_cred_answer(&request_id, answer, now_ms))
+    }
+
+    /// `host_lock` (feature `host.creds`; designs/credentials.md "Lock by
+    /// hand, and the off switch"): the host's newest lock statement
+    /// (`HostLockRequest`), after the Station has it. The answer, a
+    /// `host_lock_result`, arrives as a `session` `Family` event
+    /// (`host_lock_result_read`) with the counter of the newest statement
+    /// the host applied; the host's lock state follows
+    /// (`ClientEvent::CredChanged`).
+    pub fn send_host_lock(
+        &self,
+        lock: crate::credentials::CredSigned,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let lock = crate::cred_requests::lock_of(lock);
+        self.request(|a| a.send_host_lock(&lock, now_ms))
+    }
+
+    /// `unlock_begin` (feature `host.creds`; designs/credentials.md
+    /// "Unlock"): Unlock Host: the host opens an unlock for the whole host,
+    /// or returns the open one. The answer, an `unlock_pending`, arrives as
+    /// a `session` `Family` event (`unlock_pending_read`); answer it with
+    /// `send_unlock_answer`. A request that doesn't read or names another
+    /// host than the channel's fails `on_frame` `malformed`. `stale_target` from a host that is `unlocked`.
+    pub fn send_unlock_begin(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_unlock_begin(now_ms))
     }
 
     /// `work_resume` (feature `host.work`; designs/messages-and-tasks.md

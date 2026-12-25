@@ -495,8 +495,7 @@ pub struct UnlockChallenge {
 }
 
 /// The runtime's half: the `atem-unlock-request-v1` statement for
-/// `challenge`, signed by the unlock-auth key. Auto-unlock tickets come in
-/// build step 7.
+/// `challenge`, signed by the unlock-auth key.
 pub fn build_unlock_request(
     challenge: &UnlockChallenge,
     boot_id: &str,

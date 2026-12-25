@@ -7,7 +7,8 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
-// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json), the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
@@ -5099,7 +5100,7 @@ fun main(args: Array<String>) {
         for (c in cust["request_checks"].arr()) {
             val name = c["name"].s()
             val r = custRequest(c["request"].s())
-            val mode = when (c["mode"].s()) { "prompt" -> UnlockMode.PROMPT; "stale" -> UnlockMode.STALE; else -> UnlockMode.AUTO }
+            val mode = if (c["mode"].s() == "prompt") UnlockMode.PROMPT else UnlockMode.STALE
             val now = custodianNow(c["custodian_wall"].l().toULong(), c["custodian_high_water"].l().toULong())
             val expect = c["expect"]
             try {
@@ -5518,6 +5519,230 @@ fun main(args: Array<String>) {
         eq(book.offerKey(verifyKeyHint(Json.write(hints[3]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.ACCEPTED)
         eq(book.isKeyResolved(open.need()), true)
         eq(book.offerKey(verifyKeyHint(Json.write(hints[1]), logL(), nowK, PushVerifier.CLIENT)), HintOffer.IGNORED_AFTER_RESOLVED)
+    }
+
+    // Credential requests, lock states and automatic unlock over
+    // designs/protocol/fixtures/credentials/cred-requests-v1.json (designs/
+    // credentials.md "Requests", "Lock states", "Unlock"), against the
+    // credentials vectors' device list with the file's own hosts, and
+    // r9-vectors-push-hint's cred part.
+    val cq = Json.parse(File(File(dir, "credentials"), "cred-requests-v1.json").readText())
+    val cqLog = MembershipLog.verify(credList["account_id"].s(), credList["genesis_hash"].s(),
+        (credList["entries"].arr() + cq["inputs"]["entries"].arr()).map { Json.write(it) },
+        HostClock(credList["now"]["wall_ms"].l().toULong(), credList["now"]["mono_ms"].l().toULong(), credList["now"]["boot_id"].s()))
+    // What `read` makes of the case's JSON: its value, or null once the
+    // refusal's reason is the case's.
+    fun <T> cqRead(c: Any?, read: (String) -> T): T? {
+        val got = try {
+            read(c["json"].s())
+        } catch (e: AtemException.Invalid) {
+            eq(e.code, "malformed", c["name"].s())
+            eq(mapOf("refused" to e.detail), c["expect"], c["name"].s())
+            return null
+        }
+        eq(c["expect"], mapOf("accepted" to true), c["name"].s())
+        return got
+    }
+    // The host's message is the case's but for its fresh id.
+    fun cqSame(c: Any?, message: String) {
+        fun parts(json: String): Triple<Any?, Any?, Any?> {
+            val m = Json.parse(json)
+            return Triple(m["type"], m["data"].obj().filterKeys { it != "id" }, m["data"]["id"])
+        }
+        val (got, want) = parts(message) to parts(c["json"].s())
+        eq(got.first to got.second, want.first to want.second, c["name"].s())
+        eq(got.third != want.third, true, "a fresh id")
+    }
+    fun cqProof(p: Any?) = when (p["kind"].s()) {
+        "secure_enclave" -> MachineProof.SecureEnclave(Base64.getDecoder().decode(p["sig"].s()))
+        "tpm2" -> MachineProof.Tpm2(Base64.getDecoder().decode(p["sig"].s()))
+        else -> MachineProof.Fingerprint(p["value"].s())
+    }
+    // As its wire form writes it.
+    fun cqProofWire(p: MachineProof?) = when (p) {
+        is MachineProof.SecureEnclave -> mapOf("kind" to "secure_enclave", "sig" to Base64.getEncoder().encodeToString(p.sig))
+        is MachineProof.Tpm2 -> mapOf("kind" to "tpm2", "sig" to Base64.getEncoder().encodeToString(p.sig))
+        is MachineProof.Fingerprint -> mapOf("kind" to "fingerprint", "value" to p.value)
+        null -> null
+    }
+    check("credential requests: the access requests, read and written") {
+        for (c in cq["requests"].arr()) {
+            val request = cqRead(c, ::credRequestRead) ?: continue
+            eq(request.expiresAt - request.createdAt, 86400000uL, c["name"].s())
+            eq(credRequestJson(request), c["json"], c["name"].s())
+        }
+    }
+    check("credential requests: the host.creds messages both ways") {
+        for (c in cq["messages"].arr()) {
+            when (c["op"].s().takeIf { c["to"] == "client" }) {
+                "cred_requests_result" -> cqRead(c, ::credRequestsResultRead)?.let { cqSame(c, credRequestsResultMessage(it.re, it.requests)) }
+                "cred_answer_result" -> cqRead(c, ::credAnswerResultRead)?.let { cqSame(c, credAnswerResultMessage(it.re, it.requestId, it.outcome)) }
+                "host_lock_result" -> cqRead(c, ::hostLockResultRead)?.let { cqSame(c, hostLockResultMessage(it.re, it.counter)) }
+                else -> {
+                    val request = cqRead(c, ::credsRequestRead) ?: continue
+                    val data = Json.parse(c["json"].s())["data"]
+                    val got = when (request) {
+                        is CredsRequest.CredRequests -> listOf("cred_requests", request.id)
+                        is CredsRequest.CredAnswer -> listOf("cred_answer", request.id, request.requestId, request.answer.name.lowercase())
+                        is CredsRequest.HostLock -> listOf("host_lock", request.id, Base64.getEncoder().encodeToString(request.lock.statement),
+                            Base64.getEncoder().encodeToString(request.lock.signature))
+                        is CredsRequest.UnlockBegin -> listOf("unlock_begin", request.id)
+                    }
+                    val want = listOf(data["op"], data["id"]) + when (data["op"]) {
+                        "cred_answer" -> listOf(data["request_id"], data["answer"])
+                        "host_lock" -> listOf(data["lock"]["statement"], data["lock"]["signature"])
+                        else -> listOf()
+                    }
+                    eq(got, want, c["name"].s())
+                }
+            }
+        }
+    }
+    check("unlock: what an unlock_pending says of itself") {
+        for (c in cq["asks"].arr()) {
+            val pending = cqRead(c, ::unlockPendingRead) ?: continue
+            val ask = Json.parse(c["json"].s())["data"]["ask"].obj()
+            val by = pending.ask.by
+            eq(when (by) {
+                is UnlockAskedBy.Auto -> listOf("auto", null)
+                is UnlockAskedBy.Person -> listOf("person", null)
+                is UnlockAskedBy.Session -> listOf("session", by.sessionId)
+            }, listOf(ask["by"], ask["session_id"]), c["name"].s())
+            eq(pending.ask.why, ask["why"], c["name"].s())
+            eq(cqProofWire(pending.ask.machine), ask["machine"], c["name"].s())
+            cqSame(c, unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask))
+        }
+    }
+    check("unlock: the machine proofs") {
+        for (c in cq["machine_proofs"].arr()) {
+            val (host, requestHash) = c["host_id"].s() to c["request_hash"].s()
+            val proof = cqProof(c["proof"])
+            if (c["expect"].obj()["accepted"] == true) verifyMachineProof(cqLog, host, requestHash, proof)
+            else eq(custodyCode { verifyMachineProof(cqLog, host, requestHash, proof) }.first, c["expect"]["refused"], c["name"].s())
+            val raw = c.obj()["key_signature"] ?: continue
+            eq(hex(machineProofInput(cq["inputs"]["account"].s(), host, requestHash)), c["input"], c["name"].s())
+            // The hardware key's own signature has a high S; the proof's is low.
+            eq(cqProofWire(machineProofSigned(c["proof"]["kind"].s(), unhex(raw.s()))), c["proof"], c["name"].s())
+        }
+        throwsCode("malformed") { verifyMachineProof(cqLog, "host-tpm", "ab".repeat(32), MachineProof.Tpm2(ByteArray(63))) }
+    }
+    check("unlock: automatic unlock, and its grant that asks nobody") {
+        val managers = hlManagers()
+        var released = 0
+        for (c in cq["auto"]["cases"].arr()) {
+            val name = c["name"].s()
+            val pending = unlockPendingRead(c["pending"].s())
+            val evidence = c["evidence"]
+            val at = c["now"].l().toULong()
+            val expect = c["expect"].obj()
+            fun run() = unlockCheckRequestAuto(cqLog, c["custodian"].s(), c["held"]?.let { cq["auto"]["copies"][it.s()].s() },
+                pending.request, pending.signature, at, pending.ask,
+                AutoUnlockEvidence(evidence["own_channel"] as Boolean,
+                    evidence["lock"]?.let { StationLock.Statement(credSigned(it)) } ?: StationLock.HasNone,
+                    evidence["highest_seen"].s().toULong(), evidence["same_network"] as Boolean, evidence["only_link"] as Boolean))
+            if (expect["refused"] != null) {
+                val (code, _, denied) = custodyCode { run() }
+                eq(code, expect["refused"], name)
+                eq(denied != null, true, "$name: the denial to send")
+                continue
+            }
+            when (val decided = run()) {
+                is AutoUnlock.AskPerson -> {
+                    eq(decided.condition.toLong() to decided.reason, expect["condition"] to expect["reason"], name)
+                }
+                is AutoUnlock.Release -> {
+                    eq(expect["released"], true, name)
+                    eq(decided.checked.verdict() is UnlockVerdict.AutoRelease, true, name)
+                    eq(decided.checked.mode(), null, name)
+                    val request = UnlockGrantRequest(cqLog, decided.checked, unhex(cq["auto"]["storage_key"].s()), at, "mgr-1")
+                    val sr = request.signRequest()
+                    eq(sr.purpose to sr.freshConfirmation, SigningPurpose.UNLOCK_GRANT_ROUTINE to false, name)
+                    eq(request.confirmations(), listOf<UnlockConfirmation>(), name)
+                    val clock = object : CustodianClock {
+                        override fun nowMs(): ULong = at
+                    }
+                    val grant = signUnlockGrant(managers, request, listOf(), cqLog, clock)
+                    eq(unlockCheckGrant(cqLog, grant, pending.request, cq["inputs"]["account"].s(), "host-tpm").signer(), "mgr-1", name)
+                    released++
+                }
+            }
+        }
+        eq(released, 4)
+    }
+    check("lock states: read and written") {
+        for (c in cq["states"].arr()) {
+            val state = cqRead(c, ::credStateRead) ?: continue
+            val wire = Json.parse(c["json"].s()).obj()
+            val lock = state.state
+            eq(when (lock) {
+                is LockState.Locked -> listOf("locked", null)
+                is LockState.Unlocked -> listOf("unlocked", null)
+                is LockState.Session -> listOf("session", lock.sessions)
+            }, listOf(wire["state"], wire["sessions"]), c["name"].s())
+            eq(listOf(state.cause.name.lowercase(), state.since.toLong(), state.by, state.lock.toLong()),
+                listOf(wire["cause"], wire["since"], wire["by"], wire["lock"]), c["name"].s())
+            eq(state.defaults.map {
+                val scope = it.scope
+                listOf(it.service, it.reference, (scope as? DefaultScope.Project)?.projectId, (scope as? DefaultScope.Session)?.sessionId)
+            }, wire["defaults"].arr().map { listOf(it["service"], it["ref"], it.obj()["project_id"], it.obj()["session_id"]) }, c["name"].s())
+            eq(credStateJson(state), c["json"], c["name"].s())
+        }
+    }
+    check("cred_requested hints: verify, open, acks, refusals and the other kinds") {
+        val hints = push["cred_requested"].arr()
+        val at = push["verifier_now"].l().toULong()
+        val hintKeys = JdkKeys()
+        for (device in listOf("dev-mac", "dev-phone")) {
+            hintKeys.addX25519("$device/enc", unhex(push["recipient_secrets"][device].s()), unhex(keys[device]["enc"]["pub_hex"].s()))
+        }
+        fun read(h: Any?, now: ULong = at, verifier: PushVerifier = PushVerifier.CLIENT) = verifyCredRequestHint(Json.write(h), logL(), now, verifier)
+        for ((i, h) in hints.withIndex()) {
+            read(h, verifier = PushVerifier.RELAY)
+            val hint = read(h)
+            hint.checkSealed()
+            eq(Json.parse(hint.ackJson()), push["cred_requested_acks"][i])
+            eq(hint.expiresAt() - hint.createdAt(), 900000uL)
+            eq(hint.request().requestId, h["body"]["request_id"])
+            when (val state = hint.state()) {
+                is CredRequestHintStateInfo.Open -> {
+                    val request = hint.open(hintKeys, "${state.deviceId}/enc", state.deviceId)
+                    eq(credRequestJson(request), push["cred_requested_details"][i]["plain_jcs"])
+                    val other = if (state.deviceId == "dev-mac") "dev-phone" else "dev-mac"
+                    throwsCode("malformed") { hint.open(hintKeys, "$other/enc", other) }
+                }
+                is CredRequestHintStateInfo.Resolved ->
+                    eq(state.reason.name.lowercase() to state.resolvedAt.toLong(), h["body"]["reason"] to h["body"]["resolved_at"])
+            }
+            throwsCode("malformed") { verifyPushHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+            throwsCode("malformed") { verifyUnlockHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+            throwsCode("malformed") { verifyKeyHint(Json.write(h), logL(), at, PushVerifier.CLIENT) }
+        }
+        for (c in push["cred_requested_invalid"].arr()) {
+            for ((field, verifier) in listOf("client" to PushVerifier.CLIENT, "relay" to PushVerifier.RELAY)) {
+                val then = c["now"].l().toULong()
+                val book = PushHintBook()
+                for (i in c["book"].arr()) book.offerCredRequest(read(hints[(i as Long).toInt()], then, verifier))
+                val got = try {
+                    book.offerCredRequest(read(c["hint"], then, verifier))
+                    "accepted"
+                } catch (e: AtemException) {
+                    e.codeOf()
+                }
+                eq(got, c[field], "${c["name"]} ($field)")
+            }
+        }
+        for (c in push["cred_cross_kind"].arr()) {
+            if (c["verifier"] == "cred") throwsCode(c["code"].s()) { read(push[c["from"].s()].arr()[(c["index"] as Long).toInt()]) }
+        }
+        for (c in push["cred_requested_invalid_acks"].arr()) throwsCode("malformed") { pushAckMessage(listOf(Json.write(c["ack"]))) }
+        val book = PushHintBook()
+        val about = read(hints[0]).request()
+        eq(book.offerCredRequest(read(hints[0])), HintOffer.ACCEPTED)
+        eq(book.offerCredRequest(read(hints[0])), HintOffer.IDEMPOTENT)
+        eq(book.isCredRequestResolved(about), false)
+        eq(book.offerCredRequest(read(hints[3])), HintOffer.ACCEPTED)
+        eq(book.isCredRequestResolved(about), true)
+        eq(book.offerCredRequest(read(hints[1])), HintOffer.IGNORED_AFTER_RESOLVED)
     }
 
     // --------------------------- the field seal and a project's repos document

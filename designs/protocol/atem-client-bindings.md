@@ -199,6 +199,10 @@ against, §2 "Account Credentials": two new files in the manifest),
 statement, designs/credentials.md "Lock by hand, and the off switch", over
 that device list, §2 "The host lock statement": a new file in the
 manifest),
+`atem-client-<version>-credentials-cred-requests-v1.json` (access
+requests, the `host.creds` messages, an unlock's `ask`, machine proofs,
+automatic unlock and lock states, over that device list, §2 "Credential
+requests, lock states and automatic unlock": a new file in the manifest),
 `atem-client-<version>-custody-v1.json` (unlock custody's formats, §2
 "Unlock custody (#234)": a new file in the manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
@@ -481,7 +485,8 @@ list / acquire / renew / release / submit_prompt / submit_interrupt /
 submit_stop / submit_approval / submit_rule_revoke / submit_model / receipt_query /
 approval_seen / revoke_grant / send_membership / terminal_subscribe /
 chat_open / send_host_enc_key_new /
-send_work_resume / send_work_done / send_activity_list
+send_work_resume / send_work_done / send_activity_list /
+send_cred_requests / send_cred_answer / send_host_lock / send_unlock_begin
                                         → Outgoing{id, frame}   send; replies carry re = id
 host_senders_status(now)                → Outgoing{id, frame}   on a native attachment with host.senders.status
 send_json(message_json, now)            → frame                 send (other terminal-v1/chat-v1 messages)
@@ -523,7 +528,10 @@ Effects and timers:
   up to that head and `extend` the log (never adopt it unverified).
   `verifier` is the host verifier's inventory, absent when the host sent
   none (Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392); see "The verifier's
-  inventory" below).
+  inventory" below). `cred` is the host's lock state, absent when the host
+  sent none ("Credential requests, lock states and automatic unlock" below).
+- **`ClientEvent::CredChanged{cred}`**: the host's lock state changed: it
+  replaces `WelcomeInfo.cred`.
 - **`ClientEvent::Outgoing{frame}`**: send it now (a chat resync `open`).
 - **`ClientEvent::MembershipHead{head, pending_recovery}`**: as `fetch_to`.
 - **`ClientEvent::HostSendersStatus{re, state}`**: the correlated result of
@@ -1479,7 +1487,7 @@ it is (its `held` for `storage_kid_not_current`; a reason that isn't
 service text replaced by the code); a wire shape a reader refuses is
 `Invalid{malformed}`. All times are ms below 2^53 but a request's `time`
 (Unix seconds; in JS a `bigint`). In JS the enums are strings
-(`"prompt"`, `"stale"`, `"auto"`; `"fresh"`, `"stale_key"`; the
+(`"prompt"`, `"stale"`; `"fresh"`, `"stale_key"`; the
 `denied.code`s, the standings).
 
 **The custody object, for a custodian:**
@@ -1535,9 +1543,9 @@ and reads nothing under it, and no Atem label equals either.
 | call | what it does |
 |---|---|
 | `unlock_request_parse(statement)`, `unlock_request_hash(statement)`, `unlock_info(account, device_id, storage_kid, request_hash)` | `atem-unlock-request-v1`'s one reader (at most 1 KiB, nine fields by their rules: `Custody{malformed}`), its SHA-256 (what a grant names and a hint seals), and the HPKE `info` of a key released to its `e_pub` |
-| `unlock_check_request(log, custodian, held_json?, statement, signature, now, mode)` | the custodian's checks 1 to 7 before any prompt (`not_a_custodian`, also on a frozen list; `bad_request`; `no_custody`; `bad_request`; `storage_kid_not_current` with `held`; `time`, 300 s; `copy_too_old`, beyond W outside the stale-key path), `mode` `Prompt`, `Stale` (the stale-key path the owner chose) or `Auto` (not built: build step 7's auto-unlock; its `AutoRelease` verdict lists no confirmation, but a grant's `sign_request()` still says `fresh_confirmation: true`): the `CheckedUnlockRequest` handle (`request()`, `statement()`, `request_hash()`, `held()`, `custodian()`, `mode()`, `verdict()`: `Prompt`, `StaleKeyPrompt{stale_key: UnlockStaleKey{days, host, date, text}}` or `AutoRelease`, and `confirmations()`). Each refusal's `denied` is recorded by the host and never ends the unlock |
+| `unlock_check_request(log, custodian, held_json?, statement, signature, now, mode)` | the custodian's checks 1 to 7 before any prompt (`not_a_custodian`, also on a frozen list; `bad_request`; `no_custody`; `bad_request`; `storage_kid_not_current` with `held`; `time`, 300 s; `copy_too_old`, beyond W outside the stale-key path), `mode` `Prompt` or `Stale` (the stale-key path the owner chose); an unlock without the owner is `unlock_check_request_auto`'s alone (below): the `CheckedUnlockRequest` handle (`request()`, `statement()`, `request_hash()`, `held()`, `custodian()`, `mode()` (none for an automatic unlock), `verdict()`: `Prompt`, `StaleKeyPrompt{stale_key: UnlockStaleKey{days, host, date, text}}` or `AutoRelease`, and `confirmations()`). Each refusal's `denied` is recorded by the host and never ends the unlock |
 | `UnlockGrantRequest(log, checked, storage_key, now, key_id)` | the grant built at the custodian's list and clock, the checks run again (the owner may have taken a while: a verdict that would now ask more, `copy_too_old`; a key that isn't the held copy's, `no_custody`; each with `denied`), the key sealed to `e_pub` with a fresh ephemeral, held as its exact bytes (an immutable handle; the key argument wiped once used). `UnlockGrantRequest.with_ikm` (feature `test-vectors` only) reproduces the vectors |
-| `request.sign_request()` / `statement()` / `statement_bytes()` / `signer()` / `confirmations()` / `verdict()` / `stale_key()` / `encapped_key()` / `ciphertext()` | the `SignRequest` for `key_id`: purpose `UnlockGrant`, `fresh_confirmation: true`, `label` `atem-unlock-grant-v2`, `input` the statement itself, `body_json` `{"type":"atem-unlock-grant-v2","account","signer","device_id","storage_kid","request_hash","sealed_hash","confirmations","stale_key"?}` (§3); the held statement's fields (`UnlockGrantInfo`) and bytes; the confirmations the owner gives, in order; the stale-key facts |
+| `request.sign_request()` / `statement()` / `statement_bytes()` / `signer()` / `confirmations()` / `verdict()` / `stale_key()` / `encapped_key()` / `ciphertext()` | the `SignRequest` for `key_id`: purpose `UnlockGrant`, `fresh_confirmation: true` (for an `AutoRelease` verdict `UnlockGrantRoutine`, false), `label` `atem-unlock-grant-v2`, `input` the statement itself, `body_json` `{"type":"atem-unlock-grant-v2","account","signer","device_id","storage_kid","request_hash","sealed_hash","confirmations","stale_key"?}` (§3); the held statement's fields (`UnlockGrantInfo`) and bytes; the confirmations the owner gives, in order; the stale-key facts |
 | `request.finish(signature, confirmed, log, now)` | the grant on the wire (`UnlockGrantWire{statement, signature, encapped_key, ciphertext}`), released only if `confirmed` are exactly the verdict's (`Custody{confirmations}`: the stale-key one is never skipped), the signature (64-byte `r‖s`, either S, normalized to low S) is the custodian's over the held statement (`bad_signature`), and every check holds at **the app's list and clock as they are after the prompt returned** (`Custody{code, denied}`: a host removed, the custodian demoted, a request past 300 s meanwhile) |
 | `sign_unlock_grant(provider, request, confirmed, log, clock)` (Swift, Kotlin; JS `signUnlockGrant(store, request, confirmed, log, now)` with a `SoftwareKeyStore`, tests and tools) | the provider asked (only when `confirmed` are the verdict's), then `log` (the app's live list) and the `CustodianClock` (`now_ms()`: the app's `custodian_now`, its high-water mark stored first) read once it returned, then `finish`: `cancelled` when the owner declines (`ProviderError.Cancelled`: answer nothing, the unlock stays open for the other custodians), `signing_failed` when the provider fails otherwise |
 | `unlock_released(held_json, released_at)`, `unlock_release_alarm(log, newer_json)` | the release log's entry for a release (`UnlockReleased`, kept durably per host), and the alarm a newer copy raises against it (`UnlockReleaseAlarm{host, released, date, text}`, or none): pass only a copy whose read passed checks 2 to 13 |
@@ -1555,10 +1563,12 @@ held?}}` (`unlock_denied(code, reason)` checks a reason; "Deny and revoke"
 is `OwnerDenied` with `revoked: true`, then the manager commits
 `remove_host`); both refused (`Request` "host feature not available",
 nothing sealed) without `host.unlock`, and a hand-built `unlock_get`
-through `send_json` is refused. Their answers arrive as `session`
-`Family` events: `unlock_pending_read(message_json)` →
-`UnlockPendingInfo{id, re, unlock_id, request, signature, request_hash}`
-(`unlock_pending_matches(pending, hinted)`), `unlock_result_read` →
+through `send_json` is refused. The answer to `send_unlock_get` or
+`send_unlock_begin` also fails `on_frame` `malformed` when its request
+doesn't read or names another host than the channel's. Their answers arrive as
+`session` `Family` events: `unlock_pending_read(message_json)` →
+`UnlockPendingInfo{id, re, unlock_id, request, signature, request_hash,
+ask}` (`ask` below; `unlock_pending_matches(pending, hinted)`), `unlock_result_read` →
 `UnlockResultInfo{id, re, unlock_id, outcome}` (`Accepted`, `Recorded`,
 `Refused`: tell the owner the host couldn't open the key sent, `Ended`);
 refusals as `ClientEvent::Error` (`forbidden`, `stale_target`,
@@ -1587,8 +1597,8 @@ for both when either ends. The host's builders (`sign_unlock_hint`,
 `sign_unlock_resolved_hint`, `custody_seal_copy`, their `_with_ikm`
 forms) are feature `host`, never in an app build.
 
-Adding `SigningPurpose.UnlockGrant`, the `SignLabelKind`s `Custody` and
-`UnlockGrantV2`, `AtemError.Custody`, `RelayToStation.CustodyPut` and
+Adding `SigningPurpose.UnlockGrant` and `UnlockGrantRoutine`, the
+`SignLabelKind`s `Custody` and `UnlockGrantV2`, `AtemError.Custody`, `RelayToStation.CustodyPut` and
 `RelayToHost.CustodyPutResult` is a source change for an app that switches
 over them exhaustively; `custody_put` and `custody_put_result` are no
 longer `wrong_message`.
@@ -1615,6 +1625,161 @@ keys it holds), which the bindings deliberately don't export; the FFI's
 Station's answers (`custody::read_answer`) and its run (`UnlockRun`)
 aren't exported:
 the core's tests run `host_answers` and `unlock_runs`.
+
+### Credential requests, lock states and automatic unlock
+
+Built (`atem_client_ffi::cred_requests` and `auto_unlock` over the core's
+`credentials::CredRequest`, `push`'s `cred_requested` hint,
+`session::creds` and `custody::unlock`'s `ask` and `auto`;
+designs/credentials.md "Requests", "Lock states", "Unlock"). The host's side
+isn't built yet: no welcome lists `host.creds` or carries `cred` until it is.
+What a reader refuses is `Invalid{malformed}` (`not_strict_json` for JSON that
+isn't strict), a hint `Push{code}`. In JS the names are camelCase, the enums
+without data are strings (`"session"`, `"denied"`; `"recorded"`; `"start"`),
+the others objects with a `type`.
+
+**The lock state.** `CredState{state: LockState, since, cause: CredCause, by?,
+lock, defaults}`: `LockState` is `Locked`, `Unlocked` or `Session{sessions}`;
+`CredCause` is `Start`, `Command`, `Manager`, `SessionEnd`, `Removed` or
+`Grant` (`Grant` with the two open states only); `by` is the manager's device
+id, only with `Manager` or `Grant`; `defaults` are `HostDefault{service,
+reference, scope}` with `scope` `Host`, `Project{project_id}` or
+`Session{session_id}`, one for each service and scope, services compared
+ignoring ASCII case and a connection's reference of that service, as in the
+list of names. `WelcomeInfo.cred` gives it (none from a host that
+sent none; one that doesn't read refuses the welcome, `Invalid{malformed}`),
+and each `ClientEvent::CredChanged{cred}` replaces it.
+
+**The `host.creds` requests** (R9.17), each refused (`Request` "host feature
+not available", nothing sealed) by a connection whose welcome doesn't list
+`host.creds`. The answers arrive as `session` `Family` events with `re` the
+request's `id`; an answer to nothing asked, of another kind or for another
+request fails `on_frame` `malformed` and closes the channel. Refusals arrive as
+`ClientEvent::Error`: `unsupported_version`, `invalid_request`, `forbidden`
+(not a custodian at the host's head), `stale_target` (`unlock_begin` on a host
+that is `unlocked`).
+
+| call (WASM) | what it asks | the answer |
+|---|---|---|
+| `send_cred_requests(now)` (`sendCredRequests`) | the access requests the host has open | `cred_requests_result_read` → `CredRequestsResult{id, re, requests}`, oldest first, at most 64 |
+| `send_cred_answer(request_id, answer, now)` (`sendCredAnswer`) | the owner's answer, `CredAnswer` `Session`, `Repo`, `Project`, `Host`, `Global` or `Denied`: on an approval, after the credentials commit was stored | `cred_answer_result_read` → `CredAnswerResult{id, re, request_id, outcome}`, `Recorded`, or `Ended` when it already had an answer or had ended |
+| `send_host_lock(lock, now)` (`sendHostLock`) | the host's newest lock statement (`HostLockRequest`'s `CredSigned`), after the Station took it | `host_lock_result_read` → `HostLockResult{id, re, counter}`, the counter of the newest statement the host applied |
+| `send_unlock_begin(now)` (`sendUnlockBegin`) | Unlock Host: an unlock for the whole host, or the one that is open | `unlock_pending_read` → `UnlockPendingInfo`, answered with `send_unlock_answer` |
+
+**An access request**, `CredRequest{request_id, reference, why, session_id?,
+project_id?, repo?, created_at, expires_at}`: `cred_request_read(json)` reads
+one strictly (`reference` a reference, a service or an App ID; `why` 1 to 256
+bytes, not blank, no control or format character; `expires_at` exactly 24
+hours after `created_at`).
+
+**The `cred_requested` hint** (R9.9's seventh kind):
+`verify_cred_request_hint(hint_json, log, now, verifier)` → `CredRequestHint`
+(`request()`: `CredRequestRef{account_id, genesis_hash, host_id,
+host_trust_gen, request_id}`; `state()`: `Open{device_id, enc_kid,
+sealed_hash}` or `Resolved{reason: Approved | Denied | Ended, resolved_at}`;
+`created_at()`, `expires_at()`, `ack_json()`, `json()`, `check_sealed()`;
+`open(provider, enc_key_id, device_id)` → `CredRequest`, refused `malformed`
+for another device or `enc_key`, a resolved hint, or a sealed request with
+another `request_id` than the hint's). The other kinds' verifiers refuse it
+`malformed`, and it refuses theirs. `PushHintBook::offer_cred_request(hint)`
+keeps it (a resolved hint dominates its request's opens in either order:
+`IgnoredAfterResolved`; `duplicate`, `bad_sealed`) and
+`is_cred_request_resolved(request)` closes a card; its ack goes through
+`push_ack_message`/`parse_push_ack` unchanged (`device_id` on an open only). An
+open hint ends 15 minutes after it was signed; the request stays open on the
+host, for `send_cred_requests`, up to its 24 hours.
+
+**An unlock's `ask`** (`UnlockPendingInfo.ask`): `UnlockAsk{by, why?,
+machine?}`, `by` `Auto`, `Person` or `Session{session_id}`, `machine` a
+`MachineProof`: `SecureEnclave{sig}`, `Tpm2{sig}` (64-byte `r‖s`) or
+`Fingerprint{value}` (64 lowercase hex). An `unlock_pending` without `ask`
+doesn't read. It isn't signed: show it, and give it to
+`unlock_check_request_auto` as it came.
+
+`verify_machine_proof(log, host_id, request_hash, proof)` checks a proof
+against the `machine` of the host's newest `add_host` at the log's head:
+`Custody{code}`, the first of `host_not_current`, `no_machine`, `other_kind`,
+`bad_signature` (a high S too), `other_fingerprint`. The automatic unlock runs
+it; an app needs it alone only to show whether a host proved its machine.
+
+**Automatic unlock.** `unlock_check_request_auto(log, custodian, held_json?,
+statement, signature, now, ask, evidence)` decides whether the app grants a
+request with no confirmation. It takes what `unlock_check_request` takes but
+the mode, the `ask` beside the request, and
+`AutoUnlockEvidence{own_channel, lock, highest_seen, same_network,
+only_link}`:
+
+| evidence | what makes it true |
+|---|---|
+| `own_channel` | the request is the answer of `send_unlock_get` or `send_unlock_begin` on a connection this app made to that host, which takes only a request that names it. A request the Mac got over its Astation link isn't |
+| `lock` | what the Station answered about the host's lock statement for this request, a `StationLock`: `Statement{signed}`, the statement as it came, or `HasNone`, that it has none (JS `{type: "statement", signed}` or `{type: "has_none"}`; left out, it throws) |
+| `highest_seen` | the highest counter this custodian has seen in the host's lock statements, 0 for none: the app keeps it |
+| `same_network` | the Station says the host's link comes from the network of its last unlock |
+| `only_link` | the Station says no other link claims to be this host |
+
+If the Station didn't answer (the read failed), there is no evidence: don't call
+the function, ask a person.
+
+`unlock_check_request`'s checks but the 7-day window's come first, and their
+refusals are that function's (`Custody{code}` with `denied`). Then the five
+conditions, in the contract's order: (1) `ask.by` is `Auto`, on `own_channel`;
+(2) `verify_host_lock_for_custodian` takes `lock` at `highest_seen`, it names
+the request's host, `locked` is clear, `auto` is set; `HasNone` passes only
+at `highest_seen` 0; (3) `same_network` and `only_link`; (4) the machine proof;
+(5) the held copy is inside the 7-day window. All hold: `Release{checked}`, a
+`CheckedUnlockRequest` whose verdict is `AutoRelease` and whose
+`confirmations()` are none: it goes into `UnlockGrantRequest` as a person's
+does, which signs under `UnlockGrantRoutine` (§3) and finishes with no
+`confirmed`. One fails: `AskPerson{condition, reason}`, the first that failed
+(1 to 5) and why: show it, ask the owner, and check the request again with
+`unlock_check_request`.
+
+**The order an app calls them in:**
+
+- **Show a host's lock state:** `WelcomeInfo.cred`, then each `CredChanged`.
+- **Answer a request:** `verify_cred_request_hint`,
+  `PushHintBook::offer_cred_request`, `open`, or `send_cred_requests` on a
+  channel to the host and `cred_requests_result_read`; the owner chooses; on an
+  approval a `CredCommit` ("Account Credentials" above) stored at the Station;
+  `send_cred_answer`, `cred_answer_result_read`.
+- **Lock a host:** `HostLockRequest` with `locked` set, `sign_host_lock`, the
+  statement to the Station, `send_host_lock`, `host_lock_result_read`; the host
+  is locked once its `cred` says so.
+- **Unlock by a person:** `send_unlock_begin` (or a hint's `send_unlock_get`),
+  `unlock_pending_read`, `unlock_check_request`; for a host locked by hand a
+  `HostLockRequest` with `locked` clear first, under the same confirmation;
+  `UnlockGrantRequest`, `sign_unlock_grant`, `send_unlock_answer`,
+  `unlock_result_read`.
+- **Unlock by itself:** a hint's `send_unlock_get`, `unlock_pending_read`, the
+  lock statement and the two answers from the Station,
+  `unlock_check_request_auto`; `Release`: `UnlockGrantRequest`,
+  `sign_unlock_grant` with no confirmation, `send_unlock_answer`,
+  `unlock_result_read`; `AskPerson`: by a person, as above.
+
+The host's functions are feature `host`, never in an app build:
+`cred_request_json`, `sign_cred_request_hint`,
+`sign_cred_request_resolved_hint`, `creds_request_read` (`CredsRequest`),
+`cred_requests_result_message`, `cred_answer_result_message`,
+`host_lock_result_message`, `cred_state_json`, `unlock_pending_message`,
+`machine_proof_input`, `machine_proof_signed`. For the vectors only (feature
+`test-vectors`): `cred_state_read`, `sign_cred_request_hint_with_ikm`.
+
+Adding `ClientEvent.CredChanged` and `SigningPurpose.UnlockGrantRoutine`, and
+removing `UnlockMode.Auto`, is a source change for an app that switches over
+them exhaustively.
+
+Tests: `credentials/cred-requests-v1.json` (48 access requests, 42
+`host.creds` and `unlock_pending` messages, 26 `ask`s, 15 machine proofs, 35
+automatic unlocks and 40 lock states, taken and refused, over
+`credentials/device-list-v1.json` and its keys) runs in the core's
+`tests/cred_requests.rs`, the FFI's `tests/cred_requests.rs` and all three
+suites; `r9-vectors-push-hint`'s `cred_*` in the core's
+`tests/cred_request_hint.rs`, the FFI's `tests/cred_requests.rs` and the
+suites; the core's `tests/auto_unlock.rs` pins every adjacent pair of the
+conditions' order. The four `send_*` run against the test host in the FFI's
+`tests/no_lock_during_signing.rs`.
+`python3 -I scripts/gen-cred-request-vectors.py --check` checks the file
+independently.
 
 ### K rotation v2 (#234)
 
@@ -2256,12 +2421,14 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `HostLock` | a manager's host lock statement that moves a flag toward access (`atem-host-lock-v1`, §2 "The host lock statement"): `locked` cleared (a host locked by hand unlocked) or `auto` set (automatic unlock allowed again), or any statement but `locked` set with `auto` clear after a previous statement that can't be checked, signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()`: the host and what changes) | fresh, every time: never a cached approval |
   | `HostLockRoutine` | a host lock statement the core found routine: `locked` set, `auto` cleared, or both flags as the host's previous statement had them (after a previous statement that can't be checked, only `locked` set with `auto` clear); the same label and input as `HostLock`, no `body_json`. Asked only by `HostLockRequest.sign_request()` and `sign_host_lock`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
+  | `UnlockGrantRoutine` | an unlock grant `unlock_check_request_auto` released (§2 "Credential requests, lock states and automatic unlock"): the same label, input and `body_json` as `UnlockGrant`, its `confirmations` empty. Asked only by `UnlockGrantRequest.sign_request()` and `sign_unlock_grant` for an `AutoRelease` verdict, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine (owner decision 2026-12-20, #234): no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine (owner decision 2026-12-20, #234): it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
-  `CredentialsRoutine`, `HostLockRoutine`, `KeyState` and `KeyGrant`. A control record's purpose comes from
+  `CredentialsRoutine`, `HostLockRoutine`, `UnlockGrantRoutine`, `KeyState` and
+  `KeyGrant`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
@@ -2476,7 +2643,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (238 checks in JS, 240 in Kotlin and in Swift: the same 238
+- **Conformance** (245 checks in JS, 247 in Kotlin and in Swift: the same 245
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2500,7 +2667,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 238 and 240 above): `custody/custody-v1.json`'s
+  language, of the 245 and 247 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2515,7 +2682,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 238 and 240 above):
+  conformance checks per language, of the 245 and 247 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2528,19 +2695,19 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 238 and 240
+  core and the FFI; five conformance checks per language, of the 245 and 247
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  four conformance checks per language, of the 238 and 240 above):
+  four conformance checks per language, of the 245 and 247 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty), a vault and the directory of repo names, each
   listed text opened, and each freshly sealed one opened as the listed record
   and field; the keyed hashes; and every refusal with its code.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 238 and 240 above):
+  fourteen conformance checks per language, of the 245 and 247 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
@@ -2563,7 +2730,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 238 and 240 above):
+  FFI; five conformance checks per language, of the 245 and 247 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2580,6 +2747,22 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   of them on a frozen list, where eight more are refused and none
   `list_frozen`), each refusal with its class and reason (§2 "The host lock
   statement").
+- **Credential requests, lock states and automatic unlock**
+  (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
+  `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
+  conformance checks per language, of the 245 and 247 above):
+  `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
+  the 48 access requests read, written again or refused; the 42 messages of
+  `host.creds` and `unlock_pending`, each read or refused by its reader and
+  written again by the host's builder; the 26 `ask`s, each in an
+  `unlock_pending`; the 15 machine proofs, each accepted or refused with its
+  code; the 35 automatic unlocks (all five conditions met, each failing alone,
+  two failing with the first named, and a refusal of the request's checks
+  before any condition), a released one's grant built and signed under
+  `UnlockGrantRoutine` with no confirmation; and the 40 lock states read,
+  written again or refused; and `r9-vectors-push-hint`'s `cred_requested`
+  hints (both verifiers, open, acks, the 31 cases with the book, sequences,
+  other kinds).
 - **Host mail** (planned, host role; four conformance checks per language,
   of the 70 and 72 above): every entry of `r9-vectors-host-envelope`
   extends log L to its hash, the builders reproduce every `built` object
@@ -2593,7 +2776,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 238 and 240 above): every
+  checks in JS, nine in Kotlin and Swift, of the 245 and 247 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2674,7 +2857,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 238 and 240 above).
+  check per language, of the 245 and 247 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
