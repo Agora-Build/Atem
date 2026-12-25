@@ -950,8 +950,8 @@ fn an_interrupt_stops_a_running_turn_once() {
 }
 
 /// §3.5, `interrupt` with `rollback` (#265's code path): the running
-/// task's turn gets its Esc, and the rollback task, the phone's through
-/// `direct`, `rollback_of` the task, its provenance the stop's object, is
+/// task's turn gets its Esc, and the rollback task, the phone's,
+/// `rollback_of` the task, its provenance the stop's object, is
 /// stored with a durable stop intent in the row's transaction; it runs
 /// after the stopped turn. The same rollback again is a plain interrupt
 /// (no second task, no second Esc); another rollback of the task is

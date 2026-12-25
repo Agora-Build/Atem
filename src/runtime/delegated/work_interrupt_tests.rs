@@ -626,8 +626,7 @@ fn task_count(rig: &LocalRig) -> usize {
 /// A running task interrupted with `rollback`: the Esc as without it (the
 /// answer the status before the interrupt, one write); in the same step a
 /// rollback task of that id is stored for the same session, its sender the
-/// requester (the phone, a native member holding `control`: the `direct`
-/// route), delegated, `rollback_of` naming the task, its stored prompt only
+/// requester (the phone, a native member holding `control`), delegated, `rollback_of` naming the task, its stored prompt only
 /// Atem's instruction, its deadline the longest a `work_enqueue` may ask;
 /// with it, a durable stop intent for the attempt (its delivery the
 /// request's). It runs after the stopped turn: once that turn ends

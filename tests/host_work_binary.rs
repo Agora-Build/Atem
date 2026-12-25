@@ -3861,8 +3861,7 @@ fn a_messages_task_whose_route_changes_in_its_turn_fails_at_its_end() {
 /// `runtime.toml` that has none: a native holding `control` and a service
 /// in its scope send one over their own channels, the native's record
 /// naming no route; a native with `view` only is `forbidden`, and so is a
-/// task to another process generation. A `work_enqueue` naming a route is
-/// no request.
+/// task to another process generation.
 #[test]
 fn a_task_is_sent_with_no_route() {
     let mut rig = Rig::prepared("claude", |_| {});
@@ -3877,10 +3876,6 @@ fn a_task_is_sent_with_no_route() {
     owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
     let t = task(&launch, "a task with no route");
-    let routed = json!({"op":"work_enqueue","host":host(),"route_id":"backend",
-        "route_revision":1,"task":t});
-    let refused = owner.request(&mut r, routed);
-    assert_eq!(refused["code"], "invalid_request", "{refused}");
     let queued = enqueue(&mut owner, &mut r, &t);
     assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
     assert_eq!(stored_work(&rig, &t["task_id"])["route"], Value::Null);

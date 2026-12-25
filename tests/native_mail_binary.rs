@@ -1462,7 +1462,7 @@ fn an_announced_native_mailbox_holds_a_caught_up_native_by_its_own_rows_only() {
 /// §3.5 with `rollback` (owner decision 2026-12-15): while the phone's
 /// task runs (another of its tasks queued behind it), the phone puts an
 /// `interrupt` with `rollback`. The host admits it by `work_interrupt`'s
-/// own path: the rollback task (the phone's, through `direct`, its
+/// own path: the rollback task (the phone's, its
 /// admission naming the interrupt's object) and its durable stop intent
 /// stored with the row's removal, then one Esc. The stopped turn ends
 /// (`failed`, `turn interrupted`); the rollback task runs next on the same

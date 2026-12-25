@@ -568,8 +568,9 @@ fn an_expired_grants_task_still_runs_and_nothing_runs_twice() {
 
 /// VII.A test 11 (design I.1.3): a browser grant's task and a service no feed
 /// covers keep v1's lifecycle: no admission record, they wait for their
-/// sender's channel, and each fails at its sender's expiry (`sender's
-/// authorization expired`), never run.
+/// sender's channel, and neither runs: the service's fails at its grant's
+/// expiry (`sender's authorization expired`), the browser's expires at its
+/// deadline, which is never later than its grant's expiry.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -610,7 +611,8 @@ fn browser_and_uncovered_service_keep_v1() {
         &Identity::browser(grant, key).unwrap(),
     );
     let from_svc = task(IDS, &launch, "V1_SERVICE", 2 * HOUR);
-    let from_browser = task(IDS, &launch, "V1_BROWSER", 2 * HOUR);
+    // A browser grant's task ends no later than the grant (contract §2).
+    let from_browser = task(IDS, &launch, "V1_BROWSER", 28 * MIN);
     enqueue(&mut svc, &mut r, &from_svc);
     enqueue(&mut browser, &mut r, &from_browser);
     for t in [&busy, &from_svc, &from_browser] {
@@ -636,7 +638,12 @@ fn browser_and_uncovered_service_keep_v1() {
         "waiting for the sender's authorized channel and current route",
     );
     rig.clock().set_wall((35 * MIN) as i64);
-    wait_stored(&rig, &from_browser["task_id"], "failed", EXPIRED);
+    wait_stored(
+        &rig,
+        &from_browser["task_id"],
+        "expired",
+        "expired before submission",
+    );
     let text = input(&rig);
     assert!(!text.contains("V1_SERVICE") && !text.contains("V1_BROWSER"));
     for t in [&from_svc, &from_browser] {
