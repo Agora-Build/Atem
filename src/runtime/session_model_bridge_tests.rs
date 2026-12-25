@@ -37,6 +37,7 @@ async fn claude(
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: model.map(str::to_owned),
         models: models.iter().map(|m| m.to_string()).collect(),
         session_id: SessionId::new(),

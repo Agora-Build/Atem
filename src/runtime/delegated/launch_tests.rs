@@ -64,6 +64,7 @@ fn launch_host(rig: &mut LocalRig, root: &Path, os: &ManualOs, gate: bool) -> (A
 fn phone_launch(rig: &mut LocalRig, phone: &Authority, ms: u64) -> String {
     let request_id = uuid::Uuid::new_v4().to_string();
     let req = hw::Request::Launch {
+        project_id: None,
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
@@ -117,6 +118,7 @@ fn verdict(rig: &LocalRig, id: &str) -> LaunchVerdict {
 /// The worker request a launch is spawned with.
 fn spawn_request(launch: &RemoteLaunch) -> SpawnRequest {
     SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::parse(&launch.session_id).unwrap(),
@@ -733,6 +735,7 @@ fn a_damaged_control_state_makes_a_services_launch_busy_storing_nothing() {
         let launch = |rig: &LocalRig| {
             let request_id = uuid::Uuid::new_v4().to_string();
             let req = hw::Request::Launch {
+                project_id: None,
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: rig.bridge.work_host(),

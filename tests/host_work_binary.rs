@@ -3668,20 +3668,53 @@ fn not_toml_read(rig: &Rig) -> bool {
     ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
 )]
 fn a_remote_launch_starts_through_a_file_that_isnt_toml_but_not_a_skipped_profile() {
-    let (mut rig, good) = hooked_rig(|_| {});
+    let (rig, good) = hooked_rig(|_| {});
+    launches_through_changed_files(rig, &good, "svc-work");
+}
+
+/// The same of a service scoped to a project (designs/projects.md §7),
+/// launching in a checkout of one of the project's repos.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
+)]
+fn a_scoped_launch_starts_through_a_file_that_isnt_toml_but_not_a_skipped_profile() {
+    let id = r9log::project_id("web");
+    let repo = "github.com/agora-build/site";
+    let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+    let (rig, good) = hooked_rig(|log| {
+        log.set_project_repos("web", &[HOST], false, Some(document.repos_hash()));
+        log.enroll_service(
+            "svc-web",
+            &ServiceScope::new([HOST])
+                .ops(["launch", "view"])
+                .projects(Some([id])),
+            r9log::host_now().wall_ms + 3_600_000,
+        );
+    });
+    let checked_out = support::project_repos::checkout(&rig.sandbox.home, "site");
+    assert_eq!(checked_out, repo);
+    support::project_repos::keep(&rig.sandbox.config(), &document);
+    launches_through_changed_files(rig, &good, "svc-web");
+}
+
+/// `sender`'s launch while `runtime.toml` stops being TOML: started; then
+/// through a file whose entry for its profile is skipped: never.
+fn launches_through_changed_files(mut rig: Rig, good: &str, sender: &str) {
     rig.start();
     let mut r = Router::new(&rig.astation);
-    let state = launch_through_a_change(&rig, &mut r, "svc-work", "folders = [\n", |_, _| {
+    let state = launch_through_a_change(&rig, &mut r, sender, "folders = [\n", |_, _| {
         not_toml_read(&rig)
     });
     assert_eq!(state, "started");
     let started = rig.sandbox.records().len();
-    private(&rig.sandbox.config().join("runtime.toml"), &good);
+    private(&rig.sandbox.config().join("runtime.toml"), good);
     let skipped = good.replace(
         "label = \"Backend\"\n",
         "label = \"Backend\"\ncwd = \"/tmp\"\n",
     );
-    let state = launch_through_a_change(&rig, &mut r, "svc-work", &skipped, |_, _| {
+    let state = launch_through_a_change(&rig, &mut r, sender, &skipped, |_, _| {
         runtime_log(&rig).contains(BROKEN[0])
     });
     assert_ne!(state, "started");
@@ -4006,7 +4039,7 @@ fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
 }
 
 /// Agent workspaces for a service scoped to `projects`, over a real r9
-/// channel (designs/projects.md §7; a workspace belongs to no project):
+/// channel (designs/projects.md §7; no project holds the workspaces' repos):
 /// under a root with two directories it browses nothing, launches into
 /// neither with `{root, path}`, and lists no workspace. The owner launches
 /// into one of them, then lists it; the service still lists none and its

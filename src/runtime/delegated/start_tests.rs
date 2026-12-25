@@ -130,6 +130,7 @@ fn task_of(admission: Admission, deadline: u64) -> StartTask {
             session_id: S1.into(),
             process_gen: P1.into(),
         },
+        named: None,
         accepted: Accepted {
             principal,
             route: None,
@@ -229,19 +230,25 @@ fn a_halted_journal_alone_blocks_in_the_check() {
 
 /// designs/projects.md §4 and §7: a service whose scope has `projects`
 /// reaches a session only when that session belongs to a listed project,
-/// and a session belongs to none here ([`recorded_project`]): its task is
-/// narrowed, whatever repo key its record holds; the same service without
-/// `projects` starts.
+/// judged by the repo key its record holds, the documents held and the
+/// project its launch named: else its task is narrowed. The same service
+/// without `projects` starts.
 #[test]
-fn a_service_scoped_to_projects_reaches_no_session() {
+fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     use crate::session_protocol::membership::r9log::project_id;
     use atem_client::membership::ServiceScope;
     let log = log_with(|_| {});
     let mut bot = task(&log, BOT, LATER);
     assert_eq!(may_start(&view(&log), &bot, Some(0)), Ok(()));
+    const ATEM: &str = "github.com/agora-build/atem";
+    let document = |address: &str| {
+        atem_client::project_repos::ReposDocument::build(&project_id(address), &[ATEM]).unwrap()
+    };
+    let (build, other) = (document("build"), document("other"));
     let scoped = log_with(|log| {
-        let project = log.set_project("build", &[HOST], false);
+        let project = log.set_project_repos("build", &[HOST], false, Some(build.repos_hash()));
         assert_eq!(project, project_id("build"));
+        log.set_project_repos("other", &[HOST], false, Some(other.repos_hash()));
         log.set_service(
             "svc-bot",
             &ServiceScope::new([HOST])
@@ -250,12 +257,34 @@ fn a_service_scoped_to_projects_reaches_no_session() {
             host_now().wall_ms + 3_600_000,
         );
     });
-    let v = view(&scoped);
+    let mut v = view(&scoped);
+    // No document held: a session with no repo key is in no project; any
+    // other's can't be told, so its task waits, by its deadline.
+    bot.accepted.project.clear();
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
-    for key in ["", "github.com/agora-build/atem"] {
-        bot.accepted.project = key.into();
-        assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed), "{key}");
-    }
+    bot.accepted.project = ATEM.into();
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
+    assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Event::Expired));
+    // `other`'s held, not in the scope: its session, unless the launch
+    // named `build`, whose document is still to come.
+    v.repos = Arc::new([other.clone()].into_iter().collect());
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    bot.named = Some(project_id("build"));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
+    bot.named = None;
+    // `build`'s document held: the one match.
+    v.repos = Arc::new([build.clone()].into_iter().collect());
+    assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
+    bot.accepted.project = "github.com/agora-build/other".into();
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    // Two match: the one its launch named, else none.
+    bot.accepted.project = ATEM.into();
+    v.repos = Arc::new([build, other].into_iter().collect());
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    bot.named = Some(project_id("build"));
+    assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
+    bot.named = Some(project_id("other"));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
 }
 
 /// The deadline is compared with the delegated clock's `D` only (§11.6,
@@ -528,6 +557,7 @@ fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
     use crate::runtime::delegated::gate::NativeMail;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let launch = StartLaunch {
+        named: None,
         admission: task(&log, PHONE, LATER).admission,
         profile: config(1).profile("p").unwrap().clone(),
         workspace: workspace(),
@@ -986,14 +1016,15 @@ fn the_start_check_withdraws_without_a_reading() {
 /// `prompt`, the profile for the route and the launch's expiry for the
 /// deadline: what settles a task fails the launch with the event's detail,
 /// what blocks one makes it wait, and an expiry passed is `expired before
-/// the spawn`. A service whose scope has `projects` launches nowhere: its
-/// workspace belongs to no project (designs/projects.md §4).
+/// the spawn`. A service whose scope has `projects` launches only where one
+/// of them holds the workspace's repo (designs/projects.md §4).
 #[test]
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
+        named: None,
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
         workspace: workspace(),
@@ -1023,10 +1054,50 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&view(&scoped), &bot, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
+    // Its project's document not held: the launch waits, by its expiry;
+    // held with the workspace's repo it goes, held without it it fails.
+    let mut checkout = workspace();
+    checkout.project = Some("github.com/agora-build/atem".into());
+    let bot = StartLaunch {
+        workspace: checkout,
+        ..bot
+    };
+    for (repo, verdict) in [
+        ("github.com/agora-build/atem", LaunchVerdict::Go),
+        (
+            "github.com/a/b",
+            LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED),
+        ),
+    ] {
+        let id = crate::session_protocol::membership::r9log::project_id("build");
+        let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+        let named = log_of(&["launch", "notify", "prompt", "view"], |log| {
+            log.set_project_repos("build", &[HOST], false, Some(document.repos_hash()));
+            log.set_service(
+                "svc-bot",
+                &atem_client::membership::ServiceScope::new([HOST])
+                    .projects(Some([id.clone()]))
+                    .ops(["launch", "notify", "prompt", "view"]),
+                host_now().wall_ms + 3_600_000,
+            );
+        });
+        let mut v = view(&named);
+        assert_eq!(
+            launch_check(&v, &bot, 0),
+            LaunchVerdict::Wait(details::DEVICE_LIST_UPDATE_PENDING)
+        );
+        assert_eq!(
+            launch_check(&v, &bot, 1_000),
+            LaunchVerdict::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
+        );
+        v.repos = Arc::new([document].into_iter().collect());
+        assert_eq!(launch_check(&v, &bot, 0), verdict, "{repo}");
+    }
     // A grant without `launch` (the bot of `log_with`) is narrowed.
     let no_launch = log_with(|_| {});
     let v = view(&no_launch);
     let bot_without = StartLaunch {
+        named: None,
         admission: task(&no_launch, BOT, LATER).admission,
         profile: profile.clone(),
         workspace: workspace(),
@@ -1111,6 +1182,7 @@ fn a_damaged_control_state_holds_a_services_launch_not_a_natives() {
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
+        named: None,
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
         workspace: workspace(),
@@ -1148,6 +1220,7 @@ fn a_launch_waits_for_the_gates_device_list_part_too() {
     let log = log_of(&["launch", "notify", "prompt", "view"], |_| {});
     let profile = config(1).profile("p").unwrap().clone();
     let launch = |principal: &str| StartLaunch {
+        named: None,
         admission: task(&log, principal, LATER).admission,
         profile: profile.clone(),
         workspace: workspace(),
@@ -1204,6 +1277,7 @@ fn host_task(log: &TestLog, deadline: u64) -> StartTask {
             session_id: S1.into(),
             process_gen: P1.into(),
         },
+        named: None,
         accepted: Accepted {
             principal: "host:host-b".into(),
             route: Some(crate::runtime::host_work::AcceptedRoute {

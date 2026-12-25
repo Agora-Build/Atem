@@ -460,6 +460,7 @@ impl HostBridge {
                 profile_revision: route.profile_revision,
             }),
             project: route.project.clone(),
+            named: None,
             digest: hw::digest(&serde_json::to_vec(&(&reply.result_id, &reply.digest))?),
             status: WorkStatus {
                 task_id: work_id.clone(),

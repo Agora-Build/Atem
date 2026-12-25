@@ -1440,6 +1440,9 @@ record! {
         /// The session's newest message as this attachment's chat history
         /// shows it (`session.last_message`); absent while it shows none.
         pub last_message: Option<LastMessageInfo>,
+        /// The id of the project the session belongs to
+        /// (designs/projects.md §4); absent when it belongs to none.
+        pub project_id: Option<String>,
         pub json: String,
     }
 }

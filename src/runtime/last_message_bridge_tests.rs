@@ -30,6 +30,7 @@ async fn claude(dir: &Path) -> BrokerSession {
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),

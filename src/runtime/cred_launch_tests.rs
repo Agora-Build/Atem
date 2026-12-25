@@ -195,6 +195,7 @@ impl Rig {
             chat_root: dir.path().join("chat"),
         });
         let request = SpawnRequest {
+            project_id: None,
             model: None,
             models: Vec::new(),
             session_id: SessionId::new(),
@@ -708,6 +709,7 @@ async fn a_credential_of_another_provider_starts_nothing() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -831,6 +833,7 @@ async fn a_credential_goes_with_its_mode_only() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: SessionId::new(),
@@ -863,6 +866,7 @@ async fn a_credential_goes_with_its_mode_only() {
     let extra = launcher
         .spawn_guarded(
             SpawnRequest {
+                project_id: None,
                 credentials: false,
                 ..request
             },

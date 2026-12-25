@@ -1025,3 +1025,34 @@ fn a_damaged_floor_is_rebuilt_retiring_the_older_kids() {
     let floor = crate::memory::retired_kids::load(&device.paths.retired_kids).unwrap();
     assert_eq!(floor[ACCOUNT].iter().collect::<Vec<_>>(), [A]);
 }
+
+/// A repos document (designs/projects.md §3) opens in the agent with the
+/// key of its kid while that may open: its plaintext comes back, never `K`;
+/// a locked agent and the core's refusals have their codes.
+#[test]
+fn a_repos_document_opens_in_the_agent() {
+    use atem_client::project_repos::ReposDocument;
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, A, [1; 32]);
+    let id = crate::session_protocol::membership::r9log::project_id("web");
+    let document = ReposDocument::build(&id, &["github.com/agora-build/atem"]).unwrap();
+    let sealed = document.seal(A, &[1; 32]).unwrap();
+    assert_eq!(
+        device.agent.project_repos(&id, &sealed).unwrap(),
+        document.bytes()
+    );
+    let code = |device: &UnlockedDevice, text: &str| {
+        let error = device.agent.project_repos(&id, text).unwrap_err();
+        error.downcast_ref::<Coded>().expect("a code").code.clone()
+    };
+    let wrong_key = document.seal(A, &[2; 32]).unwrap();
+    assert_eq!(code(&device, &wrong_key), "auth_failed");
+    let unlisted = document.seal(B, &[1; 32]).unwrap();
+    assert_eq!(code(&device, &unlisted), "unavailable_kid");
+    device.agent.lock_keys().unwrap();
+    assert_eq!(
+        code(&device, &sealed),
+        crate::memory::cred_keys::CRED_LOCKED
+    );
+}

@@ -606,6 +606,7 @@ fn wl_an_interrupted_session_counts_until_its_processes_are_gone() {
         ended.wait().unwrap();
         let interrupted = |cwd: &str, agent: (u32, u64)| {
             let record = WorkerRecord {
+                project_id: None,
                 session_id: SessionId::new().to_string(),
                 process_gen: uuid::Uuid::new_v4().to_string(),
                 provider: "claude".into(),

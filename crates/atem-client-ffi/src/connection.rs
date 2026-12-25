@@ -140,14 +140,15 @@ fn session_info(d: &wire::Descriptor) -> SessionInfo {
             at: m.at(),
             preview: m.preview().into(),
         }),
+        project_id: d.project_id.clone(),
         json: canonical_lossy(&value),
     }
 }
 
 /// One session descriptor (session-v1 §4, the JSON of an entry of a
 /// `sessions` message or a `session_changed`'s `descriptor`) as the
-/// registry reads it: `None` when a v1 field is broken (the descriptor is
-/// refused as a whole); else its `SessionInfo`, its optional fields
+/// registry reads it: `None` when a v1 field or `project_id` is broken (the
+/// descriptor is refused as a whole); else its `SessionInfo`, its optional fields
 /// (`model`, `models`, `sign_in`, `last_message`) as read, a value the
 /// core doesn't know read as absent. What `sessions()` holds for it; the
 /// vectors `session/descriptors-v1` run through it.

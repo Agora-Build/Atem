@@ -9,7 +9,6 @@ use crate::runtime::host_work::{
     AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord, MessageFrame, Profile,
     Store, WorkRecord, may_send_task,
 };
-use crate::runtime::session_project::recorded_project;
 use crate::runtime::workspace_launch::ResolvedWorkspace;
 use crate::session_protocol::r9::HostWorkError;
 use atem_client::principal::{Authority, Need, Op};
@@ -164,6 +163,9 @@ pub struct RemoteLaunch {
     /// Where it runs (designs/agent-workspaces.md §5): checked again by its
     /// guard and by its worker at the spawn boundary.
     pub workspace: ResolvedWorkspace,
+    /// The project it names (`host_launch`'s `project_id`), kept with its
+    /// session.
+    pub named: Option<String>,
     pub session_id: String,
     pub process_gen: String,
     pub guard: super::super::adopt::SpawnGuard,
@@ -211,6 +213,8 @@ pub(super) struct LaunchOrder {
     /// Its sign-in mode and model (designs/agent-auth.md §2), as approved.
     auth: crate::runtime::agent_auth::AuthMode,
     model: Option<String>,
+    /// The project it names (`project_id`).
+    named: Option<String>,
 }
 
 impl LaunchOrder {
@@ -227,6 +231,7 @@ impl LaunchOrder {
             digest: self.digest.clone(),
             status: self.status.clone(),
             workspace,
+            project_id: self.named.clone(),
             report: Some(LaunchAuth::pending(self.auth, self.model.clone())),
         }
     }
@@ -755,6 +760,7 @@ impl HostBridge {
             request_id: order.request_id.clone(),
             profile: order.profile.clone(),
             workspace: ws.clone(),
+            named: order.named.clone(),
             session_id: order.status.session_id.clone(),
             process_gen: order.status.process_gen.clone(),
             guard,
@@ -1196,6 +1202,10 @@ impl HostBridge {
             message: None,
             route: None,
             project: self.session_task_project(&task.target.session_id),
+            named: self
+                .repos
+                .named_of(&task.target.session_id)
+                .map(str::to_string),
             digest,
             task: task.clone(),
             status: WorkStatus {
@@ -1333,7 +1343,7 @@ impl HostBridge {
             return false;
         };
         let Some(accepted) = &record.route else {
-            let project = self.repos.project_of(sid);
+            let project = self.project_of(sid);
             return self.repos.repo_of(sid).is_some()
                 && a.remote()
                     .is_some_and(|a| may_send_task(a, host, sid, project.as_deref()));
@@ -1390,11 +1400,7 @@ impl HostBridge {
     /// Whether `a`'s scope covers the live session `session_id` on
     /// `host_id`: the host, the session and the project it belongs to.
     fn authority_session(&self, a: &Sender, host_id: &str, session_id: &str) -> bool {
-        a.in_scope(
-            host_id,
-            session_id,
-            self.repos.project_of(session_id).as_deref(),
-        )
+        a.in_scope(host_id, session_id, self.project_of(session_id).as_deref())
     }
 
     /// Whether `route` (of `profile`) has a live session among `sessions`
@@ -1957,6 +1963,7 @@ impl HostBridge {
                 workspace,
                 auth,
                 model,
+                project_id,
                 ..
             } => {
                 let p = self
@@ -1976,27 +1983,7 @@ impl HostBridge {
                 };
                 let mode = p.auth_mode(*auth).map_err(unapproved)?;
                 let launch_model = p.launch_model(model.as_deref()).map_err(unapproved)?;
-                // A launch naming neither digests as before them.
-                let digest = match (auth, model) {
-                    (None, None) => serde_json::to_vec(&(
-                        req.host(),
-                        profile_id,
-                        profile_revision,
-                        expires_at,
-                        workspace,
-                    )),
-                    _ => serde_json::to_vec(&(
-                        req.host(),
-                        profile_id,
-                        profile_revision,
-                        expires_at,
-                        workspace,
-                        auth,
-                        model,
-                    )),
-                }
-                .map(|bytes| hw::digest(&bytes))
-                .map_err(|_| "invalid_request")?;
+                let digest = req.launch_digest().ok_or("invalid_request")?;
                 if let Some(old) = store
                     .launch(request_id)
                     .map_err(crate::runtime::store_busy::store_busy("launch"))?
@@ -2034,6 +2021,7 @@ impl HostBridge {
                     },
                     auth: mode,
                     model: launch_model,
+                    named: project_id.clone(),
                 };
                 // A workspace to create: its launch reserved now, handed to
                 // the launcher once the workspace is ready
@@ -2046,7 +2034,7 @@ impl HostBridge {
                 // caller's scope. An existing directory's record may be
                 // written here, before the launch is reserved or refused:
                 // bookkeeping only.
-                let ws = self.resolve_workspace(&a, workspace)?;
+                let ws = self.resolve_workspace(&a, workspace, project_id.as_deref())?;
                 // Codex in a clone whose repo's configuration is off (owner
                 // decision 2026-12-12): refused.
                 if crate::runtime::workspace_launch::codex_refused(&p.provider, ws.no_repo_config) {
@@ -2059,7 +2047,14 @@ impl HostBridge {
                 // Checked at the spawn boundary (design I.4.3, "Launches");
                 // `busy` for a service whose control state can't be checked
                 // (ruling T32b), before the launch is stored.
-                let delegated = self.delegated_launch(&a, &p, &ws, *expires_at, &permit)?;
+                let delegated = self.delegated_launch(
+                    &a,
+                    &p,
+                    &ws,
+                    project_id.as_deref(),
+                    *expires_at,
+                    &permit,
+                )?;
                 store
                     .reserve_launch(&order.record(Some(ws.launched())))
                     .map_err(crate::runtime::store_busy::store_busy("launched"))?;
@@ -2438,6 +2433,10 @@ impl HostBridge {
                     // Its session's workspace's project (`""`: none, or
                     // unknown and the session matches no route yet).
                     project: self.session_task_project(&task.target.session_id),
+                    named: self
+                        .repos
+                        .named_of(&task.target.session_id)
+                        .map(str::to_string),
                     digest: hw::digest(
                         &serde_json::to_vec(&(&digest, &r.recipient_id))
                             .map_err(|_| "invalid_request")?,
@@ -3215,6 +3214,7 @@ mod local_tests {
         let workspace =
             crate::runtime::workspace_launch::workspace_in(config, &root.join("runtime"), cwd);
         SpawnRequest {
+            project_id: None,
             model: None,
             models: Vec::new(),
             session_id,
@@ -3835,6 +3835,20 @@ principals = ["local"]
         rig.until(|_| Instant::now() >= until).await;
     }
 
+    /// The rig's documents read from a Station's `Copies`, by an unlocked agent.
+    fn document_station(
+        rig: &mut LocalRig,
+        root: &Path,
+    ) -> Arc<crate::runtime::project_documents::tests::Copies> {
+        use crate::runtime::project_documents::{ProjectDocuments, tests};
+        let station = Arc::new(tests::Copies::default());
+        let agent = tests::Agent::default();
+        agent.0.store(true, Ordering::SeqCst);
+        let state = root.join("runtime");
+        rig.bridge.documents = ProjectDocuments::new(&state, station.clone(), Arc::new(agent));
+        station
+    }
+
     /// The task of `message` under a return grant whose sender is the
     /// rig's own session (stage 1: an open grant per local request task).
     fn grant(rig: &LocalRig, message: &Message) {
@@ -3999,6 +4013,7 @@ principals = ["local"]
                 profile_revision: 1,
             }),
             project: "local:project".into(),
+            named: None,
             digest: hw::digest(b"task"),
             status: WorkStatus {
                 task_id: task.task_id.clone(),
@@ -4648,6 +4663,7 @@ principals = ["local"]
                     profile_revision: 1,
                 }),
                 project: "local:project".into(),
+                named: None,
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
                     task_id: task.task_id.clone(),
@@ -5829,6 +5845,7 @@ principals = ["local"]
                     profile_revision: 1,
                 }),
                 project: "local:project".into(),
+                named: None,
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
                     task_id: task.task_id.clone(),

@@ -732,6 +732,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();

@@ -66,8 +66,19 @@ fn ws_launch_as(
     a: Option<&Authority>,
     workspace: WorkspaceSpec,
 ) -> (String, Result<ResultBody, HostWorkError>) {
+    ws_launch_named(rig, a, workspace, None)
+}
+
+/// [`ws_launch_as`] naming the project `named`.
+fn ws_launch_named(
+    rig: &mut LocalRig,
+    a: Option<&Authority>,
+    workspace: WorkspaceSpec,
+    named: Option<&String>,
+) -> (String, Result<ResultBody, HostWorkError>) {
     let request_id = uuid::Uuid::new_v4().to_string();
     let req = hw::Request::Launch {
+        project_id: named.cloned(),
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
@@ -139,6 +150,7 @@ async fn ws_spawn(rig: &mut LocalRig, launch: &RemoteLaunch) -> anyhow::Result<S
         }
     };
     request.workspace = Some(SpawnWorkspace::of(&launch.workspace));
+    request.project_id = launch.named.clone();
     request.rows = 24;
     request.cols = 80;
     let result = launcher
@@ -309,6 +321,7 @@ fn ws_a_launch_runs_in_its_workspace_and_takes_its_project() {
         // A retry answers as before; another workspace under its request
         // id is a reuse.
         let req = |rig: &LocalRig, workspace| hw::Request::Launch {
+            project_id: None,
             v: 1,
             id: uuid::Uuid::new_v4().to_string(),
             host: rig.bridge.work_host(),
@@ -455,6 +468,111 @@ fn ws_the_worker_refuses_another_directory_than_resolved() {
             format!("{error:#}").contains("the workspace directory changed"),
             "{error:#}"
         );
+    });
+}
+
+/// `repos` in the document of the project at `address`, kept on the rig's
+/// host as if fetched, and the project set to name it.
+fn ws_project(rig: &LocalRig, log: &mut TestLog, address: &str, repos: &[&str]) {
+    use crate::session_protocol::membership::r9log::project_id;
+    let document =
+        atem_client::project_repos::ReposDocument::build(&project_id(address), repos).unwrap();
+    let dir = rig
+        .root
+        .join("runtime")
+        .join(crate::runtime::project_documents::DIR);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(document.repos_hash().to_hex());
+    std::fs::write(&path, document.bytes()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    log.set_project_repos(address, &["host"], false, Some(document.repos_hash()));
+}
+
+/// designs/projects.md §4, §7: `host_launch` in a workspace of one project
+/// gives its session that project; of several, the one it names, refused
+/// when it names none or another, nothing reserved. A service scoped to a
+/// project launches there and nowhere else. The named project joins the
+/// request's digest and is kept with the launch, its session and its
+/// worker's record; a project that no longer matches is judged anew.
+#[test]
+fn ws_a_launch_has_its_workspaces_project() {
+    use crate::session_protocol::membership::r9log::project_id;
+    use atem_client::session::host_work::{NAME_A_PROJECT, NOT_IN_THAT_PROJECT};
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        ws_configure(&mut rig, "");
+        for (dir, repo) in [("one", "one"), ("both", "both")] {
+            let dir = root.join(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let url = format!("https://github.com/agora-build/{repo}.git");
+            for args in [&["init", "-q"][..], &["remote", "add", "origin", &url]] {
+                let git = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .status();
+                assert!(git.unwrap().success());
+            }
+        }
+        std::fs::create_dir_all(root.join("none")).unwrap();
+        let (one, both) = ("github.com/agora-build/one", "github.com/agora-build/both");
+        let mut log = ws_service_log(&["launch", "view"], true);
+        ws_project(&rig, &mut log, "proj-a", &[one, both]);
+        ws_project(&rig, &mut log, "proj-b", &[both]);
+        ws_pin(&mut rig, &log);
+        idle(&mut rig, 1).await;
+        let (a, b) = (project_id("proj-a"), project_id("proj-b"));
+        let service = ws_service_of(&log);
+        let launch = |rig: &mut LocalRig, who: Option<&Authority>, dir: &str, named| {
+            ws_launch_named(rig, who, ws_at(root, dir), named)
+        };
+        let scope = "the workspace's project isn't in the caller's scope";
+        for (who, dir, named, detail) in [
+            (None, "both", None, NAME_A_PROJECT),
+            (None, "one", Some(&b), NOT_IN_THAT_PROJECT),
+            (None, "none", Some(&a), NOT_IN_THAT_PROJECT),
+            (Some(&service), "both", None, NAME_A_PROJECT),
+            (Some(&service), "both", Some(&b), scope),
+            (Some(&service), "none", None, scope),
+        ] {
+            let (id, out) = launch(&mut rig, who, dir, named);
+            assert_eq!(
+                out.unwrap_err(),
+                ws_refused("forbidden", detail),
+                "{dir} {named:?}"
+            );
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            assert!(store.launch(&id).unwrap().is_none(), "nothing reserved");
+        }
+        for (dir, named) in [("one", None), ("one", Some(&a)), ("both", Some(&a))] {
+            let (id, out) = launch(&mut rig, Some(&service), dir, named);
+            assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+            let store = rig.bridge.work.store.as_ref().unwrap();
+            let kept = store.launch(&id).unwrap().unwrap();
+            assert_eq!(kept.project_id.as_ref(), named);
+        }
+        rig.bridge.take_remote_launches();
+
+        // Its session's project: the named one of two; judged anew once
+        // that one no longer matches.
+        let (_, out) = launch(&mut rig, None, "both", Some(&b));
+        assert!(matches!(out, Ok(ResultBody::Launch { .. })), "{out:?}");
+        let handed = rig.bridge.take_remote_launches().remove(0);
+        assert_eq!(handed.named.as_ref(), Some(&b));
+        let sid = ws_spawn(&mut rig, &handed).await.unwrap();
+        let sid = sid.as_str();
+        idle(&mut rig, 1).await;
+        assert_eq!(rig.bridge.project_of(sid), Some(b.clone()));
+        assert_eq!(rig.bridge.host.session_project(sid), Some(b.as_str()));
+        let record = crate::runtime::worker::read_record(&crate::runtime::worker::record_path(
+            &root.join("runtime"),
+            sid,
+        ));
+        assert_eq!(record.unwrap().project_id, Some(b.clone()));
+        ws_project(&rig, &mut log, "proj-b", &[one]);
+        ws_carry(&mut rig, &log);
+        idle(&mut rig, 1).await;
+        assert_eq!(rig.bridge.host.session_project(sid), Some(a.as_str()));
     });
 }
 
@@ -823,6 +941,18 @@ fn ws_pin(rig: &mut LocalRig, log: &TestLog) {
     rig.pin(&rig.root.join("profile"), log, "workspaces host");
 }
 
+/// `log`'s last entry, carried to the rig's host.
+fn ws_carry(rig: &mut LocalRig, log: &TestLog) {
+    let entry = log.entries.last().unwrap().object().to_json();
+    let entry =
+        atem_client::canonical::StrictValue::parse(entry.to_string().as_bytes(), usize::MAX);
+    let mut cx = Cx {
+        client: &rig.app.astation_client,
+        sessions: &mut rig.sessions,
+    };
+    rig.bridge.carry(&[entry.unwrap()], &mut cx).unwrap();
+}
+
 /// `svc-proj`'s authority on `log`.
 fn ws_service_of(log: &TestLog) -> Authority {
     Authority::resolve(
@@ -1041,7 +1171,7 @@ fn ws_a_project_that_cannot_be_read_is_never_guessed() {
         let service_in = service.session_in_scope(
             "host",
             sid.as_str(),
-            rig.bridge.repos.project_of(sid.as_str()).as_deref(),
+            rig.bridge.project_of(sid.as_str()).as_deref(),
         );
         assert!(!service_in, "a session with no project is in no scope");
     });
@@ -1904,6 +2034,7 @@ fn ws_launch_until(
 ) -> (String, Result<ResultBody, HostWorkError>) {
     let request_id = uuid::Uuid::new_v4().to_string();
     let req = hw::Request::Launch {
+        project_id: None,
         v: 1,
         id: uuid::Uuid::new_v4().to_string(),
         host: rig.bridge.work_host(),
@@ -2355,7 +2486,7 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
 
 /// Final re-review: a `{create}` rebound to a new channel of its sender is
 /// compared with that channel's scope: one narrowed meanwhile to
-/// `projects` (which no workspace belongs to) fails the launch, the
+/// `projects` (none holds its workspace) fails the launch, the
 /// scope's refusal its detail.
 #[test]
 fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
@@ -2413,5 +2544,60 @@ fn ws_a_ready_create_that_expires_waiting_says_so() {
         );
         assert!(root.join("held").exists(), "its workspace stays");
         holds.release_for_test(&ws_id);
+    });
+}
+
+/// designs/projects.md §3: a service's `{create}` whose project can't be
+/// told once its clone is ready (the project's repos changed meanwhile and
+/// the new document isn't read) waits as it does for its sender, and is
+/// handed on once the document is; one its project really lost fails.
+#[test]
+fn ws_a_create_waits_for_its_projects_document() {
+    local_test(async |root| {
+        const REPO: &str = "example.com/fixture/repo";
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
+        let mut log = ws_service_log(&["launch", "view"], true);
+        ws_project(&rig, &mut log, "proj-a", &[REPO]);
+        ws_pin(&mut rig, &log);
+        let station = document_station(&mut rig, root);
+        idle(&mut rig, 1).await;
+        let service = ws_service_of(&log);
+        ws_channel(&mut rig, "att-ws", &service);
+        for (n, repos, handed) in [
+            (1, &[REPO, "github.com/a/b"][..], true),
+            (2, &["github.com/a/b"][..], false),
+        ] {
+            let create = ws_clone("main", Some(&format!("wait-{n}")));
+            let (id, answer) = ws_create(&mut rig, Some(&service), create);
+            assert!(answer.is_ok(), "{answer:?}");
+            let document = atem_client::project_repos::ReposDocument::build(
+                &crate::session_protocol::membership::r9log::project_id("proj-a"),
+                repos,
+            )
+            .unwrap();
+            log.set_project_repos("proj-a", &["host"], false, Some(document.repos_hash()));
+            ws_carry(&mut rig, &log);
+            // Made from a file URL, so the repo key its origin would give
+            // is set while a removal's hold keeps it from being handed on.
+            let ws_id = ws_record(&rig, &id).unwrap().workspace.unwrap().id;
+            let holds = rig.bridge.workspace_holds();
+            holds.hold_for_test(&ws_id, &root.join(&ws_id));
+            rig.until(|r| !r.bridge.creating_workspaces()).await;
+            let create = rig.bridge.work.creates.get_mut(&id).unwrap();
+            create.facts_mut().expect("ready").project = Some(REPO.into());
+            holds.release_for_test(&ws_id);
+            idle(&mut rig, 50).await;
+            assert!(rig.bridge.work.creates.contains_key(&id), "it waits");
+            station.serve(&document);
+            log.add_native(&format!("dev-{n}"), &["view"]);
+            ws_carry(&mut rig, &log);
+            ws_created(&mut rig, &id).await;
+            let status = ws_record(&rig, &id).unwrap().status;
+            assert_eq!(status.state == LaunchState::Starting, handed, "{status:?}");
+            assert_eq!(rig.bridge.take_remote_launches().len(), handed as usize);
+        }
     });
 }

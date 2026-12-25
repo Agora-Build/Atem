@@ -126,7 +126,9 @@
 //! - [`field_seal`]: the `e1.` field seal, the one definition the host's
 //!   cred agent and the apps use;
 //! - [`project_repos`]: a project's repos document (designs/projects.md
-//!   §3), its `repos_hash`, seal and a host's acceptance.
+//!   §3), its `repos_hash`, seal and a host's acceptance;
+//! - [`session_project`]: which project a session belongs to (§4), from the
+//!   list's projects and the accepted documents;
 //! - [`rows`]: the memory, skill and vault rows
 //!   (designs/memory-and-vault-scopes.md): a row's scope fields, and a fact,
 //!   a skill version, a vault and the directory of repo names built and
@@ -179,6 +181,7 @@ pub mod repo;
 pub mod restore;
 pub mod rows;
 pub mod session;
+pub mod session_project;
 pub mod signed;
 #[cfg(feature = "software-keys")]
 pub mod software;

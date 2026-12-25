@@ -477,7 +477,7 @@ fn an_approval_reaches_a_service_with_the_approval_op_which_answers_it() {
 /// Mac after the session started), and one restricted to another session
 /// sees nothing and gets `unknown_session` for this one; so does one
 /// restricted to a project (designs/projects.md §7), this host's own
-/// included: a session belongs to no project.
+/// included, which holds no repo: the session belongs to none.
 #[test]
 fn session_host_and_project_restrictions_scope_what_a_service_sees() {
     let wall = r9log::host_now().wall_ms;

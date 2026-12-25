@@ -1766,6 +1766,7 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::Crypt { .. }
         | Request::KeyStatus
         | Request::KeyReconcile
+        | Request::ProjectRepos { .. }
         // Credential ops leave the agent as it was (an opened key kept or
         // not changes no answer).
         | Request::CredHmacs { .. }

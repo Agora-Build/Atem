@@ -666,6 +666,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -1559,6 +1560,7 @@ async fn session_running(dir: &Path, agent: &Path) -> crate::runtime::broker::Br
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -1899,6 +1901,7 @@ fn interrupts_write_esc_only_while_a_turn_is_known_to_run() {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -2796,6 +2799,7 @@ impl Runtime {
                 ),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -3146,6 +3150,7 @@ async fn approval_codex(dir: &Path, fake: &Path) -> crate::runtime::broker::Brok
         chat_root: dir.join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),
@@ -3427,6 +3432,7 @@ impl Runtime {
                 ]),
                 rows: 24,
                 cols: 80,
+                project: None,
             })
             .await
             .unwrap();
@@ -4317,6 +4323,7 @@ async fn host_rebinds_drop_the_workers_session_rules() {
         chat_root: dir.path().join("chat"),
     });
     let request = SpawnRequest {
+        project_id: None,
         model: None,
         models: Vec::new(),
         session_id: crate::session::SessionId::new(),

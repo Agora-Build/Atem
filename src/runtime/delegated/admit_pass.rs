@@ -1055,6 +1055,10 @@ impl HostBridge {
                 profile_revision: profile.revision,
             }),
             project,
+            named: self
+                .repos
+                .named_of(&task.target.session_id)
+                .map(str::to_string),
             digest: hw::digest(&serde_json::to_vec(&(digest, &task.task_id)).ok()?),
             status: WorkStatus {
                 task_id: task.task_id.clone(),

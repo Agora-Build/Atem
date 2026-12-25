@@ -266,6 +266,7 @@ mod tests {
             attachment_owner: String::new(),
             route: None,
             project: "local:project".into(),
+            named: None,
             digest: digest(b"task"),
             task: WorkTask {
                 attachments: vec![],

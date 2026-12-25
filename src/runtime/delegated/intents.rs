@@ -641,6 +641,7 @@ mod tests {
             attachment_owner: String::new(),
             route: None,
             project: "local:project".into(),
+            named: None,
             digest: hw::digest(task_id.as_bytes()),
             task: WorkTask {
                 task_id: task_id.clone(),

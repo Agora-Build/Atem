@@ -112,6 +112,7 @@ impl HostBridge {
         a: &Sender,
         profile: &Profile,
         workspace: &ResolvedWorkspace,
+        named: Option<&str>,
         expires_at: u64,
         permit: &Arc<AtomicBool>,
     ) -> Result<Option<(StartLaunch, SpawnGuard, PreSpawnCheck)>, &'static str> {
@@ -134,6 +135,7 @@ impl HostBridge {
             admission,
             profile: profile.clone(),
             workspace: workspace.clone(),
+            named: named.map(str::to_string),
             expires_at,
         };
         let (guard, check) = self.delegated_spawn(&launch, permit);

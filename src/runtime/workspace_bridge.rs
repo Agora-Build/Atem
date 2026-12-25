@@ -171,6 +171,12 @@ impl CreateLaunch {
         self.ready.is_some() && self.away
     }
 
+    /// Its ready workspace's facts (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) fn facts_mut(&mut self) -> Option<&mut DirFacts> {
+        self.ready.as_mut().map(|(_, facts)| facts)
+    }
+
     /// It as a session in its workspace (a removal waits for it).
     pub(in crate::runtime) fn live(&self) -> crate::runtime::workspaces::lifecycle::LiveSession {
         crate::runtime::workspaces::lifecycle::LiveSession {
@@ -279,15 +285,17 @@ impl HostBridge {
     /// (designs/agent-workspaces.md §4, §5): the disk now
     /// ([`HostBridge::locate_workspace`]), its project off the pass (ruling
     /// R7: `busy`, "reading the workspace's project", until read), then
-    /// `a`'s scope and its record ([`HostBridge::workspace_with_facts`]).
+    /// the project it `named`, `a`'s scope and its record
+    /// ([`HostBridge::workspace_with_facts`]).
     pub(in crate::runtime) fn resolve_workspace(
         &mut self,
         a: &Sender,
         spec: &WorkspaceSpec,
+        named: Option<&str>,
     ) -> Result<ResolvedWorkspace, HostWorkError> {
         let (roots, at, recorded) = self.locate_workspace(spec)?;
         let facts = self.dir_facts(&at).ok_or(busy(READING_PROJECT))?;
-        self.workspace_with_facts(a, &roots, &at, recorded, &facts)
+        self.workspace_with_facts(a, &roots, &at, recorded, &facts, named)
     }
 
     /// The directory `spec` names for a launch, checked on disk now, with
@@ -363,8 +371,9 @@ impl HostBridge {
         at: &Resolved,
         recorded: Option<String>,
         facts: &DirFacts,
+        named: Option<&str>,
     ) -> Result<ResolvedWorkspace, HostWorkError> {
-        self.workspace_in_scope(a, facts.project.as_deref())?;
+        self.workspace_in_scope(a, facts.project.as_deref(), named)?;
         match recorded {
             Some(id) => Ok(ResolvedWorkspace::of(
                 at,
@@ -466,23 +475,34 @@ impl HostBridge {
         }
     }
 
-    /// Whether `a`'s scope covers a launch into a workspace whose repo key
-    /// is `repo_key` (designs/agent-workspaces.md §2, "An integration"):
-    /// its `projects` scope holds the project a session there belongs to
-    /// ([`HostBridge::project_scope`]); `local`, natives and unscoped
-    /// callers always.
+    /// Whether `a` may launch into a workspace whose repo key is `repo_key`,
+    /// naming the project `named` (designs/projects.md §4, §7): the session's
+    /// project must be plain (`forbidden`: the workspace is in several
+    /// projects and none is named, or it isn't in the named one) and in
+    /// `a`'s scope (a caller scoped to `projects`; `local`, natives and
+    /// unscoped callers always).
     ///
     /// A repo key that couldn't be read (`None`, ruling R10: never guessed)
-    /// is out of every `projects` scope: `busy` for a scoped caller (the
-    /// read is tried again), a launch with none for the others.
-    fn workspace_in_scope(&self, a: &Sender, repo_key: Option<&str>) -> Result<(), HostWorkError> {
+    /// is `busy` for a launch its project decides (a scoped caller's, one
+    /// naming a project: the read is tried again), a launch with none for
+    /// the others.
+    fn workspace_in_scope(
+        &self,
+        a: &Sender,
+        repo_key: Option<&str>,
+        named: Option<&str>,
+    ) -> Result<(), HostWorkError> {
         let Some(repo_key) = repo_key else {
-            return match projects_scoped(a) {
+            return match projects_scoped(a) || named.is_some() {
                 true => Err(busy(PROJECT_UNREAD)),
                 false => Ok(()),
             };
         };
-        match self.project_scope(a, repo_key) {
+        let projects = self.projects();
+        let project =
+            atem_client::session_project::launch_project(&projects.matching(repo_key), named)
+                .map_err(forbidden)?;
+        match a.in_scope(projects.host_id, "", project.map(|p| p.id.as_str())) {
             true => Ok(()),
             false => Err(forbidden(OUT_OF_SCOPE)),
         }
@@ -491,12 +511,16 @@ impl HostBridge {
     /// Whether `a`'s scope holds the workspaces whose repo key is
     /// `repo_key` (designs/agent-workspaces.md §2, "An integration"):
     /// always for `local`, natives and unscoped callers; for one scoped to
-    /// `projects`, when it lists the project a session launched there
-    /// belongs to (designs/projects.md §4). A `sessions` scope covers no
-    /// workspace.
+    /// `projects`, when it lists a project a session launched there can
+    /// belong to (a match; among several, the one its launch names:
+    /// designs/projects.md §4). A `sessions` scope covers no workspace.
     pub(in crate::runtime) fn project_scope(&self, a: &Sender, repo_key: &str) -> bool {
-        let host = &self.host.context().atem_device_id;
-        a.in_scope(host, "", recorded_project(repo_key).as_deref())
+        let projects = self.projects();
+        a.in_scope(projects.host_id, "", None)
+            || projects
+                .matching(repo_key)
+                .iter()
+                .any(|p| a.in_scope(projects.host_id, "", Some(&p.id)))
     }
 
     /// Whether `route` reaches a session in workspace `id` (its spot, as
@@ -563,7 +587,7 @@ impl HostBridge {
         create: &CreateSpec,
     ) -> Result<ResultBody, HostWorkError> {
         let id = self.fresh_workspace_id()?;
-        let plan = self.plan_create(&order.sender, create, &id)?;
+        let plan = self.plan_create(&order.sender, create, &id, order.named.as_deref())?;
         // Codex in a clone of a repo whose configuration stays out (owner
         // decision 2026-12-12): refused before anything is made.
         if let CreateKind::Git { repo, .. } = &plan.kind
@@ -651,6 +675,7 @@ impl HostBridge {
         a: &Sender,
         create: &CreateSpec,
         id: &str,
+        named: Option<&str>,
     ) -> Result<CreatePlan, HostWorkError> {
         let roots = self.work_roots();
         let kind = match (&create.repo, &create.git_ref) {
@@ -691,7 +716,7 @@ impl HostBridge {
                 atem_client::repo::local_folder_key(path.rsplit('/').next().unwrap_or(&path))
             }
         };
-        self.workspace_in_scope(a, Some(&project))?;
+        self.workspace_in_scope(a, Some(&project), named)?;
         if std::fs::symlink_metadata(&dir).is_ok() {
             return Err(forbidden(PathRefusal::Exists.detail()));
         }
@@ -801,7 +826,8 @@ impl HostBridge {
     /// read from the workspace, once its admission is decided (waits while it
     /// can't be), its sender is connected, and its caller's scope holds that
     /// project (one the scope doesn't hold, or a project that couldn't be read
-    /// for a caller scoped to `projects`, fails it). A delegated sender's
+    /// for a caller scoped to `projects`, fails it; one that can't be told until
+    /// a repos document is read waits). A delegated sender's
     /// launch goes as accepted (no channel of its sender needed: design I.4.3);
     /// any other is bound to its principal's current authority on a live
     /// channel ([`HostBridge::create_sender`]: the one it came on, or another,
@@ -849,8 +875,15 @@ impl HostBridge {
             return self.fail_create(request, CODEX_REPO_CONFIG_OFF);
         }
         let permit = Arc::new(AtomicBool::new(true));
-        let Ok(delegated) = self.delegated_launch(&accepted, &profile, &ws, expires_at, &permit)
-        else {
+        let named = create.order.named.clone();
+        let Ok(delegated) = self.delegated_launch(
+            &accepted,
+            &profile,
+            &ws,
+            named.as_deref(),
+            expires_at,
+            &permit,
+        ) else {
             return;
         };
         // Its sender: as accepted for a delegated one, else bound now, once
@@ -879,14 +912,20 @@ impl HostBridge {
             create.away = false;
         }
         let sender = bound.as_ref().map_or(&accepted, |(_, a)| a);
-        if facts.project.is_none() && projects_scoped(sender) {
-            return self.fail_create(request, PROJECT_UNREAD);
-        }
-        if self
-            .workspace_in_scope(sender, facts.project.as_deref())
-            .is_err()
+        if let Err(refused) =
+            self.workspace_in_scope(sender, facts.project.as_deref(), named.as_deref())
         {
-            return self.fail_create(request, OUT_OF_SCOPE);
+            // Its project can't be told until a repos document is read:
+            // it waits, by its expiry at the latest.
+            let projects = self.projects();
+            let repo_key = facts.project.as_deref().unwrap_or_default();
+            if projects.untold(repo_key, named.as_deref(), |id| {
+                sender.in_scope(projects.host_id, "", Some(id))
+            }) {
+                return;
+            }
+            let why = refused.detail.unwrap_or_else(|| OUT_OF_SCOPE.into());
+            return self.fail_create(request, &why);
         }
         let Some(store) = self.work.store.as_ref() else {
             return;

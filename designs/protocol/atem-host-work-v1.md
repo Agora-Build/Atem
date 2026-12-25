@@ -140,7 +140,7 @@ sender is `forbidden`.
 | Op | Fields | Result `kind` |
 |---|---|---|
 | `host_profiles` | — | `profiles` |
-| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace`, `auth`?, `model`? | `launch` |
+| `host_launch` | `request_id`, `profile_id`, `profile_revision`, `expires_at`, `workspace`, `auth`?, `model`?, `project_id`? | `launch` |
 | `host_launch_query` | `request_id` | `launch` |
 | `host_agent_options` | — | `agent_options` |
 | `host_launch_report` | `request_id` | `launch_report` |
@@ -164,16 +164,25 @@ sender is `forbidden`.
   below). A launch without it is `invalid_request` before anything is read.
 - `auth`, `model` (optional, `host.agent_options`): the sign-in mode and
   the model ("Sign-in modes and models" below).
+- `project_id` (optional, a lowercase UUID v4, never `null`): the project
+  the session is to belong to ([projects.md](../projects.md) §4), needed
+  where several match the workspace. The host keeps it with the session and
+  judges it again at each use.
 - Commands, arguments and environment values are never accepted; a path
   only as a workspace's root-relative path.
 
 The host checks, in order: the profile and the caller's permission
 (`forbidden`); an existing `request_id` (the same principal and the same
-digest over host, profile id, revision, expiry, workspace, `auth` and `model` return the
-recorded status, even after expiry; anything else is `request_id_reused`);
+digest return the recorded status, even after expiry; anything else is
+`request_id_reused`; the digest is the SHA-256 of `jcs` of the request's
+data without `v`, `op`, `id` and `request_id`, so `project_id` is in it);
 the expiry (`invalid_request`); the live-session limit (`busy`); the
 workspace ("Workspaces" below: `forbidden` or `busy` with its fixed detail,
-nothing reserved); the durable reservation (`busy` when full or on a storage
+nothing reserved); its project (`forbidden`, nothing reserved: "the
+workspace is in several projects; name one" when several match and the
+launch names none, "the workspace isn't in that project" when the one it
+names doesn't match); a scoped caller's `projects` (the project the session
+would belong to is one of them); the durable reservation (`busy` when full or on a storage
 failure).
 
 `host_profiles` lists only the profiles the caller may launch; `host_launch`
@@ -442,12 +451,13 @@ normalized form, else `local:<the checkout's folder>`, else `local:<the
 directory's name>`), read from the directory, never from a record, and
 never guessed (Atem's readings below). A caller scoped to `projects`
 (project ids, [../projects.md](../projects.md) §7) launches only into a
-workspace whose sessions belong to a project its scope lists (projects.md
-§4), judged from that key. The host doesn't read the repos documents yet,
-so no workspace belongs to a project and such a caller launches nothing:
+workspace where the session would belong to a project its scope lists
+(projects.md §4), judged from that key and the launch's `project_id`: else
 `forbidden` ("the workspace's project isn't in the caller's scope"), or
 `busy` ("the workspace's project couldn't be read") while the key can't be
-read. The workspace is checked again at the spawn
+read, as for any caller's launch that names a project. The lists below ask
+less of such a caller's workspace: that one of the projects it matches is in
+the scope. The workspace is checked again at the spawn
 boundary: the same directory (its identity on disk) at the same place, of
 the same project, with the same decision on the repo's own agent
 configuration; a launch whose workspace changed is not started (`failed`,
@@ -492,7 +502,7 @@ the caller may use:
   workspace's default spot), to every caller that may launch: they are the
   host's bounds. **`repos`:** each `[[repos]]` key with its ref patterns,
   sorted by `repo`, never its URL; to a caller scoped to `projects`, only
-  those whose key belongs to a project its scope lists (none yet: above).
+  those whose key belongs to a project its scope lists.
 - **`workspaces`:** those Atem has used or made. Each record is checked on
   disk first: one whose directory is gone is retired and left out, one
   that can't be checked now is left out and kept. Its `project` and Git
@@ -509,7 +519,7 @@ the caller may use:
 - **Filters:** `root` matches a workspace's `root` and `project` its
   `project`, each exactly, both together when both are named.
 - **Scope:** a caller scoped to `projects` sees only the workspaces that
-  belong to a project its scope lists (none yet: above). The scope is
+  belong to a project its scope lists. The scope is
   applied before the `project` filter, so a filter never tells such a
   caller whether a project exists.
 - **Bounds:** at most 256 workspaces, the most recently used, sorted by
@@ -538,7 +548,7 @@ root itself, checked as a launch's `{root, path}` is:
   with a full 256. There is no cursor: a directory with more subdirectories
   than that lists its first 256.
 - A caller scoped to `projects` sees only the subdirectories that belong
-  to a project its scope lists (none yet: above), judged from the key a
+  to a project its scope lists, judged from the key a
   launch there takes (a checkout's own; else the browsed directory's when
   that is in a Git work tree; else `local:<name>`), as the list and
   `host_launch` judge it. Judged before the 256 are cut, among the first
@@ -549,7 +559,7 @@ root itself, checked as a launch's `{root, path}` is:
 
 **`workspace_delete`.** Deletes a workspace Atem created (`view`: any caller
 the host admits, a caller scoped to `projects` only one that belongs to a
-project its scope lists: none yet, above).
+project its scope lists).
 `request_id` is a UUID v4 kept across retries; `discard` is `true` or absent
 (`false` is `invalid_request`). The answer is `{"kind":"workspace_deleted",
 "request_id":"…","workspace_id":"ws-…"}`, or an error:
@@ -2082,9 +2092,10 @@ which a revoke or hold wouldn't stop. (**Atem's reading**, step 4.) A
 sender's request about its own task (§4, "Query, cancel, complete";
 `message_query` or a `message_publish` retry of its message too) is
 `forbidden` once its current grant no longer covers the task; a grant with
-`projects` covers none yet, since no session belongs to a project (§2, "Host
-checks"). A message's tasks answer as one: `forbidden` when any of them
-refuses, else `busy` when any can't be decided yet.
+`projects` covers the tasks of sessions that belong to one of them
+([../projects.md](../projects.md) §4, §7). A message's tasks answer as one:
+`forbidden` when any of them refuses, else `busy` when any can't be decided
+yet.
 
 **The effects on tasks, as built in step 4 (Atem's reading, agreed with Astation (2026-11-14, #120 comment 6885269470),
 except the last item, `host.delegated` off, which that answer doesn't
@@ -7918,14 +7929,18 @@ The sender's channel and online status are not conditions.
   build doesn't know ([../projects.md](../projects.md) §8), until an
   updated build reads on; no control record applies meanwhile.
 - **A `projects` scope.** A grant scoped to `projects` covers a session by
-  the project it belongs to ([../projects.md](../projects.md) §4, §7), and
-  a session belongs to none yet (§2): a task whose sender's grant has such
-  a scope fails, `sender's authorization narrowed`.
+  the project it belongs to ([../projects.md](../projects.md) §4, §7),
+  judged at each start: a task on a session that belongs to none of them
+  fails, `sender's authorization narrowed`. While the host lacks a repos
+  document that may put the session in one of them (projects.md §3), the
+  task waits instead (`blocked`, `device list update pending`), by its
+  deadline at the latest. The project a session's launch named is kept
+  with the task, as its repo key is, so both outlive the session.
 - **Launches.** The launch of a member device or of a service a feed covers
   is checked at the spawn boundary against conditions 2, 2a, 3 (with
   `launch`), 4 and 5, before the worker is spawned (design I.4.3,
   "Launches"). A reason that can clear (a hold, the gate closed, a deferred
-  entry) makes it wait while its expiry holds, then `failed`, `expired
+  entry, a missing repos document) makes it wait while its expiry holds, then `failed`, `expired
   before the spawn`. A reason that can't clear ends it `failed` at once with
   the event's detail, and never `outcome_unknown`. A receipt-database fault,
   a halted journal and hosting switched off still fence it as §4 says. A
@@ -8195,7 +8210,7 @@ exact.
 | `blocked` | `paused` | the sender is held (a `hold` record) |
 | `blocked` | `revocations not yet checked` | the revocation gate (or, for a host sender, the mailbox gate) is closed |
 | `blocked` | `waiting for the Station's mailbox` | (offline-tasks.md §3.7; asked by Astation, #120 7689760742, item 8) a native's task held only by the native mailbox's part of its gate: the part closed (the native mailbox not read to its announced head, a refusal, fault or reset waiting, an object left on the Station for want of room, or whether one is announced not known on the live Station link), or its own inbox row waiting for admission, while its Station's gate or its own caught-up channel is open; with that closed too, `revocations not yet checked`. A contract text: clients may match it, and a change needs a new feature name. It waits as `revocations not yet checked` does: it doesn't hold the session, and a withdrawal for it counts toward the attempt limit |
-| `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/projects.md` §8) |
+| `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/projects.md` §8), or the host lacks a repos document that decides whether the grant covers the session (§3 there) |
 | `blocked` | `journal halted; restart Atem` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |
 | `blocked` | `host.delegated is off` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) a task accepted while `host.delegated` was on, not started, after a restart without it: it is never dispatched, and expires at its deadline (on the clock below) |
 | `cancelled` | `sender revoked` | a `revoke` record, an R9 removal, a browser grant's `revoke_grant` or its issuer's removal or loss of `control`, or a host sender's `remove_host` or new membership epoch |

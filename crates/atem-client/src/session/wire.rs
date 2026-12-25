@@ -338,7 +338,9 @@ pub struct Controller {
 /// descriptor fields. A reader takes any value of them it doesn't know (an
 /// unknown `sign_in`, a name that isn't a model name, a `last_message` the
 /// writer wouldn't build, `null`) as absent and never refuses the
-/// descriptor for it: a later host may give them more values.
+/// descriptor for it: a later host may give them more values. `project_id`
+/// is optional too, and refused as the required fields are when it isn't a
+/// UUID v4 (`null` included).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Descriptor {
     pub session_id: String,
@@ -381,6 +383,14 @@ pub struct Descriptor {
         skip_serializing_if = "Option::is_none"
     )]
     pub last_message: Option<LastMessage>,
+    /// The id of the project the session belongs to (designs/projects.md
+    /// §4); absent when it belongs to none.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub project_id: Option<String>,
 }
 
 /// The one `sign_in` value a descriptor carries.
@@ -1117,6 +1127,9 @@ impl Descriptor {
         use super::agent_options::{is_model_name, models_valid};
         check(is_session_id(&self.session_id), "session_id")?;
         uuid(&self.process_gen, "process_gen")?;
+        if let Some(id) = &self.project_id {
+            uuid(id, "project_id")?;
+        }
         safe(self.activity_since, "activity_since")?;
         safe(self.created_at, "created_at")?;
         check(self.model.as_deref().is_none_or(is_model_name), "model")?;

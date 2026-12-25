@@ -3453,6 +3453,8 @@ impl<J: Journal> SessionHost<J> {
             // Per viewer, from the runtime's chat history: filled in as each
             // attachment's copy is sent (`session.last_message`).
             last_message: None,
+            // The project it belongs to (designs/projects.md §4).
+            project_id: self.session_project(&s.spec.session_id).map(str::to_string),
         }
     }
 
@@ -3567,7 +3569,8 @@ impl<J: Journal> SessionHost<J> {
     ///   sees now (those of them it came to see included): the session
     ///   leaves its list at once (§4, agreed with Astation, #120
     ///   7689564172);
-    /// - else, that sees one now and didn't, is sent its descriptor;
+    /// - else, that sees one now, is sent its descriptor (which names its
+    ///   project);
     /// - else gets nothing.
     ///
     /// Then, to one that came to see any and may answer approvals, their
@@ -3579,6 +3582,7 @@ impl<J: Journal> SessionHost<J> {
     pub fn registry_rescope_all(&mut self, changes: Vec<(String, Option<String>)>) {
         let known: Vec<String> = changes
             .iter()
+            .filter(|(sid, project)| self.session_project(sid) != project.as_deref())
             .map(|(sid, _)| sid.clone())
             .filter(|sid| self.sessions.contains_key(sid))
             .collect();
@@ -3604,17 +3608,20 @@ impl<J: Journal> SessionHost<J> {
         }
         for (att, saw) in before {
             let sees = sight(self, &att);
-            let gained: Vec<&String> = known
-                .iter()
-                .zip(saw.iter().zip(&sees))
-                .filter(|(_, (saw, sees))| !**saw && **sees)
-                .map(|(sid, _)| sid)
-                .collect();
+            let picked = |pick: fn(bool, bool) -> bool| -> Vec<&String> {
+                known
+                    .iter()
+                    .zip(saw.iter().zip(&sees))
+                    .filter(|(_, (saw, sees))| pick(**saw, **sees))
+                    .map(|(sid, _)| sid)
+                    .collect()
+            };
+            let gained = picked(|saw, sees| !saw && sees);
             if saw.iter().zip(&sees).any(|(saw, sees)| *saw && !*sees) {
                 self.send_snapshot(&att, None);
             } else {
-                for sid in &gained {
-                    let descriptor = self.descriptor(&self.sessions[*sid]);
+                for sid in picked(|_, sees| sees) {
+                    let descriptor = self.descriptor(&self.sessions[sid]);
                     self.send_descriptor(&att, &descriptor);
                 }
             }

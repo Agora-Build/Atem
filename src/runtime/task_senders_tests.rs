@@ -195,8 +195,8 @@ fn a_browsers_task_ends_no_later_than_its_grant() {
 
 /// A service scoped to `projects` (designs/projects.md §4), on the pinned
 /// list: a session is in such a scope when it belongs to a listed project,
-/// and no session belongs to one, so its `work_enqueue` is refused; one of
-/// a service with no `projects` is taken.
+/// and the rig's belongs to none (the project has no repos), so its
+/// `work_enqueue` is refused; one of a service with no `projects` is taken.
 #[test]
 fn a_projects_scope_sends_no_task() {
     local_test(async |root| {

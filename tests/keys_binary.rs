@@ -19,19 +19,15 @@
 mod support;
 
 use atem_client::SignedObject;
-use atem_client::account_key::{
-    HostKeyIdentity, KGrantWire, KeyMode, KeyNeed, KeySigned, SignedStatement, key_grant_request,
-    key_state_request, sign_key_statement,
-};
-use atem_client::connect::Event as CEvent;
+use atem_client::account_key::{KeyMode, KeyNeed};
 use atem_client::push::{KeyHint, KeyHintState, KeyPlain, KeyReason, Verifier};
-use atem_client::session::keys::{ItemOutcome, KeyInfo, KeyPutResult};
+use atem_client::session::keys::{ItemOutcome, KeyPutResult};
 use serde_json::Value;
 use std::time::{Duration, Instant};
-use support::custodian::{Channel, wall_ms};
+use support::custodian::{Channel, answer, grant, key_get, key_put, state, wall_ms};
 use support::custody::{ACCOUNT, HOST, Rig, Setup, Via};
 use support::r9::{Router, client_ms};
-use support::r9log::{MAC, auth, enc};
+use support::r9log::{MAC, enc};
 
 /// A second custodian (a P-256 native manager besides the Mac).
 const KEEPER: &str = "dev-keeper";
@@ -161,82 +157,6 @@ impl Hints {
             })
         })
     }
-}
-
-/// The host as a grant names it, from what its `key_info` said.
-fn host_of(info: &KeyInfo) -> HostKeyIdentity {
-    HostKeyIdentity {
-        account_id: ACCOUNT.into(),
-        device_id: info.device_id.clone(),
-        device_pub: info.device_pub,
-    }
-}
-
-/// `signer`'s state of `kid` with `mode`, at its view of the list (`rig.log`).
-fn state(rig: &Rig, signer: &str, mode: KeyMode, kid: &str) -> SignedStatement {
-    let request = key_state_request(&rig.log.log, signer, mode, kid).unwrap();
-    match sign_key_statement(&rig.log.keys, &auth(signer), &request).unwrap() {
-        KeySigned::State(signed) => signed,
-        KeySigned::Grant(_) => unreachable!("a state request"),
-    }
-}
-
-/// `signer`'s grant of `key` under `kid` to the host `info` describes.
-fn grant(rig: &Rig, signer: &str, info: &KeyInfo, kid: &str, key: &[u8; 32]) -> KGrantWire {
-    let request = key_grant_request(&rig.log.log, signer, &host_of(info), kid, key).unwrap();
-    match sign_key_statement(&rig.log.keys, &auth(signer), &request).unwrap() {
-        KeySigned::Grant(grant) => grant,
-        KeySigned::State(_) => unreachable!("a grant request"),
-    }
-}
-
-/// The host's answer to the request `id` sent as `frame` on `channel`: its
-/// session message's `data`, or an error's `{op, code}` (what else comes
-/// first, a `membership_head` after a carriage, skipped).
-fn answer(router: &mut Router, channel: &mut Channel, frame: &[u8], id: &str) -> Value {
-    router.frame(&channel.handle, frame);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        assert!(Instant::now() < deadline, "no answer to {id}");
-        let events = router
-            .events(&channel.handle, &mut channel.attached)
-            .expect("the channel stays open");
-        for event in events {
-            match event {
-                CEvent::Family(f) if f.family == "session" => {
-                    if let Some(data) = f.data.filter(|d| d["re"] == id) {
-                        return data;
-                    }
-                }
-                CEvent::Error(e) if e.re.as_deref() == Some(id) => {
-                    return serde_json::json!({"op": "error", "code": e.code});
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// `key_get` over `channel`: the host's `key_info`.
-fn key_get(router: &mut Router, channel: &mut Channel) -> KeyInfo {
-    let (id, frame) = channel.attached.send_key_get(client_ms()).unwrap();
-    let reply = answer(router, channel, &frame, &id);
-    KeyInfo::from_data(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
-}
-
-/// `key_put` over `channel`: the host's `key_put_result`.
-fn key_put(
-    router: &mut Router,
-    channel: &mut Channel,
-    state: Option<&SignedStatement>,
-    grants: &[KGrantWire],
-) -> KeyPutResult {
-    let (id, frame) = channel
-        .attached
-        .send_key_put(state, grants, client_ms())
-        .unwrap();
-    let reply = answer(router, channel, &frame, &id);
-    KeyPutResult::from_data(&reply).unwrap_or_else(|e| panic!("{e}: {reply}"))
 }
 
 /// The outcomes of a put: its state's, then each grant's.

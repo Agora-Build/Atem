@@ -1139,6 +1139,7 @@ mod tests {
                 profile_revision: 1,
             }),
             project: "project".into(),
+            named: None,
             digest: String::new(),
             status: atem_client::session::host_work::WorkStatus {
                 task_id: task.task_id.clone(),

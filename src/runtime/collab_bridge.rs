@@ -751,6 +751,7 @@ impl HostBridge {
                     profile_revision: route.profile_revision,
                 }),
                 project: route.project.clone(),
+                named: None,
                 digest: hw::digest(&serde_json::to_vec(&(&row.result_id, &row.digest))?),
                 status: WorkStatus {
                     task_id: task.task_id.clone(),
@@ -1546,6 +1547,7 @@ impl HostBridge {
                     profile_revision: profile.revision,
                 }),
                 project,
+                named: self.repos.named_of(&r.session_id).map(str::to_string),
                 digest: hw::digest(&serde_json::to_vec(&(&message, &r.task_id))?),
                 task,
                 status: WorkStatus {
