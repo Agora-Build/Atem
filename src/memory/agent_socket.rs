@@ -298,6 +298,8 @@ struct CredValueResponse {
 #[derive(Deserialize)]
 struct CredValueReply {
     value_b64: Zeroizing<String>,
+    #[serde(default)]
+    sessions: Vec<String>,
 }
 
 /// What to do about a running agent of another protocol version.
@@ -334,6 +336,7 @@ pub(crate) fn decode_response(line: &str) -> Result<Reply> {
             serde_json::from_str(line).context("the cred agent sent an unreadable reply")?;
         return Ok(Reply::CredValue {
             value_b64: opened.reply.value_b64,
+            sessions: opened.reply.sessions,
         });
     }
     if reply.kind.as_deref() == Some("crypted") {
@@ -1771,7 +1774,6 @@ pub(crate) fn resendable(request: &Request) -> bool {
         // not changes no answer).
         | Request::CredHmacs { .. }
         | Request::CredOpen { .. }
-        | Request::CredNames { .. }
         // Custody's state, read only.
         | Request::CustodyStatus => true,
         // Each custody request but its status may write the custody state
@@ -2648,13 +2650,13 @@ mod tests {
     }
 
     /// Account Credentials' ops over the real socket (#236 question 6):
-    /// `status` says `"creds": 1`; a locked agent refuses them with the code
-    /// `cred_locked`; an unlocked one opens a value, read from the line into
-    /// a wiped buffer (`cred_value`), and display names.
+    /// `status` says it serves them; a locked agent refuses them with the
+    /// code `cred_locked`; an unlocked one opens a value, read from the line
+    /// into a wiped buffer (`cred_value`).
     #[test]
     fn the_credential_ops_cross_the_socket_with_their_codes() {
         use crate::creds::scenario;
-        use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredScope};
+        use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredScope, Opened, OpenedContent};
         use atem_client::credentials::Scope;
         use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::Value;
@@ -2710,7 +2712,7 @@ mod tests {
             .load_unlocked("dev-1", &keys, "0a1b2c3d", &[0x23; 32])
             .unwrap();
         let row = &v["rows"][2];
-        let value = client
+        let opened = client
             .cred_open(
                 &grant(&v["grants"][2]),
                 &signed(row),
@@ -2719,17 +2721,12 @@ mod tests {
                 CredScope::from(&Scope::repo(v["inputs"]["repo_key"].as_str().unwrap()).unwrap()),
             )
             .unwrap();
-        assert_eq!(&*value, row["value"].as_str().unwrap());
-        let names = client
-            .cred_names(
-                &grant(&v["grants"][2]),
-                vec![crate::memory::cred_keys::CredNameRow {
-                    row: signed(row),
-                    name: row["name_c1"].as_str().unwrap().into(),
-                }],
-            )
-            .unwrap();
-        assert_eq!(names, [row["name"].as_str().unwrap()]);
+        let value = row["value"].as_str().unwrap().to_string();
+        let expected = Opened {
+            content: OpenedContent::Value(value.into()),
+            sessions: Vec::new(),
+        };
+        assert!(opened == expected, "{opened:?}");
     }
 
     #[test]

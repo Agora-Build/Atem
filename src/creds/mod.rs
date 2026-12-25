@@ -1,26 +1,34 @@
-//! Account Credentials on the host: the read path (e2e-encryption.md
-//! "Credentials (`atem cred`)": "Reading", "Commands", "Floors" and "The
-//! `credentials` launch mode"), agreed with Astation (#236 7671136081).
+//! Account Credentials on the host: the read path (designs/credentials.md,
+//! e2e-encryption.md "Reading", "Floors" and "The `credentials` launch
+//! mode").
 //!
+//! - [`place`]: where a lookup is made from, and the scopes that gives;
 //! - [`read`]: one read, the shared core's checks
 //!   (`atem_client::credentials`) with the Station fetches between, the
 //!   floor kept in `cred/cred_floors.json` ([`floors`], under `state.lock`),
-//!   the keys only in the cred agent (`memory::cred_keys`): `get`, `list`
-//!   and `resolve_anthropic` and `resolve_openai` (with their
-//!   manifest-only previews) for the `credentials` launch mode;
+//!   the keys only in the cred agent (`memory::cred_keys`): the list of
+//!   names, a credential by its name, and `resolve_anthropic` and
+//!   `resolve_openai` (with their manifest-only previews) for the
+//!   `credentials` launch mode;
+//! - [`names`]: the copy of the list of names and the defaults this host
+//!   keeps;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST
 //!   read`) in the agreed wire, over HTTP on the selected Station
 //!   (`HttpStation`); debug builds can read a stand-in instead
 //!   (`ATEM_TEST_CRED_STATION`);
-//! - [`cmd`]: `atem cred get` and `atem cred list`, with the design's exit
-//!   codes ([`Exit`]).
+//! - [`cmd`]: `atem cred get`, `list` and `default`, with the contract's
+//!   exit codes ([`Exit`]).
 pub mod cmd;
 pub mod floors;
+pub mod names;
+pub mod place;
 pub mod read;
 pub mod station;
 
 #[cfg(test)]
 pub(crate) mod fake_http;
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 pub(crate) mod scenario;
 #[cfg(test)]

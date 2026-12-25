@@ -569,6 +569,7 @@ fn waits_for_adoption(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageDirectory { .. }
                 | ClientMsg::TaskList { .. }
                 | ClientMsg::TaskResolve { .. }
+                | ClientMsg::Caller
         ) | Incoming::Bad(DecodeError::Version(_))
     )
 }
@@ -1882,6 +1883,19 @@ impl Server {
                     },
                 );
             }
+            ClientMsg::Caller => {
+                let Ok(caller) = self.session_or_owner(id, "caller") else {
+                    return;
+                };
+                let place = caller.map(|sid| match &self.bridge {
+                    Some(bridge) => bridge.credential_place(sid.as_str()),
+                    None => Err("this host's session host isn't running".to_string()),
+                });
+                match place.transpose() {
+                    Ok(place) => self.send(id, &RuntimeMsg::Caller { place }),
+                    Err(why) => self.error(id, why, "caller"),
+                }
+            }
             ClientMsg::Status => {
                 let status = self.status();
                 self.send(id, &RuntimeMsg::Status { status });
@@ -2289,13 +2303,16 @@ impl Server {
                 .as_ref()
                 .map(|b| b.cred_resolver())
                 .unwrap_or_else(super::cred_launch::host_resolver);
-            // Each session still allowed a key (its profile, hosting, the
-            // pinned list); none without a session host.
+            // Where each session's key is looked up from now, if it is
+            // still allowed one (its profile, hosting, the pinned list);
+            // none is without a session host.
             let bridge = self.bridge.as_ref();
-            let allowed = |c: &super::cred_launch::CredSession| {
-                bridge.is_some_and(|b| b.credentials_allowed(c.profile.as_deref()))
+            let place = |sid: &SessionId, c: &super::cred_launch::CredSession| {
+                bridge
+                    .filter(|b| b.credentials_allowed(c.profile.as_deref()))
+                    .map(|b| b.credential_place(sid.as_str()))
             };
-            super::cred_launch::refresh_pass(&mut self.sessions, &resolver, &allowed);
+            super::cred_launch::refresh_pass(&mut self.sessions, &resolver, &place);
         }
         // The route state now holds the list a verification pinned: a
         // reconnect it held goes on at the next tick.

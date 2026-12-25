@@ -1,6 +1,6 @@
-//! Account Credentials for the binary tests: the Station's answers for the
-//! vectors' reads (`scenario`, the crate's own `src/creds/scenario.rs`,
-//! made with the shared core's builders), served to `atem cred get|list`
+//! Account Credentials for the binary tests: the Station's answers
+//! (`scenario`, the crate's own `src/creds/scenario.rs`, made with the
+//! shared core's builders), served to `atem cred`
 //! through the debug builds' stand-in (`ATEM_TEST_CRED_STATION`, whose
 //! requests are appended to `<file>.fetches`) or over HTTP by a fake
 //! Station (`station_over_http`, on the crate's own fake HTTP server,
@@ -88,15 +88,18 @@ pub fn kept_floor(config: &Path) -> Value {
 /// `host_key`, the Ed25519 key of 32 × 5c), the journal's applied head and
 /// the revoked grants' files, so a runtime opens it too.
 pub fn write_list(config: &Path) {
-    let list = scenario::device_list();
+    pin_list(config, &scenario::device_list());
+}
+
+/// [`write_list`] of `list`, whose host `dev-1` has [`HOST_SEED`]'s key.
+fn pin_list(config: &Path, list: &atem_client::membership::Membership) {
     let pairing = super::profile::ProfilePaths::in_dir(config).pairing;
-    let seed = [0x5cu8; 32];
-    let host_pub = ed25519_dalek::SigningKey::from_bytes(&seed)
+    let host_pub = ed25519_dalek::SigningKey::from_bytes(&HOST_SEED)
         .verifying_key()
         .to_bytes();
     private_file(
         &pairing.host_channel_key,
-        &json!({"v": 1, "seed": atem_client::encoding::b64u(&seed),
+        &json!({"v": 1, "seed": atem_client::encoding::b64u(&HOST_SEED),
                 "pub": atem_client::encoding::b64u(&host_pub)})
         .to_string(),
     );
@@ -114,8 +117,46 @@ pub fn write_list(config: &Path) {
     super::r9::seed_revoked(&journal);
     private_file(
         &pairing.membership,
-        &scenario::membership_json(&list).to_string(),
+        &scenario::membership_json(list).to_string(),
     );
+}
+
+/// The vectors' `dev-1`'s `host_key`.
+const HOST_SEED: [u8; 32] = [0x5c; 32];
+
+/// The project of [`project_host`], and the folder in the home that is a
+/// checkout of its repo.
+pub const PROJECT: &str = "dialf";
+pub const CHECKOUT: &str = "dialf";
+
+/// A host profile as [`ready_host`]'s whose device list has a project on it,
+/// [`PROJECT`], that holds the repo of the home's [`CHECKOUT`], its repos
+/// kept; and the books its manager writes credentials in.
+pub fn project_host(sandbox: &Sandbox) -> (Agent, scenario::Books) {
+    use super::r9log::{MAC, TestLog, project_id, secret};
+    let agent = ready_host(sandbox);
+    let repo = super::project_repos::checkout(&sandbox.home.join(CHECKOUT), "dialf");
+    let document =
+        atem_client::project_repos::ReposDocument::build(&project_id(PROJECT), &[&repo]).unwrap();
+    let mac = secret("credentials astation");
+    let mut log = TestLog::genesis("acct-1", &mac);
+    log.add_host("dev-1", 1, &HOST_SEED);
+    log.set_project_repos(PROJECT, &["dev-1"], false, Some(document.repos_hash()));
+    pin_list(&sandbox.config(), &log.log);
+    super::project_repos::keep(&sandbox.config(), &document);
+    let device = scenario::device();
+    let account = scenario::Account::for_list(log.log.clone(), "acct-1", MAC, &mac, device);
+    (agent, scenario::Books::new(account))
+}
+
+/// The Station's answers for the global named value `OPENAI_API_KEY` =
+/// `sk-o`, in the list of names, by the vectors' manager; and the
+/// directory's counter.
+pub fn openai_doc() -> (Value, u64) {
+    let global = atem_client::credentials::Scope::Global;
+    let mut books = scenario::Books::new(scenario::Account::new());
+    books.commit(vec![scenario::put_value(&global, "OPENAI_API_KEY", "sk-o")]);
+    (books.doc(), books.counter())
 }
 
 /// A real `atem cred-agent` of the sandbox, killed when dropped.

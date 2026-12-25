@@ -8,6 +8,7 @@
 use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use zeroize::Zeroizing;
 
 use atem_client::account_key::{
@@ -19,7 +20,8 @@ use atem_client::session::keys::ItemResult;
 
 use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, MISSING_KEY};
 use crate::memory::cred_keys::{
-    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredNameRow, CredScope, Holder, LIST_UNAVAILABLE,
+    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredScope, Holder, LIST_UNAVAILABLE, Opened,
+    OpenedContent,
 };
 use crate::memory::custody;
 use crate::memory::custody_grant;
@@ -189,21 +191,16 @@ pub enum Request {
         #[serde(default)]
         names: Vec<String>,
     },
-    /// "Reading" step 7: the value of `row`, the named value `name` in
-    /// `scope` whose value's `c1.` text is `value`, under the scope grant
-    /// `grant`; only the asking command gets it, on this same-user socket.
+    /// "Reading" step 7: what the row of the reference `name` in `scope`
+    /// (its value's `c1.` text `value`) gives its reader, by its kind, under
+    /// the scope grant `grant` (`Opened`); only the asking command gets it,
+    /// on this same-user socket.
     CredOpen {
         grant: GrantWire,
         row: SignedWire,
         value: String,
         name: String,
         scope: CredScope,
-    },
-    /// `atem cred list`: the display names of `rows` under the scope grant
-    /// `grant` (display-name-only: no value is read).
-    CredNames {
-        grant: GrantWire,
-        rows: Vec<CredNameRow>,
     },
     /// Unlock custody (custody.rs; e2e-encryption.md "Unlock custody
     /// (#234)"): a rotation, its copies sealed to the custodians at the
@@ -291,8 +288,8 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<u32>,
         /// The account Credentials ops the agent serves (`cred_hmacs`,
-        /// `cred_open`, `cred_names`: `CREDS_VERSION`); absent from an
-        /// agent older than them (#236 question 6).
+        /// `cred_open`: `CREDS_VERSION`); absent from an agent older than
+        /// them (#236 question 6).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         creds: Option<u32>,
         /// The unlock custody ops the agent serves (`custody_*`:
@@ -320,15 +317,24 @@ pub enum Reply {
     CredHmacs {
         scopes: Vec<CredHmacs>,
     },
-    /// A credential's value, base64 (RFC 4648 standard): a JSON string
+    /// A named value's value, base64 (RFC 4648 standard): a JSON string
     /// with no escapes, read straight from the line into a wiped buffer
     /// (agent_socket.rs), never through serde's scratch copy of an escaped
     /// string (a PEM key's newlines, a JSON file's quotes).
     CredValue {
         value_b64: Zeroizing<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
     },
+    /// A connection's public fields. Its secret never leaves the agent.
+    CredConnection {
+        public: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
+    },
+    /// The list of names, as its sealed JSON.
     CredNames {
-        names: Vec<String>,
+        list: String,
     },
     /// An opened repos document's bytes, base64.
     ProjectRepos {
@@ -364,7 +370,7 @@ pub struct AgentStatus {
     pub older_build: bool,
     /// The agent's build.
     pub build: String,
-    /// It serves account Credentials' ops (`"creds": 1`).
+    /// It serves account Credentials' ops (`CREDS_VERSION`).
     pub creds: bool,
     /// It serves unlock custody's ops (`"custody": 1`).
     pub custody: bool,
@@ -788,6 +794,8 @@ impl CredAgent {
         for path in [
             &paths.trust,
             &paths.cred_floors,
+            &paths.cred_names,
+            &paths.cred_defaults,
             &paths.device_keys,
             &paths.device_keys_sealed,
             &paths.device_keys_next,
@@ -1624,17 +1632,17 @@ impl CredAgent {
                 scope,
             } => {
                 let holder = self.cred_holder()?;
-                let value = self
+                let Opened { content, sessions } = self
                     .creds
-                    .open_value(&holder, &grant, &row, &value, &name, &scope)?;
-                Ok(Reply::CredValue {
-                    value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
+                    .open(&holder, &grant, &row, &value, &name, &scope)?;
+                Ok(match content {
+                    OpenedContent::Value(value) => Reply::CredValue {
+                        value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
+                        sessions,
+                    },
+                    OpenedContent::Connection(public) => Reply::CredConnection { public, sessions },
+                    OpenedContent::Names(list) => Reply::CredNames { list },
                 })
-            }
-            Request::CredNames { grant, rows } => {
-                let holder = self.cred_holder()?;
-                let names = self.creds.open_names(&holder, &grant, &rows)?;
-                Ok(Reply::CredNames { names })
             }
             Request::CustodyBegin {
                 created_at,
@@ -2255,8 +2263,8 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Account Credentials: `cred_open`, the value of the named value
-    /// `name` in `scope` under its scope grant.
+    /// Account Credentials: `cred_open`, what the row of `name` in `scope`
+    /// gives its reader, under its scope grant.
     fn cred_open(
         &self,
         grant: &GrantWire,
@@ -2264,29 +2272,25 @@ pub trait CredAgentApi: Send + Sync {
         value: &str,
         name: &str,
         scope: CredScope,
-    ) -> Result<Zeroizing<String>> {
-        match self.call(Request::CredOpen {
+    ) -> Result<Opened> {
+        let (content, sessions) = match self.call(Request::CredOpen {
             grant: grant.clone(),
             row: row.clone(),
             value: value.into(),
             name: name.into(),
             scope,
         })? {
-            Reply::CredValue { value_b64 } => decode_value(&value_b64),
-            _ => unexpected(),
-        }
-    }
-
-    /// Account Credentials: `cred_names`, display names under a scope
-    /// grant, in the order of `rows`.
-    fn cred_names(&self, grant: &GrantWire, rows: Vec<CredNameRow>) -> Result<Vec<String>> {
-        match self.call(Request::CredNames {
-            grant: grant.clone(),
-            rows,
-        })? {
-            Reply::CredNames { names } => Ok(names),
-            _ => unexpected(),
-        }
+            Reply::CredValue {
+                value_b64,
+                sessions,
+            } => (OpenedContent::Value(decode_value(&value_b64)?), sessions),
+            Reply::CredConnection { public, sessions } => {
+                (OpenedContent::Connection(public), sessions)
+            }
+            Reply::CredNames { list } => (OpenedContent::Names(list), Vec::new()),
+            _ => return unexpected(),
+        };
+        Ok(Opened { content, sessions })
     }
 
     /// Project `project_id`'s repos document, opened from its sealed text

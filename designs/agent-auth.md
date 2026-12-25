@@ -22,7 +22,7 @@ per profile, a list a launch may pick from, and a switch after launch.
 | `env` | The profile's environment: `env_file`, then the runtime's own environment, as before this design |
 | `oauth` | The provider CLI's own browser sign-in on the host: for Claude a Claude subscription, an Anthropic Console account or SSO; for Codex a ChatGPT sign-in. If it is signed out, the sign-in link goes to Astation |
 | `none` | Atem doesn't handle sign-in. The agent runs Claude or Codex exactly as the host has it set up: an existing login, Bedrock, Vertex AI, Microsoft Foundry, or a key in the CLI's own settings. The person running the host takes care of it |
-| `credentials` | The account's provider key from Atem Credentials (the workspace's project scope, then global): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
+| `credentials` | The account's provider key from Atem Credentials (the session's scopes in order: its repo, its project, this host, then `global`): Claude Code's Anthropic credential, Codex's OpenAI key (`OPENAI_API_KEY`). It goes through a per-session key proxy on the host: the agent never holds it |
 
 ## 1. Profile fields (`runtime.toml`)
 
@@ -169,7 +169,7 @@ Then:
 
 **`credentials`** (Claude Code) takes the same keys as `env`, under the same
 names. Only the source and the delivery differ: the key comes from the
-account's Atem Credentials (the workspace's project scope, then global)
+account's Atem Credentials (the session's scopes in order: its repo, its project, this host, then `global`)
 instead of the host, and it reaches the agent through a per-session local
 proxy instead of its environment. As for `oauth`, the provider key names are
 removed from the agent's environment and the settings check runs (a key, a

@@ -692,7 +692,7 @@ fn aa_a_report_follows_its_launch() {
     });
 }
 
-/// A resolver answering `answer` and keeping the projects it was asked for.
+/// A resolver answering `answer` and keeping the places it was asked for.
 struct AaCreds {
     answer: std::sync::Mutex<
         Result<
@@ -700,7 +700,7 @@ struct AaCreds {
             crate::runtime::cred_launch::CredRefused,
         >,
     >,
-    asked: std::sync::Mutex<Vec<Option<String>>>,
+    asked: std::sync::Mutex<Vec<crate::creds::place::Place>>,
     /// Whose key each resolution was for.
     providers: std::sync::Mutex<Vec<crate::session::Provider>>,
 }
@@ -709,13 +709,13 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
     fn resolve(
         &self,
         provider: crate::session::Provider,
-        project: Option<&str>,
+        place: &crate::creds::place::Place,
         _: &mut crate::creds::read::KeptRows,
     ) -> Result<
         crate::runtime::worker_protocol::WireCredential,
         crate::runtime::cred_launch::CredRefused,
     > {
-        self.asked.lock().unwrap().push(project.map(str::to_owned));
+        self.asked.lock().unwrap().push(place.clone());
         self.providers.lock().unwrap().push(provider);
         self.answer.lock().unwrap().clone()
     }
@@ -724,7 +724,7 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
 /// The `credentials` mode as the bridge serves it (designs/agent-auth.md
 /// §2, §3; e2e-encryption.md "The `credentials` launch mode"): listed in
 /// the profile's options; a launch resolves the account's credential
-/// before its spawn, for its workspace's project, and hands it on with a
+/// before its spawn, looked up from its place, and hands it on with a
 /// request in the mode (check `key`); each refusal (`no_key` and the
 /// `cred_*` codes) spawns nothing, reports its code and fails the launch
 /// with its words; a key in the settings refuses `settings_key` before any
@@ -798,13 +798,11 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             Some("sk-ant-dummy-aa-0001")
         );
         assert!(ready.refused.is_none());
-        // The workspace's project, as the launch read it; no key name in
-        // the agent's environment.
-        assert_eq!(
-            creds.asked.lock().unwrap().last().unwrap(),
-            &launch.workspace.project
-        );
-        assert!(launch.workspace.project.is_some());
+        // From the launch's place, its session's; no key name in the
+        // agent's environment.
+        let place = launch.place.clone().unwrap();
+        assert_eq!(creds.asked.lock().unwrap().last().unwrap(), &place);
+        assert_eq!(place.session.as_ref(), Some(&launch.session_id));
         assert_eq!(
             creds.providers.lock().unwrap().last(),
             Some(&crate::session::Provider::Claude),
@@ -1085,8 +1083,8 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
             "Codex's OpenAI key"
         );
         assert_eq!(
-            creds.asked.lock().unwrap().last().unwrap(),
-            &launch.workspace.project
+            creds.asked.lock().unwrap().last(),
+            launch.place.as_ref().ok()
         );
         for name in [
             "OPENAI_API_KEY",

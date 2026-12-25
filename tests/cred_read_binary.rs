@@ -1,14 +1,15 @@
-//! `atem cred get` and `atem cred list`, the real binary end to end
-//! (e2e-encryption.md "Reading", "Commands"): a temp profile paired and
-//! verified as the vectors' device `dev-1`, the vectors' device list
-//! pinned, a real `atem cred-agent` unlocked with `dev-1`'s keys, and the
-//! Station's answers for the vectors' reads (made with the shared core's
-//! builders) served over HTTP by a fake Station (`station_over_http`, at
-//! the profile's `astation_relay_url`), or through the debug builds'
-//! stand-in (`ATEM_TEST_CRED_STATION`). Each case's exit code, stdout (the
-//! value, only on exit 0) and the floor `cred/cred_floors.json` keeps after
-//! it are the vectors'; the steps before any read (pairing, verification,
-//! the device list, the cred agent) give their own exit codes.
+//! `atem cred get`, `atem cred list` and `atem cred default`, the real
+//! binary end to end (designs/credentials.md "Lookup", "What an agent may
+//! do"; e2e-encryption.md "Reading"): a temp profile paired and verified as
+//! the vectors' device `dev-1`, a device list pinned (the vectors', or one
+//! with a project that holds the repo of a checkout), a real `atem
+//! cred-agent` unlocked with `dev-1`'s keys, and the Station's answers (made
+//! with the shared core's own writer) served over HTTP by a fake Station
+//! (`station_over_http`, at the profile's `astation_relay_url`), or through
+//! the debug builds' stand-in (`ATEM_TEST_CRED_STATION`). The steps before
+//! any read (pairing, verification, the device list, the cred agent) give
+//! their own exit codes; inside an agent session the runtime says where the
+//! caller looks from.
 //!
 //! The stand-in is compiled out of release builds (they always call the
 //! Station over HTTP), so every test that needs it is ignored there and run
@@ -17,287 +18,342 @@
 #![cfg(unix)]
 mod support;
 
+use atem_client::credentials::Scope;
 use serde_json::Value;
 use support::Sandbox;
 use support::cred_station::fake_http::{Answer, FakeHttp};
+use support::cred_station::scenario::{
+    self, Books, entry, for_sessions, put_connection, put_names, put_value,
+};
 use support::cred_station::{
-    self as cs, Ran, kept_floor, ready_host, run, run_http, run_over_http, scenario, start_agent,
-    write_list, write_trust,
+    self as cs, Ran, kept_floor, openai_doc, project_host, ready_host, run, run_http,
+    run_over_http, start_agent, write_list, write_trust,
 };
 
-fn s(v: &Value) -> &str {
-    v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))
-}
+/// The apps' Agora app ids: the repo's project's, and everyone's.
+const APP_ID: &str = "0123456789abcdef0123456789abcdef";
+const OTHER_APP_ID: &str = "fedcba9876543210fedcba9876543210";
 
-/// The value a case's scope holds for its name (any spelling).
-fn value_of<'a>(case: &'a Value, scope: &str) -> &'a str {
-    case["scopes"][scope]["entries"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(s(&case["name"])))
-        .map(|(_, v)| s(v))
-        .unwrap()
-}
-
-/// The vectors' 11 `atem cred get` cases through the binary: the exit
-/// code, the value on stdout alone, a reason on stderr otherwise, and a
-/// value fetched only for the one returned.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
-)]
-fn the_vectors_cred_get_cases_through_the_binary() {
-    let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    for case in v["cred_get"].as_array().unwrap() {
-        let name = s(&case["case"]);
-        // Each case's statements are signed afresh: another directory at
-        // the same counter, which the floor kept by the case before would
-        // refuse (as it should). Start each case at (0, none).
-        write_trust(&sandbox.config(), None);
-        let doc = scenario::case_doc(&account, &v, case);
-        let repo = s(&case["repo"]);
-        let (ran, fetched) = run(
-            &sandbox,
-            &["cred", "get", s(&case["name"]), "--project", repo],
-            &sandbox.home,
-            Some(&doc),
-        );
-        let exit = case["expect"]["exit"].as_i64().unwrap();
-        assert_eq!(i64::from(ran.code), exit, "{name}: {ran:?}");
-        if exit == 0 {
-            let scope = s(&case["expect"]["scope"]);
-            // The value exactly: no newline on a pipe.
-            assert_eq!(ran.stdout, value_of(case, scope), "{name}");
-            assert_eq!(ran.stderr, "", "{name}");
-            assert_eq!(
-                fetched.iter().filter(|f| f.starts_with("row ")).count(),
-                1,
-                "{name}"
-            );
-        } else {
-            assert_eq!(ran.stdout, "", "{name}");
-            assert!(ran.stderr.starts_with("atem cred: "), "{name}: {ran:?}");
-        }
-        if let Some(scope) = case["expect"]["scope"].as_str()
-            && exit == 3
-        {
-            assert!(
-                ran.stderr.contains(&format!("the {scope} scope")),
-                "{name}: {ran:?}"
-            );
-        }
-    }
-}
-
-/// The current repository's `origin` names the repo (no `--project`),
-/// in any spelling of the remote; outside a repository only global is read.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
-)]
-fn the_current_repository_names_the_repo() {
-    let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    let repo = sandbox.home.join("DialF");
-    std::fs::create_dir_all(&repo).unwrap();
-    for args in [
-        &["init", "-q"][..],
-        &[
-            "remote",
-            "add",
-            "origin",
-            "git@github.com:Agora-Build/DialF.git",
-        ],
-    ] {
-        let ok = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {args:?}");
-    }
-    // "not in the repo's manifest: global": the repo scope read first.
-    let case = &v["cred_get"][1];
-    let doc = scenario::case_doc(&account, &v, case);
-    let (ran, fetched) = run(
-        &sandbox,
-        &["cred", "get", "openai_api_key"],
-        &repo,
-        Some(&doc),
-    );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
-    let scope = account
-        .index
-        .scope_hmac(&atem_client::credentials::Scope::repo("github.com/agora-build/dialf").unwrap())
-        .to_hex();
-    assert!(
-        fetched[1].starts_with(&format!("manifests {scope},")),
-        "{fetched:?}"
-    );
-    // Outside a repository: global only, the same value.
-    let (ran, fetched) = run(
-        &sandbox,
-        &["cred", "get", "OPENAI_API_KEY"],
-        &sandbox.home,
-        Some(&doc),
-    );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
-    assert!(!fetched[1].contains(&scope), "{fetched:?}");
-    // `--global` too; `--project` and `--global` together are refused.
-    let (ran, _) = run(
-        &sandbox,
-        &["cred", "get", "OPENAI_API_KEY", "--global"],
-        &repo,
-        Some(&doc),
-    );
-    assert_eq!((ran.code, ran.stdout.as_str()), (0, "sk-o"), "{ran:?}");
-    let (ran, _) = run(
-        &sandbox,
-        &["cred", "get", "X", "--global", "--project", "a/b"],
-        &repo,
-        Some(&doc),
-    );
-    // clap's own usage error: exit 2, told apart from "not found" by its
-    // stderr.
-    assert_eq!(ran.code, 2, "{ran:?}");
-    assert!(ran.stderr.starts_with("error:"), "{ran:?}");
-    let (ran, _) = run(
-        &sandbox,
-        &["cred", "get", "NOWHERE", "--global"],
-        &repo,
-        Some(&doc),
-    );
-    assert_eq!(ran.code, 2, "{ran:?}");
-    assert_eq!(
-        ran.stderr,
-        "atem cred: NOWHERE not found in this repo or global\n"
-    );
-}
-
-/// The vectors' 13 whole reads through the binary: the floor each starts
-/// from in `cred/state.json`, the exit code and the floor after.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
-)]
-fn the_vectors_whole_reads_through_the_binary() {
-    let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    for case in v["reads"].as_array().unwrap() {
-        let name = s(&case["case"]);
-        write_trust(&sandbox.config(), Some(&case["floor"]));
-        let doc = scenario::read_case_doc(&v, case);
-        let (ran, _) = run(
-            &sandbox,
-            &[
-                "cred",
-                "get",
-                "ANTHROPIC_API_KEY",
-                "--project",
-                "github.com/agora-build/dialf",
+/// What `books` of a [`project_host`] hold: `KEY` in the repo, in this
+/// host's scope and in `global`; `ONLY_HERE` for this host; the connections
+/// `Agora:dev` (the project's) and `Agora:prod` and `Slack:bot` (every
+/// host's), with every host's Agora default `Agora:prod`; and `ELSEWHERE`
+/// on another host. `(repo, project, host)`'s scopes.
+fn write_books(books: &mut Books) -> (Scope, Scope, Scope) {
+    let global = Scope::Global;
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let project = support::r9log::project_id(cs::PROJECT);
+    let project = Scope::project(&project).unwrap();
+    let host = Scope::host("dev-1").unwrap();
+    let other = Scope::host("dev-2").unwrap();
+    let app_id = [("app_id", APP_ID)];
+    let secret = [("certificate", "00112233445566778899aabbccddeeff")];
+    books.commit(vec![
+        put_value(&repo, "KEY", "sk-repo"),
+        put_value(&host, "KEY", "sk-host"),
+        put_value(&global, "KEY", "sk-global"),
+        put_value(&host, "ONLY_HERE", "sk-here"),
+        put_value(&other, "ELSEWHERE", "sk-elsewhere"),
+        put_connection(&project, "Agora:dev", &app_id, &secret),
+        put_connection(&global, "Agora:prod", &[("app_id", OTHER_APP_ID)], &[]),
+        put_connection(&global, "Slack:bot", &[], &[("token", "xoxb-1")]),
+        put_names(
+            vec![
+                entry("KEY", None, "", &[&repo]),
+                entry("KEY", None, "", &[&host]),
+                entry("KEY", None, "", &[&global]),
+                entry("ONLY_HERE", None, "", &[&host]),
+                entry("ELSEWHERE", None, "", &[&other]),
+                entry("Agora:dev", None, "For tests", &[&project]),
+                entry("Agora:prod", None, "", &[&global]),
+                entry("Slack:bot", None, "", &[&global]),
             ],
-            &sandbox.home,
-            Some(&doc),
-        );
-        let expect = &case["expect"];
-        assert_eq!(
-            i64::from(ran.code),
-            expect["exit"].as_i64().unwrap(),
-            "{name}: {ran:?}"
-        );
-        match expect.get("reason") {
-            None => assert_eq!(ran.stdout, "sk-ant-test-dialf", "{name}"),
-            Some(reason) => {
-                assert_eq!(ran.stdout, "", "{name}");
-                assert!(ran.stderr.contains(s(reason)), "{name}: {ran:?}");
-            }
+            &[("Agora", "Agora:prod", None)],
+        ),
+    ]);
+    (repo, project, host)
+}
+
+/// What a command gave: its exit code, and its stdout (on exit 0) or its
+/// stderr.
+fn said(ran: &Ran) -> (i32, &str) {
+    match ran.code {
+        0 => (0, &ran.stdout),
+        code => {
+            assert_eq!(ran.stdout, "", "{ran:?}");
+            (code, &ran.stderr)
         }
-        assert_eq!(
-            kept_floor(&sandbox.config()),
-            expect["floor_after"],
-            "{name}"
-        );
     }
 }
 
-/// `atem cred list`: names, scopes and versions, never a value, and no
-/// value fetched.
+/// `atem cred get` over HTTP, in every build: in a checkout, the repo's
+/// value before this host's and every host's, and its project's connection;
+/// outside it, or with `--repo`, `--project` or `--global`, by those scopes;
+/// only the value on stdout, and for a connection only an Agora app id. Exit
+/// 2 for what the list doesn't have, 3 for what is only elsewhere.
+#[test]
+fn a_lookup_through_the_binary() {
+    let sandbox = Sandbox::new();
+    let (_agent, mut books) = project_host(&sandbox);
+    write_books(&mut books);
+    let doc = books.doc();
+    let (home, checkout) = (sandbox.home.clone(), sandbox.home.join(cs::CHECKOUT));
+    let repo = "https://github.com/Agora-Build/DialF";
+    let project = "--project=DIALF";
+    for (cwd, args, out) in [
+        (&checkout, &["key"][..], "sk-repo"),
+        (&home, &["KEY"], "sk-host"),
+        (&home, &["KEY", "--repo", repo], "sk-repo"),
+        (&home, &["KEY", project], "sk-host"),
+        (&checkout, &["KEY", "--global"], "sk-global"),
+        (&checkout, &["ONLY_HERE"], "sk-here"),
+        (&checkout, &["Agora:dev"], APP_ID),
+        (&home, &["agora:DEV", project], APP_ID),
+        (&checkout, &["Agora"], OTHER_APP_ID),
+    ] {
+        let args = [&["cred", "get"], args].concat();
+        let (ran, fetched) = run_over_http(&sandbox, &args, cwd, &doc);
+        assert_eq!(said(&ran), (0, out), "{args:?} {ran:?}");
+        assert_eq!(ran.stderr, "", "{args:?}");
+        // The list's row and the one returned.
+        let rows = fetched.iter().filter(|f| f.starts_with("row "));
+        assert_eq!(rows.count(), 2, "{args:?} {fetched:?}");
+    }
+    let nowhere = ["--project", "nowhere"];
+    for (cwd, args, code, err) in [
+        (&home, &["NOWHERE"][..], 2, "No such credential: NOWHERE"),
+        (&home, &["has space"], 2, "No such credential: has space"),
+        (
+            &home,
+            &["ELSEWHERE"],
+            3,
+            "No access here: ELSEWHERE is for host dev-2",
+        ),
+        (
+            &home,
+            &["Agora:dev"],
+            3,
+            "No access here: Agora:dev is for project dialf",
+        ),
+        (
+            &checkout,
+            &["ONLY_HERE", "--global"],
+            3,
+            "No access here: ONLY_HERE is for this host",
+        ),
+        (
+            &home,
+            &["KEY", nowhere[0], nowhere[1]],
+            3,
+            "No access here: this host is in no project nowhere",
+        ),
+        (
+            &home,
+            &["Slack"],
+            1,
+            "Slack:bot is a connection and has no value to print; `atem cred run` uses it",
+        ),
+    ] {
+        let args = [&["cred", "get"], args].concat();
+        let (ran, _) = run_over_http(&sandbox, &args, cwd, &doc);
+        let err = format!("atem cred: {err}\n");
+        assert_eq!(said(&ran), (code, err.as_str()), "{args:?}");
+    }
+    // clap's own usage error is exit 2 as well, told apart by its stderr.
+    let args = ["cred", "get", "KEY", "--global", "--repo", "a/b/c"];
+    let ran = run_http(&sandbox, &args, &home, "http://127.0.0.1:1");
+    assert!(ran.code == 2 && ran.stderr.starts_with("error:"), "{ran:?}");
+}
+
+/// `atem cred list` and `atem cred default` over HTTP, in every build: the
+/// names, never a value, no row read but the list's; a default set for the
+/// project in its checkout and for this host outside it, used by `get`,
+/// cleared; and the list as last read, with a line on stderr, while the
+/// Station can't be reached and while the host is locked, where `get` reads
+/// nothing. `atem unpair` removes both files.
+#[test]
+fn a_listing_and_the_defaults_through_the_binary() {
+    let sandbox = Sandbox::new();
+    let (_agent, mut books) = project_host(&sandbox);
+    write_books(&mut books);
+    let doc = books.doc();
+    let (home, checkout) = (sandbox.home.clone(), sandbox.home.join(cs::CHECKOUT));
+    let cred = |args: &[&str], cwd: &std::path::Path| {
+        let args = [&["cred"], args].concat();
+        run_over_http(&sandbox, &args, cwd, &doc)
+    };
+    let all = "\
+NAME        SERVICE  WHERE          HERE  DESCRIPTION
+KEY         -        this repo      yes
+KEY         -        this host      yes
+KEY         -        every host     yes
+ONLY_HERE   -        this host      yes
+ELSEWHERE   -        host dev-2     no
+Agora:dev   Agora    project dialf  yes   For tests
+Agora:prod  Agora    every host     yes
+Slack:bot   Slack    every host     yes
+Default for Agora: Agora:prod (every host, set in Astation)
+";
+    let (ran, fetched) = cred(&["list"], &checkout);
+    assert_eq!((said(&ran), ran.stderr.as_str()), ((0, all), ""));
+    let rows = fetched.iter().filter(|f| f.starts_with("row "));
+    assert_eq!(rows.count(), 1, "the list's: {fetched:?}");
+    let (ran, _) = cred(&["list", "slack"], &home);
+    assert_eq!(ran.stdout.lines().count(), 2, "{ran:?}");
+    let (ran, _) = cred(&["list", "Stripe"], &home);
+    assert_eq!(said(&ran), (2, "atem cred: No such credential: Stripe\n"));
+
+    let get = |cwd: &std::path::Path| cred(&["get", "Agora", "--project=dialf"], cwd).0.stdout;
+    let default = |args: &[&str], cwd: &std::path::Path| {
+        let (ran, _) = cred(&[&["default"], args].concat(), cwd);
+        assert_eq!((ran.code, ran.stderr.as_str()), (0, ""), "{ran:?}");
+        ran.stdout
+    };
+    assert_eq!(get(&checkout), OTHER_APP_ID);
+    assert_eq!(
+        default(&["agora:dev"], &checkout),
+        "Agora now means Agora:dev for project dialf on this host\n"
+    );
+    assert_eq!(get(&checkout), APP_ID);
+    let shown = default(&["Agora"], &checkout);
+    let last = "Default: Agora:dev (set for this project on this host)";
+    assert_eq!(shown.lines().last(), Some(last));
+    assert_eq!(
+        default(&["Agora:prod"], &home),
+        "Agora now means Agora:prod for this host\n"
+    );
+
+    // Locked: what was last read, said; nothing else is read.
+    let own = "\
+Default for Agora: Agora:dev (project dialf on this host)
+Default for Agora: Agora:prod (this host)
+Default for Agora: Agora:prod (every host, set in Astation)
+";
+    let kept = all.replace(
+        "Default for Agora: Agora:prod (every host, set in Astation)\n",
+        own,
+    );
+    let ran = run_http(&sandbox, &["cred", "list"], &checkout, "http://127.0.0.1:1");
+    assert_eq!(said(&ran), (0, kept.as_str()));
+    let last_read = "this is the list as this host last read it\n";
+    assert!(ran.stderr.ends_with(last_read), "{ran:?}");
+    assert!(ran.stderr.contains("the Station"), "{ran:?}");
+    let (_, _, locked) = sandbox.atem(&["cred", "lock"]);
+    assert!(locked);
+    let (ran, fetched) = cred(&["list"], &checkout);
+    assert_eq!(said(&ran), (0, kept.as_str()));
+    let line = format!("atem cred: this host is locked; {last_read}");
+    assert_eq!((ran.stderr, fetched.len()), (line, 0));
+    let (ran, _) = cred(&["get", "KEY"], &checkout);
+    assert_eq!(ran.code, 4, "{ran:?}");
+    assert!(ran.stderr.starts_with("atem cred: Locked: "), "{ran:?}");
+    // A default is set and cleared from the kept list too.
+    assert_eq!(
+        default(&["Agora", "--clear"], &checkout),
+        "Agora no longer means Agora:dev for project dialf on this host\n"
+    );
+    let paths = support::profile::CredPaths::in_dir(&sandbox.config());
+    assert!(paths.cred_names.exists() && paths.cred_defaults.exists());
+    let (_, _, unpaired) = sandbox.atem(&["unpair", "--yes"]);
+    assert!(unpaired);
+    assert!(!paths.cred_names.exists() && !paths.cred_defaults.exists());
+    let (ran, _) = cred(&["list"], &checkout);
+    assert_eq!(ran.code, 5, "{ran:?}");
+    assert!(ran.stderr.starts_with("atem cred: Not paired: "), "{ran:?}");
+}
+
+/// Inside an agent session the runtime says where `atem cred` looks from:
+/// the session's own scopes, whatever folder it is in, the rows kept to the
+/// session among them; `default` is the session's; a flag that names other
+/// scopes is refused. A terminal beside it sees none of that.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
 )]
-fn a_listing_shows_names_never_values() {
+fn inside_a_session_the_runtime_says_the_scopes() {
     let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    let doc = scenario::case_doc(&account, &v, &v["resolve_anthropic"][0]);
-    let repo = sandbox.home.join("dialf");
-    std::fs::create_dir_all(&repo).unwrap();
-    for args in [
-        &["init", "-q"][..],
+    let (_agent, mut books) = project_host(&sandbox);
+    let (_, _, host) = write_books(&mut books);
+    let checkout = sandbox.home.join(cs::CHECKOUT);
+    let station = sandbox.config().join("station.json");
+    let out = sandbox.dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    // The agent: each `atem cred` in another folder, once the Station holds
+    // the session's row, its output, error and exit code kept.
+    let script = sandbox.script(
+        "agent",
+        "echo AGENT_READY
+n=0
+cred() {
+  n=$((n+1))
+  \"$CRED_ATEM\" cred \"$@\" > \"$CRED_OUT/$n.out\" 2> \"$CRED_OUT/$n.err\" < /dev/null
+  echo $? > \"$CRED_OUT/$n.code\"
+}
+while [ ! -e \"$CRED_OUT/go\" ]; do sleep 0.1; done
+cd /
+cred get KEY
+cred get FOR_ONE
+cred get FOR_ONE --global
+cred default Agora:dev
+cred get Agora
+cred default Agora
+touch \"$CRED_OUT/done\"
+while IFS= read -r line; do :; done",
+    );
+    let atem = support::atem_bin();
+    let mut frontend = sandbox.spawn(
+        &["agent", "launch", "claude"],
+        &checkout,
         &[
-            "remote",
-            "add",
-            "origin",
-            "https://github.com/agora-build/dialf",
+            ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+            ("CRED_ATEM", atem.to_str().unwrap()),
+            ("CRED_OUT", out.to_str().unwrap()),
+            ("ATEM_TEST_CRED_STATION", station.to_str().unwrap()),
         ],
-    ] {
-        assert!(
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
-    let (ran, fetched) = run(&sandbox, &["cred", "list"], &repo, Some(&doc));
-    assert_eq!(ran.code, 0, "{ran:?}");
-    assert!(
-        fetched.iter().all(|f| !f.starts_with("row ")),
-        "{fetched:?}"
     );
-    for value in [
-        "sk-ant-test-dialf",
-        "sk-ant-test-global",
-        "gateway.example.com",
-    ] {
-        assert!(
-            !ran.stdout.contains(value) && !ran.stderr.contains(value),
-            "{ran:?}"
-        );
-    }
-    let rows: Vec<Vec<&str>> = ran
-        .stdout
-        .lines()
-        .map(|l| l.split_whitespace().collect())
-        .collect();
-    assert_eq!(rows[0], ["NAME", "SCOPE", "VERSION"]);
-    let mut listed = rows[1..].to_vec();
-    listed.sort();
+    frontend.shows("AGENT_READY");
+    let records = sandbox.records();
+    let sid = records[0]["session_id"].as_str().unwrap().to_string();
+    // Approved for this session only: a row the list doesn't name.
+    let other = Scope::host("dev-2").unwrap();
+    books.commit(vec![
+        put_value(&other, "FOR_ONE", "sk-elsewhere"),
+        for_sessions(put_value(&host, "FOR_ONE", "sk-one"), &[&sid]),
+    ]);
+    let doc = books.doc();
+    std::fs::write(&station, doc.to_string()).unwrap();
+    std::fs::write(out.join("go"), "").unwrap();
+    support::within("the agent's `atem cred`s", || out.join("done").exists());
+    let read = |name: String| std::fs::read_to_string(out.join(name)).unwrap();
+    let ran = |n: usize| {
+        let code = read(format!("{n}.code")).trim().parse().unwrap();
+        (code, read(format!("{n}.out")), read(format!("{n}.err")))
+    };
+    let ok = |stdout: &str| (0, stdout.to_string(), String::new());
+    assert_eq!(ran(1), ok("sk-repo"));
+    assert_eq!(ran(2), ok("sk-one"));
+    let refused = "atem cred: --repo, --project and --global are for a terminal outside any session; a session looks in its own scopes\n";
+    assert_eq!(ran(3), (1, String::new(), refused.into()));
+    assert_eq!(ran(4), ok("Agora now means Agora:dev for this session\n"));
+    assert_eq!(ran(5), ok(APP_ID));
+    let (code, shown, _) = ran(6);
+    let last = "Default: Agora:dev (set for this session)";
+    assert_eq!((code, shown.lines().last()), (0, Some(last)), "{shown}");
+
+    // A terminal in the same folder, with the same runtime running.
+    let cred = |args: &[&str]| {
+        let args = [&["cred"], args].concat();
+        run(&sandbox, &args, &checkout, Some(&doc)).0
+    };
+    assert_eq!(said(&cred(&["get", "KEY"])), (0, "sk-repo"));
     assert_eq!(
-        listed,
-        [
-            ["ANTHROPIC_API_KEY", "github.com/agora-build/dialf", "1"],
-            ["ANTHROPIC_API_KEY", "global", "1"],
-            ["ANTHROPIC_BASE_URL", "github.com/agora-build/dialf", "1"],
-        ]
+        said(&cred(&["get", "FOR_ONE"])),
+        (3, "atem cred: No access here: FOR_ONE is for host dev-2\n")
     );
+    assert_eq!(said(&cred(&["get", "Agora"])), (0, OTHER_APP_ID));
+    frontend.send(b"\x1dx");
+    sandbox.track();
 }
 
 fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
@@ -314,7 +370,7 @@ fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
 /// can't judge a signer is exit 5; a locked or absent cred agent exit 4,
 /// at once and asking nothing without a terminal (no runtime started); the
 /// Station unreachable (the stand-in's, or no Station listening over
-/// HTTP) exit 1; a name outside the name rule exit 1.
+/// HTTP) exit 1.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -322,9 +378,7 @@ fn get(sandbox: &Sandbox, doc: Option<&Value>) -> Ran {
 )]
 fn the_steps_before_a_read_give_their_exit_codes() {
     let sandbox = Sandbox::new();
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    let doc = scenario::case_doc(&account, &v, &v["cred_get"][0]);
+    let (doc, counter) = openai_doc();
     let config = sandbox.config();
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 5, "{ran:?}");
@@ -358,7 +412,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(sandbox.cred_agent_pid(), None);
     // Locked: exit 4.
     let _agent = start_agent(&sandbox);
-    assert_eq!(cs::agent_status(&sandbox)["creds"], 1);
+    assert_eq!(cs::agent_status(&sandbox)["creds"], 2);
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 4, "{ran:?}");
     assert_eq!(sandbox.runtime_pid(), None);
@@ -374,19 +428,10 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     let ran = get(&sandbox, None);
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.contains("/api/cred/v1"), "{ran:?}");
-    // A name outside the name rule.
-    let (ran, fetched) = run(
-        &sandbox,
-        &["cred", "get", "has space"],
-        &sandbox.home,
-        Some(&doc),
-    );
-    assert_eq!(ran.code, 1, "{ran:?}");
-    assert!(fetched.is_empty());
     // `atem unpair` keeps the floor (only a directory above it moves it),
     // and an unpaired host reads nothing (exit 5).
     let floor = kept_floor(&config);
-    assert_eq!(floor["counter"], scenario::SCENARIO_COUNTER);
+    assert_eq!(floor["counter"], counter);
     let (ran, _) = run(&sandbox, &["unpair", "--yes"], &sandbox.home, None);
     assert_eq!(ran.code, 0, "{ran:?}");
     assert_eq!(kept_floor(&config), floor);
@@ -408,8 +453,7 @@ fn a_terminal_asks_for_the_unlock() {
     write_list(&sandbox.config());
     let _agent = start_agent(&sandbox);
     // A Station to fetch from: without one nothing is asked.
-    let v = scenario::vectors();
-    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let (doc, _) = openai_doc();
     let station = sandbox.config().join("station.json");
     std::fs::write(&station, doc.to_string()).unwrap();
     let mut frontend = sandbox.spawn(
@@ -447,23 +491,10 @@ fn a_terminal_asks_for_the_unlock() {
 fn a_value_goes_out_exactly() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
-    let account = scenario::Account::new();
     let pem = "-----BEGIN PRIVATE KEY-----\nMIIB\"q\"\n-----END PRIVATE KEY-----\n";
-    let scope = scenario::ScenarioScope {
-        scope: atem_client::credentials::Scope::Global,
-        scope_hmac: account
-            .index
-            .scope_hmac(&atem_client::credentials::Scope::Global),
-        in_directory: true,
-        kid: "2a3b4c5d".into(),
-        key: [0x13; 32],
-        granted: Some(("2a3b4c5d".into(), [0x13; 32])),
-        manifest_counter: 3,
-        entries: vec![("PEM_KEY".into(), pem.into())],
-        manifest_served: true,
-        rows_served: true,
-    };
-    let doc = scenario::scenario_doc(&account, &[scope], true);
+    let mut books = Books::new(scenario::Account::new());
+    books.commit(vec![put_value(&Scope::Global, "PEM_KEY", pem)]);
+    let doc = books.doc();
     let (ran, _) = run(
         &sandbox,
         &["cred", "get", "pem_key", "--global"],
@@ -489,8 +520,8 @@ fn a_value_goes_out_exactly() {
     );
 }
 
-/// An unlocked cred agent of a build before the credential ops (no
-/// `"creds": 1`) is exit 1 with what to do, never exit 4.
+/// An unlocked cred agent of a build whose credential ops aren't this one's
+/// (no `"creds": 2`) is exit 1 with what to do, never exit 4.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -528,8 +559,7 @@ fn an_older_agent_is_exit_1() {
             });
         }
     });
-    let v = scenario::vectors();
-    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let (doc, _) = openai_doc();
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 1, "{ran:?}");
     assert!(ran.stderr.contains("atem cred lock"), "{ran:?}");
@@ -569,8 +599,7 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     write_trust(&sandbox.config(), None);
     write_list(&sandbox.config());
     let _agent = start_agent(&sandbox);
-    let v = scenario::vectors();
-    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let (doc, _) = openai_doc();
     let station = sandbox.config().join("station.json");
     std::fs::write(&station, doc.to_string()).unwrap();
     let out = sandbox.dir.path().join("out");
@@ -617,8 +646,7 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
 fn with_no_station_listening_a_read_is_exit_1() {
     let sandbox = Sandbox::new();
     let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["cred_get"][0]);
+    let (doc, _) = openai_doc();
     let mut runs = vec![
         run(
             &sandbox,
@@ -664,17 +692,16 @@ fn with_no_station_listening_a_read_is_exit_1() {
 /// `astation_relay_url`, every request on `?id=dev-1` with the pairing's
 /// session. 5 (not paired, not verified) asks the Station nothing; 4 (no
 /// agent, a locked one) comes after `GET device`, so a read that can't
-/// fetch asks for no unlock; 0 the value alone on stdout; 2 not found; 3
-/// no directory yet (Astation's answer until a manager commits one); 6 a
-/// directory below the floor; 1 every refusal (403 "this session names no
+/// fetch asks for no unlock; 0 the value alone on stdout; 2 not in the list,
+/// or no directory yet (Astation's answer until a manager commits one); 3 a
+/// scope whose key this host hasn't been given; 6 a directory below the
+/// floor; 1 every refusal (403 "this session names no
 /// host yet", 429, 503), its words plain.
 #[test]
 fn the_exit_codes_through_http() {
     let sandbox = Sandbox::new();
     let config = sandbox.config();
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    let doc = scenario::case_doc(&account, &v, &v["cred_get"][0]);
+    let (doc, _) = openai_doc();
     let get = |name: &str, base: &str| {
         run_http(
             &sandbox,
@@ -702,7 +729,7 @@ fn the_exit_codes_through_http() {
     assert!(ran.stderr.contains("atem cred unlock"), "{ran:?}");
     assert_eq!(sandbox.runtime_pid(), None);
     cs::unlock_agent(&sandbox);
-    // 0: the value alone; one value fetched.
+    // 0: the value alone; the list's row and its own fetched.
     let (ran, fetched) = run_over_http(
         &sandbox,
         &["cred", "get", "OPENAI_API_KEY", "--global"],
@@ -713,9 +740,12 @@ fn the_exit_codes_through_http() {
         (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
         (0, "sk-o", "")
     );
-    assert_eq!(fetched.len(), 3, "{fetched:?}");
-    assert!(fetched[2].starts_with("row "), "{fetched:?}");
-    // 2: not found.
+    let kinds: Vec<&str> = fetched
+        .iter()
+        .map(|f| f.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(kinds, ["device", "manifests", "row", "row"]);
+    // 2: not in the list.
     let (ran, _) = run_over_http(
         &sandbox,
         &["cred", "get", "NOWHERE", "--global"],
@@ -723,10 +753,7 @@ fn the_exit_codes_through_http() {
         &doc,
     );
     assert_eq!(ran.code, 2, "{ran:?}");
-    assert_eq!(
-        ran.stderr,
-        "atem cred: NOWHERE not found in this repo or global\n"
-    );
+    assert_eq!(ran.stderr, "atem cred: No such credential: NOWHERE\n");
     // 1: the Station refusing, plainly; nothing on stdout.
     for (answer, words) in [
         (
@@ -759,27 +786,32 @@ fn the_exit_codes_through_http() {
         assert_eq!(ran.stderr, format!("atem cred: the Station: {words}\n"));
         assert_eq!(refusing.asked().len(), 1);
     }
-    // 3: no directory yet.
-    let (ran, _) = run_over_http(
-        &sandbox,
-        &["cred", "get", "OPENAI_API_KEY", "--global"],
-        &sandbox.home,
-        &serde_json::json!({"device": [{"v": 1, "directory": null, "grants": []}]}),
-    );
-    // This host's floor shows a directory existed (the read before): a
-    // withheld one, exit 1; on a fresh floor, exit 3.
+    // 1: no directory, though this host's floor shows one existed (the read
+    // before): withheld. 2: none on a fresh floor (nothing is written yet).
+    let none = serde_json::json!({"device": [{"v": 1, "directory": null, "grants": []}]});
+    let args = ["cred", "get", "OPENAI_API_KEY", "--global"];
+    let (ran, _) = run_over_http(&sandbox, &args, &sandbox.home, &none);
     assert_eq!(ran.code, 1, "{ran:?}");
     write_trust(&config, None);
-    let (ran, fetched) = run_over_http(
-        &sandbox,
-        &["cred", "get", "OPENAI_API_KEY", "--global"],
-        &sandbox.home,
-        &serde_json::json!({"device": [{"v": 1, "directory": null, "grants": []}]}),
-    );
-    assert_eq!(ran.code, 3, "{ran:?}");
-    assert!(ran.stderr.contains("no credentials grant yet"), "{ran:?}");
+    let (ran, fetched) = run_over_http(&sandbox, &args, &sandbox.home, &none);
+    assert_eq!(ran.code, 2, "{ran:?}");
     assert_eq!(fetched, ["device"]);
+    // 3: a scope's key this host hasn't been given.
+    let mut books = Books::new(scenario::Account::new());
+    books.withhold(Scope::host("dev-1").unwrap());
+    books.commit(vec![
+        put_value(&Scope::host("dev-1").unwrap(), "HERE", "sk-here"),
+        put_value(&Scope::Global, "OPENAI_API_KEY", "sk-o"),
+    ]);
+    let args = ["cred", "get", "OPENAI_API_KEY"];
+    let (ran, _) = run_over_http(&sandbox, &args, &sandbox.home, &books.doc());
+    assert_eq!(ran.code, 3, "{ran:?}");
+    assert_eq!(
+        ran.stderr,
+        "atem cred: No access here: OPENAI_API_KEY is for every host; the lookup stops at this host, whose key this host hasn't been given\n"
+    );
     // 6: a directory below this host's floor.
+    let v = scenario::vectors();
     let case = v["reads"]
         .as_array()
         .unwrap()
@@ -789,13 +821,7 @@ fn the_exit_codes_through_http() {
     write_trust(&config, Some(&case["floor"]));
     let (ran, _) = run_over_http(
         &sandbox,
-        &[
-            "cred",
-            "get",
-            "ANTHROPIC_API_KEY",
-            "--project",
-            "github.com/agora-build/dialf",
-        ],
+        &["cred", "get", "ANTHROPIC_API_KEY", "--global"],
         &sandbox.home,
         &scenario::read_case_doc(&v, case),
     );
@@ -805,116 +831,4 @@ fn the_exit_codes_through_http() {
         "{ran:?}"
     );
     assert_eq!(kept_floor(&config), case["expect"]["floor_after"]);
-}
-
-/// The vectors' 11 `atem cred get` cases and 13 whole reads through the
-/// binary over HTTP, in every build: the exit code, the value alone on
-/// stdout, a value fetched only for the one returned, and the floor kept.
-#[test]
-fn the_vectors_through_http() {
-    let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let account = scenario::Account::new();
-    for case in v["cred_get"].as_array().unwrap() {
-        let name = s(&case["case"]);
-        write_trust(&sandbox.config(), None);
-        let doc = scenario::case_doc(&account, &v, case);
-        let (ran, fetched) = run_over_http(
-            &sandbox,
-            &[
-                "cred",
-                "get",
-                s(&case["name"]),
-                "--project",
-                s(&case["repo"]),
-            ],
-            &sandbox.home,
-            &doc,
-        );
-        let exit = case["expect"]["exit"].as_i64().unwrap();
-        assert_eq!(i64::from(ran.code), exit, "{name}: {ran:?}");
-        if exit == 0 {
-            assert_eq!(
-                ran.stdout,
-                value_of(case, s(&case["expect"]["scope"])),
-                "{name}"
-            );
-            assert_eq!(ran.stderr, "", "{name}");
-            assert_eq!(
-                fetched.iter().filter(|f| f.starts_with("row ")).count(),
-                1,
-                "{name}"
-            );
-        } else {
-            assert_eq!(ran.stdout, "", "{name}");
-            assert!(ran.stderr.starts_with("atem cred: "), "{name}: {ran:?}");
-        }
-    }
-    for case in v["reads"].as_array().unwrap() {
-        let name = s(&case["case"]);
-        write_trust(&sandbox.config(), Some(&case["floor"]));
-        let (ran, _) = run_over_http(
-            &sandbox,
-            &[
-                "cred",
-                "get",
-                "ANTHROPIC_API_KEY",
-                "--project",
-                "github.com/agora-build/dialf",
-            ],
-            &sandbox.home,
-            &scenario::read_case_doc(&v, case),
-        );
-        let expect = &case["expect"];
-        assert_eq!(
-            i64::from(ran.code),
-            expect["exit"].as_i64().unwrap(),
-            "{name}: {ran:?}"
-        );
-        match expect.get("reason") {
-            None => assert_eq!(ran.stdout, "sk-ant-test-dialf", "{name}"),
-            Some(reason) => {
-                assert_eq!(ran.stdout, "", "{name}");
-                assert!(ran.stderr.contains(s(reason)), "{name}: {ran:?}");
-            }
-        }
-        assert_eq!(
-            kept_floor(&sandbox.config()),
-            expect["floor_after"],
-            "{name}"
-        );
-    }
-}
-
-/// `atem cred list` over HTTP: names, scopes and versions, never a value,
-/// and no value fetched (display-name-only reads).
-#[test]
-fn a_listing_over_http_shows_names_never_values() {
-    let sandbox = Sandbox::new();
-    let _agent = ready_host(&sandbox);
-    let v = scenario::vectors();
-    let doc = scenario::case_doc(&scenario::Account::new(), &v, &v["resolve_anthropic"][0]);
-    let (ran, fetched) = run_over_http(&sandbox, &["cred", "list", "--all"], &sandbox.home, &doc);
-    assert_eq!(ran.code, 0, "{ran:?}");
-    assert!(
-        fetched.iter().any(|f| f.starts_with("names ")),
-        "{fetched:?}"
-    );
-    assert!(
-        fetched.iter().all(|f| !f.starts_with("row ")),
-        "{fetched:?}"
-    );
-    for value in [
-        "sk-ant-test-dialf",
-        "sk-ant-test-global",
-        "gateway.example.com",
-    ] {
-        assert!(
-            !ran.stdout.contains(value) && !ran.stderr.contains(value),
-            "{ran:?}"
-        );
-    }
-    assert!(ran.stdout.starts_with("NAME"), "{ran:?}");
-    assert!(ran.stdout.contains("ANTHROPIC_API_KEY"), "{ran:?}");
 }

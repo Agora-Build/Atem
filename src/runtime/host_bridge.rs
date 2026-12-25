@@ -79,6 +79,7 @@ use crate::chat::adapter::{ApprovalCard, ApprovalCardState};
 use crate::chat::history::{self, Conversations, HistoryCall, HistoryKey, Opening, is_card};
 use crate::chat::session::{Out, State as ChatState, Submitted as ChatSubmitted};
 use crate::chat::wire::{self as chat_wire, ChatEnvelope, CloseReason, Inbound};
+use crate::creds::place::Place;
 use crate::session::{Provider, SessionId};
 use crate::session_protocol::file_journal::FileJournal;
 use crate::session_protocol::host::{
@@ -1562,6 +1563,28 @@ impl HostBridge {
     pub(super) fn project_of(&self, sid: &str) -> Option<String> {
         let repo_key = self.repos.key_of(sid).unwrap_or_default();
         self.projects().of(repo_key, self.repos.named_of(sid))
+    }
+
+    /// Where the credentials of session `sid` are looked up from now, or
+    /// why that can't be told yet (its record or a project's repos not read).
+    pub fn credential_place(&self, sid: &str) -> Result<Place, String> {
+        let repo_key = self.repos.repo_of(sid).flatten();
+        self.place_in(sid, repo_key, self.repos.named_of(sid))
+    }
+
+    /// [`HostBridge::credential_place`] of session `sid` whose workspace has
+    /// `repo_key` (none: it couldn't be read), its launch naming `named`.
+    pub(super) fn place_in(
+        &self,
+        sid: &str,
+        repo_key: Option<&str>,
+        named: Option<&str>,
+    ) -> Result<Place, String> {
+        let repo_key = repo_key.ok_or("the repo of the session's workspace couldn't be read")?;
+        Ok(Place {
+            session: Some(sid.into()),
+            ..self.projects().place(repo_key, named)?
+        })
     }
 
     /// The project the session of task `r` belongs to now, by what the

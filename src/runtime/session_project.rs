@@ -6,7 +6,11 @@ use std::sync::Arc;
 
 use atem_client::membership::Membership;
 use atem_client::membership::projects::Project;
-use atem_client::session_project::{ProjectRepos, launch_project, matching_projects};
+use atem_client::session_project::{
+    ProjectRepos, launch_project, matching_projects, session_project,
+};
+
+use crate::creds::place::Place;
 
 /// What the host judges a project by: its committed device list (none: no
 /// project) and the repos documents it accepted. The shared core's rule
@@ -34,8 +38,7 @@ impl<'a> Projects<'a> {
     /// The id of the project a session there belongs to, its launch having
     /// named `named`.
     pub fn of(&self, repo_key: &str, named: Option<&str>) -> Option<String> {
-        atem_client::session_project::session_project(&self.matching(repo_key), named)
-            .map(|project| project.id.clone())
+        session_project(&self.matching(repo_key), named).map(|project| project.id.clone())
     }
 
     /// Whether a session there may belong to a project `in_scope` once a
@@ -63,6 +66,36 @@ impl<'a> Projects<'a> {
                     && (!matched || named == Some(project.id.as_str()))
                     && in_scope(&project.id)
             })
+    }
+
+    /// Where a credential is looked up from there (designs/credentials.md
+    /// "Lookup"): the repo, when a live project of this host holds it, and
+    /// the project. Refused while a live project of this host names a
+    /// document that isn't held and that could change either: a lookup
+    /// never uses a scope that may not be the session's.
+    pub fn place(&self, repo_key: &str, named: Option<&str>) -> Result<Place, String> {
+        if !atem_client::repo::is_repo_key(repo_key) {
+            return Ok(Place::default());
+        }
+        let matches = self.matching(repo_key);
+        let named_here = matches.iter().any(|p| Some(p.id.as_str()) == named);
+        let unread = self
+            .list
+            .into_iter()
+            .flat_map(|list| list.host_projects(self.host_id))
+            .filter(|p| p.repos_hash.is_some() && self.repos.of(p).is_none())
+            .find(|p| matches.len() < 2 || named == Some(p.id.as_str()));
+        if !named_here && let Some(project) = unread {
+            return Err(format!(
+                "the repos of project {} aren't read on this host yet, so the project here can't be told; `atem status` says why",
+                project.address
+            ));
+        }
+        Ok(Place {
+            session: None,
+            repo: (!matches.is_empty()).then(|| repo_key.to_string()),
+            project: session_project(&matches, named).map(|p| p.id.clone()),
+        })
     }
 }
 

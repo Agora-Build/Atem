@@ -155,6 +155,9 @@ pub enum ClientMsg {
     /// session's worker drops its credential at once (designs/agent-auth.md
     /// §2). → `notice` `Credentials dropped`
     CredLock,
+    /// Where the caller's credentials are looked up from (`atem cred`):
+    /// which session it is in, by its verified process ancestry. → `caller`
+    Caller,
     /// → `status`: the Astation link, the session attachment, the journal
     /// and the sessions (`atem status`, `atem --version`; read-only).
     Status,
@@ -297,6 +300,7 @@ impl ClientMsg {
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
             ClientMsg::CredLock => "cred_lock",
+            ClientMsg::Caller => "caller",
             ClientMsg::Status => "status",
             ClientMsg::Restart => "restart",
             ClientMsg::AstationOp { .. } => "astation_op",
@@ -702,6 +706,13 @@ pub enum RuntimeMsg {
     Astation {
         connected: bool,
     },
+    /// The answer to `caller`: its session with the repo key of its
+    /// workspace, when this host is in a live project that holds it, and the
+    /// id of its project; none for a caller in no session.
+    Caller {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<crate::creds::place::Place>,
+    },
     /// The answer to `status`.
     Status {
         status: RuntimeStatus,
@@ -964,6 +975,7 @@ mod tests {
             },
             ClientMsg::Reload,
             ClientMsg::CredLock,
+            ClientMsg::Caller,
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::Pair,
@@ -1039,6 +1051,14 @@ mod tests {
             },
             RuntimeMsg::Session { session: summary() },
             RuntimeMsg::Astation { connected: false },
+            RuntimeMsg::Caller { place: None },
+            RuntimeMsg::Caller {
+                place: Some(crate::creds::place::Place {
+                    session: Some("ses-abcdefghijkl".into()),
+                    repo: Some("github.com/agora-build/atem".into()),
+                    project: None,
+                }),
+            },
             RuntimeMsg::Notice { text: "n".into() },
             RuntimeMsg::Print {
                 request_id: "r".into(),

@@ -580,10 +580,30 @@ fn ws_a_launch_has_its_workspaces_project() {
             sid,
         ));
         assert_eq!(record.unwrap().project_id, Some(b.clone()));
+        // Its credentials are looked up from there too, the launch's own
+        // first ones included.
+        let place = |project: &str| crate::creds::place::Place {
+            session: Some(sid.into()),
+            repo: Some(both.into()),
+            project: Some(project.into()),
+        };
+        assert_eq!(handed.place, Ok(place(&b)));
+        assert_eq!(rig.bridge.credential_place(sid), Ok(place(&b)));
         ws_project(&rig, &mut log, "proj-b", &[one]);
         ws_carry(&mut rig, &log);
         idle(&mut rig, 1).await;
         assert_eq!(rig.bridge.host.session_project(sid), Some(a.as_str()));
+        assert_eq!(rig.bridge.credential_place(sid), Ok(place(&a)));
+        // A project whose repos aren't here may hold its repo too: where to
+        // look can't be told.
+        let unread = Some(atem_client::encoding::Hash32::of(b"unread"));
+        log.set_project_repos("proj-c", &["host"], false, unread);
+        ws_carry(&mut rig, &log);
+        idle(&mut rig, 1).await;
+        let refused = rig.bridge.credential_place(sid).unwrap_err();
+        assert!(refused.contains("project proj-c"), "{refused}");
+        // Nor can it for a session whose record says no repo.
+        assert!(rig.bridge.credential_place("ses-unknownsessi").is_err());
     });
 }
 

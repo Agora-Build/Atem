@@ -57,6 +57,17 @@ pub async fn sessions(client: &mut RuntimeClient) -> Result<Vec<SessionSummary>>
     .await
 }
 
+/// Where this process' credentials are looked up from, when it runs in one
+/// of the runtime's sessions (`atem cred`).
+pub async fn caller(client: &mut RuntimeClient) -> Result<Option<crate::creds::place::Place>> {
+    client.send(&ClientMsg::Caller).await?;
+    reply(client, "caller", |m| match m {
+        RuntimeMsg::Caller { place } => Some(place),
+        _ => None,
+    })
+    .await
+}
+
 pub async fn message(command: crate::cli::MessageCommands) -> Result<()> {
     use crate::cli::MessageCommands;
     crate::auth::require_pairing("agent collaboration")?;

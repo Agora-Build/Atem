@@ -366,7 +366,6 @@ impl BrokerSession {
         if request.credentials {
             session.cred = Some(super::cred_launch::CredSession::with_rows(
                 request.provider,
-                request.workspace.as_ref().and_then(|w| w.project.clone()),
                 request.profile_id.clone(),
                 request.cred_rows.clone(),
             ));
@@ -428,15 +427,14 @@ impl BrokerSession {
                     handle.info.agent_start_time = record.agent_start_time;
                 }
                 // A `credentials` session's worker holds its key proxy:
-                // this broker refreshes it for the launch's project, with
-                // its agent's provider's key (a record naming no provider
-                // this build knows: none, its refreshes refused).
+                // this broker refreshes it with its agent's provider's key
+                // (a record naming no provider this build knows: none, its
+                // refreshes refused).
                 if handle.info.credentials
                     && let Some(provider) = crate::session::Provider::from_alias(&record.provider)
                 {
                     session.cred = Some(super::cred_launch::CredSession::new(
                         provider,
-                        record.project_key.clone(),
                         record.profile_id.clone(),
                     ));
                 }

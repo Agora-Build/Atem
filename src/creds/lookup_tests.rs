@@ -1,0 +1,938 @@
+//! A credential's lookup on the host (designs/credentials.md "Lookup", "The
+//! list of names"): the four scopes in order, a row kept to a session, the
+//! list of names and this host's copy of it, what a service alone means, a
+//! connection's fields, the scopes of a command and of a launch, and what
+//! `atem cred list` and `atem cred default` print. The Station's answers are
+//! `scenario::Books`' (the shared core's own writer, signed by the vectors'
+//! manager), the cred agent the real one in process.
+use std::path::Path;
+
+use atem_client::credentials::{Change, Scope};
+
+use super::cmd::{self, Here, Local};
+use super::names::{self, HostDefault, Level, Target};
+use super::place::{self, Place, Told};
+use super::read::{Failure, Found, KeyFamily, Listing};
+use super::scenario::{
+    self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
+};
+use super::station::FileStation;
+use super::tests::{Host, private, value};
+use crate::memory::cred_keys::OpenedContent;
+use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+
+const HOST: &str = "dev-1";
+const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
+const REPO: &str = "github.com/agora-build/dialf";
+const SESSION: &str = "ses-abcdefghij23";
+const OTHER_SESSION: &str = "ses-zyxwvutsrq76";
+/// The apps' app ids are 32 hex.
+const APP_ID: &str = "0123456789abcdef0123456789abcdef";
+
+fn repo() -> Scope {
+    Scope::repo(REPO).unwrap()
+}
+
+fn project() -> Scope {
+    Scope::project(PROJECT).unwrap()
+}
+
+fn host() -> Scope {
+    Scope::host(HOST).unwrap()
+}
+
+/// A session of the project, in the repo.
+fn in_session(id: &str) -> Place {
+    Place {
+        session: Some(id.into()),
+        ..in_repo()
+    }
+}
+
+/// The repo's folder, outside any session.
+fn in_repo() -> Place {
+    Place {
+        session: None,
+        repo: Some(REPO.into()),
+        project: Some(PROJECT.into()),
+    }
+}
+
+/// This host and a manager's credentials.
+struct Rig {
+    host: Host,
+    local: Local,
+    books: Books,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let host = Host::new();
+        Self {
+            local: host.local(),
+            host,
+            books: Books::new(Account::new()),
+        }
+    }
+
+    fn station(&self) -> FileStation {
+        FileStation::new(self.books.doc())
+    }
+
+    fn find(&self, place: &Place, word: &str) -> Result<Found, Failure> {
+        self.find_from(&self.station(), place, word)
+    }
+
+    fn find_from(
+        &self,
+        station: &FileStation,
+        place: &Place,
+        word: &str,
+    ) -> Result<Found, Failure> {
+        self.local.reader(station, &self.host.agent, place).find(
+            &place.order(HOST).unwrap(),
+            word,
+            &self.defaults(),
+        )
+    }
+
+    /// The value `word` gives, or the exit and the message.
+    fn get(&self, place: &Place, word: &str) -> Result<String, (u8, String)> {
+        self.find(place, word)
+            .map(|found| value(&found).to_string())
+            .map_err(|failure| (failure.exit, cmd::message(&failure)))
+    }
+
+    fn names(&self, place: &Place) -> Listing {
+        let order = place.order(HOST).unwrap();
+        self.local
+            .reader(&self.station(), &self.host.agent, place)
+            .names(&order)
+            .unwrap()
+    }
+
+    /// The upstream key of a launch from `place`.
+    fn launch(&self, place: &Place) -> Result<String, (&'static str, Option<&'static str>)> {
+        let order = place.order(HOST).unwrap();
+        self.local
+            .reader(&self.station(), &self.host.agent, place)
+            .resolve_key(KeyFamily::Anthropic, &order)
+            .map(|resolved| resolved.credential.to_string())
+            .map_err(|refused| (refused.code, refused.detail))
+    }
+
+    fn defaults(&self) -> Vec<HostDefault> {
+        names::defaults(&self.local.cred, "acct-1").unwrap()
+    }
+
+    /// What `atem cred list [word]` prints at `place`.
+    fn listed(&self, place: &Place, word: Option<&str>) -> Result<String, Failure> {
+        let (order, listing) = (place.order(HOST).unwrap(), self.names(place));
+        let here = Here {
+            words: self.local.words(place),
+            order: &order,
+            usable: Some(&listing.usable),
+        };
+        cmd::listed(&listing.list, &self.defaults(), word, &here)
+    }
+
+    /// What `atem cred default word` prints at `place`.
+    fn default(&self, place: &Place, word: &str) -> Result<String, Failure> {
+        let (order, listing) = (place.order(HOST).unwrap(), self.names(place));
+        if word.contains(':') || listing.list.has_name(word) {
+            return cmd::set(&self.local, place, &listing.list, word);
+        }
+        let here = Here {
+            words: self.local.words(place),
+            order: &order,
+            usable: Some(&listing.usable),
+        };
+        cmd::choices(&listing.list, &self.defaults(), word, &here)
+    }
+}
+
+/// A table's cells, line by line.
+fn cells(table: &str) -> Vec<Vec<&str>> {
+    let lines = table.lines().map(|line| line.split("  ").map(str::trim));
+    lines
+        .map(|cells| cells.filter(|cell| !cell.is_empty()).collect())
+        .collect()
+}
+
+/// The four scopes are looked in in order, and the first that has the name
+/// gives it: its row and the list's are the only ones read. With the name
+/// deleted from one, the next one's is found; from all of them, exit 2.
+#[test]
+fn the_first_of_the_four_scopes_gives_it() {
+    let mut rig = Rig::new();
+    let scopes = [repo(), project(), host(), Scope::Global];
+    assert_eq!(in_repo().order(HOST).unwrap(), scopes);
+    let put = |scope: &Scope| put_value(scope, "KEY", scope.kind());
+    rig.books.commit(scopes.iter().map(put).collect());
+    for scope in &scopes {
+        let station = rig.station();
+        let found = rig.find_from(&station, &in_repo(), "key").unwrap();
+        assert_eq!((value(&found), &found.scope), (scope.kind(), scope));
+        let fetches = station.fetches();
+        let rows = fetches.iter().filter(|f| f.starts_with("row "));
+        assert_eq!(rows.count(), 2, "the list's and its own");
+        rig.books.commit(vec![Change::Delete {
+            scope: scope.clone(),
+            reference: reference("KEY"),
+        }]);
+    }
+    assert_eq!(
+        rig.get(&in_repo(), "KEY"),
+        Err((2, "No such credential: KEY".into()))
+    );
+}
+
+/// Exit 2 for what the list doesn't have, whatever it is called; exit 3,
+/// with the scopes the list names, for what is only elsewhere. Outside the
+/// repo and the project their credentials are elsewhere too.
+#[test]
+fn not_in_the_list_and_not_here_are_told_apart() {
+    let mut rig = Rig::new();
+    let other = Scope::repo("github.com/agora-build/other").unwrap();
+    let elsewhere = Scope::host("dev-2").unwrap();
+    rig.books.commit(vec![
+        put_value(&repo(), "MINE", "sk-mine"),
+        put_value(&other, "THEIRS", "sk-theirs"),
+        put_connection(&elsewhere, "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_names(
+            vec![
+                entry("MINE", None, "", &[&repo()]),
+                entry("THEIRS", None, "", &[&other]),
+                entry("Agora:prod", None, "", &[&elsewhere]),
+                entry("Agora:new", None, "", &[]),
+            ],
+            &[],
+        ),
+    ]);
+    let refused = |place: &Place, word: &str| rig.get(place, word).unwrap_err();
+    let at = in_repo();
+    assert_eq!(rig.get(&at, "MINE").unwrap(), "sk-mine");
+    for word in ["NOWHERE", "Agora:dev", "Stripe", "has space", "atem.names"] {
+        let expected = (2, format!("No such credential: {word}"));
+        assert_eq!(refused(&at, word), expected);
+    }
+    for (place, word, scopes) in [
+        (&at, "THEIRS", "repo github.com/agora-build/other"),
+        (&at, "Agora:prod", "host dev-2"),
+        (&at, "Agora:new", "no host yet"),
+        (
+            &Place::default(),
+            "MINE",
+            "repo github.com/agora-build/dialf",
+        ),
+    ] {
+        let expected = (3, format!("No access here: {word} is for {scopes}"));
+        assert_eq!(refused(place, word), expected);
+    }
+}
+
+/// A scope of the order that is in the directory, but whose key this host
+/// hasn't been given, ends the lookup with exit 3, whatever a later scope
+/// holds; one that isn't in the directory is passed over. What an earlier
+/// scope has is still found.
+#[test]
+fn a_scope_without_its_key_ends_the_lookup() {
+    let mut rig = Rig::new();
+    rig.books.commit(vec![
+        put_value(&repo(), "FIRST", "sk-first"),
+        put_value(&Scope::Global, "LATER", "sk-later"),
+    ]);
+    assert_eq!(rig.get(&in_repo(), "LATER").unwrap(), "sk-later");
+    rig.books.withhold(project());
+    rig.books.commit(vec![put_value(&project(), "OTHER", "x")]);
+    assert_eq!(
+        rig.get(&in_repo(), "LATER").unwrap_err(),
+        (
+            3,
+            format!(
+                "No access here: LATER is for every host; the lookup stops at project {PROJECT}, whose key this host hasn't been given"
+            )
+        )
+    );
+    assert_eq!(rig.get(&in_repo(), "FIRST").unwrap(), "sk-first");
+    // Out of the project, nothing is in the way.
+    assert_eq!(rig.get(&Place::default(), "LATER").unwrap(), "sk-later");
+    // `list` says so too: only the repo's is usable here.
+    let listing = rig.names(&in_repo());
+    assert_eq!(listing.usable, [repo()]);
+    let out = rig.listed(&in_repo(), None).unwrap();
+    let there = format!("project {PROJECT}");
+    assert_eq!(
+        cells(&out)[1..],
+        [
+            ["FIRST", "-", "this repo", "yes"],
+            ["LATER", "-", "every host", "no key yet"],
+            ["OTHER", "-", &there, "no key yet"],
+        ]
+    );
+}
+
+/// A row in this host's scope kept to sessions, which the list doesn't
+/// name, is there for those only: any other session, and a terminal outside
+/// any, look on as if it weren't, for a lookup and for a launch alike.
+#[test]
+fn a_row_kept_to_a_session_is_there_for_it_only() {
+    let mut rig = Rig::new();
+    let kept = |name: &str, value: &str| for_sessions(put_value(&host(), name, value), &[SESSION]);
+    rig.books.commit(vec![
+        kept("KEY", "sk-session"),
+        kept("ONCE", "sk-once"),
+        kept("ANTHROPIC_API_KEY", "sk-ant-session"),
+        put_value(&Scope::Global, "KEY", "sk-global"),
+        put_value(&Scope::Global, "ANTHROPIC_API_KEY", "sk-ant-global"),
+        put_value(&Scope::host("dev-2").unwrap(), "ONCE", "sk-elsewhere"),
+    ]);
+    let (mine, other, outside) = (in_session(SESSION), in_session(OTHER_SESSION), in_repo());
+    assert_eq!(rig.get(&mine, "KEY").unwrap(), "sk-session");
+    assert_eq!(rig.get(&mine, "ONCE").unwrap(), "sk-once");
+    assert_eq!(rig.launch(&mine).unwrap(), "sk-ant-session");
+    for place in [&other, &outside] {
+        assert_eq!(rig.get(place, "KEY").unwrap(), "sk-global");
+        assert_eq!(
+            rig.get(place, "ONCE").unwrap_err(),
+            (3, "No access here: ONCE is for host dev-2".into())
+        );
+        assert_eq!(rig.launch(place).unwrap(), "sk-ant-global");
+    }
+}
+
+/// The launch mode's key by the session's own scopes in the same order: the
+/// repo's, the project's, this host's, then global's.
+#[test]
+fn a_launch_looks_in_the_sessions_scopes() {
+    let mut rig = Rig::new();
+    let scopes = [Scope::Global, host(), project(), repo()];
+    for scope in scopes {
+        let key = format!("sk-ant-{}", scope.kind());
+        rig.books
+            .commit(vec![put_value(&scope, "ANTHROPIC_API_KEY", &key)]);
+        assert_eq!(rig.launch(&in_session(SESSION)).unwrap(), key);
+    }
+    assert_eq!(rig.launch(&Place::default()).unwrap(), "sk-ant-host");
+    // Its base URL is that scope's own.
+    rig.books.commit(vec![put_value(
+        &repo(),
+        "ANTHROPIC_AUTH_TOKEN",
+        "sk-ant-token",
+    )]);
+    assert_eq!(
+        rig.launch(&in_session(SESSION)),
+        Err(("no_key", Some("both_kinds")))
+    );
+}
+
+/// The list of names: no directory yet and no row are an empty list, exit 2
+/// for any name; a row that isn't the list is exit 6, for a name and for the
+/// list. This host keeps the last one it read, and an older one never
+/// replaces it.
+#[test]
+fn the_list_of_names_and_the_copy_kept() {
+    let mut rig = Rig::new();
+    let at = Place::default();
+    let kept = |rig: &Rig| names::kept(&rig.local.cred, "acct-1");
+    assert_eq!(rig.names(&at).list.entries().len(), 0);
+    assert_eq!(rig.get(&at, "KEY").unwrap_err().0, 2);
+    assert_eq!(kept(&rig), None, "no directory, nothing to keep");
+    // Only a row the list doesn't name yet.
+    let one = for_sessions(put_value(&host(), "KEY", "sk-0"), &[SESSION]);
+    rig.books.commit(vec![one]);
+    assert_eq!(rig.get(&at, "KEY").unwrap_err().0, 2);
+    assert_eq!(kept(&rig).unwrap().entries().len(), 0);
+
+    rig.books
+        .commit(vec![put_value(&Scope::Global, "KEY", "sk-1")]);
+    let first = rig.names(&at).list;
+    assert_eq!(first.entries().len(), 1);
+    assert_eq!(kept(&rig), Some(first.clone()));
+    assert_eq!(rig.get(&at, "KEY").unwrap(), "sk-1");
+    // The copy is private and names its account and its directory's counter.
+    use std::os::unix::fs::PermissionsExt;
+    let path = &rig.local.cred.cred_names;
+    let mode = std::fs::metadata(path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(file["account"], "acct-1");
+    assert_eq!(file["counter"], rig.books.counter());
+    assert_eq!(file["list"]["kind"], "names");
+    assert_eq!(names::kept(&rig.local.cred, "acct-2"), None);
+
+    // An older read, and one of the same directory: the copy stays.
+    let empty = atem_client::credentials::NamesList::empty();
+    for counter in [1, rig.books.counter()] {
+        names::keep(&rig.local.cred, "acct-1", counter, &empty).unwrap();
+        assert_eq!(kept(&rig), Some(first.clone()), "{counter}");
+    }
+    // A newer one replaces it; so does any when the copy doesn't read.
+    names::keep(&rig.local.cred, "acct-1", rig.books.counter() + 1, &empty).unwrap();
+    assert_eq!(kept(&rig), Some(empty));
+    private(
+        path,
+        "{\"account\":\"acct-1\",\"counter\":99,\"list\":{\"v\":9}}",
+    );
+    assert_eq!(kept(&rig), None);
+    names::keep(&rig.local.cred, "acct-1", 1, &first).unwrap();
+    assert_eq!(kept(&rig), Some(first));
+
+    // A row under the list's name that isn't one.
+    let host = Host::new();
+    let account = Account::new();
+    let doc = scenario::global_doc(&account, &[("atem.names", "no list"), ("KEY", "sk-1")]);
+    let local = host.local();
+    let station = FileStation::new(doc);
+    let order = [Scope::Global];
+    let reader = local.reader(&station, &host.agent, &at);
+    let refused = [
+        reader.names(&order).unwrap_err(),
+        reader.find(&order, "KEY", &[]).unwrap_err(),
+    ];
+    for failure in refused {
+        assert_eq!((failure.exit, &failure.scope), (6, &Some(Scope::Global)));
+    }
+    assert_eq!(names::kept(&local.cred, "acct-1"), None);
+    // The core's strict reading of the list itself.
+    for json in [
+        r#"{"v":1,"kind":"names","entries":[],"defaults":[],"more":1}"#,
+        r#"{"v":1,"kind":"value","value":"x"}"#,
+    ] {
+        assert_eq!(names::list_of(json).unwrap_err().exit(), 6, "{json}");
+    }
+}
+
+/// A service alone means its default, the closest one: the session's, the
+/// project's on this host, the list's for the project, this host's, the
+/// list's for everywhere; then the service's one credential; else it is
+/// refused with the choices. A default the list no longer has is exit 2,
+/// never another credential.
+#[test]
+fn a_service_alone_means_its_closest_default() {
+    let mut rig = Rig::new();
+    let (global, at) = (Scope::Global, in_session(SESSION));
+    let named = ["S", "PH", "P", "H", "E"];
+    let delete = |name: &str| Change::Delete {
+        scope: Scope::Global,
+        reference: reference(name),
+    };
+    let put = |defaults: &[(&str, &str, Option<&str>)]| {
+        let entries = named.map(|name| entry(name, Some("OpenAI"), "", &[&global]));
+        put_names(entries.into(), defaults)
+    };
+    let mut changes: Vec<Change> = named.map(|n| put_value(&global, n, n)).into();
+    changes.push(put(&[
+        ("OpenAI", "P", Some(PROJECT)),
+        ("OpenAI", "E", None),
+    ]));
+    rig.books.commit(changes);
+    let cred = rig.local.cred.clone();
+    let set = |target: Target, name: Option<&str>| {
+        let (service, reference) = (("openai", &target), name.map(reference));
+        names::set_default(&cred, "acct-1", service, reference.as_ref(), |_| true).unwrap();
+    };
+    let session = || Target::Session(SESSION.into());
+    let here = || Target::Project(PROJECT.into());
+    set(session(), Some("S"));
+    set(here(), Some("PH"));
+    set(Target::Host, Some("H"));
+    let means = |place: &Place| {
+        let list = names::kept(&cred, "acct-1").unwrap();
+        let held = names::defaults(&cred, "acct-1").unwrap();
+        names::service_alone(&list, &held, "OPENAI", place).unwrap()
+    };
+    assert_eq!(rig.get(&at, "openai").unwrap(), "S");
+    assert_eq!(means(&at), (reference("S"), Level::Session));
+    // Another session, and the folder outside any: the project's.
+    for place in [in_session(OTHER_SESSION), in_repo()] {
+        assert_eq!(rig.get(&place, "OpenAI").unwrap(), "PH");
+        assert_eq!(means(&place).1, Level::ProjectHere);
+    }
+    // Out of the project: this host's.
+    assert_eq!(rig.get(&Place::default(), "OpenAI").unwrap(), "H");
+    assert_eq!(means(&Place::default()).1, Level::Host);
+    set(session(), None);
+    set(here(), None);
+    assert_eq!(rig.get(&at, "OpenAI").unwrap(), "P");
+    assert_eq!(means(&at).1, Level::Project);
+    set(Target::Host, None);
+    assert_eq!(rig.get(&Place::default(), "OpenAI").unwrap(), "E");
+    assert_eq!(means(&Place::default()).1, Level::Everywhere);
+
+    // No default at all: refused with the choices, though each is here.
+    rig.books.commit(vec![put(&[])]);
+    assert_eq!(
+        rig.get(&at, "OpenAI"),
+        Err((
+            1,
+            "OpenAI has no default here; name one of S, PH, P, H, E, or set one with `atem cred default`"
+                .into()
+        ))
+    );
+    // Exactly one: that one, with no default. A name of the list isn't a
+    // service, even one a service has.
+    let two = vec![
+        entry("E", Some("OpenAI"), "", &[&global]),
+        entry("S", Some("E"), "", &[&global]),
+    ];
+    rig.books.commit(vec![
+        delete("PH"),
+        delete("P"),
+        delete("H"),
+        put_names(two, &[]),
+    ]);
+    assert_eq!(rig.get(&at, "OpenAI").unwrap(), "E");
+    assert_eq!(means(&at).1, Level::Only);
+    assert_eq!(rig.get(&at, "E").unwrap(), "E");
+    // A default whose credential is gone from the list.
+    set(Target::Host, Some("PH"));
+    assert_eq!(
+        rig.get(&at, "OpenAI"),
+        Err((2, "No such credential: PH".into()))
+    );
+}
+
+/// A connection gives its public fields, never that it has a secret one; it
+/// is looked up as a named value is.
+#[test]
+fn a_connection_gives_its_public_fields_only() {
+    let mut rig = Rig::new();
+    let certificate = "fedcba9876543210fedcba9876543210";
+    rig.books.commit(vec![
+        put_connection(
+            &project(),
+            "Agora:dev",
+            &[("app_id", APP_ID)],
+            &[("certificate", certificate)],
+        ),
+        put_names(vec![entry("Agora:dev", None, "", &[&project()])], &[]),
+    ]);
+    for word in ["Agora:dev", "agora:DEV", "agora"] {
+        let found = rig.find(&in_repo(), word).unwrap();
+        let OpenedContent::Connection(public) = &found.content else {
+            panic!("{found:?}")
+        };
+        let public: Vec<_> = public
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_str()))
+            .collect();
+        assert_eq!(public, [("app_id", APP_ID)]);
+        assert_eq!(found.reference.as_str().to_lowercase(), "agora:dev");
+    }
+}
+
+/// `atem cred default`: set for the session, the project or this host, by
+/// where it runs; shown with the choices; cleared; a session's entry dropped
+/// once a write finds the session gone; all of it gone with the pairing.
+#[test]
+fn defaults_set_shown_and_cleared() {
+    let mut rig = Rig::new();
+    let global = Scope::Global;
+    let names = ["Agora:dev", "Agora:prod"];
+    let mut changes: Vec<Change> = names
+        .map(|name| put_connection(&global, name, &[("app_id", APP_ID)], &[]))
+        .into();
+    changes.push(put_value(&global, "PLAIN", "x"));
+    changes.push(put_value(&global, "OPENAI_API_KEY", "sk-1"));
+    changes.push(put_names(
+        vec![
+            entry("Agora:dev", None, "For tests", &[&global]),
+            entry("Agora:prod", None, "", &[&global]),
+            entry("PLAIN", None, "", &[&global]),
+            entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&global]),
+        ],
+        &[("Agora", "Agora:prod", None)],
+    ));
+    rig.books.commit(changes);
+    let (session, folder, nowhere) = (in_session(SESSION), in_repo(), Place::default());
+    let state = crate::runtime::state_dir(rig.local.cred.profile_dir());
+    let record = |id: &str| crate::runtime::worker::record_path(&state, id);
+    private(&record(SESSION), "{}");
+    let shown = |place: &Place| {
+        let out = rig.default(place, "agora").unwrap();
+        out.lines().last().unwrap().to_string()
+    };
+
+    let out = rig.default(&nowhere, "Agora").unwrap();
+    assert_eq!(
+        out,
+        "NAME        SERVICE  WHERE       HERE  DESCRIPTION\n\
+         Agora:dev   Agora    every host  yes   For tests\n\
+         Agora:prod  Agora    every host  yes\n\
+         Default: Agora:prod (set for every host in Astation)\n"
+    );
+    for (place, whose, says) in [
+        (&nowhere, "this host", "set for this host"),
+        (
+            &folder,
+            "project 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host",
+            "set for this project on this host",
+        ),
+        (&session, "this session", "set for this session"),
+    ] {
+        assert_eq!(
+            rig.default(place, "agora:DEV").unwrap(),
+            format!("Agora now means Agora:dev for {whose}\n")
+        );
+        assert_eq!(shown(place), format!("Default: Agora:dev ({says})"));
+    }
+    assert_eq!(rig.defaults().len(), 3);
+    // `list` shows each but another session's, then the list's.
+    let out = rig.listed(&folder, Some("Agora")).unwrap();
+    let lines: Vec<&str> = out.lines().skip(3).collect();
+    assert_eq!(
+        lines,
+        [
+            "Default for Agora: Agora:dev (this host)",
+            "Default for Agora: Agora:dev (project 3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3 on this host)",
+            "Default for Agora: Agora:prod (every host, set in Astation)",
+        ]
+    );
+    let out = rig.listed(&session, None).unwrap();
+    assert!(out.contains("Default for Agora: Agora:dev (this session)\n"));
+
+    // Replaced, not added to; cleared by the service or by a credential of it.
+    rig.default(&nowhere, "Agora:prod").unwrap();
+    assert_eq!(rig.defaults().len(), 3);
+    assert_eq!(
+        cmd::cleared(&rig.local, &nowhere, "agora").unwrap(),
+        "Agora no longer means Agora:prod for this host\n"
+    );
+    assert_eq!(
+        cmd::cleared(&rig.local, &nowhere, "Agora:dev").unwrap(),
+        "No default for Agora was set for this host\n"
+    );
+    // A named value can be its service's default, and clears by its name.
+    rig.default(&nowhere, "openai_api_key").unwrap();
+    assert_eq!(
+        cmd::cleared(&rig.local, &nowhere, "OPENAI_API_KEY").unwrap(),
+        "OpenAI no longer means OPENAI_API_KEY for this host\n"
+    );
+    for (word, exit, text) in [
+        ("PLAIN", 1, "PLAIN has no service, so it can't be a default"),
+        ("Agora:none", 2, "No such credential: Agora:none"),
+        ("Stripe", 2, "No such credential: Stripe"),
+    ] {
+        let failure = rig.default(&nowhere, word).unwrap_err();
+        assert_eq!(
+            (failure.exit, cmd::message(&failure).as_str()),
+            (exit, text)
+        );
+    }
+
+    // The next write once the session's worker is gone drops its entry.
+    assert_eq!(rig.defaults().len(), 2);
+    std::fs::remove_file(record(SESSION)).unwrap();
+    cmd::cleared(&rig.local, &nowhere, "Agora").unwrap();
+    let left = rig.defaults();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].target(), Target::Project(PROJECT.into()));
+    // Unreadable is said, never taken for none.
+    let path = &rig.local.cred.cred_defaults;
+    let text = std::fs::read_to_string(path).unwrap();
+    private(path, "{");
+    let failure = cmd::cleared(&rig.local, &nowhere, "Agora").unwrap_err();
+    assert_eq!(failure.exit, 1);
+    assert!(failure.detail.contains("cred_defaults.json"), "{failure:?}");
+    private(path, &text);
+
+    // Another account's count for nothing; unpairing removes both files.
+    assert!(
+        names::defaults(&rig.local.cred, "acct-2")
+            .unwrap()
+            .is_empty()
+    );
+    names::forget(&rig.local.cred).unwrap();
+    names::forget(&rig.local.cred).unwrap();
+    assert!(rig.defaults().is_empty());
+    assert!(!rig.local.cred.cred_names.exists() && !path.exists());
+}
+
+/// `atem cred list`: the reference, service, scopes, whether it can be used
+/// from here and the description; all of them, or a name's or a service's;
+/// from the copy kept, which scopes are granted isn't known.
+#[test]
+fn a_listing_says_where_each_can_be_used() {
+    let mut rig = Rig::new();
+    let there = Scope::host("dev-2").unwrap();
+    rig.books.commit(vec![
+        put_value(&repo(), "OPENAI_API_KEY", "sk-1"),
+        put_value(&Scope::Global, "OPENAI_API_KEY", "sk-2"),
+        put_connection(&there, "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_connection(&project(), "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_names(
+            vec![
+                entry("OPENAI_API_KEY", Some("OpenAI"), "The repo's", &[&repo()]),
+                entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&Scope::Global]),
+                entry("Agora:prod", None, "Live", &[&there, &project()]),
+                entry("Slack:bot", None, "", &[]),
+            ],
+            &[],
+        ),
+    ]);
+    let out = rig.listed(&Place::default(), None).unwrap();
+    let agora = format!("host dev-2, project {PROJECT}");
+    assert_eq!(
+        cells(&out),
+        [
+            &["NAME", "SERVICE", "WHERE", "HERE", "DESCRIPTION"][..],
+            &[
+                "OPENAI_API_KEY",
+                "OpenAI",
+                "repo github.com/agora-build/dialf",
+                "no",
+                "The repo's"
+            ],
+            &["OPENAI_API_KEY", "OpenAI", "every host", "yes"],
+            &["Agora:prod", "Agora", &agora, "no", "Live"],
+            &["Slack:bot", "Slack", "no host yet", "no"],
+        ]
+    );
+    let narrowed = |word: &str| -> Vec<String> {
+        let out = rig.listed(&in_repo(), Some(word)).unwrap();
+        let rows = out.lines().skip(1);
+        rows.map(|l| l.split_whitespace().next().unwrap().into())
+            .collect()
+    };
+    assert_eq!(narrowed("openai"), ["OPENAI_API_KEY", "OPENAI_API_KEY"]);
+    assert_eq!(
+        narrowed("openai_api_key"),
+        ["OPENAI_API_KEY", "OPENAI_API_KEY"]
+    );
+    assert_eq!(narrowed("agora:PROD"), ["Agora:prod"]);
+    let failure = rig.listed(&in_repo(), Some("Stripe")).unwrap_err();
+    assert_eq!(cmd::message(&failure), "No such credential: Stripe");
+
+    // Not granted: said when it is known, `yes` from the kept copy.
+    let (place, listing) = (in_repo(), rig.names(&in_repo()));
+    let order = place.order(HOST).unwrap();
+    let here = Here {
+        words: rig.local.words(&place),
+        order: &order,
+        usable: None,
+    };
+    let out = cmd::listed(&listing.list, &[], Some("Agora"), &here).unwrap();
+    assert!(out.contains("  yes   Live"), "{out}");
+}
+
+/// A host `dev-1` of a device list with projects, and the folder `dir` a
+/// command runs in.
+struct Folders {
+    _root: tempfile::TempDir,
+    local: Local,
+    log: TestLog,
+}
+
+impl Folders {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let mut log = TestLog::genesis("acct", &secret("place astation"));
+        log.add_host(HOST, 1, &secret("place host"));
+        log.add_host("dev-2", 1, &secret("place other"));
+        let paths = crate::paths::ProfilePaths::in_dir(&root.path().join("atem"));
+        Self {
+            local: Local {
+                list: log.log.clone(),
+                device: scenario::device(),
+                cred: paths.cred,
+            },
+            log,
+            _root: root,
+        }
+    }
+
+    /// A project at `address` on `host` that holds `repos`, its document
+    /// kept here when `held`.
+    fn project(&mut self, address: &str, host: &str, repos: &[&str], held: bool) {
+        use atem_client::project_repos::ReposDocument;
+        let document = ReposDocument::build(&project_id(address), repos).unwrap();
+        let hash = document.repos_hash();
+        self.log
+            .set_project_repos(address, &[host], false, Some(hash));
+        self.local.list = self.log.log.clone();
+        if held {
+            let dir = self.state().join(crate::runtime::project_documents::DIR);
+            let text = std::str::from_utf8(document.bytes()).unwrap();
+            private(&dir.join(hash.to_hex()), text);
+        }
+    }
+
+    fn state(&self) -> std::path::PathBuf {
+        crate::runtime::state_dir(self.local.cred.profile_dir())
+    }
+
+    /// The place and the scopes, as `<kind>` words, of a command told `told`
+    /// in `cwd`; or its exit and message.
+    fn told(&self, told: &Told, cwd: Option<&Path>) -> Result<(Place, Vec<Scope>), (u8, String)> {
+        place::of_command(None, told, &self.local, &self.state(), cwd)
+            .map(|lookup| (lookup.place, lookup.order))
+            .map_err(|failure| (failure.exit, cmd::message(&failure)))
+    }
+}
+
+fn git_repo(dir: &Path, remote: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    for args in [&["init", "-q"][..], &["remote", "add", "origin", remote]] {
+        let mut git = std::process::Command::new("git");
+        assert!(
+            git.arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+/// A command outside a session looks from the current folder's repo and its
+/// project; `--repo` and `--project` put another in their place, `--global`
+/// looks in `global` only. A repo no live project of this host holds gives
+/// no repo scope.
+#[test]
+fn a_commands_scopes() {
+    const ATEM: &str = "github.com/agora-build/atem";
+    const STATION: &str = "github.com/agora-build/station";
+    let mut at = Folders::new();
+    let folder = tempfile::tempdir().unwrap();
+    git_repo(folder.path(), "git@github.com:Agora-Build/Atem.git");
+    let cwd = Some(folder.path());
+    at.project("atem", HOST, &[ATEM], true);
+    at.project("station", HOST, &[STATION], true);
+    at.project("there", "dev-2", &[STATION], true);
+    let project = |address: &str| Scope::project(&project_id(address)).unwrap();
+    let repo = |key: &str| Scope::repo(key).unwrap();
+    let last = [host(), Scope::Global];
+    let order = |told: Told, cwd| at.told(&told, cwd).unwrap().1;
+    let to_repo = |repo: &str| Told {
+        repo: Some(repo.into()),
+        ..Told::default()
+    };
+    let to_project = |project: &str| Told {
+        project: Some(project.into()),
+        ..Told::default()
+    };
+
+    let atem = [&[repo(ATEM), project("atem")][..], &last].concat();
+    assert_eq!(order(Told::default(), cwd), atem);
+    assert_eq!(order(Told::default(), None), last);
+    let station = [&[repo(STATION), project("station")][..], &last].concat();
+    for remote in [
+        STATION,
+        "https://github.com/Agora-Build/Station.git",
+        "git@github.com:agora-build/station.git",
+    ] {
+        assert_eq!(order(to_repo(remote), cwd), station, "{remote}");
+        assert_eq!(order(to_repo(remote), None), station, "{remote}");
+    }
+    assert_eq!(order(to_repo("github.com/agora-build/unknown"), cwd), last);
+    // The folder's repo stays when only the project is named.
+    let named = [&[repo(ATEM), project("station")][..], &last].concat();
+    assert_eq!(order(to_project("STATION"), cwd), named);
+    let both = Told {
+        repo: Some(STATION.into()),
+        project: Some("atem".into()),
+        global: false,
+    };
+    let named = [&[repo(STATION), project("atem")][..], &last].concat();
+    assert_eq!(order(both, cwd), named);
+    let global = Told {
+        global: true,
+        ..Told::default()
+    };
+    assert_eq!(
+        at.told(&global, cwd).unwrap(),
+        (Place::default(), vec![Scope::Global])
+    );
+    // A project this host isn't in, and one there isn't.
+    for address in ["there", "none"] {
+        assert_eq!(
+            at.told(&to_project(address), cwd),
+            Err((
+                3,
+                format!("No access here: this host is in no project {address}")
+            ))
+        );
+    }
+    let (exit, words) = at.told(&to_repo("not a repo"), cwd).unwrap_err();
+    assert_eq!(
+        (exit, words.contains("isn't a remote")),
+        (1, true),
+        "{words}"
+    );
+}
+
+/// Which project the folder is in can't be told while the repos of a live
+/// project of this host aren't read: refused (exit 1), never a guess. A
+/// project already named, and `--global`, don't need it.
+#[test]
+fn a_place_that_cant_be_told_is_refused() {
+    const ATEM: &str = "github.com/agora-build/atem";
+    let mut at = Folders::new();
+    let folder = tempfile::tempdir().unwrap();
+    git_repo(folder.path(), "https://github.com/agora-build/atem");
+    let cwd = Some(folder.path());
+    at.project("atem", HOST, &[ATEM], true);
+    at.project("unread", HOST, &[ATEM], false);
+    let (exit, words) = at.told(&Told::default(), cwd).unwrap_err();
+    assert_eq!(exit, 1);
+    assert_eq!(
+        words,
+        "the repos of project unread aren't read on this host yet, so the project here can't be told; `atem status` says why"
+    );
+    // Not in a repo: no project either way.
+    assert!(at.told(&Told::default(), None).is_ok());
+    let named = Told {
+        project: Some("atem".into()),
+        ..Told::default()
+    };
+    let (place, _) = at.told(&named, cwd).unwrap();
+    assert_eq!(place.project, Some(project_id("atem")));
+    let global = Told {
+        global: true,
+        ..Told::default()
+    };
+    assert!(at.told(&global, cwd).is_ok());
+    // Another host's project says nothing about this one's.
+    let mut at = Folders::new();
+    at.project("atem", HOST, &[ATEM], true);
+    at.project("there", "dev-2", &[ATEM], false);
+    let (place, _) = at.told(&Told::default(), cwd).unwrap();
+    assert_eq!(place.project, Some(project_id("atem")));
+}
+
+/// Inside a session the scopes are the session's, whatever the folder, and
+/// a flag that names others is refused.
+#[test]
+fn a_session_looks_in_its_own_scopes() {
+    let at = Folders::new();
+    let of = |told: &Told| {
+        let session = Some(in_session(SESSION));
+        place::of_command(session, told, &at.local, &at.state(), None)
+    };
+    let lookup = of(&Told::default()).unwrap();
+    assert_eq!(lookup.place, in_session(SESSION));
+    assert_eq!(lookup.order, [repo(), project(), host(), Scope::Global]);
+    for told in [
+        Told {
+            repo: Some("github.com/agora-build/other".into()),
+            ..Told::default()
+        },
+        Told {
+            project: Some("other".into()),
+            ..Told::default()
+        },
+        Told {
+            global: true,
+            ..Told::default()
+        },
+    ] {
+        let failure = of(&told).unwrap_err();
+        assert_eq!(failure.exit, 1);
+        assert!(
+            failure.detail.contains("outside any session"),
+            "{failure:?}"
+        );
+    }
+}
