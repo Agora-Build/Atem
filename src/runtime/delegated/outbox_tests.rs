@@ -94,7 +94,6 @@ fn status(to: &str, id: &str, expires_at: u64) -> Vec<u8> {
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    prepare(&store).unwrap();
     (dir, store)
 }
 

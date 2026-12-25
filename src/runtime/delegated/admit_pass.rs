@@ -305,9 +305,8 @@ impl HostBridge {
         })
     }
 
-    /// Each pass while hosting runs (and the store
-    /// this identity's, its tables made): the refusals to report,
-    /// then every inbox row decided (the module docs). The senders whose
+    /// Each pass while hosting runs, the store this identity's: the refusals
+    /// to report, then every inbox row decided (the module docs). The senders whose
     /// task starts the inbox holds follow it as it now stands. Debug
     /// builds: held while a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_mail(&mut self, cx: &mut Cx) {

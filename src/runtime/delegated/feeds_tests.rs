@@ -944,33 +944,18 @@ fn one_feed_per_origin_is_kept() {
     assert_eq!(rig.feeds.mem.cursors.len(), 1);
 }
 
-/// Task 32 review m8: the `control_*` tables come with the feeds (their
-/// first load), never with the store.
+/// Ruling T35d, B: a new store is marked "never read" once, when its tables
+/// are made; a load keeps the mark, and an open after a read sets none.
 #[test]
-fn the_control_tables_come_with_the_feeds() {
+fn a_new_store_is_never_read_until_its_first_complete_read() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
-    let tables = |store: &Store| -> u32 {
-        store
-            .db
-            .query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'control%'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-    };
-    assert_eq!(tables(&store), 0);
-    let feeds = FeedStore::load(&store, &list().log).unwrap();
-    assert_eq!(
-        tables(&store),
-        7,
-        "control_resets and control_unread with them"
-    );
-    // Ruling T35d, B: made with the "never read" mark, which a load keeps.
-    assert!(feeds.never_read());
-    assert!(FeedStore::load(&store, &list().log).unwrap().never_read());
-    // A store whose tables came before the mark existed reads as read.
-    store.db.execute_batch("DROP TABLE control_unread").unwrap();
+    for _ in 0..2 {
+        assert!(FeedStore::load(&store, &list().log).unwrap().never_read());
+    }
+    // As the first complete read does.
+    store.db.execute("DELETE FROM control_unread", []).unwrap();
+    drop(store);
+    let store = Store::open(dir.path()).unwrap();
     assert!(!FeedStore::load(&store, &list().log).unwrap().never_read());
 }

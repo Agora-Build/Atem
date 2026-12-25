@@ -25,7 +25,7 @@ use crate::runtime::host_work::{Store, WorkRecord};
 use crate::session_protocol::r9::push::TaskStatusFact;
 use anyhow::Result;
 use atem_client::session::host_work::WorkState;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::OptionalExtension;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -81,21 +81,6 @@ pub fn native_sender(record: &WorkRecord) -> Option<&str> {
 /// task ([`native_sender`]), none for any other.
 pub(crate) fn hint_id_for(record: &WorkRecord) -> Option<String> {
     native_sender(record).map(|_| uuid::Uuid::new_v4().to_string())
-}
-
-/// The `work` table's `hint_id` column, added to a table of an earlier build
-/// (whose rows get none: their tasks are hinted from their next admission,
-/// never). Additive.
-pub(crate) fn track_hint_ids(db: &Connection) -> Result<()> {
-    let present: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work') WHERE name='hint_id')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !present {
-        db.execute_batch("ALTER TABLE work ADD COLUMN hint_id TEXT")?;
-    }
-    Ok(())
 }
 
 impl Store {

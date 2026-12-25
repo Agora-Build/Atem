@@ -274,12 +274,7 @@ impl Rig {
             host_trust_gen: 2,
             ..host()
         };
-        let (store, _aside) = old
-            .replace(self.wall(), |fresh| {
-                fresh.bind(&next)?;
-                FeedStore::prepare(fresh)
-            })
-            .unwrap();
+        let (store, _aside) = old.replace(self.wall(), |fresh| fresh.bind(&next)).unwrap();
         self.store = store;
         self.clock.moved(&self.store);
         self.feeds = self.load_feeds();

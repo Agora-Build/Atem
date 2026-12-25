@@ -479,9 +479,8 @@ pub(super) struct State {
     /// `workspace_browse` answered `busy`), by op and reason, and when
     /// runtime.log last said so (`answer_unsent`).
     answers_unsent: HashMap<String, Instant>,
-    /// Whether this host keeps a control state (ruling T35d, A), read when
-    /// the store opens and again when a device list is pinned on a store
-    /// that kept none (`read_kept`; none: not read yet).
+    /// The control state this host keeps (ruling T35d, A), as the store's
+    /// open found it (`read_kept`); none while there is no store.
     kept: Option<KeptControls>,
     /// The run's control-alert tally the feed stores count into (it
     /// outlives a store loaded again: ruling T33c, N3).
@@ -520,14 +519,12 @@ pub(super) struct State {
     acks_remote: Vec<(Vec<String>, Vec<String>)>,
 }
 
-/// Whether the host keeps a control state, and whose (ruling T35d, A): the
-/// service refusals for the control state (a `hello`'s `busy`, host work's)
-/// apply only where it does, for this host's identity.
+/// Whose control state the host keeps (ruling T35d, A): every store keeps
+/// one, and the service refusals for it (a `hello`'s `busy`, host work's)
+/// apply where there is a store, for this host's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum KeptControls {
-    /// No store, or one without control tables.
-    None,
-    /// A store with control tables, bound to this identity.
+    /// The open store's, bound to this identity.
     Of(HostTarget),
     /// A store that exists and can't be opened or read: fail closed.
     Unreadable,
@@ -913,15 +910,13 @@ impl HostBridge {
                     if self.work.store_retry.take().is_some() {
                         eprintln!("atem runtime: the host-work store opened");
                     }
+                    self.read_kept(&store);
                     self.work.store = Some(store);
                     // Admission's failure counts are a store's (its rows'
                     // numbers; review N2).
                     self.work.admit_failures.clear();
                     self.work.native_admit_failures.clear();
                     self.work.result_failures.clear();
-                    // Load retained control state before admitting services.
-                    self.work.kept = None;
-                    self.read_kept();
                 }
                 Err(error) => {
                     // No revocation can be read here, whether the store was
@@ -986,7 +981,7 @@ impl HostBridge {
     }
 
     /// The host's control state can't be checked for services (ruling
-    /// T32b; T35d): where this host keeps one (`keeps_controls`, A), the
+    /// T32b; T35d): where this host keeps one (`KeptControls`, A), the
     /// feeds aren't loaded, don't read, or were never read in full (B), or
     /// the receipt database faulted (no page applies until a restart, so
     /// the committed standings may be stale: damage loosens nothing)
@@ -994,7 +989,7 @@ impl HostBridge {
     /// revocation, hold and coverage are unknown then. A host that keeps
     /// none refuses nothing for it.
     pub(super) fn controls_unchecked(&self) -> bool {
-        if self.controls_stood_in() || !self.keeps_controls() {
+        if self.controls_stood_in() || self.work.kept.is_none() {
             return false;
         }
         if self.work.error {
@@ -1011,20 +1006,6 @@ impl HostBridge {
         }
     }
 
-    /// Whether this host keeps a control state (ruling T35d, A): a store
-    /// with control tables, or a store that can't be read (fail closed). As
-    /// read when the store opened (`read_kept`), a pin that came later, a
-    /// load and a new identity's store. A store bound to another identity counts at every hosting
-    /// state (ruling T35e, revoke is final): this identity never read its
-    /// feed, so its services wait for this identity's store and its first
-    /// complete read ([`HostBridge::kept_elsewhere`]).
-    pub(super) fn keeps_controls(&self) -> bool {
-        match &self.work.kept {
-            Some(KeptControls::Of(_)) | Some(KeptControls::Unreadable) => true,
-            Some(KeptControls::None) | None => false,
-        }
-    }
-
     /// The control state kept is this identity's own (only that one loads).
     pub(super) fn kept_here(&self) -> bool {
         matches!(&self.work.kept, Some(KeptControls::Of(identity)) if *identity == self.work_host())
@@ -1032,38 +1013,22 @@ impl HostBridge {
 
     /// The control state kept is another identity's (a re-verify or a
     /// re-pair since, its store not replaced yet: hosting does that when on).
+    /// This identity never read its feed, so its services wait for its own
+    /// store and that store's first complete read (ruling T35e: revoke is
+    /// final).
     pub(super) fn kept_elsewhere(&self) -> bool {
         matches!(&self.work.kept, Some(KeptControls::Of(identity)) if *identity != self.work_host())
     }
 
-    /// Whether the open store keeps a control state, and whose, read once
-    /// (ruling T35d, A): nothing while it's read already or there is no
-    /// store. With hosting on and a device list pinned, a store with none
-    /// gets one first, never read (ruling T35d, B): from its open, or from
-    /// the pin when that comes later, always before a service's `hello`
-    /// under the list ([`HostBridge::sync_services`]).
-    pub(super) fn read_kept(&mut self) {
-        let make = self.list_pinned();
-        match self.work.kept {
-            None => {}
-            Some(KeptControls::None) if make => {}
-            Some(_) => return,
-        }
-        let Some(store) = self.work.store.as_ref() else {
-            return;
-        };
-        if make && FeedStore::prepare(store).is_err() {
-            self.work.kept = Some(KeptControls::Unreadable);
-            return;
-        }
-        let kept = match (FeedStore::kept_in(store), store.bound()) {
-            (Ok(true), Ok(Some(identity))) => KeptControls::Of(identity),
+    /// Whose control state the store that just opened keeps: before any
+    /// service's `hello` ([`HostBridge::sync_services`]).
+    pub(super) fn read_kept(&mut self, store: &Store) {
+        self.work.kept = Some(match store.bound() {
+            Ok(Some(identity)) => KeptControls::Of(identity),
             // Not bound yet: bound to this identity at its first use.
-            (Ok(true), Ok(None)) => KeptControls::Of(self.work_host()),
-            (Ok(false), Ok(_)) => KeptControls::None,
-            _ => KeptControls::Unreadable,
-        };
-        self.work.kept = Some(kept);
+            Ok(None) => KeptControls::Of(self.work_host()),
+            Err(_) => KeptControls::Unreadable,
+        });
     }
 
     /// Tests: the test sets the start view's standings in place of the
@@ -1570,7 +1535,6 @@ impl HostBridge {
             // by this pass: another identity's store is replaced by hosting,
             // or by an owner's command that opens the store (ruling T35f,
             // m4), after which this identity's own loads here.
-            self.read_kept();
             if self.kept_here() {
                 self.ensure_feeds();
                 self.host_senders_pass();
@@ -1815,9 +1779,7 @@ impl HostBridge {
         // while the old identity's revokes matter.
         let next = store.replace(host_now().wall_ms, |next| {
             crate::runtime::host_work::replace_step("bind")?;
-            next.bind(identity)?;
-            crate::runtime::host_work::replace_step("prepare")?;
-            FeedStore::prepare(next)
+            next.bind(identity)
         });
         self.work.kept = Some(KeptControls::Of(identity.clone()));
         match next {

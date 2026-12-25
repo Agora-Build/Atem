@@ -59,7 +59,6 @@ use super::mailbox_store::{
     Book, Claimed, Decision, Judge, KEEP_MARGIN_MS, Limits, Sender, Tables, claim, claimed,
     inbox_room, inbox_row, pend, refuse,
 };
-use crate::runtime::host_work::Store;
 use anyhow::Result;
 use atem_client::KeyProvider;
 use atem_client::SignedObject;
@@ -83,14 +82,13 @@ pub mod kind {
     pub const CLOSED: &str = "closed";
 }
 
-/// The native mailbox's tables, made by [`prepare`] (only with
-/// `host.native_mail`): host senders' mailbox's shape
+/// The native mailbox's tables: host senders' mailbox's shape
 /// (`mailbox_store::TABLES`) under the `native_mailbox_` prefix, each
 /// row's sender a `device_id`, the waiting objects counted per claimed
 /// device; no results table. `native_mailbox_kept` is the refusals' kept
 /// bytes, kept by triggers; `freed` counts the inbox rows gone (admission's
 /// removals), which a rewind waits for.
-const TABLES: &str = "
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS native_mailbox_cursor (
         one INTEGER PRIMARY KEY CHECK (one = 1), identity TEXT NOT NULL,
         mailbox_id TEXT NOT NULL, cursor INTEGER NOT NULL, skip_at INTEGER,
@@ -145,45 +143,20 @@ const TABLES: &str = "
         mailbox_id TEXT NOT NULL, position INTEGER NOT NULL, expires_at INTEGER NOT NULL,
         bytes BLOB NOT NULL, no_room INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;";
 
-/// Admission's table beside the native mailbox's (made by [`prepare`],
-/// outside the `native_mailbox_` prefix as host senders' `mail_stops` is
+/// Admission's table beside the native mailbox's (outside the `native_mailbox_` prefix as host senders' `mail_stops` is
 /// outside `mailbox_`): natives' early stops (designs/offline-tasks.md
 /// §3.5), each its sender's device, its own object id, the task it names,
 /// its kind, its object's expiry and the head it was signed at. No
 /// plaintext: applying one reads nothing more (a `cancel` cancels its
 /// task; an `interrupt` finds a task just admitted not running; row 6
 /// review, M2).
-const ADMISSION: &str = "
+pub(crate) const ADMISSION: &str = "
     CREATE TABLE IF NOT EXISTS native_stops (
         device_id TEXT NOT NULL, object_id TEXT NOT NULL, task_id TEXT NOT NULL,
         kind TEXT NOT NULL, expires_at INTEGER NOT NULL, signed_seq INTEGER NOT NULL,
         PRIMARY KEY(device_id, object_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS native_stops_task ON native_stops(device_id, task_id);
     CREATE INDEX IF NOT EXISTS native_stops_expiry ON native_stops(expires_at);";
-
-/// The native mailbox's tables in `store`, and admission's, made if
-/// missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    let tx = store.immediate()?;
-    tx.execute_batch(TABLES)?;
-    tx.execute_batch(ADMISSION)?;
-    tx.commit()?;
-    Ok(())
-}
-
-/// Whether `store` has any of the native mailbox's tables (only a host that
-/// ran `host.native_mail` does).
-#[cfg(test)]
-pub fn made_in(store: &Store) -> bool {
-    store
-        .db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name GLOB 'native_mailbox_*')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false)
-}
 
 /// An inbox row of kind `closed` ([`kind::CLOSED`]), its `plain`: what a
 /// closed record of a refused task needs (§3.4, for admission, §8 row 6):
@@ -669,16 +642,6 @@ pub struct NativeStop {
     /// applies is the taker's (`native_standing` at that head, `D`).
     pub expires_at: u64,
     pub signed_seq: u64,
-}
-
-/// Whether `db` has the native early stops' table (only a host that ran
-/// `host.native_mail` made it).
-pub fn stops_made(db: &Connection) -> Result<bool> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_stops')",
-        [],
-        |r| r.get(0),
-    )?)
 }
 
 /// The early stops native `device_id` kept for `task_id`, taken (all of

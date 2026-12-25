@@ -130,6 +130,7 @@ fn claim() -> Claim {
 /// The book of a fresh database.
 fn fresh() -> (Connection, AckBook) {
     let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(TABLES).unwrap();
     let book = AckBook::load(&db).unwrap();
     (db, book)
 }

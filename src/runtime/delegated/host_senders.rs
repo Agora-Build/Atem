@@ -39,9 +39,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 /// Host-work's applied device-list `seq` ("Crash safety"): one row, naming
-/// the list it counts in. Made by the first pass that writes it.
-const APPLIED_TABLE: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
-    id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL)";
+/// the list it counts in.
+pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS host_senders_applied (
+    id INTEGER PRIMARY KEY CHECK (id = 1), genesis TEXT NOT NULL, seq INTEGER NOT NULL);";
 
 /// Whether host `sender` may send messages and tasks to `this_host` on the
 /// device list `list` (designs/projects.md §6), in the start check's order:
@@ -131,17 +131,9 @@ pub fn host_standing(
 
 /// Host-work's applied device-list `seq` in `db` for the list whose genesis is
 /// `genesis`: the last entry whose effects on tasks are durable; 0 when none
-/// was written (the table not made yet). A row of another list is damage (a
+/// was written. A row of another list is damage (a
 /// store is one identity's, its list's): an error, never a count restarted.
 pub fn applied_seq(db: &Connection, genesis: &Hash32) -> Result<u64> {
-    let made: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_senders_applied')",
-        [],
-        |r| r.get(0),
-    )?;
-    if !made {
-        return Ok(0);
-    }
     let row: Option<(String, u64)> = db
         .query_row(
             "SELECT genesis, seq FROM host_senders_applied WHERE id=1",
@@ -159,7 +151,6 @@ pub fn applied_seq(db: &Connection, genesis: &Hash32) -> Result<u64> {
 /// Writes `seq` as host-work's applied device-list `seq` for the list of
 /// `genesis`, in `tx` (the effects' own transaction).
 pub fn set_applied_seq(tx: &Transaction, genesis: &Hash32, seq: u64) -> Result<()> {
-    tx.execute_batch(APPLIED_TABLE)?;
     tx.execute(
         "INSERT INTO host_senders_applied(id, genesis, seq) VALUES(1, ?1, ?2)
         ON CONFLICT(id) DO UPDATE SET genesis=excluded.genesis, seq=excluded.seq",

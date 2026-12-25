@@ -45,7 +45,7 @@ pub const PER_SENDER: u32 = 64;
 pub const PER_HOST: u32 = 256;
 /// The alerts' tables, made when the store opens (additive: a database of
 /// an earlier build gets them, empty).
-pub(crate) const SCHEMA: &str = "
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS alerts (
         alert_id TEXT PRIMARY KEY, seq INTEGER NOT NULL UNIQUE, task_id TEXT NOT NULL UNIQUE,
         session_id TEXT NOT NULL, sender TEXT NOT NULL, reason TEXT NOT NULL,

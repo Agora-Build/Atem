@@ -234,9 +234,8 @@ fn take_early_stops(
 }
 
 impl HostBridge {
-    /// Each pass while hosting runs, the store this identity's and the native
-    /// mailbox's tables made: every native inbox row decided (the module
-    /// docs). The natives whose starts the inbox holds follow it as it now
+    /// Each pass while hosting runs, the store this identity's: every native
+    /// inbox row decided (the module docs). The natives whose starts the inbox holds follow it as it now
     /// stands. Debug builds: held while a test says (`<pty
     /// faults>/hold_admission`).
     pub(super) fn admit_native(&mut self, cx: &mut Cx) {
@@ -348,15 +347,12 @@ impl HostBridge {
         })
     }
 
-    /// The native inbox's first rows, from this identity's store once its
-    /// tables are made; none before.
+    /// The native inbox's first rows, from this identity's store; none
+    /// without it.
     fn native_inbox(&self) -> anyhow::Result<Option<Vec<NativeRow>>> {
-        let Some((store, identity)) = self.mail_store() else {
+        let Some((store, _)) = self.mail_store() else {
             return Ok(None);
         };
-        if self.work.native_mail.prepared.as_ref() != Some(&identity.host) {
-            return Ok(None);
-        }
         Ok(Some(inbox::inbox(&store.db, ROWS_PER_PASS)?))
     }
 
@@ -925,9 +921,6 @@ impl HostBridge {
             return Ok(true);
         };
         let device = device_id.clone();
-        if !inbox::stops_made(tx)? {
-            return Ok(true);
-        }
         let Some(list) = self.send_list() else {
             let kept: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_stops WHERE device_id=?1 AND task_id=?2)",

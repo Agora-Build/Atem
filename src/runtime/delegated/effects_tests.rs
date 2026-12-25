@@ -1642,7 +1642,7 @@ fn a_reverify_never_admits_a_revoked_service_in_between() {
 #[test]
 fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
     for step in [
-        "build", "bind", "prepare", "close", "link", "journal", "rename", "sync", "reopen",
+        "build", "bind", "close", "link", "journal", "rename", "sync", "reopen",
     ] {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
@@ -1663,10 +1663,6 @@ fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
             let state = root.join("runtime");
             assert!(state.join("host-work.sqlite").exists(), "{step}: a store");
             let store = Store::open(&state).unwrap();
-            assert!(
-                FeedStore::kept_in(&store).unwrap(),
-                "{step}: control tables"
-            );
             let bound = store.bound().unwrap();
             let unread: bool = store
                 .db
@@ -1691,12 +1687,10 @@ fn a_failed_store_swap_never_leaves_the_host_without_its_control_state() {
             }
             // A start: the store opened, its control state kept, and the
             // revoked bot refused either way.
+            rig.bridge.read_kept(&store);
             rig.bridge.work.store = Some(store);
-            rig.bridge.work.kept = None;
             rig.bridge.work.feeds = Feeds::Unloaded;
             rig.bridge.start_view().standings.clear();
-            rig.bridge.read_kept();
-            assert!(rig.bridge.keeps_controls(), "{step}");
             if rig.bridge.kept_here() {
                 rig.bridge.ensure_feeds();
                 assert!(!rig.bridge.controls_unchecked(), "{step}");

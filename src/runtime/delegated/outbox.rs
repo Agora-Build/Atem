@@ -59,11 +59,10 @@ impl Policy {
     }
 }
 
-/// The engine's table and index, made by [`prepare`] (only with
-/// `host.senders`). `state`: `queued` (never stored), `stored` (a repeat
+/// The engine's table and index. `state`: `queued` (never stored), `stored` (a repeat
 /// row the Station stored), `done` (settled, or an until-stored row
 /// stored), `refused` (with its `code`), `expired`.
-const TABLES: &str = "
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS mail_outbox (
         n INTEGER PRIMARY KEY, object_id TEXT NOT NULL, kind TEXT NOT NULL,
         sender_host TEXT NOT NULL, sender_gen INTEGER NOT NULL,
@@ -75,12 +74,6 @@ const TABLES: &str = "
         UNIQUE(target_host, object_id));
     CREATE INDEX IF NOT EXISTS mail_outbox_due ON mail_outbox(next_put_ms)
         WHERE state IN ('queued','stored');";
-
-/// The engine's table in `store`, made if missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    store.db.execute_batch(TABLES)?;
-    Ok(())
-}
 
 /// Puts `bytes` (one sealed object, already made) to `target` under
 /// `policy`, in the caller's transaction `tx`: durable with whatever

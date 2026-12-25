@@ -35,7 +35,6 @@
 //!   refuses it by its own id ([`refused_by_receiver`]), or it expires.
 use super::outbox::{self, Policy};
 use super::send_plan::{Me, Plan, Skipped, signs};
-use crate::runtime::host_work::Store;
 use crate::session_protocol::r9::HostKey;
 use anyhow::{Result, bail};
 use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields};
@@ -46,8 +45,8 @@ use atem_client::session::messages::{Destination, Message, Recipient};
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-/// The rows' table and the triggers that move them (made by [`prepare`]).
-const TABLES: &str = "
+/// The rows' table and the triggers that move them.
+pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS remote_deliveries (
         object_id TEXT NOT NULL, host_id TEXT NOT NULL, host_trust_gen INTEGER NOT NULL,
         message_id TEXT NOT NULL, kind TEXT NOT NULL, recipient_id TEXT NOT NULL,
@@ -93,13 +92,6 @@ const TABLES: &str = "
         UPDATE remote_deliveries SET state=NEW.state, detail=NEW.detail
         WHERE message_id=NEW.message_id AND state='publishing';
     END;";
-
-/// The put engine's tables and the rows', in `store`, made if missing.
-pub fn prepare(store: &Store) -> Result<()> {
-    outbox::prepare(store)?;
-    store.db.execute_batch(TABLES)?;
-    Ok(())
-}
 
 /// A send's part for other hosts, fixed at the send: the host-sender
 /// Message's `select` recipients (one per planned host), and the hosts a

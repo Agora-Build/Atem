@@ -160,7 +160,6 @@ fn nm_open_with(devices: &[&str]) -> delegated_mail_pass::NativeMailGate {
 /// after, its answer clears it.
 #[test]
 fn a_native_mailbox_page_commits_before_its_done_goes() {
-    use crate::runtime::delegated::native_mail_store;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -192,8 +191,6 @@ fn a_native_mailbox_page_commits_before_its_done_goes() {
         assert!(nm_store(&rig).owed.is_empty());
         mb_tick(&mut rig, &mut host, 40_000);
         assert_eq!(mb_out(&mut rig), (vec![], vec![]), "nothing again");
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(native_mail_store::made_in(store));
         assert_eq!(
             nm_status(&rig).as_deref(),
             Some(
@@ -720,7 +717,6 @@ fn the_status_counts_the_native_mailboxs_alerts() {
 /// store starts with no native mailbox state.
 #[test]
 fn a_new_identity_retires_the_native_mailbox_with_the_store() {
-    use crate::runtime::delegated::native_mail_store;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -736,8 +732,6 @@ fn a_new_identity_retires_the_native_mailbox_with_the_store() {
             host_trust_gen: 2,
         };
         assert!(rig.bridge.work_store_ready(&other));
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(!native_mail_store::made_in(store), "a new store's own");
         let retired: Vec<_> = std::fs::read_dir(root.join("runtime"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -781,7 +775,7 @@ fn nm_retired_of(
     owed: &[u64],
 ) -> String {
     use crate::runtime::delegated::mailbox::MailboxKind;
-    use crate::runtime::delegated::{mailbox_store, native_mail_store};
+    use crate::runtime::delegated::mailbox_store;
     let old = crate::runtime::delegated::sync::HostIdentity {
         host: HostTarget {
             account_id: "acct".into(),
@@ -802,14 +796,8 @@ fn nm_retired_of(
     let store = Store::open(dir.path()).unwrap();
     store.bind(&old.host).unwrap();
     let table = match kind {
-        MailboxKind::Native => {
-            native_mail_store::prepare(&store).unwrap();
-            "native_mailbox_dones"
-        }
-        MailboxKind::Host => {
-            mailbox_store::prepare(&store).unwrap();
-            "mailbox_dones"
-        }
+        MailboxKind::Native => "native_mailbox_dones",
+        MailboxKind::Host => "mailbox_dones",
     };
     mailbox_store::mark_reset_in(&store, kind, &old, NM_OLD).unwrap();
     for position in owed {

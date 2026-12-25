@@ -89,13 +89,9 @@ fn not_delivered(list: &Membership, me: &str, d: &Delivering) -> Option<&'static
 }
 
 impl HostBridge {
-    /// The results pass, each scheduling pass while hosting runs (with
-    /// the store's tables made): the drain when due,
-    /// then the deliveries.
+    /// The results pass, each scheduling pass while hosting runs: the drain
+    /// when due, then the deliveries.
     pub(super) fn results_pass(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
-            return;
-        }
         let due = std::mem::take(&mut self.work.results_due)
             || self
                 .work
@@ -273,9 +269,6 @@ impl HostBridge {
     /// started looked at again (the module docs). Wall time, as stage 1's
     /// return grants.
     pub(super) fn remote_deliveries(&mut self, sessions: &BTreeMap<SessionId, BrokerSession>) {
-        if self.work.mail.prepared.as_ref() != Some(&self.work_host()) {
-            return;
-        }
         let Some(store) = self.work.store.as_ref() else {
             return;
         };

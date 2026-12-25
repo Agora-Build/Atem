@@ -110,7 +110,7 @@ pub const RESENT_PER_PRINCIPAL: usize = 4;
 /// lasts (a refusal answers an ack at once); else when the connection ends.
 pub const ONCE_KEPT_MS: u64 = 600_000;
 
-/// The book's table, made with the book. `resend_until_ms`: 0, sent once;
+/// The book's table. `resend_until_ms`: 0, sent once;
 /// `NULL`, once per connection; else every connection and every 10 minutes
 /// until then, on `D`. `sent_gen` and `sent_ms`: the link generation and `D`
 /// of its last send (`NULL`: never sent). `key`: the record's `record_id`.
@@ -118,10 +118,10 @@ pub const ONCE_KEPT_MS: u64 = 600_000;
 /// result the row holds (review m2). `alone`: 1 when it replaced another
 /// body's result under its `record_id` (ruling T36b, N2): it goes in an ack of
 /// its own.
-const TABLE: &str = "CREATE TABLE IF NOT EXISTS control_acks (
+pub(crate) const TABLES: &str = "CREATE TABLE IF NOT EXISTS control_acks (
     origin TEXT NOT NULL, feed_id TEXT NOT NULL, key TEXT NOT NULL, principal TEXT NOT NULL,
     digest TEXT NOT NULL, effects TEXT NOT NULL, resend_until_ms INTEGER, sent_gen INTEGER,
-    sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal, key))";
+    sent_ms INTEGER, alone INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(principal, key));";
 
 /// How often a result is sent again (the module docs). Ordered: what a
 /// result is kept for is the most of what its applications ask.
@@ -482,9 +482,8 @@ pub struct AckBook {
 }
 
 impl AckBook {
-    /// The book in `db`, its table made if missing.
+    /// The book in `db`.
     pub fn load(db: &Connection) -> Result<AckBook> {
-        db.execute_batch(TABLE)?;
         let mut book = AckBook::default();
         let sql = format!("SELECT {COLUMNS} FROM control_acks ORDER BY rowid");
         for read in read_rows(db, &sql, [])? {

@@ -692,7 +692,6 @@ impl HostBridge {
     /// `revoked`, then `busy`, `revocations not yet checked`, then `busy`,
     /// `paused`.
     pub(in crate::runtime::host_bridge) fn sync_services(&mut self, cx: &mut Cx) {
-        self.read_kept();
         let unchecked = self.controls_unchecked();
         if unchecked != self.r9.services_unchecked() {
             let effects = self.r9_call(|r9, parts| r9.set_services_unchecked(unchecked, parts));
@@ -935,7 +934,7 @@ impl HostBridge {
                 store.display()
             ));
         }
-        let station = self.station.as_ref().filter(|_| self.keeps_controls())?;
+        let station = self.station.as_ref().filter(|_| self.work.kept.is_some())?;
         let view = self.start_view();
         let list = view.list.as_ref();
         let deferred = list.is_some_and(|l| l.deferred.is_some());

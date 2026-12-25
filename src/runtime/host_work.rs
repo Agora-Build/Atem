@@ -1774,25 +1774,18 @@ pub struct MessageRecord {
 /// it holds past its task's payload drop, none: not kept, or dropped
 /// since): an index of the kept replies only, in the order they drop, and
 /// their total in `kept_replies`, which a trigger keeps
-/// (`Store::drop_kept_replies` reads one row, never the kept table). Every
-/// open makes the total's row if it is missing.
-fn track_kept_replies(db: &Connection) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(
-        "CREATE INDEX IF NOT EXISTS result_kept ON results(retain_until_ms)
-            WHERE kept_bytes IS NOT NULL;
-        CREATE TABLE IF NOT EXISTS kept_replies (id INTEGER PRIMARY KEY CHECK (id = 1),
-            bytes INTEGER NOT NULL);
-        INSERT OR IGNORE INTO kept_replies(id,bytes) VALUES(1,0);
-        CREATE TRIGGER IF NOT EXISTS kept_replies_bytes AFTER UPDATE OF kept_bytes ON results
-        BEGIN
-            UPDATE kept_replies SET bytes=bytes-coalesce(OLD.kept_bytes,0)
-                +coalesce(NEW.kept_bytes,0) WHERE id=1;
-        END;",
-    )?;
-    tx.commit()?;
-    Ok(())
-}
+/// (`Store::drop_kept_replies` reads one row, never the kept table).
+const KEPT_REPLIES: &str = "
+    CREATE INDEX IF NOT EXISTS result_kept ON results(retain_until_ms)
+        WHERE kept_bytes IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS kept_replies (id INTEGER PRIMARY KEY CHECK (id = 1),
+        bytes INTEGER NOT NULL);
+    INSERT OR IGNORE INTO kept_replies(id,bytes) VALUES(1,0);
+    CREATE TRIGGER IF NOT EXISTS kept_replies_bytes AFTER UPDATE OF kept_bytes ON results
+    BEGIN
+        UPDATE kept_replies SET bytes=bytes-coalesce(OLD.kept_bytes,0)
+            +coalesce(NEW.kept_bytes,0) WHERE id=1;
+    END;";
 
 /// `open_records` holds one row per record of a `TRACKED` table not closed
 /// yet: what the record caps count and what the payload pass reads, so
@@ -1800,30 +1793,20 @@ fn track_kept_replies(db: &Connection) -> Result<()> {
 /// adds every record, and a delete trigger takes out a record deleted (none
 /// is today).
 fn track_open_records(db: &Connection) -> Result<()> {
-    let tracked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='open_records')",
-        [],
-        |r| r.get(0),
-    )?;
-    if tracked {
-        return Ok(());
-    }
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(
-        "CREATE TABLE open_records (kind TEXT NOT NULL, id TEXT NOT NULL,
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS open_records (kind TEXT NOT NULL, id TEXT NOT NULL,
         PRIMARY KEY(kind,id)) WITHOUT ROWID;",
     )?;
     for (table, id) in TRACKED {
-        tx.execute_batch(&format!(
-            "CREATE TRIGGER {table}_opened AFTER INSERT ON {table} BEGIN
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS {table}_opened AFTER INSERT ON {table} BEGIN
                 INSERT OR IGNORE INTO open_records(kind,id) VALUES('{table}',NEW.{id});
             END;
-            CREATE TRIGGER {table}_deleted AFTER DELETE ON {table} BEGIN
+            CREATE TRIGGER IF NOT EXISTS {table}_deleted AFTER DELETE ON {table} BEGIN
                 DELETE FROM open_records WHERE kind='{table}' AND id=OLD.{id};
             END;"
         ))?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1844,38 +1827,123 @@ fn record_text(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
 /// (`WorkRecord::deadline_passed`, design I.4.6) has no row: it is due for
 /// nothing and holds no session, so no pass reads it again.
 fn track_waits(db: &Connection) -> Result<()> {
-    let tracked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_waits')",
-        [],
-        |r| r.get(0),
-    )?;
-    if tracked {
-        return Ok(());
-    }
     let waiting = "('awaiting_result','outcome_unknown')";
     let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
     let new = "NEW.id,NEW.state,coalesce(json_extract(r,'$.task.expires_at'),0),
         json_extract(r,'$.task.target.session_id')";
     let held = "NOT (NEW.state='outcome_unknown' AND json_extract(r,'$.deadline_passed') IS 1)";
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(&format!(
-        "CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL,
+    db.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL,
             due_ms INTEGER NOT NULL, session_id TEXT) WITHOUT ROWID;
-        CREATE INDEX work_waits_due ON work_waits(due_ms);
-        CREATE INDEX work_waits_session ON work_waits(session_id, state);
-        CREATE TRIGGER work_waits_deleted AFTER DELETE ON work BEGIN
+        CREATE INDEX IF NOT EXISTS work_waits_due ON work_waits(due_ms);
+        CREATE INDEX IF NOT EXISTS work_waits_session ON work_waits(session_id, state);
+        CREATE TRIGGER IF NOT EXISTS work_waits_deleted AFTER DELETE ON work BEGIN
             DELETE FROM work_waits WHERE id=OLD.id;
         END;
-        CREATE TRIGGER work_waits_opened AFTER INSERT ON work
+        CREATE TRIGGER IF NOT EXISTS work_waits_opened AFTER INSERT ON work
             WHEN NEW.state IN {waiting} BEGIN
             INSERT OR REPLACE INTO work_waits SELECT {new} FROM {checked} WHERE {held};
         END;
-        CREATE TRIGGER work_waits_changed AFTER UPDATE ON work BEGIN
+        CREATE TRIGGER IF NOT EXISTS work_waits_changed AFTER UPDATE ON work BEGIN
             DELETE FROM work_waits WHERE id=OLD.id;
             INSERT INTO work_waits SELECT {new} FROM {checked}
                 WHERE NEW.state IN {waiting} AND {held};
         END;"
     ))?;
+    Ok(())
+}
+
+/// The store's own tables; each other part keeps its text beside its code
+/// ([`make_tables`]).
+const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL,
+        hint_id TEXT);
+    CREATE INDEX IF NOT EXISTS work_state ON work(state);
+    CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS outbox (
+        message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, state TEXT NOT NULL,
+        detail TEXT NOT NULL, next_try_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state);
+    CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
+    CREATE TABLE IF NOT EXISTS resolutions (
+        message_id TEXT NOT NULL, recipient_id TEXT NOT NULL, task_id TEXT PRIMARY KEY,
+        route_id TEXT NOT NULL, session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
+        record TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS resolution_message ON resolutions(message_id);
+    CREATE INDEX IF NOT EXISTS resolution_session ON resolutions(session_id);
+    CREATE TABLE IF NOT EXISTS publications (
+        message_id TEXT PRIMARY KEY, record TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS origins (message_id TEXT PRIMARY KEY, record TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
+        state TEXT NOT NULL DEFAULT 'open');
+    CREATE INDEX IF NOT EXISTS grant_state ON return_grants(state);
+    CREATE TABLE IF NOT EXISTS grant_dues (task_id TEXT PRIMARY KEY, due_ms INTEGER NOT NULL)
+        WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS grant_due ON grant_dues(due_ms);
+    CREATE TABLE IF NOT EXISTS results (
+        task_id TEXT PRIMARY KEY, result_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
+        detail TEXT NOT NULL, digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
+        submitted_at INTEGER, record TEXT NOT NULL, next_try_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL, work_id TEXT, retain_until_ms INTEGER,
+        kept_bytes INTEGER);
+    CREATE INDEX IF NOT EXISTS result_state ON results(state);
+    CREATE INDEX IF NOT EXISTS result_work ON results(work_id);
+    CREATE INDEX IF NOT EXISTS result_digest ON results(digest);
+    CREATE TABLE IF NOT EXISTS counters (
+        key TEXT NOT NULL, window_start_ms INTEGER NOT NULL, count INTEGER NOT NULL,
+        PRIMARY KEY(key,window_start_ms));
+    CREATE TABLE IF NOT EXISTS attachments (
+        owner TEXT NOT NULL, id TEXT NOT NULL, descriptor TEXT NOT NULL,
+        size INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(owner,id));
+    CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT);
+    CREATE TABLE IF NOT EXISTS clock_aside (at_ms INTEGER NOT NULL, state);
+    CREATE TABLE IF NOT EXISTS attempts (
+        task_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY, n INTEGER NOT NULL,
+        \"end\" TEXT, counted INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+    CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task_id);
+    CREATE UNIQUE INDEX IF NOT EXISTS attempts_live ON attempts(task_id)
+        WHERE \"end\" IS NULL;
+    CREATE TABLE IF NOT EXISTS intents (
+        task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, reason TEXT NOT NULL,
+        revocation TEXT, created_ms INTEGER NOT NULL, done_ms INTEGER,
+        delivered_turn TEXT, delivered_by TEXT);
+    CREATE UNIQUE INDEX IF NOT EXISTS intents_one
+        ON intents(attempt_id, reason, ifnull(revocation, ''));
+    CREATE INDEX IF NOT EXISTS intents_pending ON intents(task_id)
+        WHERE done_ms IS NULL;
+    CREATE TABLE IF NOT EXISTS task_turns (
+        session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
+        user_message_id TEXT NOT NULL, task_id TEXT NOT NULL,
+        PRIMARY KEY(session_id, process_gen, user_message_id)) WITHOUT ROWID;";
+
+/// Everything the store holds, made if missing in one transaction: a commit
+/// waits for the disk, on the thread that also answers clients. A part's text
+/// may name the tables of the parts before it.
+fn make_tables(db: &Connection) -> Result<()> {
+    use crate::runtime::delegated as d;
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(TABLES)?;
+    tx.execute_batch(KEPT_REPLIES)?;
+    track_open_records(&tx)?;
+    track_waits(&tx)?;
+    d::feeds::make_tables(&tx)?;
+    for tables in [
+        d::alerts::TABLES,
+        d::acks::TABLES,
+        d::mailbox_store::TABLES,
+        d::native_mail_store::TABLES,
+        d::native_mail_store::ADMISSION,
+        d::outbox::TABLES,
+        d::remote_send::TABLES,
+        d::admit::TABLES,
+        d::results_back::TABLES,
+        d::host_senders::TABLES,
+        d::retired_dones::TABLES,
+    ] {
+        tx.execute_batch(tables)?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -1933,71 +2001,8 @@ impl Store {
             bail!("host work database is not private");
         }
         let db = Connection::open(&path)?;
-        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
-            CREATE TABLE IF NOT EXISTS identity (id INTEGER PRIMARY KEY CHECK(id=1), host TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS launches (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS work_state ON work(state);
-            CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS outbox (
-                message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, state TEXT NOT NULL,
-                detail TEXT NOT NULL, next_try_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state);
-            CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
-            CREATE TABLE IF NOT EXISTS resolutions (
-                message_id TEXT NOT NULL, recipient_id TEXT NOT NULL, task_id TEXT PRIMARY KEY,
-                route_id TEXT NOT NULL, session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
-                record TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS resolution_message ON resolutions(message_id);
-            CREATE INDEX IF NOT EXISTS resolution_session ON resolutions(session_id);
-            CREATE TABLE IF NOT EXISTS publications (
-                message_id TEXT PRIMARY KEY, record TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS origins (message_id TEXT PRIMARY KEY, record TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
-                state TEXT NOT NULL DEFAULT 'open');
-            CREATE INDEX IF NOT EXISTS grant_state ON return_grants(state);
-            CREATE TABLE IF NOT EXISTS grant_dues (task_id TEXT PRIMARY KEY, due_ms INTEGER NOT NULL)
-                WITHOUT ROWID;
-            CREATE INDEX IF NOT EXISTS grant_due ON grant_dues(due_ms);
-            CREATE TABLE IF NOT EXISTS results (
-                task_id TEXT PRIMARY KEY, result_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
-                detail TEXT NOT NULL, digest TEXT NOT NULL, created_ms INTEGER NOT NULL,
-                submitted_at INTEGER, record TEXT NOT NULL, next_try_ms INTEGER NOT NULL,
-                attempts INTEGER NOT NULL, work_id TEXT, retain_until_ms INTEGER,
-                kept_bytes INTEGER);
-            CREATE INDEX IF NOT EXISTS result_state ON results(state);
-            CREATE INDEX IF NOT EXISTS result_work ON results(work_id);
-            CREATE INDEX IF NOT EXISTS result_digest ON results(digest);
-            CREATE TABLE IF NOT EXISTS counters (
-                key TEXT NOT NULL, window_start_ms INTEGER NOT NULL, count INTEGER NOT NULL,
-                PRIMARY KEY(key,window_start_ms));
-            CREATE TABLE IF NOT EXISTS attachments (
-                owner TEXT NOT NULL, id TEXT NOT NULL, descriptor TEXT NOT NULL,
-                size INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(owner,id));
-            CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT);
-            CREATE TABLE IF NOT EXISTS attempts (
-                task_id TEXT NOT NULL, attempt_id TEXT PRIMARY KEY, n INTEGER NOT NULL,
-                \"end\" TEXT, counted INTEGER NOT NULL, created_ms INTEGER NOT NULL);
-            CREATE INDEX IF NOT EXISTS attempts_task ON attempts(task_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS attempts_live ON attempts(task_id)
-                WHERE \"end\" IS NULL;
-            CREATE TABLE IF NOT EXISTS intents (
-                task_id TEXT NOT NULL, attempt_id TEXT NOT NULL, reason TEXT NOT NULL,
-                revocation TEXT, created_ms INTEGER NOT NULL, done_ms INTEGER,
-                delivered_turn TEXT, delivered_by TEXT);
-            CREATE UNIQUE INDEX IF NOT EXISTS intents_one
-                ON intents(attempt_id, reason, ifnull(revocation, ''));
-            CREATE INDEX IF NOT EXISTS intents_pending ON intents(task_id)
-                WHERE done_ms IS NULL;
-            CREATE TABLE IF NOT EXISTS task_turns (
-                session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
-                user_message_id TEXT NOT NULL, task_id TEXT NOT NULL,
-                PRIMARY KEY(session_id, process_gen, user_message_id)) WITHOUT ROWID;")?;
-        db.execute_batch(crate::runtime::delegated::alerts::SCHEMA)?;
-        track_kept_replies(&db)?;
-        track_open_records(&db)?;
-        track_waits(&db)?;
-        crate::runtime::delegated::task_hints::track_hint_ids(&db)?;
+        db.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;")?;
+        make_tables(&db)?;
         std::fs::File::open(state)?.sync_all()?;
         Ok(Self {
             db,
@@ -2046,12 +2051,9 @@ impl Store {
 
     /// Keeps the clock's stored record aside (`clock_aside`, found at
     /// `at_ms`), as it is, never read again: once, while it is the latest
-    /// copy, and only the latest `CLOCK_ASIDE_KEPT` copies. The table is made
-    /// with the first copy, so a store whose clock never kept one has only
-    /// `clock`.
+    /// copy, and only the latest `CLOCK_ASIDE_KEPT` copies.
     pub fn keep_clock_aside(&self, at_ms: u64) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
-        tx.execute_batch("CREATE TABLE IF NOT EXISTS clock_aside (at_ms INTEGER NOT NULL, state)")?;
         tx.execute(
             "INSERT INTO clock_aside(at_ms,state) SELECT ?1,c.state FROM clock c
             WHERE c.id=1 AND NOT EXISTS(SELECT 1 FROM clock_aside a
