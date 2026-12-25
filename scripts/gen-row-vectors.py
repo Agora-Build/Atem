@@ -4,9 +4,10 @@
 The rows are designs/memory-and-vault-scopes.md's: the four scope fields, a
 memory fact, a skill version, a vault and the directory of repo names, sealed
 with the `e1.` field seal and hashed with the `h1.` keyed hash of
-designs/e2e-encryption.md "What gets encrypted". This script writes them down
-a second time with Python's standard library and the `cryptography` package
-only (as scripts/gen-repos-vectors.py), and no code of this repository.
+designs/e2e-encryption.md "What gets encrypted"; and stored rows sealed again
+under a new account key. This script writes them down a second time with Python's
+standard library and the `cryptography` package only (as
+scripts/gen-repos-vectors.py), and no code of this repository.
 
 Before it writes anything it reproduces known answers other code computed:
 HChaCha20's own vector (draft-irtf-cfrg-xchacha-03 §2.2.1), the host's sealed
@@ -261,6 +262,102 @@ def read_directory(kid, key, record, texts):
     return names, skipped
 
 
+# --------------------------------------------- a row sealed again under KID
+
+
+def kid_of(text):
+    return text.split(".")[1]
+
+
+def names_only(kid, texts):
+    """Whether each of a row's texts and hashes is empty or under `kid`."""
+    return all(text == "" or re.match(rf"[eh]1\.{re.escape(kid)}\.", text) for text in texts)
+
+
+class Resealer:
+    """A stored row under `OLD_KID` (in part, maybe) sealed again under
+    `KID`: the body that replaces it, or why there is none."""
+
+    def __init__(self, name, repo_keys):
+        self.name, self.repo_keys, self.count = name, repo_keys, 0
+
+    def key(self, kid):
+        if kid not in (OLD_KID, KID):
+            raise Refused("unavailable_kid")
+        return K[kid]
+
+    def again(self, record, field, text, new_field=None):
+        """`text` opened under the key it names, and sealed under `KID`."""
+        if text == "":
+            return b"", ""
+        if not text.startswith("e1."):
+            raise Refused("malformed")
+        plain = open_field(kid_of(text), self.key(kid_of(text)), record, field, text)
+        self.count += 1
+        made = sealed(f"reseal/{self.name}/{self.count}", record, new_field or field, plain)
+        return plain, made["text"]
+
+    def scope(self, scope):
+        """The row's scope with its repo hashed under `KID`; None when no
+        repo key has the stored hash."""
+        if names_only(KID, [scope["repo"]]):
+            return scope
+        kid, key = kid_of(scope["repo"]), self.key(kid_of(scope["repo"]))
+        for repo_key in self.repo_keys:
+            if keyed_hash(kid, key, repo_key.encode()) == scope["repo"]:
+                return repo_scope(KID, KEY, repo_key)
+        return None
+
+    def fact(self, row):
+        if names_only(KID, [row["scope"]["repo"], row["content"], row["content_hash"]]):
+            return "unchanged"
+        scope = self.scope(row["scope"])
+        if scope is None:
+            return "unnamed_repo"
+        plain, content = self.again(row["id"], "content", row["content"])
+        content_hash = keyed_hash(KID, KEY, plain) if plain else ""
+        return {"op": "rewrite", "id": row["id"], "repo": scope["repo"], "content": content, "content_hash": content_hash}
+
+    def skill(self, row):
+        texts = [text for file in row["files"].items() for text in file]
+        if names_only(KID, [row["scope"]["repo"], row["content_hash"], *texts]):
+            return "unchanged"
+        scope = self.scope(row["scope"])
+        if scope is None:
+            return "unnamed_repo"
+        record = skill_record(scope, row["skill"], row["version"])
+        files, plain_files = {}, []
+        for sealed_path, file in row["files"].items():
+            path, new_path = self.again(record, "path", sealed_path)
+            plain, files[new_path] = self.again(record, f"file:{sealed_path}", file, f"file:{new_path}")
+            plain_files.append((path.decode(), plain))
+        body = {"op": "rewrite", **scope, "old_repo": row["scope"]["repo"], "name": row["skill"], "version": row["version"]}
+        return {**body, "files_encoding": "e1-text", "files": files, "content_hash": skill_hash(KID, KEY, plain_files)}
+
+    def vault(self, row):
+        older = [entry for entry in row["entries"] if not names_only(KID, [entry["content"]])]
+        if names_only(KID, [row["scope"]["repo"], row["summary"]]) and not older:
+            return "unchanged"
+        scope = self.scope(row["scope"])
+        if scope is None:
+            return "unnamed_repo"
+        summary = self.again(row["id"], "summary", row["summary"])[1]
+        entries = [{**entry, "content": self.again(row["id"], "content", entry["content"])[1]} for entry in older]
+        repo = {"repo": scope["repo"]} if scope["scope"] == "repo" else {}
+        return {"summary": summary, **repo, "entries": entries}
+
+
+def resealed(kind, name, gives, row, repo_keys):
+    """One case: the row, and what sealing it again gives."""
+    try:
+        got = getattr(Resealer(f"{kind}/{name}", repo_keys), kind)(row)
+    except Refused as refused:
+        assert refused.code == gives, (name, refused.code)
+        return {"name": name, "row": row, "gives": "refused", "code": gives}
+    assert gives == (got if isinstance(got, str) else "rewrite"), (name, got)
+    return {"name": name, "row": row, "gives": gives, **({} if isinstance(got, str) else {"body": got})}
+
+
 # --------------------------------------------------------------- the cases
 
 K_LABELS = {"b982533d": "K-gen-2", "7a3c9e10": "K-gen-3"}
@@ -271,6 +368,8 @@ K_PUBLISHED = {
 K = {kid: sha256(enc([b"atem-r9-test-key", label.encode()])) for kid, label in K_LABELS.items()}
 KID, OTHER_KID = "7a3c9e10", "b982533d"
 KEY = K[KID]
+# What the rows sealed again were under. No case holds the key of THIRD_KID.
+OLD_KID, THIRD_KID = OTHER_KID, "0123abcd"
 
 HOST = "Genie-dc1649f-956631ec"
 PROJECT = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3"
@@ -315,6 +414,88 @@ def refused_as(code, name, call, *args):
         assert refused.code == code, (name, refused.code)
         return
     raise AssertionError(f"{name}: not refused")
+
+
+def reseal_cases():
+    """Stored rows, most of them under OLD_KID, sealed again under KID."""
+    old = K[OLD_KID]
+    repo_keys = ["gitlab.example/tools/build", ATEM]
+    a_repo = repo_scope(OLD_KID, old, ATEM)
+    the_repo = repo_scope(KID, KEY, ATEM)
+    unnamed = repo_scope(OLD_KID, old, "github.com/agora-build/astation")
+    a_project, everywhere = scope_of("project", PROJECT), scope_of("global")
+
+    def under_third(text):
+        return text.replace(OLD_KID, THIRD_KID)
+
+    content = "Run the checks before a release \u2192 always."
+
+    def text(name, record, field, plain, kid=OLD_KID):
+        return sealed(f"stored/{name}", record, field, plain, kid)["text"]
+
+    def fact(name, scope, plain=content, kid=OLD_KID):
+        content_hash = keyed_hash(kid, K[kid], plain.encode()) if plain else ""
+        return {"id": FACT, "scope": scope, "content": text(name, FACT, "content", plain, kid), "content_hash": content_hash}
+
+    facts = [
+        ("of_a_repo", "rewrite", fact("fact/1", a_repo)),
+        ("of_a_project", "rewrite", fact("fact/2", a_project)),
+        ("deleted_of_a_repo", "rewrite", fact("fact/3", a_repo, "")),
+        ("deleted_of_a_project", "unchanged", fact("fact/4", a_project, "")),
+        ("under_the_new_key", "unchanged", fact("fact/5", the_repo, kid=KID)),
+        ("of_a_repo_no_key_names", "unnamed_repo", fact("fact/6", unnamed)),
+        ("under_a_third_key", "unavailable_kid", {**fact("fact/7", everywhere), "content": under_third(fact("fact/7", everywhere)["content"])}),
+        ("of_a_repo_under_a_third_key", "unavailable_kid", fact("fact/8", {**a_repo, "repo": under_third(a_repo["repo"])})),
+        ("of_another_id", "auth_failed", {**fact("fact/9", everywhere), "id": OTHER_FACT}),
+        ("not_sealed", "malformed", {**fact("fact/10", everywhere), "content": content}),
+    ]
+
+    def skill(name, scope, plain_files, kid=OLD_KID, version=2):
+        record, files = skill_record(scope, "deploy", version), {}
+        for i, (path, data) in enumerate(plain_files):
+            path = text(f"{name}/{i}/path", record, "path", path, kid)
+            files[path] = text(f"{name}/{i}/file", record, f"file:{path}", data, kid)
+        content_hash = skill_hash(kid, K[kid], plain_files) if plain_files else ""
+        return {"scope": scope, "skill": "deploy", "version": version, "files": files, "content_hash": content_hash}
+
+    plain_files = [("SKILL.md", b"# deploy\n"), ("reference/.gitkeep", b"")]
+    skills = [
+        ("of_a_repo", "rewrite", skill("skill/1", a_repo, plain_files)),
+        ("of_a_host", "rewrite", skill("skill/2", scope_of("host", HOST), plain_files)),
+        ("deleted_of_a_repo", "rewrite", skill("skill/3", a_repo, [])),
+        ("deleted_of_a_project", "unchanged", skill("skill/4", a_project, [])),
+        ("under_the_new_key", "unchanged", skill("skill/5", the_repo, plain_files, KID)),
+        ("of_a_repo_no_key_names", "unnamed_repo", skill("skill/6", unnamed, plain_files)),
+        ("of_another_version", "auth_failed", {**skill("skill/7", everywhere, plain_files), "version": 3}),
+    ]
+
+    def vault(name, scope, summary, contents, vault_id=VAULT, summary_kid=OLD_KID):
+        """`contents`: (entry_no, version, text, kid)."""
+        entries = [
+            {"entry_no": n, "version": v, "content": text(f"{name}/{n}/{v}", vault_id, "content", c, kid)} for n, v, c, kid in contents
+        ]
+        return {"id": vault_id, "scope": scope, "summary": text(f"{name}/summary", vault_id, "summary", summary, summary_kid), "entries": entries}
+
+    history = [(1, 1, "First: update the Station.", OLD_KID), (2, 1, "Then the hosts.", OLD_KID), (1, 2, "First: the Station and the apps.", OLD_KID)]
+    vaults = [
+        ("of_a_repo", "rewrite", vault("vault/1", a_repo, "Release notes", history)),
+        ("of_a_project", "rewrite", vault("vault/2", a_project, "Release notes", history)),
+        # A call before this one was the last that went through, or a host
+        # wrote since: what is under the new key already isn't sent again.
+        ("in_part_under_the_new_key", "rewrite", vault("vault/3", the_repo, "Release notes", [*history[:2], (1, 2, "New.", KID)], summary_kid=KID)),
+        ("with_only_its_summary_left", "rewrite", vault("vault/4", everywhere, "Release notes", [(1, 1, "New.", KID)])),
+        ("without_a_summary", "rewrite", vault("vault/5", everywhere, "", history)),
+        ("the_directory_of_repo_names", "rewrite", vault("vault/6", everywhere, DIRECTORY, [(1, 1, repo_keys[0], OLD_KID), (2, 1, ATEM, KID)], REPOS_VAULT)),
+        ("under_the_new_key", "unchanged", vault("vault/7", the_repo, "Release notes", [(1, 1, "New.", KID)], summary_kid=KID)),
+        ("of_a_repo_no_key_names", "unnamed_repo", vault("vault/8", unnamed, "Release notes", history)),
+        ("of_another_id", "auth_failed", {**vault("vault/9", everywhere, "", history), "id": OTHER_VAULT}),
+    ]
+    cases = {"fact": facts, "skill": skills, "vault": vaults}
+    return {
+        "old_kid": OLD_KID,
+        "repo_keys": repo_keys,
+        **{f"{kind}s": [resealed(kind, name, gives, row, repo_keys) for name, gives, row in rows] for kind, rows in cases.items()},
+    }
 
 
 def make(out):
@@ -465,7 +646,7 @@ def make(out):
         texts_refused.append({"name": name, "row": row_kind, "kid": kid, "id": record, "text": text, "code": code})
 
     return {
-        "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`.",
+        "comment": "Memory, skill and vault rows (designs/memory-and-vault-scopes.md). Made by scripts/gen-row-vectors.py. Every key is a test key, never a real one. Each sealed text is written out with its record, field, plain bytes and nonce. What names no kid is under `inputs.kid`; what is refused with no code given is refused `bad_row`. `reseal` holds stored rows sealed again under `inputs.kid` with `old_kid`'s key at hand too: a `rewrite`'s `body` carries its sealed texts under fixed nonces, so compare what they open to.",
         "inputs": {
             "keys_note": "SHA-256(enc([\"atem-r9-test-key\", label])), as keys/keys-v1.json publishes them",
             "k": {kid: {"label": K_LABELS[kid], "secret": K[kid].hex()} for kid in (KID, OTHER_KID)},
@@ -481,6 +662,7 @@ def make(out):
         "vault": notes,
         "directory": directory,
         "texts_refused": texts_refused,
+        "reseal": reseal_cases(),
     }
 
 

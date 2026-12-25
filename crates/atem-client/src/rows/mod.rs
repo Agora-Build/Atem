@@ -12,6 +12,7 @@
 //! | [`directory`] | the vault [`directory::SUMMARY`]; each entry is one repo key | the hash a `repo` scope names it by |
 //!
 //! [`scope::RowScope`] is the four scope fields every row carries.
+//! [`reseal`] seals a stored row again under a new key.
 //!
 //! `K` stays where the caller keeps it, borrowed for the call, and an opened
 //! text is wiped when dropped. Whether a row's scope is the one its writer
@@ -24,6 +25,7 @@ use crate::field_seal::FieldRefusal;
 
 pub mod directory;
 pub mod fact;
+pub mod reseal;
 pub mod scope;
 pub mod skill;
 pub mod vault;
