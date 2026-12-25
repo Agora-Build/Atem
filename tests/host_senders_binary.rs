@@ -645,7 +645,8 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 /// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
 /// task on B is Cancelled, `messaging off`, the one in its turn once its
 /// turn is interrupted, and so is A's later envelope, never admitted
-/// (`messaging_off`): A hears of each.
+/// (`messaging_off`). The receipts are signed at a head A doesn't have: A
+/// shows each once its own list has the entry.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -673,6 +674,9 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
         pair.b.count("mailbox_refused", "reason='messaging_off'") == 1
     });
     assert_eq!(pair.b.count("work", &format!("id='{third}'")), 0);
+    pair.a
+        .message_status(&first, &[format!("{first}  working")]);
+    pair.a.station().set_log(&pair.log);
     for id in [&first, &second, &third] {
         pair.a
             .message_status(id, &[format!("{id}  cancelled (messaging off)")]);

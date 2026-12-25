@@ -371,7 +371,7 @@ impl Rig {
             "mailbox_cursor",
             "mailbox_dones",
             "mail_outbox",
-            "remote_deliveries",
+            "item_envelopes",
         ] {
             let found: i64 = db
                 .query_row(
@@ -426,7 +426,7 @@ impl Rig {
             "mailbox_cursor": rows("SELECT * FROM mailbox_cursor"),
             "mailbox_dones": rows("SELECT * FROM mailbox_dones"),
             "mail_outbox": rows("SELECT * FROM mail_outbox"),
-            "remote_deliveries": rows("SELECT * FROM remote_deliveries"),
+            "item_envelopes": rows("SELECT * FROM item_envelopes"),
         })
     }
 }

@@ -2802,7 +2802,7 @@ fn mismatched_echoes_and_unsolicited_pages_apply_nothing() {
         rig.status_feeds(&format!("{GATE_CLOSED} ({text})"));
         if n == 1 {
             enqueue(&mut svc, &mut r, &t);
-            wait_stored(&rig, &t["task_id"], "delivered", NOT_READY);
+            wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
             within("the fault alert", || {
                 rig.runtime_log().contains(OTHER_AFTER)
             });

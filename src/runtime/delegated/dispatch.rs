@@ -141,7 +141,7 @@ impl HostBridge {
             let reason = match (checked, placed) {
                 (Err(reason), _) if ends(&reason) => reason,
                 (_, Placed::Several(reason)) => reason,
-                (Err(reason), _) => before_the_host(reason, || Some(Reason::NoAgentRunning)),
+                (Err(reason), _) => before_the_host(reason, Some(Reason::NoAgentRunning)),
                 (Ok(()), _) => Reason::NoAgentRunning,
             };
             return self.give(r, reason);
@@ -171,7 +171,7 @@ impl HostBridge {
             blocker => blocker,
         };
         if let Some(reason) = held {
-            return self.give(r, before_the_host(reason, || blocker));
+            return self.give(r, before_the_host(reason, blocker));
         }
         if blocker != Some(Reason::NoAgentRunning) {
             occupied.insert(sid.clone());
@@ -537,9 +537,9 @@ impl HostBridge {
 /// host still has to read. (Each change of a reason is a receipt, itself such
 /// an object for its reader: two hosts with a waiting task of each other's
 /// would never stop.)
-fn before_the_host(reason: Reason, agent: impl FnOnce() -> Option<Reason>) -> Reason {
+fn before_the_host(reason: Reason, agent: Option<Reason>) -> Reason {
     match reason {
-        Reason::HostNotReady => agent().unwrap_or(reason),
+        Reason::HostNotReady => agent.unwrap_or(reason),
         _ => reason,
     }
 }
