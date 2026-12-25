@@ -4154,11 +4154,9 @@ proof, only the first one.
 §11.5, "The mailbox calls", rule 6). After a verdict its route counts for
 the link's latest proof (`host_route_ok`, in either order relative to
 `auth_required`), the host sends once, on that same socket,
-`{"type":"relay","op":"host_features","v":1,"features":["host.senders"]}`,
-or with `host.native_mail` (designs/offline-tasks.md §2.4, §3.1) listing
-it, both names in one message when both run (`["host.senders",
-"host.native_mail"]`), `host.native_mail` alone with `[delegated]` alone:
-on a relay link and a routed relay link. It is
+`{"type":"relay","op":"host_features","v":1,"features":["host.senders",
+"host.native_mail"]}` (`host.native_mail`: designs/offline-tasks.md §2.4,
+§3.1), on a relay link and a routed relay link. It is
 strict (exactly `type`, `op`, `v` and `features`; at most 8 distinct names
 of 1 to 64 bytes of `[a-z0-9._-]`; at most 1,024 bytes; unknown names
 ignored), unsigned and grants nothing: the verified proof is what
