@@ -167,10 +167,15 @@ pub struct Process(Child);
 
 impl Process {
     fn start(sandbox: &Sandbox, command: &str) -> Self {
+        Self::start_with(sandbox, command, &[])
+    }
+
+    fn start_with(sandbox: &Sandbox, command: &str, envs: &[(&str, &Path)]) -> Self {
         let child = Command::new(super::atem_bin())
             .arg(command)
             .env_clear()
             .envs(sandbox.env())
+            .envs(envs.iter().copied())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -213,7 +218,12 @@ pub fn start_agent(sandbox: &Sandbox) -> Process {
 /// Starts the sandbox's runtime, once its profile is written: `atem cred`
 /// finds it listening and starts none.
 pub fn start_runtime(sandbox: &Sandbox) -> Process {
-    let runtime = Process::start(sandbox, "runtime");
+    start_runtime_with(sandbox, &[])
+}
+
+/// [`start_runtime`] with `envs` in its environment (debug hooks).
+pub fn start_runtime_with(sandbox: &Sandbox, envs: &[(&str, &Path)]) -> Process {
+    let runtime = Process::start_with(sandbox, "runtime", envs);
     let socket = sandbox.config().join("runtime.socket");
     super::within("the runtime to listen", || socket.exists());
     sandbox.track();

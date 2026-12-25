@@ -5026,6 +5026,41 @@ fn a_lost_journal_takes_an_epoch_above_every_recorded_one() {
     );
 }
 
+/// designs/projects.md §4: a runtime just started judges a request it gets
+/// before its first pass by the repos documents it keeps: here a launch that
+/// names its project.
+#[test]
+fn the_kept_repos_documents_are_known_before_the_first_pass() {
+    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+    use crate::session_protocol::membership::{HostPin, MembershipHost};
+    use atem_client::project_repos::ReposDocument;
+    const REPO: &str = "github.com/agora-build/dialf";
+    let dir = short_dir();
+    let sources = crate::profile::Sources::in_dir(&dir.path().join("profile"));
+    let journal = dir.path().join("runtime").join("journal");
+    let document = ReposDocument::build(&project_id("dialf"), &[REPO]).unwrap();
+    let kept = (dir.path().join("runtime"))
+        .join(crate::runtime::project_documents::DIR)
+        .join(document.repos_hash().to_hex());
+    crate::paths::write_test_file(&kept, document.bytes());
+    let mut log = TestLog::genesis(ACCOUNT, &secret("bridge astation"));
+    log.add_host(DEVICE, TRUST_GEN, &secret("bridge host"));
+    log.set_project_repos("dialf", &[DEVICE], false, Some(document.repos_hash()));
+    let pin = HostPin {
+        host_id: DEVICE.into(),
+        host_trust_gen: TRUST_GEN,
+    };
+    let host = secret("bridge host");
+    MembershipHost::pin(&sources.paths.pairing, &journal, &pin, &log.log, &host).unwrap();
+
+    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
+    let launch = |address| {
+        let projects = bridge.local_projects();
+        projects.launch(|| Some(REPO.into()), Some(address))
+    };
+    assert_eq!(launch("dialf"), Ok(Some(project_id("dialf"))));
+}
+
 /// §R9.7b: the relay link answers the relay's `host_challenge` only on a
 /// host with a pinned device list that can serve, at most once per
 /// challenge and one at a time, for
