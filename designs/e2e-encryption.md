@@ -5605,7 +5605,7 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   unknown op as malformed, which the client already turns into "run `atem
   cred lock`, then `atem cred unlock`" (`cred_agent::OLDER_BUILD`), on the
   hosts that read credentials only. The agent says it has the ops in its
-  `status` reply (`"creds"`, as `"frames": 1`), at `2` since `cred_open`
+  `status` reply (`"creds"`, beside `"frames"`), at `2` since `cred_open`
   answers by the row's kind.
 - No change to `device_keys.sealed`: credential keys stay in their grants,
   sealed to the device key. Each op names the grant it uses (the caller
