@@ -177,6 +177,10 @@ impl HostBridge {
         let host = host_now();
         let Some(membership) = self.membership.as_ref().filter(|_| self.custody_list()) else {
             self.locks.begins.clear();
+            // No list, and not one that is there and doesn't open.
+            if self.membership_error.is_none() {
+                self.cred_requests_forgotten();
+            }
             return self.give_cred(cx);
         };
         let list = membership.membership();
@@ -289,6 +293,9 @@ impl HostBridge {
         // The state before the answers: who locked the host reads that it is
         // locked no later than that the statement was applied.
         self.give_cred(cx);
+        if removed.is_some() {
+            self.cred_requests_forgotten();
+        }
         replies.extend(self.cred_requests_pass(of_requests, cx));
         for (attachment, bytes) in replies {
             self.r9.creds_reply(&attachment, &bytes, host.mono_ms);

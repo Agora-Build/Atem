@@ -257,6 +257,119 @@ fn a_request_ends_with_its_day_or_its_session() {
     });
 }
 
+/// A custodian is listed as many requests as one answer takes, the oldest.
+#[test]
+fn the_oldest_requests_are_listed() {
+    use atem_client::session::creds::MAX_REQUESTS;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        lock_rig(&mut rig, root);
+        let now = host_now().wall_ms;
+        for i in 0..=MAX_REQUESTS as u64 {
+            kept::add(db(&rig), &made_at(now - i)).unwrap();
+        }
+        let listed = open(&mut rig);
+        assert_eq!(listed.len(), MAX_REQUESTS);
+        assert!(listed.iter().all(|r| r.created_at < now));
+    });
+}
+
+/// A kept row that doesn't read is dropped, and nothing else stops for it.
+#[test]
+fn a_kept_row_that_doesnt_read_is_dropped() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        lock_rig(&mut rig, root);
+        let id = ask(&mut rig, true, FISH).unwrap();
+        let good = made_at(host_now().wall_ms).to_json().to_string();
+        for (request, hinted) in [
+            ("no JSON", "[]"),
+            (r#"{"request_id":"another build's"}"#, "[]"),
+            (&good, "no list"),
+        ] {
+            let row = "INSERT INTO cred_requests(id, request, hinted) VALUES('odd', ?1, ?2)";
+            db(&rig).execute(row, [request, hinted]).unwrap();
+            pass(&mut rig);
+            assert!(!rig.bridge.work.error && rig.bridge.hosting_enabled());
+            let left: Vec<String> = open(&mut rig).into_iter().map(|r| r.request_id).collect();
+            assert_eq!(left, [id.as_str()]);
+            let rows = "SELECT count(*) FROM cred_requests";
+            let rows: u32 = db(&rig).query_row(rows, [], |r| r.get(0)).unwrap();
+            assert_eq!(rows, 1);
+        }
+    });
+}
+
+/// Requests and denials go with the pairing: when the host's list says it was
+/// removed, and when none is pinned. A list that is there and doesn't open
+/// keeps them. Passes after that write nothing.
+#[test]
+fn requests_and_denials_go_with_the_pairing() {
+    use atem_client::membership::entry::Action;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (mut log, _, _) = lock_rig(&mut rig, root);
+        let sid = rig.sid.clone();
+        let asked = |rig: &mut LocalRig| {
+            kept::add(db(rig), &made_at(host_now().wall_ms)).unwrap();
+            kept::deny(db(rig), sid.as_str(), FISH).unwrap();
+            pass(rig);
+        };
+        let left = |rig: &LocalRig| {
+            let denied = kept::denied(db(rig), sid.as_str()).unwrap();
+            (kept::open(db(rig)).unwrap().len(), denied.len())
+        };
+        asked(&mut rig);
+        assert_eq!(left(&rig), (1, 1));
+        let host_id = "host".to_string();
+        log.append(MAC, Action::RemoveHost { host_id });
+        let removal = log.entries.last().unwrap().object().clone();
+        rig.app.removal = vec![vec![removal]];
+        pass(&mut rig);
+        assert_eq!(left(&rig), (0, 0), "removed");
+
+        let list = rig.bridge.membership.take();
+        rig.bridge.membership_error = Some("it doesn't open".into());
+        asked(&mut rig);
+        assert_eq!(left(&rig), (1, 1));
+        rig.bridge.membership_error = None;
+        pass(&mut rig);
+        assert_eq!(left(&rig), (0, 0), "no list");
+
+        // Another connection's `data_version` moves with any write.
+        let path = db(&rig).path().unwrap().to_string();
+        let other = rusqlite::Connection::open(path).unwrap();
+        let version = || -> i64 {
+            let version = "PRAGMA data_version";
+            other.query_row(version, [], |r| r.get(0)).unwrap()
+        };
+        let before = version();
+        kept::forget_all(db(&rig)).unwrap();
+        assert_eq!(version(), before, "nothing to forget");
+        kept::deny(db(&rig), sid.as_str(), FISH).unwrap();
+        assert_ne!(version(), before);
+        drop(list);
+    });
+}
+
+/// While what the owner denied can't be read, with the store failed or not
+/// open, no lookup is told where it is from.
+#[test]
+fn a_lookup_waits_for_the_denials() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        lock_rig(&mut rig, root);
+        let sid = rig.sid.clone();
+        rig.joins(&sid).await;
+        assert_eq!(rig.bridge.caller_in(sid.as_str()).untold, None);
+        db(&rig).execute("DROP TABLE cred_denials", []).unwrap();
+        let unreadable = rig.bridge.caller_in(sid.as_str());
+        assert!(unreadable.untold.is_some());
+        rig.bridge.work.store = None;
+        assert_eq!(rig.bridge.caller_in(sid.as_str()), unreadable);
+    });
+}
+
 /// While the store can't take an answer the custodian is told `busy` and
 /// nothing is recorded: the same answer sent again is the first.
 #[test]
@@ -347,15 +460,9 @@ fn a_request_is_hinted_once_and_resolved_at_its_end() {
         let ends: Vec<_> = hints.iter().map(reason).collect();
         assert_eq!(ends, [Some(CredRequestReason::Denied)]);
 
-        // The session ended while the runtime was away: its hint is
-        // resolved all the same.
         let id = ask(&mut rig, true, "OTHER").unwrap();
         pass(&mut rig);
-        let hints = cred_hints(&mut sent, &log);
-        let ack = atem_client::push::push_ack(&[hints[0].identity()]).to_string();
-        rig.bridge.r9.relay_message(&ack);
-        pass(&mut rig);
-        rig.bridge.r9.reset_push();
+        assert_eq!(cred_hints(&mut sent, &log).len(), 1);
         let sid = rig.sid.clone();
         let session = rig.sessions.remove(&sid).unwrap();
         pass(&mut rig);

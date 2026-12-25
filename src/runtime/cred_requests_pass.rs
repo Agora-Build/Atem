@@ -2,11 +2,12 @@
 //! (designs/credentials.md "Requests"; session-v1 R9.9 `cred_requested`,
 //! R9.17). `atem cred request` records one in the runtime's store
 //! (`cred_requests`), where it stays until a custodian answered it, its 24
-//! hours passed or its session ended. Each pass, on a host with a pinned
-//! list, once the sessions are adopted:
+//! hours passed or its session ended. Requests and denials go with the
+//! pairing: once its list says the host was removed, and once none is pinned.
+//! Each pass, on a host with a pinned list, once the sessions are adopted:
 //!
-//! - what ended is resolved (`ended`) and goes, and so does a denial whose
-//!   session ended;
+//! - what ended goes, its hint resolved (`ended`) when this runtime sent it,
+//!   and so does a denial whose session ended;
 //! - a request whose hints aren't tracked yet is handed to the r9 host, the
 //!   oldest first, while the link can carry them; who had its hint is kept
 //!   with it, so nobody gets a second one after a restart;
@@ -26,12 +27,9 @@ use atem_client::credentials::CredRequest;
 use atem_client::credentials::request::REQUEST_LIFETIME_MS;
 use atem_client::push::CredRequestReason;
 use atem_client::session::creds::{
-    CredAnswer, CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsRequest,
+    CredAnswer, CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsRequest, MAX_REQUESTS,
 };
 use atem_client::session::r9::{SessionError, code};
-
-/// The most requests `cred_requests` lists.
-const MAX_LISTED: usize = 64;
 
 /// Atem's line for the asking session.
 pub(super) fn line(reference: &str, answer: CredAnswer) -> String {
@@ -102,15 +100,17 @@ impl HostBridge {
     }
 
     /// What a command in session `sid` is told of it: where its credentials
-    /// are looked up from, and what the owner denied it.
+    /// are looked up from, and what the owner denied it. While that can't be
+    /// read, or the store isn't open, where isn't told either: nothing is
+    /// looked up then.
     pub fn caller_in(&self, sid: &str) -> Caller {
         let store = self.work.store.as_ref();
-        match store.map_or(Ok(Vec::new()), |store| kept::denied(&store.db, sid)) {
-            Ok(denied) => Caller {
+        match store.map(|store| kept::denied(&store.db, sid)) {
+            Some(Ok(denied)) => Caller {
                 denied,
                 ..Caller::in_session(sid, self.credential_place(sid))
             },
-            Err(_) => {
+            _ => {
                 let why = "what the owner denied it can't be read".to_string();
                 Caller::in_session(sid, Err(why))
             }
@@ -155,6 +155,15 @@ impl HostBridge {
         self.work.store.as_ref().filter(|_| of_this_pairing)
     }
 
+    /// The host is in no pairing: its requests and denials go.
+    pub(super) fn cred_requests_forgotten(&mut self) {
+        let store = self.work.store.as_ref().filter(|_| !self.work.error);
+        if let Some(Err(error)) = store.map(|store| kept::forget_all(&store.db)) {
+            eprintln!("atem runtime: cred requests: {error:#}");
+            self.work_fail();
+        }
+    }
+
     /// The open requests' ends and hints.
     fn cred_requests_kept(&mut self, cx: &Cx) -> anyhow::Result<()> {
         let tracked: BTreeMap<String, Vec<String>> = self
@@ -183,8 +192,7 @@ impl HostBridge {
                     kept::set_hinted(&store.db, id, delivered)?;
                 }
                 Some(_) => {}
-                // One that ended is opened once more for its resolved hint.
-                None if room > 0 && (!over || !hinted.is_empty()) => {
+                None if room > 0 && !over => {
                     room -= 1;
                     opens.push((request, hinted));
                 }
@@ -230,7 +238,7 @@ impl HostBridge {
         };
         match call {
             CredsRequest::Requests { id } => {
-                let open = kept::open(&store.db)?.into_iter().take(MAX_LISTED);
+                let open = kept::open(&store.db)?.into_iter().take(MAX_REQUESTS);
                 let requests = open.map(|open| open.request).collect();
                 CredRequestsResult::new(&id, requests).map(|result| Some(result.to_json()))
             }

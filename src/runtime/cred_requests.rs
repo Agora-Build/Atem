@@ -2,7 +2,7 @@
 //! "Requests") as the runtime's store keeps them: one while it is open, with
 //! who had its hint, and what the owner denied a session while it runs.
 //! `cred_requests_pass.rs` says when each comes and goes.
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use atem_client::credentials::CredRequest;
 use rusqlite::{Connection, params};
 
@@ -22,20 +22,32 @@ pub struct Open {
     pub hinted: Vec<String>,
 }
 
-/// The open requests, oldest first.
+/// The open requests, oldest first. A row that doesn't read is dropped: a
+/// request lost is asked for again.
 pub fn open(db: &Connection) -> Result<Vec<Open>> {
-    let mut q = db.prepare_cached("SELECT request, hinted FROM cred_requests")?;
-    let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut q = db.prepare_cached("SELECT id, request, hinted FROM cred_requests")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, String)> = rows.collect::<Result<_, _>>()?;
     let mut open = Vec::new();
-    for row in rows {
-        let (request, hinted) = row?;
-        let request = CredRequest::from_json(&serde_json::from_str(&request)?)
-            .map_err(|refusal| anyhow!("a kept access request: {refusal}"))?;
-        let hinted = serde_json::from_str(&hinted)?;
-        open.push(Open { request, hinted });
+    for (id, request, hinted) in rows {
+        match read(&request, &hinted) {
+            Some(request) => open.push(request),
+            None => {
+                eprintln!("atem runtime: cred request {id}: its kept row doesn't read; dropped");
+                remove(db, &id)?;
+            }
+        }
     }
     open.sort_by_key(|open| open.request.created_at);
     Ok(open)
+}
+
+fn read(request: &str, hinted: &str) -> Option<Open> {
+    let request = serde_json::from_str(request).ok()?;
+    Some(Open {
+        request: CredRequest::from_json(&request).ok()?,
+        hinted: serde_json::from_str(hinted).ok()?,
+    })
 }
 
 pub fn add(db: &Connection, request: &CredRequest) -> Result<()> {
@@ -82,5 +94,12 @@ pub fn forget_denied(db: &Connection, runs: impl Fn(&str) -> bool) -> Result<()>
     for sid in sessions.iter().filter(|sid| !runs(sid)) {
         db.execute("DELETE FROM cred_denials WHERE session_id=?1", [sid])?;
     }
+    Ok(())
+}
+
+/// Forgets every request and denial. With a `WHERE`, SQLite writes nothing
+/// when there are none, so each pass of a host in no pairing can say it.
+pub fn forget_all(db: &Connection) -> Result<()> {
+    db.execute_batch("DELETE FROM cred_requests WHERE true; DELETE FROM cred_denials WHERE true;")?;
     Ok(())
 }
