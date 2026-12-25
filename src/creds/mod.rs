@@ -7,9 +7,8 @@
 //!   (`atem_client::credentials`) with the Station fetches between, the
 //!   floor kept in `cred/cred_floors.json` ([`floors`], under `state.lock`),
 //!   the keys only in the cred agent (`memory::cred_keys`): the list of
-//!   names, a credential by its name, and `resolve_anthropic` and
-//!   `resolve_openai` (with their manifest-only previews) for the
-//!   `credentials` launch mode;
+//!   names, a credential by its name, and the key of the `credentials`
+//!   launch mode;
 //! - [`names`]: the copy of the list of names and the defaults this host
 //!   keeps;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST

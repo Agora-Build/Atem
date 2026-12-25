@@ -36,9 +36,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Lookup, Place, Told, UNTOLD, Words};
-use super::read::{
-    Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, scope_words,
-};
+use super::read::{Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved};
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
@@ -322,19 +320,14 @@ async fn off_runtime<T: Send + 'static>(
 /// What a command says on stderr for `failure` (designs/credentials.md
 /// "Lookup", the table of exits).
 pub fn message(failure: &Failure) -> String {
-    let at = failure
-        .scope
-        .as_ref()
-        .map(|s| format!("{}: ", scope_words(s)))
-        .unwrap_or_default();
     let detail = &failure.detail;
     match failure.exit {
         2 => format!("No such credential: {detail}"),
-        3 => format!("No access here: {at}{detail}"),
+        3 => format!("No access here: {detail}"),
         4 => format!("Locked: {detail}"),
         5 => format!("Not paired: {detail}"),
-        6 => format!("integrity failure ({}): {at}{detail}", failure.code),
-        _ => format!("{at}{detail}"),
+        6 => format!("integrity failure ({}): {detail}", failure.code),
+        _ => detail.clone(),
     }
 }
 

@@ -131,9 +131,12 @@ impl Failure {
         Self::new(3, RefusalClass::NoGrant.code(), detail)
     }
 
-    /// The scope the read stopped at.
-    pub fn at(mut self, scope: &Scope) -> Self {
-        self.scope.get_or_insert_with(|| scope.clone());
+    /// The scope the read stopped at, which the reason then starts with.
+    pub fn at(mut self, scope: &Scope, words: &Words<'_>) -> Self {
+        if self.scope.is_none() {
+            self.detail = format!("{}: {}", words.scope(scope), self.detail);
+            self.scope = Some(scope.clone());
+        }
         self
     }
 
@@ -201,8 +204,7 @@ pub struct Listing {
     pub usable: Vec<Scope>,
 }
 
-/// Which credential the `credentials` launch mode's scope holds
-/// (`resolve_anthropic`, `resolve_openai`).
+/// Which credential the `credentials` launch mode's scope holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
     /// `ANTHROPIC_API_KEY`, sent upstream as `x-api-key`.
@@ -331,17 +333,6 @@ impl std::fmt::Debug for Resolved {
     }
 }
 
-/// What a launch sheet's preview learns from the directory, the grants and
-/// the manifests only (no value read, so no fetch logged): the scope the
-/// resolution would use, its key's kind and whether it names a base URL.
-/// It promises nothing about the launch (a write may land between).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Previewed {
-    pub scope: Scope,
-    pub kind: KeyKind,
-    pub base_url: bool,
-}
-
 /// The launch mode's refusal: its code, the detail (`base_url_only`,
 /// `both_kinds`, `key_invalid`, `base_url_invalid`, `no_index_grant`,
 /// `none`), the scope, and words naming the scope and name.
@@ -371,20 +362,9 @@ impl From<Failure> for LaunchRefusal {
         Self {
             code: failure.launch_code(),
             detail,
-            text: match &failure.scope {
-                Some(scope) => format!("{}: {}", scope_words(scope), failure.detail),
-                None => failure.detail.clone(),
-            },
             scope: failure.scope,
+            text: failure.detail,
         }
-    }
-}
-
-/// How a scope is named in a message.
-pub fn scope_words(scope: &Scope) -> String {
-    match scope.id() {
-        None => "the global scope".into(),
-        Some(id) => format!("the {} scope ({id})", scope.kind()),
     }
 }
 
@@ -509,10 +489,10 @@ impl From<Failure> for Stop {
 }
 
 impl Stop {
-    fn at(self, scope: &Scope) -> Self {
+    fn at(self, scope: &Scope, words: &Words<'_>) -> Self {
         match self {
-            Stop::Fail(f) => Stop::Fail(f.at(scope)),
-            Stop::Stale(f) => Stop::Stale(f.at(scope)),
+            Stop::Fail(f) => Stop::Fail(f.at(scope, words)),
+            Stop::Stale(f) => Stop::Stale(f.at(scope, words)),
         }
     }
 }
@@ -552,6 +532,14 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    fn words(&self) -> Words<'_> {
+        Words {
+            list: self.list,
+            host_id: &self.device.device_id,
+            place: self.place,
+        }
+    }
+
     /// One step on the account's floor, under `state.lock` (written before
     /// it returns when it rose).
     fn floor<T>(&self, step: impl FnOnce(Floor) -> (Floor, T)) -> Result<T, Failure> {
@@ -700,7 +688,7 @@ impl Reader<'_> {
                 Err(Stop::Stale(failure)) => {
                     let scope = failure.scope.clone();
                     let again = |f: Failure| match &scope {
-                        Some(s) => f.at(s),
+                        Some(s) => f.at(s, &self.words()),
                         None => f,
                     };
                     if self.refetch(&mut opened, &mut manifests).map_err(again)? {
@@ -881,7 +869,7 @@ impl Reader<'_> {
     /// `names[0]` its name's hmac there; empty when there is no such row.
     /// This host's copy of it is kept (`names::keep`).
     fn names_list(&self, walk: &mut Walk<'_>) -> Result<NamesList, Stop> {
-        let at = |stop: Stop| stop.at(&Scope::Global);
+        let at = |stop: Stop| stop.at(&Scope::Global, &self.words());
         let Some((scope_hmac, names)) = walk.hmacs.last() else {
             return Ok(NamesList::empty());
         };
@@ -942,11 +930,7 @@ impl Reader<'_> {
         word: &str,
         defaults: &[HostDefault],
     ) -> Result<Found, Failure> {
-        let words = Words {
-            list: self.list,
-            host_id: &self.device.device_id,
-            place: self.place,
-        };
+        let words = self.words();
         self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
@@ -991,7 +975,7 @@ impl Reader<'_> {
         reference: &Reference,
     ) -> Result<Option<Found>, Stop> {
         for (scope, (scope_hmac, names)) in order.iter().zip(hmacs) {
-            let at = |stop: Stop| stop.at(scope);
+            let at = |stop: Stop| stop.at(scope, &self.words());
             let Reached::Pinned(manifest, grant) =
                 self.scope_manifest(walk, scope_hmac).map_err(at)?
             else {
@@ -1036,91 +1020,30 @@ impl Reader<'_> {
         .ok_or_else(no_directory)
     }
 
-    /// The `credentials` launch mode's resolution ("The `credentials` launch
-    /// mode"): the scopes in `order`, stopping at the first that holds
-    /// `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or `ANTHROPIC_BASE_URL`;
-    /// the credential, its kind and the base URL all from that one scope.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve_anthropic(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        self.resolve_key(KeyFamily::Anthropic, order)
-    }
-
-    /// Codex's `credentials` launch: [`Reader::resolve_anthropic`]'s rule
-    /// with `OPENAI_API_KEY` (one kind, sent as a bearer token) and
-    /// `OPENAI_BASE_URL`; an Anthropic key in a scope counts for nothing.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn resolve_openai(&self, order: &[Scope]) -> Result<Resolved, LaunchRefusal> {
-        self.resolve_key(KeyFamily::OpenAi, order)
-    }
-
-    /// `family`'s resolution (`resolve_anthropic`, `resolve_openai`).
+    /// [`Reader::refresh_key`] with no row kept.
+    #[cfg(test)]
     pub fn resolve_key(
         &self,
         family: KeyFamily,
         order: &[Scope],
     ) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(family, order, true, None)? {
-            Resolution::Resolved(r) => Ok(r),
-            Resolution::Previewed(_) => unreachable!("values were read"),
-        }
+        self.refresh_key(family, order, &mut KeptRows::default())
     }
 
-    /// The launch sheet's preview of [`Reader::resolve_anthropic`]: the
-    /// same walk on the directory, the grants and the manifests only (no
-    /// value read, no fetch logged), so it can't check a value's form.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn preview_anthropic(&self, order: &[Scope]) -> Result<Previewed, LaunchRefusal> {
-        self.preview_key(KeyFamily::Anthropic, order)
-    }
-
-    /// `family`'s preview ([`Reader::preview_anthropic`]).
-    pub fn preview_key(
-        &self,
-        family: KeyFamily,
-        order: &[Scope],
-    ) -> Result<Previewed, LaunchRefusal> {
-        match self.resolve(family, order, false, None)? {
-            Resolution::Previewed(p) => Ok(p),
-            Resolution::Resolved(_) => unreachable!("no value was read"),
-        }
-    }
-
-    /// A `credentials` session's refresh ("While the session runs"): the
-    /// whole of [`Reader::resolve_anthropic`] (the directory against the
-    /// floor, this read's grants, the manifest, an unlocked cred agent),
-    /// but a row is fetched again only when its manifest entry changed
-    /// since `kept` kept it; otherwise the kept row is checked again (its
-    /// signer at the committed head included) and opened again. `kept`
+    /// The `credentials` launch mode's resolution, for a launch and its
+    /// session's refreshes ("The `credentials` launch mode"): the scopes in
+    /// `order`, stopping at the first that holds one of `family`'s keys or
+    /// its base URL; the credential, its kind and the base URL all from that
+    /// one scope. A row is fetched again only when its manifest entry
+    /// changed since `kept` kept it; otherwise the kept row is checked again
+    /// (its signer at the committed head included) and opened again. `kept`
     /// then holds only this resolution's rows.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn refresh_anthropic(
-        &self,
-        order: &[Scope],
-        kept: &mut KeptRows,
-    ) -> Result<Resolved, LaunchRefusal> {
-        self.refresh_key(KeyFamily::Anthropic, order, kept)
-    }
-
-    /// `family`'s refresh ([`Reader::refresh_anthropic`]).
     pub fn refresh_key(
         &self,
         family: KeyFamily,
         order: &[Scope],
         kept: &mut KeptRows,
     ) -> Result<Resolved, LaunchRefusal> {
-        match self.resolve(family, order, true, Some(kept))? {
-            Resolution::Resolved(r) => Ok(r),
-            Resolution::Previewed(_) => unreachable!("values were read"),
-        }
-    }
-
-    fn resolve(
-        &self,
-        family: KeyFamily,
-        order: &[Scope],
-        values: bool,
-        mut kept: Option<&mut KeptRows>,
-    ) -> Result<Resolution, LaunchRefusal> {
         let names = family.names();
         let kinds = family.kinds();
         let base_url = family.base_url();
@@ -1131,123 +1054,100 @@ impl Reader<'_> {
             // The rows this resolution read, which `kept` keeps.
             let mut used = Vec::new();
             for (scope, (scope_hmac, hmacs)) in order.iter().zip(walk.hmacs) {
-                let at = |stop: Stop| stop.at(scope);
+                let at = |stop: Stop| stop.at(scope, &self.words());
                 let Reached::Pinned(manifest, grant) =
                     reader.scope_manifest(&mut walk, scope_hmac).map_err(at)?
                 else {
                     continue;
                 };
-                let mut read = |i: usize| {
-                    used.push((scope_hmac.0, hmacs[i].0));
-                    reader
-                        .value(
+                // The keys and the base URL it holds; a row kept to other
+                // sessions is as if it weren't there.
+                let mut keys = Vec::new();
+                let mut base = None;
+                for (i, (name, name_hmac)) in names.iter().zip(hmacs).enumerate() {
+                    if manifest.entry(name_hmac).is_none() {
+                        continue;
+                    }
+                    used.push((scope_hmac.0, name_hmac.0));
+                    let row = reader
+                        .row(
                             &manifest,
                             &grant,
-                            &hmacs[i],
-                            (scope, names[i]),
-                            kept.as_deref_mut(),
+                            name_hmac,
+                            (scope, name),
+                            Some(&mut *kept),
                         )
-                        .map_err(at)
-                };
-                // What the scope holds, by its place in `names` (the kinds,
-                // then the base URL), with the value once read. A row in a
-                // host's scope may be kept to other sessions, as if it
-                // weren't there: only reading it says so.
-                let mut held = BTreeMap::new();
-                for i in (0..names.len()).filter(|i| manifest.entry(&hmacs[*i]).is_some()) {
-                    if values && matches!(scope, Scope::Host(_)) {
-                        if let Some(value) = read(i)? {
-                            held.insert(i, Some(value));
-                        }
-                    } else {
-                        held.insert(i, None);
+                        .map_err(at)?;
+                    match row {
+                        None => {}
+                        Some((_, OpenedContent::Value(value))) => match kinds.get(i) {
+                            Some(kind) => keys.push((*kind, value)),
+                            None => base = Some(value),
+                        },
+                        Some(_) => return Err(at(Stop::Fail(another_kind()))),
                     }
                 }
-                if held.is_empty() {
-                    continue;
-                }
-                let url = held.contains_key(&kinds.len());
-                let keys: Vec<usize> = held.keys().copied().filter(|i| *i < kinds.len()).collect();
-                let mut value = |i: usize| match held.remove(&i).flatten() {
-                    Some(value) => Ok(value),
-                    None => read(i)?.ok_or_else(|| at(Stop::Fail(another_kind()))),
-                };
-                let words = scope_words(scope);
-                let at_kind = match keys.as_slice() {
-                    [one] => *one,
+                let words = self.words().scope(scope);
+                let refused =
+                    |detail, text| Ok(Err(LaunchRefusal::no_key(scope, detail, text)));
+                let (kind, credential) = match keys.as_slice() {
+                    [] if base.is_none() => continue,
                     [] => {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                        return refused(
                             "base_url_only",
                             format!(
-                                "{words} holds {base_url} and no key; its base URL never goes with another scope's key"
+                                "{words}: {base_url} is set and no key; a base URL never goes with another scope's key"
                             ),
-                        )));
+                        );
                     }
-                    [a, b, ..] => {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                    [(a, _), (b, _), ..] => {
+                        return refused(
                             "both_kinds",
                             format!(
-                                "{words} holds both {} and {}: keep one",
-                                kinds[*a].name(),
-                                kinds[*b].name()
+                                "{words}: both {} and {} are set; keep one",
+                                a.name(),
+                                b.name()
                             ),
-                        )));
+                        );
                     }
+                    [_] => keys.remove(0),
                 };
-                let kind = kinds[at_kind];
-                if !values {
-                    return Ok(Ok(Resolution::Previewed(Previewed {
-                        scope: scope.clone(),
-                        kind,
-                        base_url: url,
-                    })));
-                }
-                let credential = value(at_kind)?;
                 if !key_ok(&credential) {
-                    return Ok(Err(LaunchRefusal::no_key(
-                        scope,
+                    return refused(
                         "key_invalid",
                         format!(
                             "{words}: {} isn't 1 to 4,096 bytes of visible ASCII",
                             kind.name()
                         ),
-                    )));
+                    );
                 }
-                let upstream = if url {
-                    let base = value(kinds.len())?;
-                    if !base_url_ok(&base) {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                let upstream = match base {
+                    None => family.default_upstream().to_string(),
+                    Some(base) if !base_url_ok(&base) => {
+                        return refused(
                             "base_url_invalid",
                             format!(
                                 "{words}: {base_url} isn't an https URL with a DNS name (no user info, query or fragment)"
                             ),
-                        )));
+                        );
                     }
-                    if family == KeyFamily::OpenAi && openai_base_lacks_v1(&base) {
-                        return Ok(Err(LaunchRefusal::no_key(
-                            scope,
+                    Some(base) if family == KeyFamily::OpenAi && openai_base_lacks_v1(&base) => {
+                        return refused(
                             "base_url_invalid",
                             format!(
                                 "{words}: {base_url} is OpenAI's host with no path; it takes `/v1` (https://api.openai.com/v1)"
                             ),
-                        )));
+                        );
                     }
-                    base.to_string()
-                } else {
-                    family.default_upstream().to_string()
+                    Some(base) => base.to_string(),
                 };
-                if let Some(kept) = kept.as_deref_mut() {
-                    kept.retain(&used);
-                }
-                return Ok(Ok(Resolution::Resolved(Resolved {
+                kept.retain(&used);
+                return Ok(Ok(Resolved {
                     scope: scope.clone(),
                     kind,
                     credential,
                     upstream,
-                })));
+                }));
             }
             let listed = match names.as_slice() {
                 [only] => only.to_string(),
@@ -1262,22 +1162,6 @@ impl Reader<'_> {
             }))
         })?
         .ok_or_else(no_directory)?
-    }
-
-    /// The named value of [`Reader::row`], for a key's resolution.
-    fn value(
-        &self,
-        manifest: &PinnedManifest,
-        grant: &GrantWire,
-        name_hmac: &Hash32,
-        at: (&Scope, &str),
-        kept: Option<&mut KeptRows>,
-    ) -> Result<Option<Zeroizing<String>>, Stop> {
-        match self.row(manifest, grant, name_hmac, at, kept)? {
-            Some((_, OpenedContent::Value(value))) => Ok(Some(value)),
-            Some(_) => Err(Stop::Fail(another_kind())),
-            None => Ok(None),
-        }
     }
 }
 
@@ -1323,11 +1207,6 @@ fn no_directory() -> Failure {
 /// never does (the shared core refuses the row).
 fn another_kind() -> Failure {
     Failure::unavailable("the cred agent opened a row as another kind than its name's")
-}
-
-enum Resolution {
-    Resolved(Resolved),
-    Previewed(Previewed),
 }
 
 fn above_pin() -> Failure {

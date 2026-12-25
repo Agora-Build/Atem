@@ -1,11 +1,11 @@
 //! The host's read path against the vectors
 //! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 13
 //! whole reads, the 11 `cred_get` cases, the 39 `resolve_anthropic` cases
-//! and the 17 `resolve_openai` cases (Codex's key), each through `Reader` with the real in-process cred agent (its
-//! credential ops, the device key of 32 × 11) and the Station's answers
-//! made by `scenario` with the shared core's builders; and what the cases
-//! leave to the host (fetches, the floor in `cred/state.json`, refusals of
-//! the agent). The list of names, the defaults and the lookup of a command
+//! and the 17 `resolve_openai` cases (Codex's key), each through `Reader`
+//! with the real in-process cred agent (its credential ops, the device key
+//! of 32 × 11) and the Station's answers made by `scenario` with the shared
+//! core's builders; and what the cases leave to the host (fetches, the
+//! floor in `cred/state.json`, refusals of the agent). The list of names, the defaults and the lookup of a command
 //! are `lookup_tests`'.
 use std::sync::{Arc, Mutex};
 
@@ -19,7 +19,7 @@ use zeroize::Zeroizing;
 use super::cmd::{self, Local};
 use super::fake_http::{Answer, FakeHttp, Length};
 use super::place::Place;
-use super::read::{Failure, Found, Reader};
+use super::read::{Failure, Found, KeyFamily, Reader};
 use super::scenario::{self, Account};
 use super::station::{CredStation, FileStation, HttpStation};
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
@@ -182,7 +182,9 @@ fn the_vectors_whole_reads_through_the_host() {
                     "{name}: {failure:?}"
                 );
                 assert_eq!(failure.code, s(&expect["class"]), "{name}");
-                assert_eq!(failure.detail, s(&expect["reason"]), "{name}");
+                // After its scope, when it stopped at one.
+                let reason = s(&expect["reason"]);
+                assert!(failure.detail.ends_with(reason), "{name}: {failure:?}");
             }
         }
         assert_eq!(floor_json(host.floor()), expect["floor_after"], "{name}");
@@ -267,9 +269,7 @@ fn the_vectors_cred_get_cases() {
 
 /// The vectors' 39 `resolve_anthropic` cases: the scope, key and header
 /// and upstream of a resolution, or the refusal's code, detail and scope;
-/// the credential itself is the scope's. The preview (manifests only)
-/// agrees with every case it can decide without a value, and fetches no
-/// value.
+/// the credential itself is the scope's.
 #[test]
 fn the_vectors_resolve_anthropic_cases() {
     let v = scenario::vectors();
@@ -280,10 +280,10 @@ fn the_vectors_resolve_anthropic_cases() {
         let name = s(&case["case"]);
         let host = Host::new();
         let doc = scenario::case_doc(&account, &v, case);
-        let station = FileStation::new(doc.clone());
+        let station = FileStation::new(doc);
         let reader = host.reader(&station, &account.device);
         let expect = &case["expect"];
-        match reader.resolve_anthropic(&case_order(case)) {
+        match reader.resolve_key(KeyFamily::Anthropic, &case_order(case)) {
             Ok(resolved) => {
                 assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
                 assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
@@ -314,37 +314,6 @@ fn the_vectors_resolve_anthropic_cases() {
                 );
             }
         }
-        // The preview: the same scope and kind, no value fetched (the same
-        // directory: another one at the floor's counter would be refused).
-        let preview_station = FileStation::new(doc);
-        let preview = host
-            .reader(&preview_station, &account.device)
-            .preview_anthropic(&case_order(case));
-        assert!(
-            preview_station
-                .fetches()
-                .iter()
-                .all(|f| !f.starts_with("row ")),
-            "{name}"
-        );
-        match (
-            preview,
-            expect.get("refused").and_then(Value::as_str),
-            expect["detail"].as_str(),
-        ) {
-            (Ok(p), None, _) => {
-                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
-                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
-            }
-            // Only a value tells these (or a row that doesn't come).
-            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
-            (Ok(_), Some("cred_unavailable"), _) => {}
-            (Err(p), Some(code), detail) => {
-                assert_eq!(p.code, code, "{name}");
-                assert_eq!(p.detail, detail, "{name}");
-            }
-            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
-        }
     }
 }
 
@@ -352,11 +321,8 @@ fn the_vectors_resolve_anthropic_cases() {
 /// the scope, `OPENAI_API_KEY` sent as a bearer token and the upstream
 /// (the scope's `OPENAI_BASE_URL`, else `https://api.openai.com/v1`), or the
 /// refusal's code, detail and scope; an Anthropic key counts for nothing.
-/// The preview agrees as `resolve_anthropic`'s does, fetching no value;
-/// a refresh with the rows kept gives the same.
 #[test]
 fn the_vectors_resolve_openai_cases() {
-    use super::read::KeyFamily;
     let v = scenario::vectors();
     let cases = v["resolve_openai"].as_array().unwrap();
     assert_eq!(cases.len(), 17);
@@ -365,10 +331,10 @@ fn the_vectors_resolve_openai_cases() {
         let name = s(&case["case"]);
         let host = Host::new();
         let doc = scenario::case_doc(&account, &v, case);
-        let station = FileStation::new(doc.clone());
+        let station = FileStation::new(doc);
         let reader = host.reader(&station, &account.device);
         let expect = &case["expect"];
-        match reader.resolve_openai(&case_order(case)) {
+        match reader.resolve_key(KeyFamily::OpenAi, &case_order(case)) {
             Ok(resolved) => {
                 assert!(expect.get("refused").is_none(), "{name}: {resolved:?}");
                 assert_eq!(scope_name(&resolved.scope), s(&expect["scope"]), "{name}");
@@ -384,15 +350,6 @@ fn the_vectors_resolve_openai_cases() {
                     .unwrap()
                     .1;
                 assert_eq!(&*resolved.credential, s(key), "{name}");
-                // A refresh with nothing kept reads the same.
-                let again = FileStation::new(doc.clone());
-                let mut kept = super::read::KeptRows::default();
-                let refreshed = host
-                    .reader(&again, &account.device)
-                    .refresh_key(KeyFamily::OpenAi, &case_order(case), &mut kept)
-                    .unwrap();
-                assert_eq!(&*refreshed.credential, s(key), "{name}");
-                assert_eq!(refreshed.upstream, resolved.upstream, "{name}");
             }
             Err(refused) => {
                 assert_eq!(refused.code, s(&expect["refused"]), "{name}: {refused:?}");
@@ -409,38 +366,10 @@ fn the_vectors_resolve_openai_cases() {
                 assert!(!refused.text.contains("ANTHROPIC"), "{name}: {refused:?}");
             }
         }
-        let preview_station = FileStation::new(doc);
-        let preview = host
-            .reader(&preview_station, &account.device)
-            .preview_key(KeyFamily::OpenAi, &case_order(case));
-        assert!(
-            preview_station
-                .fetches()
-                .iter()
-                .all(|f| !f.starts_with("row ")),
-            "{name}"
-        );
-        match (
-            preview,
-            expect.get("refused").and_then(Value::as_str),
-            expect["detail"].as_str(),
-        ) {
-            (Ok(p), None, _) => {
-                assert_eq!(scope_name(&p.scope), s(&expect["scope"]), "{name}");
-                assert_eq!(p.kind.name(), s(&expect["key"]), "{name}");
-            }
-            (Ok(_), Some("no_key"), Some("key_invalid" | "base_url_invalid")) => {}
-            (Ok(_), Some("cred_unavailable"), _) => {}
-            (Err(p), Some(code), detail) => {
-                assert_eq!(p.code, code, "{name}");
-                assert_eq!(p.detail, detail, "{name}");
-            }
-            (got, want, _) => panic!("{name}: preview {got:?}, expected {want:?}"),
-        }
     }
 }
 
-/// A `credentials` session's refresh (`Reader::refresh_anthropic`): the
+/// A `credentials` session's refresh (`Reader::refresh_key`): the
 /// first reads both of its scope's rows (the key and the base URL) and
 /// keeps them; the next one, with the same manifest, reads the directory,
 /// the grants and the manifest again but no row (no fetch logged), and
@@ -466,7 +395,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(doc.clone());
     let first = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*first.credential, "sk-ant-test-dialf");
     assert_eq!(first.upstream, "https://gateway.example.com/anthropic");
@@ -475,7 +404,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(doc.clone());
     let again = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*again.credential, "sk-ant-test-dialf");
     assert_eq!(again.upstream, first.upstream);
@@ -497,7 +426,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(changed_doc.clone());
     let rotated = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*rotated.credential, "sk-ant-test-rotated");
     assert_eq!(rows(&station), 2, "{:?}", station.fetches());
@@ -506,7 +435,7 @@ fn a_refresh_reads_a_row_again_only_when_its_entry_changed() {
     let station = FileStation::new(changed_doc);
     let kept_again = host
         .reader(&station, &account.device)
-        .refresh_anthropic(&order, &mut kept)
+        .refresh_key(KeyFamily::Anthropic, &order, &mut kept)
         .unwrap();
     assert_eq!(&*kept_again.credential, "sk-ant-test-rotated");
     assert_eq!(rows(&station), 0, "{:?}", station.fetches());
@@ -669,7 +598,7 @@ fn the_station_failing_and_what_it_omits() {
     assert_eq!(station.fetches(), ["device"]);
     let refused = fresh
         .reader(&station, &account.device)
-        .resolve_anthropic(&order)
+        .resolve_key(KeyFamily::Anthropic, &order)
         .unwrap_err();
     assert_eq!(
         (refused.code, refused.detail),
@@ -933,16 +862,23 @@ fn the_committed_list_fails_closed() {
 /// What `get` says for each exit (stderr), never a value.
 #[test]
 fn the_messages_name_the_scope_and_the_reason() {
-    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    const REPO: &str = "github.com/agora-build/dialf";
+    let local = Host::new().local();
+    let place = Place {
+        repo: Some(REPO.into()),
+        ..Place::default()
+    };
+    let words = local.words(&place);
     let f = Failure::new(
         3,
         "no_grant",
         "no grant for the scope at the kid the directory pins",
     )
-    .at(&repo);
+    .at(&Scope::repo(REPO).unwrap(), &words)
+    .at(&Scope::Global, &words);
     assert_eq!(
         cmd::message(&f),
-        "No access here: the repo scope (github.com/agora-build/dialf): no grant for the scope at the kid the directory pins"
+        "No access here: this repo: no grant for the scope at the kid the directory pins"
     );
     assert_eq!(
         cmd::message(&Failure::not_listed("X")),
@@ -1205,7 +1141,7 @@ fn an_index_key_rotation_during_a_read() {
     let station = FileStation::new(scenario::rotation_doc(&account, true));
     let refused = host
         .reader(&station, &account.device)
-        .resolve_anthropic(&order)
+        .resolve_key(KeyFamily::Anthropic, &order)
         .unwrap_err();
     assert_eq!((refused.code, refused.detail), ("no_key", Some("none")));
 
@@ -1445,7 +1381,12 @@ fn a_write_between_a_reads_requests() {
     let (got, fetches, _) = read(Race::StaleRow);
     let failure = got.unwrap_err();
     assert_eq!((failure.exit, failure.code.as_str()), (6, "mismatch"));
-    assert_eq!(failure.detail, "the row isn't its manifest entry");
+    assert!(
+        failure
+            .detail
+            .ends_with(": the row isn't its manifest entry"),
+        "{failure:?}"
+    );
     assert_eq!(failure.scope, Some(order[0].clone()));
     assert_eq!(devices(&fetches), 2);
 
@@ -1456,7 +1397,7 @@ fn a_write_between_a_reads_requests() {
         let host = Host::new();
         let station = FileStation::new(scenario::race_doc(&account, race, "ANTHROPIC_API_KEY"));
         host.reader(&station, &account.device)
-            .resolve_anthropic(&order)
+            .resolve_key(KeyFamily::Anthropic, &order)
     };
     let resolved = resolve(Race::Write).unwrap();
     assert_eq!(
@@ -1736,7 +1677,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             "{:?}",
             direct
                 .reader(&station, &account.device)
-                .resolve_anthropic(&case_order(case))
+                .resolve_key(KeyFamily::Anthropic, &case_order(case))
                 .map(|r| (r.credential.to_string(), r))
         );
         let remote = Host::new();
@@ -1746,7 +1687,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             "{:?}",
             remote
                 .reader(&client, &account.device)
-                .resolve_anthropic(&case_order(case))
+                .resolve_key(KeyFamily::Anthropic, &case_order(case))
                 .map(|r| (r.credential.to_string(), r))
         );
         assert_eq!(got, want, "{name}");
@@ -2074,7 +2015,10 @@ fn over_http_every_refusal_is_exit_1() {
         .unwrap_err();
     assert_eq!(
         (failure.exit, failure.detail.as_str()),
-        (1, "the Station: POST read refused: 503 unavailable")
+        (
+            1,
+            "every host: the Station: POST read refused: 503 unavailable"
+        )
     );
     assert_eq!(http.asked().len(), 3);
 

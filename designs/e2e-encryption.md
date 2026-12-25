@@ -4766,8 +4766,7 @@ What a lookup looks for, in which scopes and with which exit code is
    with the row's `sessions`.
 8. Print the value to stdout. Messages go to stderr.
 
-`atem cred list` reads the list's row and no other, and the launch mode's
-preview manifests only.
+`atem cred list` reads the list's row and no other.
 
 **Signers.** A statement's signer is judged at the host's committed
 device-list head:
@@ -4875,11 +4874,11 @@ text above leaves a case open, for Astation's confirmation):
   device list for its own device (the shared core opens a key only from a
   `VerifiedGrant`), besides the caller's check; a key it opened is kept by
   the statement's SHA-256 (at most 256) and still re-verified at each use.
-- **`resolve_anthropic` reads only the values it uses:** `both_kinds` and
-  `base_url_only` are decided from the manifest (no row read, so no fetch
-  logged); the key's row is read and checked first (`key_invalid`), then the
-  base URL's (`base_url_invalid`). The vectors' generator checks a scope's
-  `rows_served` before those two refusals; no vector separates the orders.
+- **`resolve_anthropic` reads every row its scope holds** of the names it
+  looks for (each a fetch logged), then decides: only its row says whether a
+  credential is kept to other sessions. `both_kinds` and `base_url_only`
+  come first, then the key's form (`key_invalid`) and the base URL's
+  (`base_url_invalid`).
 - **Where a lookup is from** (`creds::place`). A command asks the running
   runtime (`caller`, a request of its local protocol) for the session it is
   in, by its verified process ancestry: the answer is that session's id,
@@ -5229,8 +5228,8 @@ until then an agent told to run it would only get exit 3).
 ### The `credentials` launch mode
 
 **Agreed (2026-12-13, Atem #236; agreed with Astation, #236 7671136081);
-built (#236 item 5):** `resolve_anthropic` and its manifest-only preview
-(`src/creds/read.rs`, run against the vectors' 39 cases), the launch's
+built (#236 item 5):** `resolve_anthropic` (`Reader::refresh_key` in
+`src/creds/read.rs`, run against the vectors' 39 cases), the launch's
 resolve and its refusals (`runtime/agent_auth.rs`,
 `runtime/agent_auth_bridge.rs`), the refreshes (`creds::read::KeptRows`,
 `runtime/cred_launch.rs`), and the worker's key proxy
@@ -5268,8 +5267,7 @@ at the first that holds `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` or
 credential, its kind and `ANTHROPIC_BASE_URL` all come from that one scope:
 one scope's base URL never goes with another's key. On the way:
 - a row in this host's scope kept to other sessions counts as not there
-  (`credentials.md` "For one session"); a preview, which reads no row,
-  counts it;
+  (`credentials.md` "For one session");
 - a scope not in the directory is passed over;
 - a scope in the directory that this read's grants don't hold at the kid
   the directory pins (an older kid's grant included) stops the resolution
@@ -5329,12 +5327,7 @@ The vectors' `resolve_anthropic` cases ("Test vectors (build step 5)")
 derive each outcome from these rules.
 
 **`check: "key"`.** The mode's check is that a credential resolves. The
-launch resolves it before the spawn, and a refusal spawns nothing. Where
-agent-auth.md reports the check before a launch (a launch sheet's preview),
-the host answers from the directory, its grants and the manifests only
-(manifest-only reads): it reads no value, so the Station logs no fetch for
-a preview. It can't check a value's form without reading it, and a preview
-that passes promises nothing about the launch (a write may land between).
+launch resolves it before the spawn, and a refusal spawns nothing.
 
 **Refusals.** A refused launch fails with one code (Astation's names, with
 `no_key` reused from the `env` mode) and a detail; the exit-code table in
@@ -5488,8 +5481,7 @@ for Astation's confirmation):
 - **Not done:** Claude Code's background sessions (a process the worker
   doesn't own) that outlive the worker find no proxy at their
   `ANTHROPIC_BASE_URL`; a 0600 Unix socket (`ANTHROPIC_UNIX_SOCKET`) in
-  place of the loopback port; the launch sheet's preview has no op on the
-  wire yet (`preview_anthropic` is there for one).
+  place of the loopback port.
 
 **Codex** (owner decision 2026-12-20, #236 7903606597: "credentials also
 need to support codex … credentials come from atem credentials. no need env
@@ -5513,12 +5505,11 @@ refresh, lock and refusal rules:
   404 every turn. This is the host's reader's rule only (the shared core's
   `base_url_ok` and the vectors are unchanged); any other host with no path
   stays valid, as a gateway may have none.
-  `resolve_openai` (`src/creds/read.rs`, `KeyFamily`)
-  takes the scopes as `resolve_anthropic` does, stopping at the first that
-  holds `OPENAI_API_KEY` or `OPENAI_BASE_URL`; an Anthropic key in a scope
-  counts for nothing; there is one key kind, so no `both_kinds`. The
-  vectors' 17 `resolve_openai` cases ("Test vectors (build step 5)") derive
-  each outcome.
+  `resolve_openai` (the same function, for `KeyFamily::OpenAi`) takes the
+  scopes as `resolve_anthropic` does, stopping at the first that holds
+  `OPENAI_API_KEY` or `OPENAI_BASE_URL`; an Anthropic key in a scope counts
+  for nothing; there is one key kind, so no `both_kinds`. The vectors' 17
+  `resolve_openai` cases ("Test vectors (build step 5)") derive each outcome.
 - **A custom model provider, not `OPENAI_BASE_URL`, and why** (Atem's
   check report, #236 7904065698, from Codex's source at `rust-v0.173.0`,
   the installed binary; 0.179.0 spot-checked the same). Codex 0.173 reads
