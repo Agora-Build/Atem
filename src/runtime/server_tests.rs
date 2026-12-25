@@ -1055,6 +1055,17 @@ fn a_start_after_a_lock_wait_keeps_one_budget() {
     });
 }
 
+/// Whether `gone` comes true. Not at once: a program that another test
+/// starts meanwhile holds a copy of every open socket until its `exec`, so
+/// a peer closed here is closed only then.
+fn comes_true(gone: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !gone() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    gone()
+}
+
 /// A client whose peer ended reads as hung up before its reader sees the
 /// close, unread bytes or not, on Linux's and macOS's semantics alike
 /// (cleanup review, minor 5; re-review N1).
@@ -1070,7 +1081,8 @@ fn a_socket_whose_peer_ended_reads_hung_up() {
             assert!(!super::server::hung_up(ours.as_fd()), "data is no hang-up");
         }
         drop(theirs);
-        assert!(super::server::hung_up(ours.as_fd()), "unread {unread}");
+        let hung_up = comes_true(|| super::server::hung_up(ours.as_fd()));
+        assert!(hung_up, "unread {unread}");
         if unread {
             // Peeked, never consumed: the reader still gets the bytes.
             let mut got = Vec::new();
@@ -1098,7 +1110,7 @@ fn a_live_client_whose_socket_hung_up_is_gone() {
     let gone = || super::server::client_gone(Some((pid, started)), Some(ours.as_fd()), alive);
     assert!(!gone(), "connected, alive");
     drop(theirs);
-    assert!(gone(), "hung up, its process still alive");
+    assert!(comes_true(gone), "hung up, its process still alive");
     // Its process ended (another start time): gone, whatever the socket.
     let (open, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
     assert!(super::server::client_gone(
