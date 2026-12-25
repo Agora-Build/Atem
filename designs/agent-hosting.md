@@ -65,6 +65,22 @@ how they are launched and who may send them work. None is needed: with no
 file the host has the built-in profiles and no folder. The sample is
 [configs/runtime.example.toml](../configs/runtime.example.toml).
 
+`atem pair` asks for the folders once (`src/pair_folders.rs`). Pairing is the
+consent to run agents on this machine, so before it connects, when the file
+has no `folders` key (or doesn't exist) and a terminal is there, the command
+says that every manager device of the account can start agents on this
+machine as this user, that the folders limit where agents start, not what
+they can read, and which file changes them later. Then it asks for them on
+one line, separated by commas (empty for none), read from the terminal, never
+from stdin. Each path goes through the loader's own folder checks
+(`host_work::folder_problems`); a bad one is said with what is wrong with it,
+and the question is asked again. The answer is written as `folders = [...]`
+at the top of the file (a new file is 0600; an existing one keeps every other
+line and its mode; replaced atomically), an empty answer as `folders = []`,
+so the question comes once, and a running runtime is told to reload. With the
+key already there, or with no terminal, nothing is asked. A terminal that
+closes before the answer fails the command before it connects.
+
 The file must be a regular file owned by this user, mode 0600 (no group or
 other bits), at most 256 KiB, UTF-8, and not a symlink.
 
@@ -357,12 +373,17 @@ host's `atem pair` installs a missing one), `atem unpair` removes it, and
   again)`. systemd runs no program whose path holds a quote or a backslash:
   no unit is written for one.
 - macOS: the LaunchAgent `build.agora.atem.runtime` (it starts at login),
-  with `AbandonProcessGroup` for the same reason as `KillMode=process`.
+  with `AbandonProcessGroup` for the same reason as `KillMode=process`. A
+  start or restart whose `kickstart` fails (launchd holds no such job: a
+  `bootstrap` right after a `bootout` can fail) runs `bootstrap` again,
+  which loads the job and starts it.
 - The service's runtime gets only `HOME` and `PATH`, as they were at the
   install; its output goes to `runtime.log`.
 - While it is installed, a command that finds no runtime starts it through
   the service, and `atem runtime restart` or a replacement by another build
-  restarts it there, each first moving the unit to that build. A frontend
+  restarts it there, each first moving the unit to that build. `atem runtime
+  restart` with no runtime running moves the unit too; on macOS that load
+  starts the runtime, and the command says so. A frontend
   that reconnects after a restart starts the service as installed: it never
   rewrites the unit or restarts a running runtime, so an older build's
   frontend can't stop a newer runtime. An install that fails over a working
@@ -371,7 +392,9 @@ host's `atem pair` installs a missing one), `atem unpair` removes it, and
   credential unlock, no new access.
 - `ATEM_SERVICE=off` installs, removes and calls nothing. Tests set it, and
   the module's commands run through a recorder in its unit tests: no test
-  registers a real service or reboots the machine.
+  registers a real service or reboots the machine. A development build run
+  against the default profile sets it too (`scripts/run-local-dev-tests.sh`
+  does): its commands would otherwise move the unit to that build.
 
 ## 4. Who may launch and send work
 

@@ -84,7 +84,16 @@ The saved session:
 
 ## Pairing
 
-`atem pair` runs only on an unpaired profile. A paired one prints its status and `Already paired. …`, and nothing connects.
+`atem pair` is the one command that sets a host up. It decides offline, from the profile, what to do (`status::pair_start`):
+
+| Profile | `atem pair` |
+|---|---|
+| Not paired, or a record without a current binding | Pairs (the steps below), then verifies the device |
+| Paired, and this pairing isn't verified with its device list pinned (a ceremony that stopped, failed or was cancelled; a verification with no device list) | Verifies the existing pairing, on the next host trust generation |
+| Paired and verified | Prints the status and `Already paired. Replace the pairing: atem unpair, then atem pair`; exit 0; connects to nothing |
+| Revoked; verified with no device list on a host that froze on a list before; a trust state (`cred/state.json`) that doesn't read | Refused offline, exit 1, saying what to do |
+
+On the two rows that connect it first asks, once, where agents may start ([agent-hosting.md](agent-hosting.md), "Configuration"). After a run that succeeds it installs the boot service (agent-hosting.md, "The boot service"); on a paired and verified host it installs a missing one. A first pairing:
 
 1. Local first: connect `astation_ws` with pairing allowed. On loopback the bootstrap proof authenticates and the challenge names the Astation. On a LAN or VPN address Atem sends an eight-digit code; the user approves it in Astation within 5 minutes, and Astation grants a session.
 2. Else the relay: `POST <Station>/api/pair` returns a pairing room code. Atem joins that room with its `atem_id` and prints the code, which the user enters in Astation.
@@ -93,7 +102,7 @@ The saved session:
 5. Atem binds the pairing in the next host trust generation (`pairing::bind_new`), installs the link as the runtime's link, and verifies the device on it.
 
 - No account credentials cross during pairing, or after it.
-- Device verification is commit-then-reveal: a 12-character safety code the user compares, the approval on the Astation device (a Mac, an iPhone or an Android phone), then the signed `deviceVerified` applied atomically. A failure keeps the pairing, and `atem pair` again retries the verification. See AGENTS.md ("SSO auth") and [e2e-encryption.md](e2e-encryption.md#devices).
+- Device verification is commit-then-reveal: a 12-character safety code the user compares, the approval on the Astation device (a Mac, an iPhone or an Android phone), then the signed `deviceVerified` applied atomically. A failure keeps the pairing, and `atem pair` again retries the verification. See [e2e-encryption.md](e2e-encryption.md#devices).
 - `atem pair` on a paired host that isn't verified with its device list pinned verifies the existing pairing: on the runtime's link, authenticated with the saved session. It first moves the pairing to a new binding in the next host trust generation (`pairing::rebind_for_verification`, durable before `verifyCommit`), because every ceremony reveals a fresh `host_channel_key`. The Astation and session stay.
 - Verification pins the account's signed device list. Relay only (a paired host's) and the host route proof build on it. See [account-trust.md](account-trust.md).
 - On a re-verify the Station delivers `deviceVerified`, then closes that socket with 1013, so the host reconnects and proves its route under the new list (Astation PR #81). The certificate is applied as on a live link and the verification succeeds (K rotation v2 sends nothing after it on the link: a host lacking `K` hints the managers, `key_needed`).

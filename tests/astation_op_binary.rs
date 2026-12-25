@@ -1,6 +1,7 @@
 //! `atem pair` on a paired profile through the real binary: the CLI starts the runtime,
 //! whose own Astation link (to a fake Astation) carries the verification;
-//! the CLI only shows it and answers from its terminal.
+//! the CLI only shows it and answers from its terminal. Also the command's
+//! one question, where agents may start, asked once before anything connects.
 #![cfg(target_os = "linux")]
 
 mod support;
