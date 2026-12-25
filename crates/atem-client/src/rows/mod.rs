@@ -6,6 +6,7 @@
 //!
 //! | Row | Sealed (record, field) | Keyed hashes |
 //! |---|---|---|
+//! | [`fact`] | `content` (the fact's id, `content`) | `content_hash`, of the content |
 //!
 //! [`scope::RowScope`] is the four scope fields every row carries.
 //!
@@ -18,6 +19,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::credentials::statements::kid_ok;
 use crate::field_seal::FieldRefusal;
 
+pub mod fact;
 pub mod scope;
 
 /// Why a row isn't built or doesn't open.
