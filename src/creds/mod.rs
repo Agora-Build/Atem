@@ -15,8 +15,11 @@
 //!   read`) in the agreed wire, over HTTP on the selected Station
 //!   (`HttpStation`); debug builds can read a stand-in instead
 //!   (`ATEM_TEST_CRED_STATION`);
-//! - [`cmd`]: `atem cred get`, `list` and `default`, with the contract's
-//!   exit codes ([`Exit`]).
+//! - [`cmd`]: one command's lookups, and `atem cred get`, `list` and
+//!   `default`, with the contract's exit codes ([`Exit`]);
+//! - [`agora`]: the Agora project `atem token` and `atem serv` sign for,
+//!   and what `convo.toml`'s references stand for.
+pub mod agora;
 pub mod cmd;
 pub mod floors;
 pub mod names;
@@ -40,6 +43,16 @@ mod tests;
 pub struct Exit {
     pub code: u8,
     pub message: String,
+}
+
+impl Exit {
+    /// `command`'s end with `failure`.
+    pub fn of(command: &str, failure: &read::Failure) -> Self {
+        Self {
+            code: failure.exit,
+            message: format!("{command}: {}", cmd::message(failure)),
+        }
+    }
 }
 
 impl std::fmt::Display for Exit {

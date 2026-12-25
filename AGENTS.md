@@ -8,7 +8,7 @@ Keep this file short: it is loaded into every agent session. It says where thing
 
 Atem is a terminal that connects builders, the Agora platform and AI coding agents:
 
-- a CLI and TUI for Agora projects, tokens and local test servers (`atem serv …`);
+- a CLI and TUI for Agora tokens and local test servers (`atem serv …`);
 - a runtime (`atem runtime`) that hosts Claude Code and Codex sessions on this machine, so that Astation (the Mac, iOS and Android apps) can view and drive them remotely over end-to-end encrypted channels;
 - Atem Memory, skills and the vault: context shared across agents and machines, end-to-end encrypted.
 
@@ -56,7 +56,7 @@ python3 -I scripts/gen-<cred|cred-request|custody|host-lock|key|repos|row>-vecto
 5. **No compatibility shims on shared wire formats.** Atem, Astation's apps and the Station are updated together.
 6. **Never log or store a credential value.** Logs carry ids, codes and outcome words, not content.
 7. **The profile is private.** Directories are 0700, files 0600, writes are atomic. `src/paths.rs` is the one definition of the layout.
-8. **New cross-machine or cross-agent features are tier 2:** gate them with `auth::require_pairing` (see Capability tiers).
+8. **New cross-machine or cross-agent features need a pairing:** gate them with `auth::require_pairing` (see What needs a pairing).
 9. **A design changes with its code.** Update the design in the same change, and delete the text it replaces.
 10. **A development build doesn't move the service.** Set `ATEM_SERVICE=off` for a build you run against the default profile (`scripts/run-local-dev-tests.sh` and the binary tests' sandbox do): its commands would otherwise point the installed service at that build.
 
@@ -83,10 +83,10 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Messages between local agents (`atem message`) | `src/runtime/collab*.rs` | `messages-and-tasks.md` |
 | Atem Memory, skills, sync | `src/memory/` | `atem-memory.md`, `memory-and-vault-scopes.md` |
 | Keys: the cred agent, unlock custody, the account key | `src/memory/` (`cred_agent.rs`, `agent_socket.rs`, `custody*.rs`, `account_keys.rs`), `src/runtime/{custody,keys}/` | `e2e-encryption.md` |
-| Account Credentials (`atem cred get`, `list`, `default`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
+| Account Credentials (`atem cred get`, `list`, `default`), Agora connections (`agora.rs`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
 | Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |
 | Identity, config, the profile's layout | `src/identity.rs`, `config.rs`, `paths.rs`, `profile.rs`, `records.rs`, `machine_key.rs` | `atem-identity.md` |
-| Login, tier gates, Agora API, tokens | `src/sso_auth.rs`, `credentials.rs`, `auth.rs`, `agora_api.rs`, `token.rs` | |
+| Pairing gate, tokens | `src/auth.rs`, `token.rs` | `credentials.md` |
 | `atem serv` (rtc, convo, webhooks, files), the ConvoAI wizard | `src/web_server/`, `*_server.rs`, `convo_*.rs` | `convo.md` |
 | Token library and its C ABI | `crates/atem-core`, `crates/atem-core-ffi` | `atem-core.md` |
 | Shared client core (sans-I/O) and its Swift, Kotlin and WASM bindings | `crates/atem-client`, `crates/atem-client-ffi` | `protocol/atem-client-bindings.md` |
@@ -108,21 +108,18 @@ Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, 
 
 ## Profile
 
-`~/.config/atem/` holds everything. The owner edits four TOML files: `config.toml` (settings), `runtime.toml` (the folders agents may start in; private), `convo.toml` and `webhooks.toml`. The rest is generated state: `login.enc`, `pairing/`, `cred/`, `runtime/`, `knowledge.db`, `logs/`, `servers/`.
+`~/.config/atem/` holds everything. The owner edits four TOML files: `config.toml` (settings), `runtime.toml` (the folders agents may start in; private), `convo.toml` and `webhooks.toml`. The rest is generated state: `pairing/`, `cred/`, `runtime/`, `knowledge.db`, `logs/`, `servers/`.
 
-The active Agora project resolves in this order: the CLI flag (`--app-id`), the environment (`AGORA_APP_ID`, `AGORA_APP_CERTIFICATE`), the active project file, else an error that says to run `atem project list` and `atem project use <index>`. Token generation needs only the app id and certificate, not a login.
+The Agora project of a command resolves in this order: `AGORA_APP_ID` with `AGORA_APP_CERTIFICATE`, used as they are; `AGORA_APP_ID` alone, the Agora connection with that App ID; the default Agora connection, or what `convo.toml`'s `[atem] app_id` names. A connection's certificate never leaves the cred agent, which signs the tokens.
 
-## Capability tiers
+## What needs a pairing
 
-`atem login` unlocks a limited set of functions; pairing with Astation unlocks the rest. A pairing holds no login.
+| Needs | Commands |
+|---|---|
+| nothing | `status`, `config`, `serv files`, `serv webhooks`, and `token`, `serv rtc` and `serv convo` with `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` |
+| paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `task`, the Agora connections, hosting, and everything Astation drives |
 
-| Tier | Needs | Commands |
-|---|---|---|
-| 0 | nothing | `status`, `serv files`, `config`, `token` with `AGORA_APP_ID`/`AGORA_APP_CERTIFICATE`, `project use <index>`, `project show` |
-| 1 | `atem login` | `project list`, `project use <app-id>`, `token` (active project), `serv rtc`, `serv convo`, `serv webhooks` |
-| 2 | paired with Astation (verified, for remote sessions) | `vault`, `sync`, `memory`, `skill`, `cred`, `task`, hosting, and everything Astation drives |
-
-The gates are in `src/auth.rs`: `require_login(feature)` for tier 1 and `require_pairing(feature)` for tier 2. Both are local checks and return an error that says what to run.
+The gate is `require_pairing(feature)` in `src/auth.rs`: a local check that returns an error saying what to run.
 
 ## Feature flags
 
@@ -143,4 +140,4 @@ The `atem-client-sdk-*` prereleases are SDK pins for Astation's apps (`scripts/p
 - **Station:** the relay Astation and Atem meet on; it also keeps the account's encrypted stores (memory, vault, credentials) and the hosts' mailboxes.
 - **Claude Code and Codex:** the agent CLIs a worker runs in a PTY.
 - **Chisel:** the dev panel whose annotated screenshots arrive as mark tasks (`designs/protocol/atem-host-work-v1.md`).
-- **Agora:** SSO login, the project API, RTC/RTM tokens, ConvoAI.
+- **Agora:** RTC/RTM tokens, ConvoAI.

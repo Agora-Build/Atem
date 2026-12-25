@@ -29,7 +29,6 @@ pub mod account_keys;
 pub mod retired_kids;
 pub mod project_names;
 pub mod project_directory;
-pub mod credential_projects;
 pub mod unlock;
 pub mod migration;
 pub mod skill_wire;

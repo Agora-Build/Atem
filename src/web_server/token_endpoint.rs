@@ -3,12 +3,14 @@
 
 use anyhow::Result;
 
-/// Handle POST /api/token — generate an RTC (or RTC+RTM) token.
+use crate::creds::agora::Project;
+use crate::token::{Role, RtcAccount, TokenSpec};
+
+/// Handle POST /api/token — a new RTC (or RTC+RTM) token for `project`.
 pub async fn handle_token_api(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     body: &str,
-    app_id: &str,
-    app_certificate: &str,
+    project: &Project,
     expire_secs: u32,
     with_rtm: bool,
     default_rtm_user: Option<&str>,
@@ -40,68 +42,48 @@ pub async fn handle_token_api(
         }
     };
 
-    let rtc_account = crate::token::RtcAccount::parse(uid);
-
-    let token = if with_rtm {
-        // Resolve RTM account: request body > CLI default > fallback to RTC uid.
-        // The client is trusted — if it sends a mismatched rtm_user_id, login
-        // with a stale token will simply fail, which is the desired behaviour.
-        let rtm_uid = rtm_user_id_req
-            .or(default_rtm_user)
-            .map(str::to_string)
-            .unwrap_or_else(|| rtc_account.as_str());
-        match crate::token::build_token_rtc_with_rtm(
-            app_id,
-            app_certificate,
-            channel,
-            rtc_account,
-            crate::token::Role::Publisher,
-            expire_secs,
-            expire_secs,
-            Some(&rtm_uid),
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                let err = serde_json::json!({"error": format!("Token generation failed: {}", e)});
-                crate::web_server::request::send_response(stream, 500, "application/json", err.to_string().as_bytes()).await?;
-                return Ok(());
-            }
-        }
-    } else {
-        match crate::token::build_token_rtc(
-            app_id,
-            app_certificate,
-            channel,
-            rtc_account,
-            crate::token::Role::Publisher,
-            expire_secs,
-            now,
-        ) {
-            Ok(t) => t,
-            Err(e) => {
-                let err = serde_json::json!({"error": format!("Token generation failed: {}", e)});
-                crate::web_server::request::send_response(stream, 500, "application/json", err.to_string().as_bytes()).await?;
-                return Ok(());
-            }
-        }
-    };
-
-    // Echo which RTM user this token was issued for (for client UX).
-    let actual_rtm_user = if with_rtm {
+    // The RTM user: request body > CLI default > the RTC user. The client is
+    // trusted — if it sends a mismatched rtm_user_id, login with a stale
+    // token will simply fail, which is the desired behaviour.
+    let rtm_user = with_rtm.then(|| {
         rtm_user_id_req
             .or(default_rtm_user)
             .map(str::to_string)
-            .unwrap_or_else(|| rtc_account.as_str())
-    } else {
-        String::new()
+            .unwrap_or_else(|| RtcAccount::parse(uid).as_str())
+    });
+    let spec = match &rtm_user {
+        Some(rtm_user) => TokenSpec::RtcRtm {
+            channel: channel.into(),
+            rtc_user: uid.into(),
+            role: Role::Publisher,
+            expire_secs,
+            rtm_user: Some(rtm_user.clone()),
+        },
+        None => TokenSpec::Rtc {
+            channel: channel.into(),
+            rtc_user: uid.into(),
+            role: Role::Publisher,
+            expire_secs,
+            issued_at: now,
+        },
     };
+    let signed = match project.token(spec).await {
+        Ok(signed) => signed,
+        Err(failure) => {
+            let err = format!("Token generation failed: {}", crate::creds::cmd::message(&failure));
+            let err = serde_json::json!({ "error": err }).to_string();
+            return crate::web_server::request::send_response(stream, 500, "application/json", err.as_bytes()).await;
+        }
+    };
+
     let resp = serde_json::json!({
-        "token": token,
-        "app_id": app_id,
+        "token": signed.token,
+        "app_id": signed.app_id,
         "channel": channel,
         "uid": uid,
         "with_rtm": with_rtm,
-        "rtm_user_id": actual_rtm_user,
+        // Which RTM user this token was issued for (for client UX).
+        "rtm_user_id": rtm_user.unwrap_or_default(),
     });
 
     crate::web_server::request::send_response(stream, 200, "application/json", resp.to_string().as_bytes()).await?;

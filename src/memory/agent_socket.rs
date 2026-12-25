@@ -1773,7 +1773,9 @@ pub(crate) fn resendable(request: &Request) -> bool {
         // Credential ops leave the agent as it was (an opened key kept or
         // not changes no answer).
         | Request::CredHmacs { .. }
-        | Request::CredOpen { .. }
+        | Request::CredOpen(_)
+        | Request::CredToken { .. }
+        | Request::CredKey(_)
         // Custody's state, read only.
         | Request::CustodyStatus => true,
         // Each custody request but its status may write the custody state
@@ -1787,7 +1789,6 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }
-        | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         // K rotation v2: a put applies or installs; a report is kept.
         | Request::KeyPut { .. }
@@ -2656,7 +2657,9 @@ mod tests {
     #[test]
     fn the_credential_ops_cross_the_socket_with_their_codes() {
         use crate::creds::scenario;
-        use crate::memory::cred_keys::{CRED_LOCKED, Coded, CredScope, Opened, OpenedContent};
+        use crate::memory::cred_keys::{
+            CRED_LOCKED, Coded, CredRow, CredScope, Opened, OpenedContent,
+        };
         use atem_client::credentials::Scope;
         use base64::{Engine, engine::general_purpose::STANDARD};
         use serde_json::Value;
@@ -2713,13 +2716,15 @@ mod tests {
             .unwrap();
         let row = &v["rows"][2];
         let opened = client
-            .cred_open(
-                &grant(&v["grants"][2]),
-                &signed(row),
-                row["value_c1"].as_str().unwrap(),
-                row["name"].as_str().unwrap(),
-                CredScope::from(&Scope::repo(v["inputs"]["repo_key"].as_str().unwrap()).unwrap()),
-            )
+            .cred_row(Request::CredOpen(CredRow {
+                grant: grant(&v["grants"][2]),
+                row: signed(row),
+                value: row["value_c1"].as_str().unwrap().into(),
+                name: row["name"].as_str().unwrap().into(),
+                scope: CredScope::from(
+                    &Scope::repo(v["inputs"]["repo_key"].as_str().unwrap()).unwrap(),
+                ),
+            }))
             .unwrap();
         let value = row["value"].as_str().unwrap().to_string();
         let expected = Opened {
@@ -4370,16 +4375,10 @@ mod tests {
         let socket = start_scripted_agent(
             dir.path(),
             OTHER_LOCKED,
-            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `credential_projects`, expected one of `status`, `lock`"}"#,
+            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `public_keys`, expected one of `status`, `lock`"}"#,
         );
         let client = CredAgentClient::at(socket);
-        let error = format!(
-            "{:#}",
-            client
-                .credential_projects("astation-1", None)
-                .err()
-                .unwrap()
-        );
+        let error = format!("{:#}", client.call(Request::PublicKeys).err().unwrap());
         assert!(error.contains("another atem build"), "{error}");
         assert!(
             error.contains("`atem cred lock`, then `atem cred unlock`"),

@@ -53,13 +53,15 @@ use zeroize::Zeroizing;
 use super::names::{self, HostDefault};
 use super::place::{Place, Words};
 use super::station::{CredStation, RowView, StationError};
-use crate::memory::cred_agent::CredAgentApi;
+use crate::memory::cred_agent::{CredAgentApi, Request};
 use crate::memory::cred_keys::{
-    CRED_LOCKED, Coded, CredScope, LIST_UNAVAILABLE, Opened, OpenedContent,
+    CRED_LOCKED, Coded, CredRow, CredScope, LIST_UNAVAILABLE, NO_SECRET, Opened, OpenedContent,
+    is_agora,
 };
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
+use crate::token::TokenSpec;
 
 /// `cred_unavailable`: anything that can clear without a change to the
 /// account's Credentials (exit 1).
@@ -114,6 +116,7 @@ impl Failure {
         match coded.code.as_str() {
             CRED_LOCKED => Self::new(4, CRED_LOCKED, text),
             LIST_UNAVAILABLE => Self::new(5, LIST_UNAVAILABLE, text),
+            NO_SECRET => Self::new(1, NO_SECRET, text),
             code => match RefusalClass::of_code(code) {
                 Some(class) => Self::new(class.exit(), class.code(), text),
                 None => Self::unavailable(format!("the cred agent: {text}")),
@@ -174,8 +177,19 @@ fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
     })
 }
 
+/// What a lookup takes of the row it finds.
+#[derive(Clone, Debug)]
+pub enum Take {
+    /// What a reader gets (`cred_open`).
+    Content,
+    /// A token its Agora connection signs (`cred_token`).
+    Token(TokenSpec),
+    /// What a start request carries in place of its reference (`cred_key`).
+    Key,
+}
+
 /// A credential found: its reference, the scope and version of its row, and
-/// what the row gives (a value is wiped when dropped).
+/// what was taken of it (a value is wiped when dropped).
 pub struct Found {
     pub reference: Reference,
     pub scope: Scope,
@@ -192,6 +206,18 @@ impl std::fmt::Debug for Found {
             self.scope,
             self.version
         )
+    }
+}
+
+impl Found {
+    /// An Agora connection's App ID.
+    pub fn app_id(&self) -> Option<&str> {
+        match &self.content {
+            OpenedContent::Connection(public) if is_agora(&self.reference) => {
+                public.get("app_id").map(String::as_str)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -816,8 +842,8 @@ impl Reader<'_> {
     }
 
     /// The row of `name` in `scope`, whose pinned manifest lists it as
-    /// `name_hmac`: exactly its manifest entry, then opened by the cred
-    /// agent under `grant`. None when it is kept to other sessions than the
+    /// `name_hmac`: exactly its manifest entry, then what the cred agent
+    /// gives of it under `grant`, `take`n. None when it is kept to other sessions than the
     /// caller's (designs/credentials.md "For one session"). A row that
     /// doesn't come (exit 1) or that isn't its entry (exit 6: a write, a
     /// delete or a kid rotation in between) is `Stale`. Taken from `kept`
@@ -829,6 +855,7 @@ impl Reader<'_> {
         grant: &GrantWire,
         name_hmac: &Hash32,
         (scope, name): (&Scope, &str),
+        take: &Take,
         mut kept: Option<&mut KeptRows>,
     ) -> Result<Option<(Row, OpenedContent)>, Stop> {
         let served = match kept.as_ref().and_then(|k| k.current(manifest, name_hmac)) {
@@ -851,10 +878,22 @@ impl Reader<'_> {
             &served.name,
         )
         .map_err(row_refusal)?;
-        let Opened { content, sessions } = self
-            .agent
-            .cred_open(grant, &served.row, &served.value, name, scope.into())
-            .map_err(Failure::agent)?;
+        let asked = CredRow {
+            grant: grant.clone(),
+            row: served.row.clone(),
+            value: served.value.clone(),
+            name: name.into(),
+            scope: scope.into(),
+        };
+        let request = match take {
+            Take::Content => Request::CredOpen(asked),
+            Take::Token(token) => Request::CredToken {
+                credential: asked,
+                token: token.clone(),
+            },
+            Take::Key => Request::CredKey(asked),
+        };
+        let Opened { content, sessions } = self.agent.cred_row(request).map_err(Failure::agent)?;
         if let Some(kept) = kept.as_mut() {
             kept.keep(&manifest.scope_hmac, name_hmac, served, &checked);
         }
@@ -881,6 +920,7 @@ impl Reader<'_> {
                         &grant,
                         &names[0],
                         (&Scope::Global, NAMES_LIST),
+                        &Take::Content,
                         None,
                     )
                     .map_err(at)?;
@@ -920,15 +960,15 @@ impl Reader<'_> {
         }))
     }
 
-    /// `atem cred get`: the credential `word` means (a reference, or a
-    /// service alone by its default, `defaults` being this host's), in the
-    /// first scope of `order` that has it (designs/credentials.md
-    /// "Lookup").
+    /// The credential `word` means (a reference, or a service alone by its
+    /// default, `defaults` being this host's), `take`n in the first scope
+    /// of `order` that has it (designs/credentials.md "Lookup").
     pub fn find(
         &self,
         order: &[Scope],
         word: &str,
         defaults: &[HostDefault],
+        take: &Take,
     ) -> Result<Found, Failure> {
         let words = self.words();
         self.walk(order, &[NAMES_LIST], |reader, mut walk| {
@@ -947,7 +987,7 @@ impl Reader<'_> {
             let is_for = format!("{} is for {}", reference.as_str(), listed.join(", "));
             let index = reader.index(walk.opened)?;
             let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
-            match reader.lookup(&mut walk, order, &hmacs, &reference) {
+            match reader.lookup(&mut walk, order, &hmacs, &reference, take) {
                 Ok(Some(found)) => Ok(found),
                 Ok(None) => Err(Failure::no_access(is_for).into()),
                 Err(Stop::Fail(Failure {
@@ -965,6 +1005,34 @@ impl Reader<'_> {
         .ok_or_else(|| Failure::not_listed(word))
     }
 
+    /// The Agora connection whose App ID is `app_id`, among those a lookup
+    /// in `order` finds; exit 3 when it is none of them.
+    pub fn of_app_id(&self, order: &[Scope], app_id: &str) -> Result<Found, Failure> {
+        let none = || Failure::no_access(format!("no Agora connection has the App ID {app_id}"));
+        self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+            reader.prefetch(&mut walk)?;
+            let list = reader.names_list(&mut walk)?;
+            for entry in list.entries() {
+                let reference = entry.reference();
+                // Whatever its scopes say: a row kept to sessions isn't
+                // listed there.
+                if !is_agora(reference) {
+                    continue;
+                }
+                let index = reader.index(walk.opened)?;
+                let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
+                match reader.lookup(&mut walk, order, &hmacs, reference, &Take::Content) {
+                    Ok(Some(found)) if found.app_id() == Some(app_id) => return Ok(found),
+                    // Another project's, or one this host can't use.
+                    Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
+                    Err(stop) => return Err(stop),
+                }
+            }
+            Err(none().into())
+        })?
+        .ok_or_else(none)
+    }
+
     /// `reference` in the first scope of `order` that has it, `hmacs` being
     /// the scopes' hmacs with its own.
     fn lookup(
@@ -973,6 +1041,7 @@ impl Reader<'_> {
         order: &[Scope],
         hmacs: &[(Hash32, Vec<Hash32>)],
         reference: &Reference,
+        take: &Take,
     ) -> Result<Option<Found>, Stop> {
         for (scope, (scope_hmac, names)) in order.iter().zip(hmacs) {
             let at = |stop: Stop| stop.at(scope, &self.words());
@@ -990,6 +1059,7 @@ impl Reader<'_> {
                     &grant,
                     &names[0],
                     (scope, reference.as_str()),
+                    take,
                     None,
                 )
                 .map_err(at)?;
@@ -1014,7 +1084,7 @@ impl Reader<'_> {
             reader.prefetch(&mut walk)?;
             let hmacs = walk.hmacs;
             reader
-                .lookup(&mut walk, order, hmacs, &reference)?
+                .lookup(&mut walk, order, hmacs, &reference, &Take::Content)?
                 .ok_or_else(|| Failure::not_listed(name).into())
         })?
         .ok_or_else(no_directory)
@@ -1075,6 +1145,7 @@ impl Reader<'_> {
                             &grant,
                             name_hmac,
                             (scope, name),
+                            &Take::Content,
                             Some(&mut *kept),
                         )
                         .map_err(at)?;

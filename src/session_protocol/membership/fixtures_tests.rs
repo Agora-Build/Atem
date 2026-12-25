@@ -1885,6 +1885,7 @@ impl Runner {
                 device_list: Some(status.clone()),
                 ..Default::default()
             }),
+            caller: None,
         };
         let line = crate::status::device_list_line(&look, |ms| format!("@{ms}"))
             .unwrap()

@@ -2,13 +2,89 @@
 
 use anyhow::Result;
 use atem_core::token as core;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Role for RTC tokens.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Role {
     Publisher,
     Subscriber,
+}
+
+/// A token to build, whoever holds the certificate: this process, or the
+/// cred agent for an Agora connection's (`cred_token`). An RTC user is as
+/// `RtcAccount::parse` reads it; `issued_at` is a synced clock's time, or 0
+/// for the system clock's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TokenSpec {
+    Rtc {
+        channel: String,
+        rtc_user: String,
+        role: Role,
+        expire_secs: u32,
+        issued_at: u32,
+    },
+    /// RTC with an RTM login, for the RTC user when `rtm_user` is absent.
+    RtcRtm {
+        channel: String,
+        rtc_user: String,
+        role: Role,
+        expire_secs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rtm_user: Option<String>,
+    },
+    Rtm {
+        user: String,
+        expire_secs: u32,
+        issued_at: u32,
+    },
+}
+
+impl TokenSpec {
+    /// The token, for the App ID and certificate of its project.
+    pub fn build(&self, app_id: &str, app_certificate: &str) -> Result<String> {
+        match self {
+            TokenSpec::Rtc {
+                channel,
+                rtc_user,
+                role,
+                expire_secs,
+                issued_at,
+            } => build_token_rtc(
+                app_id,
+                app_certificate,
+                channel,
+                RtcAccount::parse(rtc_user),
+                *role,
+                *expire_secs,
+                *issued_at,
+            ),
+            TokenSpec::RtcRtm {
+                channel,
+                rtc_user,
+                role,
+                expire_secs,
+                rtm_user,
+            } => build_token_rtc_with_rtm(
+                app_id,
+                app_certificate,
+                channel,
+                RtcAccount::parse(rtc_user),
+                *role,
+                *expire_secs,
+                *expire_secs,
+                rtm_user.as_deref(),
+            ),
+            TokenSpec::Rtm {
+                user,
+                expire_secs,
+                issued_at,
+            } => build_token_rtm(app_id, app_certificate, user, *expire_secs, *issued_at),
+        }
+    }
 }
 
 /// Classify an RTC user identifier:
@@ -89,8 +165,7 @@ fn issue(issued_at: u32) -> core::Issue {
 }
 
 /// Build an Agora AccessToken2 for RTC. Auto-selects int-uid vs string-account path.
-/// An empty certificate means the project has none: no token, not an error.
-pub fn build_token_rtc(
+fn build_token_rtc(
     app_id: &str,
     app_certificate: &str,
     channel: &str,
@@ -99,9 +174,6 @@ pub fn build_token_rtc(
     expire_secs: u32,
     issued_at: u32,
 ) -> Result<String> {
-    if app_certificate.is_empty() {
-        return Ok(String::new());
-    }
     let request = core::RtcTokenRequest {
         app_id,
         app_certificate,
@@ -117,7 +189,7 @@ pub fn build_token_rtc(
 /// Build a combined RTC + RTM AccessToken2 (`BuildTokenWithRtm`). The RTC
 /// account is stored as a string (uid 0 -> "0"), and `rtm_user_id: None`
 /// reuses it for RTM; the RTM login lasts `token_expire_secs`.
-pub fn build_token_rtc_with_rtm(
+fn build_token_rtc_with_rtm(
     app_id: &str,
     app_certificate: &str,
     channel: &str,
@@ -127,9 +199,6 @@ pub fn build_token_rtc_with_rtm(
     privilege_expire_secs: u32,
     rtm_user_id: Option<&str>,
 ) -> Result<String> {
-    if app_certificate.is_empty() {
-        return Ok(String::new());
-    }
     let account = rtc_account.as_str();
     let request = core::RtcTokenRequest {
         app_id,
@@ -151,16 +220,13 @@ pub fn build_token_rtc_with_rtm(
 }
 
 /// Build an Agora AccessToken2 for RTM.
-pub fn build_token_rtm(
+fn build_token_rtm(
     app_id: &str,
     app_certificate: &str,
     user_id: &str,
     expire_secs: u32,
     issued_at: u32,
 ) -> Result<String> {
-    if app_certificate.is_empty() {
-        return Ok(String::new());
-    }
     let request = core::RtmTokenRequest {
         app_id,
         app_certificate,
@@ -179,7 +245,6 @@ pub fn decode_token(token: &str) -> Result<TokenInfo> {
         app_id: d.app_id,
         issue_ts: d.issued_at,
         expire: d.expire,
-        salt: d.salt,
         services: d
             .services
             .into_iter()
@@ -211,7 +276,6 @@ pub struct TokenInfo {
     pub app_id: String,
     pub issue_ts: u32,
     pub expire: u32,
-    pub salt: u32,
     pub services: Vec<ServiceInfo>,
 }
 
@@ -477,17 +541,44 @@ mod tests {
     const TEST_APP_ID: &str = "970CA35de60c44645bbae8a215061b33";
     const TEST_APP_CERT: &str = "5CFd2fd1755d40ecb72977518be15d3b";
 
+    /// A spec builds each kind for the project it is given; with no
+    /// certificate there is no token.
     #[test]
-    fn empty_certificate_returns_empty_rtc_token() {
-        let token =
-            build_token_rtc("appid", "", "chan", RtcAccount::parse("0"), Role::Publisher, 3600, 1000000).unwrap();
-        assert!(token.is_empty());
-    }
-
-    #[test]
-    fn empty_certificate_returns_empty_rtm_token() {
-        let token = build_token_rtm("appid", "", "user", 3600, 1000000).unwrap();
-        assert!(token.is_empty());
+    fn a_spec_builds_its_kind() {
+        let rtc = |rtm_user: Option<&str>| TokenSpec::RtcRtm {
+            channel: "c".into(),
+            rtc_user: "7".into(),
+            role: Role::Subscriber,
+            expire_secs: 600,
+            rtm_user: rtm_user.map(str::to_string),
+        };
+        let users = |spec: &TokenSpec| {
+            let token = spec.build(TEST_APP_ID, TEST_APP_CERT).unwrap();
+            let info = decode_token(&token).unwrap();
+            assert_eq!(info.app_id, TEST_APP_ID);
+            let users: Vec<_> = info
+                .services
+                .into_iter()
+                .map(|s| (s.rtc_user_id, s.rtm_user_id))
+                .collect();
+            users
+        };
+        let some = |user: &str| Some(user.to_string());
+        assert_eq!(
+            users(&rtc(None)),
+            [(some("7"), None), (None, some("7"))]
+        );
+        assert_eq!(
+            users(&rtc(Some("alice"))),
+            [(some("7"), None), (None, some("alice"))]
+        );
+        let rtm = TokenSpec::Rtm {
+            user: "bob".into(),
+            expire_secs: 600,
+            issued_at: 0,
+        };
+        assert_eq!(users(&rtm), [(None, some("bob"))]);
+        assert!(rtm.build(TEST_APP_ID, "").is_err());
     }
 
     #[test]
@@ -595,22 +686,6 @@ mod tests {
         let service_types: Vec<u16> = info.services.iter().map(|s| s.service_type).collect();
         assert!(service_types.contains(&core::SERVICE_RTC));
         assert!(service_types.contains(&core::SERVICE_RTM));
-    }
-
-    #[test]
-    fn rtc_with_rtm_empty_cert_returns_empty() {
-        let token = build_token_rtc_with_rtm(
-            "appid",
-            "",
-            "channel",
-            RtcAccount::parse("user"),
-            Role::Publisher,
-            3600,
-            3600,
-            None,
-        )
-        .unwrap();
-        assert!(token.is_empty());
     }
 
     #[test]
@@ -904,28 +979,6 @@ mod tests {
             .expect("RTC service missing");
         // Subscriber = joinChannel only (no publish privileges)
         assert_eq!(rtc.privileges.len(), 1);
-    }
-
-    // ── Empty-cert paths ──────────────────────────────────────────────────
-
-    #[test]
-    fn build_token_rtc_int_uid_empty_cert_returns_empty() {
-        let t = build_token_rtc(
-            "appid", "", "chan", RtcAccount::parse("42"),
-            Role::Publisher, 3600, 0,
-        )
-        .unwrap();
-        assert!(t.is_empty());
-    }
-
-    #[test]
-    fn build_token_rtc_with_rtm_separate_empty_cert_returns_empty() {
-        let t = build_token_rtc_with_rtm(
-            "appid", "", "chan", RtcAccount::parse("42"),
-            Role::Publisher, 3600, 3600, Some("rtm_user"),
-        )
-        .unwrap();
-        assert!(t.is_empty());
     }
 
     // ── Decode display + payload round-trip ───────────────────────────────

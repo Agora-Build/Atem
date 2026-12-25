@@ -926,7 +926,7 @@ pub struct SessionMessage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FamilyMessage {
     pub family: String,
-    /// `None` for messages without `data` (e.g. `{"type":"projectListRequest"}`).
+    /// `None` for messages without `data`.
     pub data: Option<Value>,
     pub binding: Option<Binding>,
     /// A terminal-v1 request, typed (`None` for every other message).

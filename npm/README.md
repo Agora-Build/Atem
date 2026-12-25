@@ -1,6 +1,6 @@
 # @agora-build/atem
 
-A terminal that connects builders, Agora platform, and AI agents. Manage Agora projects and tokens, route tasks between [Astation](https://github.com/Agora-Build/Astation) and AI coding agents, and more -- all from a single CLI/TUI.
+A terminal that connects builders, Agora platform, and AI agents. Make Agora tokens, run local test servers, route tasks between [Astation](https://github.com/Agora-Build/Astation) and AI coding agents, and more -- all from a single CLI/TUI.
 
 ## Install
 
@@ -29,24 +29,18 @@ atem                                    # Launch TUI
 atem repl                               # Interactive REPL with AI command interpretation
 ```
 
-### Authentication
+### Pairing
 
 ```bash
-atem login                              # Log in with Agora Console (opens browser)
-atem logout                             # Log out from SSO
-atem status                             # Account, pairing, verification, credentials, Astation link, sessions, Memory (read-only)
+atem status                             # Pairing, verification, the Agora connection, credentials, Astation link, sessions, Memory (read-only)
 atem pair                               # Pair with Astation and verify this device (shows the status when already paired and verified)
-atem unpair [--yes]                     # Remove the Astation pairing (asks first; your own login stays)
+atem unpair [--yes]                     # Remove the Astation pairing (asks first)
 ```
 
-`atem login` unlocks a limited set: project list, tokens for the active
-project, and the dev servers (`serv rtc`, `serv convo`, `serv webhooks`).
-Pairing with Astation unlocks the full set: vault, sync, memory, skills,
-`atem cred`, and Astation-driven terminal viewing, chat and mark
-tasks. `serv files`, `config`, and tokens from
-`AGORA_APP_ID`/`AGORA_APP_CERTIFICATE` need neither. The Agora tools always
-use your own `atem login`, on a paired machine too: Astation doesn't share
-its login with the host.
+Vault, sync, memory, skills, `atem cred`, your Agora connections, and
+Astation-driven terminal viewing, chat and mark tasks need a pairing with
+Astation. `serv files`, `serv webhooks`, `config`, and tokens and test servers
+with `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` set work without it.
 
 `atem pair` pairs this machine with Astation, then verifies the device:
 atem and your Astation device (a Mac, an iPhone or an Android phone: the
@@ -57,9 +51,8 @@ never from piped input or keys typed earlier, so run `atem pair` in an
 interactive terminal. If verification fails, the pairing stays saved, Astation
 is told, and `atem pair` exits nonzero; run `atem pair` again to retry (it
 verifies the saved pairing and pairs nothing again). A connected session alone does not
-mean the device is verified; check `atem status`. Pairing signs nobody in:
-Agora API calls (`atem project list`) use your own `atem login`. One pairing
-at a time: `atem unpair` removes it and keeps your own login.
+mean the device is verified; check `atem status`. One pairing at a time:
+`atem unpair` removes it.
 
 Pairing lets every manager device of your account start agents on this
 machine, as your user. So before it connects, `atem pair` says so and asks
@@ -85,7 +78,6 @@ running`.
 ```bash
 atem cred unlock                        # Unlock this device's keys (approve on your Astation device)
 atem cred lock                          # Wipe unlocked keys and stop the cred agent
-atem cred projects                      # Send known Git projects to Astation's credential picker (keys must be unlocked)
 ```
 
 This device's keys are sealed on disk under a storage key held by its
@@ -99,11 +91,6 @@ Run atem pair first.` and never starts pairing or verification.
 `atem cred lock` then `atem cred unlock` to pick up the new agent (the unlock
 first updates Atem's runtime, which starts the agent, to the new build).
 
-`atem cred projects` sends this repo's Git remote, and the project names atem
-remembers, to Astation's credential picker, encrypted to the paired Astation. An
-unlocked atem also sends it on its own whenever it connects to Astation (the
-TUI, `atem pair`, and right after `atem cred unlock`), so you need
-`atem cred projects` only to send it right away from another repo.
 `atem cred get NAME` (the value on stdout: this repo's, project's, host's, else
 every host's), `atem cred list` (names, never values) and `atem cred default`
 (what a service alone means here) read the account's credentials from
@@ -112,14 +99,7 @@ device's unlocked keys. Until a manager has saved credentials in Astation's
 Credentials editor the list is empty. See the
 [encryption design](https://github.com/Agora-Build/Atem/blob/main/designs/e2e-encryption.md).
 
-Updated clients and cred agents retain the remote's original capitalization,
-such as `github.com/Agora-Build/Atem`; project identity and duplicate checks
-ignore case. Older clients/agents may report lowercase names. Reports are
-encrypted even when memory encryption is off and can remain in the picker
-after the sending command exits. You can also enter another Git remote in
-Astation's Credentials editor.
-
-See [pairing, unlocking and project suggestions](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
+See [pairing, unlocking and credentials](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
 for the steps when Atem runs on another machine and for upgrade troubleshooting.
 
 ### Tokens
@@ -138,15 +118,20 @@ atem token rtm decode <token>           # Decode existing Signaling (RTM) token
 The token code is also a Rust library, `atem-core`, in the
 [GitHub repository](https://github.com/Agora-Build/Atem/tree/main/crates/atem-core). The npm package installs the CLI only.
 
-### Projects
+### Agora projects
 
-```bash
-atem project list                       # List Agora projects
-atem project list --show-certificates   # List with app certificates visible
-atem project use <N>                    # Set active project by index (1-based)
-atem project use <APP_ID>               # Set active project by App ID
-atem project show                       # Show current active project
-```
+`atem token`, `atem serv rtc` and `atem serv convo` take their Agora project,
+in this order, from:
+
+1. `AGORA_APP_ID` with `AGORA_APP_CERTIFICATE`, on any machine, paired or not;
+2. `AGORA_APP_ID` alone: the Agora connection with that App ID, among those
+   you can use here;
+3. the default Agora connection (`atem cred default Agora:prod` sets it here);
+   for `serv convo`, the connection or App ID its `convo.toml` names.
+
+Each says on stderr which one it used. A connection's certificate is never
+shown and never leaves the cred agent, which signs each token, so the device
+must be unlocked (`atem cred unlock`).
 
 ### Configuration
 
@@ -154,7 +139,6 @@ atem project show                       # Show current active project
 atem config show                        # Show resolved config
 atem config set astation_ws <URL>       # Set Astation WebSocket URL
 atem config set astation_relay_url <URL> # Set Astation relay URL
-atem config clear                       # Clear active project selection
 ```
 
 ### Vault (shared cross-agent context)
@@ -273,9 +257,9 @@ done
 
 **`serv convo`** — ConvoAI voice agent: live transcription (RTM), preset selection, avatar (Akool, LiveAvatar, Anam), RTC Stats, API History, camera toggle, RTC encryption (key + salt forwarded to the agent), HIPAA mode (routes via `/hipaa/api/...`), audio dump.
 
-`--background` re-execs as a detached daemon: parent POSTs `/join`, registers in `~/.config/atem/servers/<channel>.json`, exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `atem serv kill` SIGTERMs the daemon, which catches the signal and POSTs `/leave` before exiting. Daemon log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked.
+`--background` re-execs as a detached daemon: parent POSTs `/join`, registers in `~/.config/atem/servers/<channel>.json`, exits. The daemon polls Agora's `GET /agents/{id}` every 60s and writes the status (RUNNING/IDLE/STOPPED/…) back into the registry — `atem serv list` reads it without making any network calls. `atem serv kill` SIGTERMs the daemon, which catches the signal and POSTs `/leave` before exiting. If that can't be sent, `serv kill` says that the voice agent wasn't told to leave and ends at its idle timeout. Daemon log file (`<channel>.log`) contains the `/join` URL and request body with secrets masked.
 
-**`serv attach <id>`** — opens a foreground HTTPS UI bound to a running convo daemon's channel. The page hides Start/Stop because the daemon owns the agent; you Join to talk to the live agent. Encryption / HIPAA / geofence read from the same `convo.toml` so the local SDK matches what the daemon used.
+**`serv attach <id>`** — opens a foreground HTTPS UI bound to a running convo daemon's channel. The page hides Start/Stop because the daemon owns the agent; you Join to talk to the live agent. It joins the Agora project the agent was started in. Encryption / HIPAA / geofence read from the same `convo.toml` so the local SDK matches what the daemon used.
 
 **`serv rtc`** — RTC test page: join/leave, publish/subscribe audio+video, token generation, RTM messaging, RTC encryption (8 modes; gcm2 modes auto-generate a copyable salt).
 
@@ -285,7 +269,7 @@ done
 
 **Access code.** Every `atem serv` page and API needs the access code in the URL it prints (`https://…:8443/?t=…`), new at each start. Opening that URL sets a cookie for the server and drops the code from the address bar; without it, every path is a plain 404, so other devices on your network can't find or use the server. To share a page, use its **Copy link** button: it copies the page's address, on whichever host you opened it, with the code added back (on plain HTTP away from localhost, where browsers allow no clipboard, it shows the link to copy). Background servers print it too (`atem serv files`, `rtc`, `webhooks`), and their log has it. For `serv webhooks` only the live console needs it: Agora's POSTs to `/webhook` keep the URL you registered. In the ConvoAI page's API History, credentials are masked on screen; **Copy with full credentials** copies the requests with them.
 
-**Channel placeholders** — `--channel` accepts `{appid}` (first 12 chars of the active app id) and `{ts}` (unix epoch seconds at startup). Useful in for-loops to match the auto-gen channel format.
+**Channel placeholders** — `--channel` accepts `{appid}` (first 12 chars of the app id) and `{ts}` (unix epoch seconds at startup). Useful in for-loops to match the auto-gen channel format.
 
 ### AI Agents
 
@@ -312,9 +296,9 @@ worker` process. Closing the terminal window or hiding it (prefix, then `h`)
 leaves the session running; `atem agent attach` reopens it. Several Claude
 and Codex sessions can run at once, and they keep running if the runtime
 itself restarts. The runtime also holds this machine's one Astation
-connection: `atem pair`, `atem cred unlock` and `atem cred
-projects` run on it (they start the runtime if needed) and never open their
-own, so pairing never disconnects a running session. When an agent that
+connection: `atem pair` and `atem cred unlock` run on it (they start the
+runtime if needed) and never open their own, so pairing never disconnects a
+running session. When an agent that
 printed something ends, its last output and a short summary are saved under
 `~/.config/atem/logs/<session id>/`.
 
@@ -419,8 +403,6 @@ set `hooks = false` under `[codex]` in `~/.config/atem/config.toml` — the next
 |------|-------------|
 | **Main Menu** | Navigate between features |
 | **Agent Sessions** | The runtime's Claude/Codex sessions: launch or attach |
-| **Token Gen** | Generate Agora RTC/RTM tokens locally |
-| **Projects** | Browse Agora projects via API |
 
 ## Supported Platforms
 

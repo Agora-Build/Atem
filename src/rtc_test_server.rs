@@ -1,6 +1,9 @@
 use anyhow::Result;
 use std::net::SocketAddr;
 
+use crate::creds::Exit;
+use crate::creds::agora::{self, Project};
+use crate::creds::cmd::Lookups;
 use crate::web_server::browser::open_browser;
 use crate::web_server::net::{get_lan_ip, sslip_host};
 use crate::web_server::tunnels::field;
@@ -29,7 +32,7 @@ pub struct RtcTestConfig {
 }
 
 /// A registered background server tracked via a JSON file.
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Default)]
 pub struct ServerEntry {
     pub id: String,
     pub pid: u32,
@@ -39,6 +42,10 @@ pub struct ServerEntry {
     pub local_url: String,
     pub network_url: String,
     pub started_at: u64,
+    /// The App ID the voice agent was started with (convo only):
+    /// `atem serv attach` joins that project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
     /// Last status returned by Agora's GET /agents/{id} (convo only).
     /// Polled by the daemon every 60s. None on initial registration
     /// before the first poll completes.
@@ -47,6 +54,10 @@ pub struct ServerEntry {
     /// Unix seconds when last_status was last updated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checked_at: Option<u64>,
+    /// Why the voice agent couldn't be told to leave (convo only), written by
+    /// a daemon that ends: `atem serv kill` says it and removes the entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_told: Option<String>,
     /// The page's other URLs as printed at start (`Cloudflared`, `Ngrok`,
     /// `Custom`), each with the access code, filled in once the daemon's
     /// tunnels reported.
@@ -109,9 +120,36 @@ pub fn unregister_server(id: &str) -> Result<()> {
     }
 }
 
-/// Check if a PID is still alive using kill(pid, 0).
+/// The entry of server `id`, `None` when there is none.
+pub fn read_entry(id: &str) -> Result<Option<ServerEntry>> {
+    match std::fs::read(servers_dir().join(format!("{id}.json"))) {
+        Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Changes the entry of server `id`, if it has one: for its daemon, its only
+/// writer.
+pub fn update_entry(id: &str, change: impl FnOnce(&mut ServerEntry)) {
+    if let Ok(Some(mut entry)) = read_entry(id) {
+        change(&mut entry);
+        let _ = register_server(&entry);
+    }
+}
+
+/// What is said when the voice agent of server `id` couldn't be told to
+/// leave.
+pub fn not_told(id: &str, why: &str) -> String {
+    format!("The voice agent of '{id}' wasn't told to leave ({why}); it ends at its idle timeout.")
+}
+
+/// Whether process `pid` runs. On Linux one that ended and is never reaped
+/// (a container without an init) doesn't.
 fn is_pid_alive(pid: u32) -> bool {
-    unsafe { libc::kill(pid as i32, 0) == 0 }
+    let ended = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|rest| rest.starts_with('Z')));
+    !ended && unsafe { libc::kill(pid as i32, 0) == 0 }
 }
 
 /// List all registered servers, filtering out dead PIDs.
@@ -146,30 +184,36 @@ fn list_servers() -> Vec<ServerEntry> {
     servers
 }
 
-/// Kill a single server by ID.
-fn kill_server(id: &str) -> Result<()> {
-    let path = servers_dir().join(format!("{}.json", id));
-    if !path.exists() {
-        anyhow::bail!("No server with id '{}'", id);
+/// Ends `servers` and removes their entries. A ConvoAI daemon first tells its
+/// voice agent to leave; one that couldn't is said.
+fn kill_servers(servers: &[ServerEntry]) -> Result<()> {
+    for s in servers.iter().filter(|s| is_pid_alive(s.pid)) {
+        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
     }
-    let data = std::fs::read_to_string(&path)?;
-    let server: ServerEntry = serde_json::from_str(&data)?;
-    if is_pid_alive(server.pid) {
-        unsafe { libc::kill(server.pid as i32, libc::SIGTERM); }
+    for s in servers {
+        if s.kind == "convo" && let Some(why) = daemon_ended(s) {
+            println!("{}", not_told(&s.id, &why));
+        }
+        // The daemon may have removed it itself.
+        unregister_server(&s.id)?;
     }
-    // The daemon may unregister itself as soon as SIGTERM is delivered.
-    unregister_server(id)?;
     Ok(())
 }
 
-/// Kill all registered servers.
-fn kill_all_servers() -> Result<()> {
-    let servers = list_servers();
-    for s in &servers {
-        unsafe { libc::kill(s.pid as i32, libc::SIGTERM); }
-        let _ = unregister_server(&s.id);
+/// Waits until the ConvoAI daemon of `server` is done with its voice agent:
+/// it removed its entry, or wrote there why the agent wasn't told to leave,
+/// or it ended before it had an agent.
+fn daemon_ended(server: &ServerEntry) -> Option<String> {
+    loop {
+        let alive = is_pid_alive(server.pid);
+        match read_entry(&server.id) {
+            Ok(None) => return None,
+            Ok(Some(entry)) if entry.not_told.is_some() => return entry.not_told,
+            // Unchanged, or read while it was written.
+            _ if !alive => return None,
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
     }
-    Ok(())
 }
 
 // ── CLI command handlers ────────────────────────────────────────────────
@@ -322,6 +366,9 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
     if !s.channel.is_empty() {
         line("Channel:", s.channel.clone());
     }
+    if let Some(app_id) = &s.app_id {
+        line("App ID:", app_id.clone());
+    }
     if !s.local_url.is_empty() {
         line("Local:", s.local_url.clone());
     }
@@ -355,8 +402,8 @@ fn server_info(s: &ServerEntry, now: u64, dir: &std::path::Path) -> String {
 
 pub fn cmd_kill_server(id: &str) -> Result<()> {
     let id = resolve_id_or_index(id)?;
-    let id = id.as_str();
-    kill_server(id)?;
+    let server = read_entry(&id)?.ok_or_else(|| anyhow::anyhow!("No server with id '{id}'"))?;
+    kill_servers(&[server])?;
     println!("Killed server '{}'", id);
     Ok(())
 }
@@ -367,16 +414,18 @@ pub fn cmd_kill_all_servers() -> Result<()> {
         println!("No running servers.");
         return Ok(());
     }
-    let count = servers.len();
-    kill_all_servers()?;
-    println!("Killed {} server(s).", count);
+    kill_servers(&servers)?;
+    println!("Killed {} server(s).", servers.len());
     Ok(())
 }
 
 /// Run the HTTPS server for RTC testing.
 pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
-    let app_id = crate::config::ProjectCache::resolve_app_id(None)?;
-    let app_certificate = crate::config::ProjectCache::resolve_app_certificate(None)?;
+    let lookups = Arc::new(if config._daemon { Lookups::handed() } else { Lookups::default() });
+    let project = Project::resolve(&lookups, agora::DEFAULT)
+        .await
+        .map_err(|failure| Exit::of("atem serv rtc", &failure))?;
+    let app_id = project.app_id().to_string();
 
     // Resolve channel: explicit --channel wins, else auto-generate
     // `atem-rtc-<app_id[..12]>-<ts>-<rand4>` so each run gets a unique
@@ -457,14 +506,16 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         // The daemon must bind this port before it can announce its tunnels.
         drop(listener);
         let tunnels = crate::web_server::tunnels::BackgroundReport::new()?;
-        let mut child = std::process::Command::new(exe)
+        let mut daemon = std::process::Command::new(exe);
+        daemon
             .args(&daemon_args)
             .env(crate::web_server::access::ENV, access.code())
             .env(crate::web_server::tunnels::REPORT_ENV, tunnels.path())
             .stdin(std::process::Stdio::null())
             .stdout(log_file.try_clone()?)
-            .stderr(log_file)
-            .spawn()?;
+            .stderr(log_file);
+        lookups.hand_to(&mut daemon);
+        let mut child = daemon.spawn()?;
 
         let mut entry = ServerEntry {
             id: sid.clone(),
@@ -478,9 +529,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
 
@@ -516,19 +565,15 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         };
         register_server(&entry)?;
     }
 
     // ── Foreground output ───────────────────────────────────────────────
-    let project_name = crate::config::ProjectCache::name_for_app_id(&app_id);
     println!("RTC Test Server running:");
 
-    let app_id = Arc::new(app_id);
-    let app_certificate = Arc::new(app_certificate);
+    let project = Arc::new(project);
     let channel = Arc::new(channel);
     let expire_secs = config.expire_secs;
     let rtc_user_id = Arc::new(config.rtc_user_id);
@@ -539,8 +584,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         loop {
             let (stream, peer) = listener.accept().await?;
             let acceptor = acceptor.clone();
-            let app_id = app_id.clone();
-            let app_certificate = app_certificate.clone();
+            let project = project.clone();
             let channel = channel.clone();
             let rtc_user_id = rtc_user_id.clone();
             let rtm_user_id = rtm_user_id.clone();
@@ -560,8 +604,7 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
                     tls_stream,
                     peer,
                     &access,
-                    &app_id,
-                    &app_certificate,
+                    &project,
                     &channel,
                     expire_secs,
                     rtc_user_id.as_deref(),
@@ -579,8 +622,8 @@ pub async fn run_server(mut config: RtcTestConfig) -> Result<()> {
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
         println!();
         field("App ID", &app_id);
-        if let Some(ref name) = project_name {
-            field("Project", name);
+        if let Some(connection) = project.connection() {
+            field("Connection", connection);
         }
         field("Channel", &channel);
         println!();
@@ -604,8 +647,7 @@ async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     _peer: SocketAddr,
     access: &crate::web_server::access::AccessCode,
-    app_id: &str,
-    app_certificate: &str,
+    project: &Project,
     default_channel: &str,
     expire_secs: u32,
     rtc_user_id: Option<&str>,
@@ -643,7 +685,7 @@ async fn handle_connection(
             let default_uid = rtc_user_id.unwrap_or("0");
             let default_rtm_uid = rtm_user_id.unwrap_or(default_uid);
             let html = build_html_page(
-                app_id, default_channel, default_uid, with_rtm, default_rtm_uid,
+                project.app_id(), project.connection(), default_channel, default_uid, with_rtm, default_rtm_uid,
             );
             crate::web_server::request::send_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes()).await?;
         }
@@ -664,7 +706,7 @@ async fn handle_connection(
         ("POST", "/api/token") => {
             let body = crate::web_server::request::extract_body(&request);
             crate::web_server::token_endpoint::handle_token_api(
-                &mut stream, &body, app_id, app_certificate, expire_secs, with_rtm, rtm_user_id,
+                &mut stream, &body, project, expire_secs, with_rtm, rtm_user_id,
             )
             .await?;
         }
@@ -679,6 +721,7 @@ async fn handle_connection(
 /// Build the self-contained HTML page for RTC testing.
 fn build_html_page(
     app_id: &str,
+    connection: Option<&str>,
     default_channel: &str,
     default_uid: &str,
     with_rtm: bool,
@@ -688,13 +731,7 @@ fn build_html_page(
     // into Agora Console / SDK params, and the truncated `abc...wxyz`
     // form caused enough "is that the right project?" confusion.
     let app_id_display = app_id.to_string();
-    // "App ID" or "App ID (Project Name)" — project name comes from the
-    // project cache when the active app_id matches a known project. The
-    // parenthetical is omitted when app_id came from --app-id / env var.
-    let app_id_label = match crate::config::ProjectCache::name_for_app_id(app_id) {
-        Some(name) => format!("App ID ({})", crate::web_server::html::escape(&name)),
-        None => "App ID".to_string(),
-    };
+    let app_id_label = crate::web_server::html::app_id_label(connection);
 
     // Fragments that are only rendered when --with-rtm is active.
     let rtm_css = if with_rtm {
@@ -1610,9 +1647,7 @@ mod tests {
             local_url: local.into(),
             network_url: lan.into(),
             started_at: 1_000_000,
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -1717,7 +1752,7 @@ mod tests {
             started_at: 1700000000,
             last_status: Some("RUNNING".into()),
             last_checked_at: Some(1700000060),
-            links: Vec::new(),
+            ..Default::default()
         };
         let json = serde_json::to_string(&e).unwrap();
         let back: ServerEntry = serde_json::from_str(&json).unwrap();
@@ -1762,7 +1797,7 @@ mod tests {
     fn html_page_contains_app_id_and_channel() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "my-test-channel", "0", false, "0",
+            "abc123def456ghij", None, "my-test-channel", "0", false, "0",
         );
         // Full App ID is shown in both the visible header and the
         // JS config — truncation was removed; operators want to copy
@@ -1777,7 +1812,7 @@ mod tests {
     fn html_page_has_rtm_section_when_enabled() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "chan", "42", true, "alice",
+            "abc123def456ghij", None, "chan", "42", true, "alice",
         );
         // RTM SDK loaded
         assert!(html.contains("agora-rtm"), "RTM SDK script missing");
@@ -1793,7 +1828,7 @@ mod tests {
     fn html_page_has_no_rtm_section_when_disabled() {
         let _profile = crate::test_profile::temp();
         let html = build_html_page(
-            "abc123def456ghij", "chan", "42", false, "0",
+            "abc123def456ghij", None, "chan", "42", false, "0",
         );
         assert!(!html.contains("Signaling"),   "RTM UI should not render without --with-rtm");
         assert!(!html.contains("rtmLoginBtn"), "RTM button should not render");

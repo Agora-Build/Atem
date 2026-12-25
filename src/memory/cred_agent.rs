@@ -20,8 +20,8 @@ use atem_client::session::keys::ItemResult;
 
 use crate::memory::account_keys::{AccountKeys, CryptOp, CryptOut, MISSING_KEY};
 use crate::memory::cred_keys::{
-    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredScope, Holder, LIST_UNAVAILABLE, Opened,
-    OpenedContent,
+    CREDS_VERSION, Coded, CredHmacs, CredKeyring, CredRow, CredScope, Holder, LIST_UNAVAILABLE,
+    Opened, OpenedContent,
 };
 use crate::memory::custody;
 use crate::memory::custody_grant;
@@ -33,6 +33,7 @@ use crate::memory::storage_key::{
 };
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
+use crate::token::TokenSpec;
 
 /// Every request carries `"v": PROTOCOL_VERSION`; the agent answers any
 /// other version with an error, so an old agent and a newer CLI fail clearly.
@@ -121,10 +122,6 @@ pub const RESET: &str = "To set this device up again: run `atem unpair`, then `a
 pub enum Request {
     Status,
     PublicKeys,
-    CredentialProjects {
-        astation_id: String,
-        current_project: Option<String>,
-    },
     /// Keys handed over at a verification (same-user socket): the agent
     /// holds them unlocked until the first custody rotation seals their
     /// storage key to the custodians.
@@ -191,17 +188,20 @@ pub enum Request {
         #[serde(default)]
         names: Vec<String>,
     },
-    /// "Reading" step 7: what the row of the reference `name` in `scope`
-    /// (its value's `c1.` text `value`) gives its reader, by its kind, under
-    /// the scope grant `grant` (`Opened`); only the asking command gets it,
-    /// on this same-user socket.
-    CredOpen {
-        grant: GrantWire,
-        row: SignedWire,
-        value: String,
-        name: String,
-        scope: CredScope,
+    /// "Reading" step 7: what a row gives its reader, by its kind
+    /// (`Opened`); only the asking command gets it, on this same-user
+    /// socket.
+    CredOpen(CredRow),
+    /// An Agora token signed with the certificate of the row's connection
+    /// (designs/credentials.md "Connections on the host"): the token and
+    /// the App ID, never the certificate.
+    CredToken {
+        credential: CredRow,
+        token: TokenSpec,
     },
+    /// What a start request carries in place of the row's reference
+    /// (`CredKeyring::key`): for Atem's own code, printed by no command.
+    CredKey(CredRow),
     /// Unlock custody (custody.rs; e2e-encryption.md "Unlock custody
     /// (#234)"): a rotation, its copies sealed to the custodians at the
     /// committed head this agent reads itself. `created_at` is a reading of
@@ -273,9 +273,6 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
-    CredentialProjects {
-        report: super::credential_projects::ProjectReportWire,
-    },
     Status {
         unlocked: bool,
         storage_kid: Option<String>,
@@ -287,8 +284,8 @@ pub enum Reply {
         /// older than them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<u32>,
-        /// The account Credentials ops the agent serves (`cred_hmacs`,
-        /// `cred_open`: `CREDS_VERSION`); absent from an agent older than
+        /// The account Credentials ops the agent serves (`CREDS_VERSION`);
+        /// absent from an agent older than
         /// them (#236 question 6).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         creds: Option<u32>,
@@ -335,6 +332,13 @@ pub enum Reply {
     /// The list of names, as its sealed JSON.
     CredNames {
         list: String,
+    },
+    /// A token an Agora connection signed, and its App ID.
+    CredToken {
+        token: String,
+        app_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
     },
     /// An opened repos document's bytes, base64.
     ProjectRepos {
@@ -1533,45 +1537,6 @@ impl CredAgent {
     fn handle_request(&mut self, request: Request) -> Result<Reply> {
         match request {
             Request::Status => Ok(self.status()),
-            Request::CredentialProjects {
-                astation_id,
-                current_project,
-            } => {
-                let _lock = TrustStore::lock(&self.paths.trust)?;
-                let trust = TrustStore::load_from(&self.paths.trust)?;
-                if trust.revoked().is_some() {
-                    bail!("device verification was revoked");
-                }
-                let entry = trust
-                    .verified(&astation_id)
-                    .ok_or_else(|| anyhow!("Astation is not verified"))?;
-                let unlocked = self.unlocked()?;
-                if entry.device_id != unlocked.device_id
-                    || entry.sign_gen != 1
-                    || entry.device_pub != STANDARD.encode(unlocked.keys.device_pub())
-                    || entry.device_sign_pub != STANDARD.encode(unlocked.keys.device_sign_pub())
-                {
-                    bail!("project report identity changed");
-                }
-                if let Some(label) = current_project.as_deref() {
-                    super::project_names::remember_label(
-                        &self.paths.project_names,
-                        &entry.data_account,
-                        label,
-                    )?;
-                }
-                let names =
-                    super::project_names::ProjectNames::load_from(&self.paths.project_names)?;
-                let report = super::credential_projects::seal_report(
-                    &unlocked.keys,
-                    &entry.data_account,
-                    &entry.device_id,
-                    &*decode32(&entry.astation_enc_pub, "Astation encryption key")?,
-                    names.project_labels(&entry.data_account),
-                    current_project.as_deref(),
-                )?;
-                Ok(Reply::CredentialProjects { report })
-            }
             Request::PublicKeys => {
                 let unlocked = self.unlocked()?;
                 Ok(Reply::PublicKeys {
@@ -1623,25 +1588,19 @@ impl CredAgent {
                 let scopes = self.creds.hmacs(&holder, &grant, &scopes, &names)?;
                 Ok(Reply::CredHmacs { scopes })
             }
-            Request::CredOpen {
-                grant,
-                row,
-                value,
-                name,
-                scope,
-            } => {
+            Request::CredOpen(row) => {
                 let holder = self.cred_holder()?;
-                let Opened { content, sessions } = self
-                    .creds
-                    .open(&holder, &grant, &row, &value, &name, &scope)?;
-                Ok(match content {
-                    OpenedContent::Value(value) => Reply::CredValue {
-                        value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
-                        sessions,
-                    },
-                    OpenedContent::Connection(public) => Reply::CredConnection { public, sessions },
-                    OpenedContent::Names(list) => Reply::CredNames { list },
-                })
+                self.creds.open(&holder, &row).map(Reply::from)
+            }
+            Request::CredToken { credential, token } => {
+                let holder = self.cred_holder()?;
+                self.creds
+                    .token(&holder, &credential, &token)
+                    .map(Reply::from)
+            }
+            Request::CredKey(row) => {
+                let holder = self.cred_holder()?;
+                self.creds.key(&holder, &row).map(Reply::from)
             }
             Request::CustodyBegin {
                 created_at,
@@ -2120,24 +2079,28 @@ impl CredAgent {
     }
 }
 
+impl From<Opened> for Reply {
+    fn from(Opened { content, sessions }: Opened) -> Self {
+        match content {
+            OpenedContent::Value(value) => Reply::CredValue {
+                value_b64: Zeroizing::new(STANDARD.encode(value.as_bytes())),
+                sessions,
+            },
+            OpenedContent::Connection(public) => Reply::CredConnection { public, sessions },
+            OpenedContent::Names(list) => Reply::CredNames { list },
+            OpenedContent::Token { token, app_id } => Reply::CredToken {
+                token,
+                app_id,
+                sessions,
+            },
+        }
+    }
+}
+
 /// How callers talk to the agent: over its socket (`CredAgentClient`), or
 /// in process (`Mutex<CredAgent>`, used by tests and by the socket server).
 pub trait CredAgentApi: Send + Sync {
     fn call(&self, request: Request) -> Result<Reply>;
-
-    fn credential_projects(
-        &self,
-        astation_id: &str,
-        current_project: Option<String>,
-    ) -> Result<super::credential_projects::ProjectReportWire> {
-        match self.call(Request::CredentialProjects {
-            astation_id: astation_id.into(),
-            current_project,
-        })? {
-            Reply::CredentialProjects { report } => Ok(report),
-            _ => unexpected(),
-        }
-    }
 
     /// K rotation v2: a manager's state and grants (`key_put`'s items),
     /// judged at the committed head; each item's result and what counts
@@ -2262,23 +2225,10 @@ pub trait CredAgentApi: Send + Sync {
         }
     }
 
-    /// Account Credentials: `cred_open`, what the row of `name` in `scope`
-    /// gives its reader, under its scope grant.
-    fn cred_open(
-        &self,
-        grant: &GrantWire,
-        row: &SignedWire,
-        value: &str,
-        name: &str,
-        scope: CredScope,
-    ) -> Result<Opened> {
-        let (content, sessions) = match self.call(Request::CredOpen {
-            grant: grant.clone(),
-            row: row.clone(),
-            value: value.into(),
-            name: name.into(),
-            scope,
-        })? {
+    /// Account Credentials: what `request` (`cred_open`, `cred_token` or
+    /// `cred_key`) gives of its row.
+    fn cred_row(&self, request: Request) -> Result<Opened> {
+        let (content, sessions) = match self.call(request)? {
             Reply::CredValue {
                 value_b64,
                 sessions,
@@ -2287,6 +2237,11 @@ pub trait CredAgentApi: Send + Sync {
                 (OpenedContent::Connection(public), sessions)
             }
             Reply::CredNames { list } => (OpenedContent::Names(list), Vec::new()),
+            Reply::CredToken {
+                token,
+                app_id,
+                sessions,
+            } => (OpenedContent::Token { token, app_id }, sessions),
             _ => return unexpected(),
         };
         Ok(Opened { content, sessions })
