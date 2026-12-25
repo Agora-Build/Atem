@@ -1836,8 +1836,10 @@ fn start_reverify(rig: &Rig) -> support::Frontend {
 fn finish_reverify(rig: &mut Rig) {
     let seed = secret("host mail host, verified again");
     rig.log.add_host(HOST, 2, &seed);
-    write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
-    support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    rig.sandbox.paused(|| {
+        write_pin(&rig.sandbox.config(), &rig.log, HOST, 2, &seed);
+        support::astation::write_verified_trust(&rig.sandbox.config(), ACCOUNT, HOST);
+    });
     rig.station().set_log(&rig.log);
     let opened = format!(
         "device list: opened at seq {} for {HOST}",

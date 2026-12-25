@@ -352,6 +352,33 @@ impl Sandbox {
         });
         pid
     }
+
+    /// Runs `write` while this sandbox's runtime is stopped (SIGSTOP), so
+    /// the files it writes are one change to the runtime: a look between
+    /// two of them would open a half-written pin.
+    pub fn paused(&self, write: impl FnOnce()) {
+        struct Continue(libc::pid_t);
+        impl Drop for Continue {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGCONT) };
+            }
+        }
+        let pid = self.runtime_pid().expect("a runtime of this sandbox runs");
+        let _continue = Continue(pid as libc::pid_t);
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) };
+        within("the runtime to stop", || stopped(pid));
+        write();
+    }
+}
+
+/// Whether every thread of `pid` is stopped.
+fn stopped(pid: u32) -> bool {
+    std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| {
+        tasks.flatten().all(|task| {
+            std::fs::read_to_string(task.path().join("stat"))
+                .is_ok_and(|stat| stat[stat.rfind(')').unwrap() + 1..].starts_with(" T"))
+        })
+    })
 }
 
 /// A process that has exited but not been reaped (a detached runtime's
