@@ -219,9 +219,7 @@ fn a_sessions_project_follows_its_repos_documents() {
 
     let in_atem = launch(&rig, &atem.0, &[]);
     let in_site = launch(&rig, &site.0, &[]);
-    // The key came after the list: a document is tried again as the list
-    // moves.
-    moved(&mut rig.log, &rig.station, &mut router, &mut mac, "dev-one");
+    // The key came after the list: the documents are tried again with it.
     projects_line(
         &rig,
         &[
@@ -238,7 +236,7 @@ fn a_sessions_project_follows_its_repos_documents() {
     sees(&mut router, &mut service, &[]);
 
     station.put(&web_repos, KID, &KEY);
-    moved(&mut rig.log, &rig.station, &mut router, &mut mac, "dev-two");
+    moved(&mut rig.log, &rig.station, &mut router, &mut mac, "dev-one");
     let descriptor = changed(&mut router, &mut mac, &in_site);
     assert_eq!(descriptor.project_id.as_ref(), Some(&web));
     projects_line(&rig, &["app (2 repos)", "web (2 repos)"]);

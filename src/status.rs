@@ -1882,7 +1882,7 @@ pub(crate) mod tests {
     fn status_shows_the_projects_this_host_is_in() {
         let dir = tempfile::tempdir().unwrap();
         let src = Sources::in_dir(dir.path());
-        let text = "acme/Web (2 repos), acme/App (no repos: locked)";
+        let text = "truck-genie (2 repos), web-shop (no repos: locked)";
         let report = gather_full(
             &src,
             None,

@@ -581,14 +581,7 @@ fn ws_a_launch_has_its_workspaces_project() {
         ));
         assert_eq!(record.unwrap().project_id, Some(b.clone()));
         ws_project(&rig, &mut log, "proj-b", &[one]);
-        let entry = log.entries.last().unwrap().object().to_json();
-        let entry =
-            atem_client::canonical::StrictValue::parse(entry.to_string().as_bytes(), usize::MAX);
-        let mut cx = Cx {
-            client: &rig.app.astation_client,
-            sessions: &mut rig.sessions,
-        };
-        rig.bridge.carry(&[entry.unwrap()], &mut cx).unwrap();
+        ws_carry(&mut rig, &log);
         idle(&mut rig, 1).await;
         assert_eq!(rig.bridge.host.session_project(sid), Some(a.as_str()));
     });
@@ -709,6 +702,7 @@ fn ws_routes_reach_sessions_by_workspace() {
                 profile_revision: 1,
             }),
             project: "local:proj-a".into(),
+            named: None,
             digest: hw::digest(b"ws"),
             task: hw::WorkTask {
                 task_id: uuid::Uuid::new_v4().to_string(),
@@ -1030,6 +1024,18 @@ fn ws_pin(rig: &mut LocalRig, log: &TestLog) {
         sessions: &mut rig.sessions,
     });
     rig.bridge.pairing = None;
+}
+
+/// `log`'s last entry, carried to the rig's host.
+fn ws_carry(rig: &mut LocalRig, log: &TestLog) {
+    let entry = log.entries.last().unwrap().object().to_json();
+    let entry =
+        atem_client::canonical::StrictValue::parse(entry.to_string().as_bytes(), usize::MAX);
+    let mut cx = Cx {
+        client: &rig.app.astation_client,
+        sessions: &mut rig.sessions,
+    };
+    rig.bridge.carry(&[entry.unwrap()], &mut cx).unwrap();
 }
 
 /// `svc-proj`'s authority on `log`.
@@ -2605,7 +2611,7 @@ fn ws_a_create_whose_sender_was_fenced_meanwhile_fails() {
 
 /// Final re-review: a `{create}` rebound to a new channel of its sender is
 /// compared with that channel's scope: one narrowed meanwhile to
-/// `projects` (which no workspace belongs to) fails the launch, the
+/// `projects` (none holds its workspace) fails the launch, the
 /// scope's refusal its detail.
 #[test]
 fn ws_a_rebound_sender_out_of_scope_fails_its_create() {
@@ -2663,5 +2669,60 @@ fn ws_a_ready_create_that_expires_waiting_says_so() {
         );
         assert!(root.join("held").exists(), "its workspace stays");
         holds.release_for_test(&ws_id);
+    });
+}
+
+/// designs/projects.md §3: a service's `{create}` whose project can't be
+/// told once its clone is ready (the project's repos changed meanwhile and
+/// the new document isn't read) waits as it does for its sender, and is
+/// handed on once the document is; one its project really lost fails.
+#[test]
+fn ws_a_create_waits_for_its_projects_document() {
+    local_test(async |root| {
+        const REPO: &str = "example.com/fixture/repo";
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
+        let mut log = ws_service_log(&["launch", "view"], true);
+        ws_project(&rig, &mut log, "proj-a", &[REPO]);
+        ws_pin(&mut rig, &log);
+        let station = document_station(&mut rig, root);
+        idle(&mut rig, 1).await;
+        let service = ws_service_of(&log);
+        ws_channel(&mut rig, "att-ws", &service);
+        for (n, repos, handed) in [
+            (1, &[REPO, "github.com/a/b"][..], true),
+            (2, &["github.com/a/b"][..], false),
+        ] {
+            let create = ws_clone("main", Some(&format!("wait-{n}")));
+            let (id, answer) = ws_create(&mut rig, Some(&service), create);
+            assert!(answer.is_ok(), "{answer:?}");
+            let document = atem_client::project_repos::ReposDocument::build(
+                &crate::session_protocol::membership::r9log::project_id("proj-a"),
+                repos,
+            )
+            .unwrap();
+            log.set_project_repos("proj-a", &["host"], false, Some(document.repos_hash()));
+            ws_carry(&mut rig, &log);
+            // Made from a file URL, so the repo key its origin would give
+            // is set while a removal's hold keeps it from being handed on.
+            let ws_id = ws_record(&rig, &id).unwrap().workspace.unwrap().id;
+            let holds = rig.bridge.workspace_holds();
+            holds.hold_for_test(&ws_id, &root.join(&ws_id));
+            rig.until(|r| !r.bridge.creating_workspaces()).await;
+            let create = rig.bridge.work.creates.get_mut(&id).unwrap();
+            create.facts_mut().expect("ready").project = Some(REPO.into());
+            holds.release_for_test(&ws_id);
+            idle(&mut rig, 50).await;
+            assert!(rig.bridge.work.creates.contains_key(&id), "it waits");
+            station.serve(&document);
+            log.add_native(&format!("dev-{n}"), &["view"]);
+            ws_carry(&mut rig, &log);
+            ws_created(&mut rig, &id).await;
+            let status = ws_record(&rig, &id).unwrap().status;
+            assert_eq!(status.state == LaunchState::Starting, handed, "{status:?}");
+            assert_eq!(rig.bridge.take_remote_launches().len(), handed as usize);
+        }
     });
 }

@@ -1264,6 +1264,10 @@ impl HostBridge {
             message: None,
             route: None,
             project: self.session_task_project(&task.target.session_id),
+            named: self
+                .repos
+                .named_of(&task.target.session_id)
+                .map(str::to_string),
             digest,
             task: task.clone(),
             status: WorkStatus {
@@ -1442,7 +1446,7 @@ impl HostBridge {
         let host = target.atem_device_id.as_str();
         let permitted = match &record.route {
             None => a.remote().is_some_and(|a| {
-                let project = self.task_project(session, &record.project);
+                let project = self.task_project(record);
                 may_send_task(a, host, session, project.as_deref())
             }),
             Some(accepted) => {
@@ -1451,7 +1455,7 @@ impl HostBridge {
                     && config
                         .route(&accepted.route_id)
                         .is_some_and(|route| route_admits(route, a))
-                    && self.route_target_in_scope(a, host, session, &record.project)
+                    && a.in_scope(host, session, self.task_project(record).as_deref())
             }
         };
         permitted
@@ -1476,7 +1480,7 @@ impl HostBridge {
     /// when its workspace's couldn't be read (ruling R10). A session with
     /// none matches as any other (Atem's reading, for Astation): it is in
     /// no `projects` scope, so a scoped caller's own scope check never
-    /// takes it (`route_target_in_scope`). The matching
+    /// takes it (`authority_session`). The matching
     /// shared by a message's agent recipients and their later checks, local
     /// collaboration's candidates, directory and origins, and host senders'
     /// admission (`host_target_ok`). The delegated start check keeps its
@@ -1509,23 +1513,6 @@ impl HostBridge {
             .is_some_and(|key| key.unwrap_or_default() == project)
     }
 
-    /// Whether `a`'s scope covers `session_id` on `host_id` as the target
-    /// of a task whose recorded repo key is `repo_key` (its session's
-    /// workspace's, `""` for none): the host, the session, and the project
-    /// that session belongs to (host-work-v1 §2, "Work";
-    /// designs/projects.md §4), which outlives the session with the
-    /// record.
-    fn route_target_in_scope(
-        &self,
-        a: &Sender,
-        host_id: &str,
-        session_id: &str,
-        repo_key: &str,
-    ) -> bool {
-        let project = self.task_project(session_id, repo_key);
-        a.in_scope(host_id, session_id, project.as_deref())
-    }
-
     /// Whether `a`'s scope covers the live session `session_id` on
     /// `host_id`: the host, the session and the project it belongs to.
     fn authority_session(&self, a: &Sender, host_id: &str, session_id: &str) -> bool {
@@ -1549,7 +1536,6 @@ impl HostBridge {
                 s.is_live()
                     && self.authority_session(a, host_id, sid)
                     && self.session_matches(s, route, profile)
-                    && self.route_target_in_scope(a, host_id, sid, &self.session_task_project(sid))
             })
     }
 
@@ -2422,16 +2408,15 @@ impl HostBridge {
     ///   Astation);
     /// - an agent: the route at that revision, and the target session in
     ///   scope by the project it belongs to (as `work_enqueue` compares
-    ///   it); for a recipient accepted earlier (`kept`: its task's recorded
-    ///   repo key), by the task's record, which outlives the session
-    ///   (`route_target_in_scope`, as `work_query` reads a scoped sender's
-    ///   task).
+    ///   it); for a recipient accepted earlier (`kept`: its task), by the
+    ///   task's record, which outlives the session (`task_project`, as
+    ///   `work_query` reads a scoped sender's task).
     fn message_scope(
         &self,
         recipient: &atem_client::session::messages::Recipient,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-        kept: Option<&str>,
+        kept: Option<&WorkRecord>,
     ) -> bool {
         use atem_client::session::messages::Destination;
         let host_id = recipient.host.atem_device_id.as_str();
@@ -2475,7 +2460,9 @@ impl HostBridge {
                     Destination::Agent { target, .. } => {
                         let sid = target.session_id.as_str();
                         match kept {
-                            Some(repo_key) => self.route_target_in_scope(a, host_id, sid, repo_key),
+                            Some(task) => {
+                                a.in_scope(host_id, sid, self.task_project(task).as_deref())
+                            }
                             None => self.authority_session(a, host_id, sid),
                         }
                     }
@@ -2597,14 +2584,13 @@ impl HostBridge {
                 let kept = match delivery {
                     Delivery::Work { .. } => store
                         .work(&r.recipient_id)
-                        .map_err(crate::runtime::store_busy::store_busy("work"))?
-                        .map(|task| task.project),
+                        .map_err(crate::runtime::store_busy::store_busy("work"))?,
                     _ => None,
                 };
                 accepted.push((r, kept));
             }
             for (r, kept) in &accepted {
-                if !self.message_scope(r, a, cx.sessions, kept.as_deref()) {
+                if !self.message_scope(r, a, cx.sessions, kept.as_ref()) {
                     return Err("forbidden".into());
                 }
             }
@@ -2666,6 +2652,10 @@ impl HostBridge {
                     // Its session's workspace's project (`""`: none, or
                     // unknown and the session matches no route yet).
                     project: self.session_task_project(&task.target.session_id),
+                    named: self
+                        .repos
+                        .named_of(&task.target.session_id)
+                        .map(str::to_string),
                     digest: hw::digest(
                         &serde_json::to_vec(&(&digest, &r.recipient_id))
                             .map_err(|_| "invalid_request")?,
@@ -4328,6 +4318,20 @@ principals = ["local"]
         rig.until(|_| Instant::now() >= until).await;
     }
 
+    /// The rig's documents read from a Station's `Copies`, by an unlocked agent.
+    fn document_station(
+        rig: &mut LocalRig,
+        root: &Path,
+    ) -> Arc<crate::runtime::project_documents::tests::Copies> {
+        use crate::runtime::project_documents::{ProjectDocuments, tests};
+        let station = Arc::new(tests::Copies::default());
+        let agent = tests::Agent::default();
+        agent.0.store(true, Ordering::SeqCst);
+        let state = root.join("runtime");
+        rig.bridge.documents = ProjectDocuments::new(&state, station.clone(), Arc::new(agent));
+        station
+    }
+
     /// The task of `message` under a return grant whose sender is the
     /// rig's own session (stage 1: an open grant per local request task).
     fn grant(rig: &LocalRig, message: &Message) {
@@ -4502,6 +4506,7 @@ principals = ["local"]
                 profile_revision: 1,
             }),
             project: "local:project".into(),
+            named: None,
             digest: hw::digest(b"task"),
             status: WorkStatus {
                 task_id: task.task_id.clone(),
@@ -5236,6 +5241,7 @@ principals = ["local"]
                     profile_revision: 1,
                 }),
                 project: "local:project".into(),
+                named: None,
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
                     task_id: task.task_id.clone(),
@@ -6490,6 +6496,7 @@ principals = ["local"]
                     profile_revision: 1,
                 }),
                 project: "local:project".into(),
+                named: None,
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
                     task_id: task.task_id.clone(),
@@ -7039,6 +7046,7 @@ principals = ["local"]
                             profile_revision: 1,
                         }),
                         project: "local:project".into(),
+                        named: None,
                         digest: hw::digest(b"task"),
                         task: hw::WorkTask {
                             task_id: task_id.clone(),

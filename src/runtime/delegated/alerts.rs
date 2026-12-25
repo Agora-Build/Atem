@@ -267,6 +267,7 @@ mod tests {
             control_gen: 1,
             route: None,
             project: "local:project".into(),
+            named: None,
             digest: digest(b"task"),
             task: WorkTask {
                 attachments: vec![],

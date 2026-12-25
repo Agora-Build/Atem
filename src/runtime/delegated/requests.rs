@@ -157,9 +157,7 @@ impl HostBridge {
         let now_d = self.start_view().now_d_ms.unwrap_or(0);
         let host_id = self.host.context().atem_device_id.clone();
         let session = r.task.target.session_id.as_str();
-        // The project its session belongs to, by the repo key its record
-        // keeps (which outlives the session).
-        let project = self.task_project(session, &r.project);
+        let project = self.task_project(r);
         rule(
             &authority.name(),
             authority.key.as_bytes(),

@@ -171,6 +171,12 @@ impl CreateLaunch {
         self.ready.is_some() && self.away
     }
 
+    /// Its ready workspace's facts (tests).
+    #[cfg(test)]
+    pub(in crate::runtime) fn facts_mut(&mut self) -> Option<&mut DirFacts> {
+        self.ready.as_mut().map(|(_, facts)| facts)
+    }
+
     /// It as a session in its workspace (a removal waits for it).
     pub(in crate::runtime) fn live(&self) -> crate::runtime::workspaces::lifecycle::LiveSession {
         crate::runtime::workspaces::lifecycle::LiveSession {
@@ -821,7 +827,8 @@ impl HostBridge {
     /// while it can't be: never a v1 launch in its place), its sender is
     /// connected, and its caller's scope holds that project (one the scope
     /// doesn't hold, or a project that couldn't be read for a caller scoped
-    /// to `projects`, fails it). A delegated
+    /// to `projects`, fails it; one that can't be told until a repos
+    /// document is read waits). A delegated
     /// sender's launch goes as accepted (no channel of its sender needed:
     /// design I.4.3); any other is bound to its principal's current
     /// authority on a live channel ([`HostBridge::create_sender`]: the one
@@ -909,6 +916,15 @@ impl HostBridge {
         if let Err(refused) =
             self.workspace_in_scope(sender, facts.project.as_deref(), named.as_deref())
         {
+            // Its project can't be told until a repos document is read:
+            // it waits, by its expiry at the latest.
+            let projects = self.projects();
+            let repo_key = facts.project.as_deref().unwrap_or_default();
+            if projects.untold(repo_key, named.as_deref(), |id| {
+                sender.in_scope(projects.host_id, "", Some(id))
+            }) {
+                return;
+            }
             let why = refused.detail.unwrap_or_else(|| OUT_OF_SCOPE.into());
             return self.fail_create(request, &why);
         }

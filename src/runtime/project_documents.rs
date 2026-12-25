@@ -13,7 +13,8 @@
 //! - When that fails the project has no repos here ([`Missing`] says why,
 //!   in runtime.log at most once an hour per project and reason, and in
 //!   `atem status`), and it is tried again when the committed head moves,
-//!   when the cred agent is unlocked, and every [`RETRY`].
+//!   when the cred agent holds an account key it didn't (unlocked, or the
+//!   key arrived), and every [`RETRY`].
 use super::custody::jobs::AgentSource;
 use crate::memory::cred_keys::{CRED_LOCKED, Coded};
 use atem_client::encoding::Hash32;
@@ -150,7 +151,8 @@ pub struct ProjectDocuments {
     missing: BTreeMap<String, Missing>,
     /// The committed head the documents were last looked at for.
     head: Option<Hash32>,
-    unlocked: bool,
+    /// The account keys' kids the cred agent held at the last pass.
+    kids: Vec<String>,
     /// When the missing ones are tried next.
     due: Instant,
     job: Option<mpsc::Receiver<Fetched>>,
@@ -171,7 +173,7 @@ impl ProjectDocuments {
             held: Default::default(),
             missing: BTreeMap::new(),
             head: None,
-            unlocked: false,
+            kids: Vec::new(),
             due: Instant::now(),
             job: None,
             logged: HashMap::new(),
@@ -184,15 +186,17 @@ impl ProjectDocuments {
     }
 
     /// One pass on the committed `list` of host `host_id` (none: nothing is
-    /// held), the cred agent `unlocked` as the runtime last read it: a
-    /// moved head's documents taken from the kept files, what a fetch
-    /// brought accepted, and a fetch of the missing ones started when due.
+    /// held), the cred agent holding the account keys `kids` as the runtime
+    /// last read it: a moved head's documents taken from the kept files,
+    /// what a fetch brought accepted, and, when it `may_fetch`, a fetch of
+    /// the missing ones started when due.
     /// True when the documents held changed.
     pub fn pass(
         &mut self,
         list: Option<&Membership>,
         host_id: &str,
-        unlocked: bool,
+        kids: &[String],
+        may_fetch: bool,
         now: Instant,
     ) -> bool {
         let before = self.held.clone();
@@ -235,10 +239,10 @@ impl ProjectDocuments {
                 Err(mpsc::TryRecvError::Empty) => {}
             }
         }
-        if moved || (unlocked && !self.unlocked) {
+        if moved || kids.iter().any(|kid| !self.kids.contains(kid)) {
             self.due = now;
         }
-        self.unlocked = unlocked;
+        self.kids = kids.to_vec();
         let lacking: Vec<Wanted> = wanted
             .into_iter()
             .filter(|w| {
@@ -246,7 +250,7 @@ impl ProjectDocuments {
                     .is_some_and(|project| self.held.of(project).is_none())
             })
             .collect();
-        if !lacking.is_empty() && self.job.is_none() && now >= self.due {
+        if may_fetch && !lacking.is_empty() && self.job.is_none() && now >= self.due {
             self.due = now + RETRY;
             self.start(lacking);
         }
@@ -326,7 +330,7 @@ impl ProjectDocuments {
                 if let std::collections::hash_map::Entry::Vacant(first) = self.logged.entry(line) {
                     first.insert(now);
                     eprintln!(
-                        "atem runtime: project {} has no repos on this host ({why}); tried again when the device list moves, at an unlock and every 10 minutes",
+                        "atem runtime: project {} has no repos on this host ({why}); tried again when the device list moves, when the cred agent gets a key and every 10 minutes",
                         wanted.address
                     );
                 }
@@ -380,4 +384,4 @@ fn fetch(
 
 #[cfg(test)]
 #[path = "project_documents_tests.rs"]
-mod tests;
+pub(in crate::runtime) mod tests;

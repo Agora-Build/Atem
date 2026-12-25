@@ -613,6 +613,10 @@ impl HostBridge {
             control_gen: self.host.control_gen(&a.name()),
             route: None,
             project: self.session_task_project(&task.target.session_id),
+            named: self
+                .repos
+                .named_of(&task.target.session_id)
+                .map(str::to_string),
             digest,
             status: WorkStatus {
                 task_id: task.task_id.clone(),

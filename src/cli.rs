@@ -243,7 +243,7 @@ pub enum AgentCommands {
     /// Start the original interactive CLI as a runtime session and open it
     /// here; detaching (prefix, then h) leaves it running
     Launch {
-        /// The project the session belongs to, by address (org/Project),
+        /// The project the session belongs to, by address (e.g. truck-genie),
         /// when its workspace is in several; before the agent type
         #[arg(long, value_name = "ADDRESS")]
         project: Option<String>,
@@ -1949,10 +1949,10 @@ mod tests {
                 _ => panic!("expected agent launch"),
             }
         };
-        let web = Some("acme/Web".to_string());
-        assert_eq!(launch(&["--project", "acme/Web"]), (web.clone(), "claude-code".into(), vec![]));
+        let web = Some("truck-genie".to_string());
+        assert_eq!(launch(&["--project", "truck-genie"]), (web.clone(), "claude-code".into(), vec![]));
         assert_eq!(
-            launch(&["--project", "acme/Web", "codex", "--profile", "oss"]),
+            launch(&["--project", "truck-genie", "codex", "--profile", "oss"]),
             (web, "codex".into(), vec!["--profile".into(), "oss".into()])
         );
         assert_eq!(

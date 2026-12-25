@@ -8019,11 +8019,16 @@ The sender's channel and online status are not conditions.
 - **A `projects` scope.** A grant scoped to `projects` covers a session by
   the project it belongs to ([../projects.md](../projects.md) §4, §7),
   judged at each start: a task on a session that belongs to none of them
-  fails, `sender's authorization narrowed`.
+  fails, `sender's authorization narrowed`. While the host lacks a repos
+  document that may put the session in one of them (projects.md §3), the
+  task waits instead (`blocked`, `device list update pending`), by its
+  deadline at the latest. The project a session's launch named is kept
+  with the task, as its repo key is, so both outlive the session.
 - **Launches.** A delegated sender's launch is checked at the spawn
   boundary against conditions 2, 2a, 3 (with `launch`), 4 and 5, before
   the worker is spawned (design I.4.3, "Launches"). A reason that can
-  clear (a hold, the gate closed, a deferred entry) makes it wait while
+  clear (a hold, the gate closed, a deferred entry, a missing repos
+  document) makes it wait while
   its expiry holds, then `failed`, `expired before the spawn`. A reason
   that can't clear ends it `failed` at once with the event's detail, and
   never `outcome_unknown`. A receipt-database fault, a halted journal and
@@ -8296,7 +8301,7 @@ exact.
 | `blocked` | `paused` | the sender is held (a `hold` record) |
 | `blocked` | `revocations not yet checked` | the revocation gate (or, for a host sender, the mailbox gate) is closed |
 | `blocked` | `waiting for the Station's mailbox` | (offline-tasks.md §3.7; asked by Astation, #120 7689760742, item 8) a native's task held only by the native mailbox's part of its gate: the part closed (the native mailbox not read to its announced head, a refusal, fault or reset waiting, an object left on the Station for want of room, or whether one is announced not known on the live Station link), or its own inbox row waiting for admission, while its Station's gate or its own caught-up channel is open; with that closed too, `revocations not yet checked`. A contract text: clients may match it, and a change needs a new feature name. It waits as `revocations not yet checked` does: it doesn't hold the session, and a withdrawal for it counts toward the attempt limit |
-| `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/projects.md` §8) |
+| `blocked` | `device list update pending` | the last carriage or fetch stopped at a deferred entry, or the device list is held at an action this build doesn't know (`designs/projects.md` §8), or the host lacks a repos document that decides whether the grant covers the session (§3 there) |
 | `blocked` | `journal halted; restart Atem` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) the session journal halted with the device list usable (no fault): the task waits until the restart; session-v1 §I's own text |
 | `blocked` | `host.delegated is off` | (**Atem's addition, agreed with Astation (2026-11-13, #120 comment 6848463998)**) a task accepted while `host.delegated` was on, not started, after a restart without it: it is never dispatched, and expires at its deadline (on the clock below) |
 | `cancelled` | `sender revoked` | a `revoke` record, an R9 removal, or a host sender's `remove_host` or new membership epoch |

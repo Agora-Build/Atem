@@ -1521,7 +1521,8 @@ impl HostBridge {
             && let Ok(record) =
                 super::worker::read_record(&super::worker::record_path(state, sid.as_str()))
         {
-            self.note_session(sid.as_str(), record.project_key, record.project_id);
+            self.repos
+                .session(sid.as_str(), record.project_key, record.project_id);
             // And where its workspace is: routes match on it.
             if let Some(id) = record.workspace_id {
                 self.note_workspace(&id);
@@ -1536,27 +1537,12 @@ impl HostBridge {
     /// until now.
     pub fn session_removed(&mut self, sid: &SessionId, workspace: Option<&str>) {
         if !self.per.get(sid.as_str()).is_some_and(|p| p.registered) {
-            self.forget_session(sid.as_str());
+            self.repos.forget(sid.as_str());
             self.host.forget_project(sid.as_str());
         }
         if let Some(id) = workspace {
             self.workspace_used(id);
         }
-    }
-
-    /// Session `sid`'s repo key and the project its launch named, as its
-    /// worker record says (the start check compares the latter too).
-    fn note_session(&mut self, sid: &str, repo: Option<String>, named: Option<String>) {
-        match &named {
-            Some(id) => self.start_view().named.insert(sid.into(), id.clone()),
-            None => self.start_view().named.remove(sid),
-        };
-        self.repos.session(sid, repo, named);
-    }
-
-    fn forget_session(&mut self, sid: &str) {
-        self.start_view().named.remove(sid);
-        self.repos.forget(sid);
     }
 
     /// What this host judges a project by now: its committed list and the
@@ -1585,27 +1571,31 @@ impl HostBridge {
 
     /// The project session `sid` belongs to now (its id).
     pub(super) fn project_of(&self, sid: &str) -> Option<String> {
-        self.task_project(sid, self.repos.key_of(sid).unwrap_or_default())
+        let repo_key = self.repos.key_of(sid).unwrap_or_default();
+        self.projects().of(repo_key, self.repos.named_of(sid))
     }
 
-    /// The project a session `sid` whose workspace has `repo_key` (a task's
-    /// record's, which outlives the session; `""` for none) belongs to; the
-    /// project its launch named is known while the session is.
-    pub(super) fn task_project(&self, sid: &str, repo_key: &str) -> Option<String> {
-        self.projects().of(repo_key, self.repos.named_of(sid))
+    /// The project the session of task `r` belongs to now, by what the
+    /// record keeps of it, which outlives the session.
+    pub(super) fn task_project(&self, r: &super::host_work::WorkRecord) -> Option<String> {
+        self.projects().of(&r.project, r.named.as_deref())
     }
 
     /// The projects' repos documents (`project_documents`): those held given
     /// to the start check when they change.
     fn documents_pass(&mut self) {
-        let unlocked = self.keys.unlocked();
-        let list = self
-            .membership
-            .as_ref()
-            .filter(|m| !m.unpaired())
-            .map(|m| m.membership());
-        let host_id = &self.host.context().atem_device_id;
-        if self.documents.pass(list, host_id, unlocked, Instant::now()) {
+        let membership = self.membership.as_ref().filter(|m| !m.unpaired());
+        // Held at an unknown action, a host makes no Station call but the
+        // device list's (designs/projects.md §8).
+        let may_fetch = membership.is_some_and(|m| m.needs_update().is_none());
+        let changed = self.documents.pass(
+            membership.map(|m| m.membership()),
+            &self.host.context().atem_device_id,
+            self.keys.held(),
+            may_fetch,
+            Instant::now(),
+        );
+        if changed {
             self.start_view().repos = self.documents.held().clone();
         }
     }
@@ -1642,7 +1632,8 @@ impl HostBridge {
                 match super::worker::read_record(&path) {
                     Ok(record) => {
                         self.project_unread.remove(&sid);
-                        self.note_session(&sid, record.project_key, record.project_id);
+                        self.repos
+                            .session(&sid, record.project_key, record.project_id);
                     }
                     Err(_) => {
                         self.project_unread.insert(sid, now + RECORD_RETRY);
@@ -4011,7 +4002,7 @@ impl HostBridge {
             // what each attachment was sent of it (filled in as the removal
             // went out) goes with it.
             self.last_messages.forget_session(&sid);
-            self.forget_session(&sid);
+            self.repos.forget(&sid);
             self.host.forget_project(&sid);
         }
         let ids: Vec<SessionId> = cx.sessions.keys().cloned().collect();

@@ -37,6 +37,33 @@ impl<'a> Projects<'a> {
         atem_client::session_project::session_project(&self.matching(repo_key), named)
             .map(|project| project.id.clone())
     }
+
+    /// Whether a session there may belong to a project `in_scope` once a
+    /// document this host lacks is read: a live project of this host whose
+    /// entry names a document that isn't held, which would be the session's
+    /// if it had `repo_key` (nothing matches now, or the launch named it).
+    /// Its project can't be told yet, so work it decides waits
+    /// (designs/projects.md §4) and isn't out of scope.
+    pub fn untold(
+        &self,
+        repo_key: &str,
+        named: Option<&str>,
+        in_scope: impl Fn(&str) -> bool,
+    ) -> bool {
+        if repo_key.is_empty() {
+            return false;
+        }
+        let matched = !self.matching(repo_key).is_empty();
+        self.list
+            .into_iter()
+            .flat_map(|list| list.host_projects(self.host_id))
+            .any(|project| {
+                project.repos_hash.is_some()
+                    && self.repos.of(project).is_none()
+                    && (!matched || named == Some(project.id.as_str()))
+                    && in_scope(&project.id)
+            })
+    }
 }
 
 /// The projects as they stand when a terminal's launch comes in, for its
@@ -85,7 +112,7 @@ impl LocalProjects {
             Err(refused) => {
                 let addresses: Vec<String> = matches.iter().map(|p| p.address.clone()).collect();
                 Err(format!(
-                    "{refused} (--project <address>): {}",
+                    "{refused} (atem agent launch --project <address>): {}",
                     addresses.join(", ")
                 ))
             }

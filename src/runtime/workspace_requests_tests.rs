@@ -846,3 +846,77 @@ fn wr_a_change_and_the_kept_time_drop_an_answer_given() {
         assert!(lists.serves(Instant::now()), "a snapshot begun after");
     });
 }
+
+/// designs/projects.md §4, §7: a service scoped to `projects` lists,
+/// browses and deletes the workspaces a listed project matches, one that
+/// several match among them, and sees nothing of another project's.
+#[test]
+fn wr_a_scoped_service_sees_its_projects_workspaces() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let src = tempfile::tempdir().unwrap();
+        let url = crate::runtime::workspaces::git_tests::fixture(src.path());
+        ws_configure(&mut rig, &ws_repo(&url, "[\"*\"]"));
+        for name in ["one", "both", "theirs"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            wr_git(&dir, &["init", "-q"]);
+            let origin = format!("https://github.com/agora-build/{name}.git");
+            wr_git(&dir, &["remote", "add", "origin", &origin]);
+        }
+        let [one, both, theirs] =
+            ["one", "both", "theirs"].map(|n| format!("github.com/agora-build/{n}"));
+        let (created, offered) = ("example.invalid/fixture/repo", "example.com/fixture/repo");
+        let mut log = ws_service_log(&["launch", "view"], true);
+        ws_project(&rig, &mut log, "proj-a", &[&one, &both, created, offered]);
+        ws_project(&rig, &mut log, "proj-b", &[&both, &theirs, created]);
+        ws_pin(&mut rig, &log);
+        idle(&mut rig, 1).await;
+        let (phone, service) = (ws_phone(), ws_service_of(&log));
+        for name in ["one", "both", "theirs"] {
+            let a = crate::session_protocol::membership::r9log::project_id("proj-a");
+            let named = (name == "both").then_some(&a);
+            let (_, answer) = ws_launch_named(&mut rig, Some(&phone), ws_at(root, name), named);
+            assert!(answer.is_ok(), "{answer:?}");
+        }
+        rig.bridge.take_remote_launches();
+        let Ok(ResultBody::Workspaces {
+            repos, workspaces, ..
+        }) = wr_list(&mut rig, &service, None, None)
+        else {
+            panic!("a workspaces result");
+        };
+        assert_eq!(wr_paths(&workspaces), ["both", "one"]);
+        assert_eq!(repos.len(), 1, "the repo of its project");
+        let top = root.to_str().unwrap().to_string();
+        let mut names: Vec<String> = wr_entries(wr_browse(&mut rig, &service, &top, ""))
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        names.sort();
+        assert_eq!(names, ["both", "one"]);
+
+        // A created workspace both projects match, and one of neither.
+        wl_settled(&mut rig).await;
+        let empty = crate::runtime::workspaces::prepare::CreateKind::Empty;
+        let (shared, shared_dir) = wl_create(&rig, wl_worktree(&url), None);
+        // Its repo key is its origin's: one that can't be fetched, so its
+        // work isn't known and the delete discards it.
+        let origin = "https://example.invalid/fixture/repo.git";
+        wr_git(&shared_dir, &["remote", "set-url", "origin", origin]);
+        let (neither, neither_dir) = wl_create(&rig, empty, None);
+        let req = wl_delete(&rig, &shared, "req-shared", Some(true));
+        let answer = wl_answer(&mut rig, &service, &req).await;
+        assert!(
+            matches!(answer, Ok(ResultBody::WorkspaceDeleted { .. })),
+            "{answer:?}"
+        );
+        assert!(!shared_dir.exists());
+        let req = wl_delete(&rig, &neither, "req-neither", None);
+        assert_eq!(
+            wl_answer(&mut rig, &service, &req).await,
+            Err(ws_refused("forbidden", "no such workspace"))
+        );
+        assert!(neither_dir.exists());
+    });
+}

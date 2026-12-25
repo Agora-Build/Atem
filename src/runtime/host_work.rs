@@ -1323,7 +1323,15 @@ pub struct WorkRecord {
     /// native's `task`, a rollback task).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<AcceptedRoute>,
+    /// The repo key of its session's workspace, fixed at that session's
+    /// launch (`""`: none).
     pub project: String,
+    /// The project its session's launch named, by id (designs/projects.md
+    /// §4): with `project`, what the task's project is judged by at each
+    /// use, once the session is gone too. None for a result's delivery,
+    /// `local`'s, which no scope bounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named: Option<String>,
     pub digest: String,
     pub task: WorkTask,
     pub status: WorkStatus,
@@ -3448,6 +3456,7 @@ mod tests {
                 profile_revision: 1,
             }),
             project: "local:home".into(),
+            named: None,
             digest: digest(b"task"),
             task: WorkTask {
                 attachments: vec![],

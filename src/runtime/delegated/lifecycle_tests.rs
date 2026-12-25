@@ -1446,8 +1446,8 @@ fn a_cancel_whose_withdrawal_halts_the_journal_is_busy() {
 
 // ── A bot scoped to `projects` (designs/projects.md §4) ──
 
-/// A bot whose grant has `projects` reaches no session (no session belongs
-/// to a project): its `work_enqueue` is `forbidden`, nothing stored.
+/// A bot whose grant has `projects` reaches no session of no project (the
+/// rig's; the project has no repos): its `work_enqueue` is `forbidden`, nothing stored.
 #[test]
 fn a_projects_scoped_bots_enqueue_is_forbidden() {
     local_test(async |root| {
@@ -1467,6 +1467,131 @@ fn a_projects_scoped_bots_enqueue_is_forbidden() {
         assert_eq!(ask_req(&mut rig, &bot, &req), forbidden());
         let store = rig.bridge.work.store.as_ref().unwrap();
         assert!(store.work(&enqueued(&req)).unwrap().is_none());
+    });
+}
+
+/// The repo the scoped bot's tests put the rig's session in.
+const BUILD_REPO: &str = "github.com/agora-build/atem";
+
+/// `s`'s project `address` given `repos` on the rig's host, carried there;
+/// its document.
+fn build_repos(
+    rig: &mut LocalRig,
+    s: &mut Senders,
+    address: &str,
+    repos: &[&str],
+) -> atem_client::project_repos::ReposDocument {
+    use crate::session_protocol::membership::r9log::project_id;
+    let document =
+        atem_client::project_repos::ReposDocument::build(&project_id(address), repos).unwrap();
+    s.log
+        .set_project_repos(address, &["host"], false, Some(document.repos_hash()));
+    let entry = s.log.entries.last().unwrap().object().to_json();
+    carry(rig, &s.log, entry);
+    document
+}
+
+/// Passes until the rig's session belongs to `address`'s project.
+async fn session_in(rig: &mut LocalRig, address: &str) {
+    let id = crate::session_protocol::membership::r9log::project_id(address);
+    let sid = rig.sid.to_string();
+    rig.until(|r| r.bridge.project_of(&sid).as_ref() == Some(&id))
+        .await;
+}
+
+/// designs/projects.md §3, §4, §7: the bot's `work_enqueue` is taken on a
+/// session of its project and refused on another's. The owner then changes
+/// the project's repos: until the new document is read the waiting task
+/// waits, `device list update pending`, and starts once the document has
+/// the session's repo; a second one, waiting while the document read lacks
+/// it, fails narrowed.
+#[test]
+fn a_projects_scoped_bots_task_waits_for_the_projects_document() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let bot_expiry = start + 3 * HOUR;
+        let scope = BotScope::Projects;
+        let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
+        let station = document_station(&mut rig, root);
+        let sid = rig.sid.to_string();
+        let key = Some(BUILD_REPO.to_string());
+        rig.bridge.repos.session(&sid, key.clone(), None);
+        station.serve(&build_repos(&mut rig, &mut s, "build", &[BUILD_REPO]));
+        session_in(&mut rig, "build").await;
+        rig.bridge
+            .repos
+            .session(&sid, Some("github.com/a/b".into()), None);
+        let theirs = phone_enqueue(&rig, "ANOTHER_PROJECTS");
+        let bot = s.bot.clone();
+        assert_eq!(ask_req(&mut rig, &bot, &theirs), forbidden());
+        rig.bridge.repos.session(&sid, key, None);
+
+        // Queued while the gate is closed; the document changes; the gate
+        // opens before the new one is served.
+        rig.bridge.start_view().gates = Gates::default();
+        let first = bot_task(&mut rig, &s, "DOCUMENT_WAIT", start + HOUR);
+        blocked(&mut rig, &first, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        let two = build_repos(&mut rig, &mut s, "build", &[BUILD_REPO, "github.com/a/b"]);
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        blocked(&mut rig, &first, details::DEVICE_LIST_UPDATE_PENDING).await;
+        assert!(attempts(&rig, &first).is_empty());
+        // Served, and read again as the list moves.
+        station.serve(&two);
+        let moved = s.log.add_native("dev-two", &["view"]);
+        carry(&mut rig, &s.log, moved);
+        run_awaiting(&mut rig, &first, "DOCUMENT_WAIT", "DOCUMENT_REPLY").await;
+
+        // The project really loses the repo.
+        rig.bridge.start_view().gates = Gates::default();
+        let second = bot_task(&mut rig, &s, "DOCUMENT_LOST", start + HOUR);
+        blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
+        let none = build_repos(&mut rig, &mut s, "build", &["github.com/a/b"]);
+        rig.bridge.start_view().gates.open_own_station(ORIGIN);
+        blocked(&mut rig, &second, details::DEVICE_LIST_UPDATE_PENDING).await;
+        station.serve(&none);
+        let moved = s.log.add_native("dev-three", &["view"]);
+        carry(&mut rig, &s.log, moved);
+        rig.until(|r| settled(r, &second).0 == WorkState::Failed)
+            .await;
+        assert_eq!(settled(&rig, &second), outcome(Event::Narrowed));
+    });
+}
+
+/// A task keeps the project its session's launch named beside the repo
+/// key: with two projects matching, its bot reads it after the session and
+/// all the host kept of it are gone.
+#[test]
+fn a_task_keeps_the_project_its_session_named() {
+    use crate::session_protocol::membership::r9log::project_id;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let bot_expiry = start + 3 * HOUR;
+        let scope = BotScope::Projects;
+        let mut s = delegated_host(&mut rig, root, &os, bot_expiry, scope, &BOT_OPS);
+        let station = document_station(&mut rig, root);
+        let sid = rig.sid.to_string();
+        let build = project_id("build");
+        rig.bridge
+            .repos
+            .session(&sid, Some(BUILD_REPO.into()), Some(build.clone()));
+        for address in ["build", "other"] {
+            station.serve(&build_repos(&mut rig, &mut s, address, &[BUILD_REPO]));
+        }
+        rig.until(|r| r.bridge.projects().matching(BUILD_REPO).len() == 2)
+            .await;
+        let task = bot_task(&mut rig, &s, "NAMED_TASK", start + HOUR);
+        run_awaiting(&mut rig, &task, "NAMED_TASK", "NAMED_REPLY").await;
+        assert_eq!(stored_record(&rig, &task).named, Some(build));
+        rig.bridge.repos.forget(&sid);
+        let bot = s.bot.clone();
+        for q in [Q::Query(&task), Q::Reply(&task)] {
+            let answer = ask(&mut rig, &bot, q);
+            assert!(answer.is_ok(), "{answer:?}");
+        }
     });
 }
 

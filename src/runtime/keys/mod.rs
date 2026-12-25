@@ -345,9 +345,13 @@ impl Keys {
         self.next_refresh = 0;
     }
 
-    /// Whether the cred agent was unlocked at the last read.
-    pub fn unlocked(&self) -> bool {
-        self.unreadable.is_none() && self.report.as_ref().is_some_and(|r| !r.status.locked)
+    /// The listed kids whose `K` the cred agent held at the last read (none
+    /// while it is locked or can't be read).
+    pub fn held(&self) -> &[String] {
+        match &self.report {
+            Some(report) if self.unreadable.is_none() => &report.status.held,
+            _ => &[],
+        }
     }
 
     pub fn new(source: Arc<dyn AgentSource>, migrator: Arc<dyn Migrator>) -> Keys {

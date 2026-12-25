@@ -134,6 +134,7 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
             session_id: S1.into(),
             process_gen: P1.into(),
         },
+        named: None,
         accepted: Accepted {
             principal: principal.into(),
             control_gen: 1,
@@ -275,10 +276,19 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
         );
     });
     let mut v = view(&scoped);
-    for key in ["", ATEM] {
-        bot.accepted.project = key.into();
-        assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed), "{key}");
-    }
+    // No document held: a session with no repo key is in no project; any
+    // other's can't be told, so its task waits, by its deadline.
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    bot.accepted.project = ATEM.into();
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
+    assert_eq!(may_start(&v, &bot, Some(LATER)), Err(Event::Expired));
+    // `other`'s held, not in the scope: its session, unless the launch
+    // named `build`, whose document is still to come.
+    v.repos = Arc::new([other.clone()].into_iter().collect());
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
+    bot.named = Some(project_id("build"));
+    assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::EffectsPending));
+    bot.named = None;
     // `build`'s document held: the one match.
     v.repos = Arc::new([build.clone()].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
@@ -288,10 +298,9 @@ fn a_service_scoped_to_projects_reaches_its_projects_sessions() {
     bot.accepted.project = ATEM.into();
     v.repos = Arc::new([build, other].into_iter().collect());
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
-    let sid = bot.target.session_id.clone();
-    v.named.insert(sid.clone(), project_id("build"));
+    bot.named = Some(project_id("build"));
     assert_eq!(may_start(&v, &bot, Some(0)), Ok(()));
-    v.named.insert(sid, project_id("other"));
+    bot.named = Some(project_id("other"));
     assert_eq!(may_start(&v, &bot, Some(0)), Err(Event::Narrowed));
 }
 
@@ -1024,8 +1033,8 @@ fn the_start_check_withdraws_without_a_reading() {
 /// `prompt`, the profile for the route and the launch's expiry for the
 /// deadline: what settles a task fails the launch with the event's detail,
 /// what blocks one makes it wait, and an expiry passed is `expired before
-/// the spawn`. A service whose scope has `projects` launches nowhere: its
-/// workspace belongs to no project (designs/projects.md §4).
+/// the spawn`. A service whose scope has `projects` launches only where one
+/// of them holds the workspace's repo (designs/projects.md §4).
 #[test]
 fn the_launch_check_gives_may_starts_events_for_a_launch() {
     use crate::runtime::delegated::details;
@@ -1062,6 +1071,45 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
         launch_check(&view(&scoped), &bot, 0),
         LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED)
     );
+    // Its project's document not held: the launch waits, by its expiry;
+    // held with the workspace's repo it goes, held without it it fails.
+    let mut checkout = workspace();
+    checkout.project = Some("github.com/agora-build/atem".into());
+    let bot = StartLaunch {
+        workspace: checkout,
+        ..bot
+    };
+    for (repo, verdict) in [
+        ("github.com/agora-build/atem", LaunchVerdict::Go),
+        (
+            "github.com/a/b",
+            LaunchVerdict::Fail(details::AUTHORIZATION_NARROWED),
+        ),
+    ] {
+        let id = crate::session_protocol::membership::r9log::project_id("build");
+        let document = atem_client::project_repos::ReposDocument::build(&id, &[repo]).unwrap();
+        let named = log_of(&["launch", "notify", "prompt", "view"], |log| {
+            log.set_project_repos("build", &[HOST], false, Some(document.repos_hash()));
+            log.set_service(
+                "svc-bot",
+                &atem_client::membership::ServiceScope::new([HOST])
+                    .projects(Some([id.clone()]))
+                    .ops(["launch", "notify", "prompt", "view"]),
+                host_now().wall_ms + 3_600_000,
+            );
+        });
+        let mut v = view(&named);
+        assert_eq!(
+            launch_check(&v, &bot, 0),
+            LaunchVerdict::Wait(details::DEVICE_LIST_UPDATE_PENDING)
+        );
+        assert_eq!(
+            launch_check(&v, &bot, 1_000),
+            LaunchVerdict::Fail(details::EXPIRED_BEFORE_THE_SPAWN)
+        );
+        v.repos = Arc::new([document].into_iter().collect());
+        assert_eq!(launch_check(&v, &bot, 0), verdict, "{repo}");
+    }
     // A grant without `launch` (the bot of `log_with`) is narrowed.
     let no_launch = log_with(|_| {});
     let v = view(&no_launch);
@@ -1250,6 +1298,7 @@ fn host_task(log: &TestLog, deadline: u64) -> StartTask {
             session_id: S1.into(),
             process_gen: P1.into(),
         },
+        named: None,
         accepted: Accepted {
             principal: "host:host-b".into(),
             control_gen: 0,
