@@ -75,21 +75,9 @@ const TABLES: &str = "
             VALUES(json_extract(NEW.record, '$.message.message_id'));
     END;";
 
-/// Admission's tables in `store`, made if missing. An early stop is bound
-/// to its sender's membership epoch alone: a `mail_stops` table that has a
-/// `generation` column loses it, its rows kept.
+/// Admission's tables in `store`, made if missing.
 pub fn prepare(store: &Store) -> Result<()> {
     store.db.execute_batch(TABLES)?;
-    let generation: bool = store.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('mail_stops') WHERE name='generation')",
-        [],
-        |r| r.get(0),
-    )?;
-    if generation {
-        store
-            .db
-            .execute_batch("ALTER TABLE mail_stops DROP COLUMN generation")?;
-    }
     Ok(())
 }
 
