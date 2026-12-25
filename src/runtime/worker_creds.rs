@@ -110,8 +110,8 @@ impl Default for CredTimes {
 /// What the host's cred agent says, asked by the worker itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentState {
-    /// Running and unlocked: whatever kept the refresh unanswered is the
-    /// runtime's or the Station's.
+    /// Running, and its keys open for this session: whatever kept the
+    /// refresh unanswered is the runtime's or the Station's.
     Unlocked,
     /// Locked, or not running (`atem cred lock` stops it).
     Locked,
@@ -123,18 +123,18 @@ pub enum AgentState {
 /// threads).
 pub type AgentProbe = Arc<dyn Fn() -> AgentState + Send + Sync>;
 
-/// This user's cred agent, as `atem cred get` finds it, never starting
-/// one and never asking one of another build to stop.
+/// This user's cred agent, as `atem cred get` in session `sid` finds it,
+/// never starting one and never asking one of another build to stop.
 #[cfg(unix)]
 #[cfg_attr(test, allow(dead_code))]
-pub fn host_agent_state() -> AgentState {
+pub fn host_agent_state(sid: &str) -> AgentState {
     use crate::memory::cred_agent::CredAgentApi;
     let client = crate::memory::agent_socket::CredAgentClient::existing();
     if !client.answers() {
         return AgentState::Locked;
     }
     match client.status() {
-        Ok(status) if status.unlocked => AgentState::Unlocked,
+        Ok(status) if status.serves(Some(sid)) => AgentState::Unlocked,
         Ok(_) => AgentState::Locked,
         // Gone meanwhile: not running.
         Err(_) if !client.answers() => AgentState::Locked,
@@ -150,12 +150,12 @@ pub struct WorkerCreds {
 }
 
 impl WorkerCreds {
-    /// The real worker's: the default windows (in debug builds
+    /// The real worker's of session `sid`: the default windows (in debug builds
     /// `ATEM_TEST_CRED_REFRESH_MS` shortens the refresh and the answer
     /// wait, for the binary tests), this user's cred agent.
     #[cfg(unix)]
     #[cfg_attr(test, allow(dead_code))]
-    pub fn host() -> Self {
+    pub fn host(sid: String) -> Self {
         #[allow(unused_mut)]
         let mut times = CredTimes::default();
         #[cfg(debug_assertions)]
@@ -169,7 +169,7 @@ impl WorkerCreds {
         }
         Self {
             times,
-            agent: Arc::new(host_agent_state),
+            agent: Arc::new(move || host_agent_state(&sid)),
         }
     }
 

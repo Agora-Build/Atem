@@ -1,22 +1,29 @@
 //! Astation operations in the broker: `atem pair` (the first pairing, or the
-//! verification of an existing one) and `atem cred unlock` run here, on the
-//! broker's own Astation link. The CLI is only the user interface (`print`/`ask` out, `answer` in, `done` at the end; see
-//! `op_client.rs`). One operation at a time; while one runs, the handshake
-//! replies it waits for are routed to it (`app/op_route.rs`) and dropped
-//! once it ended. A CLI that goes away ends its operation as a failure
-//! (device verification tells Astation with `verifyAbort`); a lost link
-//! ends it too, never replayed. See designs/agent-runtime.md "Astation
-//! operations through the runtime".
+//! verification of an existing one) and the unlocks of this host's keys run
+//! here, on the broker's own Astation link. The CLI is only the user
+//! interface (`print`/`ask` out, `answer` in, `done` at the end; see
+//! `op_client.rs`). One pairing runs alone; unlocks run beside each other,
+//! at most one for the whole host and one for each session, and a command
+//! that needs one already open waits for it ([`Waiters`]). While one runs,
+//! the handshake replies it waits for are routed to it (`app/op_route.rs`)
+//! and dropped once it ended. An operation nobody waits for any more ends
+//! as a failure (device verification tells Astation with `verifyAbort`),
+//! but for an unlock an app asked for; a lost link ends a pairing too,
+//! never replayed. See designs/agent-runtime.md "Astation operations
+//! through the runtime".
 
 use super::protocol::{AnswerValue, AskKind, OpKind, PrintLevel, RuntimeMsg};
-use crate::memory::cred_agent::{CredAgentApi, blocking, default_agent};
+use crate::memory::cred_agent::{CredAgentApi, Opening, blocking, default_agent};
+use crate::memory::custody_unlock::OwnerDenied;
 use crate::memory::unlock::shown;
 use crate::pair_verify::{CodeAnswer, VerifyFailure};
 use crate::pairing_wire::{PAIRING_V, valid_astation_id};
 use crate::paths::CredPaths;
 use crate::profile::Sources;
+use crate::runtime::custody::unlock::session_of;
 use crate::websocket_client::{AstationClient, AstationMessage};
 use anyhow::{Result, anyhow, bail};
+use atem_client::custody::unlock::Ask;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::FutureExt;
 use std::future::Future;
@@ -35,6 +42,39 @@ pub const NO_LINK: &str =
 /// The CLI went away mid-operation.
 pub const INTERRUPTED: &str = "atem was interrupted";
 
+/// An operation's id in this runtime.
+pub(super) type OpId = u64;
+
+/// What an operation does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Op {
+    Pair,
+    /// An unlock, for the whole host or for the session its `ask` names.
+    Unlock(Ask),
+}
+
+impl Op {
+    pub(super) fn kind(&self) -> OpKind {
+        match self {
+            Op::Pair => OpKind::Pair,
+            Op::Unlock(_) => OpKind::CredUnlock,
+        }
+    }
+
+    /// The session an unlock is for; none for the whole host's.
+    pub(super) fn session(&self) -> Option<&str> {
+        match self {
+            Op::Pair => None,
+            Op::Unlock(ask) => session_of(ask),
+        }
+    }
+
+    /// Whether one that asks for `other` waits for this one instead.
+    pub(super) fn serves(&self, other: &Op) -> bool {
+        matches!((self, other), (Op::Unlock(_), Op::Unlock(_))) && self.session() == other.session()
+    }
+}
+
 /// The operation's user interface: the CLI that asked for it.
 pub(crate) trait OpUi: Send + Sync {
     fn print(&self, level: PrintLevel, text: &str);
@@ -50,10 +90,121 @@ pub(crate) trait OpUi: Send + Sync {
     fn custody_pending(&self, host_trust_gen: u64);
 }
 
-/// The broker's `OpUi`: messages to one client, its answers back.
-pub(super) struct ClientUi {
+/// How a message goes to one client.
+pub(super) type Out = Arc<dyn Fn(RuntimeMsg) + Send + Sync>;
+
+/// A command waiting for an operation.
+struct Waiter {
+    client: u64,
     request_id: String,
-    out: Arc<dyn Fn(RuntimeMsg) + Send + Sync>,
+    out: Out,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// Every line the operation printed, for a command that comes later.
+    said: Vec<(PrintLevel, String)>,
+    /// How it ended, for a command that comes before the broker took it off.
+    done: Option<Done>,
+    waiters: Vec<Waiter>,
+}
+
+#[derive(Clone)]
+struct Done {
+    ok: bool,
+    error: Option<String>,
+    custody_gen: Option<u64>,
+}
+
+impl Done {
+    fn to(&self, request_id: &str) -> RuntimeMsg {
+        RuntimeMsg::Done {
+            request_id: request_id.to_string(),
+            ok: self.ok,
+            error: self.error.clone(),
+            custody_gen: self.custody_gen,
+        }
+    }
+}
+
+fn printed(request_id: &str, level: PrintLevel, text: &str) -> RuntimeMsg {
+    RuntimeMsg::Print {
+        request_id: request_id.to_string(),
+        level,
+        text: text.to_string(),
+    }
+}
+
+impl Waiting {
+    fn tell(&self, message: impl Fn(&str) -> RuntimeMsg) {
+        for waiter in &self.waiters {
+            (waiter.out)(message(&waiter.request_id));
+        }
+    }
+}
+
+/// The commands that wait for one operation: each is told what it prints,
+/// from its first line, and how it ends.
+#[derive(Clone, Default)]
+pub(super) struct Waiters(Arc<std::sync::Mutex<Waiting>>);
+
+impl Waiters {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Waiting> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn join(&self, client: u64, request_id: String, out: Out) {
+        let mut waiting = self.lock();
+        for (level, text) in &waiting.said {
+            out(printed(&request_id, *level, text));
+        }
+        if let Some(done) = &waiting.done {
+            out(done.to(&request_id));
+        }
+        waiting.waiters.push(Waiter {
+            client,
+            request_id,
+            out,
+        });
+    }
+
+    /// `client` went away: whether it waited, and nobody else does.
+    pub(super) fn leave(&self, client: u64) -> bool {
+        let mut waiting = self.lock();
+        let before = waiting.waiters.len();
+        waiting.waiters.retain(|w| w.client != client);
+        waiting.waiters.is_empty() && before > 0
+    }
+
+    /// Whether `client`'s `request_id` waits for this one.
+    pub(super) fn has(&self, client: u64, request_id: &str) -> bool {
+        self.lock()
+            .waiters
+            .iter()
+            .any(|w| w.client == client && w.request_id == request_id)
+    }
+
+    fn tell(&self, message: impl Fn(&str) -> RuntimeMsg) {
+        self.lock().tell(message);
+    }
+
+    fn print(&self, level: PrintLevel, text: &str) {
+        let mut waiting = self.lock();
+        waiting.said.push((level, text.to_string()));
+        waiting.tell(|request_id| printed(request_id, level, text));
+    }
+
+    fn done(&self, done: Done) {
+        let mut waiting = self.lock();
+        waiting.tell(|request_id| done.to(request_id));
+        waiting.done = Some(done);
+    }
+}
+
+/// The broker's `OpUi`: messages to the commands that wait, their answers
+/// back.
+pub(super) struct ClientUi {
+    waiters: Waiters,
     answers: tokio::sync::Mutex<mpsc::UnboundedReceiver<(u64, AnswerValue)>>,
     next_question: AtomicU64,
     gone: watch::Receiver<bool>,
@@ -63,14 +214,12 @@ pub(super) struct ClientUi {
 
 impl ClientUi {
     pub(super) fn new(
-        request_id: String,
-        out: Arc<dyn Fn(RuntimeMsg) + Send + Sync>,
+        waiters: Waiters,
         answers: mpsc::UnboundedReceiver<(u64, AnswerValue)>,
         gone: watch::Receiver<bool>,
     ) -> Self {
         Self {
-            request_id,
-            out,
+            waiters,
             answers: tokio::sync::Mutex::new(answers),
             next_question: AtomicU64::new(0),
             gone,
@@ -83,8 +232,7 @@ impl ClientUi {
         let custody_gen = ok
             .then(|| *self.custody_gen.lock().unwrap_or_else(|e| e.into_inner()))
             .flatten();
-        (self.out)(RuntimeMsg::Done {
-            request_id: self.request_id.clone(),
+        self.waiters.done(Done {
             ok,
             error,
             custody_gen,
@@ -94,28 +242,18 @@ impl ClientUi {
 
 impl OpUi for ClientUi {
     fn print(&self, level: PrintLevel, text: &str) {
-        (self.out)(RuntimeMsg::Print {
-            request_id: self.request_id.clone(),
-            level,
-            text: text.to_string(),
-        });
+        self.waiters.print(level, text);
     }
 
     fn printer(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
-        let (out, request_id) = (self.out.clone(), self.request_id.clone());
-        Arc::new(move |text: &str| {
-            out(RuntimeMsg::Print {
-                request_id: request_id.clone(),
-                level: PrintLevel::Info,
-                text: text.to_string(),
-            })
-        })
+        let waiters = self.waiters.clone();
+        Arc::new(move |text: &str| waiters.print(PrintLevel::Info, text))
     }
 
     async fn ask(&self, kind: AskKind, text: &str) -> Option<AnswerValue> {
         let question_id = self.next_question.fetch_add(1, Ordering::SeqCst) + 1;
-        (self.out)(RuntimeMsg::Ask {
-            request_id: self.request_id.clone(),
+        self.waiters.tell(|request_id| RuntimeMsg::Ask {
+            request_id: request_id.to_string(),
             question_id,
             kind,
             text: text.to_string(),
@@ -296,6 +434,7 @@ pub(super) enum OpCall {
     /// A handle on the authenticated link, its replies routed to it (waits
     /// for the link to come up).
     Link {
+        op: OpId,
         /// The link, or why the saved session couldn't authenticate it.
         reply: oneshot::Sender<Result<AstationClient, String>>,
     },
@@ -319,25 +458,36 @@ pub(super) enum OpCall {
     },
     /// The operation ended (its `done` was sent).
     Finished {
-        request_id: String,
-        kind: OpKind,
+        op: OpId,
         ok: bool,
+        /// An unlock ended by the owner's denial.
+        denied: bool,
     },
 }
 
-/// Runs `kind` on its own task; `done` and then `Finished` follow, also when
+/// What an operation runs with: its id, and the broker's loop.
+pub(super) struct OpCalls {
+    pub id: OpId,
+    pub tx: mpsc::UnboundedSender<OpCall>,
+}
+
+impl OpCalls {
+    fn send(&self, call: OpCall) -> Result<()> {
+        self.tx
+            .send(call)
+            .map_err(|_| anyhow!("the atem runtime is stopping"))
+    }
+}
+
+/// Runs `op` on its own task; `done` and then `Finished` follow, also when
 /// it panics.
-pub(super) fn start(
-    request_id: String,
-    kind: OpKind,
-    ui: ClientUi,
-    calls: mpsc::UnboundedSender<OpCall>,
-    env: OpEnv,
-) {
+pub(super) fn start(op: Op, ui: ClientUi, calls: OpCalls, env: OpEnv) {
     tokio::spawn(async move {
-        let run = std::panic::AssertUnwindSafe(run(kind, &ui, &calls, &env))
+        let kind = op.kind();
+        let run = std::panic::AssertUnwindSafe(run(op, &ui, &calls, &env))
             .catch_unwind()
             .await;
+        let denied = matches!(&run, Ok(Err(error)) if error.is::<OwnerDenied>());
         let (ok, error) = match run {
             Ok(Ok(())) => (true, None),
             Ok(Err(error)) => (false, Some(format!("{error:#}"))),
@@ -354,23 +504,18 @@ pub(super) fn start(
         }
         ui.done(ok, error);
         let _ = calls.send(OpCall::Finished {
-            request_id,
-            kind,
+            op: calls.id,
             ok,
+            denied,
         });
     });
 }
 
-async fn run<U: OpUi>(
-    kind: OpKind,
-    ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-) -> Result<()> {
-    match kind {
+async fn run<U: OpUi>(op: Op, ui: &U, calls: &OpCalls, env: &OpEnv) -> Result<()> {
+    match op {
         // Verification ends itself when the CLI goes away (`verifyAbort`).
-        OpKind::Pair => pair(ui, calls, env).await,
-        OpKind::CredUnlock => guard(ui, cred_unlock(ui, calls, env)).await,
+        Op::Pair => pair(ui, calls, env).await,
+        Op::Unlock(ask) => guard(ui, cred_unlock(ui, calls, env, &ask)).await,
     }
 }
 
@@ -383,11 +528,12 @@ async fn guard<U: OpUi, T>(ui: &U, work: impl Future<Output = Result<T>>) -> Res
 }
 
 /// A handle on the broker's authenticated link (waits up to `LINK_WAIT`).
-async fn link(calls: &mpsc::UnboundedSender<OpCall>, wait: Duration) -> Result<AstationClient> {
+async fn link(calls: &OpCalls, wait: Duration) -> Result<AstationClient> {
     let (reply, answer) = oneshot::channel();
-    calls
-        .send(OpCall::Link { reply })
-        .map_err(|_| anyhow!("the atem runtime is stopping"))?;
+    calls.send(OpCall::Link {
+        op: calls.id,
+        reply,
+    })?;
     tokio::time::timeout(wait, answer)
         .await
         .map_err(|_| anyhow!(NO_LINK))?
@@ -397,7 +543,7 @@ async fn link(calls: &mpsc::UnboundedSender<OpCall>, wait: Duration) -> Result<A
 
 /// `link`, which must be authenticated with `astation_id` (`what` names it).
 async fn link_to(
-    calls: &mpsc::UnboundedSender<OpCall>,
+    calls: &OpCalls,
     env: &OpEnv,
     astation_id: &str,
     what: &str,
@@ -441,7 +587,7 @@ async fn conclude_verification<U: OpUi>(
 /// Verifies this device with `astation_id`, the paired Astation.
 async fn verify_pairing<U: OpUi>(
     ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
+    calls: &OpCalls,
     env: &OpEnv,
     src: &Sources,
     astation_id: String,
@@ -928,7 +1074,7 @@ async fn custody_alarm_cleared(
 
 /// By the profile's state (`status::pair_start`): a first pairing, the
 /// verification of an existing one, or only its status.
-async fn pair<U: OpUi>(ui: &U, calls: &mpsc::UnboundedSender<OpCall>, env: &OpEnv) -> Result<()> {
+async fn pair<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv) -> Result<()> {
     use crate::status::PairStart;
     let src = env.sources()?;
     let start = {
@@ -1162,11 +1308,7 @@ async fn introduction_from(client: &mut AstationClient) -> Result<(String, Strin
 
 // ── atem cred unlock | projects ──
 
-async fn cred_unlock<U: OpUi>(
-    ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-) -> Result<()> {
+async fn cred_unlock<U: OpUi>(ui: &U, calls: &OpCalls, env: &OpEnv, ask: &Ask) -> Result<()> {
     let src = env.sources()?;
     // A host paired before custody is told to pair again here, first
     // (`unlock_home`).
@@ -1174,10 +1316,10 @@ async fn cred_unlock<U: OpUi>(
         let src = src.clone();
         blocking(move || crate::memory::unlock::unlock_home(&src)).await?;
     }
-    cred_unlock_custody(ui, calls, env, &src).await
+    cred_unlock_custody(ui, calls, env, ask, &src).await
 }
 
-/// `atem cred unlock` (unlock custody, plan rows 10, 11 and 13;
+/// An unlock, for the whole host or for `ask`'s session (unlock custody, plan rows 10, 11 and 13;
 /// e2e-encryption.md "Unlock custody (#234)", "`atem cred unlock`"): every
 /// custodian at the host's committed head is asked at once
 /// (`custody_unlock::unlock`): through the hints and r9 (the bridge's
@@ -1191,8 +1333,9 @@ async fn cred_unlock<U: OpUi>(
 /// asks the managers for itself (`key_needed`).
 async fn cred_unlock_custody<U: OpUi>(
     ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
+    calls: &OpCalls,
     env: &OpEnv,
+    ask: &Ask,
     src: &Sources,
 ) -> Result<()> {
     use crate::memory::custody_unlock::{LinkPath, LinkSlot, custodians_of, unlock};
@@ -1202,14 +1345,9 @@ async fn cred_unlock_custody<U: OpUi>(
         let agent = agent.clone();
         blocking(move || agent.status()).await?
     };
-    if status.unlocked {
-        ui.print(
-            PrintLevel::Info,
-            &format!(
-                "Already unlocked (storage key {}).",
-                status.storage_kid.unwrap_or_default()
-            ),
-        );
+    if status.serves(session_of(ask)) {
+        let detail = format!("storage key {}", status.storage_kid.unwrap_or_default());
+        print_open(ui, "Already unlocked", ask, status.open.as_ref(), &detail);
         print_key_line(ui, &agent).await;
         return Ok(());
     }
@@ -1225,7 +1363,12 @@ async fn cred_unlock_custody<U: OpUi>(
     // The link: asked for at once, used when it comes (the paired
     // Astation's, authenticated under this pairing).
     let (reply, answer) = oneshot::channel();
-    let asked = calls.send(OpCall::Link { reply }).is_ok();
+    let asked = calls
+        .send(OpCall::Link {
+            op: calls.id,
+            reply,
+        })
+        .is_ok();
     let link_of = {
         let (paired, state) = (paired.clone(), captured.state.clone());
         move |view: AstationClient| {
@@ -1247,8 +1390,11 @@ async fn cred_unlock_custody<U: OpUi>(
     ui.print(
         PrintLevel::Info,
         &format!(
-            "Asking this host's unlock custodians ({}) to release its storage key…",
-            custodians.all.join(", ")
+            "Asking this host's unlock custodians ({}) to release its storage key{}…",
+            custodians.all.join(", "),
+            session_of(ask)
+                .map(|session| format!(" for session {session}"))
+                .unwrap_or_default()
         ),
     );
     let mut path = match &custodians.link {
@@ -1272,6 +1418,7 @@ async fn cred_unlock_custody<U: OpUi>(
         &env.unlocks,
         &agent,
         paths,
+        ask,
         &mut path,
         &say,
         crate::memory::unlock::UNLOCK_TIMEOUT,
@@ -1281,16 +1428,34 @@ async fn cred_unlock_custody<U: OpUi>(
         .signer
         .map(|signer| format!(", released by {signer}"))
         .unwrap_or_default();
-    ui.print(
-        PrintLevel::Info,
-        &format!("✅ Unlocked (storage key {}{by}).", granted.storage_kid),
-    );
+    let open = {
+        let agent = agent.clone();
+        blocking(move || agent.status()).await?.open
+    };
+    let detail = format!("storage key {}{by}", granted.storage_kid);
+    print_open(ui, "✅ Unlocked", ask, open.as_ref(), &detail);
     // K rotation v2: no `keyRequest`. The agent judged the grants kept
     // pending while it was locked; a key this host still lacks it asks the
     // managers for itself (`key_needed`).
     print_key_line(ui, &agent).await;
     Ok(())
 }
+
+/// The answer of an unlock: `what`, and for whom the agent's keys are `open`
+/// when that isn't the whole host, which another unlock's grant may have
+/// opened meanwhile.
+fn print_open<U: OpUi>(ui: &U, what: &str, ask: &Ask, open: Option<&Opening>, detail: &str) {
+    let only = session_of(ask).filter(|_| !open.is_some_and(|open| open.serves(None)));
+    let Some(session) = only else {
+        return ui.print(PrintLevel::Info, &format!("{what} ({detail})."));
+    };
+    let text = format!("{what} for session {session} only ({detail}).\n{WHOLE_HOST}");
+    ui.print(PrintLevel::Info, &text);
+}
+
+/// How the owner unlocks more than the one session.
+const WHOLE_HOST: &str =
+    "To unlock the whole host, run `atem cred unlock` in a terminal outside a session.";
 
 /// The line about the account key after an unlock (`key_line`), if the
 /// agent says anything (best effort).
@@ -1350,5 +1515,48 @@ mod pairing_bootstrap_tests {
         assert!(!valid_astation_id(&"a".repeat(129)));
         assert!(!valid_astation_id("a b"));
         assert!(!valid_astation_id("a/b"));
+    }
+}
+
+#[cfg(test)]
+mod waiters_tests {
+    use super::*;
+
+    /// Whenever a command joins, it hears every line once and how the
+    /// operation ended, also after the end.
+    #[test]
+    fn a_command_that_joins_late_hears_it_all() {
+        let waiters = Waiters::default();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let join = |client: u64| {
+            let heard = heard.clone();
+            let out = Arc::new(move |message: RuntimeMsg| {
+                let line = match message {
+                    RuntimeMsg::Print { text, .. } => text,
+                    RuntimeMsg::Done { ok, .. } => format!("done {ok}"),
+                    other => format!("{other:?}"),
+                };
+                heard.lock().unwrap().push((client, line));
+            });
+            waiters.join(client, format!("r-{client}"), out);
+        };
+        join(1);
+        waiters.print(PrintLevel::Info, "asking");
+        join(2);
+        waiters.print(PrintLevel::Info, "granted");
+        waiters.done(Done {
+            ok: true,
+            error: None,
+            custody_gen: None,
+        });
+        join(3);
+        for client in 1..=3 {
+            let heard = heard.lock().unwrap();
+            let lines = heard.iter().filter(|(to, _)| *to == client);
+            let lines: Vec<&str> = lines.map(|(_, line)| line.as_str()).collect();
+            assert_eq!(lines, ["asking", "granted", "done true"], "{client}");
+        }
+        assert!(!waiters.leave(1) && !waiters.leave(2) && !waiters.leave(9));
+        assert!(waiters.leave(3), "the last one");
     }
 }

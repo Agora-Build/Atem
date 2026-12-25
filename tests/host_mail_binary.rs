@@ -478,22 +478,14 @@ impl Rig {
     }
 
     /// The host-work store (`runtime/host-work.sqlite`), once the runtime
-    /// made it (never made here: the runtime refuses a store it didn't
-    /// make private).
+    /// made it.
     fn db(&self) -> rusqlite::Connection {
         self.store().expect("the host-work store")
     }
 
     /// The host-work store, if the runtime made it.
     fn store(&self) -> Option<rusqlite::Connection> {
-        use rusqlite::OpenFlags;
-        let db = rusqlite::Connection::open_with_flags(
-            self.sandbox.config().join("runtime/host-work.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
-        Some(db)
+        support::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     /// Rows in `table` (none without it).

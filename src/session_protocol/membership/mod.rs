@@ -607,7 +607,8 @@ pub struct HostRemoved {
 /// list `m`: the list no longer holds it (`Membership::host` is `None`; a
 /// pinned list held its `add_host`), with the `seq` of the latest
 /// `remove_host` naming it, if one does. The one predicate the device
-/// list's status, the route, custody and `atem status` read. It reads the
+/// list's status, the route, the lock state (all three through
+/// [`MembershipHost::removed`]), custody and `atem status` read. It reads the
 /// committed head only: a reader says what the list's own state (frozen,
 /// held, faulted, a write to replay) says first, and "removed" only of an
 /// open list.
@@ -1398,6 +1399,17 @@ impl MembershipHost {
         match recovery_wait_of(&self.m, self.held_tail.as_ref(), now)? {
             RecoveryWait::TakingEffect if self.held_failed => Some(RecoveryWait::NotApplied),
             wait => Some(wait),
+        }
+    }
+
+    /// Whether this host was removed ([`host_removed_at`]). Not while a
+    /// pairing's held tail waits for the account's recovery: this host's new
+    /// `add_host` is in it, and the committed list still ends in an earlier
+    /// removal, or in none.
+    pub fn removed(&self, now: &HostNow) -> Option<HostRemoved> {
+        match self.recovery_wait(now) {
+            Some(_) => None,
+            None => host_removed_at(&self.m, &self.pin.host_id),
         }
     }
 
@@ -3084,6 +3096,11 @@ pub fn host_channel_seed(
     host: Option<&HostRecord>,
     host_id: &str,
 ) -> Result<zeroize::Zeroizing<[u8; 32]>, String> {
+    let Some(host) = host else {
+        return Err(format!(
+            "{HOST_REMOVED} ({host_id}); remote access is off; re-pair: atem unpair, then atem pair"
+        ));
+    };
     let path = &pairing.host_channel_key;
     let bytes = store::read_private(path)
         .map_err(|e| format!("cannot read {}: {e}", path.display()))?
@@ -3110,11 +3127,6 @@ pub fn host_channel_seed(
     let public = ed25519_dalek::SigningKey::from_bytes(&seed)
         .verifying_key()
         .to_bytes();
-    let Some(host) = host else {
-        return Err(format!(
-            "{HOST_REMOVED} ({host_id}); remote access is off; re-pair: atem unpair, then atem pair"
-        ));
-    };
     if host.host_key.as_bytes() != &public[..] {
         return Err(format!(
             "{} isn't the key the device list names for {host_id}; re-pair this host (atem unpair, then atem pair)",
@@ -3540,6 +3552,18 @@ pub fn list_stamp(pairing: &PairingPaths) -> Vec<Option<(u64, u64, i64, i64)>> {
                 .map(|m| (m.ino(), m.len(), m.mtime(), m.mtime_nsec()))
         })
         .collect()
+}
+
+/// Deletes `host_channel_key` of a host its account removed: every channel
+/// ended with the removal, it proves no route any more, and a pairing makes
+/// a new one. (`host_enc_key`'s keys went when the list voided them:
+/// `r9::host_enc`.)
+pub fn forget_host_key(pairing: &PairingPaths) -> anyhow::Result<()> {
+    let mut store = Store::new(pairing, &journal_of(pairing));
+    let _lock = store.lock()?;
+    store
+        .remove(DlFile::HostChannelKey)
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// Whether the profile holds a device list or any r9 leftover.

@@ -13,7 +13,11 @@
 //! a pinned list), `unlock_get` and `unlock_answer` of a custodian at the
 //! committed head are handed to the runtime ([`UnlockCall`]), which holds
 //! the unlock and answers them, and the unlock's hints are signed here
-//! ([`R9Host::unlock_opened`], [`R9Host::unlock_closed`]).
+//! ([`R9Host::unlock_opened`], [`R9Host::unlock_closed`]). The host's lock
+//! state is in a native member's welcome, and each attached one is told when
+//! it changes ([`R9Host::set_cred`]); while there is one, `host.creds` is
+//! listed and its four requests go to the runtime the same way
+//! ([`CredsCall`], R9.17).
 //!
 //! Sans-I/O. The transport seam is the channel envelope ([`envelope`]):
 //! [`R9Host::link_up`]/[`R9Host::link_down`] for Atem's link, every
@@ -40,6 +44,8 @@
 //! ([`HostProjects`]): a request's authorization here, the filters of
 //! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
 //! it) and the session host's own `session_changed` decisions.
+#[cfg(test)]
+mod creds_tests;
 #[cfg(test)]
 mod deny_text_tests;
 pub mod envelope;
@@ -436,8 +442,17 @@ pub enum UnlockOp {
 }
 
 /// The most unlock calls waiting for the runtime (it takes them every
-/// pass); one more is `busy`.
+/// pass), and the most `host.creds` requests; one more is `busy`.
 const MAX_UNLOCK_CALLS: usize = 64;
+
+/// A request of `host.creds` by a custodian at the host's committed head
+/// (session-v1 R9.17), read strictly and checked here in `unlock_get`'s
+/// order, waiting for the runtime, which answers it
+/// ([`R9Host::creds_reply`]).
+pub struct CredsCall {
+    pub attachment: String,
+    pub request: atem_client::session::creds::CredsRequest,
+}
 
 /// A `host.keys` op of a custodian at the host's committed head (K rotation
 /// v2, session-v1 R9.16), read strictly and checked here in
@@ -470,6 +485,11 @@ pub struct R9Host {
     /// Hints signed by the pass for custodians promoted while an unlock is
     /// open, per unlock, not taken by the runtime yet.
     unlock_hinted: Vec<(String, Vec<String>)>,
+    /// This host's lock state as its native members read it, none without a
+    /// pinned list ([`R9Host::set_cred`]).
+    cred: Option<atem_client::session::creds::CredState>,
+    /// The `host.creds` requests waiting for the runtime, oldest first.
+    creds_calls: VecDeque<CredsCall>,
     /// K rotation v2's carrier (`host.keys`, session-v1 R9.16): served on a
     /// host with a pinned list, hosting on or off, as the runtime says each
     /// pass ([`R9Host::set_keys_feature`]).
@@ -756,13 +776,17 @@ fn close_reason(e: &ChannelError) -> &'static str {
 /// `host_enc_key_new` are `host.senders`'s and `host.native_mail`'s,
 /// `unlock_get` and `unlock_answer` `host.unlock`'s (unlock custody,
 /// session-v1 R9.15), `key_get` and `key_put` `host.keys`' (K rotation v2,
-/// R9.16).
+/// R9.16), `cred_requests`, `cred_answer`, `host_lock` and `unlock_begin`
+/// `host.creds`' (R9.17).
 fn features_of(op: &str) -> Option<&'static [&'static str]> {
     use atem_client::session::host_work::{NATIVE_MAIL_FEATURE, SENDERS_FEATURE};
     use atem_client::session::unlock::UNLOCK_FEATURE;
     match op {
         "unlock_get" | "unlock_answer" => Some(&[UNLOCK_FEATURE]),
         "key_get" | "key_put" => Some(&[atem_client::session::keys::KEYS_FEATURE]),
+        "cred_requests" | "cred_answer" | "host_lock" | "unlock_begin" => {
+            Some(&[atem_client::session::creds::CREDS_FEATURE])
+        }
         "host_enc_key_get" | "host_enc_key_new" => Some(&[SENDERS_FEATURE, NATIVE_MAIL_FEATURE]),
         _ => None,
     }
@@ -857,6 +881,46 @@ impl R9Host {
         self.keys = keys;
     }
 
+    /// This host's lock state (designs/credentials.md "Lock states"), set
+    /// by the runtime while a list is pinned: `host.creds` is listed and
+    /// served, a native member's welcome carries it, and each attached one is
+    /// sent `cred_changed` when it is another than before. With none, calls
+    /// still waiting for the runtime are dropped.
+    pub fn set_cred(
+        &mut self,
+        cred: Option<atem_client::session::creds::CredState>,
+        now_mono: u64,
+    ) {
+        if cred == self.cred {
+            return;
+        }
+        let before = std::mem::replace(&mut self.cred, cred);
+        let Some(cred) = &self.cred else {
+            self.creds_calls.clear();
+            return;
+        };
+        if before.is_none() {
+            return;
+        }
+        let Ok(changed) = atem_client::session::creds::CredChanged::new(cred.clone()) else {
+            return;
+        };
+        let changed = changed.to_json().to_string();
+        let natives: Vec<String> = self
+            .chans
+            .values()
+            .filter_map(|chan| match &chan.phase {
+                Phase::Open(a) if a.authority.client_kind == ClientKind::Native => {
+                    Some(a.attachment.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for attachment in natives {
+            self.seal_to(&attachment, changed.as_bytes(), now_mono);
+        }
+    }
+
     /// The features a welcome lists: the one source of what this host takes
     /// (an op of a feature not listed here is `unsupported_version`,
     /// session-v1 §A). `host.senders.status` is listed whether or not host
@@ -901,6 +965,11 @@ impl R9Host {
         // custodian hands this host the account's key, not its agents' work.
         if self.keys {
             features.push(atem_client::session::keys::KEYS_FEATURE.to_owned());
+        }
+        // The host's lock state and its requests (session-v1 R9.17), on
+        // every host with a pinned list.
+        if self.cred.is_some() {
+            features.push(atem_client::session::creds::CREDS_FEATURE.to_owned());
         }
         features
     }
@@ -1004,6 +1073,8 @@ impl R9Host {
             unlock: false,
             unlock_calls: VecDeque::new(),
             unlock_hinted: Vec::new(),
+            cred: None,
+            creds_calls: VecDeque::new(),
             keys: false,
             keys_calls: VecDeque::new(),
             key_hinted: Vec::new(),
@@ -2005,7 +2076,10 @@ impl R9Host {
             display_name: (authority.client_kind == ClientKind::Native)
                 .then(|| self.display_name.clone())
                 .flatten(),
-            cred: None,
+            // The host's lock state, to native members only (R9.17).
+            cred: (authority.client_kind == ClientKind::Native)
+                .then(|| self.cred.clone())
+                .flatten(),
         };
         let frame = match channel.seal(&welcome.to_bytes(), mono) {
             Ok(frame) => frame,
@@ -2564,6 +2638,11 @@ impl R9Host {
                     self.keys_op(att, authority, plain, get, re.as_deref(), parts);
                     return Vec::new();
                 }
+                // Only with `host.creds` listed (refused above otherwise).
+                Some("cred_requests" | "cred_answer" | "host_lock" | "unlock_begin") => {
+                    self.creds_op(att, authority, plain, re.as_deref(), parts);
+                    return Vec::new();
+                }
                 _ => {}
             }
         }
@@ -2782,6 +2861,54 @@ impl R9Host {
     /// The unlock ops waiting for the runtime, oldest first.
     pub fn take_unlock_calls(&mut self) -> Vec<UnlockCall> {
         self.unlock_calls.drain(..).collect()
+    }
+
+    /// One of `host.creds`' four requests (session-v1 R9.17; only with it
+    /// listed, else `unsupported_version` above), judged as `unlock_get` is:
+    /// read strictly, then the caller a custodian at the committed head.
+    /// Then handed to the runtime ([`CredsCall`]).
+    fn creds_op<J: Journal>(
+        &mut self,
+        att: &str,
+        authority: &Authority,
+        plain: &[u8],
+        re: Option<&str>,
+        parts: &mut Parts<'_, J>,
+    ) {
+        use atem_client::session::creds::{CredsError, CredsRequest};
+        let mono = parts.now.host.mono_ms;
+        let custodian = match &parts.list {
+            DeviceList::Open { m, .. } => unlock_custodian(m.membership(), authority),
+            _ => None,
+        };
+        let refusal = match CredsRequest::decode(plain) {
+            Err(why) => CredsError::InvalidRequest(why.into()),
+            Ok(_) if custodian.is_none() => CredsError::Forbidden,
+            Ok(_) if self.creds_calls.len() >= MAX_UNLOCK_CALLS => {
+                self.input_log.log(mono, || {
+                    "a credentials request refused busy (too many waiting)".into()
+                });
+                return self.seal_to(att, &error(code::BUSY, re, None).to_bytes(), mono);
+            }
+            Ok(request) => {
+                return self.creds_calls.push_back(CredsCall {
+                    attachment: att.to_owned(),
+                    request,
+                });
+            }
+        };
+        self.seal_to(att, &refusal.to_error(re).to_bytes(), mono);
+    }
+
+    /// The `host.creds` requests waiting for the runtime, oldest first.
+    pub fn take_creds_calls(&mut self) -> Vec<CredsCall> {
+        self.creds_calls.drain(..).collect()
+    }
+
+    /// The runtime's answer to a `host.creds` request that came on
+    /// `attachment`. Nothing when the attachment is gone.
+    pub fn creds_reply(&mut self, attachment: &str, bytes: &[u8], now_mono: u64) {
+        self.seal_to(attachment, bytes, now_mono);
     }
 
     /// `key_get` or `key_put` (K rotation v2, session-v1 R9.16; only with
@@ -3309,7 +3436,7 @@ impl R9Host {
         };
         let plain = atem_client::push::UnlockPlain { request_hash };
         self.push
-            .unlock_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+            .unlock_opened(key, created_at, plain, signer_of(&parts.list), wall)
     }
 
     /// These unlocks ended (`reason`): each one's resolved hint, once.
@@ -3354,14 +3481,14 @@ impl R9Host {
             return Err(push::NO_LIST.to_string());
         };
         let pin = m.pin_of();
-        let key = atem_client::push::KeyNeedKey::new(
+        let key = atem_client::push::EpisodeKey::new(
             m.membership(),
             &pin.host_id,
             pin.host_trust_gen,
             need_id,
         );
         self.push
-            .key_need_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+            .key_need_opened(key, created_at, plain, signer_of(&parts.list), wall)
     }
 
     /// These key needs ended (`reason`): each one's resolved hint, once.
@@ -4170,12 +4297,15 @@ pub(crate) fn keys_manager(
 /// An unlock's push identity on this host (R9.9, `unlock_requested`): the
 /// pinned list's account and genesis, this host and its trust generation,
 /// the `unlock_id`.
-fn unlock_push_key(list: &DeviceList<'_>, unlock_id: &str) -> Option<atem_client::push::UnlockKey> {
+fn unlock_push_key(
+    list: &DeviceList<'_>,
+    unlock_id: &str,
+) -> Option<atem_client::push::EpisodeKey> {
     let DeviceList::Open { m, .. } = list else {
         return None;
     };
     let pin = m.pin_of();
-    Some(atem_client::push::UnlockKey::new(
+    Some(atem_client::push::EpisodeKey::new(
         m.membership(),
         &pin.host_id,
         pin.host_trust_gen,

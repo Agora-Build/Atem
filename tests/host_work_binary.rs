@@ -568,10 +568,7 @@ fn stored(rig: &Rig, tid: &Value) -> (String, String) {
 
 /// The host-work store.
 fn host_work_db(rig: &Rig) -> rusqlite::Connection {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db
+    support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap()
 }
 
 /// The task's record, as the host-work store keeps it.
@@ -2446,8 +2443,7 @@ fn a_missing_screenshot_holds_only_its_target_sessions_queue() {
 
 /// The host identity `runtime/host-work.sqlite` is bound to, if any.
 fn bound_identity(rig: &Rig) -> Option<Value> {
-    let db =
-        rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
+    let db = support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
     db.query_row("SELECT host FROM identity WHERE id=1", [], |r| {
         r.get::<_, String>(0)
     })
@@ -3152,9 +3148,8 @@ fn launch_through_a_change(
     );
     std::fs::remove_file(&held).unwrap();
     let state = || {
-        let db = rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite"))
-            .unwrap();
-        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let db =
+            support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap();
         let record: String = db
             .query_row("SELECT record FROM launches WHERE id=?1", [&rid], |r| {
                 r.get(0)
@@ -5104,6 +5099,14 @@ struct CredRig {
     station: support::cred_station::fake_http::FakeHttp,
 }
 
+impl CredRig {
+    /// What the Station was asked, but for the runtime's own look at this
+    /// host's lock when its link came up (`GET device`), the first.
+    fn asked(&self) -> Vec<support::cred_station::fake_http::Asked> {
+        self.station.asked().split_off(1)
+    }
+}
+
 fn credentials_rig(locked: bool, upstream: Option<&str>) -> CredRig {
     credentials_rig_with(locked, upstream, &[], None)
 }
@@ -5248,6 +5251,9 @@ auth = ["credentials"]
         .extend(env.iter().map(|(k, v)| (k.to_string(), v.to_string())));
     rig.memlock = memlock;
     rig.start();
+    within("the runtime's look at the host's lock", || {
+        !station.asked().is_empty()
+    });
     CredRig {
         rig,
         agent,
@@ -5386,7 +5392,7 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
         assert_eq!(owner(record["worker_pid"].as_u64().unwrap()), 0, "dumpable");
         assert_eq!(owner(record["agent_pid"].as_u64().unwrap()), me);
     }
-    let fetched = support::cred_station::lines(&cred.station.asked());
+    let fetched = support::cred_station::lines(&cred.asked());
     assert_eq!(fetched[0], "device", "{fetched:?}");
     assert!(fetched[1].starts_with("manifests "), "{fetched:?}");
     assert_eq!(
@@ -5449,16 +5455,16 @@ fn a_credentials_launch_runs_through_its_key_proxy() {
         );
         assert_eq!(asked[0].header("authorization"), None);
         // An upstream 401: the key resolved again at once, no row read.
-        let before = cred.station.asked().len();
+        let before = cred.asked().len();
         status.store(401, Ordering::SeqCst);
         assert_eq!(runs.request("right").0, 401);
         within("a refresh after the 401", || {
-            support::cred_station::lines(&cred.station.asked()[before..])
+            support::cred_station::lines(&cred.asked()[before..])
                 .iter()
                 .any(|f| f == "device")
         });
         std::thread::sleep(Duration::from_millis(500));
-        let refreshed = support::cred_station::lines(&cred.station.asked()[before..]);
+        let refreshed = support::cred_station::lines(&cred.asked()[before..]);
         assert!(
             refreshed.iter().all(|f| !f.starts_with("row ")),
             "a row fetched again: {refreshed:?}"
@@ -5631,7 +5637,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
         launch_report(&mut dev, &mut r, &rid)["result"]["report"],
         json!({"request_id":rid,"auth":{"mode":"credentials","check":"key"}}),
     );
-    let fetched = support::cred_station::lines(&cred.station.asked());
+    let fetched = support::cred_station::lines(&cred.asked());
     assert_eq!(fetched[0], "device", "{fetched:?}");
     assert_eq!(
         fetched.iter().filter(|f| f.starts_with("row ")).count(),
@@ -5741,7 +5747,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
 
     // `-c` in `CODEX_CLI_ARGS`: refused `codex_args` before the spawn,
     // nothing read of the Station.
-    let asked = cred.station.asked().len();
+    let asked = cred.asked().len();
     let refused = launch_profile(&mut dev, &mut r, &home, "keyed-c");
     let report = report_until(&mut dev, &mut r, &refused, |v| {
         v["auth"]["check"] != "pending"
@@ -5763,7 +5769,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
             .is_some_and(|d| d.contains("`-c`/`--config`")),
         "{launch}"
     );
-    assert_eq!(cred.station.asked().len(), asked, "the Station was asked");
+    assert_eq!(cred.asked().len(), asked, "the Station was asked");
 
     // Codex's admin configuration forcing a model provider (read under the
     // test's directory, `ATEM_TEST_MANAGED_SETTINGS`, in debug builds;
@@ -5781,7 +5787,7 @@ fn a_codex_credentials_launch_runs_through_its_key_proxy() {
             json!({"request_id":forced,"auth":{"mode":"credentials","check":"refused"},
                 "refusal":"settings_key"})
         );
-        assert_eq!(cred.station.asked().len(), asked, "the Station was asked");
+        assert_eq!(cred.asked().len(), asked, "the Station was asked");
         std::fs::remove_file(&admin).unwrap();
     }
 
@@ -6037,7 +6043,7 @@ fn a_credentials_launch_with_the_keys_locked_is_refused() {
             .is_some_and(|d| d.contains("cred_locked")),
         "{launch}"
     );
-    assert!(cred.station.asked().is_empty(), "the Station was asked");
+    assert!(cred.asked().is_empty(), "the Station was asked");
     assert!(!cred.rig.fake.join("argv").exists(), "the agent started");
 }
 

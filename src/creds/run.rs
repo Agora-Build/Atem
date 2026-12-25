@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 use super::Exit;
 use super::agora;
-use super::cmd::Lookups;
+use super::cmd::{AskUnlock, Lookups};
 use super::hidden::Hidden;
 use super::names::HostDefault;
 use super::place::Told;
@@ -92,20 +92,25 @@ async fn ran(
     };
     let lookups = Lookups::default();
     let (named, lines) = lookups
-        .read(&Told::default(), true, move |reader, order, defaults| {
-            let find = |word: &str| {
-                Credential::find(reader, order, word, defaults).map_err(|f| f.naming(word))
-            };
-            let named: Vec<Credential> = names.iter().map(|n| find(n)).collect::<Result<_, _>>()?;
-            let mut filled = Vec::new();
-            for (var, text) in lines {
-                filled.push(match agora::reference(text.trim()) {
-                    Some(word) => (var, Line::Credential(find(word)?)),
-                    None => (var, Line::Text(text)),
-                });
-            }
-            Ok((named, filled))
-        })
+        .read(
+            &Told::default(),
+            AskUnlock::Session,
+            move |reader, order, defaults| {
+                let find = |word: &str| {
+                    Credential::find(reader, order, word, defaults).map_err(|f| f.naming(word))
+                };
+                let named: Vec<Credential> =
+                    names.iter().map(|n| find(n)).collect::<Result<_, _>>()?;
+                let mut filled = Vec::new();
+                for (var, text) in lines {
+                    filled.push(match agora::reference(text.trim()) {
+                        Some(word) => (var, Line::Credential(find(word)?)),
+                        None => (var, Line::Text(text)),
+                    });
+                }
+                Ok((named, filled))
+            },
+        )
         .await?;
     let mut environment = Environment::default();
     for credential in named {

@@ -1,0 +1,392 @@
+//! The host's lock state in the bridge (designs/credentials.md "Lock
+//! states", "Unlock", "A removed host"; session-v1 R9.17). Each pass, on a
+//! host with a pinned list: `host.creds`' requests answered, or handed to
+//! [`Holder`] or to the runtime's unlock; the Station's newest lock
+//! statement asked for when Atem's link to it came up, and again until it
+//! answered (after the pause of the other reads there); the projects the
+//! host left; the holder's turn; and what that changed: the unlocks that
+//! end, the key proxies that drop what they hold, the state the r9 host
+//! gives its native members.
+use super::*;
+use crate::runtime::cred_launch;
+use crate::runtime::custody::carrier::pending_bytes;
+use crate::runtime::custody::jobs::AgentSource;
+use crate::runtime::delegated::fetch::REFUSAL_BACKOFF_MS;
+use crate::runtime::lock_state::{Answer, Caller, Facts, Holder};
+use crate::runtime::protocol::LockedStatus;
+use atem_client::account_key::SignedStatement;
+use atem_client::membership::{Head, Membership};
+use atem_client::session::agent_options::Refusal;
+use atem_client::session::creds::{
+    CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsError, CredsRequest,
+    HostLockResult, LockState,
+};
+use std::sync::mpsc;
+
+/// Why an unlock ended without a grant, as its command says it.
+const HOST_LOCKED: &str = "this host was locked";
+const SESSION_ENDED: &str = "the session it was for ended";
+
+/// Where the Station's newest lock statement for this host is read.
+/// Blocking.
+pub trait LockSource: Send + Sync {
+    fn newest(&self) -> Result<Option<SignedStatement>, String>;
+}
+
+/// The host's Station: `GET device`'s `lock`.
+#[cfg_attr(test, allow(dead_code))]
+pub struct StationLock;
+
+impl LockSource for StationLock {
+    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+        crate::creds::cmd::newest_lock().map_err(|failure| crate::creds::cmd::message(&failure))
+    }
+}
+
+/// No Station (unit tests that give none).
+#[cfg(test)]
+pub struct NoLock;
+
+#[cfg(test)]
+impl LockSource for NoLock {
+    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+        Ok(None)
+    }
+}
+
+/// What the bridge keeps for the lock state (see the module docs).
+pub struct Locks {
+    pub(super) holder: Holder,
+    pub(super) station: Arc<dyn LockSource>,
+    /// The Station link the statement was last asked on.
+    link: Option<(u64, u64)>,
+    /// When it is to be asked: at once, or again after it failed.
+    pub(super) ask: Option<Instant>,
+    /// Why it failed the last time, as runtime.log has it.
+    failed: Option<String>,
+    asking: Option<mpsc::Receiver<Result<Option<SignedStatement>, String>>>,
+    /// Station refuses this host's route now.
+    refused: bool,
+    /// This host's projects at the head they were last read at; none since
+    /// the runtime started.
+    projects: Option<(Head, BTreeSet<String>)>,
+    /// `unlock_begin`s waiting for the unlock's request: the attachment and
+    /// the `id` of each.
+    begins: Vec<(String, String)>,
+    /// One of them came: the runtime opens the unlock.
+    wanted: bool,
+    /// Local clients whose statement was judged.
+    heeded: Vec<(u64, Result<(), String>)>,
+}
+
+impl Locks {
+    pub fn new(
+        agent: Arc<dyn AgentSource>,
+        station: Arc<dyn LockSource>,
+        paths: Option<crate::paths::CredPaths>,
+    ) -> Locks {
+        Locks {
+            holder: Holder::new(agent, paths, host_now().wall_ms),
+            station,
+            link: None,
+            ask: None,
+            failed: None,
+            asking: None,
+            refused: false,
+            projects: None,
+            begins: Vec::new(),
+            wanted: false,
+            heeded: Vec::new(),
+        }
+    }
+
+    /// Whether `list` no longer has this host in a project it was in: the
+    /// credential keys opened here go. So does it at the first look since
+    /// the runtime started, which may have stopped between the two: `None`.
+    pub(super) fn left_project(&mut self, list: &Membership, host_id: &str) -> Option<bool> {
+        let head = list.head();
+        if self.projects.as_ref().is_some_and(|(at, _)| *at == head) {
+            return Some(false);
+        }
+        let now: BTreeSet<String> = list
+            .host_projects(host_id)
+            .into_iter()
+            .map(|project| project.id.clone())
+            .collect();
+        let before = self.projects.replace((head, now.clone()));
+        before.map(|(_, before)| !before.is_subset(&now))
+    }
+
+    /// The Station's statement, when it was asked for and has come.
+    fn asked(&mut self) -> Option<SignedStatement> {
+        if let Some(asking) = &self.asking {
+            let came = match asking.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => Err("the request ended early".into()),
+                Ok(came) => came,
+            };
+            self.asking = None;
+            match came {
+                Ok(signed) => {
+                    self.failed = None;
+                    return signed;
+                }
+                Err(why) => {
+                    // A link that comes up asks by itself.
+                    let again = Instant::now() + Duration::from_millis(REFUSAL_BACKOFF_MS);
+                    self.ask = self.ask.or(self.link.is_some().then_some(again));
+                    if self.failed.as_ref() != Some(&why) {
+                        eprintln!("atem runtime: lock state: the Station's lock statement: {why}");
+                        self.failed = Some(why);
+                    }
+                }
+            }
+        }
+        if self.ask.is_some_and(|at| at <= Instant::now()) {
+            self.ask = None;
+            let (tx, rx) = mpsc::channel();
+            let station = self.station.clone();
+            self.asking = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(station.newest());
+            });
+        }
+        None
+    }
+}
+
+impl HostBridge {
+    /// The lock state's pass (the module docs). `refused`: Station refuses
+    /// this host's route, `unknown_host`.
+    pub(in crate::runtime::host_bridge) fn lock_pass(&mut self, refused: bool, cx: &mut Cx) {
+        let host = host_now();
+        let Some(membership) = self.membership.as_ref().filter(|_| self.custody_list()) else {
+            self.locks.begins.clear();
+            return self.give_cred(cx);
+        };
+        let list = membership.membership();
+        let host_id = self.host.context().atem_device_id.clone();
+        let runs = |sid: &str| runs(cx.sessions, sid);
+        let removed = membership.removed(&host);
+        let waits = membership.recovery_wait(&host).is_some();
+
+        // Station refuses this host, and its list doesn't say why.
+        if refused && !self.locks.refused && removed.is_none() && !waits {
+            self.locks.holder.refused();
+        }
+        self.locks.refused = refused;
+
+        let left = self.locks.left_project(list, &host_id);
+        if left != Some(false) {
+            self.locks.holder.left_project();
+        }
+
+        let link = self.station.as_ref().and_then(|station| {
+            let link = station.link()?;
+            Some((link.link_gen, link.socket))
+        });
+        if link != self.locks.link {
+            self.locks.link = link;
+            self.locks.ask = link.is_some().then(Instant::now);
+        }
+        // A grant came while a manager's lock is in force: the statement
+        // that clears it may be there.
+        if self.unlock.unlocks.take_lock_due() {
+            self.locks.ask = Some(Instant::now());
+        }
+        if let Some(signed) = self.locks.asked() {
+            self.locks.holder.statement(signed, None);
+        }
+
+        let mut replies = Vec::new();
+        for call in self.r9.take_creds_calls() {
+            let answer = match call.request {
+                // No request is kept yet: `atem cred request` makes them.
+                CredsRequest::Requests { id } => {
+                    CredRequestsResult::new(&id, Vec::new()).map(|r| r.to_json())
+                }
+                CredsRequest::Answer { id, request_id, .. } => {
+                    CredAnswerResult::new(&id, &request_id, CredAnswerOutcome::Ended)
+                        .map(|r| r.to_json())
+                }
+                CredsRequest::HostLock { id, lock } => {
+                    let from = Caller::Channel {
+                        attachment: call.attachment,
+                        re: id,
+                    };
+                    self.locks.holder.statement(lock, Some(from));
+                    continue;
+                }
+                CredsRequest::UnlockBegin { id } if self.locks.holder.unlocked() => {
+                    let refused = CredsError::StaleTarget("this host is unlocked");
+                    replies.push((call.attachment, refused.to_error(Some(&id)).to_bytes()));
+                    continue;
+                }
+                CredsRequest::UnlockBegin { id } => {
+                    self.locks.begins.push((call.attachment, id));
+                    self.locks.wanted = true;
+                    continue;
+                }
+            };
+            // Their ids were read as UUIDs, which the builders ask for.
+            if let Ok(answer) = answer {
+                replies.push((call.attachment, answer.to_string().into_bytes()));
+            }
+        }
+
+        let passed = self.locks.holder.pass(&Facts {
+            list,
+            host_id: &host_id,
+            removed: removed.is_some_and(|removed| removed.seq.is_some()),
+            runs: &runs,
+            now: host.wall_ms,
+            at: Instant::now(),
+        });
+        for (caller, answer) in passed.answers {
+            match caller {
+                Caller::Channel { attachment, re } => {
+                    replies.push((attachment, lock_answer(&re, answer)));
+                }
+                Caller::Client(client) => self.locks.heeded.push((
+                    client,
+                    match answer {
+                        Answer::Counter(_) => Ok(()),
+                        Answer::Refused(why) => Err(why),
+                        Answer::NotKept => Err(NOT_KEPT.into()),
+                    },
+                )),
+            }
+        }
+        let unlocks = &self.unlock.unlocks;
+        if passed.ends_unlocks {
+            unlocks.withdraw(|_| true, HOST_LOCKED);
+        }
+        unlocks.withdraw(
+            |session| session.is_some_and(|sid| !runs(sid)),
+            SESSION_ENDED,
+        );
+        if !self.locks.begins.is_empty()
+            && let Some(asked) = unlocks.open_for_host(host.wall_ms)
+        {
+            for (attachment, re) in std::mem::take(&mut self.locks.begins) {
+                let pending = pending_bytes(&re, asked.clone());
+                replies.extend(pending.map(|bytes| (attachment, bytes)));
+            }
+        }
+        // The state before the answers: who locked the host reads that it is
+        // locked no later than that the statement was applied.
+        self.give_cred(cx);
+        for (attachment, bytes) in replies {
+            self.r9.creds_reply(&attachment, &bytes, host.mono_ms);
+        }
+        if passed.shut {
+            let told = cred_launch::drop_all(cx.sessions, Refusal::CredLocked);
+            if told > 0 {
+                eprintln!("atem runtime: {}", cred_launch::dropped(told));
+            }
+        } else if left == Some(true) {
+            cred_launch::drop_all(cx.sessions, Refusal::CredUnavailable);
+        }
+    }
+
+    /// The lock state as it is held now, to the r9 host: in the welcomes of
+    /// this pass too. None without a pinned list.
+    pub(in crate::runtime::host_bridge) fn give_cred(&mut self, cx: &Cx) {
+        let cred = self
+            .custody_list()
+            .then(|| self.locks.holder.cred(&|sid| runs(cx.sessions, sid)));
+        self.r9.set_cred(cred, host_now().mono_ms);
+    }
+
+    /// `atem cred lock` locked the keys: no unlock that was open goes on.
+    pub fn locked_by_command(&mut self) {
+        self.unlock.unlocks.withdraw(|_| true, HOST_LOCKED);
+        self.locks.holder.look_now();
+    }
+
+    /// Client `client`'s read brought this host's newest lock statement: it
+    /// is told once it was judged ([`HostBridge::take_heeded`]).
+    pub fn lock_statement(&mut self, signed: SignedStatement, client: u64) -> Result<(), String> {
+        if !self.custody_list() {
+            return Err("this host has no device list".into());
+        }
+        let from = Some(Caller::Client(client));
+        self.locks.holder.statement(signed, from);
+        Ok(())
+    }
+
+    /// The clients whose lock statement was judged, and why one wasn't
+    /// applied.
+    pub fn take_heeded(&mut self) -> Vec<(u64, Result<(), String>)> {
+        std::mem::take(&mut self.locks.heeded)
+    }
+
+    /// Whether a custodian asked for an unlock of the whole host since the
+    /// last call (`unlock_begin`).
+    pub fn take_unlock_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.locks.wanted)
+    }
+
+    /// The whole host's unlock ended, or couldn't start: an `unlock_begin`
+    /// still waiting for its request gets none.
+    pub fn no_unlock(&mut self) {
+        let mono = host_now().mono_ms;
+        for (attachment, re) in std::mem::take(&mut self.locks.begins) {
+            let refused = CredsError::StaleTarget("this host can't ask for an unlock now");
+            let bytes = refused.to_error(Some(&re)).to_bytes();
+            self.r9.creds_reply(&attachment, &bytes, mono);
+        }
+    }
+
+    /// Since when and why the keys are locked, while they are and a list is
+    /// pinned (`atem status`).
+    pub fn locked_status(&self) -> Option<LockedStatus> {
+        if !self.custody_list() {
+            return None;
+        }
+        let cred = self.locks.holder.cred(&|_| false);
+        (cred.state == LockState::Locked).then(|| LockedStatus {
+            since: cred.since,
+            cause: cred.cause.as_str().into(),
+            by: cred.by,
+        })
+    }
+}
+
+/// Whether session `sid` runs.
+fn runs(sessions: &BTreeMap<SessionId, BrokerSession>, sid: &str) -> bool {
+    SessionId::parse(sid)
+        .and_then(|id| sessions.get(&id))
+        .is_some_and(BrokerSession::is_live)
+}
+
+const NOT_KEPT: &str = "the lock statement couldn't be kept on this host";
+
+/// `host_lock`'s answer.
+fn lock_answer(re: &str, answer: Answer) -> Vec<u8> {
+    let refused = |why: &str| {
+        CredsError::InvalidRequest(why.to_string())
+            .to_error(Some(re))
+            .to_bytes()
+    };
+    match answer {
+        Answer::Counter(counter) => {
+            // A JSON integer carries at most 2^53-1 of the counter.
+            let counter = counter.min(atem_client::canonical::MAX_SAFE_INTEGER);
+            match HostLockResult::new(re, counter) {
+                Ok(result) => result.to_json().to_string().into_bytes(),
+                Err(why) => refused(why),
+            }
+        }
+        Answer::Refused(why) => refused(&why),
+        Answer::NotKept => {
+            use atem_client::session::r9::{SessionError, code};
+            SessionError {
+                re: Some(re.to_owned()),
+                detail: Some(NOT_KEPT.into()),
+                ..SessionError::new(code::BUSY)
+            }
+            .to_bytes()
+        }
+    }
+}

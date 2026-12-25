@@ -764,6 +764,8 @@ pub struct HostBridge {
     /// counts as the cred agent last said, the `key_needed` hints'
     /// episodes and the migration (`keys/pass.rs`).
     pub(super) keys: crate::runtime::keys::Keys,
+    /// The host's lock state and what goes with it (`lock_pass.rs`).
+    locks: host_work_bridge::Locks,
 }
 
 /// Where effects go: the link's client and the broker's sessions.
@@ -999,6 +1001,17 @@ impl HostBridge {
             _ => Arc::new(crate::runtime::keys::NoMigrator),
         };
         let keys = crate::runtime::keys::Keys::new(custody_agent.clone(), keys_migrator);
+        // The lock state: the same agent, and the Station's newest lock
+        // statement (neither in unit tests unless one gives its own).
+        #[cfg(not(test))]
+        let lock_source = Arc::new(host_work_bridge::StationLock);
+        #[cfg(test)]
+        let lock_source = Arc::new(host_work_bridge::NoLock);
+        let locks = host_work_bridge::Locks::new(
+            custody_agent.clone(),
+            lock_source,
+            profile.map(|p| p.paths.cred.clone()),
+        );
         // The projects' repos documents: the Station's, opened by the same
         // agent (neither in unit tests unless one gives its own).
         #[cfg(not(test))]
@@ -1015,6 +1028,7 @@ impl HostBridge {
         let mut bridge = Self {
             custody: crate::runtime::custody::Custody::new(custody_agent),
             keys,
+            locks,
             local: None,
             host_work: None,
             start_view,
@@ -1191,6 +1205,31 @@ impl HostBridge {
         self.exec(effects, cx);
         self.sync_all(cx);
         Some(result)
+    }
+
+    /// Applies the entries the Station answered to a `membership_fetch`, as
+    /// any carriage. Where it stopped at a deferred entry, if it did:
+    /// nothing past it applies before its wait ends.
+    fn carry_fetched(&mut self, entries: &[atem_client::SignedObject], cx: &mut Cx) -> Option<u64> {
+        // Every entry or none: a carriage is never shortened.
+        let carried: Result<Vec<StrictValue>, _> = entries
+            .iter()
+            .map(|e| StrictValue::parse(e.to_json().to_string().as_bytes(), usize::MAX))
+            .collect();
+        let Ok(carried) = carried else {
+            self.unconverted_fetches += 1;
+            if self.unconverted_fetches.is_power_of_two() {
+                eprintln!(
+                    "atem runtime: {} device-list fetch result(s) not carried (an entry didn't read back)",
+                    self.unconverted_fetches
+                );
+            }
+            return None;
+        };
+        let result = self.carry(&carried, cx)?;
+        let effects = self.r9_call(|r9, parts| r9.carried(&result, None, parts));
+        self.r9_exec(effects, cx);
+        result.deferred_at()
     }
 
     /// Every pass, in debug builds: a test carriage
@@ -1372,9 +1411,7 @@ impl HostBridge {
         // key no longer the list's after a restart, so before the key's
         // check): a proof would be refused (`unknown_host`), so none is
         // signed and nothing reconnects for one.
-        if crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-            .is_some()
-        {
+        if m.removed(&host_now()).is_some() {
             return RouteState::Off(crate::session_protocol::membership::HOST_REMOVED);
         }
         let Some(key) = &self.host_key else {
@@ -1904,33 +1941,7 @@ impl HostBridge {
                     self.publish_feed_gates();
                 }
                 StationInbound::Carry(entries) => {
-                    // Every entry or none: a carriage is never shortened.
-                    let carried: Result<Vec<StrictValue>, _> = entries
-                        .iter()
-                        .map(|e| StrictValue::parse(e.to_json().to_string().as_bytes(), usize::MAX))
-                        .collect();
-                    // Where the carriage stopped at a deferred entry, if it
-                    // did: nothing past it applies before its wait ends.
-                    let mut stopped_at = None;
-                    match carried {
-                        Ok(carried) => {
-                            if let Some(result) = self.carry(&carried, cx) {
-                                stopped_at = result.deferred_at();
-                                let effects =
-                                    self.r9_call(|r9, parts| r9.carried(&result, None, parts));
-                                self.r9_exec(effects, cx);
-                            }
-                        }
-                        Err(_) => {
-                            self.unconverted_fetches += 1;
-                            if self.unconverted_fetches.is_power_of_two() {
-                                eprintln!(
-                                    "atem runtime: {} device-list fetch result(s) not carried (an entry didn't read back)",
-                                    self.unconverted_fetches
-                                );
-                            }
-                        }
-                    }
+                    let stopped_at = self.carry_fetched(&entries, cx);
                     let after = self.membership.as_ref().map(MembershipHost::head);
                     if let (Some(before), Some(after), Some(station)) =
                         (applied, after, self.station.as_mut())
@@ -2383,6 +2394,8 @@ impl HostBridge {
         // K rotation v2's carrier (`host.keys`): every welcome on a host
         // with a pinned list, hosting on or off.
         self.r9.set_keys_feature(self.custody_list());
+        // The lock state (`host.creds`), in every welcome to a native.
+        self.give_cred(&cx);
         // A notice for a link this pass just synced (installed or
         // authenticated again in the notice's tick): applied before the
         // pass reads the Station's messages on it. The order (the first call
@@ -2488,6 +2501,15 @@ impl HostBridge {
         // §R9.9: the native tasks admitted or settled by now get their
         // `task_status` hints before this pass's relay flush.
         self.task_hint_pass();
+        // The lock state, once every session was adopted: who may be served
+        // is judged by which run. Before the unlocks it may end.
+        if !adopting {
+            // Its removal first, when the Station that refused it told it.
+            for page in std::mem::take(&mut app.removal) {
+                self.carry_fetched(&page, &mut cx);
+            }
+            self.lock_pass(app.connect_retry.unknown_host(), &mut cx);
+        }
         // Unlock custody's carrier (#234): its hints, expiry and the
         // custodians' ops, before this pass's relay flush.
         self.unlock_pass();
@@ -5621,9 +5643,7 @@ pub(crate) fn device_list_status_of(
     // whatever followed from it (its key no longer the list's after a
     // restart: the key's error), once the list's own state (frozen, paused,
     // held) is said first.
-    let removed = m.filter(|_| wait.is_none()).and_then(|m| {
-        crate::session_protocol::membership::host_removed_at(m.membership(), &m.pin_of().host_id)
-    });
+    let removed = m.and_then(|m| m.removed(now));
     if let Some(error) = error.filter(|_| removed.is_none() && wait.is_none()) {
         return Some(DeviceListStatus {
             state: "failed".into(),

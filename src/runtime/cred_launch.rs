@@ -337,10 +337,13 @@ pub fn refresh_pass(
     }
 }
 
-/// `atem cred lock`: every worker holding a credential drops it at once
-/// (`credential_refused` `cred_locked`, unasked); the next refresh finds
-/// the cred agent locked until an unlock. How many were told.
-pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
+/// Every worker holding a credential drops it at once
+/// (`credential_refused`, unasked, with `refusal`), until a refresh resolves
+/// one again. The keys were locked (`cred_locked`: a refresh finds the cred
+/// agent locked until an unlock), or this host left a project
+/// (`cred_unavailable`: a refresh looks up again from where the session is
+/// then). How many were told.
+pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>, refusal: Refusal) -> usize {
     let mut told = 0;
     for session in sessions.values_mut() {
         if session.cred.is_none() {
@@ -349,13 +352,18 @@ pub fn drop_all(sessions: &mut BTreeMap<SessionId, BrokerSession>) -> usize {
         if let Some(sender) = session.worker_sender() {
             sender.send(&super::worker_protocol::BrokerMsg::CredentialRefused {
                 seq: None,
-                refusal: Refusal::CredLocked,
+                refusal,
                 drop: true,
             });
             told += 1;
         }
     }
     told
+}
+
+/// What [`drop_all`] did, for runtime.log.
+pub fn dropped(told: usize) -> String {
+    format!("the keys were locked: {told} credentials session(s) dropped their credential")
 }
 
 /// `atem cred lock`, its keys wiped: tells a running runtime (never

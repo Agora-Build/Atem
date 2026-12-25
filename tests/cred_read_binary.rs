@@ -489,7 +489,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(sandbox.cred_agent_pid(), None);
     // Locked: exit 4.
     let _agent = start_agent(&sandbox);
-    assert_eq!(cs::agent_status(&sandbox)["creds"], 3);
+    assert_eq!(cs::agent_status(&sandbox)["creds"], 4);
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 4, "{ran:?}");
     cs::unlock_agent(&sandbox);
@@ -556,6 +556,51 @@ fn a_terminal_asks_for_the_unlock() {
     assert!(!written.contains("sk-o"), "{written}");
 }
 
+/// A read that finds a newer lock statement of this host at the Station
+/// hands it to the runtime, which keeps it and locks before the read goes
+/// on: exit 4, and no value.
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
+)]
+fn a_managers_lock_at_the_station_ends_the_read() {
+    use support::r9log::{MAC, TestLog, secret};
+    let sandbox = Sandbox::new();
+    let (_host, mut books) = project_host(&sandbox, true);
+    books.commit(vec![put_value(&Scope::Global, "KEY", "sk-global")]);
+    let mut doc = books.doc();
+    let get = |doc: &Value| {
+        let args = ["cred", "get", "KEY", "--global"];
+        run(&sandbox, &args, &sandbox.home, Some(doc)).0
+    };
+    assert_eq!(get(&doc).stdout, "sk-global");
+    // The manager of `project_host`'s list.
+    let manager = TestLog::genesis("acct-1", &secret("credentials astation"));
+    let lock = manager.host_lock(MAC, "dev-1", 1, (true, true));
+    let b64 = |bytes: &[u8]| {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    };
+    for view in doc["device"].as_array_mut().unwrap() {
+        view["lock"] = serde_json::json!({
+            "statement": b64(&lock.statement),
+            "signature": b64(&lock.signature),
+        });
+    }
+    let ran = get(&doc);
+    assert_eq!((ran.code, ran.stdout.as_str()), (4, ""), "{ran:?}");
+    let socket = support::profile::agent_sock(&sandbox.run);
+    support::within("the lock to stop the cred agent", || {
+        std::os::unix::net::UnixStream::connect(&socket).is_err()
+    });
+    // Kept, so in force after a restart too.
+    let kept = support::profile::CredPaths::in_dir(&sandbox.config()).host_lock;
+    let kept = std::fs::read_to_string(kept).unwrap();
+    assert!(kept.contains(&b64(&lock.signature)), "{kept}");
+    assert_eq!(get(&doc).code, 4);
+}
+
 /// A value goes out exactly: a multi-line one (a PEM key) byte for byte on
 /// a pipe, a newline after it only on a terminal.
 #[test]
@@ -596,7 +641,7 @@ fn a_value_goes_out_exactly() {
 }
 
 /// An unlocked cred agent of a build whose credential ops aren't this one's
-/// (no `"creds": 3`) is exit 1 with what to do, never exit 4.
+/// (no `"creds": 4`) is exit 1 with what to do, never exit 4.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -658,18 +703,17 @@ fn no_unlock_is_asked_when_nothing_can_be_fetched() {
     assert!(!written.contains("unlock"), "{written}");
 }
 
-/// Inside an agent session, from the session's terminal, `get` asks the
-/// runtime for the unlock as the owner's own (`owner_only`), and the
-/// runtime refuses it: the caller has an agent of its in its process
-/// ancestry. Exit 4, nothing unlocked. That holds for an agent's very first
-/// command too, asked before its worker said which process the agent is: it
-/// waits for that and is never taken for the owner's.
+/// Inside an agent session `get` asks for its session's unlock; one that
+/// can't be made (here: the device has no sealed keys) is exit 4 with why,
+/// nothing unlocked. That holds for an agent's very first command too, asked
+/// before its worker said which process the agent is. What a grant and a
+/// denial do: `tests/custody_unlock_binary.rs`.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "debug-only: the Station stand-in (ATEM_TEST_CRED_STATION)"
 )]
-fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
+fn an_agents_session_asks_for_its_own_unlock() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), cs::ASTATION, 1);
     write_trust(&sandbox.config(), None);
@@ -707,12 +751,7 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     let code = std::fs::read_to_string(out.join("code")).unwrap();
     let stderr = std::fs::read_to_string(out.join("stderr")).unwrap();
     assert_eq!(code.trim(), "4", "{stderr}\n{}", frontend.text());
-    assert!(
-        stderr.contains(
-            "an unlock is asked only from the owner's terminal, not inside an Atem session"
-        ),
-        "{stderr}"
-    );
+    assert!(stderr.contains("this session got no unlock: "), "{stderr}");
     assert_eq!(cs::agent_status(&sandbox)["unlocked"], false);
     frontend.send(b"\x1dx");
     sandbox.track();

@@ -2233,7 +2233,7 @@ pub async fn run_worker(state: PathBuf, session_id: String) -> Result<()> {
         linger: crate::session::EXITED_KEEP,
         claude_approvals: approvals(Agent::Claude),
         approval_script: approvals(Agent::Codex).then(crate::chat::codex::script_path),
-        creds: super::worker_creds::WorkerCreds::host(),
+        creds: super::worker_creds::WorkerCreds::host(session_id.to_string()),
     };
     let served = serve(spec, listener, options).await;
     if std::fs::symlink_metadata(&socket).is_ok_and(|m| {

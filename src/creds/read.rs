@@ -168,7 +168,7 @@ impl Failure {
 
 /// A statement as received, its base64 decoded (`malformed`, exit 6,
 /// when it isn't standard base64).
-fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
+pub(super) fn signed_of(wire: &SignedWire) -> Result<Signed, Failure> {
     let malformed = |what: &str| {
         Failure::new(
             6,
@@ -594,12 +594,21 @@ impl Reader<'_> {
     /// ignored), the floor raised by them, then its directory checked
     /// against the floor and recorded, all in one step on the floor. The
     /// directory is `None` when the Station sent none; the raised floor's
-    /// counter says whether one existed.
+    /// counter says whether one existed. A newer lock statement comes first:
+    /// one that locks this host ends the read.
     #[allow(clippy::type_complexity)]
     fn take(
         &self,
         view: super::station::DeviceView,
     ) -> Result<(ReadGrants, Vec<GrantWire>, Option<VerifiedDirectory>, u64), Failure> {
+        if super::lock::heed(
+            self.list,
+            &self.device.device_id,
+            self.cred,
+            view.lock.as_ref(),
+        )? {
+            return Err(Failure::new(4, CRED_LOCKED, "a manager locked this host"));
+        }
         let mut signed = Vec::new();
         let mut wires = Vec::new();
         for grant in view.grants {
@@ -761,7 +770,7 @@ impl Reader<'_> {
         let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
         let answered = self
             .agent
-            .cred_hmacs(index, asked, names.clone())
+            .cred_hmacs(self.place.session.as_deref(), index, asked, names.clone())
             .map_err(Failure::agent)?;
         let bad = || Failure::unavailable("the cred agent answered cred_hmacs with another shape");
         if answered.len() != scopes.len() {
@@ -890,6 +899,7 @@ impl Reader<'_> {
         )
         .map_err(row_refusal)?;
         let asked = CredRow {
+            session: self.place.session.clone(),
             grant: grant.clone(),
             row: served.row.clone(),
             value: served.value.clone(),

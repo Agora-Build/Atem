@@ -20,6 +20,7 @@ pub mod host_clock;
 pub mod host_work;
 pub mod key_proxy;
 pub mod keys;
+pub mod lock_state;
 pub mod op_client;
 pub mod ops;
 pub mod project_documents;

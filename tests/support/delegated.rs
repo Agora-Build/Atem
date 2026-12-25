@@ -345,9 +345,7 @@ pub fn enqueue(dev: &mut Dev, r: &mut Router, task: &Value) -> Value {
 
 /// The host-work store (`runtime/host-work.sqlite`).
 pub fn host_db(rig: &impl HostRig) -> rusqlite::Connection {
-    let db = rusqlite::Connection::open(rig.config_dir().join("runtime/host-work.sqlite")).unwrap();
-    db.busy_timeout(Duration::from_secs(5)).unwrap();
-    db
+    super::open_store(&rig.config_dir().join("runtime/host-work.sqlite")).expect("the store")
 }
 
 /// Task `tid`'s record as `runtime/host-work.sqlite` stores it.

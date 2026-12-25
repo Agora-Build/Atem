@@ -1589,8 +1589,9 @@ the core's tests run `host_answers` and `unlock_runs`.
 Built (`atem_client_ffi::cred_requests` and `auto_unlock` over the core's
 `credentials::CredRequest`, `push`'s `cred_requested` hint,
 `session::creds` and `custody::unlock`'s `ask` and `auto`;
-designs/credentials.md "Requests", "Lock states", "Unlock"). The host's side
-isn't built yet: no welcome lists `host.creds` or carries `cred` until it is.
+designs/credentials.md "Requests", "Lock states", "Unlock"). On the host's side
+only `atem cred request` isn't built yet: until it is, `cred_requests` answers
+an empty list.
 What a reader refuses is `Invalid{malformed}` (`not_strict_json` for JSON that
 isn't strict), a hint `Push{code}`. In JS the names are camelCase, the enums
 without data are strings (`"session"`, `"denied"`; `"recorded"`; `"start"`),

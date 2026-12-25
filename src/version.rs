@@ -181,6 +181,7 @@ mod tests {
         Some(Ok((
             AgentStatus {
                 unlocked,
+                open: None,
                 storage_kid: None,
                 custodian_held: true,
                 older_build: build != OWN,

@@ -246,6 +246,7 @@ fn decode_status(line: &str) -> Result<Reply> {
         Some(theirs) if theirs.build != crate::memory::cred_agent::build_id() => {
             Ok(Reply::Status {
                 unlocked: theirs.unlocked,
+                open: None,
                 storage_kid: theirs.storage_kid,
                 custodian_held: false,
                 build: theirs.build,
@@ -1721,6 +1722,8 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::CustodyUnlockBegin { .. }
         | Request::CustodyUnlockFinish { .. }
         | Request::CustodyUnlockEnd { .. }
+        | Request::SessionEnded { .. }
+        | Request::CredForget
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }
@@ -2618,6 +2621,7 @@ mod tests {
         };
         let refused = client
             .cred_hmacs(
+                None,
                 &grant(&v["grants"][0]),
                 vec![CredScope::from(&Scope::Global)],
                 vec![],
@@ -2654,6 +2658,7 @@ mod tests {
         let row = &v["rows"][2];
         let opened = client
             .cred_row(Request::CredOpen(CredRow {
+                session: None,
                 grant: grant(&v["grants"][2]),
                 row: signed(row),
                 value: row["value_c1"].as_str().unwrap().into(),
@@ -2791,8 +2796,8 @@ mod tests {
             error_of(local.public_keys())
         );
         assert_eq!(
-            error_of(client.custody_unlock_begin(None)),
-            error_of(local.custody_unlock_begin(None))
+            error_of(client.custody_unlock_begin(None, None)),
+            error_of(local.custody_unlock_begin(None, None))
         );
         assert_eq!(
             error_of(client.custody_unlock_finish("AA==", &grant())),
@@ -2823,7 +2828,10 @@ mod tests {
         let requests = vec![
             Request::Status,
             Request::PublicKeys,
-            Request::CustodyUnlockBegin { retry_kid: None },
+            Request::CustodyUnlockBegin {
+                session: Some("s-1".into()),
+                retry_kid: None,
+            },
             Request::CustodyUnlockFinish {
                 request: "AA==".into(),
                 grant: crate::memory::storage_key::UnlockGrantWire {
@@ -2836,6 +2844,10 @@ mod tests {
                 requests: vec!["AA==".into()],
             },
             Request::CustodyStatus,
+            Request::SessionEnded {
+                session: "s-1".into(),
+            },
+            Request::CredForget,
             Request::Lock { stop: false },
             Request::Lock { stop: true },
         ];

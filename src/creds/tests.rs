@@ -639,6 +639,7 @@ fn the_agents_credential_ops() {
     let global_scope = || CredScope::from(&Scope::Global);
     let hmacs = agent
         .cred_hmacs(
+            None,
             &index,
             vec![CredScope::from(&repo_scope), global_scope()],
             vec!["OPENAI_API_KEY".into(), "openai_api_key".into()],
@@ -658,6 +659,7 @@ fn the_agents_credential_ops() {
     assert_eq!(s(&row["scope"]), "repo");
     let open = |grant: &GrantWire, text: &str, name: &str, scope: &Scope| {
         agent.cred_row(Request::CredOpen(CredRow {
+            session: None,
             grant: grant.clone(),
             row: signed(row),
             value: text.into(),
@@ -710,7 +712,7 @@ fn the_agents_credential_ops() {
     other_device.signed = signed(bad);
     let refused = code(
         agent
-            .cred_hmacs(&other_device, vec![global_scope()], vec![])
+            .cred_hmacs(None, &other_device, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!((refused.exit, refused.code.as_str()), (6, "mismatch"));
@@ -718,6 +720,7 @@ fn the_agents_credential_ops() {
     let refused = code(
         agent
             .cred_hmacs(
+                None,
                 &index,
                 vec![CredScope {
                     kind: "repo".into(),
@@ -736,7 +739,7 @@ fn the_agents_credential_ops() {
     .unwrap();
     let refused = code(
         agent
-            .cred_hmacs(&index, vec![global_scope()], vec![])
+            .cred_hmacs(None, &index, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!(
@@ -748,7 +751,7 @@ fn the_agents_credential_ops() {
     assert_eq!(host.agent.lock().unwrap().creds_opened(), 0);
     let refused = code(
         agent
-            .cred_hmacs(&index, vec![global_scope()], vec![])
+            .cred_hmacs(None, &index, vec![global_scope()], vec![])
             .unwrap_err(),
     );
     assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
@@ -764,9 +767,9 @@ fn the_agent_a_read_uses() {
         CredAgent::new(crate::paths::CredPaths::default_paths()).unwrap(),
     ));
     let _agent = crate::test_profile::use_agent(locked.clone());
-    let refused = cmd::ready(None).err().unwrap();
+    let refused = cmd::ready(None, None).err().unwrap();
     assert_eq!((refused.exit, refused.code.as_str()), (4, "cred_locked"));
-    let refused = cmd::ready(Some(locked)).err().unwrap();
+    let refused = cmd::ready(Some(locked), None).err().unwrap();
     assert_eq!(refused.exit, 4);
     assert_eq!(
         refused.detail,
@@ -780,6 +783,7 @@ fn the_agent_a_read_uses() {
             match request {
                 Request::Status => Ok(Reply::Status {
                     unlocked: true,
+                    open: None,
                     storage_kid: None,
                     custodian_held: true,
                     build: "0.0.0+older".into(),
@@ -791,7 +795,7 @@ fn the_agent_a_read_uses() {
             }
         }
     }
-    let refused = cmd::ready(Some(Arc::new(Older))).err().unwrap();
+    let refused = cmd::ready(Some(Arc::new(Older)), None).err().unwrap();
     assert_eq!(refused.exit, 1);
     assert!(
         refused.detail.contains("atem cred lock"),
@@ -1322,6 +1326,7 @@ fn a_value_crosses_the_socket_as_base64() {
         signature: String::new(),
     };
     let asked = Request::CredOpen(CredRow {
+        session: None,
         grant: wire,
         row,
         value: "c1.x".into(),

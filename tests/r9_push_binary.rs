@@ -894,8 +894,8 @@ fn unlock_hints_go_to_the_custodians_and_resolve_at_the_end() {
     let mut link = Link::default();
     let mac = link.open_for(&mut router, &rig, MAC, &[]);
     let keeper = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let unlock_id = mac.key().unlock_id.clone();
-    assert_eq!(keeper.key().unlock_id, unlock_id);
+    let unlock_id = mac.key().id.clone();
+    assert_eq!(keeper.key().id, unlock_id);
     link.pump(&mut router, &rig, Duration::from_millis(500));
     assert_eq!(
         link.recipients(&unlock_id),

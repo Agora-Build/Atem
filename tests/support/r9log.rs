@@ -626,6 +626,39 @@ impl TestLog {
         seal_copy(&keys, &host_key, &rotation, &custodian, &[epoch as u8; 32]).expect("a copy")
     }
 
+    /// The lock statement `counter` of host `host_id` (designs/credentials.md
+    /// "Unlock"), signed now by the native member `signer`: whatever the
+    /// counter before it was, and whether or not it is a manager.
+    pub fn host_lock(
+        &self,
+        signer: &str,
+        host_id: &str,
+        counter: u64,
+        (locked, auto): (bool, bool),
+    ) -> atem_client::account_key::SignedStatement {
+        use atem_client::KeyProvider;
+        let lock = atem_client::credentials::HostLock {
+            account: self.account.clone(),
+            signer: signer.into(),
+            host_id: host_id.into(),
+            counter,
+            locked,
+            auto,
+            time: now_wall(),
+        };
+        let signed = self
+            .keys
+            .sign(&auth(signer), &lock.signing_input())
+            .unwrap();
+        // Low S, as a manager's app sends it.
+        let signature = p256::ecdsa::Signature::from_slice(&signed).unwrap();
+        let signature = signature.normalize_s().unwrap_or(signature);
+        atem_client::account_key::SignedStatement {
+            signature: signature.to_bytes().to_vec(),
+            statement: lock.encode(),
+        }
+    }
+
     /// Every entry, wire form.
     pub fn wire(&self) -> Vec<Value> {
         self.entries.iter().map(|e| e.object().to_json()).collect()

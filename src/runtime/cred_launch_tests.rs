@@ -554,7 +554,7 @@ async fn the_agent_reaches_the_upstream_only_through_its_proxy() {
     // `atem cred lock`: dropped at once, refused without the upstream (the
     // worker takes the drop as it comes; a moment for it).
     let before = upstream.seen().len();
-    assert_eq!(drop_all(&mut rig.sessions), 1);
+    assert_eq!(drop_all(&mut rig.sessions, Refusal::CredLocked), 1);
     for s in rig.sessions.values_mut() {
         s.pump();
     }
@@ -677,7 +677,7 @@ async fn codex_reaches_the_upstream_only_through_its_proxy() {
 
     // `atem cred lock`.
     let before = upstream.seen().len();
-    assert_eq!(drop_all(&mut rig.sessions), 1);
+    assert_eq!(drop_all(&mut rig.sessions, Refusal::CredLocked), 1);
     for s in rig.sessions.values_mut() {
         s.pump();
     }

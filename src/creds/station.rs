@@ -32,11 +32,13 @@ use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 
 /// `GET device`: the account's newest directory the Station holds (none
-/// before its first) and every credential grant it holds for this device.
+/// before its first), every credential grant it holds for this device, and
+/// this host's newest lock statement, if it has one.
 #[derive(Debug, Clone, Default)]
 pub struct DeviceView {
     pub directory: Option<SignedWire>,
     pub grants: Vec<GrantWire>,
+    pub lock: Option<SignedWire>,
 }
 
 /// `POST read`, one row: the signed row, its value's `c1.` text and its
@@ -191,6 +193,8 @@ pub mod wire {
         /// `null` before the account's first directory.
         pub directory: Option<SignedWire>,
         pub grants: Vec<GrantWire>,
+        /// This host's newest lock statement; `null` when it has none.
+        pub lock: Option<SignedWire>,
     }
 
     /// `POST read`'s body: the version and one form.
@@ -396,6 +400,7 @@ pub mod wire {
         Ok(DeviceView {
             directory: answer.directory,
             grants: answer.grants,
+            lock: answer.lock,
         })
     }
 

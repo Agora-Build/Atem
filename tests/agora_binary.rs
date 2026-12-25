@@ -114,7 +114,8 @@ fn path(sandbox: &Sandbox) -> PathBuf {
 }
 
 /// `atem <args>` in `cwd`, with a proxy that isn't there before every
-/// `https` address.
+/// `https` address, and `XDG_CONFIG_HOME` elsewhere: the profile is in
+/// `~/.config/atem` on every system.
 fn atem(sandbox: &Sandbox, args: &[&str], cwd: &Path) -> Command {
     let mut command = Command::new(support::atem_bin());
     command
@@ -123,6 +124,7 @@ fn atem(sandbox: &Sandbox, args: &[&str], cwd: &Path) -> Command {
         .envs(sandbox.env())
         .env("PATH", path(sandbox))
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("XDG_CONFIG_HOME", sandbox.dir.path().join("xdg"))
         .current_dir(cwd)
         .stdin(Stdio::null());
     command
@@ -574,10 +576,16 @@ fn start_agent(host: &Host, config: &str) -> Ran {
     let background = ["serv", "convo", "--background", "--config", config];
     let started = ran(host.command(&background, &host.checkout()));
     assert_eq!(started.code, 0, "{started:?}");
-    within("the agent to start", || {
-        log_text(host).contains("Agent running")
-    });
-    started
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let log = log_text(host);
+        if log.contains("Agent running") {
+            return started;
+        }
+        let waiting = std::time::Instant::now() < deadline;
+        assert!(waiting, "the agent didn't start; its log:\n{log}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// `serv kill` says when the voice agent couldn't be told to leave.

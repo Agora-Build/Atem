@@ -66,7 +66,14 @@ mod delegated_dispatch;
 mod delegated_feed_pass;
 #[path = "keys/pass.rs"]
 mod keys_pass;
+#[path = "lock_pass.rs"]
+mod lock_pass;
 pub(super) use delegated_feed_pass::sync_clocks;
+pub(super) use lock_pass::Locks;
+#[cfg(test)]
+pub(super) use lock_pass::NoLock;
+#[cfg(not(test))]
+pub(super) use lock_pass::StationLock;
 #[path = "delegated/hints.rs"]
 mod delegated_hints;
 #[path = "delegated/host_key_pass.rs"]
@@ -2566,6 +2573,8 @@ mod local_tests {
         use super::*;
         use atem_client::custody::CustodyObject;
         include!("custody/bridge_tests.rs");
+        // The lock state's pass (`lock_pass.rs`), with that agent.
+        include!("lock_pass_tests.rs");
     }
     /// K rotation v2's keys pass in the bridge (review 2 of PR B, M8),
     /// beside the rig.

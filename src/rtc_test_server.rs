@@ -76,13 +76,7 @@ pub struct ServerLink {
 
 /// Directory where server JSON files are stored.
 pub fn servers_dir() -> PathBuf {
-    #[cfg(test)]
-    return crate::test_profile::dir().join("servers");
-    #[cfg(not(test))]
-    dirs::config_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("atem")
-        .join("servers")
+    crate::config::AtemConfig::config_dir().join("servers")
 }
 
 /// Build a deterministic server ID.

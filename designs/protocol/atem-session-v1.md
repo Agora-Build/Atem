@@ -4096,7 +4096,8 @@ signature that verifies under a host key the list held for that
 §11.4) on that link for 60 seconds, up to and including the entry that
 removed that host and nothing newer, and answers nothing else, before it
 closes the link. The host verifies the entries as any carriage. Atem's
-host doesn't use the window yet: it drops the link at the refusal and
+host asks on the refused link from its own head, page by page, waiting at
+most 10 s for each answer, then drops the link, applies what came, and
 retries as below.
 
 **Relay obligations** (Astation; `r9-host-routing-lifecycle.md`):
@@ -4618,7 +4619,7 @@ field that no approval hint has, with a `state`:
   of its unlocks not yet resolved (**agreed with Astation, #234
   7777373284** item 3: "sign a resolved hint for both `unlock_id`s when
   either ends"); an unlock that expired on its own was resolved
-  `expired` then (`HostUnlock`, `close_unlocks`).
+  `expired` then (`HostUnlock::close`).
 - The window: `expires_at` after `created_at` by at most 300 000 ms (an
   unlock lasts 300 s; else `invalid_times`, for opens and resolved hints
   alike). The host's first hints of an unlock carry exactly 300 000. A hint
@@ -4846,7 +4847,7 @@ with a `state`:
 - Delivery is an unlock hint's: resent every 10 s and at each reconnect
   until acknowledged, the episode's resolved hint is acknowledged, or
   `expires_at + 300 000`; the relay forgets an episode once its hints are
-  stale (`RelayLedger`). No seen.
+  stale. No seen.
 - **Silent** (Astation, #234 7927553143): the Mac answers it at once in
   the background, a phone while Astation is in the foreground, with no
   notification and no provider push, so the relay schedules no push of any
@@ -5036,7 +5037,7 @@ the others (`unlock_cross_kind`), ack entries that don't read
 (`unlock_requested_invalid_acks`), and R9.15's ops (`unlock_ops`,
 `unlock_errors`, `unlock_same_answers`); `custody/custody-v1.json`'s
 `unlock_hints` too; and the `task_status` hints: one task's hints to its
-sender at its admission and its settling, and another's, a closed
+sender when it was taken and when it ended, and another's, a closed
 record's at the detail's bound, with their HPKE inputs and ack entries
 (`task_status`, `task_status_details`, `task_status_acks`), 30 cases each
 verifier refuses or takes at its clock after the hints its `book` lists
@@ -6166,10 +6167,12 @@ cutover, row 13; `runtime/custody/{unlock,carrier}.rs`,
   R31's order, the custodian checked with the key it was admitted with, and
   hands each op to the runtime, which holds the unlock (more than 64 ops
   waiting: `busy`, a host failure).
-- One record per `atem cred unlock` (`Unlocks`), which the command's
-  Astation-link path and this r9 path share: the core's `UnlockRun`, each
-  request's exact statement and signature (what `unlock_pending` hands
-  out), the memo, and what the command and the bridge haven't seen yet.
+- One record per unlock (`Unlocks`), which its Astation-link path and this
+  r9 path share: the core's `UnlockRun`, its `ask`, each request's exact
+  statement and signature (what `unlock_pending` hands out), the memo, and
+  what the command and the bridge haven't seen yet. At most one is open for
+  the whole host and one for each session; a grant for the whole host ends
+  the sessions' as granted, and a lock ends them all.
   The first grant that verifies and opens the host's file wins, on either
   path (the cred agent unlocks once; a grant judged after finds it
   `already_unlocked`: `ended`).
@@ -6205,8 +6208,8 @@ cutover, row 13; `runtime/custody/{unlock,carrier}.rs`,
   isn't a custodian.
 - **A runtime restart ends the unlock** (Atem's decision, the custody
   plan's row 11): the record is in memory, as an approval's push state is;
-  `atem cred unlock` runs inside the runtime and ends with it, and the cred
-  agent's `E` of that unlock is dropped by the next unlock's begin. A
+  the unlock runs inside the runtime and ends with it, and the cred
+  agent's `E` of it is dropped by the next such unlock's begin. A
   custodian's answer to the lost unlock then gets `stale_target`.
 
 Vectors: `r9-vectors-push-hint`'s `unlock_ops` (every op's messages, read or
@@ -6358,7 +6361,7 @@ signature, every grant's seal and every migration report's proof (the
 judgements and books are the generator's own model of e2e-encryption.md's
 text, which the core's runners match outcome for outcome).
 
-### R9.17 A host's credentials (`host.creds`; built in the shared core, not yet on the host)
+### R9.17 A host's credentials (`host.creds`; built)
 
 [credentials.md](../credentials.md) is the contract: "Requests"
 (`cred_requests`, `cred_answer`), "Unlock" (`unlock_begin`, `host_lock`) and
@@ -6377,8 +6380,23 @@ changes. A `cred` is at most
 (`atem_client::session::creds`, `connect::Attached::send_cred_requests`,
 `send_cred_answer`, `send_host_lock`, `send_unlock_begin`,
 `Event::CredChanged`) and the bindings (atem-client-bindings.md "Credential
-requests, lock states and automatic unlock"); until the host's side is built
-no welcome lists `host.creds` or carries `cred`.
+requests, lock states and automatic unlock").
+
+**The host** (`runtime/lock_state.rs`, `runtime/lock_pass.rs`, `r9/mod.rs`'s
+`creds_op`):
+- One holder keeps the state and is the only one that changes it. It looks at
+  the cred agent every second, and at once after a statement, a lock by
+  command, a removal or a Station's refusal, so a change that begins in the
+  agent (a grant) is told within about a second.
+- A `host_lock` is answered once the statement was judged at the committed
+  list and, with `locked` set, the keys are locked; the attached natives read
+  `cred_changed` no later. An older or equal counter gets the newest applied.
+  One the shared core refuses is `invalid_request` with its reason. One that
+  can't be written to disk locks all the same and is `busy`, so the app sends
+  it again.
+- `cred.lock` and `host_lock_result.counter` carry at most 2^53-1.
+- **Not implemented:** `atem cred request`. Until then `cred_requests` answers
+  an empty list and `cred_answer` `ended`: this host has no request.
 
 Vectors: `credentials/cred-requests-v1.json` (written by
 `scripts/gen-cred-request-vectors.py`): the access requests, every message

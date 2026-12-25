@@ -174,6 +174,9 @@ pub struct App {
     /// The failed connects since the last link came up, for the retry's
     /// pace (`app/retry.rs`).
     pub(crate) connect_retry: retry::ConnectRetry,
+    /// Device-list pages a Station that refused this host's route still
+    /// answered (`RouteRefusedError::removal`), for the bridge's next pass.
+    pub(crate) removal: Vec<Vec<atem_client::SignedObject>>,
     /// Deadline of a re-authentication proof sent over the open socket that
     /// Astation has not accepted yet (see `app/reauth.rs`).
     pub astation_reauth: Option<Instant>,
@@ -246,6 +249,7 @@ impl App {
             astation_connect_rx: None,
             astation_reconnect_at: None,
             connect_retry: retry::ConnectRetry::default(),
+            removal: Vec::new(),
             astation_reauth: None,
             op_route: None,
             astation_connect_error: None,
@@ -674,6 +678,11 @@ impl App {
                     self.drop_local_link_if_relay_only();
                 }
                 Ok(Err(error)) => {
+                    // What a Station that no longer routes this host still
+                    // told of its device list: the runtime's to apply.
+                    if let Some(refused) = error.downcast_ref::<crate::websocket_client::RouteRefusedError>() {
+                        self.removal = refused.removal.clone();
+                    }
                     self.astation_connect_error = error
                         .downcast_ref::<crate::runtime::ops::SessionAdvice>()
                         .map(|advice| advice.0.clone());

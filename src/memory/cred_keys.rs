@@ -45,9 +45,9 @@ use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::token::TokenSpec;
 
-/// What the agent's `status` says it serves (`"creds": 3`): the ops of this
-/// module, `cred_token` and `cred_key` among them.
-pub const CREDS_VERSION: u32 = 3;
+/// What the agent's `status` says it serves (`"creds": 4`): the ops of this
+/// module, each naming the session its caller runs in.
+pub const CREDS_VERSION: u32 = 4;
 
 /// `Response.code` of a credential op refused because the keys are locked
 /// (or were never unlocked): `atem cred get` exit 4, the launch mode's
@@ -140,9 +140,12 @@ pub struct CredHmacs {
 }
 
 /// A row an op reads: the row of the reference `name` in `scope`, its
-/// value's `c1.` text and the scope grant it opens under.
+/// value's `c1.` text and the scope grant it opens under, and the session
+/// the command that asks runs in (none outside a session).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct CredRow {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     pub grant: GrantWire,
     pub row: SignedWire,
     pub value: String,

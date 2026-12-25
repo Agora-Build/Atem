@@ -19,9 +19,9 @@ use atem_client::encoding::dec;
 use atem_client::membership::{HostNow, Membership};
 use atem_client::principal::{Authority, Need};
 use atem_client::push::{
-    self, Accepted, DeviceClass, Hint, HintBook, HostKeyNeed, Identity, KeyHint, KeyHintState,
-    KeyNeedKey, KeyPlain, KeyReason, Outbox, RecipientInfo, Refusal as PushRefusal, RelayLedger,
-    TaskHint, UnlockHint, Verdict, Verifier,
+    self, Accepted, DeviceClass, EndReason, EpisodeKey, EpisodeKind, Hint, HintBook, HostKeyNeed,
+    Identity, KeyHint, KeyHintState, KeyPlain, KeyReason, Outbox, RecipientInfo,
+    Refusal as PushRefusal, RelayLedger, TaskHint, UnlockHint, Verdict, Verifier,
 };
 use atem_client::session::keys::{
     BUSY_AGENT, BUSY_CALLS, ItemOutcome, ItemResult, KEYS_FEATURE, KeyGet, KeyInfo, KeyPut,
@@ -674,8 +674,8 @@ fn host_key() -> KeyId {
     KeyId::new(HOST_KEY)
 }
 
-fn need_key(log: &Membership, need_id: &str) -> KeyNeedKey {
-    KeyNeedKey::new(log, "host-a", 1, need_id)
+fn need_key(log: &Membership, need_id: &str) -> EpisodeKey {
+    EpisodeKey::new(log, "host-a", 1, need_id)
 }
 
 fn key_plain() -> KeyPlain {
@@ -686,7 +686,7 @@ fn key_plain() -> KeyPlain {
 }
 
 fn key_hint_to(chain: &KeysChain, log: &Membership, device: &str) -> SignedObject {
-    push::key_hint(
+    KeyHint::sign_open(
         &chain.book.provider,
         &host_key(),
         &need_key(log, NEED_ID),
@@ -699,8 +699,17 @@ fn key_hint_to(chain: &KeysChain, log: &Membership, device: &str) -> SignedObjec
     .unwrap()
 }
 
+/// The open hints of the episode `need_id` begun at `at`: one per custodian
+/// at `log`'s head.
+fn first_hints(chain: &KeysChain, log: &Membership, need_id: &str, at: u64) -> Vec<SignedObject> {
+    HostKeyNeed::new(need_key(log, need_id), key_plain(), at)
+        .unwrap()
+        .open_hints(&chain.book.provider, &host_key(), log, at)
+        .unwrap()
+}
+
 fn key_resolved(chain: &KeysChain, log: &Membership, reason: KeyReason) -> SignedObject {
-    push::key_resolved_hint(
+    KeyHint::sign_resolved(
         &chain.book.provider,
         &host_key(),
         &need_key(log, NEED_ID),
@@ -774,7 +783,7 @@ fn a_key_hint_seals_the_kid_and_need_to_its_custodian() {
     let sealed = object.sealed().unwrap();
     let kid = atem_client::keys::enc_kid(&chain.public("dev-mac/enc")).unwrap();
     let info =
-        push::key_seal_info(&need_key(log, NEED_ID), NOW, NOW + WINDOW, "dev-mac", &kid).unwrap();
+        KeyHint::seal_info(&need_key(log, NEED_ID), NOW, NOW + WINDOW, "dev-mac", &kid).unwrap();
     let opened = chain
         .book
         .provider
@@ -809,7 +818,7 @@ fn a_key_hint_seals_the_kid_and_need_to_its_custodian() {
             kid: KID1.into(),
             need,
         };
-        let object = push::key_hint(
+        let object = KeyHint::sign_open(
             &chain.book.provider,
             &host_key(),
             &need_key(log, NEED_ID),
@@ -832,7 +841,7 @@ fn a_key_hint_seals_the_kid_and_need_to_its_custodian() {
         need: KeyNeed::Grant,
     };
     assert!(
-        push::key_hint(
+        KeyHint::sign_open(
             &chain.book.provider,
             &host_key(),
             &need_key(log, NEED_ID),
@@ -855,7 +864,7 @@ fn the_sealed_plaintext_is_exactly_kid_and_need() {
     let object = key_hint_to(&chain, log, "dev-mac");
     let kid = atem_client::keys::enc_kid(&chain.public("dev-mac/enc")).unwrap();
     let info =
-        push::key_seal_info(&need_key(log, NEED_ID), NOW, NOW + WINDOW, "dev-mac", &kid).unwrap();
+        KeyHint::seal_info(&need_key(log, NEED_ID), NOW, NOW + WINDOW, "dev-mac", &kid).unwrap();
     let sealed_around = |text: &str| {
         let sealed = atem_client::hpke::seal(
             chain.public("dev-mac/enc").as_32().unwrap(),
@@ -915,15 +924,7 @@ fn the_sealed_plaintext_is_exactly_kid_and_need() {
 fn the_key_hints_go_to_the_custodians_only() {
     let chain = KeysChain::build();
     let log = chain.at(11);
-    let hints = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEED_ID),
-        NOW,
-        &key_plain(),
-    )
-    .unwrap();
+    let hints = first_hints(&chain, log, NEED_ID, NOW);
     let devices: Vec<&str> = hints
         .iter()
         .map(|h| h.body()["recipient"]["device_id"].as_str().unwrap())
@@ -938,18 +939,10 @@ fn the_key_hints_go_to_the_custodians_only() {
         assert_eq!(hint.expires_at() - hint.created_at(), WINDOW);
     }
     let at12 = chain.at(12);
-    let hints = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        at12,
-        &need_key(at12, NEED_ID),
-        NOW,
-        &key_plain(),
-    )
-    .unwrap();
+    let hints = first_hints(&chain, at12, NEED_ID, NOW);
     assert_eq!(hints.len(), 1, "dev-laptop removed");
-    let build = |key: &KeyNeedKey, created_at: u64, expires_at: u64| {
-        push::key_hint(
+    let build = |key: &EpisodeKey, created_at: u64, expires_at: u64| {
+        KeyHint::sign_open(
             &chain.book.provider,
             &host_key(),
             key,
@@ -961,7 +954,7 @@ fn the_key_hints_go_to_the_custodians_only() {
         )
     };
     let mut not_v4 = need_key(log, NEED_ID);
-    not_v4.need_id = V5.into();
+    not_v4.id = V5.into();
     assert!(build(&not_v4, NOW, NOW + WINDOW).is_err());
     assert!(
         build(&need_key(log, NEED_ID), NOW, NOW).is_err(),
@@ -979,7 +972,7 @@ fn the_key_hints_go_to_the_custodians_only() {
 fn the_key_resolved_hint() {
     let chain = KeysChain::build();
     let log = chain.at(11);
-    for reason in KeyReason::ALL {
+    for reason in KeyReason::ALL.iter().copied() {
         let object = key_resolved(&chain, log, reason);
         let body = object.body();
         assert_eq!(body["kind"], "key_needed");
@@ -998,14 +991,16 @@ fn the_key_resolved_hint() {
             );
             assert_eq!(
                 hint.identity(),
-                Identity::KeyResolved {
+                Identity::EpisodeResolved {
+                    kind: EpisodeKind::KeyNeed,
                     key: need_key(log, NEED_ID)
                 }
             );
         }
         assert_eq!(KeyReason::of_str(reason.as_str()), Some(reason));
     }
-    assert_eq!(KeyReason::ALL.map(KeyReason::as_str), ["applied", "ended"]);
+    let names: Vec<&str> = KeyReason::ALL.iter().map(|r| r.as_str()).collect();
+    assert_eq!(names, ["applied", "ended"]);
     assert_eq!(KeyReason::of_str("granted"), None);
 }
 
@@ -1128,14 +1123,18 @@ fn a_key_hint_is_refused_by_the_first_rule_it_breaks() {
     let swapped = SignedObject::parse(swapped.to_string().as_bytes()).unwrap();
     let hint = verify_key(&swapped, log, Verifier::Relay);
     assert_eq!(hint.check_sealed(), Err(PushRefusal::BadSealed));
-    assert_eq!(HintBook::new().offer_key(hint), Err(PushRefusal::BadSealed));
+    assert_eq!(
+        HintBook::new().key_needs.offer(hint),
+        Err(PushRefusal::BadSealed)
+    );
     // A refusal names the identity once the signature verified.
     let reported = KeyHint::verify_reporting(&ahead(300_001), log, NOW, Verifier::Client);
     assert_eq!(
         reported.err().map(|(r, id)| (r.code(), id.map(|i| *i))),
         Some((
             "skew",
-            Some(Identity::KeyOpen {
+            Some(Identity::EpisodeOpen {
+                kind: EpisodeKind::KeyNeed,
                 key: need_key(log, NEED_ID),
                 device_id: "dev-mac".into()
             })
@@ -1221,8 +1220,10 @@ fn the_key_ack_entries() {
         let identity = Identity::from_ack(ack).unwrap();
         assert_eq!(&identity.to_ack(), ack);
         assert_eq!(identity.key(), None);
-        assert_eq!(identity.unlock_key(), None);
-        assert_eq!(identity.key_need(), Some(&need_key(log, NEED_ID)));
+        assert_eq!(
+            identity.episode(),
+            Some((EpisodeKind::KeyNeed, &need_key(log, NEED_ID)))
+        );
     }
     for (what, f) in [
         (
@@ -1281,25 +1282,28 @@ fn the_key_book() {
     );
     let key = need_key(log, NEED_ID);
     let mut b = HintBook::new();
-    assert_eq!(b.offer_key(open.clone()), Ok(Accepted::Accepted));
-    assert_eq!(b.offer_key(open.clone()), Ok(Accepted::Idempotent));
-    assert_eq!(b.offer_key(again.clone()), Err(PushRefusal::Duplicate));
-    assert_eq!(b.key_opens(&key), vec![&open]);
-    assert_eq!(b.stored_key(open.object()), Some(&open));
-    assert_eq!(b.offer_key(res.clone()), Ok(Accepted::Accepted));
-    assert!(b.is_key_resolved(&key));
+    assert_eq!(b.key_needs.offer(open.clone()), Ok(Accepted::Accepted));
+    assert_eq!(b.key_needs.offer(open.clone()), Ok(Accepted::Idempotent));
     assert_eq!(
-        b.offer_key(open.clone()),
+        b.key_needs.offer(again.clone()),
+        Err(PushRefusal::Duplicate)
+    );
+    assert_eq!(b.key_needs.stored(open.object()), Some(&open));
+    assert_eq!(b.key_needs.stored(again.object()), None);
+    assert_eq!(b.key_needs.offer(res.clone()), Ok(Accepted::Accepted));
+    assert!(b.key_needs.is_resolved(&key));
+    assert_eq!(
+        b.key_needs.offer(open.clone()),
         Ok(Accepted::IgnoredAfterResolved)
     );
     let mut b = HintBook::new();
-    assert_eq!(b.offer_key(res.clone()), Ok(Accepted::Accepted));
+    assert_eq!(b.key_needs.offer(res.clone()), Ok(Accepted::Accepted));
     assert_eq!(
-        b.offer_key(open.clone()),
+        b.key_needs.offer(open.clone()),
         Ok(Accepted::IgnoredAfterResolved)
     );
     b.prune(NOW + WINDOW + 300_000);
-    assert!(!b.is_key_resolved(&key));
+    assert!(!b.key_needs.is_resolved(&key));
 }
 
 /// The relay's ledger: acknowledged by identity, a resolved hint
@@ -1311,15 +1315,7 @@ fn the_key_book() {
 fn the_key_relay_ledger_is_silent() {
     let chain = KeysChain::build();
     let log = chain.at(11);
-    let hints = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEED_ID),
-        NOW,
-        &key_plain(),
-    )
-    .unwrap();
+    let hints = first_hints(&chain, log, NEED_ID, NOW);
     let silent = |ledger: &mut RelayLedger, at: u64| {
         for connected in [false, true] {
             let device = |d: &str| RecipientInfo {
@@ -1339,7 +1335,10 @@ fn the_key_relay_ledger_is_silent() {
     for h in &hints {
         let (verdict, identity) = ledger.receive_hint(h, log, NOW + 1_000);
         assert_eq!(verdict, Verdict::Accepted);
-        assert_eq!(identity.unwrap().key_need(), Some(&need_key(log, NEED_ID)));
+        assert_eq!(
+            identity.unwrap().episode(),
+            Some((EpisodeKind::KeyNeed, &need_key(log, NEED_ID)))
+        );
         assert_eq!(
             ledger.receive_hint(h, log, NOW + 600_000).0,
             Verdict::Idempotent
@@ -1358,7 +1357,8 @@ fn the_key_relay_ledger_is_silent() {
     assert_eq!(verdict, Verdict::Accepted);
     assert_eq!(
         identity,
-        Some(Identity::KeyResolved {
+        Some(Identity::EpisodeResolved {
+            kind: EpisodeKind::KeyNeed,
             key: need_key(log, NEED_ID)
         })
     );
@@ -1369,15 +1369,7 @@ fn the_key_relay_ledger_is_silent() {
     );
     // The next episode: accepted, silent too.
     let next_at = NOW + WINDOW;
-    let next = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEXT_ID),
-        next_at,
-        &key_plain(),
-    )
-    .unwrap();
+    let next = first_hints(&chain, log, NEXT_ID, next_at);
     for h in &next {
         assert_eq!(
             ledger.receive_hint(h, log, next_at + 1_000).0,
@@ -1394,20 +1386,12 @@ fn the_key_relay_ledger_is_silent() {
 fn the_key_outbox() {
     let chain = KeysChain::build();
     let log = chain.at(11);
-    let hints: Vec<KeyHint> = push::key_hints(
-        &chain.book.provider,
-        &host_key(),
-        log,
-        &need_key(log, NEED_ID),
-        NOW,
-        &key_plain(),
-    )
-    .unwrap()
-    .iter()
-    .map(|h| verify_key(h, log, Verifier::Client))
-    .collect();
+    let hints: Vec<KeyHint> = first_hints(&chain, log, NEED_ID, NOW)
+        .iter()
+        .map(|h| verify_key(h, log, Verifier::Client))
+        .collect();
     let mut outbox = Outbox::new();
-    let message = outbox.send_key_hints(&hints, NOW);
+    let message = outbox.send_episode_hints(&hints, NOW);
     assert_eq!(message["hints"].as_array().unwrap().len(), 2);
     assert!(outbox.tick(NOW + 9_999).is_empty());
     assert_eq!(outbox.tick(NOW + 10_000)[0]["hints"], message["hints"]);
@@ -1418,11 +1402,11 @@ fn the_key_outbox() {
         log,
         Verifier::Client,
     );
-    outbox.send_key_hints(std::slice::from_ref(&res), NOW + 20_000);
+    outbox.send_episode_hints(std::slice::from_ref(&res), NOW + 20_000);
     assert_eq!(outbox.len(), 2);
     outbox.on_ack(&[res.identity()]);
     assert!(outbox.is_empty());
-    outbox.send_key_hints(&hints, NOW);
+    outbox.send_episode_hints(&hints, NOW);
     assert!(outbox.tick(NOW + WINDOW + 300_000).is_empty());
     assert!(outbox.is_empty());
 }
@@ -1435,35 +1419,23 @@ fn the_key_outbox() {
 fn the_host_record_of_a_need() {
     let chain = KeysChain::build();
     let at9 = chain.at(9);
-    let mut need = HostKeyNeed::new(need_key(at9, NEED_ID), NOW).unwrap();
+    let mut need = HostKeyNeed::new(need_key(at9, NEED_ID), key_plain(), NOW).unwrap();
     assert_eq!(need.expires_at, NOW + WINDOW);
     let first = need
-        .open_hints(&chain.book.provider, &host_key(), at9, &key_plain(), NOW)
+        .open_hints(&chain.book.provider, &host_key(), at9, NOW)
         .unwrap();
     assert_eq!(first.len(), 1, "dev-mac alone at 9");
     assert_eq!(first[0].body()["recipient"]["device_id"], "dev-mac");
     assert!(
-        need.open_hints(
-            &chain.book.provider,
-            &host_key(),
-            at9,
-            &key_plain(),
-            NOW + 5_000
-        )
-        .unwrap()
-        .is_empty(),
+        need.open_hints(&chain.book.provider, &host_key(), at9, NOW + 5_000)
+            .unwrap()
+            .is_empty(),
         "never twice to one"
     );
     // dev-laptop added at 10: hinted on its own, signed now.
     let at10 = chain.at(10);
     let later = need
-        .open_hints(
-            &chain.book.provider,
-            &host_key(),
-            at10,
-            &key_plain(),
-            NOW + 60_000,
-        )
+        .open_hints(&chain.book.provider, &host_key(), at10, NOW + 60_000)
         .unwrap();
     assert_eq!(later.len(), 1);
     assert_eq!(later[0].body()["recipient"]["device_id"], "dev-laptop");
@@ -1496,34 +1468,22 @@ fn the_host_record_of_a_need() {
         None
     );
     assert!(
-        need.open_hints(
-            &chain.book.provider,
-            &host_key(),
-            at10,
-            &key_plain(),
-            NOW + 92_000
-        )
-        .unwrap()
-        .is_empty()
+        need.open_hints(&chain.book.provider, &host_key(), at10, NOW + 92_000)
+            .unwrap()
+            .is_empty()
     );
     // A window that passed signs nothing more.
-    let mut old = HostKeyNeed::new(need_key(at9, NEXT_ID), NOW).unwrap();
-    old.open_hints(&chain.book.provider, &host_key(), at9, &key_plain(), NOW)
+    let mut old = HostKeyNeed::new(need_key(at9, NEXT_ID), key_plain(), NOW).unwrap();
+    old.open_hints(&chain.book.provider, &host_key(), at9, NOW)
         .unwrap();
     assert!(
-        old.open_hints(
-            &chain.book.provider,
-            &host_key(),
-            at10,
-            &key_plain(),
-            NOW + WINDOW
-        )
-        .unwrap()
-        .is_empty()
+        old.open_hints(&chain.book.provider, &host_key(), at10, NOW + WINDOW)
+            .unwrap()
+            .is_empty()
     );
     let mut bad = need_key(at9, NEED_ID);
-    bad.need_id = V5.into();
-    assert!(HostKeyNeed::new(bad, NOW).is_err());
+    bad.id = V5.into();
+    assert!(HostKeyNeed::new(bad, key_plain(), NOW).is_err());
 }
 
 // ======================================== keys/keys-v1.json's key_ops
@@ -1688,7 +1648,7 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
     let now = push_now();
     let needs = vec_needs(now);
     let host = KeyId::new(HOST_KEY);
-    let key_of = |n: &VecNeed| KeyNeedKey::new(&log, "host-a", 1, n.need_id);
+    let key_of = |n: &VecNeed| EpisodeKey::new(&log, "host-a", 1, n.need_id);
     let mut hints = Vec::new();
     let mut details = Vec::new();
     let mut acks = Vec::new();
@@ -1696,7 +1656,7 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
         let label = format!("key-{}-{device}", n.name);
         let enc_key = book.public(&format!("{device}/enc"));
         let expires_at = n.created_at + WINDOW;
-        let object = push::key_hint_with_ikm(
+        let object = KeyHint::sign_open_with_ikm(
             &book.provider,
             &host,
             &key_of(n),
@@ -1710,7 +1670,7 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
         .unwrap();
         let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
         let sealed = object.sealed().unwrap();
-        let info = push::key_seal_info(&key_of(n), n.created_at, expires_at, device, &kid).unwrap();
+        let info = KeyHint::seal_info(&key_of(n), n.created_at, expires_at, device, &kid).unwrap();
         details.push(json!({
             "need": n.name,
             "device_id": device,
@@ -1725,7 +1685,8 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
         acks.push(
-            Identity::KeyOpen {
+            Identity::EpisodeOpen {
+                kind: EpisodeKind::KeyNeed,
                 key: key_of(n),
                 device_id: device.into(),
             }
@@ -1740,7 +1701,7 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
         (&needs[0], KeyReason::Applied),
         (&needs[1], KeyReason::Ended),
     ] {
-        let object = push::key_resolved_hint(
+        let object = KeyHint::sign_resolved(
             &book.provider,
             &host,
             &key_of(n),
@@ -1754,7 +1715,13 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
             "need": n.name,
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
-        acks.push(Identity::KeyResolved { key: key_of(n) }.to_ack());
+        acks.push(
+            Identity::EpisodeResolved {
+                kind: EpisodeKind::KeyNeed,
+                key: key_of(n),
+            }
+            .to_ack(),
+        );
         hints.push(object.to_json());
     }
     let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
@@ -2039,7 +2006,7 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
         &[],
         "a resolved hint carrying a sealed part",
     );
-    let again = push::key_hint_with_ikm(
+    let again = KeyHint::sign_open_with_ikm(
         &book.provider,
         &host,
         &key_of(&needs[0]),
@@ -2122,8 +2089,8 @@ fn key_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Val
 fn write_key_push_vectors() {
     let path = fixtures_dir().join("r9-vectors-push-hint.json");
     let mut text = std::fs::read_to_string(&path).unwrap();
-    let anchor = "  \"kind\": ";
-    if let Some(start) = text.find("\n  \"key_").map(|at| at + 1) {
+    let anchor = "\n  \"kind\": ";
+    if let Some(start) = text.find("\n  \"key_") {
         let end = text.find(anchor).unwrap();
         text.replace_range(start..end, "");
     }
@@ -2135,7 +2102,7 @@ fn write_key_push_vectors() {
     let lines: Vec<&str> = pretty.lines().collect();
     let mut block = lines[1..lines.len() - 1].join("\n");
     block.push_str(",\n");
-    let at = text.find(anchor).unwrap();
+    let at = text.find(anchor).unwrap() + 1;
     text.insert_str(at, &block);
     let parsed: Value = serde_json::from_str(&text).unwrap();
     for (key, value) in &fields {
@@ -2155,12 +2122,13 @@ fn key_verdict(
 ) -> String {
     let mut b = HintBook::new();
     for o in book {
-        b.offer_key(KeyHint::verify(o, log, now, verifier).unwrap())
+        b.key_needs
+            .offer(KeyHint::verify(o, log, now, verifier).unwrap())
             .unwrap();
     }
     match KeyHint::verify(object, log, now, verifier) {
         Err(r) => r.code().to_owned(),
-        Ok(hint) => match b.offer_key(hint) {
+        Ok(hint) => match b.key_needs.offer(hint) {
             Err(r) => r.code().to_owned(),
             Ok(_) => "accepted".to_owned(),
         },

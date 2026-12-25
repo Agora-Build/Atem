@@ -7,13 +7,16 @@
 //! (owner decision 2026-12-16, no legacy migration), no `v1` grant.
 //!
 //! Three requests, served by every build since the cutover (the custody
-//! plan's row 13), refused `already_unlocked` once the keys are unlocked
-//! (but for the end):
-//! - `custody_unlock_begin{retry_kid?}`: a request's single-use X25519 key
+//! plan's row 13), refused `already_unlocked` once the keys are open for
+//! whom the unlock is (but for the end). An unlock is for the whole host,
+//! or for one session (designs/credentials.md "For one session"); the agent
+//! keeps at most one of each:
+//! - `custody_unlock_begin{session?, retry_kid?}`: a request's single-use X25519 key
 //!   `E` and nonce, for the newest sealed file's kid (`.next` first, then
 //!   the current file, then a lone `.prev`; "The unlock request names the
 //!   kid of the newest file"), with the kids every file carries (for the
-//!   one retry). It starts a new unlock, dropping the last one's `E`s. With
+//!   one retry). It starts a new unlock, dropping the `E`s of the last one
+//!   for the same session, or for the whole host. With
 //!   `retry_kid` it adds the unlock's one retry (plan ruling O10, posted to
 //!   Astation on #234 7761400937 and agreed in its answer, 7777373284 item
 //!   3): a new request beside the first, which stays open, for a kid a
@@ -30,8 +33,11 @@
 //!   "the agent accepts grants by the last committed head"), then step 5:
 //!   the open with that request's `E`, whose plaintext must be 32 bytes, and
 //!   the sealed file that carries the released kid, opened with it. Only
-//!   then is the unlock done: every `E` of it is dropped, and the file
-//!   states move as the design's table says. Until then each `E` is kept
+//!   then is the unlock done: every `E` of it is dropped (of every unlock,
+//!   when it was for the whole host), and the file states move as the
+//!   design's table says, unless the keys were open for a session already:
+//!   then the agent keeps the keys and the files it has, and only serves
+//!   more callers. Until then each `E` is kept
 //!   (plan ruling O12, and its spirit for the file, plan-fixes row 10): a
 //!   grant refused at any step, or whose key opens `E`'s seal but not the
 //!   file, leaves the unlock as it was for the next grant.
@@ -49,8 +55,8 @@
 //! key whose AEAD doesn't open the sealed file is `open_failed` too), which
 //! a carrier answers `refused` ([`refuses_the_grant`]); and the host's,
 //! which say nothing about the grant (`list_unavailable`, `not_verified`,
-//! `files_unreadable`: a file that doesn't read, or whose authenticated
-//! content doesn't parse; `no_file`, `keys_not_pinned`, and an uncoded
+//! `locked_by_manager`; `files_unreadable`: a file that doesn't read, or
+//! whose authenticated content doesn't parse; `no_file`, `keys_not_pinned`, and an uncoded
 //! error), so a resend is judged afresh; `no_unlock` for a request not in
 //! flight.
 //!
@@ -99,7 +105,9 @@
 //! The rotation after an unlock is the runtime's driver's (plan row 9):
 //! nothing here rotates. A plain `device_keys` file stays until custody's
 //! first rotation completes, as `custody::complete` decides.
-use anyhow::{Result, anyhow};
+use std::collections::BTreeSet;
+
+use anyhow::{Context, Result, anyhow};
 use atem_client::custody::unlock::{
     GrantCode, GrantRefusal, GrantWire, Judge, MAX_STATEMENT_BYTES, UnlockRequest, check_grant,
 };
@@ -119,17 +127,21 @@ use crate::paths::CredPaths;
 use crate::session_protocol::membership::committed_head;
 
 // The refusals' codes (`cred_keys::Coded`), beside custody's and the core's.
-/// The keys are unlocked already: the first grant won, later ones are
-/// ignored.
+/// The keys are open already for whom the unlock is: the first grant won,
+/// later ones are ignored.
 pub const ALREADY_UNLOCKED: &str = "already_unlocked";
 /// No unlock is in flight for this request (none begun, a newer one begun
 /// since, the request isn't this host's own, or a retry the unlock can't
 /// take).
 pub const NO_UNLOCK: &str = "no_unlock";
+/// The newest lock statement this host applied has `locked` set: a grant
+/// opens nothing until a newer one clears it (designs/credentials.md "Lock
+/// by hand, and the off switch").
+pub const LOCKED_BY_MANAGER: &str = "locked_by_manager";
 /// No sealed file of the host carries the storage kid.
 pub const NO_FILE: &str = "no_file";
 
-/// The unlock's requests: its first, and at most one retry.
+/// One unlock's requests: its first, and at most one retry.
 const MAX_REQUESTS: usize = 2;
 
 /// Whether a refusal's `code` is the grant's own (steps 1 to 5: a carrier
@@ -140,9 +152,12 @@ pub fn refuses_the_grant(code: &str) -> bool {
     GrantCode::of_str(code).is_some()
 }
 
-/// One request of the unlock in flight: what it names, and its `E`
-/// (`StaticSecret` zeroizes on drop). No `Debug`: the key never shows.
+/// One request of an unlock in flight: whom the unlock is for, what the
+/// request names, and its `E` (`StaticSecret` zeroizes on drop). No
+/// `Debug`: the key never shows.
 struct Pending {
+    /// The session the unlock is for; `None` for the whole host.
+    session: Option<String>,
     account: String,
     device_id: String,
     storage_kid: String,
@@ -151,11 +166,12 @@ struct Pending {
     nonce: [u8; 32],
 }
 
-/// The agent's unlock in flight (none, or its requests).
+/// The agent's unlocks in flight, by their requests: at most one unlock for
+/// the whole host and one for each session.
 #[derive(Default)]
 pub struct Unlocking {
     requests: Vec<Pending>,
-    /// The kid a swap of this unlock made current, once the names moved
+    /// The kid a swap of one of them made current, once the names moved
     /// (the exchange, or the three-name swap's second step), though the call
     /// then failed: a resend of that grant finds its file current and keeps
     /// the replaced one as `.prev`, as the swap does (re-review R1).
@@ -163,10 +179,23 @@ pub struct Unlocking {
 }
 
 impl Unlocking {
-    /// Drops every `E` (and what a swap of this unlock left).
+    /// Drops every `E` (and what a swap of an unlock left).
     pub fn clear(&mut self) {
-        self.requests.clear();
-        self.swapped = None;
+        self.drop_requests(|_| true);
+    }
+
+    /// Drops the `E` of each request `which` picks; with none left, what a
+    /// swap left goes too.
+    fn drop_requests(&mut self, which: impl Fn(&Pending) -> bool) {
+        self.requests.retain(|pending| !which(pending));
+        if self.requests.is_empty() {
+            self.swapped = None;
+        }
+    }
+
+    /// The unlock for `session` ended: its `E`s go.
+    pub fn end_for(&mut self, session: Option<&str>) {
+        self.drop_requests(|pending| pending.session.as_deref() == session);
     }
 
     /// How many requests are in flight (tests).
@@ -187,6 +216,7 @@ impl Unlocking {
     ) {
         let e_secret = StaticSecret::from(e_secret);
         self.requests.push(Pending {
+            session: None,
             account: account.into(),
             device_id: device_id.into(),
             storage_kid: storage_kid.into(),
@@ -212,6 +242,8 @@ pub struct Challenge {
 
 /// What a finished unlock opened, for the agent to hold, and its reply.
 pub struct Opened {
+    /// The session it was for; `None` for the whole host.
+    pub session: Option<String>,
     pub keys: DeviceKeys,
     pub accounts: AccountKeys,
     pub device_id: String,
@@ -307,37 +339,77 @@ fn account_of(paths: &CredPaths, device_id: &str) -> Result<custody::ListRead> {
     })
 }
 
-/// `custody_unlock_begin` (module docs). `locked`: the agent holds no keys.
+/// Whether the host was locked by hand before its first custody rotation:
+/// its plain `device_keys` is still there, which the agent then leaves
+/// alone, and the sealed file's key went with the agent that drew it.
+pub fn held_by_hand(paths: &CredPaths) -> bool {
+    paths.device_keys.symlink_metadata().is_ok()
+        && crate::memory::host_lock::load(paths).in_force().is_some()
+}
+
+/// Whom the agent's open keys serve, as an unlock asks it: nobody (they are
+/// sealed), some sessions, or everyone.
+#[derive(Debug, Clone, Copy)]
+pub enum Serves<'a> {
+    Nobody,
+    Sessions(&'a BTreeSet<String>),
+    Everyone,
+}
+
+impl Serves<'_> {
+    /// Whether an unlock for `session` (`None`: the whole host) has nothing
+    /// left to open.
+    fn already(self, session: Option<&str>) -> bool {
+        match self {
+            Serves::Nobody => false,
+            Serves::Sessions(served) => session.is_some_and(|id| served.contains(id)),
+            Serves::Everyone => true,
+        }
+    }
+}
+
+/// `custody_unlock_begin` (module docs): an unlock for `session`, or for
+/// the whole host. `serves`: whom the agent's keys are open for now.
 pub fn begin(
     paths: &CredPaths,
     unlocking: &mut Unlocking,
-    locked: bool,
+    serves: Serves<'_>,
+    session: Option<&str>,
     retry_kid: Option<&str>,
 ) -> Result<Challenge> {
-    if !locked {
+    if serves.already(session) {
         return Err(Coded::error(
             ALREADY_UNLOCKED,
             "this device's keys are already unlocked",
         ));
     }
     custody::refuse_before_custody(paths)?;
+    if held_by_hand(paths) {
+        return Err(anyhow!(
+            "this host was locked before a custodian held its key, so none can unlock it; {}",
+            crate::memory::cred_agent::RESET
+        ));
+    }
     recover_swap(paths)?;
     let (newest, file_kids) = newest(paths)?;
     let read = account_of(paths, &newest.device_id)?;
     let account = read.list.account_id().to_string();
     let storage_kid = match retry_kid {
         None => {
-            unlocking.clear();
+            unlocking.end_for(session);
             newest.storage_kid.clone()
         }
         Some(kid) => {
-            if unlocking.requests.len() != 1 {
+            let mut requests = unlocking
+                .requests
+                .iter()
+                .filter(|pending| pending.session.as_deref() == session);
+            let (Some(first), None) = (requests.next(), requests.next()) else {
                 return Err(Coded::error(
                     NO_UNLOCK,
                     "no unlock is in flight to retry, or its one retry was made",
                 ));
-            }
-            let first = &unlocking.requests[0];
+            };
             if first.storage_kid == kid
                 || first.device_id != newest.device_id
                 || first.account != account
@@ -356,12 +428,20 @@ pub fn begin(
             kid.to_string()
         }
     };
-    debug_assert!(unlocking.requests.len() < MAX_REQUESTS);
+    debug_assert!(
+        unlocking
+            .requests
+            .iter()
+            .filter(|pending| pending.session.as_deref() == session)
+            .count()
+            < MAX_REQUESTS
+    );
     let e_secret = StaticSecret::random_from_rng(OsRng);
     let e_pub = PublicKey::from(&e_secret).to_bytes();
     let mut nonce = [0u8; 32];
     OsRng.fill_bytes(&mut nonce);
     unlocking.requests.push(Pending {
+        session: session.map(str::to_owned),
         account: account.clone(),
         device_id: newest.device_id.clone(),
         storage_kid: storage_kid.clone(),
@@ -393,12 +473,7 @@ pub fn end(unlocking: &mut Unlocking, requests: &[String]) -> usize {
         else {
             continue;
         };
-        unlocking
-            .requests
-            .retain(|p| !(p.e_pub == sent.e_pub && p.nonce == sent.nonce));
-    }
-    if unlocking.requests.is_empty() {
-        unlocking.swapped = None;
+        unlocking.drop_requests(|p| p.e_pub == sent.e_pub && p.nonce == sent.nonce);
     }
     before - unlocking.requests.len()
 }
@@ -457,18 +532,27 @@ fn file_with(paths: &CredPaths, kid: &str) -> Result<(SealedDeviceKeys, Which)> 
 }
 
 /// `custody_unlock_finish` (module docs): `request` is the host's own
-/// statement (standard base64) that the grant answers.
+/// statement (standard base64) that the grant answers. `serves`: whom the
+/// agent's keys are open for now.
 pub fn finish(
     paths: &CredPaths,
     unlocking: &mut Unlocking,
-    locked: bool,
+    serves: Serves<'_>,
     request: &str,
     grant: &UnlockGrantWire,
 ) -> Result<Opened> {
-    if !locked {
+    if serves.already(None) {
         return Err(Coded::error(
             ALREADY_UNLOCKED,
             "this device's keys are already unlocked: the first grant won",
+        ));
+    }
+    if let Some(by) = crate::memory::host_lock::load(paths).locked_by() {
+        return Err(Coded::error(
+            LOCKED_BY_MANAGER,
+            format!(
+                "{by} locked this host by hand: a manager's app has to end that lock before a grant can unlock it"
+            ),
         ));
     }
     let not_in_flight = || {
@@ -581,9 +665,13 @@ pub fn finish(
             via_prev: false,
         },
     )?;
+    let session = pending.session.clone();
     let finished_swap =
         recovered == Recovered::Finished || unlocking.swapped.as_deref() == Some(kid.as_str());
-    let via_prev = if which == Which::Current && finished_swap {
+    let via_prev = if matches!(serves, Serves::Sessions(_)) {
+        // The keys are open: the agent keeps them, and the files with them.
+        false
+    } else if which == Which::Current && finished_swap {
         // A swap this unlock began is done: the file it opened is current,
         // the one it replaced `.prev`, kept as the swap keeps it.
         false
@@ -595,9 +683,19 @@ pub fn finish(
         }
         result?
     };
-    // Done: every E of this unlock goes.
-    unlocking.clear();
+    if session.is_none() {
+        // The grant ends the lock by command, before the keys open: one that
+        // is kept means locked.
+        crate::memory::host_lock::update(paths, |kept| kept.command_since = None)
+            .context("this host's lock by `atem cred lock` couldn't be ended")?;
+    }
+    // Done: every E of this unlock goes; for the whole host, every one's.
+    match &session {
+        Some(_) => unlocking.end_for(session.as_deref()),
+        None => unlocking.clear(),
+    }
     Ok(Opened {
+        session,
         keys,
         accounts,
         device_id,

@@ -8,7 +8,7 @@
 use super::adopt::{Adoption, SpawnRequest, WorkerHandle};
 use super::broker::{BrokerSession, Launcher, SessionState};
 use super::host_bridge::{Clock, HostBridge, Prepared, Ready, RemoteLaunch, SignInWait};
-use super::ops::{BUSY, ClientUi, OpCall, OpEnv};
+use super::ops::{BUSY, ClientUi, Op, OpCall, OpCalls, OpEnv, OpId, Waiters};
 use super::protocol::{
     ClientMsg, DecodeError, MAX_OUTPUT, PROTOCOL, RuntimeMsg, SessionSummary, b64, encode_runtime,
     input_bytes, paste_text,
@@ -16,8 +16,9 @@ use super::protocol::{
 use super::workspaces::lifecycle::{self, InFlight, LiveSession};
 use crate::app::App;
 use crate::session::{EXITED_KEEP, Provider, SessionId};
+use atem_client::custody::unlock::{Ask, AskedBy};
 use futures_util::FutureExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -246,21 +247,31 @@ struct Server {
     astation: bool,
     /// The device list state the clients last heard.
     device_list: Option<super::protocol::DeviceListStatus>,
-    /// The running Astation operation (pairing, unlock), one at a time.
-    op: Option<ActiveOp>,
+    /// The running Astation operations: one pairing, or unlocks (at most one
+    /// for the whole host and one for each session).
+    ops: Vec<ActiveOp>,
+    /// How many were started: the last one's id.
+    started_ops: OpId,
     op_calls: mpsc::UnboundedSender<OpCall>,
-    /// The running operation waits for the link to come up.
-    op_waiting: Option<OpWaiting>,
+    /// Running operations that wait for the link to come up.
+    op_waiting: Vec<(OpId, OpWaiting)>,
+    /// Sessions whose unlock the owner denied: each opens no other
+    /// (designs/credentials.md "Unlock").
+    denied_unlocks: BTreeSet<String>,
 }
 
-/// A running operation waits for the link: its reply.
+/// How a running operation that waits for the link gets it.
 type OpWaiting =
     tokio::sync::oneshot::Sender<Result<crate::websocket_client::AstationClient, String>>;
 
-/// The Astation operation a client asked for (`ops.rs`).
+/// A running Astation operation (`ops.rs`).
 struct ActiveOp {
-    client: u64,
-    request_id: String,
+    id: OpId,
+    op: Op,
+    waiters: Waiters,
+    /// An app asked for the unlock too (`unlock_begin`): it goes on with no
+    /// command waiting.
+    kept: bool,
     answers: mpsc::UnboundedSender<(u64, super::protocol::AnswerValue)>,
     /// Set when the client went away.
     gone: tokio::sync::watch::Sender<bool>,
@@ -364,9 +375,11 @@ pub async fn serve(
         host_error,
         astation: false,
         device_list: None,
-        op: None,
+        ops: Vec::new(),
+        started_ops: 0,
         op_calls,
-        op_waiting: None,
+        op_waiting: Vec::new(),
+        denied_unlocks: BTreeSet::new(),
     };
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -385,7 +398,7 @@ pub async fn serve(
                 server.op_tick();
                 // §R9.7b: after a pin or reconciliation, once no operation
                 // runs and no r9 channel is mid-admission.
-                let op_running = server.op.is_some() || server.op_waiting.is_some();
+                let op_running = !server.ops.is_empty();
                 let admitting = server.bridge.as_ref().is_some_and(HostBridge::r9_admitting);
                 server.app.route_reconnect_due(op_running, admitting);
                 // §11.4 "An identity change": the host's identity moved on its
@@ -428,10 +441,9 @@ pub async fn serve(
 const UNVERIFIED: &str =
     "the calling process could not be verified (it ended or was replaced); run the command again";
 
-/// Refuses an Astation operation asked as the owner's own (`OpOptions::
-/// owner_only`: `atem cred get`'s unlock) inside an agent session.
-pub(super) const UNLOCK_INSIDE_A_SESSION: &str =
-    "an unlock is asked only from the owner's terminal, not inside an Atem session";
+/// Refuses a session's unlock after the owner denied one.
+pub(super) const UNLOCK_DENIED_HERE: &str =
+    "the owner denied an unlock for this session; it can't ask for another";
 
 /// Who calls over the local socket.
 #[derive(Debug, PartialEq, Eq)]
@@ -498,10 +510,7 @@ fn needs_sessions(incoming: &Incoming) -> bool {
                 | ClientMsg::MessageDirectory
                 | ClientMsg::Caller
                 | ClientMsg::AstationOp {
-                    options: super::protocol::OpOptions {
-                        owner_only: true,
-                        ..
-                    },
+                    kind: super::protocol::OpKind::CredUnlock,
                     ..
                 }
         ) | Incoming::Bad(DecodeError::Version(_))
@@ -651,9 +660,12 @@ impl Server {
         if let Some(mut client) = self.clients.remove(&id) {
             client.close();
         }
-        // Its operation ends as a failure (verification tells Astation).
-        if let Some(op) = self.op.as_ref().filter(|op| op.client == id) {
-            let _ = op.gone.send(true);
+        // An operation nobody else waits for ends as a failure (verification
+        // tells Astation).
+        for op in &self.ops {
+            if op.waiters.leave(id) && !op.kept {
+                let _ = op.gone.send(true);
+            }
         }
         let gone: Vec<SessionId> = self
             .attached
@@ -728,24 +740,6 @@ impl Server {
             Caller::Unverified => {
                 self.error(client, UNVERIFIED, op);
                 Err(())
-            }
-        }
-    }
-
-    /// The owner at a terminal outside any session, for an operation only
-    /// the owner asks: inside an agent session it is refused with `inside`,
-    /// as is an unverified peer. Same-user: a correctness guard, not a
-    /// security boundary.
-    fn owner_only(&self, client: u64, op: &str, inside: &str) -> bool {
-        match self.caller(client) {
-            Caller::Owner => true,
-            Caller::Session(_) => {
-                self.error(client, inside, op);
-                false
-            }
-            Caller::Unverified => {
-                self.error(client, UNVERIFIED, op);
-                false
             }
         }
     }
@@ -885,6 +879,7 @@ impl Server {
         }
         self.sessions.remove(sid);
         self.order.retain(|id| id != sid);
+        self.denied_unlocks.remove(sid.as_str());
     }
 
     /// A launch's worker started (or didn't).
@@ -1611,21 +1606,13 @@ impl Server {
                     _ => self.error(id, "No such live session", "stop"),
                 }
             }
-            ClientMsg::AstationOp {
-                request_id,
-                kind,
-                options,
-            } => self.start_op(id, request_id, kind, options),
+            ClientMsg::AstationOp { request_id, kind } => self.start_op(id, request_id, kind),
             ClientMsg::Answer {
                 request_id,
                 question_id,
                 value,
             } => {
-                if let Some(op) = self
-                    .op
-                    .as_ref()
-                    .filter(|op| op.client == id && op.request_id == request_id)
-                {
+                if let Some(op) = self.ops.iter().find(|op| op.waiters.has(id, &request_id)) {
                     let _ = op.answers.send((question_id, value));
                 }
             }
@@ -1650,12 +1637,28 @@ impl Server {
                     },
                 );
             }
+            // Answered once it was judged (`host_pass`).
+            ClientMsg::HostLock { lock } => {
+                let signed = crate::creds::lock::statement_of(&lock).map_err(|f| f.detail);
+                let given = match (signed, self.bridge.as_mut()) {
+                    (Ok(signed), Some(bridge)) => bridge.lock_statement(signed, id),
+                    (Ok(_), None) => Err("this runtime has no session host".into()),
+                    (Err(why), _) => Err(why),
+                };
+                if let Err(why) = given {
+                    self.error(id, why, "host_lock");
+                }
+            }
             ClientMsg::CredLock => {
-                let told = super::cred_launch::drop_all(&mut self.sessions);
+                let told = super::cred_launch::drop_all(
+                    &mut self.sessions,
+                    atem_client::session::agent_options::Refusal::CredLocked,
+                );
                 if told > 0 {
-                    eprintln!(
-                        "atem runtime: the keys were locked: {told} credentials session(s) dropped their credential"
-                    );
+                    eprintln!("atem runtime: {}", super::cred_launch::dropped(told));
+                }
+                if let Some(bridge) = self.bridge.as_mut() {
+                    bridge.locked_by_command();
                 }
                 self.send(
                     id,
@@ -1746,6 +1749,7 @@ impl Server {
             workspaces: self.bridge.as_ref().and_then(HostBridge::workspaces_status),
             custody: self.bridge.as_ref().and_then(HostBridge::custody_status),
             custody_progress: self.bridge.as_ref().and_then(HostBridge::custody_progress),
+            locked: self.bridge.as_ref().and_then(HostBridge::locked_status),
             keys: self.bridge.as_ref().and_then(HostBridge::keys_status),
             projects: self.bridge.as_ref().and_then(HostBridge::projects_status),
             host_config: self
@@ -1763,7 +1767,7 @@ impl Server {
     /// other frontends get `restarting` too: they reattach to the next
     /// runtime.
     fn restart_for(&mut self, id: u64) {
-        let busy = if self.op.is_some() || self.op_waiting.is_some() {
+        let busy = if !self.ops.is_empty() {
             Some("an Astation operation is running")
         } else if self.launching > 0
             || self
@@ -1798,24 +1802,46 @@ impl Server {
         self.send(id, &RuntimeMsg::Restarting);
     }
 
-    /// Starts an Astation operation for client `id`, unless one runs.
-    fn start_op(
-        &mut self,
-        id: u64,
-        request_id: String,
-        kind: super::protocol::OpKind,
-        options: super::protocol::OpOptions,
-    ) {
-        if options.owner_only && !self.owner_only(id, "astation_op", UNLOCK_INSIDE_A_SESSION) {
-            return;
-        }
-        if self.op.is_some() {
+    /// Starts an Astation operation for client `id`, or lets it wait for the
+    /// unlock already open for the same session, or for the whole host.
+    fn start_op(&mut self, id: u64, request_id: String, kind: super::protocol::OpKind) {
+        // In a session an unlock is that session's.
+        let session = match kind {
+            super::protocol::OpKind::Pair => None,
+            super::protocol::OpKind::CredUnlock => match self.session_or_owner(id, "astation_op") {
+                Ok(session) => session,
+                Err(()) => return,
+            },
+        };
+        let op = match kind {
+            super::protocol::OpKind::Pair => Op::Pair,
+            super::protocol::OpKind::CredUnlock => Op::Unlock(Ask {
+                by: match &session {
+                    Some(sid) => AskedBy::Session {
+                        session_id: sid.to_string(),
+                    },
+                    None => AskedBy::Person,
+                },
+                why: None,
+                machine: None,
+            }),
+        };
+        // After a denial a session opens no other.
+        let denied = |sid: SessionId| self.denied_unlocks.contains(sid.as_str());
+        let refused = if session.is_some_and(denied) {
+            Some(UNLOCK_DENIED_HERE)
+        } else if self.op_blocked(&op) {
+            Some(BUSY)
+        } else {
+            None
+        };
+        if let Some(why) = refused {
             self.send(
                 id,
                 &RuntimeMsg::Done {
                     request_id,
                     ok: false,
-                    error: Some(BUSY.into()),
+                    error: Some(why.into()),
                     custody_gen: None,
                 },
             );
@@ -1832,29 +1858,97 @@ impl Server {
                 epoch: None,
             });
         });
+        eprintln!("atem runtime: {} for client {id}", kind.as_str());
+        let waiters = match self.ops.iter().find(|running| running.op.serves(&op)) {
+            Some(running) => running.waiters.clone(),
+            None => self.run_op(op, false),
+        };
+        waiters.join(id, request_id, out);
+    }
+
+    /// What the pass left of the lock state to the server: the reads whose
+    /// lock statement was judged, and the whole host's unlock a custodian
+    /// asked for, which goes on whoever waits for it.
+    fn lock_requests(&mut self) {
+        let Some(bridge) = self.bridge.as_mut() else {
+            return;
+        };
+        let (heeded, wanted) = (bridge.take_heeded(), bridge.take_unlock_wanted());
+        for (client, judged) in heeded {
+            match judged {
+                Ok(()) => self.send(
+                    client,
+                    &RuntimeMsg::Notice {
+                        text: crate::creds::lock::HEEDED.into(),
+                    },
+                ),
+                Err(why) => self.error(client, why, "host_lock"),
+            }
+        }
+        if !wanted {
+            return;
+        }
+        let op = Op::Unlock(Ask {
+            by: AskedBy::Person,
+            why: None,
+            machine: None,
+        });
+        if let Some(running) = self.ops.iter_mut().find(|running| running.op.serves(&op)) {
+            running.kept = true;
+        } else if self.op_blocked(&op) {
+            self.unlock_not_open();
+        } else {
+            eprintln!("atem runtime: atem cred unlock for a manager's app");
+            self.run_op(op, true);
+        }
+    }
+
+    /// No unlock of the whole host is open, nor will the one asked for be.
+    fn unlock_not_open(&mut self) {
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.no_unlock();
+        }
+    }
+
+    /// Whether `op` can't run beside the running ones: a pairing runs alone.
+    fn op_blocked(&self, op: &Op) -> bool {
+        self.ops
+            .iter()
+            .any(|running| *op == Op::Pair || running.op == Op::Pair)
+    }
+
+    /// Starts `op`; `kept`: an app asked for it. The commands waiting for it
+    /// (none yet).
+    fn run_op(&mut self, op: Op, kept: bool) -> Waiters {
+        let waiters = Waiters::default();
         let (answers, answered) = mpsc::unbounded_channel();
         let (gone, gone_rx) = tokio::sync::watch::channel(false);
-        let ui = ClientUi::new(request_id.clone(), out, answered, gone_rx);
-        eprintln!("atem runtime: {} for client {id}", kind.as_str());
-        self.op = Some(ActiveOp {
-            client: id,
-            request_id: request_id.clone(),
+        self.started_ops += 1;
+        let id = self.started_ops;
+        self.ops.push(ActiveOp {
+            id,
+            op: op.clone(),
+            waiters: waiters.clone(),
+            kept,
             answers,
             gone,
         });
         super::ops::start(
-            request_id,
-            kind,
-            ui,
-            self.op_calls.clone(),
+            op,
+            ClientUi::new(waiters.clone(), answered, gone_rx),
+            OpCalls {
+                id,
+                tx: self.op_calls.clone(),
+            },
             self.options.ops.clone(),
         );
+        waiters
     }
 
     fn op_call(&mut self, call: OpCall) {
         match call {
-            OpCall::Link { reply } => {
-                self.op_waiting = Some(reply);
+            OpCall::Link { op, reply } => {
+                self.op_waiting.push((op, reply));
                 // A routed link (§R9.7b) retries nothing: its last advice,
                 // if Astation refused it, answers the operation.
                 if !self.app.astation_connected
@@ -1882,22 +1976,22 @@ impl Server {
                 // the next pass schedules) waits for the operation
                 // (`App::op_on_link`) instead of taking the link from it.
                 if let Err(Some(_)) = reply.send(self.app.open_op_route()) {
-                    self.app.close_op_route();
+                    self.app.op_left();
                 }
             }
-            OpCall::Finished {
-                request_id,
-                kind,
-                ok,
-            } => {
-                if self
-                    .op
-                    .as_ref()
-                    .is_some_and(|op| op.request_id == request_id)
-                {
-                    self.op = None;
-                    self.op_waiting = None;
-                    self.app.close_op_route();
+            OpCall::Finished { op, ok, denied } => {
+                if let Some(at) = self.ops.iter().position(|running| running.id == op) {
+                    let ended = self.ops.remove(at);
+                    self.op_waiting.retain(|(waiting, _)| *waiting != op);
+                    self.app.op_left();
+                    let kind = ended.op.kind();
+                    match (&ended.op, ended.op.session()) {
+                        (Op::Unlock(_), None) => self.unlock_not_open(),
+                        (_, Some(sid)) if denied => {
+                            self.denied_unlocks.insert(sid.to_string());
+                        }
+                        _ => {}
+                    }
                     eprintln!(
                         "atem runtime: {} {}",
                         kind.as_str(),
@@ -1919,8 +2013,8 @@ impl Server {
         }
     }
 
-    /// The running operation's link: handed over once it is up; closed
-    /// when it went down or was replaced (the operation fails, no replay).
+    /// The running operations' link: handed over once it is up; closed
+    /// when it went down or was replaced (a pairing fails, no replay).
     fn op_tick(&mut self) {
         if let Some(link_gen) = self.app.op_route_gen()
             && (!self.app.astation_connected || self.app.astation_link_gen != link_gen)
@@ -1929,27 +2023,29 @@ impl Server {
             self.app.close_op_route();
         }
         if !self.app.astation_connected
-            && self.op_waiting.is_some()
+            && !self.op_waiting.is_empty()
             && let Some(advice) = if self.app.astation_routed {
                 // Kept for every operation until Astation authenticates it.
                 self.app.astation_connect_error.clone()
             } else {
                 self.app.astation_connect_error.take()
             }
-            && let Some(reply) = self.op_waiting.take()
         {
-            let _ = reply.send(Err(advice));
+            for (_, reply) in self.op_waiting.drain(..) {
+                let _ = reply.send(Err(advice.clone()));
+            }
             return;
         }
         // A link relay only is about to drop is no operation's: it waits
         // for the next (relay) link.
-        if self.app.astation_connected
-            && !self.app.relay_only_drop_pending()
-            && let Some(reply) = self.op_waiting.take()
-            && let Some(view) = self.app.open_op_route()
-            && reply.send(Ok(view)).is_err()
-        {
-            self.app.close_op_route();
+        if self.app.astation_connected && !self.app.relay_only_drop_pending() {
+            for (_, reply) in std::mem::take(&mut self.op_waiting) {
+                if let Some(view) = self.app.open_op_route()
+                    && reply.send(Ok(view)).is_err()
+                {
+                    self.app.op_left();
+                }
+            }
         }
     }
 
@@ -2071,6 +2167,7 @@ impl Server {
                 }
             }
         }
+        self.lock_requests();
         // The `credentials` sessions' refreshes their workers asked for,
         // resolved off the async threads (`cred_launch`).
         if self

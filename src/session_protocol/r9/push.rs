@@ -57,15 +57,14 @@
 //! `expires_at`); one no longer a custodian is never sent its hint again
 //! ([`HostPush::sync_recipients`]). When the unlock ends the runtime
 //! resolves it ([`HostPush::unlock_closed`]: its own expiry, or the end of
-//! its run for both of a retry's `unlock_id`s, `close_unlocks`): the
-//! resolved hint replaces its opens still waiting and goes until the relay
-//! acknowledges it. Kept apart from the approvals (by
-//! `unlock_id`): at most [`MAX_UNLOCKS`], a published one never forgotten
-//! for room; the same suppression (an unlock asked while push is
-//! suppressed gets no hint, and suppression drops every tracked one), the
-//! same message bounds, and no guard on Atem's side (its window is the
-//! relay's to judge). [`HostPush::unlock_delivered`] tells the runtime
-//! which unlocks had an open hint acknowledged (`atem cred unlock`'s
+//! its run for both of a retry's `unlock_id`s): the resolved hint replaces
+//! its opens still waiting and goes until the relay acknowledges it. Kept
+//! apart from the approvals (by `unlock_id`): at most [`MAX_UNLOCKS`], a
+//! published one never forgotten for room; the same suppression (an unlock
+//! asked while push is suppressed gets no hint, and suppression drops every
+//! tracked one), the same message bounds, and no guard on Atem's side (its
+//! window is the relay's to judge). [`HostPush::unlock_delivered`] tells the
+//! runtime which unlocks had an open hint acknowledged (`atem cred unlock`'s
 //! "no hint delivered").
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
@@ -130,9 +129,10 @@ use super::HostKey;
 use atem_client::PublicKey;
 use atem_client::membership::Membership;
 use atem_client::push::{
-    self, ApprovalKey, GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, HostKeyNeed, HostUnlock,
-    Identity, KeyHint, KeyNeedKey, KeyPlain, KeyReason, Outbox, SeenOutcome, TaskHint, TaskHintKey,
-    TaskPlain, UnlockHint, UnlockKey, UnlockPlain, UnlockReason, Verifier,
+    self, ApprovalKey, EndReason as _, Episode, EpisodeHint, EpisodeKey, EpisodeKind,
+    GUARD_MARGIN_MS, Hint, HintPlain, HostApproval, HostKeyNeed, HostUnlock, Identity, KeyHint,
+    KeyPlain, KeyReason, Outbox, SeenOutcome, TaskHint, TaskHintKey, TaskPlain, UnlockHint,
+    UnlockPlain, UnlockReason, Verifier,
 };
 use atem_client::session::items::{Reason, Status};
 use std::collections::{BTreeMap, VecDeque};
@@ -217,7 +217,6 @@ impl Tracked {
 /// One unlock's `unlock_requested` hints on the host.
 struct TrackedUnlock {
     unlock: HostUnlock,
-    plain: UnlockPlain,
     /// Each unacknowledged hint and when it was first queued.
     unacked: BTreeMap<Identity, u64>,
     /// Its hints were handed to the link (or acknowledged): the relay may
@@ -231,22 +230,11 @@ struct TrackedUnlock {
 /// `need_id`).
 struct TrackedKeyNeed {
     need: HostKeyNeed,
-    plain: KeyPlain,
     /// Each unacknowledged hint and when it was first queued.
     unacked: BTreeMap<Identity, u64>,
     /// Its hints were handed to the link (or acknowledged): the relay may
     /// hold them, so its lifecycle is kept to the end.
     published: bool,
-}
-
-impl TrackedKeyNeed {
-    fn opens(&self) -> Vec<Identity> {
-        self.unacked
-            .keys()
-            .filter(|id| matches!(id, Identity::KeyOpen { .. }))
-            .cloned()
-            .collect()
-    }
 }
 
 /// One task's `task_status` hints on the host (by its `hint_id`).
@@ -264,16 +252,6 @@ struct TrackedTask {
     /// Its hints were handed to the link (or acknowledged): the relay may
     /// hold them, so the task is never forgotten to make room.
     published: bool,
-}
-
-impl TrackedUnlock {
-    fn opens(&self) -> Vec<Identity> {
-        self.unacked
-            .keys()
-            .filter(|id| matches!(id, Identity::UnlockOpen { .. }))
-            .cloned()
-            .collect()
-    }
 }
 
 /// What `atem status` shows of the relay delivery.
@@ -557,13 +535,13 @@ impl HostPush {
     /// room, or a hint that couldn't be signed.
     pub fn unlock_opened(
         &mut self,
-        key: UnlockKey,
+        key: EpisodeKey,
         created_at: u64,
-        plain: &UnlockPlain,
+        plain: UnlockPlain,
         signer: Option<Signer<'_>>,
         now: u64,
     ) -> Result<Vec<String>, String> {
-        let unlock_id = key.unlock_id.clone();
+        let unlock_id = key.id.clone();
         if self.unlocks.contains_key(&unlock_id) {
             return Ok(Vec::new());
         }
@@ -580,7 +558,7 @@ impl HostPush {
             log(&format!("unlock {unlock_id}: no hint ({why})"));
             return Err(why);
         }
-        let mut unlock = HostUnlock::new(key, created_at).map_err(|e| {
+        let mut unlock = HostUnlock::new(key, plain, created_at).map_err(|e| {
             log(&format!("unlock {unlock_id}: no hint ({e})"));
             e.to_string()
         })?;
@@ -590,15 +568,15 @@ impl HostPush {
             return Err(why);
         }
         let objects = unlock
-            .open_hints(&signer.key.keys, &signer.key.id, signer.log, plain, now)
+            .open_hints(&signer.key.keys, &signer.key.id, signer.log, now)
             .map_err(|e| {
                 log(&format!("unlock {unlock_id}: no hint ({e})"));
                 e.to_string()
             })?;
-        let hints = verified_unlock_hints(&unlock_id, &objects, signer.log, now);
+        let hints: Vec<UnlockHint> =
+            verified_hints(&format!("unlock {unlock_id}"), &objects, signer.log, now);
         let tracked = TrackedUnlock {
             unlock,
-            plain: plain.clone(),
             unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
             published: self.link && !hints.is_empty(),
             delivered: false,
@@ -607,7 +585,7 @@ impl HostPush {
         if hints.is_empty() {
             log(&format!("unlock {unlock_id}: no custodian at the head"));
         } else {
-            let message = self.outbox.send_unlock_hints(&hints, now);
+            let message = self.outbox.send_episode_hints(&hints, now);
             self.queue(message);
             log(&format!(
                 "unlock {unlock_id}: {} sealed hint(s)",
@@ -638,23 +616,22 @@ impl HostPush {
             if t.unlock.is_closed() || now >= t.unlock.expires_at {
                 continue;
             }
-            let objects = match t.unlock.open_hints(
-                &signer.key.keys,
-                &signer.key.id,
-                signer.log,
-                &t.plain,
-                now,
-            ) {
-                Ok(objects) => objects,
-                Err(e) => {
-                    log(&format!("unlock {unlock_id}: no hint ({e})"));
-                    continue;
-                }
-            };
+            let objects =
+                match t
+                    .unlock
+                    .open_hints(&signer.key.keys, &signer.key.id, signer.log, now)
+                {
+                    Ok(objects) => objects,
+                    Err(e) => {
+                        log(&format!("unlock {unlock_id}: no hint ({e})"));
+                        continue;
+                    }
+                };
             if objects.is_empty() {
                 continue;
             }
-            let hints = verified_unlock_hints(unlock_id, &objects, signer.log, now);
+            let hints: Vec<UnlockHint> =
+                verified_hints(&format!("unlock {unlock_id}"), &objects, signer.log, now);
             if hints.is_empty() {
                 continue;
             }
@@ -667,7 +644,7 @@ impl HostPush {
                 "unlock {unlock_id}: sealed hint(s) for {}, a custodian since it was asked",
                 custodians.join(", ")
             ));
-            messages.push(self.outbox.send_unlock_hints(&hints, now));
+            messages.push(self.outbox.send_episode_hints(&hints, now));
             hinted.push((unlock_id.clone(), custodians));
         }
         for message in messages {
@@ -677,9 +654,9 @@ impl HostPush {
     }
 
     /// These unlocks ended (`reason`: an unlock's own expiry, or the end of
-    /// its run, `close_unlocks`): each one's resolved hint, once, replaces
-    /// its opens still waiting and is sent until acknowledged. An unlock
-    /// not tracked (never hinted) has nothing to resolve.
+    /// its run): each one's resolved hint, once, replaces its opens still
+    /// waiting and is sent until acknowledged. An unlock not tracked (never
+    /// hinted) has nothing to resolve.
     pub fn unlock_closed(
         &mut self,
         unlock_ids: &[String],
@@ -722,7 +699,7 @@ impl HostPush {
                 }
             };
             let t = self.unlocks.get_mut(unlock_id).expect("tracked");
-            let opens = t.opens();
+            let opens = opens_of(&t.unacked);
             for id in &opens {
                 t.unacked.remove(id);
             }
@@ -738,7 +715,7 @@ impl HostPush {
                 "unlock {unlock_id}: resolved ({})",
                 reason.as_str()
             ));
-            let message = self.outbox.send_unlock_hints(&[hint], now);
+            let message = self.outbox.send_episode_hints(&[hint], now);
             self.queue(message);
         }
     }
@@ -762,13 +739,13 @@ impl HostPush {
     /// `skew`), no room, or a hint that couldn't be signed.
     pub fn key_need_opened(
         &mut self,
-        key: KeyNeedKey,
+        key: EpisodeKey,
         created_at: u64,
-        plain: &KeyPlain,
+        plain: KeyPlain,
         signer: Option<Signer<'_>>,
         now: u64,
     ) -> Result<Vec<String>, String> {
-        let need_id = key.need_id.clone();
+        let need_id = key.id.clone();
         if self.key_needs.contains_key(&need_id) {
             return Ok(Vec::new());
         }
@@ -785,7 +762,7 @@ impl HostPush {
             log(&format!("key need {need_id}: no hint ({why})"));
             return Err(why);
         }
-        let mut need = HostKeyNeed::new(key, created_at).map_err(|e| {
+        let mut need = HostKeyNeed::new(key, plain, created_at).map_err(|e| {
             log(&format!("key need {need_id}: no hint ({e})"));
             e.to_string()
         })?;
@@ -795,29 +772,29 @@ impl HostPush {
             return Err(why);
         }
         let objects = need
-            .open_hints(&signer.key.keys, &signer.key.id, signer.log, plain, now)
+            .open_hints(&signer.key.keys, &signer.key.id, signer.log, now)
             .map_err(|e| {
                 log(&format!("key need {need_id}: no hint ({e})"));
                 e.to_string()
             })?;
-        let hints = verified_key_hints(&need_id, &objects, signer.log, now);
+        let hints: Vec<KeyHint> =
+            verified_hints(&format!("key need {need_id}"), &objects, signer.log, now);
         let tracked = TrackedKeyNeed {
             need,
-            plain: plain.clone(),
             unacked: hints.iter().map(|h| (h.identity(), now)).collect(),
             published: self.link && !hints.is_empty(),
         };
-        let custodians = key_recipients_of(&hints);
+        let custodians = recipients_of(&hints);
         if hints.is_empty() {
             log(&format!("key need {need_id}: no custodian at the head"));
         } else {
-            let message = self.outbox.send_key_hints(&hints, now);
+            let message = self.outbox.send_episode_hints(&hints, now);
             self.queue(message);
             log(&format!(
                 "key need {need_id}: {} sealed hint(s) ({} for {})",
                 hints.len(),
-                plain.need.as_str(),
-                plain.kid
+                tracked.need.plain.need.as_str(),
+                tracked.need.plain.kid
             ));
         }
         self.key_need_order.push_back(need_id.clone());
@@ -843,21 +820,21 @@ impl HostPush {
             if t.need.is_closed() || now >= t.need.expires_at {
                 continue;
             }
-            let objects =
-                match t
-                    .need
-                    .open_hints(&signer.key.keys, &signer.key.id, signer.log, &t.plain, now)
-                {
-                    Ok(objects) => objects,
-                    Err(e) => {
-                        log(&format!("key need {need_id}: no hint ({e})"));
-                        continue;
-                    }
-                };
+            let objects = match t
+                .need
+                .open_hints(&signer.key.keys, &signer.key.id, signer.log, now)
+            {
+                Ok(objects) => objects,
+                Err(e) => {
+                    log(&format!("key need {need_id}: no hint ({e})"));
+                    continue;
+                }
+            };
             if objects.is_empty() {
                 continue;
             }
-            let hints = verified_key_hints(need_id, &objects, signer.log, now);
+            let hints: Vec<KeyHint> =
+                verified_hints(&format!("key need {need_id}"), &objects, signer.log, now);
             if hints.is_empty() {
                 continue;
             }
@@ -865,12 +842,12 @@ impl HostPush {
                 t.unacked.insert(h.identity(), now);
             }
             t.published |= self.link;
-            let custodians = key_recipients_of(&hints);
+            let custodians = recipients_of(&hints);
             log(&format!(
                 "key need {need_id}: sealed hint(s) for {}, a custodian since it opened",
                 custodians.join(", ")
             ));
-            messages.push(self.outbox.send_key_hints(&hints, now));
+            messages.push(self.outbox.send_episode_hints(&hints, now));
             hinted.push((need_id.clone(), custodians));
         }
         for message in messages {
@@ -922,7 +899,7 @@ impl HostPush {
                 }
             };
             let t = self.key_needs.get_mut(need_id).expect("tracked");
-            let opens = t.opens();
+            let opens = opens_of(&t.unacked);
             for id in &opens {
                 t.unacked.remove(id);
             }
@@ -937,7 +914,7 @@ impl HostPush {
                 "key need {need_id}: resolved ({})",
                 reason.as_str()
             ));
-            let message = self.outbox.send_key_hints(&[hint], now);
+            let message = self.outbox.send_episode_hints(&[hint], now);
             self.queue(message);
         }
     }
@@ -1170,8 +1147,12 @@ impl HostPush {
         let mut resolved = Vec::new();
         for ack in &acks {
             match ack {
-                Identity::UnlockOpen { key, .. } => {
-                    if let Some(t) = self.unlocks.get_mut(&key.unlock_id)
+                Identity::EpisodeOpen {
+                    kind: EpisodeKind::Unlock,
+                    key,
+                    ..
+                } => {
+                    if let Some(t) = self.unlocks.get_mut(&key.id)
                         && t.unlock.key == *key
                         && t.unacked.remove(ack).is_some()
                     {
@@ -1180,12 +1161,15 @@ impl HostPush {
                         t.delivered = true;
                     }
                 }
-                Identity::UnlockResolved { key } => {
-                    if let Some(t) = self.unlocks.get(&key.unlock_id)
+                Identity::EpisodeResolved {
+                    kind: EpisodeKind::Unlock,
+                    key,
+                } => {
+                    if let Some(t) = self.unlocks.get(&key.id)
                         && t.unlock.key == *key
                     {
                         matched += usize::from(t.unacked.contains_key(ack));
-                        resolved.push(key.unlock_id.clone());
+                        resolved.push(key.id.clone());
                     }
                 }
                 _ => {}
@@ -1197,8 +1181,12 @@ impl HostPush {
         let mut resolved = Vec::new();
         for ack in &acks {
             match ack {
-                Identity::KeyOpen { key, .. } => {
-                    if let Some(t) = self.key_needs.get_mut(&key.need_id)
+                Identity::EpisodeOpen {
+                    kind: EpisodeKind::KeyNeed,
+                    key,
+                    ..
+                } => {
+                    if let Some(t) = self.key_needs.get_mut(&key.id)
                         && t.need.key == *key
                         && t.unacked.remove(ack).is_some()
                     {
@@ -1206,12 +1194,15 @@ impl HostPush {
                         t.published = true;
                     }
                 }
-                Identity::KeyResolved { key } => {
-                    if let Some(t) = self.key_needs.get(&key.need_id)
+                Identity::EpisodeResolved {
+                    kind: EpisodeKind::KeyNeed,
+                    key,
+                } => {
+                    if let Some(t) = self.key_needs.get(&key.id)
                         && t.need.key == *key
                     {
                         matched += usize::from(t.unacked.contains_key(ack));
-                        resolved.push(key.need_id.clone());
+                        resolved.push(key.id.clone());
                     }
                 }
                 _ => {}
@@ -1278,38 +1269,22 @@ impl HostPush {
                     .map(|c| c.device_id)
                     .collect()
             };
-        for (id, t) in self.unlocks.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::UnlockOpen { device_id, .. } if !custodians.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
-                if let Identity::UnlockOpen { device_id, .. } = &i {
+        let unlocks = self.unlocks.iter_mut();
+        let key_needs = self.key_needs.iter_mut();
+        for (what, id, unacked) in unlocks
+            .map(|(id, t)| ("unlock", id, &mut t.unacked))
+            .chain(key_needs.map(|(id, t)| ("key need", id, &mut t.unacked)))
+        {
+            for i in opens_of(unacked) {
+                if let Identity::EpisodeOpen { device_id, .. } = &i
+                    && !custodians.contains(device_id)
+                {
                     log(&format!(
-                        "unlock {id}: {device_id} is no longer a custodian; its hint is not sent again"
+                        "{what} {id}: {device_id} is no longer a custodian; its hint is not sent again"
                     ));
+                    unacked.remove(&i);
+                    gone.push(i);
                 }
-                t.unacked.remove(&i);
-                gone.push(i);
-            }
-        }
-        for (id, t) in self.key_needs.iter_mut() {
-            let stale: Vec<Identity> = t
-                .unacked
-                .keys()
-                .filter(|i| matches!(i, Identity::KeyOpen { device_id, .. } if !custodians.contains(device_id)))
-                .cloned()
-                .collect();
-            for i in stale {
-                if let Identity::KeyOpen { device_id, .. } = &i {
-                    log(&format!(
-                        "key need {id}: {device_id} is no longer a custodian; its hint is not sent again"
-                    ));
-                }
-                t.unacked.remove(&i);
-                gone.push(i);
             }
         }
         // A task's hints go to its sender while it is a recipient: one
@@ -1732,8 +1707,10 @@ impl HostPush {
     fn forget_key_need(&mut self, need_id: &str) {
         if let Some(t) = self.key_needs.remove(need_id) {
             // An acknowledged resolved ends every pending entry of its key.
-            self.outbox
-                .on_ack(&[Identity::KeyResolved { key: t.need.key }]);
+            self.outbox.on_ack(&[Identity::EpisodeResolved {
+                kind: EpisodeKind::KeyNeed,
+                key: t.need.key,
+            }]);
         }
         self.key_need_order.retain(|u| u != need_id);
     }
@@ -1742,8 +1719,10 @@ impl HostPush {
     fn forget_unlock(&mut self, unlock_id: &str) {
         if let Some(t) = self.unlocks.remove(unlock_id) {
             // An acknowledged resolved ends every pending entry of its key.
-            self.outbox
-                .on_ack(&[Identity::UnlockResolved { key: t.unlock.key }]);
+            self.outbox.on_ack(&[Identity::EpisodeResolved {
+                kind: EpisodeKind::Unlock,
+                key: t.unlock.key,
+            }]);
         }
         self.unlock_order.retain(|u| u != unlock_id);
     }
@@ -1833,22 +1812,22 @@ impl HostPush {
     }
 }
 
-/// An unlock's hints as signed, each verified as a custodian's app does
-/// (one that fails its own check is logged and dropped).
-fn verified_unlock_hints(
-    unlock_id: &str,
+/// The hints of `what` (an unlock, a key need) as signed, each verified as a
+/// custodian's app does (one that fails its own check is logged and dropped).
+fn verified_hints<P: Episode>(
+    what: &str,
     objects: &[atem_client::SignedObject],
     log_of: &Membership,
     now: u64,
-) -> Vec<UnlockHint> {
+) -> Vec<EpisodeHint<P>> {
     objects
         .iter()
         .filter_map(
-            |o| match UnlockHint::verify(o, log_of, now, Verifier::Client) {
+            |o| match EpisodeHint::verify(o, log_of, now, Verifier::Client) {
                 Ok(h) => Some(h),
                 Err(r) => {
                     log(&format!(
-                        "unlock {unlock_id}: a hint failed its own check ({})",
+                        "{what}: a hint failed its own check ({})",
                         r.code()
                     ));
                     None
@@ -1858,50 +1837,23 @@ fn verified_unlock_hints(
         .collect()
 }
 
-/// A key need's hints as signed, each verified as a custodian's app does
-/// (one that fails its own check is logged and dropped).
-fn verified_key_hints(
-    need_id: &str,
-    objects: &[atem_client::SignedObject],
-    log_of: &Membership,
-    now: u64,
-) -> Vec<KeyHint> {
-    objects
-        .iter()
-        .filter_map(
-            |o| match KeyHint::verify(o, log_of, now, Verifier::Client) {
-                Ok(h) => Some(h),
-                Err(r) => {
-                    log(&format!(
-                        "key need {need_id}: a hint failed its own check ({})",
-                        r.code()
-                    ));
-                    None
-                }
-            },
-        )
-        .collect()
-}
-
-/// The custodians open key hints go to, by device id.
-fn key_recipients_of(hints: &[KeyHint]) -> Vec<String> {
+/// The custodians open hints go to, by device id.
+fn recipients_of<P: Episode>(hints: &[EpisodeHint<P>]) -> Vec<String> {
     hints
         .iter()
         .filter_map(|h| match h.identity() {
-            Identity::KeyOpen { device_id, .. } => Some(device_id),
+            Identity::EpisodeOpen { device_id, .. } => Some(device_id),
             _ => None,
         })
         .collect()
 }
 
-/// The custodians open unlock hints go to, by device id.
-fn recipients_of(hints: &[UnlockHint]) -> Vec<String> {
-    hints
-        .iter()
-        .filter_map(|h| match h.identity() {
-            Identity::UnlockOpen { device_id, .. } => Some(device_id),
-            _ => None,
-        })
+/// An unlock's or key need's open hints not yet acknowledged.
+fn opens_of(unacked: &BTreeMap<Identity, u64>) -> Vec<Identity> {
+    unacked
+        .keys()
+        .filter(|id| matches!(id, Identity::EpisodeOpen { .. }))
+        .cloned()
         .collect()
 }
 

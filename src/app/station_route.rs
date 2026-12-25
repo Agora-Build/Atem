@@ -385,7 +385,7 @@ impl App {
         if self
             .op_route
             .as_ref()
-            .is_some_and(|r| r.link_gen == generation && !r.tx.is_closed())
+            .is_some_and(|r| r.link_gen == generation && r.is_open())
             || self.relay_only_drop.is_some()
         {
             return;

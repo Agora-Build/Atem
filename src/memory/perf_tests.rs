@@ -2162,7 +2162,7 @@ fn perf_5_cold_start_unlock_and_memory() {
         device.set_key(EncryptionMode::On, KID, KEY);
         device.agent.lock_keys().unwrap();
         let t = Instant::now();
-        let (challenge, _) = device.agent.custody_unlock_begin(None).unwrap();
+        let (challenge, _) = device.agent.custody_unlock_begin(None, None).unwrap();
         phases
             .entry("agent custody_unlock_begin (ephemeral key, challenge)")
             .or_default()

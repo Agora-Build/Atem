@@ -26,6 +26,7 @@ use atem_client::custody::unlock::{
     Confirmation, Mode, UnlockGrantRequest, check_request, sign_unlock_grant,
 };
 use atem_client::push::{UnlockHint, UnlockHintState, UnlockPlain, UnlockReason, Verifier};
+use atem_client::session::creds::{CredState, HostLockResult};
 use atem_client::session::keys::{KeyInfo, KeyPutResult};
 use atem_client::session::unlock::{AnswerBody, Denied, DeniedCode, UnlockPending, UnlockResult};
 use base64::Engine;
@@ -320,7 +321,7 @@ impl Link {
         self.until(router, rig, &format!("{device}'s hint"), |link| {
             link.hints
                 .iter()
-                .find(|h| custodian.is_mine(h) && !skip.contains(&h.key().unlock_id.as_str()))
+                .find(|h| custodian.is_mine(h) && !skip.contains(&h.key().id.as_str()))
                 .cloned()
         })
     }
@@ -330,7 +331,7 @@ impl Link {
     pub fn resolved(&mut self, router: &mut Router, rig: &Rig, unlock_id: &str) -> UnlockReason {
         self.until(router, rig, &format!("{unlock_id} resolved"), |link| {
             link.hints.iter().find_map(|h| match h.state() {
-                UnlockHintState::Resolved { reason, .. } if h.key().unlock_id == unlock_id => {
+                UnlockHintState::Resolved { reason, .. } if h.key().id == unlock_id => {
                     Some(*reason)
                 }
                 _ => None,
@@ -343,7 +344,7 @@ impl Link {
         let mut devices: Vec<String> = self
             .hints
             .iter()
-            .filter(|h| h.key().unlock_id == unlock_id)
+            .filter(|h| h.key().id == unlock_id)
             .filter_map(|h| match h.state() {
                 UnlockHintState::Open { device_id, .. } => Some(device_id.clone()),
                 UnlockHintState::Resolved { .. } => None,
@@ -355,11 +356,13 @@ impl Link {
     }
 }
 
-/// A custodian's channel to the host: its handle and attachment.
+/// A custodian's channel to the host: its handle and attachment, and the
+/// host's lock state as it last heard it.
 pub struct Channel {
     pub handle: String,
     pub attached: Attached,
     pub custodian: Custodian,
+    pub cred: Option<CredState>,
 }
 
 impl Channel {
@@ -379,6 +382,7 @@ impl Channel {
             ) {
                 Ok(attached) => {
                     return Channel {
+                        cred: attached.welcome().cred.clone(),
                         handle,
                         attached,
                         custodian: Custodian::new(device),
@@ -393,20 +397,66 @@ impl Channel {
         }
     }
 
+    /// What the host said next on the channel, its lock state kept.
+    fn events(&mut self, router: &mut Router) -> Vec<CEvent> {
+        let events = router
+            .events(&self.handle, &mut self.attached)
+            .expect("the channel stays open");
+        for event in &events {
+            if let CEvent::CredChanged(cred) = event {
+                self.cred = Some((**cred).clone());
+            }
+        }
+        events
+    }
+
     /// The host's next answer on the channel: a session message's `data`
     /// (`unlock_pending`, `unlock_result`) or an error's `{op, code}`.
     pub fn reply(&mut self, router: &mut Router, frame: &[u8]) -> Value {
-        let events = router
-            .round(&self.handle, &mut self.attached, frame)
-            .expect("an answer");
-        events
-            .into_iter()
-            .find_map(|e| match e {
+        router.frame(&self.handle, frame);
+        loop {
+            let answer = self.events(router).into_iter().find_map(|e| match e {
                 CEvent::Family(f) if f.family == "session" => f.data,
                 CEvent::Error(e) => Some(json!({"op": "error", "code": e.code})),
                 _ => None,
-            })
-            .expect("a session answer")
+            });
+            if let Some(answer) = answer {
+                return answer;
+            }
+        }
+    }
+
+    /// The host's lock state once `want` holds of it.
+    #[track_caller]
+    pub fn cred_when(
+        &mut self,
+        router: &mut Router,
+        want: impl Fn(&CredState) -> bool,
+    ) -> CredState {
+        loop {
+            if let Some(cred) = self.cred.as_ref().filter(|cred| want(cred)) {
+                return cred.clone();
+            }
+            self.events(router);
+        }
+    }
+
+    /// `unlock_begin`: the unlock's request, or the error's code.
+    pub fn unlock_begin(&mut self, router: &mut Router) -> Result<UnlockPending, String> {
+        let (_, frame) = self.attached.send_unlock_begin(client_ms()).unwrap();
+        let reply = self.reply(router, &frame);
+        UnlockPending::from_data(&reply)
+            .map_err(|_| reply["code"].as_str().unwrap_or_default().to_string())
+    }
+
+    /// `host_lock` with `lock`: the counter of the newest statement the host
+    /// applied.
+    pub fn host_lock(&mut self, router: &mut Router, lock: &SignedStatement) -> u64 {
+        let (_, frame) = self.attached.send_host_lock(lock, client_ms()).unwrap();
+        let reply = self.reply(router, &frame);
+        HostLockResult::from_data(&reply)
+            .unwrap_or_else(|e| panic!("{e}: {reply}"))
+            .counter
     }
 
     /// `unlock_get` for the unlock its hint named.
@@ -414,7 +464,7 @@ impl Channel {
         let plain = self.custodian.open(hint, &rig.log);
         let (_, frame) = self
             .attached
-            .send_unlock_get(&hint.key().unlock_id, &plain, client_ms())
+            .send_unlock_get(&hint.key().id, &plain, client_ms())
             .unwrap();
         self.reply(router, &frame)
     }
@@ -446,7 +496,7 @@ impl Channel {
         let body = self
             .custodian
             .answer(&pending, copy.as_deref(), &rig.log, wall_ms());
-        self.answer(router, &hint.key().unlock_id, &body)
+        self.answer(router, &hint.key().id, &body)
     }
 }
 

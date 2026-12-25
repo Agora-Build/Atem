@@ -11,6 +11,7 @@
 //!   launch mode;
 //! - [`names`]: the copy of the list of names and the defaults this host
 //!   keeps;
+//! - [`lock`]: this host's newest lock statement, given to the runtime;
 //! - [`station`]: what the read asks of the Station (`GET device`, `POST
 //!   read`) in the agreed wire, over HTTP on the selected Station
 //!   (`HttpStation`); debug builds can read a stand-in instead
@@ -25,6 +26,7 @@ pub mod agora;
 pub mod cmd;
 pub mod floors;
 pub mod hidden;
+pub mod lock;
 pub mod names;
 pub mod place;
 pub mod read;

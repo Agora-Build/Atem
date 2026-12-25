@@ -1048,7 +1048,7 @@ fn pasted(fake: &Path, n: usize) -> Option<String> {
 }
 
 fn store(rig: &Rig) -> rusqlite::Connection {
-    rusqlite::Connection::open(rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap()
+    support::open_store(&rig.sandbox.config().join("runtime/host-work.sqlite")).unwrap()
 }
 
 /// The prompt of task `id` as `runtime/host-work.sqlite` stores it.

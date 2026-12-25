@@ -14,8 +14,7 @@ use crate::runtime::broker::{InProcess, Launcher};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::ops::{BUSY, OpEnv};
 use crate::runtime::protocol::{
-    AnswerValue, AskKind, ClientMsg, LaunchEnv, OpKind, OpOptions, PrintLevel, RuntimeMsg,
-    SessionSummary,
+    AnswerValue, AskKind, ClientMsg, LaunchEnv, OpKind, PrintLevel, RuntimeMsg, SessionSummary,
 };
 use crate::runtime::server::{Options, serve};
 use crate::runtime::test_r9::{ChannelPeer, Link, Next, client_ms, mac_identity, pin_list};
@@ -801,13 +800,12 @@ struct Op {
 }
 
 impl Op {
-    async fn start(mut client: RuntimeClient, kind: OpKind, options: OpOptions) -> Self {
+    async fn start(mut client: RuntimeClient, kind: OpKind) -> Self {
         let request_id = uuid::Uuid::new_v4().to_string();
         client
             .send(&ClientMsg::AstationOp {
                 request_id: request_id.clone(),
                 kind,
-                options,
             })
             .await
             .unwrap();
@@ -927,7 +925,7 @@ async fn verify_until_the_question(
     peer: &mut Peer,
     account: &str,
 ) -> (Op, u64, AstationMessage, Verifier) {
-    let op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+    let op = Op::start(rt.client().await, OpKind::Pair).await;
     let verifier = Verifier::keys(peer, account).await;
     let certificate = verifier.certificate(peer, trust_gen(&rt.profile)).await;
     let mut op = op;
@@ -1058,7 +1056,7 @@ fn atem_pair_follows_the_profiles_state_when_the_operation_runs() {
         op.done().await.unwrap();
         // Verified with its list pinned: the status, and nothing sent.
         let from = peer.seen.len();
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         op.done().await.unwrap();
         let last = op.printed.last().unwrap();
         assert!(last.ends_with(crate::status::ALREADY_PAIRED), "{last}");
@@ -1067,7 +1065,7 @@ fn atem_pair_follows_the_profiles_state_when_the_operation_runs() {
             serde_json::from_str(&std::fs::read_to_string(&keys.trust).unwrap()).unwrap();
         trust["revoked"] = json!({"astation_id": ASTATION, "at": 1_700_000_000u64});
         std::fs::write(&keys.trust, trust.to_string()).unwrap();
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let error = op.done().await.unwrap_err();
         assert_eq!(error, crate::status::revoked_message(ASTATION));
         peer.drain(Duration::from_millis(200)).await;
@@ -1104,7 +1102,7 @@ fn a_cli_gone_mid_verification_aborts_it_and_a_late_certificate_is_dropped() {
         peer.drain(Duration::from_millis(500)).await;
         assert!(!verified_as(&rt.keys(), "acct-op"));
         // The operation ended: another one runs.
-        let mut next = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut next = Op::start(rt.client().await, OpKind::Pair).await;
         next.printed("Verifying this device").await;
         rt.shutdown().await;
     });
@@ -1141,7 +1139,7 @@ fn a_lost_link_fails_the_verification_without_replay() {
             .unwrap();
         shows(&mut frontend, "STILL").await;
         // Nothing is replayed: a new verification needs the link, which is gone.
-        let mut again = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut again = Op::start(rt.client().await, OpKind::Pair).await;
         let error = again.done().await.unwrap_err();
         assert!(error.contains("isn't connected to Astation"), "{error}");
         rt.shutdown().await;
@@ -1392,7 +1390,7 @@ fn the_reconnect_after_a_reverify_proves_its_route_with_the_new_key() {
             app.astation_client.set_via_for_test(relay());
         })
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = verifier.again(&mut peer).await;
         let certificate = verifier
             .certificate(&mut peer, trust_gen(&rt.profile))
@@ -1450,7 +1448,7 @@ fn a_second_operation_is_refused_while_one_runs() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let (mut op, question, _, _) = verify_until_the_question(&rt, &mut peer, "acct-op").await;
         for kind in [OpKind::CredUnlock, OpKind::Pair] {
-            let mut second = Op::start(rt.client().await, kind, OpOptions::default()).await;
+            let mut second = Op::start(rt.client().await, kind).await;
             assert_eq!(second.done().await.unwrap_err(), BUSY);
         }
         // The first one is unaffected: a refusal of the code ends it.
@@ -1533,7 +1531,7 @@ fn cred_unlock_runs_on_the_runtimes_link_while_sessions_stay_attached() {
             .subscribe_until(&mut peer, &session.id, &session.generation, "READY")
             .await;
 
-        let mut op = Op::start(rt.client().await, OpKind::CredUnlock, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::CredUnlock).await;
         let request = peer.next("unlockRequest").await;
         // Unlock custody: every request names its unlock.
         assert!(request["data"]["unlock_id"].is_string(), "{request}");
@@ -1674,12 +1672,7 @@ fn cred_unlock_on_a_host_paired_before_custody_says_to_pair_again() {
                 assert!(crate::memory::custody::paired_before_custody(keys));
             })
             .await;
-            let mut op = Op::start(
-                c.rt.client().await,
-                OpKind::CredUnlock,
-                OpOptions::default(),
-            )
-            .await;
+            let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
             let error = op.done().await.unwrap_err();
             assert_eq!(
                 error,
@@ -1714,12 +1707,7 @@ fn cred_unlock_takes_a_custodians_v2_grant() {
     local(async {
         let mut c = Custody::start().await;
         let custodian = c.custodian("0a1b2c3d", c.key);
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         let request = c.peer.next("unlockRequest").await;
         let unlock_id = request["data"]["unlock_id"].as_str().unwrap();
         assert_eq!(
@@ -1758,12 +1746,7 @@ fn cred_unlock_takes_a_custodians_v2_grant() {
 fn cred_unlock_ends_at_the_owners_denial() {
     local(async {
         let mut c = Custody::start().await;
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         c.peer.next("unlockRequest").await;
         c.peer.send(&AstationMessage::UnlockDenied {
             reason: "no".into(),
@@ -1803,12 +1786,7 @@ fn cred_unlock_retries_for_a_held_kid() {
         .save_to(&keys.device_keys_prev)
         .unwrap();
         let custodian = c.custodian("4e5f6a7b", [0x44; 32]);
-        let mut op = Op::start(
-            c.rt.client().await,
-            OpKind::CredUnlock,
-            OpOptions::default(),
-        )
-        .await;
+        let mut op = Op::start(c.rt.client().await, OpKind::CredUnlock).await;
         let first = c.peer.next("unlockRequest").await;
         c.peer
             .send(&custodian.answer(&signed_request(&first)).message());
@@ -1961,7 +1939,7 @@ fn first_pairing(leftover: Option<&str>) {
         .unwrap();
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
 
         grant_a_local_pairing(&mut peer, &mut op).await;
         // Local pairing: the authenticated loopback challenge named
@@ -2044,7 +2022,7 @@ fn a_first_pairing_keeps_its_local_link_on_a_paired_host() {
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -2083,7 +2061,7 @@ fn a_pairing_installs_the_grant_its_certificate_carries() {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
@@ -2120,7 +2098,7 @@ fn a_pairing_without_the_key_says_the_host_asks_the_managers() {
         let (dir, mut peer, keys) = unpaired_local_profile().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start(dir, None, agent.clone()).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
@@ -2189,7 +2167,7 @@ fn atem_pair_draws_fresh_keys_and_escrows_nothing() {
             |env| env.with_install_settle(INSTALL_SETTLE),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -2289,7 +2267,7 @@ fn a_host_paired_before_custody_pairs_again_with_fresh_keys() {
         let before = agent.custody_status().unwrap();
         assert!(before.before_custody, "{before:?}");
         let rt = Runtime::start_full(dir, None, agent.clone(), |_| {}, |env| env).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -2392,7 +2370,7 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
     local(async {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         let old_sealed = std::fs::read(&keys.device_keys_sealed).unwrap();
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let _cancelled = Verifier::keys(&mut peer, "acct-new").await;
         let reveal = peer.next("verifyReveal").await;
@@ -2411,7 +2389,7 @@ fn a_cancelled_re_pair_then_pair_draws_fresh_keys() {
         assert!(verified_as(&keys, crate::memory::fake_astation::ACCOUNT));
 
         // The retry: a rerun by pair_start's reading, fresh keys all the same.
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let mut verifier = Verifier::keys(&mut peer, "acct-new").await;
         verifier.encryption_on = true;
         let generation = trust_gen(&rt.profile);
@@ -2480,7 +2458,7 @@ fn verifying_an_existing_pairing_draws_fresh_keys() {
         let (url, mut peer) = Peer::listen().await;
         let agent: Arc<dyn CredAgentApi> = Arc::new(test_agent(&keys));
         let rt = Runtime::start_full(dir, Some(&url), agent.clone(), |_| {}, |env| env).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let generation = trust_gen(&rt.profile);
         let reveal = peer.next("verifyReveal").await;
@@ -2519,7 +2497,7 @@ fn a_crash_after_the_pin_leaves_no_old_key_pinned() {
     local(async {
         let (rt, mut peer, agent, keys, old) = custody_re_pair_profile().await;
         crate::memory::verification::crash_at(&keys, "after_pin");
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         let verifier = Verifier::keys(&mut peer, "acct-new").await;
         let generation = trust_gen(&rt.profile);
@@ -2574,7 +2552,7 @@ fn an_unanswered_verification_fails() {
             |env| env.with_first_reply_wait(Duration::from_millis(300)),
         )
         .await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let error = op.done().await.unwrap_err();
         assert_eq!(
@@ -2666,7 +2644,7 @@ fn a_stopped_verification_ends_atem_pair_with_one_clear_message() {
         .unwrap();
         let keys = CredPaths::in_dir(&profile);
         let rt = Runtime::start(dir, None, Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         grant_a_local_pairing(&mut peer, &mut op).await;
         peer.next("verifyCommit").await;
         // A retired encryption message during the ceremony (K rotation v2):
@@ -2701,7 +2679,7 @@ fn a_stopped_verification_of_an_existing_pairing_ends_with_the_same_message() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let _ = peer.to_atem.send(RETIRED_MODE.to_string());
         peer.send(&AstationMessage::VerifyAbort {
@@ -2823,7 +2801,7 @@ fn the_cli_side_renders_answers_and_ends_with_done() {
             printed: Vec::new(),
             asked: Vec::new(),
         };
-        let run = run_with(client, OpKind::Pair, OpOptions::default(), &mut script);
+        let run = run_with(client, OpKind::Pair, &mut script);
         let astation = async {
             let _verifier = Verifier::keys(&mut peer, "acct-op").await;
             peer.next("verifyReveal").await;
@@ -2871,7 +2849,10 @@ fn routing_is_by_operation_and_link() {
     // No operation: operation replies are dropped, the rest goes on.
     assert!(app.route_to_op(verify_abort()).is_none());
     let (tx, mut rx) = mpsc::channel(4);
-    app.op_route = Some(crate::app::op_route::OpRoute { link_gen: 4, tx });
+    app.op_route = Some(crate::app::op_route::OpRoute {
+        link_gen: 4,
+        txs: vec![tx],
+    });
     assert!(app.route_to_op(verify_abort()).is_none());
     assert!(
         app.route_to_op(AstationMessage::Heartbeat {
@@ -3891,7 +3872,7 @@ fn op_on_link(app: &mut App) -> mpsc::Receiver<AstationMessage> {
     let (tx, rx) = mpsc::channel(4);
     app.op_route = Some(crate::app::op_route::OpRoute {
         link_gen: app.astation_link_gen,
-        tx,
+        txs: vec![tx],
     });
     rx
 }
@@ -4491,7 +4472,7 @@ fn a_verify_keys_without_a_genesis_is_refused() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         peer.next("verifyCommit").await;
         let fake = FakeAstation::new();
         peer.send(&AstationMessage::VerifyKeys {
@@ -4541,7 +4522,7 @@ fn a_verify_keys_without_a_valid_account_is_refused() {
             let (url, mut peer) = Peer::listen().await;
             let keys = CredPaths::in_dir(&dir.path().join("profile"));
             let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-            let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             peer.next("verifyCommit").await;
             let fake = FakeAstation::new();
             peer.send(&AstationMessage::VerifyKeys {
@@ -4611,7 +4592,7 @@ fn the_reveal_carries_a_new_encryption_key_recorded_before_it() {
         let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
         let mut revealed = Vec::new();
         for attempt in 1..=2 {
-            let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let verifier = Verifier::keys(&mut peer, "acct-op").await;
             let reveal = peer.next("verifyReveal").await;
             let (enc_pub, _) = verifier.revealed_key(&reveal);
@@ -4660,7 +4641,7 @@ fn a_verified_host_keeps_the_key_it_revealed_with_or_without_its_entry() {
             let (url, mut peer) = Peer::listen().await;
             let keys = CredPaths::in_dir(&dir.path().join("profile"));
             let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-            let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let mut verifier = Verifier::keys(&mut peer, "acct-op").await;
             verifier.key_entry = key_entry;
             let certificate = verifier
@@ -4725,7 +4706,7 @@ fn a_key_entry_for_another_key_fails_the_verification() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let reveal = peer.next("verifyReveal").await;
         let (_, enc_sig) = verifier.revealed_key(&reveal);
@@ -4821,7 +4802,7 @@ fn the_reveal_waits_for_the_record() {
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
         let pairing = crate::paths::ProfilePaths::in_dir(&rt.profile).pairing;
         let held = record_gate::hold(&pairing.host_enc_generated);
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         // Atem reaches the record write and waits there.
         tokio::time::timeout(WAIT, async {
@@ -4870,7 +4851,7 @@ fn a_key_whose_id_cant_be_recorded_is_never_revealed() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let _verifier = Verifier::keys(&mut peer, "acct-op").await;
         let abort = peer.next("verifyAbort").await;
         assert_eq!(
@@ -4907,7 +4888,7 @@ fn a_certificate_for_another_account_than_verify_keys_named_is_refused() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys_naming(&mut peer, "acct-op", "acct-other").await;
         let reveal = peer.next("verifyReveal").await;
         // The reveal's enc_sig names the account verifyKeys did.
@@ -4971,7 +4952,7 @@ fn each_verification_runs_in_the_next_trust_generation_and_keeps_the_pairing() {
         let start = trust_gen(&rt.profile);
         let session = record(&rt.profile).session.unwrap().session_id;
         for attempt in 1..=2u64 {
-            let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             let commit = peer.next("verifyCommit").await;
             assert_eq!(
                 commit["data"]["host_trust_gen"],
@@ -5007,7 +4988,7 @@ fn the_next_generation_survives_a_runtime_restart() {
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir.clone(), Some(&url), Arc::new(test_agent(&keys))).await;
         let start = trust_gen(&rt.profile);
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         assert_eq!(
             peer.next("verifyCommit").await["data"]["host_trust_gen"],
             start + 1
@@ -5026,7 +5007,7 @@ fn the_next_generation_survives_a_runtime_restart() {
             start + 1,
             "durable across the restart"
         );
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         assert_eq!(
             peer.next("verifyCommit").await["data"]["host_trust_gen"],
             start + 2
@@ -5060,7 +5041,7 @@ fn a_failed_rebind_sends_no_verify_commit() {
             } else {
                 _before = Some(crate::memory::crypto::fail_writes_to(&record));
             }
-            let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+            let mut op = Op::start(rt.client().await, OpKind::Pair).await;
             assert!(op.done().await.is_err(), "after_rename {after_rename}");
             peer.drain(Duration::from_millis(300)).await;
             assert!(
@@ -5084,7 +5065,7 @@ fn a_device_list_for_another_host_key_fails_the_verification() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         let reveal = peer.next("verifyReveal").await;
         assert!(reveal["data"]["host_channel_pub"].is_string());
@@ -5141,7 +5122,7 @@ fn an_add_host_for_another_generation_fails_the_verification() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = Verifier::keys(&mut peer, "acct-op").await;
         assert_eq!(verifier.advertised, trust_gen(&rt.profile));
         let reveal = peer.next("verifyReveal").await;
@@ -5193,7 +5174,7 @@ fn an_unreadable_frozen_genesis_aborts_before_touch_id() {
         let (url, mut peer) = Peer::listen().await;
         let keys = CredPaths::in_dir(&dir.path().join("profile"));
         let rt = Runtime::start(dir, Some(&url), Arc::new(test_agent(&keys))).await;
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let _verifier = Verifier::keys(&mut peer, "acct-op").await;
         // The next message is the abort: no reveal, no question.
         let abort = peer.next("verifyAbort").await;
@@ -5308,7 +5289,7 @@ fn a_verified_host_without_a_device_list_verifies_again_and_pins_one() {
         let mut frontend = rt.client().await;
         let agent_session = rt.attached_session(&mut frontend).await;
 
-        let mut op = Op::start(rt.client().await, OpKind::Pair, OpOptions::default()).await;
+        let mut op = Op::start(rt.client().await, OpKind::Pair).await;
         let verifier = verifier.again(&mut peer).await;
         assert_eq!(verifier.advertised, start + 1, "the next trust generation");
         assert_eq!(trust_gen(&profile), start + 1, "durable first");

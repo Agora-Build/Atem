@@ -510,11 +510,14 @@ pub enum AstationMessage {
     /// custody (#234; Astation's answer on #234 7777373284, item 1):
     /// `unlock_id` (a UUID v4) names the unlock, so Astation shows one
     /// prompt for it and answers with `atem-unlock-grant-v2` as a custodian.
+    /// `ask` says who asks, for whom and why (the shared core's `Ask`), as
+    /// `unlock_pending` does.
     #[serde(rename = "unlockRequest")]
     UnlockRequest {
         request: String,
         signature: String,
         unlock_id: String,
+        ask: serde_json::Value,
     },
 
     /// Astation → Atem: after Touch ID, the storage key sealed to the
@@ -700,7 +703,23 @@ impl std::error::Error for ServiceSuspendedError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteRefusedError {
     pub code: String,
+    /// The device-list entries after this host's head that the Station
+    /// answered before it closed the link, a page each: a removed host's
+    /// removal (designs/projects.md §10).
+    pub removal: Vec<Vec<atem_client::SignedObject>>,
 }
+
+impl RouteRefusedError {
+    fn new(code: String) -> Self {
+        Self { code, removal: Vec::new() }
+    }
+}
+
+/// How long a host that the Station refused `unknown_host` reads the device
+/// list on that link (designs/projects.md §10: the Station answers for up to
+/// 60 s). A Station that knows no key of this host's answers nothing, and
+/// the refusal itself waits for this.
+const REMOVAL_READ: Duration = Duration::from_secs(15);
 
 impl std::fmt::Display for RouteRefusedError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1711,7 +1730,7 @@ impl AstationClient {
                 Ok(())
             }
             AstationMessage::HostRouteRefused(code) => {
-                Err(anyhow::Error::new(RouteRefusedError { code }))
+                Err(anyhow::Error::new(RouteRefusedError::new(code)))
             }
             auth_required => {
                 self.route_wait = Some(RouteWait {
@@ -2650,8 +2669,18 @@ impl AstationClient {
                 text,
                 origin: atem_client::station_route::normalize_relay(relay_url).ok(),
             })),
-            (None, Some(code), Err(_)) => Err(anyhow::Error::new(RouteRefusedError { code })),
+            (None, Some(code), Err(_)) => Err(anyhow::Error::new(RouteRefusedError::new(code))),
             (None, _, result) => result,
+        };
+        let result = match result.map_err(anyhow::Error::downcast::<RouteRefusedError>) {
+            Ok(()) => Ok(()),
+            Err(Ok(mut refused)) => {
+                if refused.code == "unknown_host" {
+                    refused.removal = self.read_removal(REMOVAL_READ).await;
+                }
+                Err(refused.into())
+            }
+            Err(Err(error)) => Err(error),
         };
         if result.is_err() {
             self.abort_transport();
@@ -2663,6 +2692,57 @@ impl AstationClient {
                 .unwrap_or_else(|_| relay_url.trim_end_matches('/').to_owned()));
         }
         result
+    }
+
+    /// The device list after this host's head, on a link the Station
+    /// refused `unknown_host` (designs/projects.md §10): the entries up to
+    /// the one that removed this host, as many pages as it answers `within`.
+    /// Nothing is judged here: the runtime applies them as any carriage.
+    async fn read_removal(&mut self, within: Duration) -> Vec<Vec<atem_client::SignedObject>> {
+        use crate::session_protocol::r9::route::RouteState;
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::membership::Entry;
+        let head = self.host_route.as_ref().and_then(|handle| {
+            match &*handle.lock().unwrap_or_else(|e| e.into_inner()) {
+                RouteState::Ready { id, .. } => Some(id.head.seq),
+                _ => None,
+            }
+        });
+        let Some(mut after) = head else {
+            return Vec::new();
+        };
+        let until = tokio::time::Instant::now() + within;
+        let mut pages = Vec::new();
+        // Each page goes further, and a list holds at most `MAX_ENTRIES`.
+        while after < atem_client::membership::MAX_ENTRIES {
+            let sent = MembershipFetch { after }
+                .to_json()
+                .is_ok_and(|fetch| self.try_send_wire(fetch.to_string(), false).is_ok());
+            if !sent {
+                break;
+            }
+            let answer = async {
+                while let Some(message) = self.recv_message_async().await {
+                    if let AstationMessage::Relay(text, _) = message
+                        && let Ok(result) = MembershipFetchResult::decode(text.as_bytes())
+                    {
+                        return Some(result);
+                    }
+                }
+                None
+            };
+            let Ok(Some(result)) = tokio::time::timeout_at(until, answer).await else {
+                break;
+            };
+            let last = result.entries.last().and_then(|entry| Entry::parse(entry.clone()).ok());
+            pages.push(result.entries);
+            match last.map(|entry| entry.seq) {
+                Some(seq) if seq > after && seq < result.head.seq => after = seq,
+                _ => break,
+            }
+        }
+        pages.retain(|page| !page.is_empty());
+        pages
     }
 
     /// Register with the relay service and get a pairing code.
@@ -2953,6 +3033,119 @@ mod tests {
             },
         );
         handle
+    }
+
+    /// designs/projects.md §10: on the link a Station refused
+    /// `unknown_host`, the entries after this host's head come with the
+    /// refusal, page by page; none from a Station that closes it at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_removed_host_reads_its_removal_on_the_refused_link() {
+        use crate::session_protocol::membership::r9log::{MAC, TestLog, secret};
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::host_route::HostChallenge;
+        use atem_client::membership::entry::Action;
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        log.add_native("dev-phone", &["view"]);
+        log.append(MAC, Action::RemoveHost { host_id: "host-1".into() });
+        let page = |after: usize| {
+            let entries = vec![log.entries[after].object().clone()];
+            let result = MembershipFetchResult { head: log.log.head(), entries };
+            (after as u64, result)
+        };
+        for pages in [vec![page(2), page(3)], vec![]] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let answers = pages.clone();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let challenge = HostChallenge::new("mac-room").to_json().to_string();
+                socket.send(Message::Text(challenge)).await.unwrap();
+                let mut answers = answers.into_iter();
+                while let Some(Ok(frame)) = socket.next().await {
+                    let Message::Text(text) = frame else { continue };
+                    let reply = if text.contains("\"host_route\"") {
+                        r#"{"type":"relay","op":"host_route_refused","v":1,"code":"unknown_host"}"#.to_string()
+                    } else if text.contains("membership_fetch") {
+                        let Some((after, result)) = answers.next() else { break };
+                        assert_eq!(MembershipFetch::decode(text.as_bytes()).unwrap().after, after);
+                        result.to_json().unwrap().to_string()
+                    } else {
+                        continue;
+                    };
+                    socket.send(Message::Text(reply)).await.unwrap();
+                }
+            });
+            let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+            let _profile = crate::test_profile::use_dir(state.path());
+            let mut client = client.with_host_route(ready_route());
+            let error = client
+                .connect_relay_identity_without_pairing(&base, "mac-room")
+                .await
+                .expect_err("refused");
+            let refused = error.downcast_ref::<RouteRefusedError>().unwrap();
+            assert_eq!(refused.code, "unknown_host");
+            let told: Vec<_> = pages.into_iter().map(|(_, page)| page.entries).collect();
+            assert_eq!(refused.removal, told);
+            server.await.unwrap();
+        }
+    }
+
+    /// The whole read has one bound, whatever each page takes: a host that
+    /// is refused waits no longer for a slow Station than for a silent one.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_station_does_not_stretch_the_read_of_the_removal() {
+        use crate::session_protocol::membership::r9log::{TestLog, secret};
+        use atem_client::control::{MembershipFetch, MembershipFetchResult};
+        use atem_client::host_route::{HostChallenge, RelayReply};
+        const PAGES: usize = 6;
+        const EACH: Duration = Duration::from_millis(200);
+        let mut log = TestLog::genesis("acct-1", &secret("ws astation"));
+        log.add_host("host-1", 1, &secret("ws host"));
+        let handle = crate::session_protocol::r9::route::new_handle();
+        crate::session_protocol::r9::route::set(&handle, route_ready(&log, "ws host"));
+        let ok = RelayReply::Ok { host_id: "host-1".into(), head: log.log.head() };
+        let ok = ok.to_json().to_string();
+        for page in 0..PAGES {
+            log.add_native(&format!("dev-phone-{page}"), &["view"]);
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let challenge = HostChallenge::new("mac-room").to_json().to_string();
+            socket.send(Message::Text(challenge)).await.unwrap();
+            while let Some(Ok(frame)) = socket.next().await {
+                let Message::Text(text) = frame else { continue };
+                let reply = if text.contains("\"host_route\"") {
+                    ok.clone()
+                } else if text.contains("membership_fetch") {
+                    tokio::time::sleep(EACH).await;
+                    let after = MembershipFetch::decode(text.as_bytes()).unwrap().after as usize;
+                    let entries = vec![log.entries[after].object().clone()];
+                    let page = MembershipFetchResult { head: log.log.head(), entries };
+                    page.to_json().unwrap().to_string()
+                } else {
+                    continue;
+                };
+                if socket.send(Message::Text(reply)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (state, client) = isolated_client("hosta-0000000-1a2b3c4d");
+        let _profile = crate::test_profile::use_dir(state.path());
+        let mut client = client.with_host_route(handle);
+        client.connect_relay_identity_without_pairing(&base, "mac-room").await.unwrap();
+        // More than one page takes, and less than all of them.
+        let pages = client.read_removal(EACH * 3).await;
+        assert!(pages.len() < PAGES, "{}", pages.len());
+        client.abort_transport();
+        server.abort();
     }
 
     /// The delegated host-work design III.5 (Atem's proposal, #120 7207832274,
@@ -5186,8 +5379,9 @@ mod tests {
             request: "r".into(),
             signature: "g".into(),
             unlock_id: "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f".into(),
+            ask: serde_json::json!({"by": "person"}),
         };
-        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"}}"#;
+        let json = r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f","ask":{"by":"person"}}}"#;
         assert_eq!(serde_json::to_string(&request).unwrap(), json);
         let parsed: AstationMessage = serde_json::from_str(json).unwrap();
         assert!(matches!(parsed, AstationMessage::UnlockRequest { ref unlock_id, .. } if unlock_id == "6f1c2b0e-4d1a-4c2b-9f3e-2a1b0c9d8e7f"));
@@ -5229,8 +5423,8 @@ mod tests {
         let signed = SignedWire { statement: "s".into(), signature: "g".into() };
         let messages = vec![
             (
-                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into() },
-                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u"}}"#,
+                AstationMessage::UnlockRequest { request: "r".into(), signature: "g".into(), unlock_id: "u".into(), ask: serde_json::json!({"by": "session", "session_id": "s-1"}) },
+                r#"{"type":"unlockRequest","data":{"request":"r","signature":"g","unlock_id":"u","ask":{"by":"session","session_id":"s-1"}}}"#,
             ),
             (
                 AstationMessage::UnlockGrant { grant: signed, encapped_key: "e".into(), ciphertext: "c".into() },

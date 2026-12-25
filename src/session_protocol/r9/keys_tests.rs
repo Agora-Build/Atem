@@ -11,7 +11,8 @@ use atem_client::SignedObject;
 use atem_client::account_key::KeyNeed;
 use atem_client::connect::{Event as CEvent, Identity};
 use atem_client::push::{
-    self as cpush, Identity as PushIdentity, KeyHint, KeyHintState, KeyPlain, KeyReason, Verifier,
+    self as cpush, EpisodeKind, Identity as PushIdentity, KeyHint, KeyHintState, KeyPlain,
+    KeyReason, Verifier,
 };
 use atem_client::session::keys::{KEYS_FEATURE, KeyPutResult};
 use serde_json::json;
@@ -243,7 +244,7 @@ fn an_episode_hints_each_custodian_once() {
     let hs = hints(&rig, &out[0]);
     assert_eq!(hs.iter().map(recipient).collect::<Vec<_>>(), [KEEPER, MAC]);
     for h in &hs {
-        assert_eq!(h.key().need_id, N1);
+        assert_eq!(h.key().id, N1);
         assert_eq!(h.key().host_id, super::tests::HOST);
         assert_eq!(h.created_at(), wall);
         assert_eq!(h.expires_at(), wall + 15 * 60_000);
@@ -285,7 +286,7 @@ fn a_needs_end_resolves_it_and_suppression_hints_nothing() {
         .iter()
         .flat_map(|m| hints(&rig, m))
         .map(|h| match h.state() {
-            KeyHintState::Resolved { reason, .. } => (h.key().need_id.clone(), *reason),
+            KeyHintState::Resolved { reason, .. } => (h.key().id.clone(), *reason),
             KeyHintState::Open { .. } => panic!("an open after the end"),
         })
         .collect();
@@ -293,7 +294,10 @@ fn a_needs_end_resolves_it_and_suppression_hints_nothing() {
     rig.advance(10_000);
     let again = rig.relay_out();
     let key = hints(&rig, &again[0])[0].key().clone();
-    rig.relay_in(&cpush::push_ack(&[PushIdentity::KeyResolved { key }]));
+    rig.relay_in(&cpush::push_ack(&[PushIdentity::EpisodeResolved {
+        kind: EpisodeKind::KeyNeed,
+        key,
+    }]));
     rig.advance(10_000);
     assert!(rig.relay_out().is_empty(), "acknowledged");
     close(&mut rig, &[N2], KeyReason::Ended);

@@ -1048,7 +1048,9 @@ impl<'a> Host<'a> {
             // Unlock custody's carrier: every pinned host since its cutover.
             .chain([atem_client::session::unlock::UNLOCK_FEATURE])
             // K rotation v2's carrier: every pinned host (#234).
-            .chain([atem_client::session::keys::KEYS_FEATURE]);
+            .chain([atem_client::session::keys::KEYS_FEATURE])
+            // The host's lock state: every pinned host, to a native.
+            .chain([atem_client::session::creds::CREDS_FEATURE]);
         if welcome.revision != r9::REVISION
             || !welcome.features.iter().map(String::as_str).eq(features)
         {

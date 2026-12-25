@@ -29,7 +29,7 @@ impl App {
     fn op_on_link(&self) -> bool {
         self.op_route
             .as_ref()
-            .is_some_and(|route| route.link_gen == self.astation_link_gen && !route.tx.is_closed())
+            .is_some_and(|route| route.link_gen == self.astation_link_gen && route.is_open())
     }
 
     /// Whether relay only is about to drop the current link: no Astation

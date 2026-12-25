@@ -141,6 +141,12 @@ pub enum ClientMsg {
     /// session's worker drops its credential at once (designs/agent-auth.md
     /// §2). → `notice` `Credentials dropped`
     CredLock,
+    /// This host's newest lock statement, as a read's `GET device` brought
+    /// it: judged, kept and followed as one over a channel. → `notice`
+    /// `Lock statement judged`, once it is
+    HostLock {
+        lock: crate::memory::statements::SignedWire,
+    },
     /// Where the caller's credentials are looked up from (`atem cred`):
     /// which session it is in, by its verified process ancestry. → `caller`
     Caller,
@@ -156,8 +162,6 @@ pub enum ClientMsg {
     AstationOp {
         request_id: String,
         kind: OpKind,
-        #[serde(default)]
-        options: OpOptions,
     },
     /// The answer to an `ask`.
     Answer {
@@ -174,6 +178,9 @@ pub enum OpKind {
     /// `atem pair`, by the profile's state: pair and verify, or verify an
     /// existing pairing.
     Pair,
+    /// `atem cred unlock`, or the unlock a credential read needs: in an agent
+    /// session for that session only, else for the whole host
+    /// (designs/credentials.md "Unlock").
     CredUnlock,
 }
 
@@ -184,16 +191,6 @@ impl OpKind {
             OpKind::CredUnlock => "cred_unlock",
         }
     }
-}
-
-/// An operation's options.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OpOptions {
-    /// Run only for the owner at a terminal outside any agent session:
-    /// `atem cred get`'s unlock (e2e-encryption.md "Commands", #236 review M10). Same-user: a
-    /// correctness guard, not a security boundary.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub owner_only: bool,
 }
 
 /// What a client answered: `yes`/`no` (yes_no), `text`, or why it couldn't
@@ -246,6 +243,7 @@ impl ClientMsg {
             ClientMsg::Stop { .. } => "stop",
             ClientMsg::Reload => "reload",
             ClientMsg::CredLock => "cred_lock",
+            ClientMsg::HostLock { .. } => "host_lock",
             ClientMsg::Caller => "caller",
             ClientMsg::Status => "status",
             ClientMsg::Restart => "restart",
@@ -444,6 +442,10 @@ pub struct RuntimeStatus {
     /// pair` waits for (the custody plan's row 12, ruling O7).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custody_progress: Option<CustodyProgress>,
+    /// Since when and why the keys are locked, while they are and a list is
+    /// pinned (`HostBridge::locked_status`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<LockedStatus>,
     /// K rotation v2's `Memory key:` line (`HostBridge::keys_status`):
     /// only while a list is pinned; the account's current key and what this
     /// host waits for.
@@ -459,6 +461,19 @@ pub struct RuntimeStatus {
     /// skipped; none before its first read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_config: Option<HostConfigStatus>,
+}
+
+/// Since when and why this host's keys are locked, as its native members
+/// read it (session-v1 R9.17).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockedStatus {
+    /// Ms on the host's clock.
+    pub since: u64,
+    /// `CredCause`'s word.
+    pub cause: String,
+    /// The manager whose statement locked them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
 }
 
 /// What `atem status`'s `Folders:` and `runtime.toml:` lines show.
@@ -881,16 +896,20 @@ mod tests {
             },
             ClientMsg::Reload,
             ClientMsg::CredLock,
+            ClientMsg::HostLock {
+                lock: crate::memory::statements::SignedWire {
+                    statement: "YQ==".into(),
+                    signature: "Yg==".into(),
+                },
+            },
             ClientMsg::Caller,
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::Pair,
-                options: OpOptions::default(),
             },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
                 kind: OpKind::CredUnlock,
-                options: OpOptions { owner_only: true },
             },
             ClientMsg::Answer {
                 request_id: "r".into(),

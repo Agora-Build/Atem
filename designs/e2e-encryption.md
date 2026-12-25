@@ -1033,6 +1033,14 @@ Policy:
 - **Automatic unlock** is [credentials.md](credentials.md)'s, "Unlock".
   **Not implemented** on the host: it doesn't ask by itself yet, so a person
   answers every unlock.
+- **The host's lock state** is [credentials.md](credentials.md)'s, "Lock
+  states". The cred agent keeps for whom its keys are open and since when;
+  `cred/host_lock.json` keeps what of a lock outlives a restart: the newest
+  lock statement the host applied, and a lock by command. While that
+  statement has `locked` set, the agent refuses every grant
+  (`locked_by_manager`) and the runtime asks the Station for a newer one.
+  The agent itself removes the lock by command when it accepts a grant for
+  the whole host; one still in the file means locked. No times are compared.
 
 ```mermaid
 flowchart TD
@@ -1530,7 +1538,7 @@ move nothing unless they carry a copy the host can check.
 7727695614**). A locked host asks every custodian at its committed head at
 once; the first valid grant wins.
 - **The notice.** The host signs one `unlock_requested` push hint per
-  custodian (§R9.9's third body of type `atem-push-hint`, under
+  custodian (§R9.9's second body of type `atem-push-hint`, under
   `atem-push-hint-v1`). Its body is:
   ```
   {"type":"atem-push-hint","v":1,"kind":"unlock_requested","state":"open",
@@ -1555,13 +1563,12 @@ once; the first valid grant wins.
     host_id, host_trust_gen, unlock_id, state, device_id?}`, `device_id`
     on opens only; notifications collapse on `unlock_id` (**agreed with
     Astation, #234 7777373284**).
-  - Built in the shared core (row 4): `atem_client::push`'s
-    `unlock_hints`, `unlock_resolved_hint`, `UnlockHint` (its verifier and
-    opener, in an open approval hint's order), `UnlockPlain`,
-    `Identity::UnlockOpen`/`UnlockResolved`, the book, the outbox and the
-    relay ledger, `HostUnlock` (each custodian hinted once, its resolved
-    hint once) and `close_unlocks` (a run's end resolves each of its
-    unlocks); session-v1 R9.9. **Atem's reading, for Astation's
+  - Built in the shared core (row 4) as one of `atem_client::push`'s three
+    episode hints (`push/episode.rs`; the others are `key_needed` and
+    `cred_requested`): `UnlockHint` (its signer, verifier and opener, in an
+    open approval hint's order), `UnlockPlain`, the book, the outbox and the
+    relay ledger, and `HostUnlock` (each custodian hinted once, its resolved
+    hint once); session-v1 R9.9. **Atem's reading, for Astation's
     agreement:** a hint signed later for a custodian promoted while the
     unlock is open carries its own `created_at` and the unlock's
     `expires_at`, so a verifier takes any window after `created_at` of at
@@ -1662,13 +1669,14 @@ once; the first valid grant wins.
     hinted at the next pass, a demoted one no more; the resolved hint at
     the request's expiry or the run's end, both of a retry's). Session-v1
     R9.9 and R9.15, "The host".
-- **`atem cred unlock`.**
+- **An unlock's paths** (`atem cred unlock`'s, a session's, or one a manager's
+  app began with `unlock_begin`).
   - It asks every custodian through the hints.
   - When the paired Astation is a custodian at the committed head and
     its link is authenticated, it also sends today's `unlockRequest` on
     that link. The request gains `unlock_id`, so that Astation shows one
     prompt for both paths, and the resolved hint closes that prompt as
-    well.
+    well; and the unlock's `ask`, as `unlock_pending` carries it.
   - On the link, `unlockDenied` gains the same `code`, and the same rule
     applies: only `owner_denied` ends the unlock.
   - The first grant that verifies wins; later ones are ignored.
@@ -1704,8 +1712,8 @@ once; the first valid grant wins.
 
   Built for both paths at once (plan row 11, `src/memory/custody_unlock.rs`,
   `src/runtime/custody/{unlock,carrier}.rs`, `custody/unlock_pass.rs`):
-  one run per command, shared by the link and the
-  r9 carrier (`Unlocks`, the core's `UnlockRun` with each request's exact
+  one run for the whole host and one for each session, each shared by the
+  link and the r9 carrier (`Unlocks`, the core's `UnlockRun` with each request's exact
   bytes, the memo, the hints' orders). The command starts the run and its
   hints at once; it asks for the paired Astation's link without waiting
   for it and, when that Astation is a custodian, sends the requests still
@@ -1966,10 +1974,11 @@ Built in the cred agent (plan row 10, `src/memory/custody_grant.rs`;
 protocol v2, no bump; served in every build since the cutover, row 13;
 `already_unlocked` once unlocked: the first grant won; `before_custody` on
 a host paired before custody):
-- **`custody_unlock_begin{retry_kid?}`.** A request's single-use `E` and
+- **`custody_unlock_begin{session?, retry_kid?}`.** A request's single-use `E` and
   nonce for the newest sealed file's kid (`.next` first, then the current
   file, then a lone `.prev`; a current file that doesn't read fails closed),
-  with the kids every file carries; a new unlock drops the last one's `E`s.
+  with the kids every file carries. It is for the whole host, or for
+  `session` alone; a new unlock drops the `E`s of the last one for the same.
   With `retry_kid`, the unlock's one retry (O10) beside the first, for a
   kid a file carries that wasn't asked (`no_file`, `no_unlock` otherwise).
 - **`custody_unlock_finish{request, grant}`.** The host's own request is
@@ -1986,7 +1995,14 @@ a host paired before custody):
   plaintext that isn't 32 bytes, or a key that doesn't open the file is
   `open_failed`, and any refusal leaves the unlock in flight. Then every
   `E` of the unlock goes and the files move as the table under "Files
-  across a crash" says.
+  across a crash" says. A grant for one session opens the keys for that
+  session: the agent refuses a credential op of any other caller
+  `cred_locked`. A later grant only widens that (another session, or everyone,
+  which drops every `E`), and moves no file.
+- **`session_ended{session}`** drops one session; the keys go with the last
+  one served. **`cred_forget`** drops every credential key the agent opened
+  (this host left a project); a read opens them again from the grants it
+  brings.
 - **The refusals** are coded: the grant's own by the core's codes
   (`malformed` … `open_failed`, which a carrier answers `refused`;
   `open_failed` is the HPKE open with `E`, a plaintext that isn't 32 bytes,
@@ -2349,7 +2365,7 @@ owner's decisions of 2026-12-12):
       links the two; a custodian runs check 5 before any prompt and holds
       one kid per host, so on any one device only one of the two requests
       reaches a prompt; the host signs a resolved hint for both
-      `unlock_id`s when either ends (row 4: `push::close_unlocks`).
+      `unlock_id`s when either ends (`HostUnlock::close`).
 
   The file states, and what an unlock does:
 
@@ -4645,8 +4661,8 @@ never leave your devices.
 
 **The host's read path as built** (`src/creds/`; Atem's readings where the
 text above leaves a case open, for Astation's confirmation):
-- **The Station's calls.** The read asks `GET device` (the directory and
-  this device's grants), then one `POST read` for the manifests its order
+- **The Station's calls.** The read asks `GET device` (the directory,
+  this device's grants and its newest lock statement), then one `POST read` for the manifests its order
   may need (each scope in the directory up to the first this read isn't
   granted: no fetch logged), then the list of names' row and the one row it
   returns, in the wire of "The Station's credentials read API"
@@ -4746,7 +4762,7 @@ text above leaves a case open, for Astation's confirmation):
   they check a running one against this build per connection as every
   command that may start one does (a locked agent of another build is
   asked to stop, then counts as not running: exit 4; an unlocked one is
-  used with the warning when it says `"creds": 3`, else exit 1 with
+  used with the warning when it says `"creds": 4`, else exit 1 with
   `OLDER_BUILD`).
 
 ### The Station's credentials read API (agreed with Astation, #236 7727695169)
@@ -4805,7 +4821,9 @@ grant at the directory's `index_kid` and each scope grant at the kid the
 directory pins for its scope (a grant at an older kid, or at a kid no
 directory pins yet, is never served). The Station keeps one grant per
 (device, type, scope, kid), the one of the highest `dir_counter`, so at
-most 1,025; the bound stays 2,048:
+most 1,025; the bound stays 2,048. `lock` is this host's newest lock
+statement ([credentials.md](credentials.md) "Unlock"), `null` when it has
+none:
 
 ```json
 {
@@ -4817,9 +4835,15 @@ most 1,025; the bound stays 2,048:
       "encapped_key": "<base64: 32 bytes>",
       "ciphertext": "<base64: ciphertext and tag>"
     }
-  ]
+  ],
+  "lock": {"statement": "<base64: statement bytes>", "signature": "<base64: r‖s>"}
 }
 ```
+
+A read gives a statement newer than the one the host applied to `atem
+runtime` before it goes on: the runtime judges it, keeps it, and locks the
+host when `locked` is set (exit 4). The runtime asks `GET device` itself
+each time its Station link comes up.
 
 Before the account's first directory: 200 with `"directory": null` and
 `"grants": []`; the host takes it as an empty list of names
@@ -4984,7 +5008,7 @@ another origin.
 atem, read-only (needs a pairing: `auth::require_pairing`).
 Built: `atem cred get`, `atem cred run`, `atem cred list` and `atem cred
 default`, with the exit codes below (their Station calls over HTTP), `atem
-cred unlock` and `atem cred lock`, and `atem status` shows the key state. **Not implemented:** `atem cred add`.
+cred unlock` and `atem cred lock`, and `atem status` shows the lock state, since when and why. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--repo <remote>] [--project <address>] [--global]
@@ -4996,8 +5020,8 @@ atem cred list [<name or service>] [--repo <remote>] [--project <address>] [--gl
 atem cred default <service>[:<name>] [--clear]
                       # what a service alone means, here; the service alone shows it
 atem status           # verified? safety code, locked? (the only status command)
-atem cred unlock      # ask Astation to unlock now (get also triggers it, from a terminal only)
-atem cred lock        # wipe keys from agent memory now and stop the agent
+atem cred unlock      # ask the custodians to unlock now (get asks too, when it finds the host locked)
+atem cred lock        # wipe keys from agent memory now and stop the agent; kept over a restart
 atem cred add <name> [--global]
                       # optional: opens the add dialog on the Mac; value typed there
 ```
@@ -5013,13 +5037,13 @@ list" says `atem cred: No such credential: <name>`. A usage error atem
 finds itself (a `--repo` that is no remote, a flag inside a session) exits
 1, its stderr starting with `atem cred:`.
 
-Atem's reading, agreed with Astation (#236 review M10; #236 7671136081): `atem cred
-get` with the cred agent locked (or not running) asks for an unlock only
-when it runs from a terminal outside any agent session (stdin and stdout a
+With the keys locked (or no cred agent running), `atem cred get` asks for an
+unlock and waits for it ([credentials.md](credentials.md), "Unlock"): in an
+agent session for that session alone, and after the owner's denial no other
+in that session; from a terminal outside any session (stdin and stdout a
 terminal, and no agent in its verified process ancestry, the check `atem
-task` uses). Anywhere else, an agent session or a script, it exits 4 at
-once, asking nothing, so no agent and no pipe raises an unlock prompt.
-There is no command that lowers a floor ("Floors").
+task` uses) for the whole host. A script outside both exits 4 at once, asking
+nothing. There is no command that lowers a floor ("Floors").
 
 `atem cred get` exit codes, and the `credentials` launch mode's refusal for
 the same case ("The `credentials` launch mode"):
@@ -5030,7 +5054,7 @@ the same case ("The `credentials` launch mode"):
 | 1 | Anything else, no value printed, and never a fallback: the Station unreachable or refusing; a granted scope's manifest, or a listed name's row, that doesn't come; a running cred agent that doesn't answer or is from an older build; a signer absent from this host's committed device list; a service with several credentials and no default; a connection asked for a value it doesn't have; a runtime that can't be asked, or a place that can't be told yet (Atem's reading: #236 lists 0 and 2–6, which leave these out) | `cred_unavailable` |
 | 2 | Not in the list of names | `no_key`: no scope holds a key |
 | 3 | In the list, but in none of the caller's scopes; `--project` names one this host isn't in; a scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
-| 4 | The cred agent is locked or not running, and the unlock was denied, timed out, or not asked (outside a terminal) | `cred_locked` (refused at once, no unlock asked: question 5). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |
+| 4 | The cred agent is locked, open for other sessions only, or not running, and the unlock was denied, timed out, or not asked (a script) | `cred_locked` (refused at once, no unlock asked: question 5). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |
 | 5 | Not paired, the device isn't verified, no device list is pinned (`atem pair` pins one), or the pinned list is held, frozen or faulted (named in the detail) | `cred_unavailable` |
 | 6 | Integrity failure, no value printed: a malformed statement, a bad signature, a signer removed, demoted, a service or not P-256, a directory below the floor or other bytes at it, a manifest that isn't its pin (counter, hash, kid), a row that isn't its manifest entry, a `ct_hash` that isn't the text's, a value that doesn't open | `cred_integrity` |
 
@@ -5201,7 +5225,7 @@ constant time.
   or if that message is lost, the worker's next refresh drops it (within
   about a minute): a refresh no runtime can be asked for, or that the
   runtime leaves unanswered for 30 s, has the worker ask the cred agent
-  itself, and a locked or stopped one (`atem cred lock` stops it) drops the
+  itself, and one locked, open for other sessions only, or stopped (`atem cred lock` stops it) drops the
   credential at once (`cred_locked`); only an unlocked agent (a runtime or
   Station failure alone) keeps it within the 10 minutes (#295 review I1,
   the coordinator's ruling).
@@ -5284,8 +5308,9 @@ for Astation's confirmation):
   opened again by the cred agent, not fetched. A new runtime keeps no rows:
   its first refresh of an adopted session reads them again (one fetch-log
   entry per row).
-- **`atem cred lock`** locks the keys, then sends a running runtime
-  `cred_lock` (never starting one; it waits up to 5 s for `Credentials
+- **`atem cred lock`** writes the lock by command to `cred/host_lock.json`,
+  locks the keys and writes it again (a grant that the agent accepted in
+  between removed it), then sends a running runtime `cred_lock` (never starting one; it waits up to 5 s for `Credentials
   dropped`), which sends every `credentials` session's worker an unasked
   `credential_refused` `cred_locked`: the credential goes at once, and an
   answer to a refresh asked before it is ignored, so a resolve that finished
@@ -5584,9 +5609,9 @@ an unlock (bounded, `check: "unlocking"`) or refuse at once with
 `cred_locked`?
 - Answer: refuse at once with `cred_locked`; the detail names `atem cred
   unlock`. An unlock prompt should be the owner's own act ("An unexpected
-  prompt is the alarm", "Unlock policy"), and today's unlock runs as an
-  Astation operation on the link to the home Astation, one at a time and up
-  to 300 s, which a launch would hold. The launching app shows the refusal
+  prompt is the alarm", "Unlock policy"), and an unlock waits up to 300 s
+  for a custodian (one is open at a time for the whole host, and one for
+  each session), which a launch would hold. The launching app shows the refusal
   and launches again after the unlock. Astation shows `cred_locked` naming
   `atem cred unlock` on that host, doesn't retry on its own, and the user
   launches again (agreed, #236 7671136081).
@@ -5604,8 +5629,8 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   unknown op as malformed, which the client already turns into "run `atem
   cred lock`, then `atem cred unlock`" (`cred_agent::OLDER_BUILD`), on the
   hosts that read credentials only. The agent says it has the ops in its
-  `status` reply (`"creds"`, beside `"frames"`), at `3` since `cred_token`
-  and `cred_key`.
+  `status` reply (`"creds"`, beside `"frames"`), at `4` since its keys can be
+  open for some sessions only.
 - No change to `device_keys.sealed`: credential keys stay in their grants,
   sealed to the device key. Each op names the grant it uses (the caller
   passes the grant this read verified), and the agent opens it with the
@@ -6463,8 +6488,8 @@ vectors are `protocol/fixtures/keys/keys-v1.json`).
 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614):
 - `unlockGrant` carries `atem-unlock-grant-v2` and is accepted from any
   custodian, not only the home Astation.
-- `unlockRequest` gains `unlock_id` (required since the cutover), and
-  `unlockDenied` gains `code` and `held`. Astation answers v2 only: v1 is
+- `unlockRequest` gains `unlock_id` (required since the cutover) and `ask`
+  (required since v0.20), and `unlockDenied` gains `code` and `held`. Astation answers v2 only: v1 is
   retired outright at the switch-over, with no coexistence (owner decision
   2026-12-16).
 - Built (plan row 10; in every build since the cutover, row 13): the
@@ -6483,7 +6508,7 @@ as any custodian's.
 
 | Type | Direction | Data |
 |---|---|---|
-| `unlockRequest` | atem → Astation | `request` (the `atem-unlock-request-v1` statement bytes), `signature` (Ed25519 by the unlock-auth key, 64 bytes), `unlock_id` (required) |
+| `unlockRequest` | atem → Astation | `request` (the `atem-unlock-request-v1` statement bytes), `signature` (Ed25519 by the unlock-auth key, 64 bytes), `unlock_id` (required), `ask` (required; as `unlock_pending`'s) |
 | `unlockGrant` | Astation → atem | `grant: SignedWire` (`atem-unlock-grant-v2`), `encapped_key`, `ciphertext` (the storage key sealed to the request's `e_pub`) |
 | `unlockDenied` | Astation → atem | `reason`, optional `revoked` (true when the user chose Deny and revoke), `code`, `held`, `unlock_id` |
 | `storageKeyRotate`, `storageKeyAck`, `storageKeyRejected`, `storageKeyConfirm`, `storageKeyAbandon` | — | **Retired at the cutover** (plan row 13): unknown messages, dropped unanswered |
