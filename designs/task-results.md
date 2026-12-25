@@ -1,33 +1,21 @@
 # Task bundle: results at the turn's end, task turns in the history
 
-Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken 2026-12-14). Built: tasks 1 to 4 and 6 (task 1 #252, task 6 #258, §3, task turns in the history, as built in §3.7; tasks 2–4 with this change). Read on main `4915bee3`; every `file:line` cites that tree.
+Status: built. Agreed with Astation, #120 7689758065 (2026-12-14).
 
 **Owner decisions, 2026-12-13 (#120 7676079373):**
 - A task completes at its turn's end, with the turn's final answer as its
   result, with no opt-in. The agent needs no `atem message reply`; when it
   made one, that reply is the answer. Every task with an agent turn follows
   the rule, whoever sent it, and nobody completes a task from the sender's
-  side (owner decision 2026-12-24, designs/messages-and-tasks.md §8).
+  side (owner decision 2026-12-24, [messages-and-tasks.md](messages-and-tasks.md) §8).
 - Task turns are marked in the history (Astation's ask 2, #120 7670670254).
 
-## 0. The choices in brief
-
-| Item | Choice |
-|---|---|
-| Which tasks complete at the turn's end | Every task with an agent turn: `work_enqueue` tasks of every channel sender (natives, services, browser grants), local tasks and host senders' tasks. A result delivery is no task with an answer: its turn's end settles it |
-| The answer | The turn's last assistant text in the retained chat history, redacted, control characters dropped, cut to 16 KiB at a character boundary, stored as the task's one reply (a `results` row) |
-| `work.result` | The snapshot that names the task's own reply, `ContextSnapshot::naming_reply` (§11.5's form, already in the core). No new field anywhere |
-| The answer's reader | `reply_query`, unchanged |
-| Interrupted turn | `failed`, `turn interrupted`. At the deadline: `expired`, `interrupted at deadline` |
-| `awaiting_result` | Reached by a task only while an explicit reply's context is still publishing after the turn ended |
-| Features | `host.turn_results` (host work), `chat.task_turns` (session) |
-| History marks | `task: {task_id, prompt}` on the chat-v1 user message of a task's prompt; chat-v1 readers ignore unknown fields, so no lenient reader is needed first |
-
-The one tension: `work.result`'s new form is no new field, but a reader
-released before this change refuses it and drops the channel. With no opt-in
-(owner, 2026-12-13), the SDK pin ships before a host of this build (§1.10).
-
 ## 1. Results at the turn's end
+
+The rule, what each turn ending makes of the task and what its receipt
+carries are [messages-and-tasks.md](messages-and-tasks.md) §5, §7 and §8 and
+[protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4 ("Results at
+the turn's end", "Reply"). Here is how the host finds the answer and keeps it.
 
 ### 1.1 Which tasks
 
@@ -47,48 +35,17 @@ its agent is never asked to reply; one sent on this host keeps its closing
 line (`Answer with: atem message reply <id> <text>`). Whoever sent the task,
 a reply the agent makes is its answer.
 
-### 1.2 The wire
-
-`work.result` is a context snapshot exactly when `completed`
-(`host_work.rs:1237-1252`). A channel reader takes only `memory` or `vault`
-snapshots (`ContextSnapshot::valid`, `host_work.rs:118-120`). No honest
-memory or vault snapshot carries a turn's answer, so a task completed at its
-turn's end needs another form. The core already has one: the snapshot that
-names a task's own reply (`naming_reply`, `host_work.rs:122-144`; §11.5;
-`names_reply_of`, `host_work.rs:145-166`).
-
-```json
-{"kind":"work","work":{"task_id":"T","receipt_id":"R","state":"completed",
- "detail":"turn done; its final answer is the reply",
- "result":{"kind":"result","id":"result:<result_id(T)>","version":1,"digest":"<sha256 of text>",
-           "text":"{\"digest\":\"<the reply's digest>\",\"result_id\":\"<result_id(T)>\",\"task_id\":\"T\"}"}}}
-```
-
-- With a reply, `text` is `jcs({digest, result_id, task_id})`. Without one
-  (a silent turn, an unreadable history), `jcs({result_id, task_id})`: §11.5
-  already defines this as "completed without one".
-- **The reader change.** `WorkStatus::valid` takes, on a `completed` status,
-  `result.valid() || result.names_reply_of(&task_id)`. Nothing else in the
-  status changes, and the independent checker has `names_reply` (`check-r9-vectors.py:2714`).
-- **Requests.** No request completes a task.
-- **Feature `host.turn_results`.** Listed with the other host-work features
-  (hosting on and healthy, host-work-v1 §1). It names no op. It tells a
-  client that this host completes tasks at their turn's end:
-  a client offers no "Complete".
-- Core constants: `host_work::TURN_RESULTS_FEATURE = "host.turn_results"`.
-
 ### 1.3 Where the answer comes from
 
 The receipt is the anchor. A completed prompt receipt journals the turn's
-`turn_id` and `user_message_id` (session-v1 r8 §D; `host_bridge.rs:4716-4741`
-reads `user_message_of` at the turn's end; `session_protocol/host.rs:5069-5098`).
+`turn_id` and `user_message_id` (session-v1 r8 §D).
 The turn's messages are in the session's retained chat history, read by
-`chat::history::turn_replies` (`history.rs:288-309`), which already gives the
-turn's assistant messages in timeline order (cards left out) and the turn's
-coverage (`turn_coverage`, `history.rs:263-283`).
+`chat::history::turn_replies`, which gives the
+turn's assistant messages in timeline order (cards left out), with the turn's
+coverage (`turn_coverage`).
 
-A new pure function, `chat::history::turn_answer(chat, turn_id,
-user_message_id) -> Answer`:
+`chat::history::turn_answer(chat, turn_id,
+user_message_id) -> Answer` (pure):
 
 1. Walk the turn's assistant messages newest first, approval cards left out
    (`is_card`, `history.rs:247`). The first with text parts is the
@@ -111,122 +68,38 @@ user_message_id) -> Answer`:
 | Nothing of the turn retained (`unavailable`) | unreadable |
 | A history reload in flight for the session | the capture waits (below) |
 
-The capture wait, a `submitted` task whose turn ended while its answer is
-read, reports the detail `turn ended; reading its answer` (§1.4). A client
-may match it to hide Stop.
-
 - **A reload in flight.** When the worker's backlog dropped items, the
-  broker reloads its history (`history_requested`, `broker.rs:202`,
-  `broker.rs:1025-1096`). The capture waits while that session's reload is in
-  flight: the task stays `submitted` (its receipt already completed) and is
+  broker reloads its history (`history_requested`, `broker.rs`). The capture
+  waits while that session's reload is in
+  flight: the task stays Working (its receipt already completed) and is
   decided at the first pass after the reload is answered or fails (a failed
-  reload leaves a hole, then rule 2 or 3 decides). The task's detail is
-  `turn ended; reading its answer` until then (§1.4).
-- **An adopted worker's chat** (as built): the capture also waits while a
+  reload leaves a hole, then rule 2 or 3 decides).
+- **An adopted worker's chat**: the capture also waits while a
   live worker that offers chat hasn't sent its `chat_snapshot` (after a
   restart, its chat is the broker's empty one until then; the arrival
-  `reconcile_host_work` reads), so the crash row of §1.4 reads the history
+  `reconcile_host_work` reads), so a crash between the receipt and the
+  capture reads the history
   restored from that snapshot. A worker offering no chat, one gone and one
   whose agent ended send none, and are never waited on: a worker adopted
   after its agent exited sends no snapshot, so a capture a crash cut off
-  there reads `turn done; its answer could not be read`.
-- **The wait is bounded by the task's deadline** (as built; Atem's reading,
-  for Astation's agreement): once the deadline passes (on `D`), the task is
-  decided. A history still settling then isn't read (while a reload is in
+  there leaves its task Paused, `answer not read`.
+- **The wait is bounded by the task's expiry** (Atem's reading,
+  for Astation's agreement): past it (on `D`), a history still settling isn't
+  read (while a reload is in
   flight it may lack the turn's last text, so an older one would pass for
-  the answer): the task completes `turn done; its answer could not be read`,
-  with no reply. So a worker that never answers holds neither the task nor
-  its session's queue past its deadline.
+  the answer): the task is Paused, `answer not read`. So a worker that never
+  answers holds neither the task nor its session past the task's expiry.
 - **Chat not available.** A task is dispatched only to a session with chat
   that is `ready` (`delegated/dispatch.rs`), and a prompt receipt without
   chat is rejected. A chat withdrawn or an agent that exited mid-turn leaves
-  the turn `unavailable` or the receipt `outcome_unknown`; the rows below
-  cover both.
+  the turn `unavailable` or the receipt `outcome_unknown`: Paused, `answer not
+  read` or `needs a decision`.
 - **Late content.** chat-v1 says a late `message` for an ended turn is
   possible. The adapters read the log before a tick's turn end, so the final
   text precedes `complete`. A message that still comes later is in the
   history, not in the reply.
 
-### 1.4 Each turn ending
-
-| What happens | The task |
-|---|---|
-| Receipt `completed`, outcome `done` | `completed`, its reply as §1.8 says |
-| Receipt `completed`, outcome `interrupted` (session-v1 `interrupt`, Esc, a deny at the agent's prompt, `work_interrupt`) | `failed`, `turn interrupted`. No automatic reply; an explicit one stays readable |
-| The same, the deadline's interrupt (design I.4.4) | `expired`, `interrupted at deadline` |
-| Receipt `rejected` | `failed`, the receipt's detail |
-| Receipt `outcome_unknown` | `outcome_unknown`. A submitted explicit reply makes it `completed` with that reply; else it waits for its resolution (I.4.6) |
-| A `submitted` task's receipt gone | `outcome_unknown`, `outcome could not be established`, then the row above |
-| A broker restart mid-turn | Reconciled from the adopted worker's chat (`host_bridge.rs:3060-3093`): a turn that ended completes its receipt with its outcome and turn ids, then the rows above; a turn still running goes on; else `outcome_unknown` |
-| A crash after the receipt completed, before the capture | The next pass captures from the history as it is then (restored from the worker's snapshot); unreadable gives `completed` without a reply |
-| An attempt withdrawn | A withdrawal happens only before the turn starts |
-| `work_resolve` | `done` keeps the resolver's `memory`/`vault` snapshot |
-| A result delivery's receipt `completed` | `completed`, `explicit result delivered to the originating agent`, its result the reply it carried: nothing captured, nothing sent back |
-
-**Details** (display text, exact; the texts marked matchable are contract
-texts: clients may match them, and the vectors pin them, §1.12):
-
-| State | `detail` | When |
-|---|---|---|
-| `completed` | `turn done; the agent's reply is the result` | an explicit reply submitted |
-| `completed` | `turn done; its final answer is the reply` | the automatic answer |
-| `completed` | `turn done; its final answer is the reply, cut to 16 KiB` | the same, cut. Matchable: Astation points to the full answer in Chat |
-| `completed` | `turn done; its final answer is the reply (the agent's reply was refused: <reason>)` | an explicit reply refused for good, replaced (§1.8) |
-| `completed` | `turn done without an answer` | no assistant text. Matchable: `reply: null` |
-| `completed` | `turn done; its answer could not be read` | `Unreadable`. Matchable: `reply: null`, and other words than the row above |
-| `submitted` | `turn ended; reading its answer` | the capture wait (§1.3): the receipt completed, the answer is not yet read or stored. Matchable: Stop is then answered `not running` (`work_interrupt`: no turn runs), so a client may hide it. The next detail is one of the `completed`, `failed` or `expired` rows |
-| `failed` | `turn interrupted` | an interrupted turn. Matchable, and exact for every interrupt: Esc, a denial at the agent's prompt, another viewer's interrupt, session-v1 `interrupt` and `work_interrupt` alike |
-| `expired` | `interrupted at deadline` | the deadline's interrupt |
-| `awaiting_result` | `reply received; publishing its context` | the publishing window (§1.5) |
-
-- **An interrupted turn with an explicit reply** still fails: Astation's
-  Stop shows as Stopped (#120 7670670254). The reply stays readable with
-  `reply_query`. Agreed with Astation, #120 7689758065 (the phone shows
-  `failed` with `turn interrupted` as Stopped, keeping Read result).
-- **Matched texts.** Astation matches `turn interrupted`, `turn done without
-  an answer`, `turn done; its answer could not be read` and `cut to 16 KiB`
-  exactly (#120 7689758065); the two plain `turn done; …` texts it only
-  shows. Atem's reply on #120 made the four, and `turn ended; reading its
-  answer`, contract texts: a change needs a new feature name, not a quiet
-  edit.
-- **`outcome_unknown` with an explicit reply.** A reply proves the prompt
-  ran, not that the turn ended. It completes the task all the same: the
-  owner's rule says an explicit reply takes precedence, and a submitted
-  reply is final. A task past its deadline unresolved is moved by
-  no reply, as today (`collab_bridge.rs:67-82`).
-- **A turn that ends `done` after the task's deadline** (Atem's reading, for
-  Astation's agreement) completes the task as any turn done does: the work
-  finished and its answer is valid. A turn that ends `done` before the
-  deadline's Esc reaches it (or with the Esc never delivered) is `done`,
-  not `interrupted at deadline`.
-
-### 1.5 States
-
-- **`awaiting_result`** is reachable for a task in one case: its turn
-  ended while its explicit reply's context was still publishing (§1.8). It
-  holds no session's queue (`host_work_bridge.rs:3379`), and
-  expires at the deadline (`expired awaiting a result`). Publication
-  retries with backoff while the relay is unreachable
-  (`collab_bridge.rs:555-565`).
-- `work_cancel` and `work_interrupt` don't change. A completed task no longer
-  counts toward the 256 unfinished tasks.
-
-### 1.6 `reply_query`
-
-No new state word, no new field (`ResultReply`, `host_work.rs:1337-1368`).
-
-| Task | `reply` |
-|---|---|
-| In its turn, no explicit reply | `null` |
-| In its turn, an explicit reply | as today (`publishing`, `submitted`, `refused`) |
-| Completed with the automatic answer | `submitted` at once: `context: []`, `submitted_at` the capture's time, `digest` over the text (`Reply::digest`, `collab_results.rs:218-236`), `result_id` the task's |
-| Completed without a reply | `null` (the naming snapshot has no `digest`) |
-| After retention | `dropped: true`, `text: ""` (§1.8) |
-
-A client can check that the reply is the result: the naming snapshot's
-`digest` equals the reply's.
-
-### 1.7 The redactor and the 16 KiB cut
+### 1.4 The redactor and the 16 KiB cut
 
 - chat-v1 redacts at ingestion: assistant parts (`redact_part`,
   `session.rs:474-489`) and user messages (`session.rs:491-499`), with
@@ -236,142 +109,45 @@ A client can check that the reply is the result: the naming snapshot's
   reader refuses them (`host_work.rs:1353-1368`).
 - Then the text is cut to `MAX_REPLY_TEXT_BYTES` (16 KiB,
   `host_work.rs:68`) at a character boundary (`truncate_at`'s rule,
-  `session.rs:463-472`), with no marker in the text; the detail says it was
-  cut. A text blank after this is no answer.
+  `session.rs:463-472`), with no marker. A text blank after this is no answer.
 - The live framing tag is no concern: the turn is over and the next prompt
   draws a new tag (host-work-v1 §4, "Rendering").
 
 ### 1.8 Storage, retention and explicit replies
 
 - **The automatic answer is a `results` row**, the shape `atem message reply`
-  writes (`collab_results.rs:165-184`): `Reply{binding{task_id, session_id,
+  writes (`collab_results.rs`): `Reply{binding{task_id, session_id,
   process_gen, turn_id}, text, references: [], context: []}`, `submitted` at
-  once (`ResultRow::new`, `collab_results.rs:266-291`). An internal flag
-  `turn: true` (serde default `false`) marks it for details and tests; it is
-  never sent.
-- **One transaction.** A new `Store::complete_task(record, reply)` writes the
-  row and the task's `completed` in one `BEGIN IMMEDIATE`. A crash before it
-  leaves the task `submitted` and the next pass decides again.
+  once (`ResultRow::new`). An internal flag
+  `turn: true` marks it; it is never sent.
+- **One transaction.** `Store::complete_task(record, reply)` writes the
+  row and the task's Completed in one `BEGIN IMMEDIATE`. A crash before it
+  leaves the task Working and the next pass decides again.
 - **Retention.** A task's reply is kept 30 days after the task settles, in
-  the 64 MiB budget: `write_work` sets `retain_until_ms` when the task
-  settles with a row present (`host_work.rs:3144-3162`), and `drop_payloads`
-  keeps it (`host_work.rs:2957-2981`). Written together, the row gets its 30
-  days.
-- Host senders' triggers fire only for `host:` principals' tasks
-  (host-work-v1 §11.5), so a row for a channel sender's task sends nothing,
-  and a host sender's task's automatic answer is owed back as its one
-  result, as its agent's reply is.
+  the 64 MiB budget, past the day its other payloads go.
+- **An answer owed to another host** goes back in the task's Completed
+  receipt (host-work-v1 §11.5).
 - **A local task's automatic answer** is delivered as its agent's reply is:
   once, as data, into the sending session while its return grant is live;
   else it is kept, and `atem message status` shows it. Completing the task doesn't end its return grant.
 
 **Explicit replies.** The agent may still run `atem message reply` during
-the turn (`collab_reply`, `collab_bridge.rs:277`).
+the turn (`collab_reply`, `collab_bridge.rs`).
 
 | Explicit reply at the turn's end | Task |
 |---|---|
-| `submitted` | `completed`, the result naming it |
-| `publishing` | `awaiting_result`, `reply received; publishing its context`. Once published: `completed`, naming it. Refused for good: the automatic answer replaces it (a refused row is replaceable, `collab_results.rs:464-494`), read from the history then, and the task completes |
-| `refused` | The automatic answer replaces it; `completed` |
-| None | The automatic answer, or none; `completed` |
+| `submitted` | Completed with it |
+| `publishing` | Working, its agent free. Once published, Completed with it. Refused for good: the automatic answer replaces it (a refused row is replaceable), read from the history then |
+| `refused` | The automatic answer replaces it; Completed |
+| None | The automatic answer, or none; Completed |
 
-- `apply_reply` (`collab_bridge.rs:67-82`) is the one hook every reply
-  transition already calls (submit, publish, refuse, reconcile:
-  `collab_bridge.rs:403`, `545-547`, `576-578`;
-  `host_work_bridge.rs:3741`, `3759`). It completes a task from
-  `outcome_unknown` and from the publishing window. The refusal path also
+- `apply_reply` (`collab_bridge.rs`) is the one hook every reply
+  transition calls (submit, publish, refuse, reconcile). The refusal path also
   reads the history, so it runs in the bridge, not in `apply_reply`. When
-  that history is still settling (§1.3), the refusal moves the task from
-  `awaiting_result` back to `submitted` (`turn ended; reading its answer`)
-  for the next pass to capture: its `work_waits` row goes, and it holds its
-  session's queue again until it is decided (as built).
+  that history is still settling (§1.3), the next pass reads it, and the task
+  holds its session again until it is decided.
 - After the task completed, `atem message reply` for it is refused: a
-  completed task takes no reply (`takes_reply`, `collab_bridge.rs:89-97`).
-
-### 1.9 What the documents change
-
-| Document | Change |
-|---|---|
-| host-work-v1 §1 | `host.turn_results` in the features table |
-| host-work-v1 §4 "Status" (`:1031-1058`) | `awaiting_result`: a task only in the publishing window; `completed`: a task at its turn's end, with the naming snapshot; `failed`: an interrupted task's turn; `expired`: `interrupted at deadline`; `result` is a memory or vault snapshot, or the naming snapshot of the task's own reply |
-| host-work-v1 §4 "Dispatch" (`:1077-1085`) | Every task follows §1.4 |
-| host-work-v1 §4 "Reply" (`:1104-1167`) | A task's reply in its turn becomes its result at the turn's end; else the turn's final answer is stored as its reply |
-| host-work-v1 §4 "Observable behaviour" (`:1169-1272`) | The bullets on `turn interrupted`, an unknown outcome's reply and the turn-end details |
-| host-work-v1 §11.2 (`work_interrupt`) | The turn's end makes a task `failed`, `turn interrupted` |
-| host-work-v1 §11.6 "The deadline interrupt" (`:7292-7307`) and "Details" (`:7392-7410`) | The row `awaiting_result`, `interrupted at deadline` becomes `expired`. `delegated/details.rs:37-39` and its table test (`details.rs:82-120`) follow |
-| agent-hosting §7, AGENTS.md ("Host work extension", "Shared Task Queue") | Every task completes at its turn's end |
-
-### 1.10 Compatibility
-
-| Combination | Effect |
-|---|---|
-| A host of this build, an SDK before the reader change | The first `completed` status of such a task is refused by `WorkStatus::valid`, the result is malformed (`connect.rs:1324-1333`) and the channel drops. So the SDK pin ships first, as for `LaunchStatus.detail` (host-work-v1 `:204-226`, the project's rule of no backward compatibility) |
-| A new SDK, an older host | Tasks still wait in `awaiting_result`; no `host.turn_results` says so |
-| Tasks in flight at the upgrade | A `submitted` task's turn end follows the new rule. An `awaiting_result` task (its turn ended before the upgrade) follows it from its next reply transition, as built: its agent's reply, once submitted or published, completes it, its result naming the reply; a reply refused for good is replaced by the turn's answer read from the history then (`completed`), or the task fails `turn interrupted` when its turn had ended so. Until then it expires at its deadline. With `host.turn_results` listed, Astation offers no Complete, so a reply is how such a task completes |
-| A downgrade | Records are additive (`WorkRecord`, `Reply`, `ChatMessage` deny no unknown field), but an older host serves a stored naming result to its readers. Move `runtime/host-work.sqlite` aside, as for every downgrade |
-
-### 1.11 What Astation changes
-
-Release gate (Atem's commitment on #120, for #120 7689758065): Astation's
-SDK under its apps, and its Station, refuse the new completed `result`
-(`ContextSnapshot::valid` in pin `atem-client-sdk-600b421abbbb`) and drop the
-channel; a phone repeats that on every reconnect, since each attachment
-re-queries every tracked task. So task 4 (§4) stays off Astation's test
-hosts Truck and Genie and out of any CLI release until Astation says its
-Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
-
-- Take the SDK pin with the reader change before the host release: Apple,
-  Android and the Station (`relay-server/Cargo.toml`) move to task 1's pin,
-  fixture copies refreshed; Astation says here when the Mac and phone builds
-  carry it. Its own decoders take the result unchanged (`RemoteWorkResult`
-  reads `kind` as a string; Android reads state and detail; Flutter never
-  sees `result`).
-- It won't check the digest; Read result stays `reply_query`.
-- The "answered in Chat" note for `awaiting_result` stays only for hosts
-  without `host.turn_results`; a `dropped` reply reads as no longer kept.
-- With `host.turn_results`: show `completed` as done, read the answer with
-  `reply_query` (`null`: no answer), and offer no Complete.
-- `failed`, `turn interrupted` is Stopped, muted. Hide Stop for a `submitted`
-  task with `turn ended; reading its answer` (optional; else it gets `not
-  running`, which Astation already shows).
-
-### 1.12 Tests
-
-- **Core** (`host_work.rs` tests; `requests-v1.json` `results` and `answers`;
-  `check-r9-vectors.py` `work_status_ok`; the Swift, Kotlin and JS suites run
-  them): a completed status with the naming snapshot, with and without
-  `digest`, valid; one naming another task, another version or a copy of the
-  reply refused.
-- **`turn_answer`** (`chat/history_tests.rs`): the table in §1.3, several
-  text parts, a last message of tool parts only, cards left out, a
-  multibyte character at the 16 KiB cut, control characters, a blank text.
-- **Bridge, v1** (`host_work_bridge.rs` local tests, the in-process rig): a
-  turn done completes with the answer and `reply_query` returns it; a silent
-  turn; an interrupted turn fails; a task `submitted` after its turn ended
-  reads `turn ended; reading its answer` and `work_interrupt` answers `not
-  running`; an explicit reply wins; the publishing
-  window, then published and then refused; a local task completes the same
-  way, its answer delivered once or kept; a result delivery settles with
-  nothing captured; a crash between the receipt and the capture.
-- **Bridge, delegated** (`delegated/lifecycle_tests.rs`, `recovery_tests.rs`,
-  `intents_tests.rs`, `work_interrupt_tests.rs`, `alerts_tests.rs`): the
-  deadline interrupt expires; `work_interrupt` fails it; a restart mid-turn
-  reconciled to done completes from the restored history; `outcome_unknown`
-  plus a reply completes and ends the alert; the kept reply's 30 days.
-- **Binary** (`tests/delegated_binary.rs`, fake agent): a native's task runs
-  and completes with the agent's last text; `reply_query` reads it.
-- **Vectors** (the build adds them to `requests-v1.json`, with the independent
-  checker; the file comes with the build): the contract texts, case to
-  expected detail.
-
-  | Case | State, `detail` |
-  |---|---|
-  | Esc, a denial, another viewer's interrupt, `work_interrupt` | `failed`, `turn interrupted` |
-  | The deadline's interrupt | `expired`, `interrupted at deadline` |
-  | A turn with no assistant text | `completed`, `turn done without an answer`, `reply: null` |
-  | `Unreadable` | `completed`, `turn done; its answer could not be read`, `reply: null` |
-  | An answer over 16 KiB | `completed`, `turn done; its final answer is the reply, cut to 16 KiB` |
-  | The capture wait | `submitted`, `turn ended; reading its answer` |
+  completed task takes no reply (`takes_reply`, `collab_bridge.rs`).
 
 ## 3. Task turns in the history
 
@@ -387,8 +163,7 @@ user message gains one object:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id: a `work_enqueue` task's `task_id`, a delegated or
-  host sender's task id, a local task's.
+- `task_id`: the task's id.
 - `prompt`: the sender's own text as stored (`WorkRecord.task.prompt`),
   redacted with chat-v1's redactor
   (`session.rs:410-412`). Omitted when blank or no longer kept. Its context,
@@ -410,12 +185,10 @@ strings (`r9.rs:505-510`). The feature only tells Astation that marks exist.
 
 - **Live.** The broker's chat pairs a pasted prompt with its user message
   and sets the message's `request_id` (`session.rs:1348-1388`). For a task
-  that is its receipt id: fixed at enqueue (v1), the current attempt's id
-  (delegated). In `chat_outs` (`host_bridge.rs:4688`), a user
+  that is its current attempt's id. In `chat_outs` (`host_bridge.rs:4688`), a user
   `Out::Message` whose `request_id` is a task's gets the mark, in the
   retained message and in what is broadcast. The bridge keeps receipt id to
-  task id for the prompts it submitted (filled at the submit,
-  `host_work_bridge.rs:3518-3540`, and the delegated dispatch).
+  task id for the prompts it submitted (filled at the submit).
 - **Stored.** `WorkRecord` gains `user_message_id`, written once known,
   with `turn_id` (`collab_task_turn`, `collab_bridge.rs:239-266`).
 - **After the history is replaced.** An adopted worker's `chat_snapshot`
@@ -441,8 +214,8 @@ drawn after the text is fixed). The mark adds the task's id.
 |---|---|
 | The message is evicted | Gone with it; nothing else stores it |
 | A broker restart, a gap reload | Restored from `user_message_id` |
-| A task accepted before this build, or whose user message was never seen | None |
-| The task's payloads dropped (a day after it settled past its deadline) | `task_id` only |
+| A task whose user message was never seen | None |
+| The task's payloads dropped (a day after it settled past its expiry) | `task_id` only |
 | The agent process ends | Kept while its history is readable |
 
 ### 3.5 Bounds
@@ -500,43 +273,12 @@ Atem's readings, made while building it; none changes the wire above.
   too: the chat pairs the session's next user entry with it when it is
   that prompt's, and the bridge keeps the prompt's mark for that one
   message. The task's `user_message_id` is stored as the message is marked
-  (the work pass no longer reads a task of unknown outcome).
+  (the work pass no longer reads a Paused task whose turn is over).
 - **A re-mark the store can't read** leaves the marks as they are and is
   tried at the next pass; a payload drop re-marks only its tasks'
   sessions.
 - **Files**: `src/chat/session.rs` (`TaskMark`, `ChatMessage.task`,
   `mark_task`), `src/chat/wire.rs` (`MessageBody.task`),
   `src/runtime/task_turns_bridge.rs` (the bridge), `src/runtime/broker.rs`
-  (`task_marks_due`), the work pass and the delegated dispatch (the
+  (`task_marks_due`), the work pass and the dispatch (the
   receipt noted, `user_message_id` stored).
-
-## 4. Order of implementation (TDD)
-
-| # | Task | Files | Size |
-|---|---|---|---|
-| 1 | The reader takes the naming snapshot on a completed status; `TURN_RESULTS_FEATURE`, `revision::CHAT_TASK_TURNS`; vectors and the independent checker; publish the SDK pin | `crates/atem-client/src/session/host_work.rs`, `revision.rs`, `designs/protocol/fixtures/host-work/requests-v1.json`, `scripts/check-r9-vectors.py` | S |
-| 2 | `turn_answer` (pure) | `src/chat/history.rs`, `history_tests.rs` | S |
-| 3 | `WorkRecord.user_message_id`; `Reply.turn`; `Store::complete_task` | `src/runtime/host_work.rs`, `collab_results.rs` | S |
-| 4 | The turn-end rule: `reconcile_work`'s completed branch (with the sessions, and the reload wait), interrupted and deadline outcomes, `apply_reply` and the refusal path, details | `host_work_bridge.rs` (`:3671-3766`), `collab_bridge.rs`, `delegated/dispatch.rs` (`follow_receipt`), `delegated/details.rs` | L |
-| 6 | History marks: `ChatMessage.task`, `bytes`, `MessageBody.task`, `chat_outs`, re-marking after restore and reload, the feature | `src/chat/session.rs`, `src/chat/wire.rs`, `src/runtime/host_bridge.rs`, `broker.rs`, `session_protocol/revision.rs` | M |
-| 7 | Binary tests: a native's task completes with its answer; interrupt fails it; a restart mid-turn | `tests/delegated_binary.rs`, `tests/support/delegated.rs` | M |
-| 8 | Documents | host-work-v1, agent-hosting, agent-chat-api, session-v1 r8 §B, AGENTS.md | M |
-
-Task 1 lands first, as its own PR, so its SDK pin can precede a host with
-task 4. Task 6 is independent of 4.
-
-**Release gate (agreed, #120 7689758065).** Task 4 stays off Astation's test
-hosts Truck and Genie and out of any CLI release until Astation says its Mac
-and phone builds carry task 1's SDK pin (§1.10, §1.11). Tasks 1 to 3 and 6
-aren't gated. Task 1 starts now.
-
-## 5. Open questions and readings
-
-**Settled for the owner** (Atem's reading of a standing decision; the owner can revisit it): the result's form has no opt-in. The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in would keep old SDKs safe, but it would make the rule not the default on the wire.
-
-**Answered by Astation, #120 7689758065:** every reading marked above is
-agreed: the naming snapshot as the result, read with `reply_query`; an
-interrupted turn with an explicit reply fails; the detail texts (with the
-matched ones and the capture-wait detail added); the `task` object
-and `chat.task_turns`; marks for view-only attachments. Open: none, except
-when Astation's Mac and phone builds carry task 1's pin (the gate in §4).

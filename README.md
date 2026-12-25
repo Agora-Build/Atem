@@ -446,6 +446,12 @@ only when you name it). There it runs on the one agent whose session belongs to
 the project and matches the rest of the address: with none it waits until its
 expiry, with several it ends and says which.
 
+`atem message status` shows where a task is: Sent, Relayed, Delivered, Consumed,
+Working, Paused, Completed or Cancelled, and why it waits or ended. `atem
+message cancel` ends one that isn't Completed, its running turn interrupted. A
+task Paused because its turn was interrupted or failed waits for your decision;
+`atem status` counts those.
+
 Tasks use the normal per-session queue and wait for readiness, drafts,
 approvals and control leases. A task completes when its agent's turn ends:
 its answer is the reply the agent made with `atem message reply` (for a task
@@ -506,10 +512,10 @@ Each agent's own tool approvals still apply.
 
 A mistake in `runtime.toml` pauses nothing: the entry it is in is skipped, and
 the rest goes on. A sender that goes away cancels nothing: its tasks still run and the
-answer is kept for you (`atem message status`). A task whose sender's
-authority changed fails at once (`sender's authority
-changed`). Records are kept; a day after a task settles past
-its deadline only its text is dropped.
+answer is kept for you (`atem message status`). A task whose sender was removed
+from the device list is cancelled at once (`sender removed`), its running turn
+interrupted. Records are kept; a day after a task settles past
+its expiry only its text is dropped.
 
 A paired host also runs tasks from your
 phone, which keep running after the phone leaves. See

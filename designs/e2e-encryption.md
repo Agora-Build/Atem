@@ -5645,8 +5645,8 @@ should it refuse there, as a soft guard only?
   And any same-user process steps around such a guard (the cred agent's
   socket, or `atem` run outside the session). If the owner wants a
   correctness guard anyway, the narrow one refuses, inside a session
-  launched in `credentials` mode, the names its proxy serves, as `atem task`
-  refuses inside agent sessions, stated as no security boundary.
+  launched in `credentials` mode, the names its proxy serves, stated as no
+  security boundary.
 - **Decided: no guard (owner decision, 2026-12-14).** `atem cred get` is
   allowed inside a `credentials`-mode session, for every name. An agent
   there has no need to run it: the launch resolves the credential itself

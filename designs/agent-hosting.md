@@ -34,8 +34,9 @@ hosts, by an address: [messages-and-tasks.md](messages-and-tasks.md).
   runtime starts the original `claude` or `codex` CLI there in a new worker,
   as `atem agent launch` does. No agent needs to run beforehand.
 - **Directed work.** A task, with exact memory/vault snapshots when it needs
-  them, is queued per session and delivered as a normal
-  prompt when the agent is ready. Completion is an explicit, correlated result.
+  them, waits per session and is delivered as a normal
+  prompt when the agent is ready. It completes when its turn ends, with the
+  agent's answer.
 - **Screenshots.** Chisel/mark tasks carry an uploaded PNG that the agent reads
   from a private local file.
 
@@ -202,10 +203,10 @@ expired and pruned is [agent-workspaces.md](agent-workspaces.md) §3.
 
 **Tasks and host senders.** Every paired host runs both; no setting turns
 them on or off. A task keeps running after its sender leaves, whoever sent
-it, and only signed data stops it (the device list, the task's deadline,
+it, and only signed data stops it (the device list, the task's expiry,
 the Station's control records; section 4, "What a task needs"). The welcome
-lists `host.delegated`, `host.interrupt_rollback`, `host.native_mail`,
-`host.task_hints` and `host.senders`.
+lists `host.interrupt_rollback`, `host.native_mail`, `host.task_hints` and
+`host.senders`.
 
 Other Atem hosts of the account send this host tasks under one
 rule, the device list's ([projects.md](projects.md) §6): both are current
@@ -214,7 +215,7 @@ manager's entry, projects.md §2).
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
 A `runtime/host-work.sqlite` that can't be opened (damaged, not private,
 held locked) holds host work until it opens: services are refused (`busy`,
-`revocations not yet checked`), nothing delegated is admitted or advertised,
+`revocations not yet checked`), no task is admitted,
 `runtime.log` says why once per reason, and the runtime tries again every
 minute, so host work resumes by itself once the file is repaired. One that
 opened and then can't be recovered, or whose write failed, stops host work
@@ -390,19 +391,18 @@ use any profile.
   `local` needs only a usable list: it runs
   with the Station unreachable. The sender's channel and `control_gen` are no
   conditions: a grant's expiry or renewal changes nothing, and the task runs
-  while its sender is offline. A narrowing fails
-  only unstarted tasks (`sender's authorization narrowed`),
-  a removal, a revoke or a changed key cancels them (`sender revoked`), and a
-  hold pauses them (`paused`). A task waiting for the gate (`revocations not yet
-  checked`), a hold or a deferred entry (`device list update pending`)
-  doesn't hold its session.
+  while its sender is offline. A sender removed, revoked, under a new key or
+  no longer covering the task has it Cancelled (`sender removed`); a hold
+  makes it wait (`sender on hold`), as the gate and a deferred entry do (`host
+  not ready`). None of these waits holds its session. What a device-list
+  entry ends, it ends whatever the task's status, a running turn interrupted
+  ([messages-and-tasks.md](messages-and-tasks.md) §10).
 - **Who may act on a task.** Its sender, with its current authority (still a
   member under the same key, no revoke, a grant that is unexpired, holds
   `notify` and `prompt` and still covers the target), may query and cancel
-  it, read its reply, resolve its unknown outcome (`work_resolve`; a browser
-  grant can't) and, holding `interrupt`, interrupt its turn
+  it, read its reply and, holding `interrupt`, interrupt its turn
   (`work_interrupt`). A native member holding `control`, the owner, may
-  query any task, read its reply, resolve it and interrupt its turn. Every
+  query and cancel any task, read its reply and interrupt its turn. Every
   request of a revoked service is `forbidden`. On a host that keeps a
   control state, every request of a service, and its `hello`, is `busy`
   while that state is unchecked (damaged, not yet read for this host
@@ -440,7 +440,7 @@ use any profile.
   turn ended; the agent or its worker gone; or a day from the dispatch on
   the host's wall and monotonic clocks, longer only when a broker restart
   reads as another boot, as on macOS after a clock step; never the task's
-  deadline), across a broker restart (the pause is on disk), then resume
+  expiry), across a broker restart (the pause is on disk), then resume
   with a full frame. A paraphrased tag, an echo split across chat parts or
   cut short, a dead tag on the screen after its turn, and a tag an agent
   copies into another session's output stay visible; the rule line tells the
@@ -492,7 +492,8 @@ use any profile.
 comes from the session's normal status. Send a first prompt through the usual
 chat or session-v1 receipt path once the session is ready. A new Codex session
 reports nothing before its first prompt typed in its terminal (and only with
-Atem's hooks on and trusted); until then work for it stays blocked.
+Atem's hooks on and trusted); until then work for it waits (`agent not
+ready`).
 
 The live-session limit (16) is checked when the request arrives (`busy`) and
 again at spawn. A failed preparation (the workspace's directory gone or
@@ -537,7 +538,7 @@ session is still there. `atem message` connects only
 to the running runtime (it never starts or replaces one). An agent's sends are
 `local` whoever prompted it (section 4). A database fault pauses local work without fencing it (sends, a
 reply and a cancel are refused until `atem runtime restart`,
-queued tasks wait); a halted session journal holds local tasks
+tasks that haven't started wait); a halted session journal holds local tasks
 the same way until that restart; a mistake in `runtime.toml` pauses nothing.
 
 ## 7. Directed work
@@ -553,25 +554,27 @@ workspace's project couldn't be read (a native's launch there; host-work-v1
 is in no `projects` scope. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
-**Scheduling.** The runtime checks the queue every 100 ms; no model call or
-agent polling is involved. Tasks run FIFO per session, mark tasks included. An
-earlier task that is blocked, being submitted, submitted or uncertain holds
-later tasks for its session, but not one that waits for its sender (the
-gate, a hold, a deferred entry; section 4); other sessions go on. A task is
-blocked while:
+**Scheduling.** The runtime looks at the tasks every 100 ms; no model call or
+agent polling is involved. A session's tasks run in the order they arrived,
+mark tasks included. A task that waits there or whose turn is alive holds the
+later ones of its session, but not one that waits for its sender or its host
+(section 4), nor one Paused with its turn over; other sessions go on. A task
+waits, Delivered, with the first of these reasons that holds
+([messages-and-tasks.md](messages-and-tasks.md) §6):
 
-- an earlier task holds the session;
-- its sender may not start it now (section 4);
-- no agent matches its address (it then holds nothing), or several do, which
-  ends it;
-- the target session is gone, not live, has no chat, or isn't `ready`
-  (working, waiting or unknown);
-- the terminal has unsent input (a draft);
-- another controller holds the lease;
-- an approval is open on the session;
-- its screenshots aren't fully uploaded and verified.
+- `sender on hold`, `host not ready`: its sender may not start it now
+  (section 4);
+- `no agent running`: no agent matches its address, or its session is gone (it
+  then holds nothing). Several matching end it instead;
+- `agent working`: an earlier task holds the session, a turn runs, or an
+  approval is open;
+- `agent not ready`: the session has no chat or isn't `ready`, its terminal
+  has unsent input (a draft) or a question, or another controller holds the
+  lease;
+- `waiting for attachments`: its screenshots aren't fully uploaded and
+  verified.
 
-**Dispatch.** When nothing blocks it, the host dispatches the task itself,
+**Dispatch.** When nothing holds it, the host dispatches the task itself,
 never on its sender's channel
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §11.6):
 
@@ -581,31 +584,27 @@ never on its sender's channel
   session-v1 R9.14), acquiring the lease only while nobody holds it: no
   takeover, no local-input exception, no typing into a running tool or
   approval dialog. The prompt is rendered anew with a fresh tag. An attempt
-  that the start check refuses while it waits `accepted` is withdrawn, never
-  retried, and the task takes the event's state (`cancelled`, `failed`, or
-  `blocked` for a hold). At most 8 attempts count (`too many attempts`);
-  those a hold withdrew don't.
-- **The receipt** decides the task's state: `submitted`, then what "Results"
-  below says when the turn ends, or `outcome_unknown` when what became of
-  the turn can't be established (its agent exited, its receipt gone). It is
-  never sent again once it started.
+  that the start check refuses while it waits `accepted` is withdrawn, and
+  the task waits on or is Cancelled, by what refused it.
+- **The receipt** decides what follows: Consumed, then Working, then what
+  "Results" below says when the turn ends. A turn whose end can't be known
+  (its agent exited, its receipt gone) leaves the task Paused, `needs a
+  decision`. A prompt is never sent again once it may have reached the agent.
 
 **Results.** Every task completes at its turn's end, whoever sent it (a
 `work_enqueue` task, another host's task, a
 local one; owner decision 2026-12-24, designs/messages-and-tasks.md §8),
-with the turn's final answer as its result (feature `host.turn_results`, listed with
-hosting on; designs/task-results.md §1, agreed with Astation, #120
-7689758065; [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)
+with the turn's final answer
+([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)
 §4, "Results at the turn's end"): the agent's explicit reply when it made
 one (`atem message reply`), else the turn's last assistant text in the
 session's chat history, redacted and cut to 16 KiB, stored as the task's
-reply; its `result` is the snapshot naming that reply, read with
-`reply_query`. An interrupted turn fails the task (`turn interrupted`), the
-deadline's interrupt expires it (`interrupted at deadline`); the details
-are exact texts clients match. Nobody completes a task from the sender's
-side. A
-task whose explicit reply's context still publishes when its turn ends is
-`awaiting_result` until that reply is submitted, which completes it; it no
+reply and read with `reply_query`. A turn that ended any other way leaves its
+task Paused, `interrupted`, `failed`, `needs a decision` or `answer not
+read`: its agent is free, and the task waits for a decision. Nobody completes
+a task from the sender's side. A
+task whose explicit reply's context still publishes when its turn ends stays
+Working until that reply is submitted, which completes it; it no
 longer holds the session.
 
 **Replies.** The agent working on a task can answer it with `atem message
@@ -619,27 +618,16 @@ context, submitted_at, dropped}` and a state of `publishing`, `submitted` or
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#reply)). The
 reply isn't pushed: poll it.
 
-**Cancel, interrupt and expiry.** `work_cancel` works only while a task is
-`queued` or `blocked`: it withdraws a live attempt first and never
-interrupts a turn. `work_interrupt` interrupts a running turn once, which
-fails the task (`turn interrupted`). A Station's `interrupt_running` writes
-a durable interrupt intent for each turn of its principal that may run,
-carried out once per turn. At its `expires_at` a task still waiting, or
-awaiting its result, is `expired`, and nothing is resubmitted: an attempt
-still waiting `accepted` is withdrawn (`expired before submission`), and a
-turn still running is interrupted (`interrupted at deadline`). Deadlines are
+**Cancel, interrupt and expiry.** `work_cancel` ends a task until it is
+Completed: at once while no turn of it runs (a live attempt is withdrawn
+first), else by interrupting its turn. `work_interrupt` interrupts a running
+turn once, which leaves the task Paused, `interrupted`. At its expiry a task
+still open is ended the same way, Cancelled `expired`; one Paused with its
+turn over isn't. What ends a running turn is stored first (§11.6, "Stops"),
+so it is carried out across a restart, once per turn, and nothing is
+resubmitted. Expiries are
 read on the delegated clock (§11.6, "Clocks"): its elapsed time counts
 suspend, and setting the wall clock back runs no expired task.
-
-**Unknown outcomes** never expire. At its deadline such a task stops
-holding its session (`deadline passed; outcome unknown`) and waits for a
-person: an owner alert (`alert_list`, and with `host.alerts` a push hint
-to the owner's devices), then `work_resolve` (`failed` or `done` with a
-result snapshot) or the owner's `atem task resolve` on the host (`atem
-task list --unknown` lists them). A reply its agent submits before the
-deadline completes it. A sender with 64 unresolved outcomes, or a host with
-256, gets `busy`, `too many unresolved outcomes`, for new remote tasks;
-`local` never does.
 
 ## 8. Screenshots and Chisel/mark
 
@@ -653,7 +641,8 @@ work. There is no separate mark queue, no model triage and no background
    each acknowledged after it is durable. PNGs are 33 bytes to 8 MiB.
 2. It sends the task (`work_enqueue`) with the same descriptor in its mark.
    Sending it first is
-   allowed: the task stays blocked until the bytes are complete.
+   allowed: the task waits (`waiting for attachments`) until the bytes are
+   complete.
 3. At dispatch the runtime checks the digest and PNG header, writes the file to
    `<config>/runtime/attachments/<owner>/<attachment_id>.png` (`<owner>` is a
    hash of the sender's principal and key; the file is rewritten from the
@@ -688,14 +677,12 @@ old identity is `stale_target`.
 
 Records are never deleted. Every launch, task and reply row stays for
 the life of the database, so a query or a retry is always answered from its
-record. A day after a record settled past its deadline, the runtime (about once
+record. A day after a record settled past its expiry, the runtime (about once
 a minute) drops its payloads only: a task's prompt and context text, a
 sent item's text and context text, a reply's text, and the bytes of an
 upload (with its cached PNG) that no open task names. Ids, principals,
-revisions, session ids, states, details, digests, sizes, timestamps and a
-task's attachment descriptors stay, and so do a completed task's result (the
-snapshot naming its reply, or a resolution's) and a
-task's `mark`. The queries keep answering (`reply_query` says `dropped:
+session ids, statuses, reasons, digests, sizes, timestamps, a
+task's attachment descriptors and its `mark` stay. The queries keep answering (`reply_query` says `dropped:
 true`), and a retry is deduplicated by the digest stored at acceptance: the
 identical request returns the recorded receipt, other content is
 `request_id_reused`. The 4,096-record limits count records not yet closed this
@@ -707,16 +694,16 @@ rest; keep secrets out of screenshots and context.
 
 **Tasks** (section 2; host-work-v1 §11). The same database holds each task's
 admission record (in its work record), its attempts (`attempts`), the
-interrupt intents (`intents`), the owner alerts (`alerts`), the delegated
+interrupt intents (`intents`), the receipts owed to other hosts
+(`receipts_owed`, `receipts_sent`), the delegated
 clock's record (`clock`), the control state, one part per principal, with
 the feed cursor and the reset and "never read" marks (`control_*`), and the
 acknowledgments owed to the Station (`control_acks`). A control record's
 effects on the tasks, its intents, its acknowledgment and the feed's cursor
 commit in one transaction. A task's reply text and context are kept 30 days
 after the task settles, past the day its own payloads go, in a 64 MiB budget
-per host: over it the oldest go first, with a `runtime.log` line. An
-unresolved unknown outcome drops its payloads a day after its deadline and
-keeps its alert. A new host identity's database starts with an empty control
+per host: over it the oldest go first, with a `runtime.log` line. A task
+Paused with its turn over keeps everything. A new host identity's database starts with an empty control
 state and reads its Station's feed from position 0; until that read reaches
 the head the Station announced, and while a stored control state doesn't
 read, every service is `busy` (section 4; **Atem's reading, agreed with
@@ -729,7 +716,7 @@ Astation (2026-11-14, #120 comment 6885269470)**).
 | Profiles | 64 |
 | Open launch records | 4,096 (a record closes when its payloads are dropped; none is deleted) |
 | Open work records, items sent from this host | 4,096 each (same) |
-| Unfinished tasks (queued, blocked, submitting, submitted; not those awaiting a result or of unknown outcome) | 256 |
+| Unfinished tasks (Delivered, Consumed or Working; not those Paused) | 256 |
 | Items sent with `atem message send` | 30 in any hour from a session; 8 of a workflow sent from this host, and 8 taken from other hosts |
 | Uploads | 256 identities, 128 MiB declared bytes (partial uploads included) |
 | Live sessions | 16 (remote launches included) |
@@ -741,8 +728,6 @@ Tasks and control records add these (section 2):
 
 | Item | Limit |
 |---|---|
-| Unresolved unknown outcomes | 64 per sender, 256 per host: new remote tasks are `busy`, `too many unresolved outcomes` (`local` never is) |
-| Attempts per task | 8 counted (`too many attempts`); those a hold withdrew don't count |
 | Kept replies | 30 days after the task settles, 64 MiB per host (oldest dropped first) |
 | Counted control record ids per principal | 256, oldest first (host-work-v1 §11.1 rule 1) |
 | Pending control records, evidence | the 32 most recent of each, with a count |
@@ -804,8 +789,8 @@ clock, the state dump and the fault markers, so release builds ignore them)
 runs the same way, with a fake Station (`tests/support/station.rs`) that
 speaks only the shared builders:
 `tests/delegated_binary.rs` covers the lifecycle (VII.A tests 1, 2, 5 to 7,
-9, 11 to 15, 17 and 19 to 21 of the delegated host-work design, and the
-owner's `atem task` commands), `tests/control_feed_binary.rs` the Station
+9, 11 to 15, 17 and 19 to 21 of the delegated host-work design),
+`tests/control_feed_binary.rs` the Station
 calls (the device-list fetch, the feed sync, the gate, resets, refusals,
 the records' effects and acknowledgments; VII.A 3, 4, 10, 16 and 18). The
 real Station and Astation are not exercised: that is the joint check.
@@ -844,13 +829,13 @@ build: nothing turns it on.
    - The selected Station ([astation-connection.md](astation-connection.md)).
      It must announce this host's own feed in `heads`, even an empty one,
      and answer its `control_sync`. Until it does, every service is `busy`
-     and a native member's task waits (`revocations not yet checked`) unless
+     and a native member's task waits (`host not ready`) unless
      its own channel brought the host up to its head.
 2. **What to check.**
-   - Its `welcome` lists `host.delegated` and `host.interrupt_rollback`.
+   - Its `welcome` lists `host.senders` and `host.interrupt_rollback`.
    - `atem status` shows `Control feeds:` (`revocations checked (<origin>)`
-     once the gate opens, else why it is closed), `Delegated:` (the
-     unresolved outcomes) and, while the delegated clock holds deadlines
+     once the gate opens, else why it is closed), `Tasks:` (how many wait for
+     a decision) and, while the delegated clock holds expiries
      back, `Clock:`.
 3. **Known limits for the check.**
    - **A re-verify during the check** (`atem pair` on a dev host that is
@@ -942,14 +927,11 @@ host-work-v1 §11.5). Each host is set up as above, plus:
      senders' tasks wait, every other host sender's start); or `host
      senders' mailbox not checked (<why>)` (every host sender's tasks
      wait); with the mailbox's alerts since the start.
-   - On the sending host, `atem message status <message id>` (from the
-     sending session, or the owner's terminal) shows a row per host:
-     `ready` (`waiting for the Station to announce this host's mailbox`
-     while it hasn't), `sent`, `accepted` or `refused (<code>)`; `status
-     pending` until the first status; then that host's tasks, each with its
-     state and detail, its reply with whether it was delivered (or why
-     not), and the `cancel` sent for it.
+   - On the sending host, `atem message status <id>` (from the
+     sending session, or the owner's terminal) shows the task's status and
+     reason: Sent, then Relayed (`<host> is offline` when the Station says
+     so) once the Station holds it, then what the target's receipts say, its
+     answer with Completed.
    - On the receiving host the task runs as a task of
-     `host:<sending host>`: its prompt names that host, and an unknown
-     outcome raises an owner alert like any task's (`atem task
-     list --unknown`).
+     `host:<sending host>`: its prompt names that host, and one Paused with
+     its turn over counts in `atem status`'s `Tasks:` line like any other.
