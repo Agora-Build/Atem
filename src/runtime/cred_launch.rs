@@ -277,7 +277,7 @@ impl CredSession {
 /// `resolver` on a blocking thread and answered on the worker's socket
 /// (`credential` or `credential_refused`, the same `seq`); one at a time per
 /// session. A session `allowed` refuses (its profile no longer lists
-/// `credentials`, hosting is off, no device list is pinned) is answered
+/// `credentials`, no device list is pinned) is answered
 /// `cred_unavailable` with `drop` at once, nothing read: its credential
 /// goes. (The launcher's own later loss of authority isn't checked: the
 /// design's refresh re-checks the account's Credentials and the cred

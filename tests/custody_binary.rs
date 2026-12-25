@@ -78,7 +78,13 @@ fn the_first_rotation_waits_for_the_proof_and_completes() {
         "a D reading"
     );
     assert_eq!(rig.outcomes(), ["stored"]);
-    assert_eq!(rig.ops(), ["custody_put"]);
+    // One put (the host's control feed is read on the same link).
+    let ops = rig.ops();
+    assert_eq!(
+        ops.iter().filter(|op| *op == "custody_put").count(),
+        1,
+        "{ops:?}"
+    );
     // The current file is the rotation's, the old one `.prev`.
     assert_eq!(
         rig.kid_of("device_keys.sealed"),

@@ -18,9 +18,14 @@ use std::os::unix::fs::PermissionsExt;
 const WAIT: Duration = Duration::from_secs(60);
 
 fn aa_native(device: &str) -> Authority {
+    aa_with_roles(device, &["control", "view"])
+}
+
+/// The native member `device` holding `roles`.
+fn aa_with_roles(device: &str, roles: &[&str]) -> Authority {
     let mut log = TestLog::genesis("acct", &secret("agent auth astation"));
     log.add_host("host", 1, &secret("agent auth host"));
-    log.add_native(device, &["control", "view"]);
+    log.add_native(device, roles);
     Authority::resolve(
         &log.log,
         &Principal::Native {
@@ -88,22 +93,21 @@ fn aa_configure_with(rig: &mut LocalRig, extra: &str) {
         );
     }
     let names = r#"["HOME", "CLAUDE_CLI_BIN", "CODEX_CLI_BIN", "FAKE_AUTH_FILE", "FAKE_LOGIN_CODE", "FAKE_LOGIN_APPROVE", "CLAUDE_CONFIG_DIR"]"#;
-    let everyone = r#"["member:dev-phone", "member:other"]"#;
     let text = format!(
         "{head}[[profiles]]\nid = \"claude\"\nrevision = 1\nlabel = \"Claude\"\nprovider = \
-         \"claude\"\nprincipals = {everyone}\nauth = [\"oauth\", \"env\"]\nmodel = \
+         \"claude\"\nauth = [\"oauth\", \"env\"]\nmodel = \
          \"sonnet\"\nmodels = [\"sonnet\", \"opus\"]\nenv_names = {names}\nenv_file = \
          {claude:?}\n[[profiles]]\nid = \"codex\"\nrevision = 1\nlabel = \"Codex\"\nprovider = \
-         \"codex\"\nprincipals = {everyone}\nauth = [\"oauth\"]\nenv_names = {names}\nenv_file = \
+         \"codex\"\nauth = [\"oauth\"]\nenv_names = {names}\nenv_file = \
          {codex:?}\n[[profiles]]\nid = \"plain\"\nrevision = 1\nlabel = \"Plain\"\nprovider = \
-         \"claude\"\nprincipals = [\"member:dev-phone\"]\n{extra}",
+         \"claude\"\n{extra}",
         head = rig_toml_head(&root),
         claude = root.join("claude.env").to_str().unwrap(),
         codex = root.join("codex.env").to_str().unwrap(),
     );
     let path = root.join("runtime.toml");
     aa_private(&path, &text);
-    rig.bridge.work.config = Config::load(&root).unwrap();
+    rig.bridge.work.config = Config::loaded(&root);
 }
 
 fn aa_ask(rig: &mut LocalRig, a: &Sender, req: &hw::Request) -> Result<ResultBody, HostWorkError> {
@@ -479,18 +483,20 @@ fn aa_options_list_each_launchable_profile() {
         };
         let order: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(order, ["claude", "codex", "plain"]);
-        // Only what host_profiles lists to the caller.
+        // Only what host_profiles lists to the caller: every profile to
+        // whoever may launch (pairing is the consent), none to a device
+        // that may only view.
         let other = Sender::Remote(Box::new(aa_native("other")));
         let asked = req(&rig);
         let ResultBody::AgentOptions { options } = aa_ask(&mut rig, &other, &asked).unwrap() else {
             panic!("options");
         };
         let ids: Vec<&str> = options.iter().map(|o| o.profile_id.as_str()).collect();
-        assert_eq!(ids, ["claude", "codex"]);
-        let stranger = Sender::Remote(Box::new(aa_native("stranger")));
+        assert_eq!(ids, ["claude", "codex", "plain"]);
+        let viewer = Sender::Remote(Box::new(aa_with_roles("viewer", &["view"])));
         let asked = req(&rig);
         assert_eq!(
-            aa_ask(&mut rig, &stranger, &asked),
+            aa_ask(&mut rig, &viewer, &asked),
             Ok(ResultBody::AgentOptions { options: vec![] })
         );
     });
@@ -681,7 +687,7 @@ fn aa_a_report_follows_its_launch() {
             .unwrap()
             .replacen("revision = 1", "revision = 2", 1);
         aa_private(&rig.root.join("runtime.toml"), &text);
-        rig.bridge.work.config = Config::load(&rig.root).unwrap();
+        rig.bridge.work.config = Config::loaded(&rig.root);
         let req = req(&rig, &key);
         assert_eq!(
             aa_ask(&mut rig, &phone, &req),
@@ -743,13 +749,12 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"keyed\"\nrevision = 1\nlabel = \"Keyed\"\nprovider = \
-                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"claude\"\nauth = [\"credentials\", \
                  \"oauth\"]\nenv_names = [\"HOME\", \"CLAUDE_CLI_BIN\", \"FAKE_AUTH_FILE\", \
                  \"FAKE_LOGIN_CODE\"]\nenv_file = {claude_env:?}\n[[profiles]]\nid = \"set\"\nrevision \
-                 = 1\nlabel = \"Set\"\nprovider = \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth \
+                 = 1\nlabel = \"Set\"\nprovider = \"claude\"\nauth \
                  = [\"credentials\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n[[profiles]]\nid = \
-                 \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nprincipals = \
-                 [\"member:dev-phone\"]\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
+                 \"rel\"\nrevision = 1\nlabel = \"Rel\"\nprovider = \"claude\"\nauth = [\"credentials\"]\nenv_names = [\"HOME\"]\nenv_file = \
                  {rel_env:?}\n",
                 rel_env = rel_env
             ),
@@ -890,16 +895,13 @@ fn aa_a_credentials_launch_resolves_its_key_before_the_spawn() {
         assert!(ready.credential.is_none());
         assert_eq!(creds.asked.lock().unwrap().len(), reads, "nothing read");
 
-        // Each refresh's check: a pinned list, hosting on, and the profile
+        // Each refresh's check: a pinned list (hosting on) and the profile
         // still listing `credentials`.
         rig.bridge.list_pinned_in_test = true;
         assert!(rig.bridge.credentials_allowed(Some("keyed")));
         assert!(!rig.bridge.credentials_allowed(Some("claude")));
         assert!(!rig.bridge.credentials_allowed(Some("gone")));
         assert!(!rig.bridge.credentials_allowed(None));
-        rig.bridge.work.config.enabled = false;
-        assert!(!rig.bridge.credentials_allowed(Some("keyed")));
-        rig.bridge.work.config.enabled = true;
         rig.bridge.list_pinned_in_test = false;
         assert!(!rig.bridge.credentials_allowed(Some("keyed")));
 
@@ -1032,11 +1034,11 @@ fn aa_a_codex_credentials_launch_resolves_its_openai_key() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"cx\"\nrevision = 1\nlabel = \"Cx\"\nprovider = \
-                 \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"credentials\", \
+                 \"codex\"\nauth = [\"credentials\", \
                  \"oauth\"]\nenv_names = [\"OPENAI_API_KEY\", \"OPENAI_BASE_URL\", \
                  \"CODEX_API_KEY\", \"CODEX_ACCESS_TOKEN\", \"CODEX_OSS_PORT\"]\nenv_file = \
                  {keyed_env:?}\n[[profiles]]\nid = \"cx-args\"\nrevision = 1\nlabel = \
-                 \"Cx args\"\nprovider = \"codex\"\nprincipals = [\"member:dev-phone\"]\nauth = \
+                 \"Cx args\"\nprovider = \"codex\"\nauth = \
                  [\"credentials\"]\nenv_names = [\"CODEX_CLI_ARGS\"]\nenv_file = {args_env:?}\n"
             ),
         );
@@ -1366,7 +1368,7 @@ fn aa_a_launch_passing_settings_is_refused_settings_args_in_every_mode() {
             &mut rig,
             &format!(
                 "[[profiles]]\nid = \"set\"\nrevision = 1\nlabel = \"Set\"\nprovider = \
-                 \"claude\"\nprincipals = [\"member:dev-phone\"]\nauth = [\"oauth\", \"none\", \
+                 \"claude\"\nauth = [\"oauth\", \"none\", \
                  \"env\"]\nenv_names = [\"CLAUDE_CLI_ARGS\"]\nenv_file = {set_env:?}\n"
             ),
         );
@@ -1594,7 +1596,7 @@ fn aa_launches_share_a_sign_in_only_within_one_login_identity() {
         aa_configure_with(
             &mut rig,
             "[[profiles]]\nid = \"claude-other\"\nrevision = 1\nlabel = \"Claude \
-             too\"\nprovider = \"claude\"\nprincipals = [\"member:other\"]\nauth = \
+             too\"\nprovider = \"claude\"\nauth = \
              [\"oauth\"]\n",
         );
         let script = aa_scripted(&mut rig);

@@ -61,7 +61,7 @@
 //!   records under it are retired; nothing on disk is removed because a
 //!   record was retired (Git's worktree metadata included).
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use atem_client::session::workspace::{
     MAX_NAME_BYTES, MAX_ROOTS, RootPath, create_name_ok, is_project_key, is_repo_key,
     is_workspace_id, rel_path_ok, request_path_ok, root_ok,
@@ -287,7 +287,7 @@ pub fn make_dir(spot: &NewSpot) -> std::io::Result<(u64, u64)> {
     Ok((st.st_dev as u64, st.st_ino as u64))
 }
 
-/// The owner's workspace roots (`[workspaces] roots`).
+/// The owner's folders (`runtime.toml`'s `folders`): the workspace roots.
 #[derive(Clone, Debug)]
 pub struct Roots {
     roots: Vec<Root>,
@@ -496,6 +496,7 @@ impl Roots {
     /// its directory (Claude Code reads each `CLAUDE.md` up to `/`), so a
     /// root under a sticky directory others write (`/tmp`) lets them put
     /// one above it.
+    #[cfg(test)]
     pub fn new(configured: &[String]) -> Result<Roots> {
         Self::checked(
             configured,
@@ -504,36 +505,69 @@ impl Roots {
         )
     }
 
+    /// [`Roots::usable`], the first folder that doesn't hold an error.
+    #[cfg(test)]
     fn checked(configured: &[String], home: Option<&Path>, checker: Checker) -> Result<Roots> {
-        if configured.len() > MAX_ROOTS {
-            bail!("at most {MAX_ROOTS} workspace roots");
+        let (roots, skipped) = Self::checked_each(configured, home, checker);
+        match skipped.first() {
+            Some((i, why)) => anyhow::bail!("workspace root {:?}: {why}", configured[*i]),
+            None => Ok(roots),
         }
-        let mut roots = Vec::with_capacity(configured.len());
-        let mut chains = Vec::with_capacity(configured.len());
-        for root in configured {
-            let dir = expand(root, home)
-                .map_err(|why| anyhow::anyhow!("workspace root {root:?}: {why}"))?;
-            let chain = checker.root_chain(&dir).map_err(|(refusal, at)| {
-                anyhow::anyhow!(
-                    "workspace root {root:?}: {} ({})",
-                    refusal.detail(),
-                    at.display()
-                )
-            })?;
-            chains.push(chain);
-            roots.push(Root {
-                configured: root.clone(),
-                dir,
-            });
+    }
+
+    /// The folders of `configured` that hold, in order, each checked as
+    /// above; and those that don't, each with its index in `configured`
+    /// and why. One folder's failure skips that folder alone
+    /// (`runtime.toml`'s `folders`: a bad entry is skipped whole). Of two
+    /// that overlap, the later is the one skipped; so are those past the
+    /// first [`MAX_ROOTS`] that hold.
+    pub fn usable(configured: &[String]) -> (Roots, Vec<(usize, String)>) {
+        Self::checked_each(
+            configured,
+            dirs::home_dir().as_deref(),
+            Checker::this_user(),
+        )
+    }
+
+    fn checked_each(
+        configured: &[String],
+        home: Option<&Path>,
+        checker: Checker,
+    ) -> (Roots, Vec<(usize, String)>) {
+        let mut roots: Vec<Root> = Vec::new();
+        let mut chains: Vec<Vec<DirId>> = Vec::new();
+        let mut skipped = Vec::new();
+        for (i, root) in configured.iter().enumerate() {
+            let why = if roots.len() == MAX_ROOTS {
+                Err(format!("at most {MAX_ROOTS} folders"))
+            } else {
+                expand(root, home).map_err(str::to_owned).and_then(|dir| {
+                    let chain = checker.root_chain(&dir).map_err(|(refusal, at)| {
+                        format!("{} ({})", refusal.detail(), at.display())
+                    })?;
+                    chains.push(chain);
+                    let other = overlap(&chains).map(|(a, _)| a);
+                    match other {
+                        Some(other) => {
+                            chains.pop();
+                            Err(format!(
+                                "it and {:?} overlap (one is, or is inside, the other)",
+                                roots[other].configured
+                            ))
+                        }
+                        None => Ok(dir),
+                    }
+                })
+            };
+            match why {
+                Ok(dir) => roots.push(Root {
+                    configured: root.clone(),
+                    dir,
+                }),
+                Err(why) => skipped.push((i, why)),
+            }
         }
-        if let Some((a, b)) = overlap(&chains) {
-            bail!(
-                "workspace roots {:?} and {:?} overlap (one is, or is inside, the other)",
-                roots[a].configured,
-                roots[b].configured
-            );
-        }
-        Ok(Roots { roots, checker })
+        (Roots { roots, checker }, skipped)
     }
 
     /// The roots as configured, in order (the first is the default spot).

@@ -10,7 +10,7 @@
 //! - **Route consent** ([`Consent`], II.2.3): `runtime.toml`'s route
 //!   `principals` take `project:<name>` (every host the signed project
 //!   lists, when this host is in it too) and `host:<host_id>` (that host;
-//!   `host_work::Config::validate`).
+//!   `host_work::Config::load` reads them).
 //! - **What it may do** ([`host_sender_permits`], II.2.3, I.4.3 conditions 2
 //!   and 3): both locks, the route's consent and a signed project's grant,
 //!   and its standing in the device list: a current host, authorized, and,
@@ -754,7 +754,6 @@ mod tests {
             paths: vec![],
             launch: Default::default(),
             results: false,
-            auto_report: Default::default(),
         }
     }
 

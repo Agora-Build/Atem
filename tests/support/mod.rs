@@ -95,10 +95,10 @@ pub fn workspace_root(home: &Path) -> String {
         .to_string()
 }
 
-/// `runtime.toml`'s `[workspaces]` table for agents that run in `home`
-/// ([`workspace_root`]).
-pub fn workspaces_toml(home: &Path) -> String {
-    format!("[workspaces]\nroots = [{:?}]\n", workspace_root(home))
+/// `runtime.toml`'s `folders` line (a top-level key: before any table)
+/// for agents that run in `home` ([`workspace_root`]).
+pub fn folders_toml(home: &Path) -> String {
+    format!("folders = [{:?}]\n", workspace_root(home))
 }
 
 /// Whether a `host_launch` answer says its workspace's project is still

@@ -96,8 +96,6 @@ pub const REF_NOT_ALLOWED: &str = "the ref isn't one its repo's patterns allow";
 const REPO_GONE: &str = "its repo is no longer one this host may clone";
 /// `runtime.toml` lists its repo at another URL now.
 const REPO_MOVED: &str = "its repo's URL changed in runtime.toml";
-/// `runtime.toml` doesn't load, so its repo can't be checked again.
-const CONFIG_UNREAD: &str = "runtime.toml doesn't load";
 /// Git doesn't take the ref's or the branch's name.
 const BAD_REF: &str = "not a branch or tag name Git takes";
 /// Atem's store of bare clones can't be made or read.
@@ -472,10 +470,10 @@ fn prepare(plan: &CreatePlan) -> Result<(Resolved, DirFacts), Failure> {
 
 /// Step 2: `planned`, the repo as `[[repos]]` named it when the launch was
 /// accepted, as `runtime.toml` lists it now: still listed, at the same URL,
-/// with `r` one its patterns allow (each refusal its own reason; a file
-/// that doesn't load refuses too). That entry.
+/// with `r` one its patterns allow (each refusal its own reason; a repo
+/// whose entry is skipped now is not listed). That entry.
 fn repo_now(plan: &CreatePlan, planned: &RepoConfig, r: &RefName) -> Result<RepoConfig, Failure> {
-    let config = Config::load(&plan.config_dir).map_err(because(CONFIG_UNREAD))?;
+    let config = Config::load(&plan.config_dir).config;
     let now = config
         .repos
         .into_iter()

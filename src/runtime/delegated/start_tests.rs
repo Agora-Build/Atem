@@ -64,18 +64,14 @@ fn state(log: &TestLog) -> ListState {
 }
 
 fn config(route_revision: u64) -> Config {
-    toml::from_str(&format!(
+    Config::parsed(&format!(
         r#"
-version = 2
-enabled = true
-[workspaces]
-roots = ["/tmp/start-check"]
+folders = ["/tmp/start-check"]
 [[profiles]]
 id = "p"
 revision = 1
 label = "p"
 provider = "claude"
-principals = ["{PHONE}", "{BOT}"]
 [[routes]]
 id = "rm"
 revision = {route_revision}
@@ -83,7 +79,6 @@ profile_id = "p"
 principals = ["{PHONE}", "{BOT}"]
 "#
     ))
-    .unwrap()
 }
 
 /// The workspace a launch of the tests runs in (`local:project`).
@@ -635,7 +630,7 @@ fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
     assert_eq!(may_start(&no_routes(&log), &phone, Some(0)), Ok(()));
     // A profile edited too changes nothing of it.
     let mut edited = no_routes(&log);
-    edited.config.profiles[0].revision = 2;
+    edited.config.profile_mut("p").revision = 2;
     assert_eq!(may_start(&edited, &phone, Some(0)), Ok(()));
     assert_eq!(
         may_start(&no_routes(&demoted), &phone, Some(0)),
@@ -1161,7 +1156,7 @@ fn the_launch_check_gives_may_starts_events_for_a_launch() {
     );
     // The profile changed: the route of condition 4.
     let mut v = ready();
-    v.config.profiles[0].revision = 2;
+    v.config.profile_mut("p").revision = 2;
     assert_eq!(
         launch_check(&v, &phone, 0),
         LaunchVerdict::Fail(details::ROUTE_CHANGED)
@@ -1345,7 +1340,6 @@ fn host_task(log: &TestLog, principals: &[&str], deadline: u64) -> StartTask {
         paths: vec![],
         launch: Default::default(),
         results: false,
-        auto_report: Default::default(),
     };
     assert!(matches!(
         classify("host:host-b", &log.log, &super::super::NoFeeds),

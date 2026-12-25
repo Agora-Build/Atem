@@ -269,13 +269,14 @@ fn install_says_when_profiles_name_variables() {
     crate::daemon::write_private(
         &file,
         format!(
-            "version = 2\nenabled = true\n[workspaces]\nroots = [{:?}]\n[[profiles]]\nid = \"p\"\nrevision = 1\nprovider = \"claude\"\nlabel = \"P\"\nprincipals = [\"member:dev-1\"]\nenv_names = [\"ANTHROPIC_API_KEY\"]\n",
+            "folders = [{:?}]\n[[profiles]]\nid = \"p\"\nrevision = 1\nprovider = \"claude\"\nlabel = \"P\"\nenv_names = [\"ANTHROPIC_API_KEY\"]\n",
             std::fs::canonicalize(dir.path()).unwrap()
         )
         .as_bytes(),
     )
     .unwrap();
-    crate::runtime::host_work::Config::load(&config).unwrap();
+    let loaded = crate::runtime::host_work::Config::load(&config);
+    assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
     let lines = after_pair(
         Some(&Lookup::Here(service.clone())),
         &Recorder::default().of(&service),

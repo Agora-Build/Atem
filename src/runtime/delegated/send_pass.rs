@@ -133,7 +133,7 @@ impl HostBridge {
         }
         crate::runtime::collab::count_send(
             &tx,
-            &self.work.config.collab,
+            &crate::runtime::collab::LIMITS,
             from,
             &message.workflow_id,
             message.created_at,

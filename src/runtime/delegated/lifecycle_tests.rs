@@ -192,7 +192,6 @@ fn delegated_host(
                 paths: vec![],
                 launch: Default::default(),
                 results: false,
-                auto_report: Default::default(),
             });
     }
     fresh_manual_clock(rig, os);

@@ -118,8 +118,7 @@ withdrawn `work_delete` design (PR #246, `origin/docs/task-delete`,
 **The owner (2026-12-13):** tasks are never lost, with copies on the host and
 on the backend. Today a phone sends `work_enqueue` over a live r9 channel, so
 the host must be online. Once admitted, a native member's delegated task
-survives the phone leaving (`[delegated] enabled = true`, #241;
-AGENTS.md:442-447).
+survives the phone leaving (AGENTS.md, "Delegated host work").
 
 **Astation's ask** (#120 7669966860, item 2): "A phone-sent task should travel
 the way a host-to-host message does: sealed through Station, then admitted by
@@ -414,10 +413,8 @@ everything again (§2.5).
   `relay-server/src/remote_api/host_mailbox.rs:169-191`); a host link
   putting an `atem-native-envelope` gets `forbidden`, and so does a phone
   putting anything else.
-- **Why a second mailbox.** A host with `[delegated]` alone never reads host
-  senders' objects (no `host.senders`), and a host with `[host_senders]` on an
-  older build never reads natives'; each mailbox is read by the feature that
-  understands it. Quotas and the gate stay apart: a host sender's flood
+- **Why a second mailbox.** A host on an older build never reads natives'
+  objects; each mailbox is read by the feature that understands it. Quotas and the gate stay apart: a host sender's flood
   can't hold or crowd out the owner's phone, nor the reverse. One mailbox
   read in part would break rule 4's promise that no object can appear at or
   below `through` later (host-work-v1:6463-6487).
@@ -570,8 +567,8 @@ unchanged: the host's `mailbox_done` is rule 5's, sent only after its
 commit (§3.2), and the notice is between the Station and its phones.
 
 A done means the host committed the object, not that it admitted it
-(§3.3): admission is a moment later, and longer while hosting is paused
-or the target session's project is still being read. **Atem's note, for
+(§3.3): admission is a moment later, and longer while the target
+session's project is still being read. **Atem's note, for
 Astation:** a `work_query` in that window is `forbidden` too, so the phone
 may ask again before it shows a task as refused.
 
@@ -579,21 +576,12 @@ may ask again before it shows a task as refused.
 
 ### 3.1 Features: the mailbox runs with delegated tasks
 
-- **`host.native_mail` runs whenever `host.delegated` does** (the **on** mode:
-  `[delegated]`, `[host_senders]` or the debug hook,
-  `src/runtime/host_work.rs:3372-3389`); decided at the runtime's start,
-  as `host.delegated` is (as built, §8 row 4: hosting paused still reads
-  and announces it; only the welcome lists it with hosting on).
-  No new `runtime.toml` setting: an offline task is a delegated task by
-  nature (it runs with its sender away), and the owner's decision of
-  2026-12-13 put phone tasks under `[delegated]`. Not in controls-only mode
-  or off: a native's offline objects then expire on the Station.
+- **`host.native_mail` runs whenever `host.delegated` does**: on every
+  host with a pinned device list. No `runtime.toml` setting: an offline
+  task is a delegated task by nature (it runs with its sender away).
 - **Listed in the welcome** beside `host.delegated`, and **announced** in
-  `host_features` after each verified route proof, with `host.senders` when
-  that is on (`src/session_protocol/r9/route.rs:980`). (As built, §8 row 4:
-  only the welcome needs hosting on; the start decides the feature, so a
-  host with hosting paused still announces it and keeps its key
-  reconciled, as `host.senders`'s do.)
+  `host_features` after each verified route proof, with `host.senders`
+  (`src/session_protocol/r9/route.rs`).
 - **It brings the host encryption key's machinery**, before it
   `host.senders`'s only (built, §8 row 4): the key made at a start that finds none
   (`src/runtime/host_bridge.rs:882-893`), the commit watch's stamp
@@ -634,31 +622,6 @@ host work's 100 ms cadence, gate open or not; each inbox row in its own
 `BEGIN IMMEDIATE` transaction with its removal, at most 128 a pass; a row
 that keeps failing is settled after 8 tries and a minute
 (`admit_pass.rs:58-61`), as host senders' rows.
-
-**While hosting is paused** (the owner's decision of 2026-12-18; built): the
-stops that start nothing are decided and carried out at once, on host
-work's paused cadence once the store was recovered, with no
-receipt-database fault, as their channel twin `work_interrupt` is served
-then (host-work-v1 §11.2): a plain `interrupt` (§3.5: the running turn's
-Esc, or the durable stop intent of a turn not shown yet) and a `cancel`
-(by the same principle, a stop that starts nothing: an unstarted task
-cancelled, an attempt waiting `accepted` withdrawn, an early stop kept).
-Every other row waits in the inbox, holding only its sender's starts as
-inbox rows do (§3.7), and is admitted once hosting resumes: a task, a
-refused task's `closed` row and a stop and undo (an `interrupt` with
-`rollback`: its rollback
-task is a new task; a channel's gets `busy`, `rollback task refused:
-hosting is paused`, §3.8). A stop decided while paused finds a task whose
-`task` row still waits not here yet and is kept as an early stop (§3.5),
-which that task's admission takes: the same outcome as in the inbox's
-order (`admit_native.rs`, `admit_native_stops`). A channel's `work_cancel`
-of a delegated task is served while paused too, by the same principle (the
-coordinator's ruling of 2026-12-18; Atem's reading, for Astation's
-agreement; host-work-v1 §11.2, "While hosting is paused"); a v1 task's
-stays `busy`. Held stops (waiting for room among their
-sender's early stops) wait too. Host
-senders' mailbox stops (a `cancel` from another host) are
-left as they were: they wait in its inbox while paused.
 
 **A `task`**, in `work_enqueue`'s order (`host_work_bridge.rs:2541-2667`), at
 admission time:
@@ -935,11 +898,11 @@ collapse id is `hint_id`, so one task's notifications replace each other. A
 window of 900 s, resent until acknowledged, as an alert's. It covers every
 delegated native task, channel-sent too. It needs the relay's verifier and
 the clients' first, so it is listed as `host.task_hints`, in every build beside
-`host.delegated` with hosting on. Agreed in principle with Astation, #120
+`host.delegated`. Agreed in principle with Astation, #120
 7689760742 (item 11): it builds on Astation's outcome-hint ingress
 (Astation `remote_api/push_ingress/outcome_stages.rs`). **Built (§8 row
 9) and on in every build** (2026-12-21: listed wherever `host.delegated`
-is, with hosting on; Astation's Station, on station-dev, and its apps take
+is; Astation's Station, on station-dev, and its apps take
 it, #120 7899896242): the body, its seal, verifiers and vectors in the
 shared core, the bindings' reading of it, and the host (session-v1 R9.9,
 "`task_status` hint"; host-work-v1 §11.5, "The task hint"). Where this
@@ -1214,7 +1177,7 @@ As Astation lists it (#120 7689760742):
 | New phone, host without `host.native_mail` | The phone doesn't offer offline sending |
 | New phone and host, Station before the native mailbox | The Station has no `…/native-mail` endpoint: the put fails and nothing is stored; Astation ships the Station first |
 | New Station, older host | No announcement, so no `native_mailbox` in `heads`; objects expire; the phone didn't send (no feature) |
-| Host with `[host_senders]`, older build | Never reads the native mailbox; host senders unaffected |
+| Host on an older build | Never reads the native mailbox; host senders unaffected |
 | A downgrade of the host | An older build doesn't read the new tables: move `runtime/host-work.sqlite` aside, as for every downgrade |
 
 ## 8. Order of implementation (TDD)
@@ -1302,16 +1265,10 @@ at the put (§2.2), and the reserve's wording (§2.3).
 **For the owner** (open):
 1. The production activation of the native-mail capability (§7.2).
 
-**Owner decisions (2026-12-18), as Astation recommended; built:**
-1. **Mailbox stops while hosting is paused** (question 4 below): a plain
-   mailbox `interrupt` is decided and carried out at once, as its channel
-   twin is served; a stop and undo waits for hosting to resume, as a
-   channel request is refused `busy` (§3.3, "While hosting is paused"). A
-   `cancel` is served at once by the same principle: a stop that starts
-   nothing.
-2. **By mail, only the sending phone stops its offline tasks** (reading
-   4's first item below; already the host's rule, §3.5): any manager can
-   still stop them over a channel.
+**Owner decision (2026-12-18), as Astation recommended; built:**
+**by mail, only the sending phone stops its offline tasks** (reading
+4's first item below; already the host's rule, §3.5): any manager can
+still stop them over a channel.
 
 **Rows 4 to 8, the host's side: Atem's readings and proposals, agreed
 with Astation (#120 7808168877)** (each marked where it is written; the list is
@@ -1340,9 +1297,8 @@ host", "Natives' gate" and "Admission of natives' objects", and its
    bound, a refused task's ignores the deadline, and a running session the
    route doesn't reach is `target session ended`.
 5. Questions: the owed dones at a re-verify (§5's note), the phone sending
-   `cancel` (never `interrupt`) for a task it hasn't seen start, the
-   refused rollback part's silence by mail, and mailbox stops while
-   hosting is paused.
+   `cancel` (never `interrupt`) for a task it hasn't seen start, and the
+   refused rollback part's silence by mail.
 
 Astation's answers (#120 7808168877): readings 1 to 4 agreed, the gate
 fail closed as written. The refusals' `mailbox_id` echo is agreed, echoed
@@ -1361,7 +1317,7 @@ hasn't seen start, as Delete does, and offers Stop, or Stop and undo,
 once it learns the task started; agreed, the phone resends an
 unconfirmed `work_interrupt` with `rollback` with the same ids on its
 next channel (§3.8), reads the refusal's contract detail and offers the
-stop alone; mailbox stops while paused: the owner decided (above, built).
+stop alone.
 
 **Owner decisions (2026-12-14):**
 1. **The target session ended while the host was offline:** the task fails, `not admitted: target session ended`, and the phone offers to send it again. No fallback launch.

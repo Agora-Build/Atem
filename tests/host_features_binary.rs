@@ -13,8 +13,8 @@
 //! state dump read, so debug builds only), and in every build: what a
 //! paired host runs from its start (the welcome's features,
 //! `host_senders_status`, the control feed and the native mailbox read, the
-//! host encryption key), across a restart and with hosting paused, and a
-//! native member's tasks run with its channel closed.
+//! host encryption key), across a restart, and a native member's tasks run
+//! with its channel closed.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -745,9 +745,7 @@ fn never_read(rig: &Rig) -> Option<bool> {
 /// encryption key, made at its start (pinned before the key existed), goes
 /// to a manager asking for it (its `enc_sig` verified with the host's
 /// `host_key`), and `atem status` shows it as `Host key:`. A restart keeps
-/// all of it, the key too. Started with hosting paused, the host still
-/// announces both, `host_senders_status` answers `paused` and the welcome
-/// lists no host work.
+/// all of it, the key too.
 #[test]
 fn a_paired_host_runs_delegated_work_and_host_messaging() {
     use atem_client::connect::{Event as ClientEvent, Identity};
@@ -784,7 +782,7 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
     let key_file = rig.sandbox.config().join("pairing/host_enc_key");
     let made = std::fs::read(&key_file).expect("made at start");
     let mut last_runtime = String::new();
-    let mut runs = |rig: &Rig, hosting: bool| {
+    let mut runs = |rig: &Rig| {
         rig.round_trip();
         {
             let station = rig.station();
@@ -813,49 +811,42 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
             "host.native_mail",
             "host.task_hints",
         ] {
-            assert_eq!(
+            assert!(
                 features.iter().any(|f| f == feature),
-                hosting,
                 "{feature}: {features:?}"
             );
         }
         let (id, frame) = manager.host_senders_status(client_ms()).unwrap();
         let events = router.round("status", &mut manager, &frame).unwrap();
-        let state = match hosting {
-            true => State::Enabled,
-            false => State::Paused,
-        };
         assert!(matches!(
             &events[..],
-            [ClientEvent::HostSendersStatus(result)] if result.re == id && result.state == state
+            [ClientEvent::HostSendersStatus(result)]
+                if result.re == id && result.state == State::Enabled
         ));
-        if hosting {
-            let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
-            let events = router.round("status", &mut manager, &frame).unwrap();
-            let [ClientEvent::Family(family)] = &events[..] else {
-                panic!("one answer: {events:?}");
-            };
-            let answer =
-                atem_client::session::r9::HostEncKey::from_data(family.data.as_ref().unwrap())
-                    .unwrap();
-            assert!(answer.answers(&id, HOST, 1));
-            let host_key = rig.log.log.host(HOST).unwrap().host_key.clone();
-            atem_client::membership::verify_host_enc_sig(
-                &host_key,
-                ACCOUNT,
-                &rig.log.log.genesis_hash(),
-                HOST,
-                1,
-                answer.enc_key.as_32().unwrap(),
-                &answer.enc_sig,
-            )
-            .expect("enc_sig verifies");
-            let file: Value = serde_json::from_slice(&std::fs::read(&key_file).unwrap()).unwrap();
-            assert_eq!(
-                file["current"]["pub"],
-                atem_client::encoding::b64u(answer.enc_key.as_bytes())
-            );
-        }
+        let (id, frame) = manager.send_host_enc_key_get(client_ms()).unwrap();
+        let events = router.round("status", &mut manager, &frame).unwrap();
+        let [ClientEvent::Family(family)] = &events[..] else {
+            panic!("one answer: {events:?}");
+        };
+        let answer =
+            atem_client::session::r9::HostEncKey::from_data(family.data.as_ref().unwrap()).unwrap();
+        assert!(answer.answers(&id, HOST, 1));
+        let host_key = rig.log.log.host(HOST).unwrap().host_key.clone();
+        atem_client::membership::verify_host_enc_sig(
+            &host_key,
+            ACCOUNT,
+            &rig.log.log.genesis_hash(),
+            HOST,
+            1,
+            answer.enc_key.as_32().unwrap(),
+            &answer.enc_sig,
+        )
+        .expect("enc_sig verifies");
+        let file: Value = serde_json::from_slice(&std::fs::read(&key_file).unwrap()).unwrap();
+        assert_eq!(
+            file["current"]["pub"],
+            atem_client::encoding::b64u(answer.enc_key.as_bytes())
+        );
         router.close("status");
         let (status, _, _) = rig.sandbox.atem(&["status"]);
         assert!(
@@ -864,18 +855,10 @@ fn a_paired_host_runs_delegated_work_and_host_messaging() {
         );
         assert_eq!(std::fs::read(&key_file).unwrap(), made, "the same key");
     };
-    runs(&rig, true);
+    runs(&rig);
     rig.restart();
     serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    runs(&rig, true);
-    let config = rig.sandbox.config().join("runtime.toml");
-    let text = std::fs::read_to_string(&config).unwrap();
-    let paused = text.replacen("enabled = true", "enabled = false", 1);
-    assert_ne!(text, paused);
-    support::delegated::replace(&config, &paused);
-    rig.restart();
-    serve_until_verified(&rig.station, rig.link, &[HOST_SENDERS, HOST_NATIVE_MAIL]);
-    runs(&rig, false);
+    runs(&rig);
 }
 
 /// Every build: a native member's tasks are delegated and run while its

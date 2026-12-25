@@ -1133,7 +1133,7 @@ impl HostPush {
         for fact in std::mem::take(&mut self.task_pending) {
             self.unhinted_tasks += 1;
             log(&format!(
-                "task hint {}: no hint (hosting is off or task hints are not listed)",
+                "task hint {}: no hint (host work isn't running or task hints are not listed)",
                 fact.hint_id
             ));
         }

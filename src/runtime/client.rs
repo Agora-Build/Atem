@@ -47,9 +47,6 @@ pub struct Locator {
     /// `runtime.replaced`: the last time a client replaced the runtime by
     /// its own build (the guard against two builds replacing each other).
     pub replaced: PathBuf,
-    /// The config dir, whose `runtime.toml` must pass `atem runtime check`
-    /// before the runtime is replaced.
-    pub config: PathBuf,
 }
 
 impl Locator {
@@ -71,7 +68,6 @@ impl Locator {
             log: files.log,
             lock: files.lock,
             replaced: config_dir.join("runtime.replaced"),
-            config: config_dir.to_path_buf(),
         }
     }
 
@@ -84,7 +80,6 @@ impl Locator {
             log: dir.join("runtime.log"),
             lock: dir.join("runtime.lock"),
             replaced: dir.join("runtime.replaced"),
-            config: dir.to_path_buf(),
         }
     }
 }
@@ -97,8 +92,8 @@ pub struct RuntimeClient {
 }
 
 /// The environment `atem runtime` is started with: what it needs to find its
-/// files and settings plus variables explicitly approved in enabled launch
-/// profiles, never the user's whole environment. Local sessions get their
+/// files and settings plus the variables `runtime.toml`'s profiles name
+/// (`env_names`), never the user's whole environment. Local sessions get their
 /// launching frontend's environment instead. `ATEM_TEST_*` hooks are never
 /// forwarded, even when named in a profile.
 pub fn runtime_env_from(
@@ -122,12 +117,10 @@ pub fn runtime_env_from(
 fn start_runtime(log: &Path) -> Result<()> {
     let exe = std::env::current_exe().context("could not find the atem executable")?;
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-    let config = super::host_work::Config::load(&crate::config::AtemConfig::config_dir())
-        .unwrap_or_default();
+    let config = super::host_work::Config::load(&crate::config::AtemConfig::config_dir()).config;
     let approved: Vec<&str> = config
         .profiles
         .iter()
-        .filter(|_| config.enabled)
         .flat_map(|p| p.env_names.iter().map(String::as_str))
         .collect();
     let envs = runtime_env_from(std::env::vars_os(), &approved);
@@ -556,9 +549,6 @@ pub enum Kept {
     /// It doesn't know `restart` and its process can't be confirmed for a
     /// signal.
     Unconfirmed,
-    /// `runtime.toml` doesn't pass `atem runtime check` as this build reads
-    /// it: the new runtime would start without hosting.
-    HostConfig { problem: String },
 }
 
 /// What `kept` means for the user, about the runtime of build `theirs`.
@@ -582,17 +572,6 @@ pub fn kept_message(kept: &Kept, theirs: &str, own: &str) -> String {
         Kept::Unconfirmed => format!(
             "{head} and can't be restarted from here. Stop it (`atem agent list` shows its pid), then retry; its sessions keep running."
         ),
-        Kept::HostConfig { problem } => {
-            let fix =
-                "Fix it (`atem runtime check` shows the problem), then run `atem runtime restart`.";
-            if theirs == own {
-                format!("Atem's runtime wasn't restarted: runtime.toml: {problem}. {fix}")
-            } else {
-                format!(
-                    "{head}; it is kept because runtime.toml doesn't pass this build's check: {problem}. {fix}"
-                )
-            }
-        }
     }
 }
 
@@ -616,7 +595,7 @@ fn record_replacement(path: &Path, from: &str, to: &str) {
 /// Whether `client`'s runtime can be replaced by build `own` now: `Err`
 /// says why it is kept. `flap_guard`: refuse within `REPLACE_WINDOW` of
 /// the last replacement (an explicit `atem runtime restart` skips it).
-/// `runtime.toml` must pass `atem runtime check` either way.
+/// Whatever `runtime.toml` says: one mistake in it keeps no runtime.
 async fn may_replace(
     client: &mut RuntimeClient,
     locator: &Locator,
@@ -641,11 +620,6 @@ async fn may_replace(
         && now_ms().saturating_sub(at_ms) < REPLACE_WINDOW.as_millis() as u64
     {
         return Err(Kept::Flapping { build });
-    }
-    if let Err(problem) = super::host_work::validate(&locator.config) {
-        return Err(Kept::HostConfig {
-            problem: format!("{problem:#}"),
-        });
     }
     Ok(())
 }
@@ -743,9 +717,7 @@ async fn old_runtime_gone(locator: &Locator, old: u32) -> bool {
 ///   them; the running sessions that block it are named);
 /// - an Astation operation (pairing, verification, unlock) runs in it;
 /// - it was replaced less than `REPLACE_WINDOW` ago (`runtime.replaced`):
-///   two atem builds in use would otherwise keep replacing each other;
-/// - `runtime.toml` doesn't pass `atem runtime check` as this build reads
-///   it (`host_work::validate`): the new runtime would start without hosting.
+///   two atem builds in use would otherwise keep replacing each other.
 ///
 /// `atem runtime restart` (`restart_runtime`) applies it on request,
 /// without the anti-flap guard.
@@ -811,64 +783,6 @@ pub(crate) async fn restart_runtime(
         "Atem's runtime restarted as build {} (was {theirs}); sessions kept: {running} running.",
         client.welcome.build
     ))
-}
-
-/// `atem runtime start`: initialize the disabled configuration if missing,
-/// then start or reuse this profile's runtime without replacing another build.
-pub async fn start() -> Result<()> {
-    let dir = crate::config::AtemConfig::config_dir();
-    let created = super::host_work::ensure_config(&dir)?;
-    let config = super::host_work::Config::load(&dir)?;
-    let locator = Locator::default_paths();
-    let existing = RuntimeClient::existing_at(&locator, true).await?;
-    let was_running = existing.is_some();
-    let client = match existing {
-        Some(client) => client,
-        None => {
-            let log = locator.log.clone();
-            RuntimeClient::connect_or_start_with(&locator, move || start_runtime(&log), START_WAIT)
-                .await?
-        }
-    };
-    println!(
-        "Atem's runtime is {} (pid {}, protocol {}, build {}).",
-        if was_running {
-            "already running"
-        } else {
-            "running"
-        },
-        client.welcome.pid,
-        client.welcome.protocol,
-        client.welcome.build
-    );
-    if created {
-        println!(
-            "Created {} (hosting disabled).",
-            dir.join(super::host_work::CONFIG_FILE).display()
-        );
-    }
-    println!(
-        "Remote launch and notification configuration: {} ({}).",
-        if config.enabled {
-            "enabled"
-        } else {
-            "disabled"
-        },
-        dir.join(super::host_work::CONFIG_FILE).display()
-    );
-    if !config.enabled {
-        println!(
-            "The on-demand idle timeout still applies. Configure profiles/routes, then run `atem runtime check`."
-        );
-    }
-    if let Some(error) = &client.welcome.host_error {
-        println!("{error}");
-    }
-    if client.welcome.build != crate::memory::cred_agent::build_id() {
-        println!("Another build is running; use `atem runtime restart` to switch builds.");
-    }
-    println!("Runtime log: {}", locator.log.display());
-    Ok(())
 }
 
 /// `atem runtime restart` for this user's runtime.

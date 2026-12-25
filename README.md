@@ -222,8 +222,6 @@ atem agent launch claude -- --help      # Use -- to read the agent's own help
 atem agent list                         # The sessions the background runtime holds
 atem agent attach ses-…                 # Reopen a session (screen restored)
 atem agent stop ses-…                   # Stop a session
-atem runtime start                      # Start/reuse the background runtime (paired machines)
-atem runtime check                      # Validate remote-launch profiles and notification routes
 atem runtime restart                    # Restart the runtime as this build; sessions keep running
 atem --version                          # This atem, and the runtime, cred agent and workers while they run
 ```
@@ -234,7 +232,7 @@ your working directory and your own login for that CLI. Nothing here replaces
 the CLI with an API conversation. It works without Astation.
 
 Sessions belong to a background `atem runtime` (started on demand, one per
-profile; it exits after 10 minutes with no sessions and no frontends), and each agent runs in its own `atem
+profile; on a machine that isn't paired it exits after 10 minutes with no sessions and no frontends), and each agent runs in its own `atem
 worker` process. Closing the terminal window or hiding it (prefix, then `h`)
 leaves the session running; `atem agent attach` reopens it. Several Claude
 and Codex sessions can run at once, and they keep running if the runtime
@@ -246,10 +244,8 @@ Astation operation from another atem build (an upgrade, a dev build) uses the ru
 runtime by its own build first and prints `Atem's runtime updated to … (was
 …); sessions kept.`; the new runtime adopts the sessions. It doesn't when the
 new build couldn't adopt them (it names the sessions that block it), while an
-Astation operation runs, when the runtime was replaced less than a minute
-ago (two atem builds in use; `atem runtime restart` applies it then), or
-while `runtime.toml` fails `atem runtime check` (fix it first; `atem runtime
-restart` is refused too). `atem
+Astation operation runs, or when the runtime was replaced less than a minute
+ago (two atem builds in use; `atem runtime restart` applies it then). `atem
 status` and `atem --version` only look. When an agent that
 printed something ends, its last output and a short summary are saved under
 `~/.config/atem/logs/<session id>/`.
@@ -266,31 +262,33 @@ a profile's `env_file` or in account credentials. Variables exported in a shell
 runtime started detached. Set `ATEM_SERVICE=off` to run the runtime yourself:
 nothing is installed, removed or started through it.
 
-For opt-in remote agent launch and notifications, `atem runtime start` creates
-a private `~/.config/atem/runtime.toml` if missing, initially disabled, and
-starts or reuses the background runtime. Existing configuration, agents and
-the running runtime's build are preserved. Configure approved launch profiles
-and notification routes, then use `atem runtime check` to validate them.
-`runtime.toml` is version 2 (`version = 2`): profiles name no directory;
-agents work in workspaces, directories under the roots you list in
-`[workspaces] roots = ["~/Dev"]`, and a launch names its workspace. A version
-1 file, or a profile with a `cwd` or `project`, is refused (hosting stays off,
-and `atem runtime check`, `atem status` and `runtime.log` name the field) until
-you rewrite it; see [agent workspaces](designs/agent-workspaces.md) §2. A
-session outside every root, or in a root itself, belongs to no workspace and
-no route reaches it. A
-profile or route without `principals` is open to the Astation this Atem is
-paired with; list principals only to allow other devices or services.
-`atem runtime check` names any problem (the field and line, or the profile and
-rule) and lists your device list's members and services with their IDs and
-whether each may launch. The running runtime rereads the file every second:
-while it is invalid, hosting is off and `runtime.log` names the problem; once
-fixed, hosting comes back without a restart. Healthy hosting with
-`enabled = true` keeps the runtime online with zero sessions; otherwise its
-ordinary idle timeout applies. Both commands require
-pairing. Bare `atem runtime` runs in the foreground. Not implemented yet: OS
-service installation and boot startup. See
-[agent hosting](designs/agent-hosting.md) for the design and the
+A paired machine hosts agents for your other devices: no setting turns that
+on or off, and its runtime stays up with zero sessions. The one thing to
+configure is where agents may start, in the private
+`~/.config/atem/runtime.toml` (mode 0600):
+
+```toml
+folders = ["~/Dev"]
+```
+
+Agents work in workspaces, directories under those folders, and a launch names
+its workspace. With no `folders` nothing can be launched from outside, and
+`atem status` says so on its `Folders:` line. A session outside every folder,
+or in a folder itself, belongs to no workspace and no route reaches it. Two
+launch profiles are built in, `claude` (Claude Code) and `codex` (Codex); add a
+`[[profiles]]` entry only to change arguments, model or environment (one with
+the id `claude` or `codex` replaces that built-in). Whoever your device list
+lets launch may use any profile. A route without `principals` is open to the
+Astation this Atem is paired with; list principals only to allow other devices
+or services. The running runtime rereads the file every second, and one
+mistake doesn't turn the host off: a bad entry (an unknown key, a wrong type, a
+failed rule) is skipped whole, so is an unknown top-level key or table, a bad
+limit takes its default, and with a file that isn't TOML the running runtime
+keeps what it last loaded. `atem status` shows each problem on a
+`runtime.toml:` line, naming the entry and the rule, and `runtime.log` gets a
+line when it first appears. Bare `atem runtime` runs in the foreground. See
+[agent hosting](designs/agent-hosting.md) and
+[agent workspaces](designs/agent-workspaces.md) §2 for the design and the
 [host-work contract](designs/protocol/atem-host-work-v1.md) for the wire.
 
 A profile lists how its agent signs in (`auth`, see
@@ -436,15 +434,14 @@ set `hooks = false` under `[codex]` in `~/.config/atem/config.toml` — the next
 ### Agents asking agents
 
 Local collaboration lets an Atem-launched agent ask other agents in the same
-runtime to work, then receive a correlated reply. In private `runtime.toml`
-(version 2, with `[workspaces] roots`), enable hosting and `[collab] send =
-true`, configure approved profiles, and give receiving routes `principals =
-["local"]` and labels such as `labels = ["tag:backend"]`. A route reaches its
-profile's agents in any workspace under the roots (with `paths`, only those
-under its prefixes); agents outside every root aren't reached. A route's own
-`principals` replaces the default
+runtime to work, then receive a correlated reply. A paired machine's agents
+may send; in the private `runtime.toml` (with `folders`), give receiving
+routes `principals = ["local"]` and labels such as `labels = ["tag:backend"]`.
+A route reaches its profile's agents in any workspace under the folders (with
+`paths`, only those under its prefixes); agents outside every folder aren't
+reached. A route's own `principals` replaces the default
 (the paired Astation), so list your Astation's `member:<id>` beside `"local"`
-if that route should keep serving it (`atem runtime check` shows the ID).
+if that route should keep serving it (`atem status` shows the paired Astation's ID).
 From inside an agent:
 
 ```bash
@@ -510,20 +507,19 @@ shell, files and Atem commands, including `atem message send` (its tasks are
 `local` and reach every route that lists `local`), Memory, skills and the
 vault. Atem doesn't track who prompted an agent, so list a principal on a
 route, or give it `control`, only if you'd let it act as you;
-`[collab] send = true` and `local` on a route decide what your agents may
+`local` on a route decides what your agents may
 reach. Each agent's own tool approvals still apply.
 
-A `runtime.toml` that doesn't load or hosting turned off pauses local work (new
-sends are refused, queued tasks wait) and never fences it; `send = false` only
-refuses new sends. A sender that goes away cancels nothing: its tasks still run and the
+A mistake in `runtime.toml` pauses nothing: the entry it is in is skipped, and
+the rest goes on. A sender that goes away cancels nothing: its tasks still run and the
 answer is kept for you (`atem message status`). A task whose sender's
 authority or route approval changed fails at once (`sender's authority
 changed`, `route changed`). Records are kept; a day after a task settles past
-its deadline only its text is dropped. Sending and result prompts are off by
-default.
+its deadline only its text is dropped. A machine sends at most 30 messages an
+hour per sending agent and 8 per workflow. Result prompts are off by default.
 
 See the [runtime sample](configs/runtime.example.toml). This stage is local and
-released in v0.8.5. A paired host with hosting on also runs tasks from your
+released in v0.8.5. A paired host also runs tasks from your
 phone that keep running after the phone leaves (delegated tasks) and delivers
 messages between agents on two Atem hosts of one account
 ([agent hosting](designs/agent-hosting.md) section 2).
@@ -783,12 +779,12 @@ Optional features use their own file; not every installation needs all four.
 | File | Sample | Purpose |
 |---|---|---|
 | `config.toml` | [config.example.toml](configs/config.example.toml) | General CLI/TUI settings, Astation/relay endpoints and generated machine identity |
-| `runtime.toml` | [runtime.example.toml](configs/runtime.example.toml) | Approved remote-launch profiles, notification routes and zero-session hosting |
+| `runtime.toml` | [runtime.example.toml](configs/runtime.example.toml) | The folders agents may start in, launch profiles and notification routes |
 | `convo.toml` | [convo.example.toml](configs/convo.example.toml) | `atem serv convo` agent, model, voice and RTC settings |
 | `webhooks.toml` | [webhooks.example.toml](configs/webhooks.example.toml) | `atem serv webhooks` listener, signature validation and tunnel settings |
 
-`runtime.toml` is managed through `atem runtime start` and validated with
-`atem runtime check`. It is separate from general settings because it holds
+`runtime.toml` is yours to write (none is needed), and `atem status` shows
+what of it isn't in use. It is separate from general settings because it holds
 explicit execution approvals. Its optional provider environment files supply
 only allowlisted variables. Pairing records, credential files, databases,
 logs, locks and sockets are generated state rather than additional settings
@@ -863,7 +859,7 @@ Files in `~/.config/atem/`:
 | File | Contents | Encryption |
 |------|----------|------------|
 | `config.toml` | Non-sensitive settings (Astation/relay URLs, extra_hostnames, SSO/BFF overrides), this atem's generated identity (`instance_id`, `atem_id`) and its optional `display_name` | None |
-| `runtime.toml` | Approved remote-launch profiles, notification routes and opt-in hosting (disabled by default) | None (chmod 0600) |
+| `runtime.toml` | The folders agents may start in, launch profiles and notification routes | None (chmod 0600) |
 | `convo.toml` | ConvoAI agent config (API keys, provider params) | None (chmod 0600) |
 | `webhooks.toml` | Webhook listener, HMAC validation and tunnel settings | None |
 | `login.enc` | Your own `atem login` (who issued it, your login id, its tokens) | AES-256-GCM (machine-bound) |

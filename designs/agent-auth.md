@@ -28,7 +28,7 @@ per profile, a list a launch may pick from, and a switch after launch.
 
 | Field | Rule |
 |---|---|
-| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) doesn't load, naming it. Absent: the same as `["none"]`, which is the behavior from before this design |
+| `auth` | Optional list of 1–4 distinct modes from `env`, `oauth`, `none` and `credentials`. The first is the default. A `codex` profile listing `credentials` whose `args` pass an argument that mode refuses (§2, `codex_args`) is skipped, the problem naming it. Absent: the same as `["none"]`, which is the behavior from before this design |
 | `model` | Optional model name, the default at launch. Must be in `models` when `models` is set |
 | `models` | Optional list of 1–32 distinct model names a launch may pick and a session may switch to. With `model` set and `models` absent, the list is `[model]` |
 
@@ -51,19 +51,17 @@ approval hooks) before any other argument. Claude Code takes one
 without chat and approvals) or be ignored; Atem merges no settings files.
 So, in every mode:
 - a `claude` profile whose `args` pass `--settings` or `--settings=…`
-  doesn't load: `Config::validate`'s error names the profile and the field
-  and says why, and `atem runtime check` and `atem status`'s `Agent
-  hosting:` line show it as any load error (use `model`/`models`,
-  `env_file` or Claude Code's user settings instead);
+  is skipped: the problem names the profile and the field and says why,
+  and `atem status` shows it on a `runtime.toml:` line as any problem of
+  the file (use `model`/`models`, `env_file` or Claude Code's user
+  settings instead);
 - a Claude Code launch whose arguments pass one anyway (the agent's
   environment's `CLAUDE_CLI_ARGS`: a profile's environment, or a local
   launch's) is
   refused before its spawn: a remote, delegated or on-message launch with
   `settings_args` (its report `refused` with the code, the launch `failed`
   with a detail), a local `atem agent launch claude --settings …` with a
-  message, no worker started. `atem runtime check` flags a Claude
-  profile's `CLAUDE_CLI_ARGS` (from `env_file` or its approved names)
-  passing one, as it flags a model flag there, with the launch's own text.
+  message, no worker started.
 
 `settings_key` stays for a key found in Claude Code's settings (§2).
 
@@ -72,13 +70,11 @@ its key proxy with a model provider of its own, given last with `-c`, and
 `--no-daemon`. Arguments that could replace that provider, route around
 it or run Codex as anything but its interactive TUI are refused in that
 mode only (`-c` is how a user picks Codex's settings in the others): a
-`codex` profile listing `credentials` whose `args` pass one doesn't load,
+`codex` profile listing `credentials` whose `args` pass one is skipped,
 and a Codex `credentials` launch whose arguments pass one anyway (the
 agent's environment's `CODEX_CLI_ARGS`) is refused before its spawn with
 `codex_args` (its report `refused` with the code, the launch `failed` with
-a detail); `atem runtime check` flags such a profile's `CODEX_CLI_ARGS`
-with the launch's text, never the value, as it does Claude Code's
-`CLAUDE_CLI_ARGS` passing `--settings`.
+a detail).
 
 These fields are launch settings, under the profile `revision` rule of
 [agent-hosting.md](agent-hosting.md) §2 ("Reloads"): raise `revision` when
@@ -593,7 +589,7 @@ seen.
 
 ## 6. What managers see
 
-`atem runtime check` adds each profile's modes and models. Astation shows
+Astation shows
 the mode picker and model picker on its launch sheet (only with more than one
 choice), the report after launch, the sign-in card while `signing_in`, and a
 model chip in the chat header for a session with `models`.
