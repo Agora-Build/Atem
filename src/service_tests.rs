@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 
 #[derive(Default)]
-struct Recorder {
+pub(crate) struct Recorder {
     ran: RefCell<Vec<String>>,
     /// A command whose text contains one of these fails.
     failing: Vec<&'static str>,
@@ -22,13 +22,13 @@ impl Recorder {
     }
 
     /// Leaves the files `service`'s commands would.
-    fn of(mut self, service: &Service) -> Self {
+    pub(crate) fn of(mut self, service: &Service) -> Self {
         self.enable_link = Some(service.enable_link());
         self.linger_file = Some(service.linger_dir.join(&service.user));
         self
     }
 
-    fn take(&self) -> Vec<String> {
+    pub(crate) fn take(&self) -> Vec<String> {
         std::mem::take(&mut self.ran.borrow_mut())
     }
 }
@@ -60,7 +60,7 @@ impl Runner for Recorder {
     }
 }
 
-fn service(platform: Platform, dir: &Path) -> Service {
+pub(crate) fn service(platform: Platform, dir: &Path) -> Service {
     let exe = dir.join("bin/atem");
     std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(&exe, "").unwrap();

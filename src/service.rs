@@ -744,4 +744,4 @@ fn with_program(platform: Platform, current: &str, fresh: &str) -> String {
 
 #[cfg(test)]
 #[path = "service_tests.rs"]
-mod tests;
+pub(crate) mod tests;

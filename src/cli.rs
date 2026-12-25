@@ -1457,6 +1457,7 @@ fn unpair_profile(
 async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
     run_pair_with(
         src,
+        &crate::service::System,
         |dir| async move {
             let wrote =
                 crate::memory::cred_agent::blocking(move || crate::pair_folders::ask(&dir)).await?;
@@ -1472,11 +1473,13 @@ async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
     .await
 }
 
-/// `run_pair` with its two effects given: `folders` asks where agents may
-/// start (the config directory its `runtime.toml` is in), `op` runs the
-/// Astation operation in the runtime.
+/// `run_pair` with its effects given: `service` runs the service manager's
+/// commands, `folders` asks where agents may start (the config directory
+/// its `runtime.toml` is in), `op` runs the Astation operation in the
+/// runtime.
 async fn run_pair_with<A, F>(
     src: &crate::profile::Sources,
+    service: &impl crate::service::Runner,
     folders: impl FnOnce(std::path::PathBuf) -> A,
     op: impl FnOnce(crate::runtime::protocol::OpKind) -> F,
 ) -> Result<()>
@@ -1495,8 +1498,7 @@ where
         PairStart::Verify => OpKind::PairVerify,
         PairStart::AlreadyPaired(mut text) => {
             // A host paired before the service, or whose install failed.
-            let line =
-                crate::service::install_if_missing(src.service.as_ref(), &crate::service::System);
+            let line = crate::service::install_if_missing(src.service.as_ref(), service);
             if line.is_some() {
                 let src = src.clone();
                 if let Some(now) = crate::memory::cred_agent::blocking(move || {
@@ -1520,7 +1522,7 @@ where
         folders(dir.to_path_buf()).await?;
     }
     op(kind).await?;
-    if let Some(line) = crate::service::after_pair(src.service.as_ref(), &crate::service::System) {
+    if let Some(line) = crate::service::after_pair(src.service.as_ref(), service) {
         println!("{line}");
     }
     Ok(())
@@ -2587,6 +2589,7 @@ mod tests {
         let seen = &steps;
         let result = run_pair_with(
             src,
+            &crate::service::System,
             |_| async move {
                 seen.lock().unwrap().push("folders");
                 Ok(())
@@ -2705,12 +2708,68 @@ mod tests {
         let src = crate::profile::Sources::in_dir(dir.path());
         let error = run_pair_with(
             &src,
+            &crate::service::System,
             |_| async { Err(anyhow::anyhow!("the terminal closed before you answered")) },
             |_| async { panic!("asked the runtime to pair") },
         )
         .await
         .unwrap_err();
         assert_eq!(error.to_string(), "the terminal closed before you answered");
+    }
+
+    /// The runtime's service is installed after every run that succeeds,
+    /// the verification of an existing pairing included; a run that fails
+    /// installs nothing.
+    #[tokio::test]
+    async fn the_service_is_installed_after_every_successful_run() {
+        use crate::service::tests::{Recorder, service};
+        for (paired, kind) in [(false, "pair"), (true, "pair_verify")] {
+            let dir = tempfile::tempdir().unwrap();
+            if paired {
+                paired_profile(dir.path());
+            }
+            let mut src = crate::profile::Sources::in_dir(dir.path());
+            let unit = service(crate::service::Platform::Linux, &dir.path().join("service"));
+            let runner = Recorder::default().of(&unit);
+            src.service = Some(crate::service::Lookup::Here(unit));
+            let status = || crate::service::status_line(src.service.as_ref()).unwrap();
+
+            let error = run_pair_with(
+                &src,
+                &runner,
+                |_| async { Ok(()) },
+                |_| async { Err(anyhow::anyhow!("the verification was cancelled")) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "the verification was cancelled");
+            assert_eq!(runner.take(), [] as [String; 0], "{kind}");
+            assert_eq!(status(), "not installed: run atem pair again", "{kind}");
+
+            let asked = std::cell::Cell::new("");
+            run_pair_with(
+                &src,
+                &runner,
+                |_| async { Ok(()) },
+                |op| {
+                    asked.set(op.as_str());
+                    async { Ok(()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(asked.get(), kind);
+            assert_eq!(
+                runner.take(),
+                [
+                    "systemctl --user daemon-reload",
+                    "systemctl --user enable atem-runtime.service",
+                    "loginctl --no-ask-password enable-linger ada",
+                ],
+                "{kind}"
+            );
+            assert_eq!(status(), "installed (starts at boot)", "{kind}");
+        }
     }
 
     #[tokio::test]
