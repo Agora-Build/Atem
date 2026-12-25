@@ -32,12 +32,15 @@
 //!   `unlock_request_hash`, `unlock_info` (the HPKE `info` of a key released
 //!   to a request's `e_pub`); its checks, 1 to 7 in the design's order
 //!   (`unlock_check_request`: the `CheckedUnlockRequest` handle with its
-//!   verdict and the confirmations the owner gives); the release log
+//!   verdict and the confirmations the owner gives;
+//!   `unlock_check_request_auto`, in `auto_unlock.rs`, for a grant with
+//!   none); the release log
 //!   (`unlock_released`, `unlock_release_alarm`); the grant
 //!   (`UnlockGrantRequest`: built at the custodian's list and clock, sealed
 //!   to the request's `e_pub` inside the core, `sign_request()` with purpose
 //!   `UnlockGrant` (a fresh confirmation every time; `body_json` names the
-//!   confirmations and the stale-key facts), and `finish(signature,
+//!   confirmations and the stale-key facts) or, for an automatic unlock,
+//!   `UnlockGrantRoutine` (none), and `finish(signature,
 //!   confirmed, log, now)` with the app's list and clock as they are after
 //!   the prompt; `sign_unlock_grant` (Swift, Kotlin) through the app's
 //!   provider, reading the list and the clock after it returns); the host's
@@ -251,7 +254,7 @@ io_record! {
 
 // ----------------------------------------------------------- conversions
 
-fn custody_error(code: &str, detail: impl Into<String>) -> AtemError {
+pub(crate) fn custody_error(code: &str, detail: impl Into<String>) -> AtemError {
     AtemError::Custody {
         code: code.into(),
         detail: detail.into(),
@@ -301,7 +304,7 @@ impl From<SignRefusal> for AtemError {
     }
 }
 
-fn hash(text: &str, what: &str) -> Result<Hash32> {
+pub(crate) fn hash(text: &str, what: &str) -> Result<Hash32> {
     Hash32::from_hex(text).map_err(|_| malformed(format!("{what} isn't 64 lowercase hex")))
 }
 
@@ -1817,11 +1820,12 @@ io_record! {
 }
 
 io_record! {
-    /// An `unlock_pending` (the host's answer to `unlock_get`): the
-    /// request's exact statement bytes and its unlock-auth signature.
+    /// An `unlock_pending` (the host's answer to `unlock_get` and
+    /// `unlock_begin`): the request's exact statement bytes and its
+    /// unlock-auth signature, and who asks (`ask`, not signed).
     pub struct UnlockPendingInfo {
         pub id: String,
-        /// The `unlock_get`'s `id`.
+        /// The `unlock_get`'s or `unlock_begin`'s `id`.
         pub re: String,
         pub unlock_id: String,
         #[cfg_attr(feature = "wasm", serde(with = "serde_bytes"))]
@@ -1830,6 +1834,7 @@ io_record! {
         pub signature: Vec<u8>,
         /// `SHA-256(request)`.
         pub request_hash: String,
+        pub ask: crate::auto_unlock::UnlockAsk,
     }
 }
 
@@ -1935,7 +1940,7 @@ fn read_failed(what: &str) -> AtemError {
 
 /// A host's session message as the app's `ClientEvent::Family` `json`
 /// carries it (`{"type":"session","data":{…}}`), its `data`.
-fn session_data(message_json: &str) -> Result<Value> {
+pub(crate) fn session_data(message_json: &str) -> Result<Value> {
     let value = strict(message_json)?;
     match value.as_object() {
         Some(o) if o.len() == 2 && value["type"] == "session" && value["data"].is_object() => {
@@ -1996,14 +2001,16 @@ fn pending_info(p: &ops::UnlockPending) -> UnlockPendingInfo {
         request: p.request.clone(),
         signature: p.signature.to_vec(),
         request_hash: p.request_hash().to_hex(),
+        ask: crate::auto_unlock::ask_info(&p.ask),
     }
 }
 
 /// An `unlock_pending` read strictly from the message the app's
 /// `ClientEvent::Family` carries (exactly its fields, UUID v4 ids, a request
-/// of 1 byte to 1 KiB, a 64-byte signature, standard base64).
+/// of 1 byte to 1 KiB, a 64-byte signature, standard base64, an `ask`).
 /// `Invalid{malformed}` otherwise. The connection delivers one only for its
-/// own `send_unlock_get` and only when it is the hinted request.
+/// own `send_unlock_get`, and only when it is the hinted request, or for its
+/// own `send_unlock_begin`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn unlock_pending_read(message_json: String) -> Result<UnlockPendingInfo> {
     let data = session_data(&message_json)?;

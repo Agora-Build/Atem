@@ -4312,6 +4312,27 @@ impl PushHintBook {
     pub fn offer_astation_message(&self, hint: &AstationMessageHint) -> JsResult<JsValue> {
         ok(self.0.offer_astation_message(hint.0.clone()))
     }
+    /// Offers a verified `cred_requested` hint (`verifyCredRequestHint`).
+    #[wasm_bindgen(js_name = offerCredRequest)]
+    pub fn offer_cred_request(&self, hint: &CredRequestHint) -> JsResult<JsValue> {
+        ok(self.0.offer_cred_request(hint.0.clone()))
+    }
+    /// Whether the book holds the resolved hint of `request` (`{accountId,
+    /// genesisHash, hostId, hostTrustGen, requestId}`).
+    #[wasm_bindgen(js_name = isCredRequestResolved)]
+    pub fn is_cred_request_resolved(&self, request: JsValue) -> JsResult<bool> {
+        err(self.0.is_cred_request_resolved(io_js(
+            request,
+            &[
+                "accountId",
+                "genesisHash",
+                "hostId",
+                "hostTrustGen",
+                "requestId",
+            ],
+            "request",
+        )?))
+    }
     /// Whether the book holds the resolved hint of `need` (`{accountId,
     /// genesisHash, hostId, hostTrustGen, needId}`).
     #[wasm_bindgen(js_name = isKeyResolved)]
@@ -4753,6 +4774,38 @@ impl ClientConnection {
         ok(self
             .0
             .send_key_put(key_state_opt(state)?, key_grants(grants)?, ms(now_ms)?))
+    }
+    /// `cred_requests`: `{id, frame}`; only to a host listing `host.creds`,
+    /// as the three below.
+    #[wasm_bindgen(js_name = sendCredRequests)]
+    pub fn send_cred_requests(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_cred_requests(ms(now_ms)?))
+    }
+    /// `cred_answer`, `answer` `"session"`, `"repo"`, `"project"`,
+    /// `"host"`, `"global"` or `"denied"`: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendCredAnswer)]
+    pub fn send_cred_answer(
+        &self,
+        request_id: String,
+        answer: &str,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_cred_answer(request_id, io_name(answer, "answer")?, ms(now_ms)?))
+    }
+    /// `host_lock` with a lock statement `{statement, signature}`: `{id,
+    /// frame}`.
+    #[wasm_bindgen(js_name = sendHostLock)]
+    pub fn send_host_lock(&self, lock: JsValue, now_ms: f64) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_host_lock(io_js(lock, SIGNED, "lock")?, ms(now_ms)?))
+    }
+    /// `unlock_begin`: `{id, frame}`.
+    #[wasm_bindgen(js_name = sendUnlockBegin)]
+    pub fn send_unlock_begin(&self, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_unlock_begin(ms(now_ms)?))
     }
     /// `work_resume` (a task Paused with its turn over goes to its agent
     /// again): `{id, frame}`; only to a host listing `host.work`.
@@ -5551,6 +5604,7 @@ const ROTATION: &[&str] = &[
 ];
 const DENIED: &[&str] = &["code", "reason", "revoked", "held"];
 const GRANT: &[&str] = &["statement", "signature", "encappedKey", "ciphertext"];
+const SIGNED: &[&str] = &["statement", "signature"];
 
 fn rotation(v: JsValue) -> JsResult<crate::custody::CustodyRotation> {
     io_js(v, ROTATION, "rotation")
@@ -6188,6 +6242,7 @@ pub fn unlock_pending_matches(pending: JsValue, hinted: JsValue) -> JsResult<boo
                 "request",
                 "signature",
                 "requestHash",
+                "ask",
             ],
             "pending",
         )?,
@@ -6323,6 +6378,316 @@ pub fn relay_custody_put_result_answers(put: String, result: String) -> JsResult
     err(crate::station::relay_custody_put_result_answers(
         put, result,
     ))
+}
+
+// ------------------------------------------------- `ask`, automatic unlock
+
+fn unlock_ask(v: JsValue) -> JsResult<crate::auto_unlock::UnlockAsk> {
+    io_js(v, &["by", "why", "machine"], "ask")
+}
+
+/// A custodian's check of a host's machine proof
+/// (`auto_unlock::verify_machine_proof`); `proof` `{type: "secure_enclave" |
+/// "tpm2", sig}` or `{type: "fingerprint", value}`. Throws `kind:
+/// "custody"` with the refusal as `code`.
+#[wasm_bindgen(js_name = verifyMachineProof)]
+pub fn verify_machine_proof(
+    log: &MembershipLog,
+    host_id: String,
+    request_hash: String,
+    proof: JsValue,
+) -> JsResult<()> {
+    err(crate::auto_unlock::verify_machine_proof(
+        log.0.clone(),
+        host_id,
+        request_hash,
+        serde_wasm_bindgen::from_value(proof).map_err(|e| bad(&format!("proof: {e}")))?,
+    ))
+}
+
+/// Whether a custodian's app grants a request by itself
+/// (`auto_unlock::unlock_check_request_auto`): `ask` as `unlockPendingRead`
+/// gave it, `evidence` `{ownChannel, lock?: {statement, signature},
+/// highestSeen, sameNetwork, onlyLink}` (`highestSeen` a bigint or a
+/// number). `{type: "release", checked}`, `checked` the
+/// `CheckedUnlockRequest` to build the grant from, or `{type: "ask_person",
+/// condition, reason}`. A refusal throws as `unlockCheckRequest`'s does.
+#[wasm_bindgen(js_name = unlockCheckRequestAuto)]
+#[allow(clippy::too_many_arguments)]
+pub fn unlock_check_request_auto(
+    log: &MembershipLog,
+    custodian: String,
+    held_json: Option<String>,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    now_ms: f64,
+    ask: JsValue,
+    evidence: JsValue,
+) -> JsResult<JsValue> {
+    use crate::auto_unlock::AutoUnlock;
+    const EVIDENCE: &[&str] = &[
+        "ownChannel",
+        "lock",
+        "highestSeen",
+        "sameNetwork",
+        "onlyLink",
+    ];
+    let decided = js_sys::Object::new();
+    let set = |key: &str, value: JsValue| js_sys::Reflect::set(&decided, &key.into(), &value);
+    match err(crate::auto_unlock::unlock_check_request_auto(
+        log.0.clone(),
+        custodian,
+        held_json,
+        statement,
+        signature,
+        ms(now_ms)?,
+        unlock_ask(ask)?,
+        io_js(evidence, EVIDENCE, "evidence")?,
+    ))? {
+        AutoUnlock::Release { checked } => {
+            set("type", "release".into())?;
+            set("checked", CheckedUnlockRequest(checked).into())?;
+        }
+        AutoUnlock::AskPerson { condition, reason } => {
+            set("type", "ask_person".into())?;
+            set("condition", condition.into())?;
+            set("reason", reason.into())?;
+        }
+    }
+    Ok(decided.into())
+}
+
+/// Host role: what a hardware key signs for one unlock request
+/// (`auto_unlock::machine_proof_input`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = machineProofInput)]
+pub fn machine_proof_input(
+    account: String,
+    host_id: String,
+    request_hash: String,
+) -> JsResult<Vec<u8>> {
+    err(crate::auto_unlock::machine_proof_input(
+        account,
+        host_id,
+        request_hash,
+    ))
+}
+
+/// Host role: the proof from a hardware key's signature, `kind`
+/// `"secure_enclave"` or `"tpm2"` (`auto_unlock::machine_proof_signed`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = machineProofSigned)]
+pub fn machine_proof_signed(kind: String, signature: Vec<u8>) -> JsResult<JsValue> {
+    ok(crate::auto_unlock::machine_proof_signed(kind, signature))
+}
+
+/// Host role: the `unlock_pending` that answers `re`
+/// (`auto_unlock::unlock_pending_message`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = unlockPendingMessage)]
+pub fn unlock_pending_message(
+    re: String,
+    unlock_id: String,
+    request: Vec<u8>,
+    signature: Vec<u8>,
+    ask: JsValue,
+) -> JsResult<String> {
+    err(crate::auto_unlock::unlock_pending_message(
+        re,
+        unlock_id,
+        request,
+        signature,
+        unlock_ask(ask)?,
+    ))
+}
+
+// ---------------------------- credential requests and a host's lock state
+
+/// An access request read strictly from its JSON
+/// (`cred_requests::cred_request_read`): `{requestId, reference, why,
+/// sessionId, projectId, repo, createdAt, expiresAt}`, an absent one `null`.
+#[wasm_bindgen(js_name = credRequestRead)]
+pub fn cred_request_read(json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_request_read(json))
+}
+
+/// A verified `cred_requested` hint.
+#[wasm_bindgen]
+pub struct CredRequestHint(Arc<crate::cred_requests::CredRequestHint>);
+
+/// A `cred_requested` hint's verification
+/// (`cred_requests::verify_cred_request_hint`).
+#[wasm_bindgen(js_name = verifyCredRequestHint)]
+pub fn verify_cred_request_hint(
+    hint_json: String,
+    log: &MembershipLog,
+    now_ms: f64,
+    verifier: &str,
+) -> JsResult<CredRequestHint> {
+    let verifier = match verifier {
+        "client" => PushVerifier::Client,
+        "relay" => PushVerifier::Relay,
+        _ => return Err(bad("verifier is client or relay")),
+    };
+    Ok(CredRequestHint(err(
+        crate::cred_requests::verify_cred_request_hint(
+            hint_json,
+            log.0.clone(),
+            ms(now_ms)?,
+            verifier,
+        ),
+    )?))
+}
+
+#[wasm_bindgen]
+impl CredRequestHint {
+    /// `{accountId, genesisHash, hostId, hostTrustGen, requestId}`.
+    pub fn request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.request())
+    }
+    /// `{type: "open", deviceId, encKid, sealedHash}` or `{type:
+    /// "resolved", reason, resolvedAt}`.
+    pub fn state(&self) -> JsResult<JsValue> {
+        to_js(&self.0.state())
+    }
+    #[wasm_bindgen(js_name = createdAt)]
+    pub fn created_at(&self) -> f64 {
+        self.0.created_at() as f64
+    }
+    #[wasm_bindgen(js_name = expiresAt)]
+    pub fn expires_at(&self) -> f64 {
+        self.0.expires_at() as f64
+    }
+    #[wasm_bindgen(js_name = ackJson)]
+    pub fn ack_json(&self) -> String {
+        self.0.ack_json()
+    }
+    pub fn json(&self) -> String {
+        self.0.json()
+    }
+    #[wasm_bindgen(js_name = checkSealed)]
+    pub fn check_sealed(&self) -> JsResult<()> {
+        err(self.0.check_sealed())
+    }
+    /// The request (as `credRequestRead`'s), opened with an X25519 key of a
+    /// software store (tests and tools).
+    #[cfg(feature = "software-keys")]
+    pub fn open(
+        &self,
+        store: &SoftwareKeyStore,
+        enc_key_id: String,
+        device_id: String,
+    ) -> JsResult<JsValue> {
+        ok(self.0.open_with(&*store.0, &enc_key_id, &device_id))
+    }
+}
+
+/// A `cred_requests_result` read from its message: `{id, re, requests}`.
+#[wasm_bindgen(js_name = credRequestsResultRead)]
+pub fn cred_requests_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_requests_result_read(
+        message_json,
+    ))
+}
+
+/// A `cred_answer_result` read from its message: `{id, re, requestId,
+/// outcome}`, `outcome` `"recorded"` or `"ended"`.
+#[wasm_bindgen(js_name = credAnswerResultRead)]
+pub fn cred_answer_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_answer_result_read(message_json))
+}
+
+/// A `host_lock_result` read from its message: `{id, re, counter}`.
+#[wasm_bindgen(js_name = hostLockResultRead)]
+pub fn host_lock_result_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::host_lock_result_read(message_json))
+}
+
+#[cfg(feature = "host")]
+const CRED_REQUEST: &[&str] = &[
+    "requestId",
+    "reference",
+    "why",
+    "sessionId",
+    "projectId",
+    "repo",
+    "createdAt",
+    "expiresAt",
+];
+
+/// Host role: a request's canonical JSON (`cred_requests::cred_request_json`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credRequestJson)]
+pub fn cred_request_json(request: JsValue) -> JsResult<String> {
+    err(crate::cred_requests::cred_request_json(io_js(
+        request,
+        CRED_REQUEST,
+        "request",
+    )?))
+}
+
+/// Host role: one of the four `host.creds` requests as the host reads it:
+/// `{type: "cred_requests" | "cred_answer" | "host_lock" | "unlock_begin",
+/// id, …}`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credsRequestRead)]
+pub fn creds_request_read(message_json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::creds_request_read(message_json))
+}
+
+/// Host role: the answer to the `cred_requests` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credRequestsResultMessage)]
+pub fn cred_requests_result_message(re: String, requests: Vec<JsValue>) -> JsResult<String> {
+    let requests = requests
+        .into_iter()
+        .map(|request| io_js(request, CRED_REQUEST, "request"))
+        .collect::<JsResult<Vec<_>>>()?;
+    err(crate::cred_requests::cred_requests_result_message(
+        re, requests,
+    ))
+}
+
+/// Host role: the answer to the `cred_answer` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credAnswerResultMessage)]
+pub fn cred_answer_result_message(
+    re: String,
+    request_id: String,
+    outcome: &str,
+) -> JsResult<String> {
+    err(crate::cred_requests::cred_answer_result_message(
+        re,
+        request_id,
+        io_name(outcome, "outcome")?,
+    ))
+}
+
+/// Host role: the answer to the `host_lock` `re`.
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = hostLockResultMessage)]
+pub fn host_lock_result_message(re: String, counter: u64) -> JsResult<String> {
+    err(crate::cred_requests::host_lock_result_message(re, counter))
+}
+
+/// Host role: a lock state's canonical JSON
+/// (`cred_requests::cred_state_json`).
+#[cfg(feature = "host")]
+#[wasm_bindgen(js_name = credStateJson)]
+pub fn cred_state_json(state: JsValue) -> JsResult<String> {
+    err(crate::cred_requests::cred_state_json(io_js(
+        state,
+        &["state", "since", "cause", "by", "lock", "defaults"],
+        "state",
+    )?))
+}
+
+/// The vectors only: a `cred` state read strictly
+/// (`cred_requests::cred_state_read`).
+#[cfg(feature = "test-vectors")]
+#[wasm_bindgen(js_name = credStateRead)]
+pub fn cred_state_read(json: String) -> JsResult<JsValue> {
+    ok(crate::cred_requests::cred_state_read(json))
 }
 
 // ------------------------------------------------------ K rotation v2

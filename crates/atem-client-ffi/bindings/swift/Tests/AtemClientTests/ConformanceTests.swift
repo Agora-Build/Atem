@@ -7,7 +7,8 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
-// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json), the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
@@ -6505,6 +6506,267 @@ final class ConformanceTests: XCTestCase {
             try eq(try book.offerKey(hint: verifyKeyHint(hintJson: js(hints[1]), log: logL(), nowMs: nowK, verifier: .client)), .ignoredAfterResolved)
         }
 
+        // Credential requests, lock states and automatic unlock over
+        // designs/protocol/fixtures/credentials/cred-requests-v1.json
+        // (designs/credentials.md "Requests", "Lock states", "Unlock"),
+        // against the credentials vectors' device list with the file's own
+        // hosts, and r9-vectors-push-hint's cred part.
+        let cq = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("cred-requests-v1.json"))))
+        let cqInputs = o(cq["inputs"])
+        let cqNow = o(credList["now"])
+        let cqLog = try MembershipLog.verify(accountId: s(credList["account_id"]), genesisHash: s(credList["genesis_hash"]),
+            entries: (a(credList["entries"]) + a(cqInputs["entries"])).map { js($0) },
+            now: HostClock(wallMs: u(cqNow["wall_ms"]), monoMs: u(cqNow["mono_ms"]), bootId: s(cqNow["boot_id"])))
+        // What `read` makes of the case's JSON: its value, or nil once the
+        // refusal's reason is the case's.
+        func cqRead<T>(_ c: [String: Any], _ read: (String) throws -> T) throws -> T? {
+            let expect = o(c["expect"])
+            let got: T
+            do {
+                got = try read(s(c["json"]))
+            } catch let e as AtemError {
+                guard case let .Invalid(code, detail) = e else { throw e }
+                try eq(code, "malformed", s(c["name"]))
+                try eq(detail, expect["refused"] as? String, s(c["name"]))
+                return nil
+            }
+            try eq(hlFlag(expect["accepted"]), true, s(c["name"]))
+            return got
+        }
+        // The host's message is the case's but for its fresh id.
+        func cqSame(_ c: [String: Any], _ message: String) throws {
+            func parts(_ json: String) throws -> (String, String) {
+                var m = o(try parsed(json))
+                var data = o(m["data"])
+                let id = s(data.removeValue(forKey: "id"))
+                m["data"] = data
+                return (canon(m), id)
+            }
+            let (got, want) = (try parts(message), try parts(s(c["json"])))
+            try eq(got.0, want.0, s(c["name"]))
+            try eq(got.1 != want.1, true, "a fresh id")
+        }
+        func cqProof(_ v: Any?) -> MachineProof {
+            let p = o(v)
+            switch s(p["kind"]) {
+            case "secure_enclave": return .secureEnclave(sig: Data(base64Encoded: s(p["sig"]))!)
+            case "tpm2": return .tpm2(sig: Data(base64Encoded: s(p["sig"]))!)
+            default: return .fingerprint(value: s(p["value"]))
+            }
+        }
+        check("credential requests: the access requests, read and written") {
+            for c in a(cq["requests"]).map(o) {
+                guard let request = try cqRead(c, { try credRequestRead(json: $0) }) else { continue }
+                try eq(request.expiresAt - request.createdAt, 86400000, s(c["name"]))
+                try eq(try credRequestJson(request: request), s(c["json"]), s(c["name"]))
+            }
+        }
+        check("credential requests: the host.creds messages both ways") {
+            let answers: [String: CredAnswer] = ["session": .session, "repo": .repo, "project": .project, "host": .host, "global": .global, "denied": .denied]
+            for c in a(cq["messages"]).map(o) {
+                if s(c["to"]) == "client" {
+                    switch s(c["op"]) {
+                    case "cred_requests_result":
+                        guard let result = try cqRead(c, { try credRequestsResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try credRequestsResultMessage(re: result.re, requests: result.requests))
+                    case "cred_answer_result":
+                        guard let result = try cqRead(c, { try credAnswerResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try credAnswerResultMessage(re: result.re, requestId: result.requestId, outcome: result.outcome))
+                    default:
+                        guard let result = try cqRead(c, { try hostLockResultRead(messageJson: $0) }) else { continue }
+                        try cqSame(c, try hostLockResultMessage(re: result.re, counter: result.counter))
+                    }
+                    continue
+                }
+                guard let request = try cqRead(c, { try credsRequestRead(messageJson: $0) }) else { continue }
+                let data = o(o(try parsed(s(c["json"])))["data"])
+                let id = s(data["id"])
+                let want: CredsRequest
+                switch s(data["op"]) {
+                case "cred_requests": want = .credRequests(id: id)
+                case "cred_answer": want = .credAnswer(id: id, requestId: s(data["request_id"]), answer: answers[s(data["answer"])]!)
+                case "host_lock":
+                    let lock = o(data["lock"])
+                    want = .hostLock(id: id, lock: CredSigned(statement: Data(base64Encoded: s(lock["statement"]))!, signature: Data(base64Encoded: s(lock["signature"]))!))
+                default: want = .unlockBegin(id: id)
+                }
+                try eq(request, want, s(c["name"]))
+            }
+        }
+        check("unlock: what an unlock_pending says of itself") {
+            for c in a(cq["asks"]).map(o) {
+                guard let pending = try cqRead(c, { try unlockPendingRead(messageJson: $0) }) else { continue }
+                let ask = o(o(o(try parsed(s(c["json"])))["data"])["ask"])
+                let by: UnlockAskedBy
+                switch s(ask["by"]) {
+                case "auto": by = .auto
+                case "person": by = .person
+                default: by = .session(sessionId: s(ask["session_id"]))
+                }
+                let want = UnlockAsk(by: by, why: ask["why"] as? String, machine: ask["machine"].map { cqProof($0) })
+                try eq(pending.ask, want, s(c["name"]))
+                try cqSame(c, try unlockPendingMessage(re: pending.re, unlockId: pending.unlockId, request: pending.request, signature: pending.signature,
+                    ask: pending.ask))
+            }
+        }
+        check("unlock: the machine proofs") {
+            for c in a(cq["machine_proofs"]).map(o) {
+                let (host, requestHash) = (s(c["host_id"]), s(c["request_hash"]))
+                let proof = cqProof(c["proof"])
+                if let refused = o(c["expect"])["refused"] as? String {
+                    try eq(try custodyRefusal { try verifyMachineProof(log: cqLog, hostId: host, requestHash: requestHash, proof: proof) }.0, refused,
+                        s(c["name"]))
+                } else {
+                    try verifyMachineProof(log: cqLog, hostId: host, requestHash: requestHash, proof: proof)
+                }
+                guard let raw = c["key_signature"] as? String else { continue }
+                try eq(hex(try machineProofInput(account: s(cqInputs["account"]), hostId: host, requestHash: requestHash)), s(c["input"]), s(c["name"]))
+                // The hardware key's own signature has a high S; the proof's
+                // is low.
+                try eq(try machineProofSigned(kind: s(o(c["proof"])["kind"]), signature: unhex(raw)), proof, s(c["name"]))
+            }
+            try throwsCode("malformed") {
+                try verifyMachineProof(log: cqLog, hostId: "host-tpm", requestHash: String(repeating: "ab", count: 32), proof: .tpm2(sig: Data(count: 63)))
+            }
+        }
+        check("unlock: automatic unlock, and its grant that asks nobody") {
+            let store = SoftwareKeyStore()
+            let manager = a(hlInputs["signers"]).map(o).first { s($0["device_id"]) == "mgr-1" }!
+            try store.insertP256(keyId: "mgr-1/auth", secret: unhex(s(manager["secret"])))
+            let auto = o(cq["auto"])
+            var released = 0
+            for c in a(auto["cases"]).map(o) {
+                let name = s(c["name"])
+                let pending = try unlockPendingRead(messageJson: s(c["pending"]))
+                let evidence = o(c["evidence"])
+                let at = u(c["now"])
+                let expect = o(c["expect"])
+                let held = (c["held"] as? String).map { s(o(auto["copies"])[$0]) }
+                let given = AutoUnlockEvidence(ownChannel: hlFlag(evidence["own_channel"]),
+                    lock: (evidence["lock"] as? [String: Any]).map { credSigned($0) }, highestSeen: try hlNumber(evidence["highest_seen"]),
+                    sameNetwork: hlFlag(evidence["same_network"]), onlyLink: hlFlag(evidence["only_link"]))
+                func run() throws -> AutoUnlock {
+                    try unlockCheckRequestAuto(log: cqLog, custodian: s(c["custodian"]), heldJson: held, statement: pending.request,
+                        signature: pending.signature, nowMs: at, ask: pending.ask, evidence: given)
+                }
+                if let refused = expect["refused"] as? String {
+                    let refusal = try custodyRefusal { _ = try run() }
+                    try eq(refusal.0, refused, name)
+                    try eq(refusal.2 != nil, true, "\(name): the denial to send")
+                    continue
+                }
+                switch try run() {
+                case let .askPerson(condition, reason):
+                    try eq(UInt64(condition), u(expect["condition"]), name)
+                    try eq(reason, s(expect["reason"]), name)
+                case let .release(checked):
+                    try eq(hlFlag(expect["released"]), true, name)
+                    guard case .autoRelease = checked.verdict() else { throw Failure(description: "\(name): not auto_release") }
+                    try eq(checked.mode(), nil as UnlockMode?, name)
+                    let request = try UnlockGrantRequest(log: cqLog, checked: checked, storageKey: unhex(s(auto["storage_key"])), nowMs: at,
+                        keyId: "mgr-1/auth")
+                    let sr = request.signRequest()
+                    try eq(sr.purpose, .unlockGrantRoutine, name)
+                    try eq(sr.freshConfirmation, false, name)
+                    try eq(request.confirmations(), [], name)
+                    let grant = try signUnlockGrant(provider: store.provider(), request: request, confirmed: [], log: cqLog, clock: FixedCustodianClock(at))
+                    try eq(try unlockCheckGrant(log: cqLog, grant: grant, request: pending.request, accountId: s(cqInputs["account"]),
+                        deviceId: "host-tpm").signer(), "mgr-1", name)
+                    released += 1
+                }
+            }
+            try eq(released, 4)
+        }
+        check("lock states: read and written") {
+            let causes: [String: CredCause] = ["start": .start, "command": .command, "manager": .manager, "session_end": .sessionEnd,
+                "removed": .removed, "grant": .grant]
+            for c in a(cq["states"]).map(o) {
+                guard let state = try cqRead(c, { try credStateRead(json: $0) }) else { continue }
+                let wire = o(try parsed(s(c["json"])))
+                let lock: LockState
+                switch s(wire["state"]) {
+                case "locked": lock = .locked
+                case "unlocked": lock = .unlocked
+                default: lock = .session(sessions: a(wire["sessions"]).map(s))
+                }
+                let defaults = a(wire["defaults"]).map(o).map { d -> HostDefault in
+                    let scope: DefaultScope
+                    if let projectId = d["project_id"] as? String { scope = .project(projectId: projectId) }
+                    else if let sessionId = d["session_id"] as? String { scope = .session(sessionId: sessionId) }
+                    else { scope = .host }
+                    return HostDefault(service: s(d["service"]), reference: s(d["ref"]), scope: scope)
+                }
+                let want = CredState(state: lock, since: u(wire["since"]), cause: causes[s(wire["cause"])]!, by: wire["by"] as? String,
+                    lock: u(wire["lock"]), defaults: defaults)
+                try eq(state, want, s(c["name"]))
+                try eq(try credStateJson(state: state), s(c["json"]), s(c["name"]))
+            }
+        }
+        check("cred_requested hints: verify, open, acks, refusals and the other kinds") {
+            let hints = a(push["cred_requested"]).map(o)
+            let details = a(push["cred_requested_details"]).map(o)
+            let at = u(push["verifier_now"])
+            let reasons: [String: CredRequestReason] = ["approved": .approved, "denied": .denied, "ended": .ended]
+            let secrets = o(push["recipient_secrets"])
+            let store = SoftwareKeyStore()
+            for device in ["dev-mac", "dev-phone"] { try store.insertX25519(keyId: "\(device)/enc", secret: unhex(s(secrets[device]))) }
+            let provider = store.provider()
+            func read(_ h: Any, _ now: UInt64, _ verifier: PushVerifier) throws -> CredRequestHint {
+                try verifyCredRequestHint(hintJson: js(h), log: logL(), nowMs: now, verifier: verifier)
+            }
+            for (i, h) in hints.enumerated() {
+                _ = try read(h, at, .relay)
+                let hint = try read(h, at, .client)
+                let body = o(h["body"])
+                try hint.checkSealed()
+                try eq(canon(try parsed(hint.ackJson())), canon(a(push["cred_requested_acks"])[i]))
+                try eq(hint.expiresAt() - hint.createdAt(), 900000)
+                try eq(hint.request().requestId, s(body["request_id"]))
+                switch hint.state() {
+                case let .open(deviceId, _, _):
+                    let request = try hint.open(provider: provider, encKeyId: "\(deviceId)/enc", deviceId: deviceId)
+                    try eq(try credRequestJson(request: request), s(details[i]["plain_jcs"]))
+                    let other = deviceId == "dev-mac" ? "dev-phone" : "dev-mac"
+                    try throwsCode("malformed") { _ = try hint.open(provider: provider, encKeyId: "\(other)/enc", deviceId: other) }
+                case let .resolved(reason, resolvedAt):
+                    try eq(reason, reasons[s(body["reason"])]!)
+                    try eq(resolvedAt, u(body["resolved_at"]))
+                }
+                try throwsCode("malformed") { _ = try verifyPushHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+                try throwsCode("malformed") { _ = try verifyUnlockHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+                try throwsCode("malformed") { _ = try verifyKeyHint(hintJson: js(h), log: logL(), nowMs: at, verifier: .client) }
+            }
+            for c in a(push["cred_requested_invalid"]).map(o) {
+                for field in ["client", "relay"] {
+                    let v: PushVerifier = field == "client" ? .client : .relay
+                    let then = u(c["now"])
+                    let book = PushHintBook()
+                    for i in a(c["book"]) { _ = try book.offerCredRequest(hint: read(hints[Int(u(i))], then, v)) }
+                    var got = "accepted"
+                    do {
+                        _ = try book.offerCredRequest(hint: read(c["hint"]!, then, v))
+                    } catch let e as AtemError {
+                        got = codeOf(e).0
+                    }
+                    try eq(got, s(c[field]), "\(s(c["name"])) (\(field))")
+                }
+            }
+            for c in a(push["cred_cross_kind"]).map(o) where s(c["verifier"]) == "cred" {
+                try throwsCode(s(c["code"])) { _ = try read(a(push[s(c["from"])])[Int(u(c["index"]))], at, .client) }
+            }
+            for c in a(push["cred_requested_invalid_acks"]).map(o) {
+                try throwsCode("malformed") { _ = try pushAckMessage(acks: [js(c["ack"]!)]) }
+            }
+            let book = PushHintBook()
+            let about = try read(hints[0], at, .client).request()
+            try eq(try book.offerCredRequest(hint: read(hints[0], at, .client)), .accepted)
+            try eq(try book.offerCredRequest(hint: read(hints[0], at, .client)), .idempotent)
+            try eq(try book.isCredRequestResolved(request: about), false)
+            try eq(try book.offerCredRequest(hint: read(hints[3], at, .client)), .accepted)
+            try eq(try book.isCredRequestResolved(request: about), true)
+            try eq(try book.offerCredRequest(hint: read(hints[1], at, .client)), .ignoredAfterResolved)
+        }
+
         // ----------------------- the field seal and a project's repos document
         let pr = try load("projects/project-repos-v1")
         let prKeys = o(o(pr["inputs"])["k"])
@@ -6753,7 +7015,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 239)
+        XCTAssertEqual(passed, 246)
     }
 }
 

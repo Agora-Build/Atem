@@ -1632,9 +1632,10 @@ once; the first valid grant wins.
   `re` on each answer, errors session-v1 §7's `error{re, code, detail?}`,
   no `request_id`: the `unlock_id` is the idempotency key). The custodian
   opens a channel to the host and sends `unlock_get{id, unlock_id}`.
-  - The answer is `unlock_pending{re, unlock_id, request, signature}`: the
-    `atem-unlock-request-v1` bytes and the unlock-auth signature, standard
-    base64. The custodian checks that the request bytes' SHA-256 is the
+  - The answer is `unlock_pending{re, unlock_id, request, signature, ask}`:
+    the `atem-unlock-request-v1` bytes and the unlock-auth signature,
+    standard base64, and who asks ([credentials.md](credentials.md),
+    "Unlock"). The custodian checks that the request bytes' SHA-256 is the
     hint's `request_hash`.
   - It answers with `unlock_answer{id, unlock_id, grant | denied}`,
     exactly one of the two: today's `unlockGrant` shape (`grant`,
@@ -1814,7 +1815,8 @@ denial is `owner_denied` ("Deny and revoke" too, with `revoked`), and ends
 the unlock. Every grant needs a fresh confirmation: §R9.6's
 5-minute reuse (rule 3) never applies, and the shared core signs grants
 under a `SigningPurpose` that asks every time, as for credentials. The only
-exception is a policy auto-unlock inside W (build step 7). The stale-key
+exception is an automatic unlock inside W, under the five conditions of
+[credentials.md](credentials.md), "Unlock". The stale-key
 path needs a second, distinct confirmation, after the first. It shows the
 key's age and is never remembered, batched or reused.
 
@@ -1822,8 +1824,11 @@ Built in the shared core (row 3): `custody::unlock::check_request` runs
 the seven checks in this order (every adjacent pair pinned by a test) and
 gives the `Verdict` with the confirmations it takes (`prompt`: fresh;
 `stale_key_prompt`: fresh, then the stale-key confirmation with its facts,
-only through the stale-key path beyond W; `auto_release`: none, never
-beyond W), or the `DeniedCode` (with `held` for `storage_kid_not_current`).
+only through the stale-key path beyond W), or the `DeniedCode` (with `held` for `storage_kid_not_current`).
+The verdict `auto_release` (no confirmation, never beyond W) is
+`custody::unlock::check_request_auto`'s alone: checks 1 to 6, then the five
+conditions, the last of them W; the first that fails sends the custodian to
+its owner.
 The request is `custody::unlock::UnlockRequest`, the one definition the
 host's `src/memory/` re-exports (plan ruling O29). A request's `time` is
 compared at the millisecond: exactly 300 s and exactly W still pass.
@@ -2277,7 +2282,7 @@ sealed file.
        is an example, not byte-normative.
      - It is a second, distinct confirmation after the grant's own, and
        is never remembered, batched or reused. Every grant needs a fresh
-       confirmation anyway; only a policy auto-unlock inside W needs none.
+       confirmation anyway; only an automatic unlock inside W needs none.
      - Auto-unlock never releases beyond W.
      - The clocks close three gaps:
        - The host dates a copy on its delegated clock `D`, which never
@@ -2869,15 +2874,15 @@ is derived by the script's replay, reader and rules, not typed.
     refusal carrying a forged copy, the host's own copy below the put
     with the log pruned (else a false alarm), and an older generation's
     put answered with the newer generation's copy.
-- **10 unlock requests and 13 custodian checks of them**:
+- **10 unlock requests and 11 custodian checks of them**:
   - `prompt` (one fresh confirmation), and `storage_kid_not_current` with
     the held kid and epoch;
   - `bad_request` twice, `time`, `no_custody` and `not_a_custodian`;
   - the window: `prompt` at exactly W, `copy_too_old` 1 s past it, the
     `stale_key_prompt` at 10 days (its days, host and date, `created_at` +
     24 hours, and two confirmations; its `text` is an example, not
-    byte-normative), auto-unlock within W (`auto_release`, none) and past
-    it (`copy_too_old`);
+    byte-normative); the automatic unlocks are
+    `credentials/cred-requests-v1.json`'s;
   - a custodian clock set back below its high-water mark (`copy_too_old`).
 - **5 release logs**: an alarm an hour past the newer copy; none for a
   release before it; none for a late second custodian 3 minutes after it;
@@ -2961,7 +2966,7 @@ legacy migration, no `atem pair verify --again`) has since withdrawn item
      custodian is active.
 9. **A custodian's checks of a request.** It releases only its copy's kid,
    and `held` lets the host retry once. Every grant takes a fresh owner
-   confirmation (no 5-minute reuse); only a policy auto-unlock inside W
+   confirmation (no 5-minute reuse); only an automatic unlock inside W
    takes none.
 10. **The home's branch** (changed). Withdrawn (owner decision
     2026-12-16): no host migrates; every existing host pairs again ("No

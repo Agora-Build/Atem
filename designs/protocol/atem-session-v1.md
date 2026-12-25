@@ -2228,7 +2228,7 @@ What it does now:
 | `atem-membership-entry` | `atem-membership-entry-v1` | a manager at `seq-1`, or the current recovery key (R9.5) |
 | (`kit_sig` beside a `set_recovery_key` entry with `kit: "current"`) | `atem-recovery-cosign-v1` over the same `jcs(body)` | the current recovery key (R9.5) |
 | `atem-browser-grant` | `atem-browser-grant-v1` | a native member with `control` (R9.6) |
-| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, wherever `host.delegated` is, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16) |
+| `atem-push-hint` | `atem-push-hint-v1` | the host's `host_channel_key` (R9.9; the open and resolved approval hints, and the planned `outcome_unknown` kind, which has the same label and seal domain `atem-push-seal-v1`; and, agreed for Atem #234 (#120 7727695614), the `unlock_requested` kind, open and resolved: e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::push`, R9.9; sent by every host with a pinned list since the cutover, R9.15; and the `task_status` kind, designs/offline-tasks.md §4.4, sent by every host listing `host.task_hints`, wherever `host.delegated` is, R9.9; and, agreed for Atem #234 (K rotation v2), the `key_needed` kind, open and resolved: e2e-encryption.md "K rotation v2 (#234)"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.16; and the `cred_requested` kind, open and resolved: designs/credentials.md "Requests"; built in the shared core, `atem_client::push`, R9.9; not yet sent by a host, R9.17) |
 | `atem-seen` | `atem-seen-v1` | the host's `host_channel_key` (R9.9) |
 | `atem-host-route` | `atem-host-route-v1` | the host's `host_channel_key` (R9.7b) |
 | (retired) `atem-host-route-proxy` | `atem-host-route-proxy-v1` | none: the local route proof through Astation's `:8080` proxy is removed (owner decision 2026-12-20, R9.7b); the label is never used again |
@@ -2242,6 +2242,7 @@ What it does now:
 | `atem-custody` (a host's copy of its storage key for one unlock custodian; agreed for Atem #234, #120 7727695614, e2e-encryption.md "Unlock custody (#234)"; built in the shared core, `atem_client::custody`) | `atem-custody-v1`; its sealed part's HPKE `info` begins with the seal label `atem-custody-seal-v1` | the host's `host_channel_key`: the `host_key` of its newest `add_host`, whose generation the body names (an older generation's copy is refused by the Station and by custodians) |
 | (`atem-unlock-grant-v2`, an unlock custodian's grant; agreed for Atem #234, the same section; built in the shared core, `atem_client::custody::unlock`) | `atem-unlock-grant-v2` over fields, never a body: `enc([label, account, signer, device_id, storage_kid, request_hash, sealed_hash])` | a custodian: a current native member holding `manage` at the host's committed head, whose `auth_key` is P-256, named by the statement's `signer`, with a fresh confirmation every time (or, on a host with no list pinned, its home Astation, checked with the `astation_sign_pub` it pinned). A host signs none |
 | (`atem-unlock-request-v1`, a host's unlock request; e2e-encryption.md "Wire messages (build step 2a)", unchanged by Atem #234; its one definition in the shared core, `atem_client::custody::unlock`) | `atem-unlock-request-v1` over fields, never a body: `enc([label, account, device_id, boot_id, ticket, e_pub, nonce, u64(time), storage_kid])` | the host's unlock-auth key (Ed25519), which a custodian takes from the copy it holds (`unlock_auth_pub`) |
+| (`atem-machine-proof-v1`, a host's proof, beside an unlock request, that it runs on the machine it registered; designs/credentials.md "Unlock", "The machine proof"; built in the shared core, `atem_client::custody::unlock`) | `atem-machine-proof-v1` over fields, never a body: `enc([label, account, host_id, request_hash])` | the host's hardware key (P-256), the `machine` of its newest `add_host` with kind `secure_enclave` or `tpm2`; a `fingerprint` signs nothing |
 | (`astation-custody-read-v1`, reserved for Atem #234, the same section; in the shared core as a reserved string only, `domain::ASTATION_CUSTODY_READ`, no signing label until Astation gives the challenge's format) | `astation-custody-read-v1` over the Station's short-lived read challenge (its format is Astation's) | an unlock custodian's `auth_key`, a routine signature with no owner confirmation, to read its custody copies |
 | (`astation-rows-request-v1`, reserved; designs/memory-and-vault-scopes.md; in the shared core as a reserved string only, `domain::ASTATION_ROWS_REQUEST`, no signing label: the request is Astation's format and the apps build it) | `astation-rows-request-v1` over an app's request to its Station for memory, skill and vault rows | the app's device `auth_key` (a manager's) |
 | (`astation-host-unlocked-v1`, reserved; designs/credentials.md "Unlock"; in the shared core as a reserved string only, `domain::ASTATION_HOST_UNLOCKED`, no signing label: the report is Astation's format) | `astation-host-unlocked-v1` over a custodian's report to its Station that a host accepted its grant and was unlocked | an unlock custodian's `auth_key` |
@@ -2273,7 +2274,8 @@ rotation v2 (#234)").
 Vectors: `r9-vectors-encoding`, `r9-vectors-keys`; control records:
 `r9-vectors-host-work-control`; the envelopes and results,
 `r9-vectors-host-envelope`; account Credentials:
-`designs/protocol/fixtures/credentials/credentials-v1.json`; unlock
+`designs/protocol/fixtures/credentials/credentials-v1.json`; credential
+requests and the machine proof: `credentials/cred-requests-v1.json`; unlock
 custody: `designs/protocol/fixtures/custody/custody-v1.json`; K rotation
 v2: `designs/protocol/fixtures/keys/keys-v1.json`.
 
@@ -3526,7 +3528,7 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 
 | kind | proof | principal | permissions |
 |---|---|---|---|
-| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`: the release opt-ins `[host_senders] enabled = true` or `[delegated] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16) |
+| `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`: the release opt-ins `[host_senders] enabled = true` or `[delegated] enabled = true`, or the debug hook; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
 | `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work (step 3's shared core; a host uses it only with `host.senders`, the release opt-in or the debug hook): `host:<host_id>`, a sender in envelopes and route principals only | — |
@@ -4489,7 +4491,7 @@ readers of its own.
 | op | dir | fields |
 |---|---|---|
 | `hello` | C→H (the `finish` plaintext) | `revision: 9` (required), `proof{principal, sig}` (`sig` = `sig_c`, b64u), `membership{head{seq,hash}, entries, more?}`, `grant?` (signed grant, browser only); no `resume` |
-| `welcome` | H→C (first record) | r8 fields (`revision: 9`, `features`) plus `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, projects?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"; **Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392)**), `display_name?` (what a person calls the host, any script: a string in its canonical form by the shared core's rule, `atem_client::identity::DisplayName` (NFC, White_Space trimmed, 1–64 scalar values, no Cc, Cf (but ZWJ and ZWNJ between two visible characters and the tag characters of a flag tag sequence), Zl, Zp or Co character, not blank-like only), read strictly, absent rather than `null`, a malformed one refusing the welcome; Atem's runtime sends it to native members only; designs/atem-identity.md, vectors `session/identity-v1.json` and `r9-vectors-delegated-wire`'s `welcome`; **Atem's proposal, for Astation's agreement**, no feature name: Atem and Astation upgrade together, owner 2026-12-16, and the rule and its Unicode data change only so or behind a feature name, since a reader refuses the whole welcome for a name its own rule refuses; an app shows it beside the `atem_id`, never in its place, in a bidi isolate, and reads a name from any other path by the same rule: designs/atem-identity.md "Showing a name", asks for Astation's agreement) |
+| `welcome` | H→C (first record) | r8 fields (`revision: 9`, `features`) plus `principal` (string), `client_kind` (`native`/`service`/`browser`), `permissions`, `scope?` (service/browser: `{ops, sessions?, projects?}`), `head{seq,hash}` (after the carriage), `pending_recovery` (always present, possibly empty: `[{entry_hash, seq, action, subject, effective_at}]`, R9.5), `channel_id`, `authorization_ms_left`, `verifier?` (`{version, actions}`, the host verifier's inventory, read strictly, absent rather than `null`; R9.2 "How a verifier reports itself"; **Atem's proposal, agreed with Astation (2026-11-13, #120 comment 6848326392)**), `display_name?` (what a person calls the host, any script: a string in its canonical form by the shared core's rule, `atem_client::identity::DisplayName` (NFC, White_Space trimmed, 1–64 scalar values, no Cc, Cf (but ZWJ and ZWNJ between two visible characters and the tag characters of a flag tag sequence), Zl, Zp or Co character, not blank-like only), read strictly, absent rather than `null`, a malformed one refusing the welcome; Atem's runtime sends it to native members only; designs/atem-identity.md, vectors `session/identity-v1.json` and `r9-vectors-delegated-wire`'s `welcome`; **Atem's proposal, for Astation's agreement**, no feature name: Atem and Astation upgrade together, owner 2026-12-16, and the rule and its Unicode data change only so or behind a feature name, since a reader refuses the whole welcome for a name its own rule refuses; an app shows it beside the `atem_id`, never in its place, in a bidi isolate, and reads a name from any other path by the same rule: designs/atem-identity.md "Showing a name", asks for Astation's agreement), `cred?` (the host's lock state, to native members only, read strictly, absent rather than `null`, a malformed one refusing the welcome; R9.17) |
 | `membership` | C→H | `entries` (R9.3) → `membership_head{re, head}` |
 | `membership_head` | H→C | `head`, `pending_recovery` (event when Atem's head moves or a pending entry changes state; reply with `re`) |
 | `revoke_grant` | C→H | `grant_id` → `grant_revoked{re}` (issuer or a member with `control`) |
@@ -4499,13 +4501,15 @@ readers of its own.
 | `host_senders_status` | C→H | `id` → `host_senders_status_result{re}` (feature `host.senders.status`, listed in every r9 welcome, hosting on or off; strict JSON of at most 512 bytes; native members holding `manage` at the head, checked by the host on every request, any other caller `forbidden`; a held list `busy`; host-work-v1 §11.5 "Host sender status") |
 | `host_senders_status_result` | H→C | `re`, `state`: `disabled` (not opted in), `paused` (opted in, but the host can't offer host work now: hosting off) or `enabled` (host-work-v1 §11.5) |
 | `unlock_get` | C→H | `id`, `unlock_id` → `unlock_pending{re}` (feature `host.unlock`; an unlock custodian at the host's committed head; R9.15) |
-| `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64 (R9.15) |
+| `unlock_pending` | H→C | `re`, `unlock_id`, `request` (the `atem-unlock-request-v1` statement's bytes, 1 byte to 1 KiB), `signature` (its 64-byte unlock-auth signature), each standard base64, `ask` (who asks for the unlock, and the machine proof) (R9.15) |
 | `unlock_answer` | C→H | `id`, `unlock_id`, and exactly one of `grant` (today's `unlockGrant` shape) and `denied{code, reason, revoked?, held?}` → `unlock_result{re}` (feature `host.unlock`; an unlock custodian; R9.15) |
 | `unlock_result` | H→C | `re`, `unlock_id`, `outcome`: `accepted`, `recorded`, `refused` or `ended` (R9.15) |
 | `key_get` | C→H | `id` → `key_info{re}` (feature `host.keys`; a custodian at the host's committed head; R9.16; built in the shared core and served by a host with a pinned list) |
 | `key_info` | H→C | `re`, `device_id`, `device_pub` (32 bytes, standard base64), `head{seq, hash}`, `current_kid`, `locked`, `held`, `lacking`, `state` (`{kid, mode}` or `null`), `need` (`grant`, `state`, `on` or `null`), `pending` (0 to 8), `migration` (`{kid, state_hash, remaining, key_proof}` or `null`) (R9.16) |
 | `key_put` | C→H | `id`, `state?` (an `atem-account-state-v2` wire), `grants` (0 to 8 `atem-grant-v2` wires), at least one item → `key_put_result{re}` (feature `host.keys`; a custodian; R9.16) |
 | `key_put_result` | H→C | `re`, `state?`, `grants`: one `{outcome, code?, detail?}` per item, the grants in the request's order, `outcome` `applied`, `duplicate`, `pending` or `refused` (R9.16) |
+| `cred_requests`, `cred_answer`, `host_lock`, `unlock_begin` | C→H | designs/credentials.md "Requests" and "Unlock" → `cred_requests_result{re}`, `cred_answer_result{re}`, `host_lock_result{re}`, `unlock_pending{re}` (feature `host.creds`; a custodian at the host's committed head; R9.17) |
+| `cred_changed` | H→C | `id`, `cred`: the host's lock state changed (an event, to each attached native member; R9.17) |
 | `workspace_list` | C→H | `id`, `host`, `root?`, `project?` (exact filters, both together when both are named) → `host_work_result{re}`, `result` `{kind: "workspaces", roots, repos: [{repo, refs}], workspaces: [{id, root, path, kind, project, state, ref?, branch?, sessions, last_used, dirty, unpushed, reason?}], more}`: the host's bounds and the workspaces it knows that the caller may use, at most 256 (the most recently used), sorted by `id`, `more` only with a full list (feature `host.workspaces`, listed with hosting on; the `launch` op, and a profile the caller may launch; a scoped caller sees only its projects; `busy` "reading the workspaces' projects" while the host reads its directories; host-work-v1 §3 "Workspaces"; the op and its result's form **agreed with Astation, #120 comment 7476817767**, the details marked there, the `busy` reads and what is left out among them, Atem's readings, host-work-v1 §3's "Atem's readings, for Astation") |
 | `workspace_browse` | C→H | `id`, `host`, `root`, `path` (`""`: the root) → `host_work_result{re}`, `result` `{kind: "browse", root, path, entries: [{name, git, project?, workspace_id?, in_use}], more}`: one directory's subdirectories under a root, at most 256, the first by name, no cursor (feature `host.workspaces`; the `launch` op, and a profile the caller may launch; a path outside the roots or no directory `forbidden`; `busy` "reading the directory" while the host reads it; host-work-v1 §3 "Workspaces"; the op and its result's form **agreed with Astation, #120 comment 7476817767**, the details marked there, the `busy` read and what is left out among them, Atem's readings, host-work-v1 §3's "Atem's readings, for Astation") |
 | `workspace_delete` | C→H | `id`, `host`, `request_id`, `workspace_id`, `discard?` (`true` or absent) → `host_work_result{re}`, `result` `{kind: "workspace_deleted", request_id, workspace_id}` (feature `host.workspaces`; the `view` op; `busy` "deleting workspaces isn't available yet" until created workspaces are built; host-work-v1 §3 "Workspaces") |
@@ -4537,7 +4541,8 @@ readers of its own.
   `unlock_answer` on one that doesn't list `host.unlock` (detail
   `host.unlock is not advertised`; R9.15), and `key_get` and `key_put` on
   one that doesn't list `host.keys` (detail `host.keys is not advertised`;
-  R9.16). The host-work ops of a feature it doesn't list are
+  R9.16), and the four requests of R9.17 on one that doesn't list
+  `host.creds` (detail `host.creds is not advertised`). The host-work ops of a feature it doesn't list are
   host-work-v1's (`busy`, detail naming the feature, host-work-v1 §11.2
   and §11.3; `busy` also while hosting is off, §1).
 - One principal may have several attachments (a phone and its widget);
@@ -4982,6 +4987,29 @@ with a `state`:
   the suppression and message bounds of the unlocks. The relay must accept
   the kind before a host sends it.
 
+**`cred_requested` hint** (designs/credentials.md "Requests"; built in the
+shared core, `atem_client::push`, exported by the bindings as
+`verify_cred_request_hint`, `CredRequestHint` and
+`PushHintBook::offer_cred_request`; not yet sent by a host, R9.17). A host
+asks every custodian at its committed head for access to a credential an agent
+or a person named. Another body of the same `type` and label, told apart by
+`kind`, with a `state`: the `unlock_requested` hint in everything (its fields,
+its seal, its identity, its acks, its verification, a resolved hint that
+dominates its opens, delivery, schedule and collapse) but this:
+
+- its id is the access request's `request_id`, in the body, in the seal's
+  `info` (`"cred_requested", request_id`) and in the `push_ack` entry
+  (`"kind":"cred_requested"`);
+- the sealed plaintext is the whole request, `jcs` of credentials.md's
+  object; a custodian refuses at open one whose `request_id` isn't the
+  hint's (`malformed`);
+- the window is at most 900 000 ms, and the host's hints carry exactly that
+  from when each was signed, the resolved hint too (its `created_at` is its
+  `resolved_at`): a request lasts 24 hours, its hints 15 minutes. When a hint
+  ends the request stays open on the host (`cred_requests`), and that
+  custodian gets no second open hint for it;
+- the resolved hint's `reason` is `approved`, `denied` or `ended`.
+
 **Verification** (relay and clients; `now` is the verifier's clock):
 signature by the newest `add_host` key of `host_id` in its verified log;
 account/genesis/host binding; `expires_at > created_at`; `expires_at −
@@ -5164,7 +5192,16 @@ verifier refuses or takes at its clock after the hints its `book` lists
 (`key_needed_invalid_acks`); run by `crates/atem-client/tests/key_carrier.rs`
 (which writes them, `write_key_push_vectors`, ignored), the bindings'
 `tests/account_key.rs` and conformance suites, and the Python checker.
-R9.16's ops and the statements are `keys/keys-v1.json`'s.
+R9.16's ops and the statements are `keys/keys-v1.json`'s. And the
+`cred_requested` hints: one request's opens to two custodians and another's
+to one, both resolved hints (`approved`, `ended`), their HPKE inputs and ack
+entries (`cred_requested`, `cred_requested_details`, `cred_requested_acks`),
+31 refused or taken cases (`cred_requested_invalid`), the relay's verdicts
+over sequences, each kind's verifier refusing the others
+(`cred_cross_kind`) and ack entries that don't read; run by
+`crates/atem-client/tests/cred_request_hint.rs` (which writes them,
+`write_cred_push_vectors`, ignored), the bindings' `tests/cred_requests.rs`
+and conformance suites, and the Python checker.
 
 ### R9.10 Several devices at once
 
@@ -6175,9 +6212,13 @@ atem-client-bindings.md "Unlock custody (#234)"). The host's side is built
   `unsupported_version` (detail `host.unlock is not advertised`), and the
   client core sends neither to it ("host feature not available").
 - **`unlock_get{id, unlock_id}` → `unlock_pending{re, unlock_id, request,
-  signature}`**: the `atem-unlock-request-v1` statement's exact bytes (1
-  byte to 1 KiB) and its 64-byte unlock-auth signature, each standard
-  base64 with canonical padding. The request's SHA-256 must be the hint's
+  signature, ask}`**: the `atem-unlock-request-v1` statement's exact bytes
+  (1 byte to 1 KiB) and its 64-byte unlock-auth signature, each standard
+  base64 with canonical padding, and `ask`, `{by, session_id?, why?,
+  machine?}`: who asks for the unlock (`auto`, `person` or `session`), for
+  which session, why, and the machine proof (designs/credentials.md
+  "Unlock"). `ask` is required and isn't signed. `unlock_begin` (R9.17) is
+  answered with the same message. The request's SHA-256 must be the hint's
   sealed `request_hash`: the client core checks it
   (`Attached::send_unlock_get` takes what the custodian opened from its
   hint, and an `unlock_pending` whose request isn't that one is a
@@ -6465,3 +6506,33 @@ four messages with readers of its own and checks every statement's
 signature, every grant's seal and every migration report's proof (the
 judgements and books are the generator's own model of e2e-encryption.md's
 text, which the core's runners match outcome for outcome).
+
+### R9.17 A host's credentials (`host.creds`; built in the shared core, not yet on the host)
+
+[credentials.md](../credentials.md) is the contract: "Requests"
+(`cred_requests`, `cred_answer`), "Unlock" (`unlock_begin`, `host_lock`) and
+"Lock states" (`cred`, `cred_changed`). A host with a pinned list lists
+`host.creds` in every welcome, and serves its four requests to an unlock
+custodian at its committed head, as R9.15 serves `unlock_get`: the channel's
+check (`Need::Unlock`), `unsupported_version`, `invalid_request`, `forbidden`
+(`may_unlock`), then `stale_target` (`unlock_begin` on a host that is
+`unlocked`). The client core sends none of them to a host that doesn't list the
+feature, and takes only the answer to what it asked. `unlock_begin`'s
+`unlock_pending` names no unlock the client knew: only `re` ties the two. The
+host's lock state is no request's answer: it is the welcome's `cred`, sent to
+native members only, and `cred_changed{id, cred}` to each attached one when it
+changes. A `cred` is at most
+16 KiB of `jcs`. Built in the shared core
+(`atem_client::session::creds`, `connect::Attached::send_cred_requests`,
+`send_cred_answer`, `send_host_lock`, `send_unlock_begin`,
+`Event::CredChanged`) and the bindings (atem-client-bindings.md "Credential
+requests, lock states and automatic unlock"); until the host's side is built
+no welcome lists `host.creds` or carries `cred`.
+
+Vectors: `credentials/cred-requests-v1.json` (written by
+`scripts/gen-cred-request-vectors.py`): the access requests, every message
+read and refused, the `ask`s, the machine proofs, the automatic unlock's
+cases and the lock states. Tests: the core's `tests/session_creds.rs`,
+`tests/cred_requests.rs` and `client_e2e.rs`'s `creds_ops` module, against a
+stand-in host that serves the requests in the order above; the bindings'
+`tests/cred_requests.rs` and their conformance suites.

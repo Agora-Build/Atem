@@ -1738,6 +1738,1485 @@
       ]
     }
   ],
+  "cred_cross_kind": [
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_approval_verifier",
+      "verifier": "approval"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_alert_verifier",
+      "verifier": "alert"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_unlock_verifier",
+      "verifier": "unlock"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_task_verifier",
+      "verifier": "task"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_task_verifier",
+      "verifier": "task"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_key_verifier",
+      "verifier": "key"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_key_verifier",
+      "verifier": "key"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 0,
+      "name": "cred_open_to_the_astation_message_verifier",
+      "verifier": "astation_message"
+    },
+    {
+      "code": "malformed",
+      "from": "cred_requested",
+      "index": 3,
+      "name": "cred_resolved_to_the_astation_message_verifier",
+      "verifier": "astation_message"
+    },
+    {
+      "code": "malformed",
+      "from": "open",
+      "index": 0,
+      "name": "approval_open_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "outcome_unknown",
+      "index": 0,
+      "name": "alert_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 0,
+      "name": "unlock_open_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "unlock_requested",
+      "index": 5,
+      "name": "unlock_resolved_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "task_status",
+      "index": 0,
+      "name": "task_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "key_needed",
+      "index": 0,
+      "name": "key_open_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "key_needed",
+      "index": 3,
+      "name": "key_resolved_to_the_cred_verifier",
+      "verifier": "cred"
+    },
+    {
+      "code": "malformed",
+      "from": "astation_message",
+      "index": 0,
+      "name": "astation_message_to_the_cred_verifier",
+      "verifier": "cred"
+    }
+  ],
+  "cred_note": "Hints of kind cred_requested (designs/credentials.md \"Requests\"): built and handled as unlock_requested is, with five differences: the id is request_id, the access request's own (a UUID v4), in the body, the seal's info and the push_ack entry; the sealed plaintext is the whole request, its jcs (the reference and the reason are only there); an open hint's window is 900000 ms; a resolved hint's reason is approved, denied or ended; one goes to each custodian at the host's committed head. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"cred_requested\", request_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). cred_requested: R1's opens to dev-mac and dev-phone, R2's to dev-mac, signed six hours into the request's day, then R1's resolved hint (approved) and R2's (ended). A hint's window starts when it is signed, an open's and a resolved's (created_at = resolved_at): a request lasts 24 hours, a hint 15 minutes. cred_requested_acks are the push_ack entries, device_id on opens only (8 and 7 keys). Each cred_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps R1's dev-phone envelope unless the case is about the seal. cred_requested_sequences: the relay's verdicts as the hints come. cred_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). cred_requested_invalid_acks: ack entries of the kind that don't read.",
+  "cred_requested": [
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264007000,
+        "expires_at": 1793264907000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "recipient": {
+          "device_id": "dev-mac",
+          "enc_kid": "742c1f83d7133047"
+        },
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "sealed_hash": "175a8244c8ceda9a9aa57cf520bbc268a14073877233f62dad1452c3b550e5cc",
+        "state": "open",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "ct": "d_9GURMfusBUWvLVo_uPOqwnpVEf-9vrmre8M0awJ8MEXvHv9RzRzB4sC-boDVohprq7zoJJe-wpgzUKctAHoCMLwqbyTjVyoorLUGGx_6g8guOD2veHFyc6-AtyEjN9i81ItGCy7wqrPEbZfLC5HnU3o0ZDF_lrZ1HmIfGNFw-uEO2Y2wiu7Gdxqyhq1EnqnlsOrlPKuEBs7yxAOxU6Nf_Mq2Ej4WpXxWWsNRTtFgzbIwnBA69_wylt44A3EviZyQtM2iLPQIo6blih0NQFo_U1jEMV72wjFpY28of8hOGy3v6MDm8r4p4uCD5BdqeaCCTNqKPdtQ",
+      "enc": "QZSqaBaqMXucnKt93L2UQHfIcg1L0NQCYgn4fDICpyg",
+      "sig": "q6u8hehwmNU1vPoly9Kizd9dNgWm9oDYOSZmfbXUxdIYirMwNXYkioeeIIt3LdD3igpVM2xBQQGKNC5_4Tj1Ag"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264007000,
+        "expires_at": 1793264907000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "recipient": {
+          "device_id": "dev-phone",
+          "enc_kid": "07b69e3ee18d1695"
+        },
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+        "state": "open",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+      "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+      "sig": "UJgsHzGgxUcPPOSElzhH_k0MZOoMWpRRQhdK0766Yy7IemL8RPy93TDPp3atFkqqaAvuON7LXsTocE2bynYvCw"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264010000,
+        "expires_at": 1793264910000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "recipient": {
+          "device_id": "dev-mac",
+          "enc_kid": "742c1f83d7133047"
+        },
+        "request_id": "2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5",
+        "sealed_hash": "8492d27466f47f757319364bcb000a61f161132c9d6e77388bcfc2ea3089680c",
+        "state": "open",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "ct": "W5uLFGmvr1qI-dh6qxUVWNcpa-546N5o037U6susn1tCp7n1KlPQmZXgJp4xUDisnsOW8T9zq6d6P9h3gE8g5METG4YNNwrz3frCD6GmZR4aA4AYUGMnM_kbtKXANrGmA93Y3r8CisBN4aD5vIU8zAgQ97-Qn7K9saF57WEm-PG8qdayyht0Uxz1G6miwVQ-kgW8A2_3iF1OmaQ9KxrmkF22eZHmXjKmeFhYHT2mWQ",
+      "enc": "W5LFdQsTMLd626qfFdOLAItPiATwOHiOWphE6Kz0gFM",
+      "sig": "g6wR9JPa2FS0HzARcTkJtTvQ2x9MfGLrbJHKsgH6cFKcpvA2yMqBTZU8kTqbTDd9Byslci7HEohDqGuhBthnCg"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264027000,
+        "expires_at": 1793264927000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "reason": "approved",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "resolved_at": 1793264027000,
+        "state": "resolved",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "sig": "rm5YDjUzQwyVnFxq7-uOJnxk9XwHW3HYptGOLWctsLdiTw-bE438VikrGwYFiy7NuTd0TMBWG_aieCLT-grMCQ"
+    },
+    {
+      "body": {
+        "account_id": "acct-test-1",
+        "created_at": 1793264027000,
+        "expires_at": 1793264927000,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "reason": "ended",
+        "request_id": "2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5",
+        "resolved_at": 1793264027000,
+        "state": "resolved",
+        "type": "atem-push-hint",
+        "v": 1
+      },
+      "sig": "EvhjmtvpRB_Afs6Ir4JQVsf7mFPQGsX5IzI8SMWbewxqVmbbosxhyC6TjHjfySjHoKyQB232cRy91u8w_9oZDw"
+    }
+  ],
+  "cred_requested_acks": [
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-mac",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "cred_requested",
+      "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+      "state": "open"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-phone",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "cred_requested",
+      "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+      "state": "open"
+    },
+    {
+      "account_id": "acct-test-1",
+      "device_id": "dev-mac",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "cred_requested",
+      "request_id": "2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5",
+      "state": "open"
+    },
+    {
+      "account_id": "acct-test-1",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "cred_requested",
+      "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+      "state": "resolved"
+    },
+    {
+      "account_id": "acct-test-1",
+      "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+      "host_id": "host-a",
+      "host_trust_gen": 1,
+      "kind": "cred_requested",
+      "request_id": "2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5",
+      "state": "resolved"
+    }
+  ],
+  "cred_requested_details": [
+    {
+      "ct_hex": "77ff4651131fbac0545af2d5a3fb8f3aac27a5511ffbdbeb9ab7bc3346b027c3045ef1eff51cd1cc1e2c0be6e80d5a21a6babbce82497bec2983350a72d007a0230bc2a6f24e3572a28acb5061b1ffa83c82e383daf78717273af80b7212337d8bcd48b460b2ef0aab3c46d97cb0b91e7537a3464317f96b6751e621f18d170fae10ed98db08aeec6771ab286ad449ea9e5b0eae53cab8406cef2c403b153a35ffccab6123e16a57c565ac3514ed160cdb2309c103af7fc3296de3803712f899c90b4cda22cf408a3a6e58a1d0d405a3f5358c4315ef6c23169636f287fc84e1b2defe8c0e6f2be29e2e083e4176a79a0824cda8a3ddb5",
+      "device_id": "dev-mac",
+      "enc_hex": "4194aa6816aa317b9c9cab7ddcbd944077c8720d4bd0d4026209f87c3202a728",
+      "enc_kid": "742c1f83d7133047",
+      "ikmE_hex": "a605855e8feab87205e9e3668de39eed2755ce08e1fc0ac65ec168d43c647078",
+      "ikm_label": "cred-R1-dev-mac",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d610000000800000000000000010000000e637265645f7265717565737465640000002433663261396334652d386231642d346536662d396137622d32633564386531663461366200000008000001a186dd375800000008000001a186eaf2f8000000076465762d6d61630000001037343263316638336437313333303437",
+      "plain_jcs": "{\"created_at\":1793264007000,\"expires_at\":1793350407000,\"ref\":\"FISH_AUDIO_DEMO_KEY\",\"repo\":\"github.com/agora-build/atem\",\"request_id\":\"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\"session_id\":\"ses-abcdefgh2345\",\"why\":\"Run the audio test\"}",
+      "request": "R1",
+      "sealed_hash": "175a8244c8ceda9a9aa57cf520bbc268a14073877233f62dad1452c3b550e5cc",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d57b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030373030302c22657870697265735f6174223a313739333236343930373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22637265645f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d6d6163222c22656e635f6b6964223a2237343263316638336437313333303437227d2c22726571756573745f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c227365616c65645f68617368223a2231373561383234346338636564613961396161353763663532306262633236386131343037333837373233336636326461643134353263336235353065356363222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    },
+    {
+      "ct_hex": "767ffaf80f7ed9f206866a96f4649e3e2ed2a14908905fbfced7e1a3201deda0bd4afaee670d22fc976afd8fa62aebcab6bfb89fbbdccf1076ac00efb99a3fdd66dcc946607ee401dcb47dcea7f5390548c8be785bfc3cc90f34c6a6ab6210e8cb02f746f657d515fd6c4f06d5188c0fdf8956842a3feedcfcc4a1788daed16bd6d85fcf0bed1a8eda5460a34d2066d1f425f4e99f64a5fe9624f08b9345291f1634ec6b1e1b8f669ea88536ecd25bcecfa0b710ac344fc11bbcb5cf95d30d2fb35351ed8f245dbab6076caf0e4c2a01e0d9784941c3cb77d9df859f45cfb50878d486cb29f75197f89822150ba6f5719b1b0519bff8c2",
+      "device_id": "dev-phone",
+      "enc_hex": "07ba3aacb4e3f4b14de7619b86ae2b6efce64780fc4e4f0b432d5a0fd13f7072",
+      "enc_kid": "07b69e3ee18d1695",
+      "ikmE_hex": "9695786ac83ab7b1f84e4915b4674de85a5dd39f460ed663d058fb405d9f9519",
+      "ikm_label": "cred-R1-dev-phone",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d610000000800000000000000010000000e637265645f7265717565737465640000002433663261396334652d386231642d346536662d396137622d32633564386531663461366200000008000001a186dd375800000008000001a186eaf2f8000000096465762d70686f6e650000001030376236396533656531386431363935",
+      "plain_jcs": "{\"created_at\":1793264007000,\"expires_at\":1793350407000,\"ref\":\"FISH_AUDIO_DEMO_KEY\",\"repo\":\"github.com/agora-build/atem\",\"request_id\":\"3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b\",\"session_id\":\"ses-abcdefgh2345\",\"why\":\"Run the audio test\"}",
+      "request": "R1",
+      "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d77b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343030373030302c22657870697265735f6174223a313739333236343930373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22637265645f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d70686f6e65222c22656e635f6b6964223a2230376236396533656531386431363935227d2c22726571756573745f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c227365616c65645f68617368223a2231626630633065653238613237356133306235626633303065353333363638646137643661303135363663376431643932393834613433393230373631666138222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    },
+    {
+      "ct_hex": "5b9b8b1469afaf5a88f9d87aab151558d7296bee78e8de68d37ed4eacbac9f5b42a7b9f52a53d09995e0269e315038ac9ec396f13f73aba77a3fd877804f20e4c1131b860d370af3ddfac20fa1a6651e1a03801850632733f91bb4a5c036b1a603ddd8debf028ac04de1a0f9bc853ccc0810f7bf909fb2bdb1a179ed6126f8f1bca9d6b2ca1b74531cf51ba9a2c1543e9205bc036ff7885d4e99a43d2b1ae6905db67991e65e32a67858581d3da659",
+      "device_id": "dev-mac",
+      "enc_hex": "5b92c5750b1330b77adbaa9f15d38b008b4f8804f038788e5a9844e8acf48053",
+      "enc_kid": "742c1f83d7133047",
+      "ikmE_hex": "17a4f498220f57851f46169bd8edea3d4fc10059b0f1ce6f5da357a54481cb2a",
+      "ikm_label": "cred-R2-dev-mac",
+      "info_hex": "000000116174656d2d707573682d7365616c2d76310000000b616363742d746573742d310000002093501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd8900000006686f73742d610000000800000000000000010000000e637265645f7265717565737465640000002432643465366638302d316132622d346333642d396535662d36303731383239336134623500000008000001a186dd431000000008000001a186eafeb0000000076465762d6d61630000001037343263316638336437313333303437",
+      "plain_jcs": "{\"created_at\":1793242410000,\"expires_at\":1793328810000,\"ref\":\"fish.audio\",\"request_id\":\"2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5\",\"why\":\"Den Audiotest ausführen\"}",
+      "request": "R2",
+      "sealed_hash": "8492d27466f47f757319364bcb000a61f161132c9d6e77388bcfc2ea3089680c",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001d57b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343031303030302c22657870697265735f6174223a313739333236343931303030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22637265645f726571756573746564222c22726563697069656e74223a7b226465766963655f6964223a226465762d6d6163222c22656e635f6b6964223a2237343263316638336437313333303437227d2c22726571756573745f6964223a2232643465366638302d316132622d346333642d396535662d363037313832393361346235222c227365616c65645f68617368223a2238343932643237343636663437663735373331393336346263623030306136316631363131333263396436653737333838626366633265613330383936383063222c227374617465223a226f70656e222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    },
+    {
+      "request": "R1",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001777b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343032373030302c22657870697265735f6174223a313739333236343932373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22637265645f726571756573746564222c22726561736f6e223a22617070726f766564222c22726571756573745f6964223a2233663261396334652d386231642d346536662d396137622d326335643865316634613662222c227265736f6c7665645f6174223a313739333236343032373030302c227374617465223a227265736f6c766564222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    },
+    {
+      "request": "R2",
+      "signing_input_hex": "000000116174656d2d707573682d68696e742d7631000001747b226163636f756e745f6964223a22616363742d746573742d31222c22637265617465645f6174223a313739333236343032373030302c22657870697265735f6174223a313739333236343932373030302c2267656e657369735f68617368223a2239333530313534326635663966346137636533643038663739653236376434643830646633663865333561653835326634373231366533636335353963643839222c22686f73745f6964223a22686f73742d61222c22686f73745f74727573745f67656e223a312c226b696e64223a22637265645f726571756573746564222c22726561736f6e223a22656e646564222c22726571756573745f6964223a2232643465366638302d316132622d346333642d396535662d363037313832393361346235222c227265736f6c7665645f6174223a313739333236343032373030302c227374617465223a227265736f6c766564222c2274797065223a226174656d2d707573682d68696e74222c2276223a317d"
+    }
+  ],
+  "cred_requested_invalid": [
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "extra": 1,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "_eUAE_zReEgrSInvyMcCCsSLTULrR6KbTLNviGKwxUWIoZH5ueJ1WTkZ1UjguYUiKhdhLkMJzm0cKKTxPLTPDg"
+      },
+      "name": "unknown_field",
+      "now": 1793264005000,
+      "reason": "an unknown field",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "ref": "FISH_AUDIO_DEMO_KEY",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "NRaPmAYTDNzN4J8qI2uxvjGKNrfEaA9qT1AjV3Dn1WrnqIBUSVH--qL0XhTfMSk-tyUmJx1HM7jU0FWpGtuFDg"
+      },
+      "name": "ref_in_the_clear",
+      "now": 1793264005000,
+      "reason": "the name beside the identity: only the sealed part holds it",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "KCTvUcGYiAPcILm1ErQRdesltzM6G_CsBZN8WctBLugWfAsNHyi4BUWb4jDqXKdt7ahen7N1WuMCLF7L-cGPCQ"
+      },
+      "name": "no_kind",
+      "now": 1793264005000,
+      "reason": "no kind",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_request",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "ocsSd8Zknmh7Jvf21CjM5uX6Djrl7LTZtp5CJfY7DHnJNPoVk2OP5dNfZv9VGu6eqUFB3gcCi8SKHQJv3RtNAg"
+      },
+      "name": "another_kind",
+      "now": 1793264005000,
+      "reason": "kind `cred_request`: the kind is `cred_requested`",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "seen",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "bP4xvmhUO5D-68b1hZm8z0lCBXsyVim4wHKRTkoI4kD0IKrx4rn-BwEtn2N2mVaiVNZodAdCJhwVcnXjrYgJAQ"
+      },
+      "name": "unknown_state",
+      "now": 1793264005000,
+      "reason": "state `seen`",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "A-yGr1rQNjxecj1kY5heT8sCfFjnuY-__obyUo7yLazabEkaQMZQ0utCEEbjMnnxuRSCK-i9jw8x5haMLB1IDg"
+      },
+      "name": "unlock_id_instead",
+      "now": 1793264005000,
+      "reason": "an unlock's `unlock_id` where the `request_id` belongs",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "bcUfDHRfQOd0v2ChxQRnH8e6T3vof2j6ylkkhPfeI8wKKA81lWRrF2d5ebWTeRe0IQqXGxwzYkos58QBcmxnCg"
+      },
+      "name": "request_id_v5",
+      "now": 1793264005000,
+      "reason": "a request_id that isn't a UUID v4",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "2FA1SpyYxRAparcZ4YO5TdQkc8wqessoBxJ0I_q4klaNfBtHBhi4IdpKpCohS8OuQkkGZQzMjyxYfffIXjJzAw"
+      },
+      "name": "request_id_upper_case",
+      "now": 1793264005000,
+      "reason": "a request_id in upper case",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 0,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "1NKEkaRLaX7Cxfa7FGU3IrmiutguaFwzMDg830JzGZ2CkcmjzNjqwQaebjsAuBfRR7pt4vwHKYg-qPLmGNVJAw"
+      },
+      "name": "host_trust_gen_zero",
+      "now": 1793264005000,
+      "reason": "host_trust_gen 0",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "6WfwJTgJwOhaCnu4L1HEpPhMVhQ3ECXguNNN943xh_TMbDR3eGL_dBaU-3QnpGqEWlB8ypQK8h3DT_W8LpsnCA"
+      },
+      "name": "reason_on_an_open",
+      "now": 1793264005000,
+      "reason": "a resolved hint's reason on an open one",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "recipient": {
+            "device_id": "dev-mac",
+            "enc_kid": "0000000000000000"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "zk-oENQJXsuLYQOMQRx16BVVJpXbetvMPBbr_K6P2_KIH1RlkZhkROrga2o-1S9K9AbS8CysF32jWxTnF4Z5Aw"
+      },
+      "name": "recipient_on_a_resolved",
+      "now": 1793264005000,
+      "reason": "a recipient on a resolved hint",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "granted",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "e0N_Co1Mr8joXBEtZ-I3qYryBnyJBa1rxGpJWmVztmBOLOHkh5xZ34vhJaHL0uEnTwn6TltutP1ZaA7Lqkh0Aw"
+      },
+      "name": "an_unlocks_reason",
+      "now": 1793264005000,
+      "reason": "an unlock's reason: a request ends approved, denied or ended",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "malformed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "FkxRVsuLiQ49X-BX4TTDrxXfPoIRu03NHfU-8dFBP6iOQfXNoNDS743lkYk1c790ZBqxn9WCnZUTHwZT6TiAAg"
+      },
+      "name": "no_resolved_at",
+      "now": 1793264005000,
+      "reason": "a resolved hint without resolved_at",
+      "relay": "malformed"
+    },
+    {
+      "book": [],
+      "client": "bad_signature",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "D0CGyqhCYlLIIK67xu3UAf0rb1YM0R6dPOmI9KZdewkI3qElinPuij2NIde-VbErvATvnAWIGjE7BbrXNfVnDQ"
+      },
+      "name": "signed_by_another_host",
+      "now": 1793264005000,
+      "reason": "signed by host-b's key, not host-a's newest",
+      "relay": "bad_signature"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 2,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "HCKeJIpJzfuvXAl1vGeEjXPwDwnWI97AaDOXOCSxnhAdEazbA8iO9eIhSuxji66kyJYUxafcXhZvdIc01WpPCA"
+      },
+      "name": "another_generation",
+      "now": 1793264005000,
+      "reason": "host_trust_gen 2: not host-a's in log L",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-2",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "SGEZvrHLlodqE1zHOQLBxtG98Uoe0Zjh-f-bTSJsQ4QMhQejRpl1Iuo534o7aKJfT12fYfHuJaA-XQkpepKeCw"
+      },
+      "name": "another_account",
+      "now": 1793264005000,
+      "reason": "another account",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "binding",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-z",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "2eDlxEO9aC_tVzABJXIiCSGNO198D0O-awc-tj3Q-vG_RfthB9BLHCgQqlZ6VAUCELRQ4NmhziQcDX42tzk_Ag"
+      },
+      "name": "an_unknown_host",
+      "now": 1793264005000,
+      "reason": "a host log L doesn't hold",
+      "relay": "binding"
+    },
+    {
+      "book": [],
+      "client": "invalid_times",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264007000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "homDXFmn6VGdlPh0EIkaYVbpVNvntfxCJ2CtzKFFloH1mGKq8EuQjwyTLsL591Hx3kL4lXmBZjb9FeSVwckDAg"
+      },
+      "name": "an_empty_window",
+      "now": 1793264005000,
+      "reason": "expires_at = created_at",
+      "relay": "invalid_times"
+    },
+    {
+      "book": [],
+      "client": "invalid_times",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "q3SotPoWZy9BzqORptg6TMRfqYEBisb87PXwcXWJ_9yv5-p8AMOjWkX-E9KPWKXXGUHp2Y2byBpiFjRyjcvzAw"
+      },
+      "name": "a_window_over_15_minutes",
+      "now": 1793264005000,
+      "reason": "expires_at 15 minutes and 1 ms after created_at",
+      "relay": "invalid_times"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264125000,
+          "expires_at": 1793265025000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "Vbqlo0ancaDfmJwTKmb_1GIGwO3omHS5idhspBKMswCgaz3FfZTX_p2wH1NQiM73ZsYelCD1zJur2--8EA63Cg"
+      },
+      "name": "created_at_the_relays_bound",
+      "now": 1793264005000,
+      "reason": "created 120 s ahead of the clock: both take it",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793263884999,
+          "expires_at": 1793264784999,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "MbNsAPrTMX1XitoXVOac5E6TAU5iNU0DX0FfZWYHLoVCqGRJrRcTgd4Rpuapir5VjDpYR6cBcD3qnJAJ5f06CQ"
+      },
+      "name": "created_behind_the_relay",
+      "now": 1793264005000,
+      "reason": "created 120 s and 1 ms behind: the relay's skew bound, not a client's",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264125001,
+          "expires_at": 1793265025001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "D3jdVbo8shba_I0wpDUjDXnEDq5rFZK1LJH1sJpjBFGFRmQXF6F38vGNcHktpN7VcYuQhVJdSv4BNAQHaqWOCA"
+      },
+      "name": "created_ahead_of_the_relay",
+      "now": 1793264005000,
+      "reason": "created 120 s and 1 ms ahead",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264305000,
+          "expires_at": 1793265205000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "fw-egTgBY-Zkoja0psohwZfVogTeP8rrffmu-XSGX4_iRkBcMWShWjJpcXWrpBisumAHXiO9JIueLuD27qaqCA"
+      },
+      "name": "created_at_the_clients_bound",
+      "now": 1793264005000,
+      "reason": "created 300 s ahead: a client takes it",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "skew",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264305001,
+          "expires_at": 1793265205001,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "gRwEh86cDa4ha_UMhlc6vdEdeeeONUOMkNr6VjiKLTNV6CptSkWdiLd9EvGFM1fsA2z-FssYvCQ1kX0FEr3GDg"
+      },
+      "name": "created_far_ahead",
+      "now": 1793264005000,
+      "reason": "created 300 s and 1 ms ahead",
+      "relay": "skew"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264205000,
+          "expires_at": 1793265105000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "Oo0UsMTj1lUBmPXJdSBKlNe4SKq4k0cBdB73lLRgLhO0FtYuIW5rbpAdpqo5auOz68YW-rATVWydsbMyP9UXAA"
+      },
+      "name": "a_resolved_ahead_of_the_relay",
+      "now": 1793264005000,
+      "reason": "a resolved hint created 200 s ahead: the relay's bound is an open's",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "stale",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "rm5YDjUzQwyVnFxq7-uOJnxk9XwHW3HYptGOLWctsLdiTw-bE438VikrGwYFiy7NuTd0TMBWG_aieCLT-grMCQ"
+      },
+      "name": "stale",
+      "now": 1793265227000,
+      "reason": "at expires_at + 300 s",
+      "relay": "stale"
+    },
+    {
+      "book": [],
+      "client": "accepted",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "rm5YDjUzQwyVnFxq7-uOJnxk9XwHW3HYptGOLWctsLdiTw-bE438VikrGwYFiy7NuTd0TMBWG_aieCLT-grMCQ"
+      },
+      "name": "stale_bound",
+      "now": 1793265226999,
+      "reason": "1 ms before staleness",
+      "relay": "accepted"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "d_9GURMfusBUWvLVo_uPOqwnpVEf-9vrmre8M0awJ8MEXvHv9RzRzB4sC-boDVohprq7zoJJe-wpgzUKctAHoCMLwqbyTjVyoorLUGGx_6g8guOD2veHFyc6-AtyEjN9i81ItGCy7wqrPEbZfLC5HnU3o0ZDF_lrZ1HmIfGNFw-uEO2Y2wiu7Gdxqyhq1EnqnlsOrlPKuEBs7yxAOxU6Nf_Mq2Ej4WpXxWWsNRTtFgzbIwnBA69_wylt44A3EviZyQtM2iLPQIo6blih0NQFo_U1jEMV72wjFpY28of8hOGy3v6MDm8r4p4uCD5BdqeaCCTNqKPdtQ",
+        "enc": "QZSqaBaqMXucnKt93L2UQHfIcg1L0NQCYgn4fDICpyg",
+        "sig": "UJgsHzGgxUcPPOSElzhH_k0MZOoMWpRRQhdK0766Yy7IemL8RPy93TDPp3atFkqqaAvuON7LXsTocE2bynYvCw"
+      },
+      "name": "another_seal",
+      "now": 1793264005000,
+      "reason": "dev-mac's sealed part under dev-phone's sealed_hash",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "1bf0c0ee28a275a30b5bf300e533668da7d6a01566c7d1d92984a43920761fa8",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "sig": "UJgsHzGgxUcPPOSElzhH_k0MZOoMWpRRQhdK0766Yy7IemL8RPy93TDPp3atFkqqaAvuON7LXsTocE2bynYvCw"
+      },
+      "name": "open_without_its_seal",
+      "now": 1793264005000,
+      "reason": "an open hint without its sealed part",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [],
+      "client": "bad_sealed",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264027000,
+          "expires_at": 1793264927000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "reason": "approved",
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "resolved_at": 1793264027000,
+          "state": "resolved",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "dn_6-A9-2fIGhmqW9GSePi7SoUkIkF-_ztfhoyAd7aC9SvruZw0i_Jdq_Y-mKuvKtr-4n7vczxB2rADvuZo_3WbcyUZgfuQB3LR9zqf1OQVIyL54W_w8yQ80xqarYhDoywL3RvZX1RX9bE8G1RiMD9-JVoQqP-7c_MSheI2u0WvW2F_PC-0ajtpUYKNNIGbR9CX06Z9kpf6WJPCLk0UpHxY07GseG49mnqiFNuzSW87PoLcQrDRPwRu8tc-V0w0vs1NR7Y8kXbq2B2yvDkwqAeDZeElBw8t32d-Fn0XPtQh41IbLKfdRl_iYIhULpvVxmxsFGb_4wg",
+        "enc": "B7o6rLTj9LFN52Gbhq4rbvzmR4D8Tk8LQy1aD9E_cHI",
+        "sig": "rm5YDjUzQwyVnFxq7-uOJnxk9XwHW3HYptGOLWctsLdiTw-bE438VikrGwYFiy7NuTd0TMBWG_aieCLT-grMCQ"
+      },
+      "name": "resolved_with_a_seal",
+      "now": 1793264005000,
+      "reason": "a resolved hint carrying a sealed part",
+      "relay": "bad_sealed"
+    },
+    {
+      "book": [
+        1
+      ],
+      "client": "duplicate",
+      "hint": {
+        "body": {
+          "account_id": "acct-test-1",
+          "created_at": 1793264007000,
+          "expires_at": 1793264907000,
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "kind": "cred_requested",
+          "recipient": {
+            "device_id": "dev-phone",
+            "enc_kid": "07b69e3ee18d1695"
+          },
+          "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+          "sealed_hash": "49b06f867b76bf8e0f8eda78ce056d4bedcab61508f5e9cec5307cf98e9d8e52",
+          "state": "open",
+          "type": "atem-push-hint",
+          "v": 1
+        },
+        "ct": "tIpuV2MSjK_VmjoS-JReBBjR4Wcm9Yyiay9FajI-LsQDbSd9qb2_D8jDgtmm1TP6LrketgbE-Ik4ZruLcjYpaTJN2y2h2fVnWm4yDLgTCnEYEq8V7Kl_AJxKCMPSOA9cLG10H0t0DHtFO9Kh4SwUt0Ub8ams_Ijw53mFRxba9FLOG4AL-X5BiTD3BpC9b-lW9qH0qEYv31czDA7jrZi3qLF-o8eswcjos_cbfzFhtJpEaRRYiKW43FYEtDsaeI1hnw5wxTwHoHclMqJ6sXDzcWGWhNafkRXbLYWye0T3d8x_8bjTDPwbydVuirlbrO8YZKcurqiDRQ",
+        "enc": "1ODooGCrK19CyFONTkOzRQjw9Gc0N0z_NwrUbNKtPB0",
+        "sig": "CnT2ZTQO2h9lJWlD2g7bS-XoXjR8rYgjMzcsrMdJEPVMlYPjL4WA-hMUfTmRQBq7hzWg-HfSCILoBx-eRkcfBw"
+      },
+      "name": "duplicate",
+      "now": 1793264005000,
+      "reason": "the identity of cred_requested[1] with other bytes (another ephemeral), offered after it: the first stays",
+      "relay": "duplicate"
+    }
+  ],
+  "cred_requested_invalid_acks": [
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "resolved"
+      },
+      "name": "a_device_on_a_resolved"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "open"
+      },
+      "name": "an_open_without_its_device"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "extra": 1,
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "open"
+      },
+      "name": "an_unknown_field"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "no_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "seen"
+      },
+      "name": "a_seens_state"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "6ba7b810-9dad-51d1-80b4-00c04fd430c8",
+        "state": "open"
+      },
+      "name": "a_request_id_v5"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3F2A9C4E-8B1D-4E6F-9A7B-2C5D8E1F4A6B",
+        "state": "open"
+      },
+      "name": "a_request_id_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 0,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "resolved"
+      },
+      "name": "host_trust_gen_zero"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "genesis_hash": "93501542F5F9F4A7CE3D08F79E267D4D80DF3F8E35AE852F47216E3CC559CD89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "resolved"
+      },
+      "name": "genesis_upper_case"
+    },
+    {
+      "ack": {
+        "account_id": "",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "request_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b",
+        "state": "open"
+      },
+      "name": "an_empty_account"
+    },
+    {
+      "ack": {
+        "account_id": "acct-test-1",
+        "device_id": "dev-phone",
+        "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+        "host_id": "host-a",
+        "host_trust_gen": 1,
+        "kind": "cred_requested",
+        "state": "open",
+        "unlock_id": "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b"
+      },
+      "name": "an_unlock_id_instead"
+    }
+  ],
+  "cred_requested_sequences": [
+    {
+      "hints": [
+        0,
+        1,
+        3,
+        0
+      ],
+      "name": "opens_then_resolved",
+      "verdicts": [
+        "accepted",
+        "accepted",
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    },
+    {
+      "hints": [
+        3,
+        1
+      ],
+      "name": "resolved_first",
+      "verdicts": [
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    },
+    {
+      "hints": [
+        2,
+        2
+      ],
+      "name": "the_same_bytes_again",
+      "verdicts": [
+        "accepted",
+        "idempotent"
+      ]
+    },
+    {
+      "hints": [
+        3,
+        2,
+        4,
+        2
+      ],
+      "name": "another_request_is_its_own",
+      "verdicts": [
+        "accepted",
+        "accepted",
+        "accepted",
+        "ignored_after_resolved"
+      ]
+    }
+  ],
   "invalid": [
     {
       "hint": {

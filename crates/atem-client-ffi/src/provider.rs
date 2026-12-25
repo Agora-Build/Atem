@@ -850,8 +850,9 @@ mod tests {
     /// custodian's grant has its own purpose, `UnlockGrant`, which asks a
     /// fresh confirmation every time ("A custodian's checks of an unlock
     /// request"; its `body_json` comes from `UnlockGrantRequest`, which
-    /// knows the confirmations); a host's request, and its machine proof,
-    /// are the host's own signing, never an app's.
+    /// knows the confirmations, and asks `UnlockGrantRoutine` for an
+    /// automatic unlock's, which has none); a host's request, and its
+    /// machine proof, are the host's own signing, never an app's.
     #[test]
     fn the_unlock_statements_name_their_purposes() {
         let grant = SigningInput::fields(SignLabel::UnlockGrantV2, &[b"acct-1", b"dev-mac"]);
@@ -864,6 +865,7 @@ mod tests {
         assert_eq!(SignLabel::from(SignLabelKind::Custody), SignLabel::Custody);
         assert!(request.fresh_confirmation);
         assert!(request.purpose.needs_fresh_confirmation());
+        assert!(!SigningPurpose::UnlockGrantRoutine.needs_fresh_confirmation());
         assert_eq!(request.label, "atem-unlock-grant-v2");
         assert_eq!(request.body_json, None);
         for (label, text) in [

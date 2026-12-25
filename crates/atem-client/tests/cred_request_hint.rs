@@ -8,7 +8,7 @@ mod support;
 use std::collections::BTreeSet;
 
 use atem_client::credentials::CredRequest;
-use atem_client::encoding::dec;
+use atem_client::encoding::{Hash32, dec, hex};
 use atem_client::membership::{Entry, HostNow, Membership};
 use atem_client::push::{
     self, Accepted, CredRequestHint, CredRequestHintState, CredRequestKey, CredRequestReason,
@@ -719,4 +719,593 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
 
     let another = CredRequestKey::new(&at12, "host-b", 1, OTHER_ID);
     assert!(HostCredRequest::new(another, request()).is_err());
+}
+
+// ============================== r9-vectors-push-hint's cred_* entries
+
+const SECOND_ID: &str = "2d4e6f80-1a2b-4c3d-9e5f-60718293a4b5";
+
+fn push_now() -> u64 {
+    load("r9-vectors-push-hint")["verifier_now"]
+        .as_u64()
+        .unwrap()
+}
+
+/// `ikmE = SHA-256(enc(["atem-r9-test-ikm", label]))`, as the file's other
+/// hints derive theirs.
+fn push_ikm(label: &str) -> [u8; 32] {
+    Hash32::of_enc(&[b"atem-r9-test-ikm", label.as_bytes()]).0
+}
+
+/// The push vectors' two requests: R1 as an agent's session asks, hinted at
+/// once; R2 from a terminal in no project, hinted six hours into its day to
+/// a custodian promoted since.
+fn vec_requests(now: u64) -> [CredRequest; 2] {
+    let asked = now + 5_000 - 6 * 3_600_000;
+    [
+        CredRequest {
+            created_at: now + 2_000,
+            expires_at: now + 2_000 + DAY,
+            ..request()
+        },
+        CredRequest {
+            request_id: SECOND_ID.into(),
+            reference: "fish.audio".into(),
+            why: "Den Audiotest ausführen".into(),
+            session_id: None,
+            project_id: None,
+            repo: None,
+            created_at: asked,
+            expires_at: asked + DAY,
+        },
+    ]
+    .map(|r| CredRequest::new(r).unwrap())
+}
+
+/// The `cred_*` entries of `r9-vectors-push-hint` (beside the file's other
+/// fields, whose bytes never move): every value from the crate's own
+/// builders, ephemerals derived from labels, ids fixed.
+fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Value> {
+    let log = log_l(&Vectors::load());
+    let now = push_now();
+    let [r1, r2] = vec_requests(now);
+    let key_of = |r: &CredRequest| CredRequestKey::new(&log, "host-a", 1, &r.request_id);
+    let mut hints = Vec::new();
+    let mut details = Vec::new();
+    let mut acks = Vec::new();
+    let mut open = |name: &str, r: &CredRequest, created_at: u64, device: &str| {
+        let label = format!("cred-{name}-{device}");
+        let enc_key = book.public(&format!("{device}/enc"));
+        let object = push::cred_request_hint_with_ikm(
+            &book.provider,
+            &host(),
+            &key_of(r),
+            created_at,
+            device,
+            &enc_key,
+            r,
+            &push_ikm(&label),
+        )
+        .unwrap();
+        let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
+        let sealed = object.sealed().unwrap();
+        let info =
+            push::cred_request_seal_info(&key_of(r), created_at, created_at + WINDOW, device, &kid)
+                .unwrap();
+        details.push(json!({
+            "request": name,
+            "device_id": device,
+            "enc_kid": kid,
+            "ikm_label": label,
+            "ikmE_hex": hex(&push_ikm(&label)),
+            "info_hex": hex(&info),
+            "plain_jcs": atem_client::canonical::jcs(&r.to_json()).unwrap(),
+            "sealed_hash": Hash32::of_enc(&[&sealed.enc, &sealed.ct]).to_hex(),
+            "enc_hex": hex(&sealed.enc),
+            "ct_hex": hex(&sealed.ct),
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(
+            Identity::CredRequestOpen {
+                key: key_of(r),
+                device_id: device.into(),
+            }
+            .to_ack(),
+        );
+        hints.push(object.to_json());
+    };
+    open("R1", &r1, r1.created_at, "dev-mac");
+    open("R1", &r1, r1.created_at, "dev-phone");
+    open("R2", &r2, now + 5_000, "dev-mac");
+    for (name, r, reason) in [
+        ("R1", &r1, CredRequestReason::Approved),
+        ("R2", &r2, CredRequestReason::Ended),
+    ] {
+        let object = push::cred_request_resolved_hint(
+            &book.provider,
+            &host(),
+            &key_of(r),
+            reason,
+            now + 22_000,
+        )
+        .unwrap();
+        details.push(json!({
+            "request": name,
+            "signing_input_hex": hex(object.signing_input().as_bytes()),
+        }));
+        acks.push(Identity::CredRequestResolved { key: key_of(r) }.to_ack());
+        hints.push(object.to_json());
+    }
+    let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
+    let (r1_phone, r1_resolved) = (wire(1), wire(3));
+    let edit = |o: &SignedObject, f: &dyn Fn(&mut Value)| resigned(book, o, HOST, f).to_json();
+
+    // Refused hints: re-signed bodies of R1's hints (an open keeps its sealed
+    // envelope), so only the stated rule refuses each; each with the codes
+    // of both verifiers at its clock.
+    let mut invalid = Vec::new();
+    let mut case = |name: &str,
+                    hint: Value,
+                    at: u64,
+                    [client, relay]: [&str; 2],
+                    before: &[usize],
+                    reason: &str| {
+        invalid.push(json!({
+            "name": name, "hint": hint, "now": at, "client": client, "relay": relay,
+            "book": before, "reason": reason,
+        }));
+    };
+    for (name, hint, reason) in [
+        (
+            "unknown_field",
+            edit(&r1_phone, &|b| b["extra"] = json!(1)),
+            "an unknown field",
+        ),
+        (
+            "ref_in_the_clear",
+            edit(&r1_phone, &|b| b["ref"] = json!("FISH_AUDIO_DEMO_KEY")),
+            "the name beside the identity: only the sealed part holds it",
+        ),
+        (
+            "no_kind",
+            edit(&r1_phone, &|b| {
+                b.as_object_mut().unwrap().remove("kind");
+            }),
+            "no kind",
+        ),
+        (
+            "another_kind",
+            edit(&r1_phone, &|b| b["kind"] = json!("cred_request")),
+            "kind `cred_request`: the kind is `cred_requested`",
+        ),
+        (
+            "unknown_state",
+            edit(&r1_phone, &|b| b["state"] = json!("seen")),
+            "state `seen`",
+        ),
+        (
+            "unlock_id_instead",
+            edit(&r1_phone, &|b| {
+                b.as_object_mut().unwrap().remove("request_id");
+                b["unlock_id"] = json!(REQUEST_ID);
+            }),
+            "an unlock's `unlock_id` where the `request_id` belongs",
+        ),
+        (
+            "request_id_v5",
+            edit(&r1_phone, &|b| b["request_id"] = json!(V5)),
+            "a request_id that isn't a UUID v4",
+        ),
+        (
+            "request_id_upper_case",
+            edit(&r1_phone, &|b| {
+                b["request_id"] = json!(REQUEST_ID.to_uppercase())
+            }),
+            "a request_id in upper case",
+        ),
+        (
+            "host_trust_gen_zero",
+            edit(&r1_phone, &|b| b["host_trust_gen"] = json!(0)),
+            "host_trust_gen 0",
+        ),
+        (
+            "reason_on_an_open",
+            edit(&r1_phone, &|b| b["reason"] = json!("approved")),
+            "a resolved hint's reason on an open one",
+        ),
+        (
+            "recipient_on_a_resolved",
+            edit(&r1_resolved, &|b| {
+                b["recipient"] = json!({"device_id": "dev-mac", "enc_kid": "00".repeat(8)})
+            }),
+            "a recipient on a resolved hint",
+        ),
+        (
+            "an_unlocks_reason",
+            edit(&r1_resolved, &|b| b["reason"] = json!("granted")),
+            "an unlock's reason: a request ends approved, denied or ended",
+        ),
+        (
+            "no_resolved_at",
+            edit(&r1_resolved, &|b| {
+                b.as_object_mut().unwrap().remove("resolved_at");
+            }),
+            "a resolved hint without resolved_at",
+        ),
+    ] {
+        case(name, hint, now, ["malformed"; 2], &[], reason);
+    }
+    case(
+        "signed_by_another_host",
+        resigned(book, &r1_phone, "host-b/host_key", &|_| {}).to_json(),
+        now,
+        ["bad_signature"; 2],
+        &[],
+        "signed by host-b's key, not host-a's newest",
+    );
+    for (name, field, value, reason) in [
+        (
+            "another_generation",
+            "host_trust_gen",
+            json!(2),
+            "host_trust_gen 2: not host-a's in log L",
+        ),
+        (
+            "another_account",
+            "account_id",
+            json!("acct-test-2"),
+            "another account",
+        ),
+        (
+            "an_unknown_host",
+            "host_id",
+            json!("host-z"),
+            "a host log L doesn't hold",
+        ),
+    ] {
+        let hint = edit(&r1_phone, &|b| b[field] = value.clone());
+        case(name, hint, now, ["binding"; 2], &[], reason);
+    }
+    let c = r1.created_at;
+    for (name, expires_at, reason) in [
+        ("an_empty_window", c, "expires_at = created_at"),
+        (
+            "a_window_over_15_minutes",
+            c + WINDOW + 1,
+            "expires_at 15 minutes and 1 ms after created_at",
+        ),
+    ] {
+        let hint = edit(&r1_phone, &|b| b["expires_at"] = json!(expires_at));
+        case(name, hint, now, ["invalid_times"; 2], &[], reason);
+    }
+    for (name, by, verdicts, reason) in [
+        (
+            "created_at_the_relays_bound",
+            120_000,
+            ["accepted", "accepted"],
+            "created 120 s ahead of the clock: both take it",
+        ),
+        (
+            "created_behind_the_relay",
+            -120_001,
+            ["accepted", "skew"],
+            "created 120 s and 1 ms behind: the relay's skew bound, not a client's",
+        ),
+        (
+            "created_ahead_of_the_relay",
+            120_001,
+            ["accepted", "skew"],
+            "created 120 s and 1 ms ahead",
+        ),
+        (
+            "created_at_the_clients_bound",
+            300_000,
+            ["accepted", "skew"],
+            "created 300 s ahead: a client takes it",
+        ),
+        (
+            "created_far_ahead",
+            300_001,
+            ["skew", "skew"],
+            "created 300 s and 1 ms ahead",
+        ),
+    ] {
+        let created = now.checked_add_signed(by).unwrap();
+        let hint = edit(&r1_phone, &|b| {
+            b["created_at"] = json!(created);
+            b["expires_at"] = json!(created + WINDOW);
+        });
+        case(name, hint, now, verdicts, &[], reason);
+    }
+    let resolved_ahead = edit(&r1_resolved, &|b| {
+        b["created_at"] = json!(now + 200_000);
+        b["expires_at"] = json!(now + 200_000 + WINDOW);
+    });
+    case(
+        "a_resolved_ahead_of_the_relay",
+        resolved_ahead,
+        now,
+        ["accepted"; 2],
+        &[],
+        "a resolved hint created 200 s ahead: the relay's bound is an open's",
+    );
+    let expires = r1_resolved.body()["expires_at"].as_u64().unwrap();
+    for (name, at, verdict, reason) in [
+        ("stale", expires + 300_000, "stale", "at expires_at + 300 s"),
+        (
+            "stale_bound",
+            expires + 299_999,
+            "accepted",
+            "1 ms before staleness",
+        ),
+    ] {
+        case(name, r1_resolved.to_json(), at, [verdict; 2], &[], reason);
+    }
+    let with_part = |to: &SignedObject, from: Option<&SignedObject>| {
+        let mut hint = to.to_json();
+        for part in ["enc", "ct"] {
+            match from {
+                Some(from) => hint[part] = from.to_json()[part].clone(),
+                None => drop(hint.as_object_mut().unwrap().remove(part)),
+            }
+        }
+        hint
+    };
+    for (name, hint, reason) in [
+        (
+            "another_seal",
+            with_part(&r1_phone, Some(&wire(0))),
+            "dev-mac's sealed part under dev-phone's sealed_hash",
+        ),
+        (
+            "open_without_its_seal",
+            with_part(&r1_phone, None),
+            "an open hint without its sealed part",
+        ),
+        (
+            "resolved_with_a_seal",
+            with_part(&r1_resolved, Some(&r1_phone)),
+            "a resolved hint carrying a sealed part",
+        ),
+    ] {
+        case(name, hint, now, ["bad_sealed"; 2], &[], reason);
+    }
+    let again = push::cred_request_hint_with_ikm(
+        &book.provider,
+        &host(),
+        &key_of(&r1),
+        r1.created_at,
+        "dev-phone",
+        &book.public("dev-phone/enc"),
+        &r1,
+        &push_ikm("cred-R1-dev-phone-again"),
+    )
+    .unwrap();
+    case(
+        "duplicate",
+        again.to_json(),
+        now,
+        ["duplicate"; 2],
+        &[1],
+        "the identity of cred_requested[1] with other bytes (another ephemeral), offered after it: the first stays",
+    );
+
+    let sequences = json!([
+        {"name": "opens_then_resolved", "hints": [0, 1, 3, 0], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+        {"name": "resolved_first", "hints": [3, 1], "verdicts": ["accepted", "ignored_after_resolved"]},
+        {"name": "the_same_bytes_again", "hints": [2, 2], "verdicts": ["accepted", "idempotent"]},
+        {"name": "another_request_is_its_own", "hints": [3, 2, 4, 2], "verdicts": ["accepted", "accepted", "accepted", "ignored_after_resolved"]},
+    ]);
+    let mut cross_kind = Vec::new();
+    let mut cross = |name: String, from: &str, index: usize, verifier: &str| {
+        cross_kind.push(json!({"name": name, "from": from, "index": index, "verifier": verifier, "code": "malformed"}));
+    };
+    for other in [
+        "approval",
+        "alert",
+        "unlock",
+        "task",
+        "key",
+        "astation_message",
+    ] {
+        for (state, index) in [("open", 0), ("resolved", 3)] {
+            let name = format!("cred_{state}_to_the_{other}_verifier");
+            cross(name, "cred_requested", index, other);
+        }
+    }
+    for (from, index, what) in [
+        ("open", 0, "approval_open"),
+        ("outcome_unknown", 0, "alert"),
+        ("unlock_requested", 0, "unlock_open"),
+        ("unlock_requested", 5, "unlock_resolved"),
+        ("task_status", 0, "task"),
+        ("key_needed", 0, "key_open"),
+        ("key_needed", 3, "key_resolved"),
+        ("astation_message", 0, "astation_message"),
+    ] {
+        cross(format!("{what}_to_the_cred_verifier"), from, index, "cred");
+    }
+    let (open_ack, resolved_ack) = (acks[1].clone(), acks[3].clone());
+    let ack_case = |name: &str, ack: &Value, f: &dyn Fn(&mut Value)| {
+        let mut ack = ack.clone();
+        f(&mut ack);
+        json!({"name": name, "ack": ack})
+    };
+    let remove = |a: &mut Value, key: &str| drop(a.as_object_mut().unwrap().remove(key));
+    let genesis = genesis_hash().to_hex().to_uppercase();
+    let invalid_acks = json!([
+        ack_case(
+            "a_device_on_a_resolved",
+            &resolved_ack,
+            &|a| a["device_id"] = json!("dev-phone")
+        ),
+        ack_case("an_open_without_its_device", &open_ack, &|a| remove(
+            a,
+            "device_id"
+        )),
+        ack_case("an_unknown_field", &open_ack, &|a| a["extra"] = json!(1)),
+        ack_case("no_state", &resolved_ack, &|a| remove(a, "state")),
+        ack_case("a_seens_state", &open_ack, &|a| a["state"] = json!("seen")),
+        ack_case("a_request_id_v5", &open_ack, &|a| a["request_id"] =
+            json!(V5)),
+        ack_case("a_request_id_upper_case", &open_ack, &|a| a["request_id"] =
+            json!(REQUEST_ID.to_uppercase())),
+        ack_case(
+            "host_trust_gen_zero",
+            &resolved_ack,
+            &|a| a["host_trust_gen"] = json!(0)
+        ),
+        ack_case(
+            "genesis_upper_case",
+            &resolved_ack,
+            &|a| a["genesis_hash"] = json!(genesis)
+        ),
+        ack_case("an_empty_account", &open_ack, &|a| a["account_id"] =
+            json!("")),
+        ack_case("an_unlock_id_instead", &open_ack, &|a| {
+            remove(a, "request_id");
+            a["unlock_id"] = json!(REQUEST_ID);
+        }),
+    ]);
+    std::collections::BTreeMap::from([
+        ("cred_cross_kind", Value::Array(cross_kind)),
+        (
+            "cred_note",
+            json!(
+                "Hints of kind cred_requested (designs/credentials.md \"Requests\"): built and handled as unlock_requested is, with five differences: the id is request_id, the access request's own (a UUID v4), in the body, the seal's info and the push_ack entry; the sealed plaintext is the whole request, its jcs (the reference and the reason are only there); an open hint's window is 900000 ms; a resolved hint's reason is approved, denied or ended; one goes to each custodian at the host's committed head. info = enc([\"atem-push-seal-v1\", account_id, genesis_hash, host_id, u64(host_trust_gen), \"cred_requested\", request_id, u64(created_at), u64(expires_at), device_id, enc_kid]) (11 fields). ikmE_hex = SHA-256(enc([\"atem-r9-test-ikm\", ikm_label])). cred_requested: R1's opens to dev-mac and dev-phone, R2's to dev-mac, signed six hours into the request's day, then R1's resolved hint (approved) and R2's (ended). A hint's window starts when it is signed, an open's and a resolved's (created_at = resolved_at): a request lasts 24 hours, a hint 15 minutes. cred_requested_acks are the push_ack entries, device_id on opens only (8 and 7 keys). Each cred_requested_invalid is refused (or taken: `accepted`) by a client and by the relay at its `now`, after the hints its `book` lists were offered; an open keeps R1's dev-phone envelope unless the case is about the seal. cred_requested_sequences: the relay's verdicts as the hints come. cred_cross_kind: each kind's verifier refuses the other kinds' hints (malformed). cred_requested_invalid_acks: ack entries of the kind that don't read."
+            ),
+        ),
+        ("cred_requested", Value::Array(hints)),
+        ("cred_requested_acks", Value::Array(acks)),
+        ("cred_requested_details", Value::Array(details)),
+        ("cred_requested_invalid", Value::Array(invalid)),
+        ("cred_requested_invalid_acks", invalid_acks),
+        ("cred_requested_sequences", sequences),
+    ])
+}
+
+/// Adds the `cred_*` entries to `r9-vectors-push-hint`: text insertion
+/// before `invalid` (the fields are in byte order), so every other byte
+/// stays. A file that already has them is rewritten from the old fields.
+#[test]
+#[ignore = "writes the cred_requested push hint vectors"]
+fn write_cred_push_vectors() {
+    let path = fixtures_dir().join("r9-vectors-push-hint.json");
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    let anchor = "\n  \"invalid\": ";
+    if let Some(start) = text.find("\n  \"cred_") {
+        let end = text.find(anchor).unwrap();
+        text.replace_range(start..end, "");
+    }
+    let fields = cred_push_vectors(&Book::load());
+    let pretty = serde_json::to_string_pretty(&serde_json::Map::from_iter(
+        fields.iter().map(|(k, v)| ((*k).to_owned(), v.clone())),
+    ))
+    .unwrap();
+    let lines: Vec<&str> = pretty.lines().collect();
+    let mut block = lines[1..lines.len() - 1].join("\n");
+    block.push_str(",\n");
+    let at = text.find(anchor).unwrap() + 1;
+    text.insert_str(at, &block);
+    let parsed: Value = serde_json::from_str(&text).unwrap();
+    for (key, value) in &fields {
+        assert_eq!(parsed[key], *value, "{key}");
+    }
+    std::fs::write(path, text).unwrap();
+}
+
+/// `r9-vectors-push-hint`'s cred entries: exactly what the core builds;
+/// every hint verified by a client and by the relay, opened by its
+/// custodian only, its ack entry; each refused case's codes from the core's
+/// verifier and book; the relay ledger's verdicts over the sequences; each
+/// kind's verifier refusing the others.
+#[test]
+fn the_push_hint_files_cred_vectors() {
+    let file = load("r9-vectors-push-hint");
+    let book = Book::load();
+    let log = log_l(&Vectors::load());
+    let now = push_now();
+    for (key, value) in cred_push_vectors(&book) {
+        assert_eq!(
+            file[key], value,
+            "{key}: the file holds what the core builds"
+        );
+    }
+    let list = |key: &str| file[key].as_array().unwrap();
+    let object = |w: &Value| SignedObject::from_strict(&strict(w)).unwrap();
+    let hints: Vec<SignedObject> = list("cred_requested").iter().map(object).collect();
+    let (details, acks) = (list("cred_requested_details"), list("cred_requested_acks"));
+    assert_eq!((hints.len(), details.len(), acks.len()), (5, 5, 5));
+    let both = [Verifier::Client, Verifier::Relay];
+    for ((o, d), ack) in hints.iter().zip(details).zip(acks) {
+        for verifier in both {
+            let hint = verify(o, &log, now, verifier);
+            hint.check_sealed().unwrap();
+            assert_eq!(&hint.identity().to_ack(), ack);
+            let CredRequestHintState::Open { device_id, .. } = hint.state() else {
+                continue;
+            };
+            let open = |device: &str| {
+                let enc = KeyId::new(format!("{device}/enc"));
+                hint.open(&book.provider, &enc, device)
+            };
+            let request = open(device_id).unwrap();
+            assert_eq!(
+                d["plain_jcs"].as_str().unwrap(),
+                atem_client::canonical::jcs(&request.to_json()).unwrap()
+            );
+            assert!(open(["dev-mac", "dev-phone"][usize::from(device_id == "dev-mac")]).is_err());
+        }
+        assert_eq!(Identity::from_ack(ack).unwrap().to_ack(), *ack);
+    }
+    let verdict = |o: &SignedObject, now: u64, verifier: Verifier, before: &Value| {
+        let mut b = HintBook::new();
+        for i in before.as_array().unwrap() {
+            let o = &hints[i.as_u64().unwrap() as usize];
+            b.offer_cred_request(verify(o, &log, now, verifier))
+                .unwrap();
+        }
+        CredRequestHint::verify(o, &log, now, verifier)
+            .and_then(|hint| b.offer_cred_request(hint))
+            .map_or_else(|r| r.code().to_owned(), |_| "accepted".to_owned())
+    };
+    for c in list("cred_requested_invalid") {
+        let (o, at) = (object(&c["hint"]), c["now"].as_u64().unwrap());
+        let got = both.map(|verifier| verdict(&o, at, verifier, &c["book"]));
+        assert_eq!(
+            json!(got),
+            json!([c["client"], c["relay"]]),
+            "{}",
+            c["name"]
+        );
+    }
+    for s in list("cred_requested_sequences") {
+        let mut ledger = RelayLedger::new();
+        let took = s["hints"].as_array().unwrap().iter().map(|i| {
+            let o = &hints[i.as_u64().unwrap() as usize];
+            json!(ledger.receive_hint(o, &log, now).0.code())
+        });
+        assert_eq!(Value::Array(took.collect()), s["verdicts"], "{}", s["name"]);
+    }
+    for c in list("cred_cross_kind") {
+        let source = &file[c["from"].as_str().unwrap()];
+        let o = object(&source[c["index"].as_u64().unwrap() as usize]);
+        for v in both {
+            let refused = match c["verifier"].as_str().unwrap() {
+                "approval" => push::Hint::verify(&o, &log, now, v).err(),
+                "alert" => push::AlertHint::verify(&o, &log, now, v).err(),
+                "unlock" => UnlockHint::verify(&o, &log, now, v).err(),
+                "task" => push::TaskHint::verify(&o, &log, now, v).err(),
+                "key" => KeyHint::verify(&o, &log, now, v).err(),
+                "astation_message" => push::AstationMessageHint::verify(&o, &log, now, v).err(),
+                "cred" => CredRequestHint::verify(&o, &log, now, v).err(),
+                other => panic!("{other}"),
+            };
+            let code = refused.map(|r| r.code());
+            assert_eq!(code, c["code"].as_str(), "{}", c["name"]);
+        }
+    }
+    for c in list("cred_requested_invalid_acks") {
+        assert!(Identity::from_ack(&c["ack"]).is_err(), "{}", c["name"]);
+    }
 }

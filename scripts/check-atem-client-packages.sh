@@ -7,8 +7,9 @@
 # and unchanged (host-work requests and items, session descriptors, submits and identity, prompt framing,
 # framing size, the host-result header's framing; r9 control, push-hint, delegated-wire,
 # host-envelope, native-envelope, Station-call, required-verifier, verifier-report,
-# signer-report and Station-binding vectors; the account Credentials vectors and
-# their device list; the acknowledgment fixtures),
+# signer-report and Station-binding vectors; the account Credentials vectors, their
+# device list, the host lock and the credential request vectors; the
+# acknowledgment fixtures),
 # no test-only or
 # host-role export in the shipped bindings (the framing's vectors-only
 # rendering and host mail included), and each package used once: the Node
@@ -61,6 +62,7 @@ SHIPPED_VECTORS=(
   credentials/credentials-v1.json:credentials-v1.json
   credentials/device-list-v1.json:credentials-device-list-v1.json
   credentials/host-lock-v1.json:credentials-host-lock-v1.json
+  credentials/cred-requests-v1.json:credentials-cred-requests-v1.json
   custody/custody-v1.json:custody-v1.json
 )
 for fixture in "$ROOT"/designs/protocol/fixtures/r9-control-ack-*.json; do
@@ -95,7 +97,7 @@ EOF
 # No test-only or host-role export ships (a native envelope's known-answer
 # builder and the receiver's checks of one included: the phone's builders,
 # native_mail_seal_task and native_mail_seal_stop, do ship).
-FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealValueWithNonce|cred_seal_value_with_nonce|credSealNameWithNonce|cred_seal_name_with_nonce|withNonces|with_nonces|fieldSealWithNonce|field_seal_with_nonce|projectReposBuildWithSalt|project_repos_build_with_salt|projectReposSealWithNonce|project_repos_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|signAstationMessageHint|sign_astation_message_hint|signKeyHint|sign_key_hint|signKeyResolvedHint|sign_key_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|withIkm|with_ikm'
+FORBIDDEN='SoftwareKeyStore|signSeen|sign_seen|admitCarrier|admit_carrier|AdmissionInfo|framingRenderForVectors|framing_render_for_vectors|sealEnvelope|seal_envelope|openEnvelope|open_envelope|sealResult|seal_result|acceptResult|accept_result|MailFieldsData|credSealValueWithNonce|cred_seal_value_with_nonce|credSealNameWithNonce|cred_seal_name_with_nonce|withNonces|with_nonces|fieldSealWithNonce|field_seal_with_nonce|projectReposBuildWithSalt|project_repos_build_with_salt|projectReposSealWithNonce|project_repos_seal_with_nonce|credSealGrantWithIkm|cred_seal_grant_with_ikm|sealNativeEnvelopeWithIkm|seal_native_envelope_with_ikm|openNativeEnvelope|open_native_envelope|NativeFieldsData|NativeVerdictInfo|NativeClosedData|custodySealCopy|custody_seal_copy|signUnlockHint|sign_unlock_hint|signUnlockResolvedHint|sign_unlock_resolved_hint|signAstationMessageHint|sign_astation_message_hint|signKeyHint|sign_key_hint|signKeyResolvedHint|sign_key_resolved_hint|unlockGetRead|unlock_get_read|unlockAnswerRead|unlock_answer_read|UnlockGetInfo|UnlockAnswerInfo|signCredRequestHint|signCredRequestResolvedHint|credRequestJson|CredsRequest|credsRequestRead|credRequestsResultMessage|credAnswerResultMessage|hostLockResultMessage|credStateJson|credStateRead|machineProofInput|machineProofSigned|unlockPendingMessage|sign_cred_request_hint|sign_cred_request_resolved_hint|cred_request_json|creds_request_read|cred_requests_result_message|cred_answer_result_message|host_lock_result_message|cred_state_json|cred_state_read|machine_proof_input|machine_proof_signed|unlock_pending_message|withIkm|with_ikm'
 
 WASM="$DIR/atem-client-${VERSION}-wasm.tar.gz"
 if [ -f "$WASM" ]; then
@@ -240,7 +242,7 @@ if [ -f "$ANDROID" ]; then
     [ "$ALIGNS" = 0x4000 ] || { echo "android $ABI: LOAD alignment '$ALIGNS', need 0x4000" >&2; exit 1; }
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     [ -n "$SYMS" ] || { echo "android $ABI: no dynamic symbols read" >&2; exit 1; }
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|cred_seal_value_with_nonce|cred_seal_name_with_nonce|with_nonces|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|with_ikm' <<<"$SYMS"; then
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|cred_seal_value_with_nonce|cred_seal_name_with_nonce|with_nonces|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|sign_cred_request_hint|sign_cred_request_resolved_hint|cred_request_json|creds_request_read|cred_requests_result_message|cred_answer_result_message|host_lock_result_message|cred_state_json|cred_state_read|machine_proof_input|machine_proof_signed|unlock_pending_message|with_ikm' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi

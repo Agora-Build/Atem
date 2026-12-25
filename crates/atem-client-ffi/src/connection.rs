@@ -985,6 +985,59 @@ impl ClientConnection {
         self.request(|a| a.send_key_put(state.as_ref(), &grants, now_ms))
     }
 
+    /// `cred_requests` (feature `host.creds`; designs/credentials.md
+    /// "Requests"): a custodian reads the access requests the host has open.
+    /// Refused (`Request` "host feature not available", nothing sealed) to a
+    /// host that doesn't list `host.creds`. The answer, a
+    /// `cred_requests_result` echoing this request's `id`, arrives as a
+    /// `session` `Family` event (`cred_requests_result_read`); one that
+    /// answers nothing asked fails `on_frame` `malformed` and closes the
+    /// channel, as for the three below. Refusals arrive as
+    /// `ClientEvent::Error` with `re` this `id`.
+    pub fn send_cred_requests(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_cred_requests(now_ms))
+    }
+
+    /// `cred_answer` (feature `host.creds`): the owner's answer to the
+    /// access request `request_id`. On an approval commit the credential to
+    /// the Station first. The answer, a `cred_answer_result`, arrives as a
+    /// `session` `Family` event (`cred_answer_result_read`): `Ended` when
+    /// the request already had an answer or had ended.
+    pub fn send_cred_answer(
+        &self,
+        request_id: String,
+        answer: crate::cred_requests::CredAnswer,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let answer = crate::cred_requests::answer_of(answer);
+        self.request(|a| a.send_cred_answer(&request_id, answer, now_ms))
+    }
+
+    /// `host_lock` (feature `host.creds`; designs/credentials.md "Lock by
+    /// hand, and the off switch"): the host's newest lock statement
+    /// (`HostLockRequest`), after the Station has it. The answer, a
+    /// `host_lock_result`, arrives as a `session` `Family` event
+    /// (`host_lock_result_read`) with the counter of the newest statement
+    /// the host applied; the host's lock state follows
+    /// (`ClientEvent::CredChanged`).
+    pub fn send_host_lock(
+        &self,
+        lock: crate::credentials::CredSigned,
+        now_ms: u64,
+    ) -> Result<Outgoing> {
+        let lock = crate::cred_requests::lock_of(lock);
+        self.request(|a| a.send_host_lock(&lock, now_ms))
+    }
+
+    /// `unlock_begin` (feature `host.creds`; designs/credentials.md
+    /// "Unlock"): Unlock Host: the host opens an unlock for the whole host,
+    /// or returns the open one. The answer, an `unlock_pending`, arrives as
+    /// a `session` `Family` event (`unlock_pending_read`); answer it with
+    /// `send_unlock_answer`. `stale_target` from a host that is `unlocked`.
+    pub fn send_unlock_begin(&self, now_ms: u64) -> Result<Outgoing> {
+        self.request(|a| a.send_unlock_begin(now_ms))
+    }
+
     /// `work_resume` (feature `host.work`; designs/messages-and-tasks.md
     /// §9): a person's decision that the task `task_id`, Paused with its
     /// turn over, is delivered to its agent again. `request_id` is a UUID

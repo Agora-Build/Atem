@@ -6,8 +6,11 @@
 # request, result_id, answers and reply result vectors
 # (fixtures/host-work/requests-v1.json), the account
 # Credentials vectors (fixtures/credentials/credentials-v1.json, with
-# credentials/device-list-v1.json as the device list) and the host lock
-# vectors (fixtures/credentials/host-lock-v1.json, over the same list):
+# credentials/device-list-v1.json as the device list), the host lock vectors
+# (fixtures/credentials/host-lock-v1.json, over the same list) and the
+# credential request, lock state and automatic unlock vectors
+# (fixtures/credentials/cred-requests-v1.json, over that list with hosts of
+# their own):
 #
 #   kotlin  UniFFI-generated Kotlin + JNA on the JVM (Linux, macOS)
 #   wasm    the wasm-bindgen build under Node (vectors, then the stateful flows)

@@ -160,7 +160,7 @@ if want android; then
     SYMS=$("$READELF" --dyn-syms -W "$SO")
     # Never in an Android build, as check-atem-client-packages.sh checks too:
     # test-only exports and the `host` role's. The same list as there.
-    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|with_ikm' <<<"$SYMS"; then
+    if grep -qiE 'sign_seen|admit_carrier|software_?key|framing_render_for_vectors|seal_envelope|open_envelope|seal_result|accept_result|mail_?fields_?data|field_seal_with_nonce|project_repos_build_with_salt|project_repos_seal_with_nonce|cred_seal_with_nonce|cred_seal_grant_with_ikm|seal_native_envelope_with_ikm|open_native_envelope|native_?fields_?data|native_?verdict_?info|native_?closed_?data|custody_seal_copy|sign_unlock_hint|sign_unlock_resolved_hint|unlock_get_read|unlock_answer_read|sign_cred_request_hint|sign_cred_request_resolved_hint|cred_request_json|creds_request_read|cred_requests_result_message|cred_answer_result_message|host_lock_result_message|cred_state_json|cred_state_read|machine_proof_input|machine_proof_signed|unlock_pending_message|with_ikm' <<<"$SYMS"; then
       echo "android $ABI: a test-only or host-role symbol is exported" >&2
       exit 1
     fi
@@ -295,6 +295,11 @@ FILES+=("$CRED_LIST_VECTOR")
 HOST_LOCK_VECTOR="atem-client-${VERSION}-credentials-host-lock-v1.json"
 cp designs/protocol/fixtures/credentials/host-lock-v1.json "$OUT/$HOST_LOCK_VECTOR"
 FILES+=("$HOST_LOCK_VECTOR")
+# Credential requests, lock states and automatic unlock (designs/
+# credentials.md "Requests", "Lock states", "Unlock"), over that list too.
+CRED_REQUESTS_VECTOR="atem-client-${VERSION}-credentials-cred-requests-v1.json"
+cp designs/protocol/fixtures/credentials/cred-requests-v1.json "$OUT/$CRED_REQUESTS_VECTOR"
+FILES+=("$CRED_REQUESTS_VECTOR")
 # Unlock custody's formats (e2e-encryption.md "Unlock custody (#234)"): the
 # custody object, the Station's rule, unlock requests and grants, with
 # their device list.
