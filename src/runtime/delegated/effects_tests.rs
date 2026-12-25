@@ -463,10 +463,7 @@ fn cover_makes_a_service_delegated_for_future_tasks_only() {
         rig.bridge.start_view().standings.clear();
         feed(&mut rig, &s.log, &[]);
         assert_eq!(rig.bridge.sender_class(BOT), SenderClass::V1);
-        let mut before = phone_enqueue(&rig, "COVER_BEFORE");
-        if let hw::Request::Enqueue { route_id, .. } = &mut before {
-            *route_id = "rs".into();
-        }
+        let before = phone_enqueue(&rig, "COVER_BEFORE");
         let bot = s.bot.clone();
         ask_req(&mut rig, &bot, &before).unwrap();
         let before = enqueued(&before);
@@ -567,15 +564,12 @@ fn flushed(rig: &mut LocalRig, handle: &str) -> (Vec<Vec<u8>>, Vec<Option<String
 
 /// Every kind of request a service sends, now: `work_enqueue`,
 /// `work_query` of `task`, a notice-only `message_publish`,
-/// `attachment_put`, `host_profiles`, `host_routes`, `host_launch` and
-/// `host_launch_query`, by kind.
+/// `attachment_put`, `host_profiles`, `host_launch` and `host_launch_query`,
+/// by kind.
 fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)> {
     let host = rig.bridge.work_host();
     let id = || uuid::Uuid::new_v4().to_string();
-    let mut enqueue = phone_enqueue(rig, "REVOKED_SENDERS_NEW_TASK");
-    if let hw::Request::Enqueue { route_id, .. } = &mut enqueue {
-        *route_id = "rs".into();
-    }
+    let enqueue = phone_enqueue(rig, "REVOKED_SENDERS_NEW_TASK");
     let (mut notice, _) = message_from(rig, BOT, "rs", "REVOKED_SENDERS_NOTICE", None);
     if let hw::Request::Publish { message, .. } = &mut notice {
         message.recipients = vec![Recipient {
@@ -625,17 +619,6 @@ fn every_request(rig: &LocalRig, task: &str) -> Vec<(&'static str, hw::Request)>
                 v: 1,
                 id: id(),
                 host: host.clone(),
-            },
-        ),
-        (
-            "host_routes",
-            hw::Request::HostRoutes {
-                v: 1,
-                id: id(),
-                host: host.clone(),
-                session_id: None,
-                process_gen: None,
-                include_workspace: None,
             },
         ),
         (
@@ -780,7 +763,7 @@ fn a_revoked_senders_requests_are_refused_and_its_attachments_fenced() {
 /// the control state doesn't read, every request of a service is `busy`
 /// and stores nothing (its revocation and hold can't be checked): a
 /// notice-only `message_publish`, `attachment_put`, `host_profiles`,
-/// `host_routes`, `host_launch` and its query too; the phone, a native, is
+/// `host_launch` and its query too; the phone, a native, is
 /// unaffected.
 #[test]
 fn a_damaged_control_state_answers_every_service_request_busy() {
@@ -1291,7 +1274,7 @@ fn a_holds_withdrawal_stays_uncounted_across_a_crash() {
     });
 }
 
-/// The bot's task with its attempt waiting `accepted` behind the phone's
+/// The bot's task (a message's, through route `rs`) with its attempt waiting `accepted` behind the phone's
 /// turn, then a hold and a release in one page (the hold's withdrawal asks
 /// nothing: it was lifted at once): the task and its attempt.
 async fn held_and_released(
@@ -1302,6 +1285,7 @@ async fn held_and_released(
 ) -> (String, String) {
     phone_running(rig, s, &format!("{prompt}_PHONE"), start).await;
     let task = bot_task(rig, s, prompt, start + HOUR);
+    through_route(rig, &task, "rs");
     blocked(rig, &task, BEHIND).await;
     let attempt = attempt_behind_the_turn(rig, &task, prompt);
     let hold = bot_record(&s.log, ControlAction::Hold, 2);
@@ -1750,12 +1734,11 @@ fn a_bridge_starts_refusing_services() {
     });
 }
 
-/// The bot enqueues `prompt` through route `rs` while no feed covers it:
+/// The bot enqueues `prompt` while no feed covers it:
 /// a v1 task (no admission record), its deadline `expires_at`.
 fn bot_v1_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> String {
     let mut req = phone_enqueue(rig, prompt);
-    if let hw::Request::Enqueue { route_id, task, .. } = &mut req {
-        *route_id = "rs".into();
+    if let hw::Request::Enqueue { task, .. } = &mut req {
         task.expires_at = expires_at;
     }
     ask_req(rig, &s.bot, &req).unwrap();

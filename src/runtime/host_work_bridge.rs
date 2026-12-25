@@ -6,8 +6,8 @@ use crate::runtime::delegated::start::StartView;
 use crate::runtime::delegated::{Admission, NoFeeds, SenderClass, classify, details};
 use crate::runtime::host_clock::HostClock;
 use crate::runtime::host_work::{
-    AUTHORIZATION_EXPIRED, Accepted, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord,
-    MessageFrame, Profile, Store, TaskRoute, WorkRecord,
+    AUTHORIZATION_EXPIRED, Accepted, AcceptedRoute, Config, KEPT_REPLY_BUDGET, LaunchAuth,
+    LaunchRecord, MessageFrame, Profile, Store, WorkRecord, may_send_task,
 };
 use crate::runtime::session_project::recorded_project;
 use crate::runtime::workspace_launch::ResolvedWorkspace;
@@ -488,13 +488,10 @@ pub(super) struct State {
     /// then at powers of two).
     ack_failures: u64,
     ack_unbuilt: u64,
-    /// The sessions `host_routes`' workspace form left out for running in
-    /// no workspace, each logged once (`session_unplaced`).
-    unplaced_logged: HashSet<String>,
-    /// Why a result a reader would refuse wasn't sent (`host_routes`,
-    /// `workspace_list` or `workspace_browse` answered `busy`), by op and
-    /// reason, and when runtime.log last said so (`answer_unsent`).
-    routes_unlisted: HashMap<String, Instant>,
+    /// Why a result a reader would refuse wasn't sent (`workspace_list` or
+    /// `workspace_browse` answered `busy`), by op and reason, and when
+    /// runtime.log last said so (`answer_unsent`).
+    answers_unsent: HashMap<String, Instant>,
     /// Whether this host keeps a control state (ruling T35d, A), read when
     /// the store opens and again when a device list is pinned on a store
     /// that kept none (`read_kept`; none: not read yet).
@@ -633,8 +630,7 @@ impl State {
             results_drained_at: None,
             ack_failures: 0,
             ack_unbuilt: 0,
-            unplaced_logged: HashSet::new(),
-            routes_unlisted: HashMap::new(),
+            answers_unsent: HashMap::new(),
             kept: None,
             alert_tally: Default::default(),
             intents: Default::default(),
@@ -1218,12 +1214,7 @@ impl HostBridge {
     /// sender's ([`HostBridge::sender_class`]); none for `local` and every
     /// v1 sender; `busy` for a service while the control state can't be
     /// checked (ruling T32b), before anything is stored.
-    fn admission(
-        &self,
-        a: &Sender,
-        route_id: &str,
-        route_revision: u64,
-    ) -> Result<Option<Admission>, &'static str> {
+    fn admission(&self, a: &Sender) -> Result<Option<Admission>, &'static str> {
         let Some(authority) = a.remote() else {
             return Ok(None);
         };
@@ -1240,30 +1231,15 @@ impl HostBridge {
             return Ok(None);
         };
         let seq = list.head().seq;
-        Ok(Some(Admission::freeze(
-            authority,
-            sender,
-            route_id,
-            route_revision,
-            seq,
-        )))
+        Ok(Some(Admission::freeze(authority, sender, seq)))
     }
 
-    /// A new task of `a` through `route` (`route_id` at `route_revision`,
-    /// as asked), before its checks: queued, a fresh `receipt_id`, the
+    /// A new task of `a`, before its checks: queued, a fresh `receipt_id`, the
     /// sender's control generation and grant expiry now, its project its
-    /// session's workspace's (fixed at launch; `""`: none, or unknown and
-    /// the session matches no route yet). `work_enqueue`'s, and a rollback
+    /// session's workspace's (fixed at launch; `""`: none, or not
+    /// read yet, and then the task isn't admitted). `work_enqueue`'s, and a rollback
     /// task's (`work_interrupt` with `rollback`).
-    fn new_work_record(
-        &self,
-        a: &Sender,
-        route_id: &str,
-        route_revision: u64,
-        route: TaskRoute<'_>,
-        digest: String,
-        task: &hw::WorkTask,
-    ) -> WorkRecord {
+    fn new_work_record(&self, a: &Sender, digest: String, task: &hw::WorkTask) -> WorkRecord {
         WorkRecord {
             delegated: None,
             deadline_passed: false,
@@ -1275,10 +1251,7 @@ impl HostBridge {
             control_gen: self.host.control_gen(&a.name()),
             authorization_expires_at: a.remote().and_then(|a| a.expires_at),
             message: None,
-            route_id: route_id.into(),
-            route_revision,
-            profile_id: route.profile_id().into(),
-            profile_revision: route.profile_revision(),
+            route: None,
             project: self.session_task_project(&task.target.session_id),
             digest,
             task: task.clone(),
@@ -1296,10 +1269,10 @@ impl HostBridge {
     }
 
     /// The checks a new task of `a` faces before it is stored, as
-    /// `work_enqueue` makes them (host-work-v1 §4 "Enqueue"): the route's
-    /// consent at its revision, the live session at its process generation
-    /// and its match to the route, the sender's scope (`work_allowed`,
-    /// `forbidden`); the deadline within the task lifetime from `wall`
+    /// `work_enqueue` makes them (host-work-v1 §4 "Enqueue"): the
+    /// session at its process generation and the sender's right to send it
+    /// a task (`work_allowed`, `forbidden`); the deadline within the task
+    /// lifetime from `wall` and, for a browser grant, within the grant's
     /// (`invalid_request`); too many unresolved outcomes (design I.4.6,
     /// `busy`); and, for a delegated sender, its admission record frozen
     /// into `record` (design I.4.1; `busy` for a service whose class can't
@@ -1315,11 +1288,18 @@ impl HostBridge {
             return Err("forbidden".into());
         }
         let expires_at = record.task.expires_at;
-        if expires_at <= wall || expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS) {
+        let outlives_grant = a.is_browser()
+            && record
+                .authorization_expires_at
+                .is_none_or(|grant| expires_at > grant);
+        if expires_at <= wall
+            || expires_at > wall.saturating_add(hw::MAX_LIFETIME_MS)
+            || outlives_grant
+        {
             return Err("invalid_request".into());
         }
         self.unresolved_capacity(a)?;
-        record.delegated = self.admission(a, &record.route_id, record.route_revision)?;
+        record.delegated = self.admission(a)?;
         Ok(())
     }
 
@@ -1399,23 +1379,34 @@ impl HostBridge {
                 })
     }
 
+    /// Whether `a` may send `record`'s task to its session now: the
+    /// session on this host at the task's process generation, its launch
+    /// record read (so the task records its project), and `a`'s authority
+    /// ([`HostBridge::work_permitted`]). A message's or a local task's
+    /// session also matches its route.
     fn work_allowed(
         &self,
         record: &WorkRecord,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> bool {
-        let Some(route) = self.work.config.task_route(&record.route_id) else {
-            return false;
-        };
         let Some(session) =
             SessionId::parse(&record.task.target.session_id).and_then(|id| sessions.get(&id))
         else {
             return false;
         };
-        self.work_route_allowed(record, a)
+        let config = &self.work.config;
+        let matches = match &record.route {
+            None => self.repos.repo_of(session.id.as_str()).is_some(),
+            Some(accepted) => config.route(&accepted.route_id).is_some_and(|route| {
+                config
+                    .profile(&route.profile_id)
+                    .is_some_and(|profile| self.session_matches(session, route, profile))
+            }),
+        };
+        matches
+            && self.work_permitted(record, a)
             && session.process_gen == record.task.target.process_gen
-            && self.task_session_matches(session, route)
             && self.authority_session(
                 a,
                 &record.task.target.atem_device_id,
@@ -1429,17 +1420,32 @@ impl HostBridge {
             })
     }
 
-    fn work_route_allowed(&self, record: &WorkRecord, a: &Sender) -> bool {
-        let Some(route) = self.work.config.task_route(&record.route_id) else {
-            return false;
+    /// Whether `a` has the authority `record`'s task needs, whatever became
+    /// of its session: `a` may send that session a task ([`may_send_task`]),
+    /// under the control generation, on the host and to the project the task
+    /// was accepted with. A message's or a local task's needs its route's
+    /// consent, unchanged, in place of the first.
+    fn work_permitted(&self, record: &WorkRecord, a: &Sender) -> bool {
+        let target = &record.task.target;
+        let session = target.session_id.as_str();
+        let host = target.atem_device_id.as_str();
+        let permitted = match &record.route {
+            None => a.remote().is_some_and(|a| {
+                let project = recorded_project(&record.project);
+                may_send_task(a, host, session, project.as_deref())
+            }),
+            Some(accepted) => {
+                let config = &self.work.config;
+                !config.route_changed(&record.accepted())
+                    && config
+                        .route(&accepted.route_id)
+                        .is_some_and(|route| route_admits(route, a))
+                    && self.route_target_in_scope(a, host, session, &record.project)
+            }
         };
-        let session = record.task.target.session_id.as_str();
-        route.revision() == record.route_revision
+        permitted
             && (record.attachment_owner.is_empty()
                 || record.attachment_owner == attachment_owner(a))
-            && task_route_admits(route, a)
-            && route.profile_id() == record.profile_id
-            && route.profile_revision() == record.profile_revision
             // The task's repo key is its session's workspace's, fixed at
             // launch (`""` for one recorded with none; unknown once the
             // session is gone: nothing to compare).
@@ -1448,13 +1454,7 @@ impl HostBridge {
                 .repo_of(session)
                 .is_none_or(|repo| repo.unwrap_or_default() == record.project)
             && self.host.control_gen(&a.name()) == record.control_gen
-            && self.work_host().contains(&record.task.target)
-            && self.route_target_in_scope(
-                a,
-                &record.task.target.atem_device_id,
-                session,
-                &record.project,
-            )
+            && self.work_host().contains(target)
     }
 
     /// Whether `session` is one `route` (of `profile`) targets
@@ -1466,7 +1466,7 @@ impl HostBridge {
     /// none matches as any other (Atem's reading, for Astation): it is in
     /// no `projects` scope, so a scoped caller's own scope check never
     /// takes it (`route_target_in_scope`). The matching
-    /// shared by `work_enqueue` and its later checks, `host_routes`, local
+    /// shared by a message's agent recipients and their later checks, local
     /// collaboration's candidates, directory and origins, and host senders'
     /// admission (`host_target_ok`). The delegated start check keeps its
     /// own (`delegated_session_blocker`: the task's recorded project, a
@@ -1480,19 +1480,6 @@ impl HostBridge {
         session.provider == profile.provider
             && self.repos.repo_of(session.id.as_str()).is_some()
             && self.session_in_route(session, route)
-    }
-
-    /// Whether `session` is one a task's `route` targets: a configured
-    /// route's match ([`HostBridge::session_matches`]); for `direct`
-    /// (designs/task-results.md §2.3), any session whose launch record the
-    /// host has read (its project known, so a task records it), with no
-    /// provider, workspace or `paths` match. `work_enqueue`, its later
-    /// checks and `host_routes` share it.
-    fn task_session_matches(&self, session: &BrokerSession, route: TaskRoute) -> bool {
-        match route {
-            TaskRoute::Configured(route, profile) => self.session_matches(session, route, profile),
-            TaskRoute::Direct => self.repos.repo_of(session.id.as_str()).is_some(),
-        }
     }
 
     /// The launch project a task to `sid` is recorded with: its session's
@@ -1537,227 +1524,25 @@ impl HostBridge {
         )
     }
 
-    /// `host_routes` (`host.routes`, agreed with Astation, #120 comment
-    /// 7370905131): the routes `a` may name in a `work_enqueue` now, each
-    /// with its current revision and the live sessions it matches in `a`'s
-    /// scope, by `work_enqueue`'s own checks (`task_route_admits`,
-    /// `task_session_matches`, `authority_session`,
-    /// `route_target_in_scope`). To a native holding `control`, `direct`
-    /// alone, listed even with no session, whatever configured routes name
-    /// it; to anyone else never `direct` (designs/task-results.md §2.2,
-    /// agreed with Astation, #120 7689758065).
-    /// Only live sessions are listed or accepted: with `named` (a session
-    /// and its process generation), only the routes that session matches,
-    /// and one that is unknown, ended, of another process generation or
-    /// outside `a`'s scope is `forbidden` (`work_enqueue` refuses the
-    /// others too, but queues for a registered session that isn't live:
-    /// Atem's reading, host-work-v1 §4). A route whose profile `a`'s scope
-    /// doesn't cover (a `sessions` scope) is listed only with a session `a`
-    /// may target, and so is every route to a caller scoped to `projects`
-    /// (a profile names no project, its workspaces do: Atem's reading,
-    /// ruling R8, for Astation's agreement). A read: it
-    /// reserves, grants and stores nothing (it keeps only when runtime.log
-    /// last said why a result was refused), and never names a route's
-    /// `principals`.
-    ///
-    /// `with_workspace` (`include_workspace: true`, Astation's choice,
-    /// #120 comment 7476817767): the same routes as a `workspace_routes`
-    /// result, each with only those of its sessions that run in a
-    /// workspace, each with its `workspace_id` (the session's own, one per
-    /// session: `BrokerSession::workspace_id`). A session with none (a
-    /// worker adopted from a build before workspaces) is left out, one
-    /// runtime.log line per session (none for `direct`'s, which reaches
-    /// sessions launched outside every root by design); a named one leaves
-    /// `"routes": []`.
-    /// Without it, the ordinary `routes` result, byte for byte as before.
-    fn host_routes(
-        &mut self,
-        a: &Sender,
-        named: Option<(&str, &str)>,
-        with_workspace: bool,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> Result<ResultBody, HostWorkError> {
-        let host_id = self.host.context().atem_device_id.clone();
-        let target =
-            |s: &BrokerSession| s.is_live() && self.authority_session(a, &host_id, s.id.as_str());
-        let targets: Vec<&BrokerSession> = match named {
-            Some((session_id, process_gen)) => vec![
-                SessionId::parse(session_id)
-                    .and_then(|id| sessions.get(&id))
-                    .filter(|s| s.process_gen == process_gen && target(s))
-                    .ok_or("forbidden")?,
-            ],
-            None => sessions.values().filter(|s| target(s)).collect(),
-        };
-        // The routes `a` may name: to a native holding `control`, `direct`
-        // alone (designs/task-results.md §2.2, agreed with Astation, #120
-        // 7689758065: its client takes the first route listed, so it never
-        // picks a configured one; `work_enqueue` still takes those that
-        // name it); to anyone else, never `direct`, the configured routes
-        // its consent admits.
-        let candidates: Vec<TaskRoute> = if direct_admits(a) {
-            vec![TaskRoute::Direct]
-        } else {
-            self.work
-                .config
-                .routes
-                .iter()
-                .filter(|route| route_admits(route, a))
-                .filter_map(|route| {
-                    let profile = self.work.config.profile(&route.profile_id)?;
-                    Some(TaskRoute::Configured(route, profile))
-                })
-                .collect()
-        };
-        // Each route listed, with the sessions it matches (each session's
-        // workspace is at hand for a form that names it: `workspace_id`).
-        let listed: Vec<(TaskRoute, Vec<&BrokerSession>)> = candidates
-            .into_iter()
-            .filter_map(|route| {
-                let matched =
-                    self.route_listed_sessions(a, &host_id, route, targets.iter().copied());
-                let shown = match route {
-                    // Always listed, so the native has one route to select;
-                    // with a session named, only with it.
-                    TaskRoute::Direct => named.is_none() || !matched.is_empty(),
-                    // Atem's reading (ruling R8): a caller scoped to
-                    // `projects` sees a route only with a live session of
-                    // its projects (a profile names no project to show it
-                    // by).
-                    TaskRoute::Configured(_, profile) => {
-                        if named.is_some() || projects_scoped(a) {
-                            !matched.is_empty()
-                        } else {
-                            !matched.is_empty() || self.profile_allowed(profile, a, false)
-                        }
-                    }
-                };
-                shown.then_some((route, matched))
-            })
-            .collect();
-        if with_workspace {
-            let mut unplaced = Vec::new();
-            let mut routes: Vec<hw::WorkspaceRouteInfo> = listed
-                .into_iter()
-                .map(|(route, matched)| hw::WorkspaceRouteInfo {
-                    id: route.id().into(),
-                    revision: route.revision(),
-                    profile_id: route.profile_id().into(),
-                    label: route.label().into(),
-                    sessions: matched
-                        .into_iter()
-                        .filter_map(|s| match &s.workspace_id {
-                            Some(workspace_id) => Some(hw::WorkspaceRouteSession {
-                                session_id: s.id.to_string(),
-                                process_gen: s.process_gen.clone(),
-                                workspace_id: workspace_id.clone(),
-                            }),
-                            // `direct` reaches a session in no workspace (a
-                            // launch outside every root): left out of this
-                            // form as agreed (designs/task-results.md §2.2),
-                            // no line. A configured route's: the backstop.
-                            None => {
-                                if matches!(route, TaskRoute::Configured(..)) {
-                                    unplaced.push(s.id.to_string());
-                                }
-                                None
-                            }
-                        })
-                        .collect(),
-                })
-                .collect();
-            // Never a route without the session named: none at all then.
-            if named.is_some() {
-                routes.retain(|route| !route.sessions.is_empty());
-            }
-            for sid in unplaced {
-                self.session_unplaced(&sid);
-            }
-            let reason = workspace_routes_unlisted_reason(&routes);
-            return hw::workspace_routes_result(routes).map_err(|_| {
-                self.answer_unsent("host_routes", reason);
-                "busy".into()
-            });
-        }
-        let routes: Vec<hw::RouteInfo> = listed
-            .into_iter()
-            .map(|(route, matched)| hw::RouteInfo {
-                id: route.id().into(),
-                revision: route.revision(),
-                profile_id: route.profile_id().into(),
-                label: route.label().into(),
-                sessions: matched
-                    .into_iter()
-                    .map(|s| hw::RouteSession {
-                        session_id: s.id.to_string(),
-                        process_gen: s.process_gen.clone(),
-                    })
-                    .collect(),
-            })
-            .collect();
-        // `runtime.toml` holds only what a reader takes (`Config::load`
-        // skips any other entry: ids, revisions up to 2^53 − 1, labels by
-        // the readers' own rule, at most 64 routes) and the registry at
-        // most 16 live sessions; a result a reader would refuse is never
-        // sent: `busy`, and why in runtime.log.
-        let listed = routes.clone();
-        hw::routes_result(routes).map_err(|_| {
-            self.routes_unlisted(&listed);
-            "busy".into()
-        })
-    }
-
-    /// The sessions among `candidates` that `host_routes` lists under
-    /// `route` to `a`: none when the route's consent doesn't admit `a`
-    /// (`task_route_admits`); else each live one `a` may target
-    /// (`authority_session`) that the route matches
-    /// (`task_session_matches`) and whose project `a`'s scope covers
-    /// (`route_target_in_scope`).
-    fn route_listed_sessions<'s>(
+    /// Whether `route` (of `profile`) has a live session among `sessions`
+    /// that `a` may reach through it: the route's consent admits `a`
+    /// ([`route_admits`]) and matches the session, and `a`'s scope covers it.
+    fn route_reaches_a_session(
         &self,
         a: &Sender,
         host_id: &str,
-        route: TaskRoute,
-        candidates: impl IntoIterator<Item = &'s BrokerSession>,
-    ) -> Vec<&'s BrokerSession> {
-        if !task_route_admits(route, a) {
-            return Vec::new();
-        }
-        candidates
-            .into_iter()
-            .filter(|s| {
+        route: &crate::runtime::host_work::Route,
+        profile: &Profile,
+        sessions: &BTreeMap<SessionId, BrokerSession>,
+    ) -> bool {
+        route_admits(route, a)
+            && sessions.values().any(|s| {
                 let sid = s.id.as_str();
                 s.is_live()
                     && self.authority_session(a, host_id, sid)
-                    && self.task_session_matches(s, route)
+                    && self.session_matches(s, route, profile)
                     && self.route_target_in_scope(a, host_id, sid, &self.session_task_project(sid))
             })
-            .collect()
-    }
-
-    /// A `routes` result a reader would refuse (`host_routes` answered
-    /// `busy`): why, in runtime.log once per distinct reason an hour, at
-    /// most 32 reasons at a time (no route's principals, no session's).
-    fn routes_unlisted(&mut self, routes: &[hw::RouteInfo]) {
-        self.answer_unsent("host_routes", routes_unlisted_reason(routes));
-    }
-
-    /// A session `host_routes`' workspace form left out for running in no
-    /// workspace (a worker adopted from a build before workspaces): one
-    /// runtime.log line per session, at most [`MAX_UNPLACED_LOGGED`]
-    /// remembered. A backstop: a configured route matches only a session
-    /// in a workspace (`session_in_route`), so none lists such a session
-    /// today; kept in case matching ever admits one. `direct` reaches such
-    /// sessions by design (designs/task-results.md §2.2): no line for them.
-    fn session_unplaced(&mut self, sid: &str) {
-        let logged = &mut self.work.unplaced_logged;
-        if logged.contains(sid) || logged.len() >= MAX_UNPLACED_LOGGED {
-            return;
-        }
-        eprintln!(
-            "atem runtime: host_routes: session {sid} runs in no workspace (a worker from a build before workspaces); left out of workspace_routes until it is launched again"
-        );
-        logged.insert(sid.to_string());
     }
 
     /// The delegated clock (host-work-v1 §11.6), when there is one: once a
@@ -2321,19 +2106,6 @@ impl HostBridge {
                     .map(Profile::info)
                     .collect(),
             }),
-            // A read under `notify` (agreed with Astation, #120 comment
-            // 7370905131): nothing reserved, granted or stored.
-            Request::HostRoutes {
-                session_id,
-                process_gen,
-                include_workspace,
-                ..
-            } => self.host_routes(
-                &a,
-                session_id.as_deref().zip(process_gen.as_deref()),
-                *include_workspace == Some(true),
-                cx.sessions,
-            ),
             Request::Launch {
                 request_id,
                 profile_id,
@@ -2456,22 +2228,11 @@ impl HostBridge {
             Request::LaunchQuery { request_id, .. } => Ok(ResultBody::Launch {
                 launch: self.queryable_launch(&a, request_id)?.status,
             }),
-            Request::Enqueue {
-                route_id,
-                route_revision,
-                task,
-                ..
-            } => {
-                // A route of `runtime.toml`, or `direct` (designs/task-results.md
-                // §2.2): whose consent admits `a` and at which revision,
-                // `work_allowed` checks below.
-                let route = self.work.config.task_route(route_id).ok_or("forbidden")?;
+            Request::Enqueue { task, .. } => {
                 let digest = hw::digest(
-                    &serde_json::to_vec(&(req.host(), route_id, route_revision, task))
-                        .map_err(|_| "invalid_request")?,
+                    &serde_json::to_vec(&(req.host(), task)).map_err(|_| "invalid_request")?,
                 );
-                let mut record =
-                    self.new_work_record(&a, route_id, *route_revision, route, digest, task);
+                let mut record = self.new_work_record(&a, digest, task);
                 if let Some(old) = store
                     .work(&task.task_id)
                     .map_err(crate::runtime::store_busy::store_busy("work"))?
@@ -2489,7 +2250,7 @@ impl HostBridge {
                             }
                             Err(_) => false,
                         },
-                        None => self.work_route_allowed(&old, &a),
+                        None => self.work_permitted(&old, &a),
                     };
                     if !allowed {
                         return Err("forbidden".into());
@@ -2530,7 +2291,7 @@ impl HostBridge {
                     }
                     // v1's rule.
                     None => {
-                        if r.principal != principal || !self.work_route_allowed(&r, &a) {
+                        if r.principal != principal || !self.work_permitted(&r, &a) {
                             return Err("forbidden".into());
                         }
                     }
@@ -2654,9 +2415,9 @@ impl HostBridge {
     ///   lists the recipient's host;
     /// - a project notice: the route at that revision, and a sender with no
     ///   `sessions` restriction whose `hosts` cover the recipient's host; one
-    ///   scoped to `projects` only when `host_routes` would list that route
-    ///   to it (ruling R8: a profile names no project, its workspaces do, so
-    ///   the route has a live session of its projects; Atem's reading, for
+    ///   scoped to `projects` only when that route reaches a live session of
+    ///   its projects (ruling R8: a profile names no project, its workspaces
+    ///   do; Atem's reading, for
     ///   Astation);
     /// - an agent: the route at that revision, and the target session in
     ///   scope by the project it belongs to (as `work_enqueue` compares
@@ -2724,14 +2485,9 @@ impl HostBridge {
                     {
                         false
                     }
-                    _ if projects_scoped(a) => !self
-                        .route_listed_sessions(
-                            a,
-                            host_id,
-                            TaskRoute::Configured(route, profile),
-                            sessions.values(),
-                        )
-                        .is_empty(),
+                    _ if projects_scoped(a) => {
+                        self.route_reaches_a_session(a, host_id, route, profile, sessions)
+                    }
                     // The host alone (no `projects` to compare).
                     _ => a.in_scope(host_id, "", None),
                 }
@@ -2900,10 +2656,12 @@ impl HostBridge {
                         message_id: message.message_id.clone(),
                         mark: message.mark.clone(),
                     }),
-                    route_id: route_id.clone(),
-                    route_revision: *route_revision,
-                    profile_id: profile.id.clone(),
-                    profile_revision: profile.revision,
+                    route: Some(AcceptedRoute {
+                        route_id: route_id.clone(),
+                        route_revision: *route_revision,
+                        profile_id: profile.id.clone(),
+                        profile_revision: profile.revision,
+                    }),
                     // Its session's workspace's project (`""`: none, or
                     // unknown and the session matches no route yet).
                     project: self.session_task_project(&task.target.session_id),
@@ -2931,7 +2689,7 @@ impl HostBridge {
                     // included: its admission record, stored with it in the
                     // message's transaction (`accept_message`), so it joins
                     // its sender's order.
-                    record.delegated = self.admission(a, route_id, *route_revision)?;
+                    record.delegated = self.admission(a)?;
                     tasks.push(record);
                     delivery
                 } else {
@@ -3359,16 +3117,15 @@ impl HostBridge {
         let prompt: Result<String, String> = match (&paths, rollback) {
             (None, _) => Err("a screenshot path is not UTF-8".into()),
             // Atem's instruction, then the request as data (owner decision
-            // 2026-12-15): its own first line names the rollback task, its
-            // requester and route, as any task's.
+            // 2026-12-15): its own first line names the rollback task and
+            // its requester, as any task's.
             (Some(_), Some((of, request))) => framing::rollback_prompt(
                 framing::Header::Task {
                     task_id: &r.task.task_id,
                     workflow_id: &r.task.workflow_id,
                     sender: &r.principal,
                     session: None,
-                    route_id: &r.route_id,
-                    message_id: None,
+                    message: None,
                 },
                 of,
                 &request,
@@ -3882,10 +3639,6 @@ impl HostBridge {
     }
 }
 
-/// The most sessions `host_routes`' workspace form remembers it logged
-/// (`session_unplaced`).
-const MAX_UNPLACED_LOGGED: usize = 256;
-
 /// The control feeds' publisher into the start view (Decision 16): the
 /// standings as each record's transaction committed.
 fn standings_publisher(view: &std::sync::Arc<std::sync::Mutex<StartView>>) -> StandingsPublisher {
@@ -3927,72 +3680,6 @@ fn projects_scoped(a: &Sender) -> bool {
         .is_some_and(|scope| scope.projects.is_some())
 }
 
-/// [`routes_unlisted_reason`] for a `workspace_routes` result: the
-/// ordinary routes' reason, else a session's workspace id.
-fn workspace_routes_unlisted_reason(routes: &[hw::WorkspaceRouteInfo]) -> String {
-    let ordinary: Vec<hw::RouteInfo> = routes
-        .iter()
-        .map(|route| hw::RouteInfo {
-            id: route.id.clone(),
-            revision: route.revision,
-            profile_id: route.profile_id.clone(),
-            label: route.label.clone(),
-            sessions: route
-                .sessions
-                .iter()
-                .map(|s| hw::RouteSession {
-                    session_id: s.session_id.clone(),
-                    process_gen: s.process_gen.clone(),
-                })
-                .collect(),
-        })
-        .collect();
-    if hw::routes_result(ordinary.clone()).is_err() {
-        return routes_unlisted_reason(&ordinary);
-    }
-    match routes.iter().find(|route| !route.valid()) {
-        Some(route) => format!(
-            "route `{}`: a session's workspace id is not one a reader takes",
-            route.id
-        ),
-        None => "a session listed in two workspaces".into(),
-    }
-}
-
-/// Why a `routes` result built from `routes` (as `host_routes` found them,
-/// before sorting) is one a reader would refuse: the first route that
-/// isn't, by its id and what of it, or the count.
-fn routes_unlisted_reason(routes: &[hw::RouteInfo]) -> String {
-    if routes.len() > hw::MAX_ROUTES {
-        return format!(
-            "{} routes listed, more than a result carries ({})",
-            routes.len(),
-            hw::MAX_ROUTES
-        );
-    }
-    let invalid = routes.iter().find(|route| {
-        let mut sorted = (*route).clone();
-        sorted.sessions.sort();
-        !sorted.valid()
-    });
-    match invalid {
-        Some(route) => {
-            let what = if !(1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&route.revision)
-            {
-                "its revision"
-            } else if !hw::is_label(&route.label) {
-                "its profile's label"
-            } else if route.sessions.len() > hw::MAX_ROUTE_SESSIONS {
-                "its count of sessions"
-            } else {
-                "an id, or a session's"
-            };
-            format!("route `{}`: {what} is not one a reader takes", route.id)
-        }
-        None => "a route listed twice".into(),
-    }
-}
-
 /// Where `schedule_work` looks at a task among the active ones (a stable
 /// sort; each group in rowid order): 0 in flight (`submitting`,
 /// `submitted`), 1 a waiting rollback task (`work_interrupt` with
@@ -4007,37 +3694,15 @@ fn dispatch_rank(r: &WorkRecord) -> u8 {
     }
 }
 
-/// Whether `route`'s consent admits `a` now, as `work_enqueue` checks it
-/// (host-work-v1 §2, "Work"): the route's `principals` name it (a route
-/// that lists none has the paired Astation's `member:<id>`, filled in when
-/// `runtime.toml` loads), and it holds `notify` and `prompt`.
+/// Whether `route`'s consent admits `a` now, for a message's agent
+/// recipient (host-work-v1 §5) or a local task: the route's `principals`
+/// name it (a route that lists none has the paired Astation's
+/// `member:<id>`, filled in when `runtime.toml` loads), and it holds
+/// `notify` and `prompt`.
 fn route_admits(route: &crate::runtime::host_work::Route, a: &Sender) -> bool {
     route.principals.contains(&a.name())
         && a.allows(Need::Op(Op::Notify))
         && a.allows(Need::Op(Op::Prompt))
-}
-
-/// Whether `direct`, the implied route (designs/task-results.md §2.3;
-/// owner decision 2026-12-13, agreed with Astation, #120 7689758065),
-/// admits `a`: its channel is a native member's (`ClientKind::Native`)
-/// holding `control`, which brings `notify` and `prompt`. Services,
-/// browser grants, `local` and host senders: never.
-fn direct_admits(a: &Sender) -> bool {
-    a.remote().is_some_and(|authority| {
-        authority.client_kind == atem_client::principal::ClientKind::Native
-            && authority.allows(Need::Control)
-            && authority.allows(Need::Op(Op::Notify))
-            && authority.allows(Need::Op(Op::Prompt))
-    })
-}
-
-/// Whether a task's `route` admits `a` now: a configured route's consent
-/// ([`route_admits`]), or `direct`'s ([`direct_admits`]).
-fn task_route_admits(route: TaskRoute, a: &Sender) -> bool {
-    match route {
-        TaskRoute::Configured(route, _) => route_admits(route, a),
-        TaskRoute::Direct => direct_admits(a),
-    }
 }
 
 #[cfg(test)]
@@ -4098,10 +3763,10 @@ mod local_tests {
         use super::*;
         include!("custody/unlock_bridge_tests.rs");
     }
-    /// `host_routes` (`host.routes`), beside the rig.
-    mod host_routes_tests {
+    /// Who may send a task to which session, beside the rig.
+    mod task_senders_tests {
         use super::*;
-        include!("host_routes_tests.rs");
+        include!("task_senders_tests.rs");
     }
     /// Sign-in modes and models (`host.agent_options`), beside the rig.
     mod agent_auth_tests {
@@ -4828,10 +4493,12 @@ principals = ["local"]
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen,
-            route_id: "r".into(),
-            route_revision: 1,
-            profile_id: "p".into(),
-            profile_revision: 1,
+            route: Some(AcceptedRoute {
+                route_id: "r".into(),
+                route_revision: 1,
+                profile_id: "p".into(),
+                profile_revision: 1,
+            }),
             project: "local:project".into(),
             digest: hw::digest(b"task"),
             status: WorkStatus {
@@ -5560,10 +5227,12 @@ principals = ["local"]
                 principal: "member:owner".into(),
                 attachment_owner: String::new(),
                 control_gen: 0,
-                route_id: "r".into(),
-                route_revision: 1,
-                profile_id: "p".into(),
-                profile_revision: 1,
+                route: Some(AcceptedRoute {
+                    route_id: "r".into(),
+                    route_revision: 1,
+                    profile_id: "p".into(),
+                    profile_revision: 1,
+                }),
                 project: "local:project".into(),
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
@@ -5756,16 +5425,13 @@ principals = ["local"]
         (log, phone)
     }
 
-    /// The phone's `work_enqueue` of `prompt` through route `rm` to the
-    /// rig's session.
+    /// The phone's `work_enqueue` of `prompt` to the rig's session.
     fn phone_enqueue(rig: &LocalRig, prompt: &str) -> hw::Request {
         let host = rig.bridge.work_host();
         hw::Request::Enqueue {
             v: 1,
             id: uuid::Uuid::new_v4().to_string(),
             host: host.clone(),
-            route_id: "rm".into(),
-            route_revision: 1,
             task: hw::WorkTask {
                 task_id: uuid::Uuid::new_v4().to_string(),
                 workflow_id: uuid::Uuid::new_v4().to_string(),
@@ -5784,14 +5450,22 @@ principals = ["local"]
         }
     }
 
-    /// [`phone_enqueue`] naming the implied route `direct` at revision 1
-    /// (designs/task-results.md §2.2).
-    fn direct_enqueue(rig: &LocalRig, prompt: &str) -> hw::Request {
-        let mut req = phone_enqueue(rig, prompt);
-        if let hw::Request::Enqueue { route_id, .. } = &mut req {
-            *route_id = hw::DIRECT_ROUTE.into();
+    /// The rig's route `id` (of profile `p`), as a message's task records it.
+    fn accepted_route(id: &str) -> AcceptedRoute {
+        AcceptedRoute {
+            route_id: id.into(),
+            route_revision: 1,
+            profile_id: "p".into(),
+            profile_revision: 1,
         }
-        req
+    }
+
+    /// `task` as a message's agent recipient, accepted through route `id`.
+    fn through_route(rig: &LocalRig, task: &str, id: &str) {
+        let mut record = stored_record(rig, task);
+        record.route = Some(accepted_route(id));
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        store.save_work(&record).unwrap();
     }
 
     /// The phone's request, as its channel hands it to the bridge.
@@ -5862,8 +5536,6 @@ principals = ["local"]
                     device_id: "dev-phone".into(),
                 },
                 feed: None,
-                route_id: "rm".into(),
-                route_revision: 1,
                 ops_at_admission: atem_client::principal::op_names(&Op::ALL.into_iter().collect())
                     .into_iter()
                     .map(String::from)
@@ -5878,7 +5550,7 @@ principals = ["local"]
                 unreachable!()
             };
             assert_eq!(record.task.target, task.target);
-            assert_eq!((record.route_id.as_str(), record.route_revision), ("rm", 1));
+            assert_eq!(record.route, None);
             let ResultBody::Work { work } = reply else {
                 panic!("a work result: {reply:?}");
             };
@@ -5982,6 +5654,7 @@ principals = ["local"]
     fn a_retry_after_its_payload_was_dropped_is_deduplicated_by_its_digest() {
         local_test(async |root| {
             let mut rig = LocalRig::new(root).await;
+            let (_, phone) = pin_phone(&mut rig, root);
             let local = rig.bridge.local_attachment().to_string();
             let host = rig.bridge.work_host();
             let message = rig.message();
@@ -5992,8 +5665,6 @@ principals = ["local"]
                 v: 1,
                 id: uuid::Uuid::new_v4().to_string(),
                 host: host.clone(),
-                route_id: "r".into(),
-                route_revision: 1,
                 task: task.clone(),
             };
             let request = |rig: &mut LocalRig, req: &hw::Request| {
@@ -6006,18 +5677,18 @@ principals = ["local"]
                     },
                 )
             };
-            assert!(request(&mut rig, &enqueue(&task)).is_ok());
+            assert!(as_phone(&mut rig, &phone, &enqueue(&task)).is_ok());
             // Both settle before they are dispatched.
-            for task_id in [&task.task_id, &message.recipients[0].recipient_id] {
-                let cancel = hw::Request::Cancel {
-                    v: 1,
-                    id: uuid::Uuid::new_v4().to_string(),
-                    host: host.clone(),
-                    task_id: task_id.clone(),
-                };
-                assert!(request(&mut rig, &cancel).is_ok());
-            }
-            let recorded = request(&mut rig, &enqueue(&task)).unwrap();
+            let cancel = |task_id: &str| hw::Request::Cancel {
+                v: 1,
+                id: uuid::Uuid::new_v4().to_string(),
+                host: host.clone(),
+                task_id: task_id.into(),
+            };
+            assert!(as_phone(&mut rig, &phone, &cancel(&task.task_id)).is_ok());
+            let sent = &message.recipients[0].recipient_id;
+            assert!(request(&mut rig, &cancel(sent)).is_ok());
+            let recorded = as_phone(&mut rig, &phone, &enqueue(&task)).unwrap();
             let published = rig.publish(&message);
             let dropped = rig
                 .bridge
@@ -6029,12 +5700,12 @@ principals = ["local"]
                 .unwrap();
             assert_eq!((dropped.tasks, dropped.messages), (2, 1));
             assert_eq!(rig.work(&message).task.prompt, "");
-            assert_eq!(request(&mut rig, &enqueue(&task)), Ok(recorded));
+            assert_eq!(as_phone(&mut rig, &phone, &enqueue(&task)), Ok(recorded));
             assert_eq!(rig.publish(&message), published);
             let mut other = task.clone();
             other.prompt.push('!');
             assert_eq!(
-                request(&mut rig, &enqueue(&other)),
+                as_phone(&mut rig, &phone, &enqueue(&other)),
                 Err("request_id_reused".into())
             );
             let mut other = message.clone();
@@ -6679,7 +6350,7 @@ principals = ["local"]
                 "CROSS JOIN work w ON w.id=g.task_id WHERE g.task_id=",
                 "FROM work_waits WHERE due_ms",
                 "FROM work_waits WHERE session_id",
-                "route_id,route_revision,profile_id,profile_revision,project FROM work_waits",
+                "route,project FROM work_waits",
                 "CROSS JOIN publications p",
                 "FROM results WHERE digest",
                 "ORDER BY created_ms DESC,rowid DESC LIMIT 32",
@@ -6810,10 +6481,12 @@ principals = ["local"]
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen,
-                route_id: "r".into(),
-                route_revision: 1,
-                profile_id: "p".into(),
-                profile_revision: 1,
+                route: Some(AcceptedRoute {
+                    route_id: "r".into(),
+                    route_revision: 1,
+                    profile_id: "p".into(),
+                    profile_revision: 1,
+                }),
                 project: "local:project".into(),
                 digest: hw::digest(b"task"),
                 status: WorkStatus {
@@ -7357,10 +7030,12 @@ principals = ["local"]
                         principal: "browser:b".into(),
                         attachment_owner: String::new(),
                         control_gen: 2,
-                        route_id: "r".into(),
-                        route_revision: 1,
-                        profile_id: "p".into(),
-                        profile_revision: 1,
+                        route: Some(AcceptedRoute {
+                            route_id: "r".into(),
+                            route_revision: 1,
+                            profile_id: "p".into(),
+                            profile_revision: 1,
+                        }),
                         project: "local:project".into(),
                         digest: hw::digest(b"task"),
                         task: hw::WorkTask {

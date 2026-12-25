@@ -1298,15 +1298,12 @@ fn a_model_switch_going_holds_a_delegated_task() {
     });
 }
 
-/// The implied route `direct` (designs/task-results.md §2.4): a native's
-/// delegated task naming it is admitted with route `direct`, revision 1,
-/// frozen; the start check's condition 4 passes it whatever `runtime.toml`
-/// holds (no route; its session's profile edited, of another provider), and
-/// condition 6 asks no provider, workspace or route match: it runs in a
-/// session in no workspace, whose profile is another provider's. The process
-/// generation and the recorded project still count.
+/// A native's delegated task runs in any session, whatever `runtime.toml`
+/// holds: no route, a session in no workspace, whose profile is another
+/// provider's. The process generation and the recorded project still count,
+/// and a message's task still needs its route to reach the session.
 #[test]
-fn a_delegated_task_over_direct_runs_in_any_session() {
+fn a_delegated_task_runs_in_any_session() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
@@ -1319,19 +1316,12 @@ fn a_delegated_task_over_direct_runs_in_any_session() {
         // Held while its record is read (`hold_dispatch` isn't read in
         // unit tests): the gate closed, so it waits.
         rig.bridge.start_view().gates = Gates::default();
-        let req = direct_enqueue(&rig, "DIRECT_DELEGATED");
+        let req = phone_enqueue(&rig, "ANY_SESSION");
         let task = enqueued(&req);
         as_phone(&mut rig, &phone, &req).unwrap();
         let record = stored_record(&rig, &task);
-        let admission = record.delegated.clone().expect("a delegated task");
-        assert_eq!(
-            (admission.route_id.as_str(), admission.route_revision),
-            ("direct", 1)
-        );
-        assert_eq!(
-            (record.profile_id.as_str(), record.profile_revision),
-            ("direct", 1)
-        );
+        assert!(record.delegated.is_some(), "a delegated task");
+        assert_eq!(record.route, None);
         // Condition 6: its process and its recorded project still count.
         let blocker = |rig: &mut LocalRig, record: &WorkRecord| {
             let cx = Cx {
@@ -1348,14 +1338,14 @@ fn a_delegated_task_over_direct_runs_in_any_session() {
         let mut other = record.clone();
         other.project = "local:elsewhere".into();
         assert_eq!(blocker(&mut rig, &other), unavailable);
-        // A configured route's task to the same session is unavailable
-        // there (another provider, no workspace).
-        let mut configured = record.clone();
-        configured.route_id = "rm".into();
-        assert_eq!(blocker(&mut rig, &configured), unavailable);
-        // Condition 4 passes, and it runs.
+        // A message's task through a route is unavailable there (the route
+        // is gone, the session in no workspace).
+        let mut message = record.clone();
+        message.route = Some(accepted_route("rm"));
+        assert_eq!(blocker(&mut rig, &message), unavailable);
+        // It runs.
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        rig.until(|r| input(r).contains("DIRECT_DELEGATED")).await;
+        rig.until(|r| input(r).contains("ANY_SESSION")).await;
         complete(&mut rig, &task).await;
         assert_eq!(attempts(&rig, &task).len(), 1);
     });

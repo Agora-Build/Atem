@@ -3,8 +3,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::agent_options;
 use atem_client::session::host_work::{
-    ContextKind, ContextSnapshot, DIRECT_ROUTE, DIRECT_ROUTE_LABEL, DIRECT_ROUTE_PROFILE_ID,
-    DIRECT_ROUTE_REVISION, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
+    ContextKind, ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
     WorkStatus, WorkTask,
 };
 use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
@@ -303,71 +302,6 @@ impl Route {
     }
 }
 
-/// The profile revision a `direct` task is recorded with
-/// (designs/task-results.md §2.3): `direct` names no profile of
-/// `runtime.toml`, so no edit of the file moves it.
-pub const DIRECT_PROFILE_REVISION: u64 = 1;
-
-/// Why no route or profile of `runtime.toml` may be `direct`
-/// (designs/task-results.md §2.5): the id is the implied route's, and its
-/// `profile_id` in a `routes` result.
-const DIRECT_RESERVED: &str = "the id is reserved for native members' tasks";
-
-/// The route a `work_enqueue` task names (designs/task-results.md §2.3):
-/// one of `runtime.toml`'s with its profile, or `direct`, the implied route
-/// of a native member holding `control` (every live session, no profile;
-/// owner decision 2026-12-13, agreed with Astation, #120 7689758065). Every
-/// check of a task's route takes it from [`Config::task_route`], so none
-/// misses `direct`: the bridge's consent, matching and `host_routes`,
-/// [`Config::route_changed`] and the delegated start check's condition
-/// 6. Messages, local collaboration and host senders name `runtime.toml`'s
-/// routes only ([`Config::route`]: `direct` is none of them).
-#[derive(Clone, Copy)]
-pub enum TaskRoute<'c> {
-    Configured(&'c Route, &'c Profile),
-    Direct,
-}
-
-impl TaskRoute<'_> {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Configured(route, _) => &route.id,
-            Self::Direct => DIRECT_ROUTE,
-        }
-    }
-
-    pub fn revision(&self) -> u64 {
-        match self {
-            Self::Configured(route, _) => route.revision,
-            Self::Direct => DIRECT_ROUTE_REVISION,
-        }
-    }
-
-    /// Its profile's id, as a task records it and a `routes` result names
-    /// it: `direct` for the implied route.
-    pub fn profile_id(&self) -> &str {
-        match self {
-            Self::Configured(_, profile) => &profile.id,
-            Self::Direct => DIRECT_ROUTE_PROFILE_ID,
-        }
-    }
-
-    pub fn profile_revision(&self) -> u64 {
-        match self {
-            Self::Configured(_, profile) => profile.revision,
-            Self::Direct => DIRECT_PROFILE_REVISION,
-        }
-    }
-
-    /// Its label in a `routes` result: its profile's, or `Any session`.
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Configured(_, profile) => &profile.label,
-            Self::Direct => DIRECT_ROUTE_LABEL,
-        }
-    }
-}
-
 fn principal_ok(principal: &str) -> bool {
     ["member:", "service:", "browser:"].iter().any(|prefix| {
         principal
@@ -414,7 +348,7 @@ fn paired_member(dir: &Path) -> Option<String> {
 
 /// A profile's or route's revision a client can name: from 1 to 2^53 − 1,
 /// the largest integer every reader takes (host-work-v1 §1); `host_profiles`,
-/// `host_routes`, `host_launch` and `work_enqueue` carry it.
+/// `host_launch` and a message's agent recipient carry it.
 fn revision_ok(revision: u64) -> bool {
     (1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&revision)
 }
@@ -587,8 +521,6 @@ fn read_profile(entry: &toml::Table) -> Result<Profile, String> {
 fn profile_rule(p: &Profile) -> Option<String> {
     if !atem_client::session::wire::is_opaque_id(&p.id) {
         Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
-    } else if p.id == DIRECT_ROUTE_PROFILE_ID {
-        Some(format!("{DIRECT_RESERVED}; rename the profile"))
     } else if !revision_ok(p.revision) {
         Some(REVISION_RULE.into())
     } else if !atem_client::session::host_work::is_label(&p.label) {
@@ -661,8 +593,6 @@ fn route_rule(r: &Route, profiles: &[Profile]) -> Option<String> {
     let profile = profiles.iter().find(|p| p.id == r.profile_id);
     if !atem_client::session::wire::is_opaque_id(&r.id) {
         Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
-    } else if r.id == DIRECT_ROUTE {
-        Some(format!("{DIRECT_RESERVED}; rename the route"))
     } else if !revision_ok(r.revision) {
         Some(REVISION_RULE.into())
     } else if profile.is_none() {
@@ -1080,51 +1010,51 @@ impl Config {
         self.routes.iter().find(|r| r.id == id)
     }
 
-    /// The route a `work_enqueue` task names ([`TaskRoute`]): `direct`
-    /// whatever the file holds (no route of it takes the id: the loader
-    /// skips one that does); else the route `id` with its profile; none
-    /// when there is no such route, or its profile is gone.
-    pub fn task_route(&self, id: &str) -> Option<TaskRoute<'_>> {
-        if id == DIRECT_ROUTE {
-            return Some(TaskRoute::Direct);
-        }
-        let route = self.route(id)?;
-        let profile = self.profile(&route.profile_id)?;
-        Some(TaskRoute::Configured(route, profile))
-    }
-
-    /// The route or profile approval a task was accepted under (`a`) is no
-    /// longer this one: the route is gone or has another revision or
-    /// profile, no longer names the task's principal, or its profile has
-    /// another revision (host-work v1, and the delegated start check's
-    /// condition 4). A profile names no project: a task's is its session's
-    /// workspace's, fixed at launch.
+    /// The route or profile approval a message's or a local task was
+    /// accepted under (`a`) is no longer this one: the route is gone or has
+    /// another revision or profile, no longer names the task's principal,
+    /// or its profile has another revision (host-work v1, and the delegated
+    /// start check's condition 4). A profile names no project: a task's is
+    /// its session's workspace's, fixed at launch. A task sent to a session
+    /// has no route ([`AcceptedRoute`]): nothing here changes it.
     ///
     /// A host sender is named by no route: its consent is the device
     /// list's (designs/projects.md section 6), which the start check reads
     /// itself.
-    ///
-    /// A `direct` task (designs/task-results.md §2.3) changes with no edit
-    /// of the file while its principal is a native member's (`member:`): a
-    /// demotion is its sender's own check (a v1 task's `control_gen`,
-    /// `sender's authority changed`; the delegated start check's ops,
-    /// `sender's authorization narrowed`). Any other principal is a change:
-    /// `direct` admits no one else.
     pub fn route_changed(&self, a: &Accepted) -> bool {
-        let Some(route) = self.task_route(&a.route_id) else {
+        let Some(accepted) = &a.route else {
+            return false;
+        };
+        let Some(route) = self.route(&accepted.route_id) else {
             return true;
         };
-        let consents = match route {
-            TaskRoute::Configured(route, _) => {
-                a.principal.starts_with("host:") || route.principals.contains(&a.principal)
-            }
-            TaskRoute::Direct => a.principal.starts_with("member:"),
-        };
-        route.revision() != a.route_revision
-            || !consents
-            || route.profile_id() != a.profile_id
-            || route.profile_revision() != a.profile_revision
+        route.revision != accepted.route_revision
+            || !(a.principal.starts_with("host:") || route.principals.contains(&a.principal))
+            || route.profile_id != accepted.profile_id
+            || self
+                .profile(&route.profile_id)
+                .is_none_or(|p| p.revision != accepted.profile_revision)
     }
+}
+
+/// Whether `a`, a member device, a service or a browser grant, may send a
+/// task to session `session_id` of this host (`host_id`), a session of
+/// `project` (none: of no project), on the authority it has now
+/// (designs/messages-and-tasks.md §2): it holds `notify` and `prompt`
+/// (every op for a member device holding `control`, none for one without;
+/// a service's and a grant's by their `ops`), and its scope covers the
+/// session (a member device's every one). The one rule for a task, at its
+/// admission and at each later look at its sender: a retry, a query, a
+/// cancel, before its turn starts.
+pub fn may_send_task(
+    a: &Authority,
+    host_id: &str,
+    session_id: &str,
+    project: Option<&str>,
+) -> bool {
+    a.allows(Need::Op(Op::Notify))
+        && a.allows(Need::Op(Op::Prompt))
+        && a.session_in_scope(host_id, session_id, project)
 }
 
 impl Profile {
@@ -1384,10 +1314,11 @@ pub struct WorkRecord {
     #[serde(default)]
     pub attachment_owner: String,
     pub control_gen: u64,
-    pub route_id: String,
-    pub route_revision: u64,
-    pub profile_id: String,
-    pub profile_revision: u64,
+    /// The route a message's task, a local one or a result's delivery was
+    /// accepted on. None for a task sent to a session (`work_enqueue`, a
+    /// native's `task`, a rollback task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<AcceptedRoute>,
     pub project: String,
     pub digest: String,
     pub task: WorkTask,
@@ -1472,6 +1403,16 @@ pub struct WorkRecord {
     pub rollback_of: Option<RollbackOf>,
 }
 
+/// The route, and its profile's approval, a message's task or a local one
+/// was accepted on, each at its revision then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcceptedRoute {
+    pub route_id: String,
+    pub route_revision: u64,
+    pub profile_id: String,
+    pub profile_revision: u64,
+}
+
 /// What a rollback task undoes ([`WorkRecord::rollback_of`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollbackOf {
@@ -1490,17 +1431,15 @@ pub struct MessageFrame {
 }
 
 /// What a task was accepted under: its sender's principal, control
-/// generation and authorization expiry, and the route and profile approval.
+/// generation and authorization expiry, and the route and profile approval
+/// of one that has a route.
 /// A task under any other is never dispatched, completed or answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Accepted {
     pub principal: String,
     pub control_gen: u64,
     pub authorization_expires_at: Option<u64>,
-    pub route_id: String,
-    pub route_revision: u64,
-    pub profile_id: String,
-    pub profile_revision: u64,
+    pub route: Option<AcceptedRoute>,
     pub project: String,
 }
 
@@ -1510,10 +1449,7 @@ impl WorkRecord {
             principal: self.principal.clone(),
             control_gen: self.control_gen,
             authorization_expires_at: self.authorization_expires_at,
-            route_id: self.route_id.clone(),
-            route_revision: self.route_revision,
-            profile_id: self.profile_id.clone(),
-            profile_revision: self.profile_revision,
+            route: self.route.clone(),
             project: self.project.clone(),
         }
     }
@@ -1927,7 +1863,7 @@ fn wait_columns(t: &str, r: &str) -> String {
     format!(
         "{t}.id,{t}.state,CASE WHEN {delegated} THEN coalesce({expires},0) \
         ELSE min(coalesce({expires},0),coalesce({auth},{expires},0)) END,\
-        {expires},{auth},{session},{principal},{gen},{route},{route_rev},{profile},{profile_rev},{project},\
+        {expires},{auth},{session},{principal},{gen},{route},{project},\
         {delegated}",
         delegated = format!("({} IS NOT NULL)", field("delegated")),
         expires = field("task.expires_at"),
@@ -1935,10 +1871,7 @@ fn wait_columns(t: &str, r: &str) -> String {
         session = field("task.target.session_id"),
         principal = field("principal"),
         gen = field("control_gen"),
-        route = field("route_id"),
-        route_rev = field("route_revision"),
-        profile = field("profile_id"),
-        profile_rev = field("profile_revision"),
+        route = field("route"),
         project = field("project"),
     )
 }
@@ -1950,7 +1883,7 @@ fn record_text(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
 }
 
 /// A `work_waits` row's columns after its id, from `settle_due` (2) or
-/// `settle_lost` (9): its deadline and what it was accepted under. `None`
+/// `settle_lost` (6): its deadline and what it was accepted under. `None`
 /// when one isn't of its type (its record isn't JSON, or lacks it).
 fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
     use rusqlite::types::Value;
@@ -1971,20 +1904,17 @@ fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
         principal: String::new(),
         control_gen: 0,
         authorization_expires_at,
-        route_id: String::new(),
-        route_revision: 0,
-        profile_id: String::new(),
-        profile_revision: 0,
+        route: None,
         project: String::new(),
     };
     if values.len() > 2 {
         accepted.principal = text(values.get(2)?)?;
         accepted.control_gen = int(values.get(3)?)?;
-        accepted.route_id = text(values.get(4)?)?;
-        accepted.route_revision = int(values.get(5)?)?;
-        accepted.profile_id = text(values.get(6)?)?;
-        accepted.profile_revision = int(values.get(7)?)?;
-        accepted.project = text(values.get(8)?)?;
+        accepted.route = match values.get(4)? {
+            Value::Null => None,
+            route => Some(serde_json::from_str(&text(route)?).ok()?),
+        };
+        accepted.project = text(values.get(5)?)?;
     }
     Some((deadline, accepted))
 }
@@ -1996,26 +1926,28 @@ fn waiting(values: Vec<rusqlite::types::Value>) -> Option<(u64, Accepted)> {
 /// v0.8.2 binary too: they change no v0.8.2 table), so the scheduling
 /// passes read these columns through their indexes and never a task's
 /// record (`Store::settle_due`, `settle_lost`, `holds_unknown_outcome`). A
-/// database without the table gets it, filled once.
+/// database without the table, or with one of another shape (no `route`
+/// column, or triggers without [`WAITS_RULE`]), gets it made anew, filled
+/// once from the records.
 ///
 /// Its `delegated` column (a task with an admission record, step 4) has
 /// its own index with the due time, so `settle_due` reads v1 rows by the
-/// wall clock and delegated ones by the delegated clock. It is additive: a
-/// table without it gets it (`ALTER TABLE … ADD COLUMN`, guarded by
-/// `pragma table_info`), the two triggers that fill rows are made again
-/// with it, and the rows are filled again from the records once.
+/// wall clock and delegated ones by the delegated clock.
 ///
 /// A delegated task of unknown outcome whose deadline passed
 /// (`WorkRecord::deadline_passed`, design I.4.6) has no row: it is due for
-/// nothing and holds no session, so no pass reads it again. Triggers made
-/// before that rule ([`WAITS_RULE`] not in their text) are made again the
-/// same way, once.
+/// nothing and holds no session, so no pass reads it again.
 fn track_waits(db: &Connection) -> Result<()> {
-    let tracked: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_waits')",
-        [],
+    let current: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_waits') WHERE name='route')
+            AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
+                AND name='work_waits_changed' AND instr(sql,?1)>0)",
+        [WAITS_RULE],
         |r| r.get(0),
     )?;
+    if current {
+        return Ok(());
+    }
     let waiting = "('awaiting_result','outcome_unknown')";
     let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
     let new = wait_columns("NEW", "r");
@@ -2023,8 +1955,23 @@ fn track_waits(db: &Connection) -> Result<()> {
     let existing = wait_columns("w", existing_record);
     let held_new = holds_a_wait("NEW.state", "r");
     let held_existing = holds_a_wait("w.state", existing_record);
-    let fills = format!(
-        "CREATE TRIGGER work_waits_opened AFTER INSERT ON work
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(&format!(
+        "DROP TRIGGER IF EXISTS work_waits_opened;
+        DROP TRIGGER IF EXISTS work_waits_changed;
+        DROP TRIGGER IF EXISTS work_waits_deleted;
+        DROP TABLE IF EXISTS work_waits;
+        CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, due_ms INTEGER,
+            expires_at INTEGER, authorization_expires_at INTEGER, session_id TEXT,
+            principal TEXT, control_gen INTEGER, route TEXT, project TEXT,
+            delegated INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
+        CREATE INDEX work_waits_due ON work_waits(due_ms);
+        CREATE INDEX work_waits_session ON work_waits(session_id, state);
+        CREATE INDEX work_waits_delegated ON work_waits(delegated, due_ms);
+        CREATE TRIGGER work_waits_deleted AFTER DELETE ON work BEGIN
+            DELETE FROM work_waits WHERE id=OLD.id;
+        END;
+        CREATE TRIGGER work_waits_opened AFTER INSERT ON work
             WHEN NEW.state IN {waiting} BEGIN
             INSERT OR REPLACE INTO work_waits SELECT {new} FROM {checked} WHERE {held_new};
         END;
@@ -2033,54 +1980,8 @@ fn track_waits(db: &Connection) -> Result<()> {
             INSERT INTO work_waits SELECT {new} FROM {checked}
                 WHERE NEW.state IN {waiting} AND {held_new};
         END;
-        CREATE INDEX IF NOT EXISTS work_waits_delegated ON work_waits(delegated, due_ms);
         INSERT INTO work_waits SELECT {existing} FROM work w
             WHERE w.state IN {waiting} AND {held_existing};"
-    );
-    if tracked {
-        let delegated: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('work_waits') WHERE name='delegated')",
-            [],
-            |r| r.get(0),
-        )?;
-        let current: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='trigger'
-                AND name='work_waits_changed' AND instr(sql,?1)>0)",
-            [WAITS_RULE],
-            |r| r.get(0),
-        )?;
-        if delegated && current {
-            return Ok(());
-        }
-        let column = if delegated {
-            ""
-        } else {
-            "ALTER TABLE work_waits ADD COLUMN delegated INTEGER NOT NULL DEFAULT 0;"
-        };
-        let tx = db.unchecked_transaction()?;
-        tx.execute_batch(&format!(
-            "{column}
-            DROP TRIGGER IF EXISTS work_waits_opened;
-            DROP TRIGGER IF EXISTS work_waits_changed;
-            DELETE FROM work_waits;
-            {fills}"
-        ))?;
-        tx.commit()?;
-        return Ok(());
-    }
-    let tx = db.unchecked_transaction()?;
-    tx.execute_batch(&format!(
-        "CREATE TABLE work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL, due_ms INTEGER,
-            expires_at INTEGER, authorization_expires_at INTEGER, session_id TEXT,
-            principal TEXT, control_gen INTEGER, route_id TEXT, route_revision INTEGER,
-            profile_id TEXT, profile_revision INTEGER, project TEXT,
-            delegated INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;
-        CREATE INDEX work_waits_due ON work_waits(due_ms);
-        CREATE INDEX work_waits_session ON work_waits(session_id, state);
-        CREATE TRIGGER work_waits_deleted AFTER DELETE ON work BEGIN
-            DELETE FROM work_waits WHERE id=OLD.id;
-        END;
-        {fills}"
     ))?;
     tx.commit()?;
     Ok(())
@@ -2942,11 +2843,11 @@ impl Store {
             // the delegated clock: never v1's.
             let mut q = self.db.prepare(
                 "SELECT id,expires_at,principal,control_gen,authorization_expires_at,
-                route_id,route_revision,profile_id,profile_revision,project FROM work_waits
+                route,project FROM work_waits
                 WHERE delegated=0",
             )?;
             let rows = q.query_map([], |r| {
-                let values = [1, 4, 2, 3, 5, 6, 7, 8, 9]
+                let values = [1, 4, 2, 3, 5, 6]
                     .into_iter()
                     .map(|i| r.get(i))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3562,10 +3463,12 @@ mod tests {
             control_gen: 1,
             authorization_expires_at: None,
             message: None,
-            route_id: "backend".into(),
-            route_revision: 1,
-            profile_id: "backend".into(),
-            profile_revision: 1,
+            route: Some(AcceptedRoute {
+                route_id: "backend".into(),
+                route_revision: 1,
+                profile_id: "backend".into(),
+                profile_revision: 1,
+            }),
             project: "local:home".into(),
             digest: digest(b"task"),
             task: WorkTask {
@@ -4225,8 +4128,6 @@ mod tests {
                 device_id: "phone".into(),
             },
             feed: None,
-            route_id: "backend".into(),
-            route_revision: 1,
             ops_at_admission: vec!["notify".into(), "prompt".into()],
             scope_at_admission: serde_json::Value::Null,
             grant_expires_at: None,
@@ -6142,7 +6043,8 @@ mod tests {
             counts(store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap()),
             (1, 1, 1)
         );
-        // Each record keeps every key it had; only the payloads are empty.
+        // Each record keeps every key it had, but the route a task of that
+        // build named beside it; only the payloads are empty.
         let raw = |sql: &str, id: &str| -> serde_json::Value {
             serde_json::from_str(
                 &store
@@ -6153,6 +6055,14 @@ mod tests {
             .unwrap()
         };
         let mut expected = work.clone();
+        for key in [
+            "route_id",
+            "route_revision",
+            "profile_id",
+            "profile_revision",
+        ] {
+            expected.as_object_mut().unwrap().remove(key).unwrap();
+        }
         expected["task"]["prompt"] = "".into();
         expected["task"]["context"][0]["text"] = "".into();
         assert_eq!(raw("SELECT record FROM work WHERE id=?1", task), expected);
@@ -6776,8 +6686,8 @@ profile_id = "backend-codex"
     }
 
     /// A profile's and a route's revision is one every reader takes, 1 to
-    /// 2^53 − 1 (a `host_profiles` or `host_routes` result, a
-    /// `host_launch` or `work_enqueue` naming it): an entry with a bigger
+    /// 2^53 − 1 (a `host_profiles` result, a `host_launch` or
+    /// a message naming it): an entry with a bigger
     /// one (TOML holds up to 2^63 − 1) is skipped, naming the rule;
     /// 2^53 − 1 itself is in use. A profile's label is the readers' rule
     /// (`host_work::is_label`): 1-128 bytes, so 64 two-byte characters but
@@ -7359,150 +7269,6 @@ profile_id = "backend-codex"
         for principal in ["`project:<name>`", "`host:<host_id>`"] {
             assert!(!problem.contains(principal), "{problem}");
         }
-    }
-
-    /// `direct` is the implied route of a native member holding `control`
-    /// (designs/task-results.md §2.5): no route or profile of
-    /// `runtime.toml` may take the id; one that does is skipped, the
-    /// problem naming the rule.
-    #[test]
-    fn the_direct_id_is_reserved() {
-        let route = PROFILE.replace("id = \"backend\"\n", "id = \"direct\"\n");
-        assert_eq!(
-            problem(&route),
-            "[[routes]] entry 1 (`direct`) skipped: the id is reserved for native members' \
-             tasks; rename the route"
-        );
-        let profile = PROFILE.replace("\"backend-codex\"", "\"direct\"");
-        let (config, problems) = read(&profile);
-        assert_eq!(
-            problems[0],
-            "[[profiles]] entry 1 (`direct`) skipped: the id is reserved for native members' \
-             tasks; rename the profile"
-        );
-        assert!(config.profile("direct").is_none() && config.routes.is_empty());
-        // Another id is a route's or a profile's as before.
-        for id in ["direct-1", "Direct", "directs"] {
-            let config = clean(&PROFILE.replace("id = \"backend\"\n", &format!("id = {id:?}\n")));
-            assert_eq!(config.routes[0].id, id);
-        }
-    }
-
-    /// A task's route (designs/task-results.md §2.3): `direct`, whatever
-    /// `runtime.toml` holds, with its fixed revision, profile id, profile
-    /// revision and label; else a route of the file with its profile; else
-    /// none (no such route, or its profile gone).
-    #[test]
-    fn a_task_route_is_direct_or_configured() {
-        use atem_client::session::host_work::DIRECT_ROUTE;
-        let config = route_principals(r#"["member:owner"]"#);
-        let fields = |route: TaskRoute| {
-            (
-                route.id().to_string(),
-                route.revision(),
-                route.profile_id().to_string(),
-                route.profile_revision(),
-                route.label().to_string(),
-            )
-        };
-        for config in [&config, &Config::default()] {
-            let direct = config.task_route(DIRECT_ROUTE).unwrap();
-            assert!(matches!(direct, TaskRoute::Direct));
-            assert_eq!(
-                fields(direct),
-                ("direct".into(), 1, "direct".into(), 1, "Any session".into())
-            );
-        }
-        let backend = config.task_route("backend").unwrap();
-        assert!(matches!(
-            backend,
-            TaskRoute::Configured(route, profile)
-                if route.id == "backend" && profile.id == "backend-codex"
-        ));
-        assert_eq!(
-            fields(backend),
-            (
-                "backend".into(),
-                1,
-                "backend-codex".into(),
-                1,
-                "Backend Codex".into()
-            )
-        );
-        assert!(config.task_route("other").is_none());
-        let mut gone = config.clone();
-        gone.profiles.clear();
-        assert!(gone.task_route("backend").is_none());
-        assert!(gone.task_route(DIRECT_ROUTE).is_some());
-    }
-
-    /// `route changed` for a `direct` task (designs/task-results.md §2.3):
-    /// no edit of `runtime.toml` changes it while its consent principal is
-    /// a native member's (`member:`); any other principal, revision or
-    /// profile than `direct`'s own is a change (fail closed: `direct`
-    /// admits no one else).
-    #[test]
-    fn a_direct_task_changes_with_no_edit_of_runtime_toml() {
-        let config = route_principals(r#"["member:owner"]"#);
-        let native = Accepted {
-            principal: "member:dev-phone".into(),
-            control_gen: 1,
-            authorization_expires_at: None,
-            route_id: "direct".into(),
-            route_revision: 1,
-            profile_id: "direct".into(),
-            profile_revision: 1,
-            project: "local:project".into(),
-        };
-        let mut edited = config.clone();
-        edited
-            .profiles
-            .iter_mut()
-            .find(|p| p.id == "backend-codex")
-            .unwrap()
-            .revision = 2;
-        edited.routes.clear();
-        for config in [&config, &edited, &Config::default()] {
-            assert!(!config.route_changed(&native));
-        }
-        for principal in [
-            "service:svc",
-            "browser:aaaaaaaa-1111-4111-8111-000000000001",
-            "local",
-            "host:host-b",
-            "project:atem",
-        ] {
-            let other = Accepted {
-                principal: principal.into(),
-                ..native.clone()
-            };
-            assert!(config.route_changed(&other), "{principal}");
-        }
-        for changed in [
-            Accepted {
-                route_revision: 2,
-                ..native.clone()
-            },
-            Accepted {
-                profile_id: "backend-codex".into(),
-                ..native.clone()
-            },
-            Accepted {
-                profile_revision: 2,
-                ..native.clone()
-            },
-        ] {
-            assert!(config.route_changed(&changed), "{changed:?}");
-        }
-        // A configured route's task as before.
-        let backend = Accepted {
-            principal: "member:owner".into(),
-            route_id: "backend".into(),
-            profile_id: "backend-codex".into(),
-            ..native.clone()
-        };
-        assert!(!config.route_changed(&backend));
-        assert!(edited.route_changed(&backend));
     }
 
     /// [`PROFILE`] whose route names `principals` (a TOML array).

@@ -451,20 +451,16 @@ fn sender_disconnects_and_later_reads_both_replies() {
     }
 }
 
-/// The implied route `direct` (designs/task-results.md §2, agreed with
-/// Astation, #120 7689758065; owner decision 2026-12-13) with a
-/// `runtime.toml` that has no routes: the phone, a native holding
-/// `control`, lists `direct` with the session and names it in
-/// `work_enqueue` (another revision `forbidden`); its delegated task,
-/// admitted under `direct` revision 1, runs with the phone gone, on one
-/// attempt, and its turn's end leaves it awaiting its result. The service
-/// lists no route, and `direct` isn't its to name.
+/// A task needs no route (designs/messages-and-tasks.md §2): with a
+/// `runtime.toml` that has none, the phone, a native holding `control`, and
+/// the service, in its scope, enqueue tasks to the session; the phone's
+/// runs with the phone gone, on one attempt, then the service's.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_natives_task_needs_no_route() {
+fn a_task_needs_no_route() {
     let mut rig = Rig::prepared(4 * HOUR, false);
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -477,48 +473,20 @@ fn a_natives_task_needs_no_route() {
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
-    let routes = json!({"op":"host_routes","host":host()});
-    let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
-    let direct = json!({"kind":"routes","routes":[{"id":"direct","revision":1,
-        "profile_id":"direct","label":"Any session","sessions":session}]});
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = phone.request(&mut r, routes.clone());
-        if read["result"] == direct {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never listed: {read}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(
-        svc.request(&mut r, routes)["result"],
-        json!({"kind":"routes","routes":[]})
-    );
     let t = task(IDS, &launch, "NO_ROUTE_TASK", HOUR);
-    let enqueue_direct = |revision: u64| {
-        json!({"op":"work_enqueue","host":host(),"route_id":"direct",
-            "route_revision":revision,"task":t})
-    };
-    let refused = svc.request(&mut r, enqueue_direct(1));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let refused = phone.request(&mut r, enqueue_direct(2));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let queued = phone.request(&mut r, enqueue_direct(1));
-    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    assert_eq!(enqueue(&mut phone, &mut r, &t)["state"], "queued");
     let admitted = record(&rig, &t["task_id"]);
-    assert_eq!(
-        (
-            &admitted["delegated"]["route_id"],
-            &admitted["delegated"]["route_revision"]
-        ),
-        (&json!("direct"), &json!(1)),
-        "{admitted}"
-    );
+    assert_eq!(admitted["route"], Value::Null, "{admitted}");
+    assert!(admitted["delegated"].is_object(), "{admitted}");
+    let by_svc = task(IDS, &launch, "NO_ROUTE_BY_THE_SERVICE", HOUR);
+    assert_eq!(enqueue(&mut svc, &mut r, &by_svc)["state"], "queued");
     in_turn(&rig, &t["task_id"], "NO_ROUTE_TASK");
     phone.close(&mut r);
     complete_turn(&rig, &t["task_id"]);
     assert_eq!(ends(&rig, &t["task_id"]), [Some("started".to_string())]);
     assert_eq!(input(&rig).matches("NO_ROUTE_TASK").count(), 1);
+    in_turn(&rig, &by_svc["task_id"], "NO_ROUTE_BY_THE_SERVICE");
+    complete_turn(&rig, &by_svc["task_id"]);
 }
 
 /// VII.A test 2 (design I.2, I.3.3 "Grant or integration expires"): a
@@ -2298,7 +2266,7 @@ fn work_interrupt_over_the_senders_channel() {
 /// holding `control`) interrupts its running task with a rollback. The
 /// answer is the task's status before the interrupt; one Esc reaches the
 /// agent; a rollback task of the asked id is stored for the same session,
-/// the phone its sender on the implied route `direct`. The same request
+/// the phone its sender. The same request
 /// again is a plain `work_interrupt` (the task's status as it is, still in
 /// its turn) and adds nothing. The stopped turn ends the task (`failed`,
 /// `turn interrupted`: task results' turn-end rule); the agent then gets
@@ -2346,13 +2314,13 @@ fn work_interrupt_with_rollback_over_the_senders_channel() {
     assert_eq!(
         (
             &rollback["principal"],
-            &rollback["route_id"],
+            &rollback["route"],
             &rollback["rollback_of"]["task_id"],
             &rollback["task"]["target"],
         ),
         (
             &json!(format!("member:{PHONE}")),
-            &json!("direct"),
+            &Value::Null,
             tid,
             &t["target"],
         ),
@@ -2756,8 +2724,20 @@ fn pause_holds_and_resume_releases() {
     assert!(rig.station().ack_refusals().is_empty());
 }
 
+/// `t` as the one agent recipient of a message from `sender`, through the
+/// route `backend` at `revision`: the `message_publish`.
+fn message_of(t: &Value, sender: &str, revision: u64) -> Value {
+    json!({"op":"message_publish","host":host(),"message":{
+        "message_id":uuid(),"workflow_id":uuid(),"sender":sender,
+        "created_at":r9log::host_now().wall_ms,"expires_at":t["expires_at"],
+        "text":t["prompt"],"context":[],
+        "recipients":[{"recipient_id":t["task_id"],"host":host(),
+            "destination":{"kind":"agent","route_id":"backend","route_revision":revision,
+                "target":t["target"]}}]}})
+}
+
 /// The Mac's prompt, accepted first on `launch`'s session, then `dev`'s
-/// task `t`, whose attempt host-work's dispatch (made once the broker's
+/// task `tid` (enqueued or published by `request`), whose attempt host-work's dispatch (made once the broker's
 /// `hold_dispatch` is gone) queues behind it: the attempt waits `accepted`
 /// behind the Mac's running turn (as in
 /// `a_freeze_at_the_start_fails_the_attempt`). The attempt's id.
@@ -2767,7 +2747,8 @@ fn accepted_behind_the_macs_turn(
     mac: &mut Dev,
     dev: &mut Dev,
     launch: &Value,
-    t: &Value,
+    request: Value,
+    tid: &Value,
 ) -> String {
     let sid = launch["session_id"].as_str().unwrap().to_string();
     mac.list(r, &sid);
@@ -2776,7 +2757,8 @@ fn accepted_behind_the_macs_turn(
     private(&hold_host_work, "");
     private(&hold_dispatch, "");
     two_passes(rig);
-    assert_eq!(enqueue(dev, r, t)["state"], "queued");
+    let taken = dev.request(r, request);
+    assert!(taken["result"].is_object(), "{taken}");
     let accepted = mac.request(
         r,
         json!({"op":"submit","binding":mac.read(&sid),"kind":"prompt","request_id":uuid(),
@@ -2796,17 +2778,17 @@ fn accepted_behind_the_macs_turn(
     within("the Mac's turn", || input(rig).contains("MAC_TURN"));
     let deadline = Instant::now() + WAIT;
     loop {
-        let all = attempts(rig, &t["task_id"]);
+        let all = attempts(rig, tid);
         if let [(id, None)] = all.as_slice()
             && receipt(rig, id)["state"] == "accepted"
-            && stored(rig, &t["task_id"])["state"] == "submitted"
+            && stored(rig, tid)["state"] == "submitted"
         {
             return id.clone();
         }
         assert!(
             Instant::now() < deadline,
             "no attempt waits accepted: {all:?} {}",
-            stored(rig, &t["task_id"])
+            stored(rig, tid)
         );
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -2850,8 +2832,8 @@ fn withdrawn_never_run(rig: &Rig, t: &Value, attempt: &str, state: &str, detail:
 /// written, never retried. The Station's revoke (`cancelled`, `sender
 /// revoked`), an R9 removal of the sender (the phone: `cancelled`, `sender
 /// revoked`), a narrowing that drops `prompt` (`failed`, `sender's
-/// authorization narrowed`) and a route change (`failed`, `route
-/// changed`), each on a host of its own. A revoke at the moment of dispatch
+/// authorization narrowed`) and, for a message's task, a route change (`failed`,
+/// `route changed`), each on a host of its own. A revoke at the moment of dispatch
 /// (the queued task's dispatch held while the record commits) cancels the
 /// task before any attempt: none is ever made. (A revoke landing after the
 /// attempt reached `executing`, where the task runs, is
@@ -2890,7 +2872,20 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
             Event::Removal => &mut phone,
             _ => &mut svc,
         };
-        let attempt = accepted_behind_the_macs_turn(&rig, &mut r, &mut mac, sender, &launch, &t);
+        // Only a message's task has a route.
+        let request = match event {
+            Event::RouteChange => message_of(&t, &format!("service:{SVC}"), 1),
+            _ => enqueue_data(IDS, &t),
+        };
+        let attempt = accepted_behind_the_macs_turn(
+            &rig,
+            &mut r,
+            &mut mac,
+            sender,
+            &launch,
+            request,
+            &t["task_id"],
+        );
         let (state, detail) = match event {
             Event::Revoke => {
                 control(
@@ -2923,17 +2918,16 @@ fn revoke_at_dispatch_and_while_accepted_never_both() {
                     &toml.replace(route, "revision = 2\nprofile_id = \"backend\""),
                 );
                 // A change is the runtime's once it loaded the file (at most
-                // a second on): a task naming the new revision is accepted
+                // a second on): a message naming the new revision is taken
                 // then. (Its turn would otherwise end first, a start the
                 // change didn't precede: never both still, but not this
                 // case.)
                 let deadline = Instant::now() + WAIT;
                 loop {
                     let probe = task(IDS, &launch, "ROUTE_PROBE", HOUR);
-                    let mut data = enqueue_data(IDS, &probe);
-                    data["route_revision"] = json!(2);
-                    let reply = phone.request(&mut r, data);
-                    if reply["result"]["work"].is_object() {
+                    let probe = message_of(&probe, &format!("member:{PHONE}"), 2);
+                    let reply = phone.request(&mut r, probe);
+                    if reply["result"]["message"]["recipients"][0]["delivery"]["state"] == "work" {
                         break;
                     }
                     assert!(
@@ -3475,7 +3469,15 @@ fn a_record_against_a_live_attempt() {
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);
     let t = task(IDS, &launch, "REVOKED_AS_IT_STARTS", HOUR);
     let tid = t["task_id"].clone();
-    let attempt = accepted_behind_the_macs_turn(&rig, &mut r, &mut mac, &mut svc, &launch, &t);
+    let attempt = accepted_behind_the_macs_turn(
+        &rig,
+        &mut r,
+        &mut mac,
+        &mut svc,
+        &launch,
+        enqueue_data(IDS, &t),
+        &t["task_id"],
+    );
     // Every state the store shows from now on.
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let stop = Arc::new(AtomicBool::new(false));

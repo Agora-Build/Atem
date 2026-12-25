@@ -758,10 +758,12 @@ impl HostBridge {
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen: grant.origin.control_gen,
-                route_id: route.id.clone(),
-                route_revision: route.revision,
-                profile_id: route.profile_id.clone(),
-                profile_revision: route.profile_revision,
+                route: Some(AcceptedRoute {
+                    route_id: route.id.clone(),
+                    route_revision: route.revision,
+                    profile_id: route.profile_id.clone(),
+                    profile_revision: route.profile_revision,
+                }),
                 project: route.project.clone(),
                 digest: hw::digest(&serde_json::to_vec(&(&row.result_id, &row.digest))?),
                 status: WorkStatus {
@@ -982,7 +984,7 @@ impl HostBridge {
         if now < grant.expires_at && self.origin_unchecked(&grant.origin, sessions) {
             return Ok(Some(now.saturating_add(1_000).min(grant.expires_at)));
         }
-        let route_valid = self.work_route_allowed(&task, &Sender::Local);
+        let route_valid = self.work_permitted(&task, &Sender::Local);
         let live = self.collab_origin_live(&grant.origin, sessions)
             && grant.live(
                 now,
@@ -1556,10 +1558,12 @@ impl HostBridge {
                 principal: "local".into(),
                 attachment_owner: Sender::Local.owner(),
                 control_gen: self.host.control_gen("local"),
-                route_id: route.id.clone(),
-                route_revision: route.revision,
-                profile_id: profile.id.clone(),
-                profile_revision: profile.revision,
+                route: Some(AcceptedRoute {
+                    route_id: route.id.clone(),
+                    route_revision: route.revision,
+                    profile_id: profile.id.clone(),
+                    profile_revision: profile.revision,
+                }),
                 project,
                 digest: hw::digest(&serde_json::to_vec(&(&message, &r.task_id))?),
                 task,

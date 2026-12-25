@@ -821,7 +821,6 @@ impl Attached {
                 data["op"].as_str(),
                 Some(
                     "host_profiles"
-                        | "host_routes"
                         | "host_launch"
                         | "host_launch_query"
                         | "host_agent_options"
@@ -853,11 +852,9 @@ impl Attached {
             {
                 return Err(ConnectError::Request("stale host target"));
             }
-            // Its feature listed; the workspace form of `host_routes` also
-            // needs `host.workspaces` (`workspace_routes_allowed`), a
-            // launch with `auth` or `model` `host.agent_options`
-            // (`launch_options_allowed`), and a `work_interrupt` with
-            // `rollback` `host.interrupt_rollback`
+            // Its feature listed; a launch with `auth` or `model` also
+            // needs `host.agent_options` (`launch_options_allowed`), and a
+            // `work_interrupt` with `rollback` `host.interrupt_rollback`
             // (`interrupt_rollback_allowed`).
             if !request.available_in(&w.features) {
                 return Err(ConnectError::Request("host feature not available"));

@@ -1,7 +1,7 @@
 // The shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 // host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 // framing-size-v1.json), the host-work request, result_id, answers, reply
-// result, routes result and workspace result vectors
+// result and workspace result vectors
 // (fixtures/host-work/requests-v1.json), the item vectors
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
@@ -2242,7 +2242,7 @@ check("native mail: the phone's builders seal what the host opens; what no host 
     same(got, want, label);
   };
   const t = JSON.parse(natObject.task.sealed.plaintext);
-  const task = m.nativeMailSealTask(store, "dev-phone/auth", b(), natMail("task"), t.route_id, t.route_revision, str(t.task));
+  const task = m.nativeMailSealTask(store, "dev-phone/auth", b(), natMail("task"), str(t.task));
   sameBody(task, "task");
   if (Buffer.byteLength(task.objectJson) <= 4096) throw new Error("a task over 4 KiB");
   eq(opened(task), { type: "open", plainJson: unpadded(natObject.task.sealed.plaintext), sender: "member:dev-phone" });
@@ -2255,7 +2255,7 @@ check("native mail: the phone's builders seal what the host opens; what no host 
   }
   // Ed25519 (dev-desk).
   const d = JSON.parse(natObject.task_desk.sealed.plaintext);
-  const desk = m.nativeMailSealTask(store, "dev-desk/auth", b(), natMail("task_desk"), d.route_id, d.route_revision, str(d.task));
+  const desk = m.nativeMailSealTask(store, "dev-desk/auth", b(), natMail("task_desk"), str(d.task));
   eq(opened(desk).sender, "member:dev-desk");
   // Refused before anything is signed, naming why.
   const cancel = natStop(natObject.cancel.sealed.plaintext);
@@ -2887,7 +2887,7 @@ check("host work: result_id known answers and the reply check (§11.5)", () => {
 // answers case correlated as the connection correlates a result it reads.
 check("host work: request vectors and result correlation (§11.2, §11.5)", () => {
   for (const c of requests.cases) eq(m.hostWorkRequestValid(c.raw !== undefined ? c.raw : str(c.message)), c.valid, c.name);
-  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "list_routes", "list_routes_of_a_session", "list_workspace_routes", "list_workspace_routes_of_a_session", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
+  for (const name of ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"]) {
     if (!requests.cases.some((c) => c.name === name && c.valid)) throw new Error(`${name} missing`);
   }
   // A launch without its workspace isn't sealed any more (host.workspaces).
@@ -2895,7 +2895,7 @@ check("host work: request vectors and result correlation (§11.2, §11.5)", () =
     if (!requests.cases.some((c) => c.name === name && !c.valid)) throw new Error(`${name} missing`);
   }
   eq(m.hostWorkRequestValid("not json"), false);
-  eq(requests.answers.length, 90);
+  eq(requests.answers.length, 65);
   for (const c of requests.answers) eq(m.hostWorkResultAnswers(str(c.request), str(c.result)), c.answers, c.name);
   // Read as strictly as the connection reads a record: a duplicate key
   // (here a wrong `re` before the right one) is no result.
@@ -3010,33 +3010,6 @@ check("host work: work results read as the core reads them (task results)", () =
   }
 });
 
-// Every routes result of the vectors (results; host_routes, agreed with
-// Astation, #120 comment 7370905131) through hostWorkResultAnswers, as the
-// answer to host_routes (list_routes, whose id and host every result names):
-// it answers exactly when it is valid; asked for one session
-// (list_routes_of_a_session), a valid result answers only when every route
-// lists that session at the process generation asked.
-check("host work: routes results read as the core reads them (host_routes)", () => {
-  const named = (name) => requests.cases.find((c) => c.name === name).message;
-  const all = named("list_routes");
-  const one = named("list_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(all)), true, "list_routes");
-  eq(m.hostWorkRequestValid(str(one)), true, "list_routes_of_a_session");
-  const routes = requests.results.filter((c) => c.result.result.kind === "routes");
-  eq(routes.length, 36);
-  let listed = 0;
-  for (const c of routes) {
-    eq(m.hostWorkResultAnswers(str(all), str(c.result)), c.valid, c.name);
-    if (!c.valid) continue;
-    const listsIt = c.result.result.routes.every((r) =>
-      r.sessions.some((s) => s.session_id === one.data.session_id && s.process_gen === one.data.process_gen),
-    );
-    if (listsIt) listed++;
-    eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
-  }
-  eq(listed > 0, true, "a result listing the session");
-});
-
 // Every workspaces, browse, workspace_deleted, launch and launch_report
 // result of the vectors (results; host.workspaces, host.agent_options)
 // through hostWorkResultAnswers, as the answer to its request
@@ -3068,53 +3041,6 @@ check("host work: workspace results read as the core reads them (host.workspaces
   eq(refused, [["oauth", "refused"], ["credentials", "refused"], ["none", "refused"], ["env", "refused"]], "settings_args");
 });
 
-// host_routes' workspace form (include_workspace: true; Astation's choice,
-// #120 comment 7476817767): every workspace_routes result through
-// hostWorkResultAnswers as the answer to list_workspace_routes (whose id and
-// host every result names) answers exactly when it is valid, and one naming
-// a session only when every route lists it; no valid result of either form
-// answers the other form's request; hostWorkWorkspaceRoutesAllowed holds
-// only with both host.routes and host.workspaces listed.
-check("host work: workspace routes results read as the core reads them (include_workspace)", () => {
-  const named = (name) => requests.cases.find((c) => c.name === name).message;
-  const opted = named("list_workspace_routes");
-  const plain = named("list_routes");
-  const one = named("list_workspace_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(opted)), true, "list_workspace_routes");
-  eq(m.hostWorkRequestValid(str(one)), true, "list_workspace_routes_of_a_session");
-  eq(m.hostWorkRequestValid(str(named("host_routes_include_workspace_false"))), false, "include_workspace false");
-  const routes = requests.results.filter((c) => c.result.result.kind === "workspace_routes");
-  eq(routes.length, 46);
-  let listed = 0;
-  for (const c of routes) {
-    eq(m.hostWorkResultAnswers(str(opted), str(c.result)), c.valid, c.name);
-    eq(m.hostWorkResultAnswers(str(plain), str(c.result)), false, `${c.name}: the ordinary request`);
-    if (!c.valid) continue;
-    const listsIt = c.result.result.routes.every((r) =>
-      r.sessions.some((s) => s.session_id === one.data.session_id && s.process_gen === one.data.process_gen),
-    );
-    if (listsIt) listed++;
-    eq(m.hostWorkResultAnswers(str(one), str(c.result)), listsIt, `${c.name}: asked for one session`);
-  }
-  eq(listed > 0, true, "a result listing the session");
-  // One session runs in one workspace: in two workspaces across routes, the
-  // whole list is refused, for every request; in one, it answers both.
-  const result = (name) => routes.find((c) => c.name === name).result;
-  for (const name of ["workspace_routes_one_session_in_two_workspaces", "workspace_routes_named_session_in_two_workspaces"]) {
-    for (const request of [opted, one]) eq(m.hostWorkResultAnswers(str(request), str(result(name))), false, name);
-  }
-  for (const request of [opted, one]) {
-    eq(m.hostWorkResultAnswers(str(request), str(result("workspace_routes_one_session_in_two_routes_one_workspace"))), true, "one workspace");
-  }
-  for (const c of requests.results.filter((r) => r.result.result.kind === "routes" && r.valid)) {
-    eq(m.hostWorkResultAnswers(str(opted), str(c.result)), false, `${c.name}: the workspace request`);
-  }
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes", "host.workspaces"]), true, "both features");
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.routes"]), false, "host.routes alone");
-  eq(m.hostWorkWorkspaceRoutesAllowed(["host.workspaces"]), false, "host.workspaces alone");
-  eq(m.hostWorkWorkspaceRoutesAllowed([]), false, "none");
-});
-
 // work_interrupt's rollback (host.interrupt_rollback; owner decision
 // 2026-12-15, for Astation's agreement) and every gate case: whether a host
 // whose welcome lists `features` takes the named request, as sendJson checks
@@ -3131,7 +3057,7 @@ check("host work: the gates, work_interrupt's rollback among them", () => {
   for (const name of ["work_interrupt_rollback_of_itself", "work_interrupt_rollback_task_id_must_be_uuid_v4", "work_interrupt_rollback_unknown_field", "work_interrupt_rollback_null"]) {
     eq(named(name).valid, false, name);
   }
-  eq(requests.gates.length, 14);
+  eq(requests.gates.length, 11);
   for (const g of requests.gates) {
     eq(m.hostWorkRequestAvailable(str(named(g.request).message), g.features), g.available, g.name);
   }

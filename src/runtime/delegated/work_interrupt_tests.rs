@@ -636,7 +636,6 @@ fn task_count(rig: &LocalRig) -> usize {
 #[test]
 fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
     use atem_client::session::framing;
-    use atem_client::session::host_work::DIRECT_ROUTE;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -655,7 +654,7 @@ fn a_running_task_interrupted_with_rollback_gets_its_rollback_after_the_turn() {
         let r = rollback_record(&rig, &rb).expect("the rollback task stored");
         let of = stored_record(&rig, &task);
         assert_eq!(r.principal, PHONE);
-        assert_eq!(r.route_id, DIRECT_ROUTE);
+        assert_eq!(r.route, None);
         assert_eq!(r.task.target, of.task.target, "the same session");
         assert_eq!(r.task.workflow_id, of.task.workflow_id);
         assert!(r.task.context.is_empty() && r.task.attachments.is_empty());
@@ -867,11 +866,10 @@ fn a_rollback_of_a_task_whose_prompt_was_dropped_names_only_the_task() {
 }
 
 /// The task's sender holding `interrupt` (the bot, a service) rolls back
-/// its own task: its rollback task takes the task's route (`rs`, at its
-/// current revision), the bot its sender. A sender without `interrupt` is
+/// its own task: its rollback task is the bot's, with no route. A sender without `interrupt` is
 /// `forbidden`, nothing written or stored.
 #[test]
-fn a_services_rollback_takes_its_tasks_route() {
+fn a_services_rollback_task_is_its_own() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -882,7 +880,7 @@ fn a_services_rollback_takes_its_tasks_route() {
         let rb = rollback_id();
         status(ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)));
         let r = rollback_record(&rig, &rb).expect("stored");
-        assert_eq!((r.principal.as_str(), r.route_id.as_str()), (BOT, "rs"));
+        assert_eq!((r.principal.as_str(), r.route), (BOT, None));
         assert!(r.delegated.is_some());
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
@@ -1123,11 +1121,10 @@ fn a_rollback_task_cant_be_rolled_back() {
 }
 
 /// The owner (the Mac, a native member holding `control`) rolls back the
-/// bot's running task: the Esc, and a rollback task that is the owner's,
-/// on the implied route `direct`; the bot's task keeps its sender.
+/// bot's running task: the Esc, and a rollback task that is the owner's;
+/// the bot's task keeps its sender.
 #[test]
 fn the_owner_rolls_back_a_bots_task() {
-    use atem_client::session::host_work::DIRECT_ROUTE;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -1141,10 +1138,7 @@ fn the_owner_rolls_back_a_bots_task() {
             WorkState::Submitted
         );
         let r = rollback_record(&rig, &rb).expect("stored");
-        assert_eq!(
-            (r.principal.as_str(), r.route_id.as_str()),
-            (s.mac.name().as_str(), DIRECT_ROUTE)
-        );
+        assert_eq!((r.principal, r.route), (s.mac.name(), None));
         assert_eq!(stored_record(&rig, &task).principal, BOT);
         settle(&mut rig).await;
         rig.until(|r| escs(r) == 1).await;
@@ -1195,9 +1189,8 @@ fn a_sender_without_prompt_is_refused() {
 
 /// Refused whole for its rollback task, with no Esc and the detail
 /// `rollback task refused: <why>` (the client then sends the stop alone):
-/// the route's consent no longer names the sender (a route change leaves
-/// its authority over its task, I.4.5); the sender's unresolved outcomes at
-/// their limit; the session's process generation changed.
+/// the sender's unresolved outcomes at their limit; the session's process
+/// generation changed.
 #[test]
 fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
     local_test(async |root| {
@@ -1208,32 +1201,7 @@ fn a_rollback_refused_for_its_task_says_so_and_sends_no_esc() {
         let task = bot_task(&mut rig, &s, "REFUSED_ROLLBACK", start + 3 * HOUR);
         turn_journaled(&mut rig, &task, "REFUSED_ROLLBACK").await;
         let attempt = stored_record(&rig, &task).status.receipt_id;
-        let tasks = task_count(&rig);
-        // The route `rs` no longer consents to the bot.
-        let route = rig
-            .bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rs")
-            .unwrap();
-        let principals = std::mem::replace(&mut route.principals, vec![PHONE.into()]);
         let rb = rollback_id();
-        assert_eq!(
-            ask(&mut rig, &s.bot, Q::InterruptRollback(&task, &rb)),
-            rollback_refused("forbidden", "forbidden")
-        );
-        assert_eq!(pending_write(&rig, &attempt), None);
-        assert_eq!(task_count(&rig), tasks);
-        rig.bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rs")
-            .unwrap()
-            .principals = principals;
         // The bot's unresolved outcomes at their limit (64).
         let template = stored_record(&rig, &task);
         let unknown = unknown_outcomes(&rig, &template, BOT, 64);

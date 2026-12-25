@@ -171,8 +171,15 @@ mod vectors {
                 workflow_id: string(h, "workflow_id")?,
                 sender: string(h, "sender")?,
                 session: optional(h, "session")?,
-                route_id: string(h, "route_id")?,
-                message_id: optional(h, "message_id")?,
+                message: h
+                    .get("message")
+                    .map(|m| -> Result<_> {
+                        Ok(framing::FromMessage {
+                            route_id: string(m, "route_id")?,
+                            message_id: string(m, "message_id")?,
+                        })
+                    })
+                    .transpose()?,
             },
             "result" => Header::Result {
                 task_id: string(h, "task_id")?,

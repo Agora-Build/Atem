@@ -97,7 +97,7 @@ use std::collections::BTreeMap;
 use super::mailbox::{MailboxPut, PutRefusal};
 use super::receive::MAX_CREATED_AHEAD_MS;
 use super::reference::{CurrentHosts, RESERVED_OBJECT_BYTES, put_times_refused};
-use crate::canonical::{self, MAX_SAFE_INTEGER, Numbers};
+use crate::canonical::{self, Numbers};
 use crate::control::RelayError;
 use crate::domain::{self, SignLabel};
 use crate::encoding::{Hash32, b64u, enc, hex, u64_field};
@@ -108,7 +108,7 @@ use crate::membership::entry::id_ok;
 use crate::membership::{Action, Head, MemberStatus, Membership, RecoveryState, Role, RolesChange};
 use crate::provider::{KeyId, KeyProvider};
 use crate::session::host_work::{ContextSnapshot, HostTarget, MAX_LIFETIME_MS, WorkTask};
-use crate::session::wire::{is_opaque_id, is_uuid_v4};
+use crate::session::wire::is_uuid_v4;
 use crate::signed::{SealedPart, SignedObject};
 
 /// The reasons [`open_native_envelope`], [`native_standing`] and
@@ -420,8 +420,8 @@ pub use crate::session::host_work::Rollback as NativeRollback;
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, PartialEq, Eq)]
 pub enum NativePlain {
-    /// `{"kind":"task","host":…,"route_id":…,"route_revision":n,"task":…}`:
-    /// `work_enqueue`'s fields (host-work-v1 §4), read with its readers. Its
+    /// `{"kind":"task","host":…,"task":…}`: `work_enqueue`'s fields
+    /// (host-work-v1 §4), read with its readers. Its
     /// `host` and `task.target` name the body's account and recipient, and
     /// `task.expires_at` is the body's `expires_at` (else
     /// `plaintext_mismatch`). No attachments in this version.
@@ -429,12 +429,7 @@ pub enum NativePlain {
     /// On the wire a task may also carry `"pad"`, spaces (U+0020) only, at
     /// most [`MAX_PAD_BYTES`] (the builder's, [`NativePlain::sealed_bytes`]):
     /// read and dropped, so it is no part of the value.
-    Task {
-        host: HostTarget,
-        route_id: String,
-        route_revision: u64,
-        task: WorkTask,
-    },
+    Task { host: HostTarget, task: WorkTask },
     /// `{"kind":"cancel","task_id":…}`: `work_cancel`.
     Cancel { task_id: String },
     /// `{"kind":"interrupt","task_id":…}`, with `"rollback":{"task_id":…}`
@@ -464,10 +459,9 @@ impl NativePlain {
     }
 
     /// The grammar every reader and builder holds it to (what
-    /// [`parse`](Self::parse) reads as its shape): a task's `host`, route
-    /// and revision as `work_enqueue`'s, its task and workflow ids UUID v4s;
-    /// a stop's task a UUID v4; a
-    /// rollback's task a UUID v4 that isn't the interrupted one; a
+    /// [`parse`](Self::parse) reads as its shape): a task's `host`
+    /// as `work_enqueue`'s, its task and workflow ids UUID v4s; a stop's
+    /// task a UUID v4; a rollback's task a UUID v4 that isn't the interrupted one; a
     /// complete's snapshot one `work_complete` takes. A task's own content
     /// ([`refusal`](Self::refusal)) is step 6's check against the body.
     fn check(&self) -> Result<()> {
@@ -475,17 +469,8 @@ impl NativePlain {
             // A task's ids too (review M1): a task id or workflow id that
             // isn't a UUID v4 reads as no plaintext at all, so no record is
             // ever made of it.
-            NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            } => {
-                host.valid()
-                    && is_opaque_id(route_id)
-                    && (1..=MAX_SAFE_INTEGER).contains(route_revision)
-                    && is_uuid_v4(&task.task_id)
-                    && is_uuid_v4(&task.workflow_id)
+            NativePlain::Task { host, task } => {
+                host.valid() && is_uuid_v4(&task.task_id) && is_uuid_v4(&task.workflow_id)
             }
             NativePlain::Cancel { task_id } => is_uuid_v4(task_id),
             NativePlain::Interrupt { task_id, rollback } => {
@@ -502,13 +487,9 @@ impl NativePlain {
 
     fn to_value(&self) -> Result<Value> {
         Ok(match self {
-            NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            } => json!({"kind": "task", "host": value_of(host)?, "route_id": route_id,
-                        "route_revision": route_revision, "task": value_of(task)?}),
+            NativePlain::Task { host, task } => {
+                json!({"kind": "task", "host": value_of(host)?, "task": value_of(task)?})
+            }
             NativePlain::Cancel { task_id } => json!({"kind": "cancel", "task_id": task_id}),
             NativePlain::Interrupt { task_id, rollback } => match rollback {
                 None => json!({"kind": "interrupt", "task_id": task_id}),
@@ -617,7 +598,7 @@ impl NativePlain {
         let mut pad_read: Option<String> = None;
         let plain = match kind.as_str() {
             "task" => {
-                const TASK: [&str; 5] = ["kind", "host", "route_id", "route_revision", "task"];
+                const TASK: [&str; 3] = ["kind", "host", "task"];
                 if o.contains_key("pad") {
                     exact(&o, &[&TASK[..], &["pad"]].concat())?;
                     // Read, bounded, spaces only, and dropped: no part of
@@ -632,8 +613,6 @@ impl NativePlain {
                 }
                 NativePlain::Task {
                     host: take(&mut o, "host")?,
-                    route_id: take(&mut o, "route_id")?,
-                    route_revision: take(&mut o, "route_revision")?,
                     task: take(&mut o, "task")?,
                 }
             }
@@ -723,16 +702,9 @@ impl NativePlain {
 impl std::fmt::Debug for NativePlain {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            NativePlain::Task {
-                host,
-                route_id,
-                route_revision,
-                task,
-            } => f
+            NativePlain::Task { host, task } => f
                 .debug_struct("Task")
                 .field("host", host)
-                .field("route_id", route_id)
-                .field("route_revision", route_revision)
                 .field("task_id", &task.task_id)
                 .field("workflow_id", &task.workflow_id)
                 .field("target", &task.target)
@@ -938,7 +910,7 @@ fn over_bound(object: &SignedObject) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeVerdict {
     /// Checks 1 to 6 passed. `sender` is `member:<device_id>`. `control`,
-    /// the route, the target and the rest of `work_enqueue`'s checks are
+    /// the target and the rest of `work_enqueue`'s checks are
     /// admission's (§3.3; [`native_standing`]).
     Open { plain: NativePlain, sender: String },
     /// `signed_at_head` is beyond this host's list, and nothing settled at

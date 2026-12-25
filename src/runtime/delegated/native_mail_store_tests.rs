@@ -150,8 +150,6 @@ impl Phone {
                 attachments: vec![],
             },
             host,
-            route_id: "direct".into(),
-            route_revision: 1,
         }
     }
 

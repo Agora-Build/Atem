@@ -122,7 +122,7 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
     let SenderClass::Delegated(sender) = classify(principal, &log.log, &controls) else {
         panic!("{principal} is delegated");
     };
-    let admission = Admission::freeze(&authority, sender, "rm", 1, log.log.head().seq);
+    let admission = Admission::freeze(&authority, sender, log.log.head().seq);
     StartTask {
         task_id: TASK.into(),
         admission,
@@ -138,10 +138,7 @@ fn task(log: &TestLog, principal: &str, deadline: u64) -> StartTask {
             principal: principal.into(),
             control_gen: 1,
             authorization_expires_at: None,
-            route_id: "rm".into(),
-            route_revision: 1,
-            profile_id: "p".into(),
-            profile_revision: 1,
+            route: None,
             project: "local:project".into(),
         },
         cancelled: false,
@@ -568,27 +565,23 @@ fn a_natives_launch_doesnt_wait_for_the_native_mailbox() {
     );
 }
 
-/// `t` admitted under the implied route `direct` (designs/task-results.md
-/// §2.4) at `revision`: its admission and its accepted route and profile.
-fn on_direct(mut t: StartTask, revision: u64) -> StartTask {
-    use atem_client::session::host_work::{DIRECT_ROUTE, DIRECT_ROUTE_PROFILE_ID};
-    t.admission.route_id = DIRECT_ROUTE.into();
-    t.admission.route_revision = revision;
-    t.accepted.route_id = DIRECT_ROUTE.into();
-    t.accepted.route_revision = revision;
-    t.accepted.profile_id = DIRECT_ROUTE_PROFILE_ID.into();
-    t.accepted.profile_revision = 1;
+/// `t` as a message's task, accepted through route `rm` at revision 1.
+fn through_rm(mut t: StartTask) -> StartTask {
+    t.accepted.route = Some(crate::runtime::host_work::AcceptedRoute {
+        route_id: "rm".into(),
+        route_revision: 1,
+        profile_id: "p".into(),
+        profile_revision: 1,
+    });
     t
 }
 
-/// The start check on `direct` (designs/task-results.md §2.3, §2.4), with
-/// no route in `runtime.toml`: condition 4 passes a native member's task
-/// at revision 1, so a demoted phone is condition 3's (`Narrowed`) and a
-/// removed one condition 2's (`Removed`); a record of a principal that
-/// isn't a native member, or of another revision, fails condition 4
-/// (`RouteChanged`).
+/// A task has no route: with none in `runtime.toml` and its session's
+/// profile edited it starts, and only its sender's standing stops it (a
+/// demoted phone's is `Narrowed`, a removed one's `Removed`). A message's
+/// task fails once its route is gone (`RouteChanged`).
 #[test]
-fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
+fn a_task_is_judged_by_its_senders_standing_not_by_routes() {
     let log = log_with(|_| {});
     let removed = log_with(|log| {
         log.remove("dev-phone");
@@ -599,14 +592,14 @@ fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
     let no_routes = |log: &TestLog| {
         let mut v = view(log);
         v.config.routes.clear();
+        v.config.profile_mut("p").revision = 2;
         v
     };
-    let phone = on_direct(task(&log, PHONE, LATER), 1);
-    assert_eq!(may_start(&no_routes(&log), &phone, Some(0)), Ok(()));
-    // A profile edited too changes nothing of it.
-    let mut edited = no_routes(&log);
-    edited.config.profile_mut("p").revision = 2;
-    assert_eq!(may_start(&edited, &phone, Some(0)), Ok(()));
+    let phone = task(&log, PHONE, LATER);
+    let bot = task(&log, BOT, LATER);
+    for t in [&phone, &bot] {
+        assert_eq!(may_start(&no_routes(&log), t, Some(0)), Ok(()));
+    }
     assert_eq!(
         may_start(&no_routes(&demoted), &phone, Some(0)),
         Err(Event::Narrowed)
@@ -615,20 +608,10 @@ fn a_direct_task_is_judged_by_its_senders_standing_not_by_routes() {
         may_start(&no_routes(&removed), &phone, Some(0)),
         Err(Event::Removed)
     );
-    // The bot (a service) on a `direct` record, which no channel of its
-    // could have made: fails closed. Through its route `rm` it starts.
-    let bot = task(&log, BOT, LATER);
-    assert_eq!(may_start(&view(&log), &bot, Some(0)), Ok(()));
+    let message = through_rm(bot);
+    assert_eq!(may_start(&view(&log), &message, Some(0)), Ok(()));
     assert_eq!(
-        may_start(&view(&log), &on_direct(bot, 1), Some(0)),
-        Err(Event::RouteChanged)
-    );
-    assert_eq!(
-        may_start(
-            &no_routes(&log),
-            &on_direct(task(&log, PHONE, LATER), 2),
-            Some(0)
-        ),
+        may_start(&no_routes(&log), &message, Some(0)),
         Err(Event::RouteChanged)
     );
 }
@@ -826,7 +809,8 @@ fn conditions_2_to_5_withdraw_at_executing() {
     let demoted = log_with(|log| {
         log.set_native_roles("dev-phone", &["view"]);
     });
-    let phone = task(&log, PHONE, LATER);
+    // A message's, so its route can change too.
+    let phone = through_rm(task(&log, PHONE, LATER));
     type Change = Box<dyn Fn(&mut StartView)>;
     let cases: Vec<(&str, Change, Event)> = vec![
         (
@@ -882,7 +866,7 @@ fn conditions_2_to_5_withdraw_at_executing() {
             Event::Narrowed,
         ),
         (
-            "a route change (4)",
+            "a message's route change (4)",
             Box::new(|v| v.config = config(2)),
             Event::RouteChanged,
         ),
@@ -1230,7 +1214,7 @@ fn host_task(log: &TestLog, deadline: u64) -> StartTask {
         SenderClass::Delegated(DelegatedSender::Host { .. })
     ));
     let epoch = host_sender_permits(&log.log, HOST, "host-b", None).unwrap();
-    let admission = Admission::for_host(&log.log, "host-b", epoch, "rh", 1).unwrap();
+    let admission = Admission::for_host(&log.log, "host-b", epoch).unwrap();
     StartTask {
         task_id: TASK.into(),
         admission,
@@ -1246,10 +1230,12 @@ fn host_task(log: &TestLog, deadline: u64) -> StartTask {
             principal: "host:host-b".into(),
             control_gen: 0,
             authorization_expires_at: None,
-            route_id: "rh".into(),
-            route_revision: 1,
-            profile_id: "p".into(),
-            profile_revision: 1,
+            route: Some(crate::runtime::host_work::AcceptedRoute {
+                route_id: "rh".into(),
+                route_revision: 1,
+                profile_id: "p".into(),
+                profile_revision: 1,
+            }),
             project: "local:project".into(),
         },
         cancelled: false,

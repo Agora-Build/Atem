@@ -6,7 +6,7 @@ pub mod results;
 use super::host_work::{Store, WorkRecord};
 use anyhow::{Result, bail};
 use atem_client::session::{
-    framing::{Closing, Header, Screenshot, Snapshots, TaskPrompt},
+    framing::{Closing, FromMessage, Header, Screenshot, Snapshots, TaskPrompt},
     host_work::{HostTarget, WorkTask},
     messages::Message,
     select::{AgentLabels, Label, MAX_AGENTS, Selector, selector_task_id},
@@ -317,14 +317,20 @@ pub(super) enum Frame {
 /// - A delivered reply (`Frame::Result`, `Frame::HostResult`): the result
 ///   of the task the session sent, from the session or host that replied,
 ///   as data, with no closing line.
-/// - Anything else: a task from the record's principal on its route, with
-///   the message it came from and its mark when it came from one.
+/// - Anything else: a task from the record's principal, with the route and
+///   message it came from and its mark when it came from one.
 pub(super) fn task_prompt<'a>(
     record: &'a WorkRecord,
     frame: Option<&'a Frame>,
     screenshots: &'a [Screenshot<'a>],
 ) -> TaskPrompt<'a> {
     let task = &record.task;
+    let from = |message_id: &'a str| {
+        record.route.as_ref().map(|route| FromMessage {
+            route_id: &route.route_id,
+            message_id,
+        })
+    };
     let (header, mark, closing) = match frame {
         Some(Frame::Result {
             task_id,
@@ -350,8 +356,7 @@ pub(super) fn task_prompt<'a>(
                 workflow_id: &task.workflow_id,
                 sender: "local",
                 session: Some(from_session),
-                route_id: &record.route_id,
-                message_id: Some(message_id),
+                message: from(message_id),
             },
             None,
             Some(Closing::Answer {
@@ -364,8 +369,7 @@ pub(super) fn task_prompt<'a>(
                 workflow_id: &task.workflow_id,
                 sender: &record.principal,
                 session: None,
-                route_id: &record.route_id,
-                message_id: record.message.as_ref().map(|m| m.message_id.as_str()),
+                message: record.message.as_ref().and_then(|m| from(&m.message_id)),
             },
             record.message.as_ref().and_then(|m| m.mark.as_ref()),
             None,
@@ -769,7 +773,7 @@ pub(super) fn views(
                         task_id: r.status.task_id,
                         receipt_id: r.status.receipt_id,
                         session_id: r.task.target.session_id,
-                        route_id: r.route_id,
+                        route_id: r.route.map(|route| route.route_id).unwrap_or_default(),
                         state: r.status.state,
                         detail: r.status.detail,
                         result,
@@ -1126,10 +1130,12 @@ mod tests {
             principal: principal.into(),
             attachment_owner: String::new(),
             control_gen: 1,
-            route_id: "backend".into(),
-            route_revision: 1,
-            profile_id: "backend".into(),
-            profile_revision: 1,
+            route: Some(crate::runtime::host_work::AcceptedRoute {
+                route_id: "backend".into(),
+                route_revision: 1,
+                profile_id: "backend".into(),
+                profile_revision: 1,
+            }),
             project: "project".into(),
             digest: String::new(),
             status: atem_client::session::host_work::WorkStatus {

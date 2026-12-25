@@ -513,7 +513,7 @@ fn task(launch: &Value, text: &str) -> Value {
         "digest":atem_client::session::host_work::digest(context.as_bytes()),"text":context}]})
 }
 fn enqueue(dev: &mut Dev, r: &mut Router, task: &Value) -> Value {
-    dev.request(r, json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":1,"task":task}))
+    dev.request(r, json!({"op":"work_enqueue","host":host(),"task":task}))
 }
 fn notice(sender: &str, text: &str, destinations: Vec<Value>) -> Value {
     let now = r9log::host_now().wall_ms;
@@ -526,6 +526,25 @@ fn publish(dev: &mut Dev, r: &mut Router, message: &Value) -> Value {
         r,
         json!({"op":"message_publish","host":host(),"message":message}),
     )
+}
+/// `sender`'s message of `text` to the agent of `launch`, through the route
+/// `backend` at `revision`, published: its task's id.
+fn publish_to_agent(
+    dev: &mut Dev,
+    r: &mut Router,
+    launch: &Value,
+    sender: &str,
+    text: &str,
+    revision: u64,
+) -> Value {
+    let target = task(launch, "unused")["target"].clone();
+    let destination =
+        json!({"kind":"agent","route_id":"backend","route_revision":revision,"target":target});
+    let message = notice(sender, text, vec![destination]);
+    let published = publish(dev, r, &message);
+    let delivery = &published["result"]["message"]["recipients"][0]["delivery"];
+    assert_eq!(delivery["state"], "work", "{published}");
+    message["recipients"][0]["recipient_id"].clone()
 }
 fn message_status(dev: &mut Dev, r: &mut Router, message: &Value) -> Value {
     dev.request(
@@ -3564,11 +3583,11 @@ fn a_task_whose_senders_grant_expired_offline_stays_failed_after_a_renewal() {
     );
 }
 
-/// A remote sender's task queued under a route revision the owner then
-/// replaces fails at once ("route changed"), freeing its session: the next
-/// task, under the new revision, is dispatched once the earlier turn ends.
+/// A message's task queued under a route revision the owner then replaces
+/// fails at once ("route changed"), freeing its session; a task, which has
+/// no route, runs on, and the next one is dispatched once it ends.
 #[test]
-fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
+fn a_messages_task_whose_route_changed_fails_and_frees_its_session() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
@@ -3580,9 +3599,16 @@ fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
     within("the first prompt", || {
         input(&rig).contains("keeps the agent busy")
     });
-    let queued = task(&launch, "queued under revision one");
-    enqueue(&mut dev, &mut r, &queued);
-    wait_detail(&mut dev, &mut r, &queued["task_id"], "earlier task");
+    let sender = "service:svc-work";
+    let queued = publish_to_agent(
+        &mut dev,
+        &mut r,
+        &launch,
+        sender,
+        "queued under revision one",
+        1,
+    );
+    wait_detail(&mut dev, &mut r, &queued, "earlier task");
     // The owner approves a new revision of the route.
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
@@ -3592,21 +3618,14 @@ fn a_remote_task_whose_route_changed_fails_and_frees_its_session() {
         &path,
         &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
     );
-    wait_stored(&rig, &queued["task_id"], "failed", "route changed");
-    // The turn in its way runs to its end; then that task can't await a
-    // result under the old revision either.
+    wait_stored(&rig, &queued, "failed", "route changed");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_stored(&rig, &first["task_id"], "failed", "route changed");
+    wait_state(&mut dev, &mut r, &first["task_id"], "completed");
     release_lease(&mut dev, &mut r, &launch);
-    let next = task(&launch, "under revision two");
-    let accepted = dev.request(
-        &mut r,
-        json!({"op":"work_enqueue","host":host(),
-        "route_id":"backend","route_revision":2,"task":next}),
-    );
-    assert_eq!(accepted["result"]["work"]["state"], "queued", "{accepted}");
+    let next = task(&launch, "after the change");
+    enqueue(&mut dev, &mut r, &next);
     within("the next prompt", || {
-        input(&rig).contains("under revision two")
+        input(&rig).contains("after the change")
     });
     assert!(!input(&rig).contains("queued under revision one"));
 }
@@ -3740,11 +3759,11 @@ fn a_remote_launch_whose_profile_changed_never_starts() {
     assert!(rig.sandbox.records().is_empty());
 }
 
-/// A remote sender's task queued behind another turn whose route no longer
-/// names it (the revision unchanged) fails at once ("route changed"), and
+/// A message's task queued behind another turn whose route no longer names
+/// its sender (the revision unchanged) fails at once ("route changed"), and
 /// the session's next task is dispatched when that turn ends.
 #[test]
-fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
+fn a_messages_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
@@ -3757,9 +3776,15 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
         input(&rig).contains("the owner's turn")
     });
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let queued = task(&launch, "queued before the route dropped it");
-    enqueue(&mut service, &mut r, &queued);
-    wait_detail(&mut service, &mut r, &queued["task_id"], "earlier task");
+    let queued = publish_to_agent(
+        &mut service,
+        &mut r,
+        &launch,
+        "service:svc-work",
+        "queued before the route dropped it",
+        1,
+    );
+    wait_detail(&mut service, &mut r, &queued, "earlier task");
     // The owner takes the service off the route (the profile still names
     // it; the revision stays).
     let path = rig.sandbox.config().join("runtime.toml");
@@ -3771,7 +3796,7 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
         &path,
         &format!("{profiles}[[routes]]{}", routes.replace(listed, "")),
     );
-    wait_stored(&rig, &queued["task_id"], "failed", "route changed");
+    wait_stored(&rig, &queued, "failed", "route changed");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
     wait_state(&mut owner, &mut r, &first["task_id"], "completed");
     release_lease(&mut owner, &mut r, &launch);
@@ -3783,22 +3808,22 @@ fn a_remote_task_whose_route_dropped_its_sender_fails_and_frees_its_session() {
     assert!(!input(&rig).contains("queued before the route dropped it"));
 }
 
-/// A remote sender's task whose route changed while its turn ran fails once
-/// the turn ends ("route changed"), as a local one does: nothing of it goes
-/// on under the old approval, its answer not kept (designs/task-results.md
+/// A message's task whose route changed while its turn ran fails once the
+/// turn ends ("route changed"), as a local one does: nothing of it goes on
+/// under the old approval, its answer not kept (designs/task-results.md
 /// §1.4).
 #[test]
-fn a_remote_task_whose_route_changes_in_its_turn_fails_at_its_end() {
+fn a_messages_task_whose_route_changes_in_its_turn_fails_at_its_end() {
     let rig = Rig::new("claude");
     let mut r = Router::new(&rig.astation);
     let mut dev = Dev::new(&mut r, &rig.log, "svc-work", true);
     let rid = uuid();
     dev.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = dev.launched(&mut r, &rid);
-    let t = task(&launch, "awaits its result");
-    enqueue(&mut dev, &mut r, &t);
+    let sender = "service:svc-work";
+    let t = publish_to_agent(&mut dev, &mut r, &launch, sender, "awaits its result", 1);
     within("the prompt", || input(&rig).contains("awaits its result"));
-    wait_stored(&rig, &t["task_id"], "submitted", "in the agent's turn");
+    wait_stored(&rig, &t, "submitted", "in the agent's turn");
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
     let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
@@ -3807,202 +3832,78 @@ fn a_remote_task_whose_route_changes_in_its_turn_fails_at_its_end() {
         &path,
         &text.replace(route, "[[routes]]\nid = \"backend\"\nrevision = 2"),
     );
-    // The runtime reads the file again (each second): the composer's
-    // routes show the new revision. The running turn is left to its end.
-    let deadline = Instant::now() + WAIT;
-    while host_routes(&mut dev, &mut r, None)["result"]["routes"][0]["revision"] != 2 {
-        assert!(Instant::now() < deadline, "the new revision never loaded");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(stored(&rig, &t["task_id"])["state"], "submitted");
-    std::fs::write(rig.fake.join("complete"), "").unwrap();
-    wait_stored(&rig, &t["task_id"], "failed", "route changed");
-    assert_eq!(stored(&rig, &t["task_id"])["result"], Value::Null);
-}
-
-/// `dev`'s `host_routes` (for the session `named` with its process
-/// generation): the reply, a `routes` result or an error.
-fn host_routes(dev: &mut Dev, r: &mut Router, named: Option<&Value>) -> Value {
-    let mut request = json!({"op":"host_routes","host":host()});
-    if let Some(launch) = named {
-        request["session_id"] = launch["session_id"].clone();
-        request["process_gen"] = launch["process_gen"].clone();
-    }
-    dev.request(r, request)
-}
-
-/// `host_routes` (`host.routes`, agreed with Astation, #120 comment
-/// 7370905131) over an r9 channel, as a task composer uses it: the welcome
-/// lists it; a service the route names reads the route, its current
-/// revision, its profile's label and the live session it matches (also
-/// asked for that session alone; another process generation `forbidden`),
-/// never the route's principals. A native holding `control` reads the
-/// implied route `direct` alone, whether a route names it or not
-/// (designs/task-results.md §2.2, agreed with Astation, #120 7689758065);
-/// one with `view` only is `forbidden`. The owner approves a new revision
-/// in `runtime.toml`: the service's next read shows it, its `work_enqueue`
-/// with the old one is `forbidden` (the client reads again) and with the
-/// new one is queued; the owner's read is `direct` as before, and its
-/// `work_enqueue` through a route that names it still queues (a task
-/// composed before).
-#[test]
-fn a_composer_reads_its_routes_and_reads_again_after_a_revision_change() {
-    let rig = Rig::new("claude");
-    let mut r = Router::new(&rig.astation);
-    let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    assert!(
-        owner
-            .a
-            .welcome()
-            .features
-            .iter()
-            .any(|f| f == "host.routes"),
-        "{:?}",
-        owner.a.welcome().features
-    );
-    let rid = uuid();
-    owner.launch(&mut r, &rid, &rig.sandbox.home);
-    let launch = owner.launched(&mut r, &rid);
-    let session = json!([{"session_id":launch["session_id"],"process_gen":launch["process_gen"]}]);
-    let route = |revision: u64| {
-        json!({"kind":"routes","routes":[{"id":"backend","revision":revision,
-            "profile_id":"backend","label":"Backend","sessions":session}]})
-    };
-    let direct = json!({"kind":"routes","routes":[{"id":"direct","revision":1,
-        "profile_id":"direct","label":"Any session","sessions":session}]});
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    // Its session is listed once the host knows its launch project.
+    // The runtime reads the file again (each second): a notice through the
+    // new revision is stored then. The running turn is left to its end.
     let deadline = Instant::now() + WAIT;
     loop {
-        let read = host_routes(&mut service, &mut r, None);
-        if read["result"] == route(1) {
-            assert!(!read.to_string().contains("principals"), "{read}");
+        let through_two = json!({"kind":"project","route_id":"backend","route_revision":2});
+        let published = publish(
+            &mut dev,
+            &mut r,
+            &notice(sender, "read?", vec![through_two]),
+        );
+        if published["result"]["message"]["recipients"][0]["delivery"]["state"] == "stored" {
             break;
         }
-        assert!(Instant::now() < deadline, "never listed: {read}");
+        assert!(
+            Instant::now() < deadline,
+            "the new revision never loaded: {published}"
+        );
         std::thread::sleep(Duration::from_millis(100));
     }
-    assert_eq!(
-        host_routes(&mut service, &mut r, Some(&launch))["result"],
-        route(1)
-    );
-    let mut other = launch.clone();
-    other["process_gen"] = json!(uuid());
-    assert_eq!(
-        host_routes(&mut service, &mut r, Some(&other))["code"],
-        "forbidden"
-    );
-    // Natives holding `control`, the route naming them or not: `direct`
-    // alone. `view` alone is no `notify`.
-    assert_eq!(host_routes(&mut owner, &mut r, None)["result"], direct);
-    assert_eq!(
-        host_routes(&mut owner, &mut r, Some(&launch))["result"],
-        direct
-    );
-    assert_eq!(
-        host_routes(&mut owner, &mut r, Some(&other))["code"],
-        "forbidden"
-    );
-    let mut unnamed = Dev::new(&mut r, &rig.log, "unapproved", false);
-    assert_eq!(host_routes(&mut unnamed, &mut r, None)["result"], direct);
-    let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
-    assert_eq!(host_routes(&mut viewer, &mut r, None)["code"], "forbidden");
+    assert_eq!(stored(&rig, &t)["state"], "submitted");
+    std::fs::write(rig.fake.join("complete"), "").unwrap();
+    wait_stored(&rig, &t, "failed", "route changed");
+    assert_eq!(stored(&rig, &t)["result"], Value::Null);
+}
 
-    // The owner approves a new revision of the route.
+/// A task needs no route (designs/messages-and-tasks.md §2), here with a
+/// `runtime.toml` that has none: a native holding `control` and a service
+/// in its scope send one over their own channels, the native's record
+/// naming no route; a native with `view` only is `forbidden`, and so is a
+/// task to another process generation. A `work_enqueue` naming a route is
+/// no request.
+#[test]
+fn a_task_is_sent_with_no_route() {
+    let mut rig = Rig::prepared("claude", |_| {});
     let path = rig.sandbox.config().join("runtime.toml");
     let text = std::fs::read_to_string(&path).unwrap();
-    let old = "[[routes]]\nid = \"backend\"\nrevision = 1";
-    assert!(text.contains(old));
-    private(
-        &path,
-        &text.replace(old, "[[routes]]\nid = \"backend\"\nrevision = 2"),
-    );
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = host_routes(&mut service, &mut r, Some(&launch));
-        if read["result"] == route(2) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never revision 2: {read}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(host_routes(&mut owner, &mut r, None)["result"], direct);
-    // The revision read before is refused; the one read again is taken.
-    let stale = enqueue(&mut service, &mut r, &task(&launch, "under revision one"));
-    assert_eq!(stale["code"], "forbidden", "{stale}");
-    let current = service.request(
-        &mut r,
-        json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":2,
-            "task":task(&launch, "under revision two")}),
-    );
-    assert_eq!(current["result"]["work"]["state"], "queued", "{current}");
-    let composed_before = owner.request(
-        &mut r,
-        json!({"op":"work_enqueue","host":host(),"route_id":"backend","route_revision":2,
-            "task":task(&launch, "the owner's, through the route")}),
-    );
-    assert_eq!(
-        composed_before["result"]["work"]["state"], "queued",
-        "{composed_before}"
-    );
-}
-
-/// A native holding `control` sends a task with no route
-/// (designs/task-results.md §2, agreed with Astation, #120 7689758065):
-/// `host_routes` lists `direct` with its session, `work_enqueue` names it
-/// at revision 1 and the task runs over the native's own channel (v1),
-/// awaiting its result at its turn's end; another revision is `forbidden`,
-/// and so is `direct` from a service, which reads only its configured
-/// route.
-#[test]
-fn a_native_sends_a_task_through_direct() {
-    let rig = Rig::new("claude");
+    let (no_routes, _) = text.split_once("[[routes]]").unwrap();
+    private(&path, no_routes);
+    rig.start();
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let rid = uuid();
     owner.launch(&mut r, &rid, &rig.sandbox.home);
     let launch = owner.launched(&mut r, &rid);
-    let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = host_routes(&mut owner, &mut r, None);
-        if read["result"]["routes"][0]["sessions"] == json!([session]) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "never listed: {read}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let direct = |revision: u64, text: &str| {
-        json!({"op":"work_enqueue","host":host(),"route_id":"direct","route_revision":revision,
-            "task":task(&launch, text)})
-    };
-    let refused = owner.request(&mut r, direct(2, "under revision two"));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let refused = service.request(&mut r, direct(1, "the service's"));
-    assert_eq!(refused["code"], "forbidden", "{refused}");
-    let routes = host_routes(&mut service, &mut r, None);
-    assert_eq!(routes["result"]["routes"][0]["id"], "backend", "{routes}");
-    let t = direct(1, "a task with no route");
-    let queued = owner.request(&mut r, t.clone());
+    let t = task(&launch, "a task with no route");
+    let routed = json!({"op":"work_enqueue","host":host(),"route_id":"backend",
+        "route_revision":1,"task":t});
+    let refused = owner.request(&mut r, routed);
+    assert_eq!(refused["code"], "invalid_request", "{refused}");
+    let queued = enqueue(&mut owner, &mut r, &t);
     assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    assert_eq!(stored_work(&rig, &t["task_id"])["route"], Value::Null);
     within("the prompt", || {
         input(&rig).contains("a task with no route")
     });
+    let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
+    let refused = enqueue(&mut viewer, &mut r, &task(&launch, "the viewer's"));
+    assert_eq!(refused["code"], "forbidden", "{refused}");
+    let mut stale = task(&launch, "another process's");
+    stale["target"]["process_gen"] = json!(uuid());
+    let refused = enqueue(&mut owner, &mut r, &stale);
+    assert_eq!(refused["code"], "forbidden", "{refused}");
     std::fs::write(rig.fake.join("complete"), "").unwrap();
-    // A task completes at its turn's end (task-results §1).
-    wait_state(&mut owner, &mut r, &t["task"]["task_id"], "completed");
-    let stored = stored_work(&rig, &t["task"]["task_id"]);
-    assert_eq!(
-        (
-            &stored["route_id"],
-            &stored["route_revision"],
-            &stored["profile_id"],
-            &stored["profile_revision"]
-        ),
-        (&json!("direct"), &json!(1), &json!("direct"), &json!(1)),
-        "{stored}"
-    );
+    wait_state(&mut owner, &mut r, &t["task_id"], "completed");
+    release_lease(&mut owner, &mut r, &launch);
+    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
+    let by_service = task(&launch, "the service's task");
+    let queued = enqueue(&mut service, &mut r, &by_service);
+    assert_eq!(queued["result"]["work"]["state"], "queued", "{queued}");
+    within("the service's prompt", || {
+        input(&rig).contains("the service's task")
+    });
 }
 
 /// `ask()` again while its answer is `busy` with `detail` (what the
@@ -4026,10 +3927,7 @@ fn read_answer(detail: &str, mut ask: impl FnMut() -> Value) -> Value {
 /// `busy` first), launches its profile in a subdirectory with `{root,
 /// path}`, finds that workspace with its session in `workspace_list` (each
 /// directory's project read off the pass too) and marked in a browse
-/// again, and `host_routes` still lists the route with the session (the
-/// ordinary reply as before; with `include_workspace: true`, the
-/// `workspace_routes` form naming the session's workspace); a native with
-/// `view` only is `forbidden`.
+/// again; a native with `view` only is `forbidden`.
 #[test]
 fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
     let rig = Rig::new("claude");
@@ -4124,47 +4022,6 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
         home(&again),
         json!({"name":"home","git":false,"workspace_id":workspace["id"],"in_use":true})
     );
-    // `host_routes` lists the session on `direct` to the owner, a native
-    // holding `control` (designs/task-results.md §2.2), and on the route
-    // to the service it names, the ordinary reply exactly as before; asked
-    // for the workspace form (the welcome lists both features), each
-    // session names its workspace.
-    let session = json!({"session_id":launch["session_id"],"process_gen":launch["process_gen"]});
-    let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let routed = |id: &str, label: &str, sessions: Value| json!([{"id":id,"revision":1,"profile_id":id,"label":label,"sessions":sessions}]);
-    for (dev, id, label) in [
-        (&mut owner, "direct", "Any session"),
-        (&mut service, "backend", "Backend"),
-    ] {
-        let deadline = Instant::now() + WAIT;
-        loop {
-            let read = host_routes(dev, &mut r, None);
-            if read["result"]["routes"][0]["sessions"] == json!([session]) {
-                assert_eq!(
-                    read["result"],
-                    json!({"kind":"routes","routes":routed(id, label, json!([session]))})
-                );
-                break;
-            }
-            assert!(Instant::now() < deadline, "never routed: {read}");
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let mut placed = session.clone();
-        placed["workspace_id"] = workspace["id"].clone();
-        let expected =
-            json!({"kind":"workspace_routes","routes":routed(id, label, json!([placed]))});
-        let opted = dev.request(
-            &mut r,
-            json!({"op":"host_routes","host":host(),"include_workspace":true}),
-        );
-        assert_eq!(opted["result"], expected, "{opted}");
-        let named = dev.request(
-            &mut r,
-            json!({"op":"host_routes","host":host(),"include_workspace":true,
-                "session_id":launch["session_id"],"process_gen":launch["process_gen"]}),
-        );
-        assert_eq!(named["result"], expected, "{named}");
-    }
     // `view` alone is no `launch`.
     let mut viewer = Dev::new(&mut r, &rig.log, "messenger", false);
     let refused = viewer.request(&mut r, json!({"op":"workspace_list","host":host()}));
@@ -4289,10 +4146,9 @@ fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
 }
 
 /// Reviews M5 and M8 in the real runtime: a local session in a workspace
-/// root itself, and one outside every root, run in no workspace, and no
-/// configured route lists either (one in a workspace under the root is
-/// listed). `direct`, a native's (designs/task-results.md §2.2), lists all
-/// three, and its workspace form only the one in a workspace. A runtime
+/// root itself, and one outside every root, run in no workspace, and a
+/// message through a route reaches neither (it reaches one in a workspace
+/// under the root); a task, which has no route, is taken for each. A runtime
 /// that adopts them says so, once each, in runtime.log: they run in no
 /// workspace, and no route reaches them until launched again in one.
 #[test]
@@ -4309,47 +4165,40 @@ fn sessions_in_no_workspace_are_in_no_route_and_said_so_at_adoption() {
     let mut r = Router::new(&rig.astation);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
     let mut service = Dev::new(&mut r, &rig.log, "svc-work", true);
-    let sessions_of = |read: &Value| -> Vec<String> {
-        read["result"]["routes"][0]["sessions"]
-            .as_array()
-            .map(|s| {
-                s.iter()
-                    .map(|s| s["session_id"].as_str().unwrap().to_string())
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-    let deadline = Instant::now() + WAIT;
-    let listed = loop {
-        let read = host_routes(&mut service, &mut r, None);
-        let sessions = sessions_of(&read);
-        if sessions.contains(&inside) {
-            break sessions;
-        }
-        assert!(Instant::now() < deadline, "never routed: {read}");
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    assert!(!listed.contains(&in_root), "{listed:?}");
-    assert!(!listed.contains(&elsewhere), "{listed:?}");
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let read = host_routes(&mut owner, &mut r, None);
-        let sessions = sessions_of(&read);
-        if [&in_root, &elsewhere, &inside]
+    let process_gens = rig.sandbox.records();
+    let at = |sid: &String| {
+        let record = process_gens
             .iter()
-            .all(|sid| sessions.contains(sid))
-        {
-            assert_eq!(read["result"]["routes"][0]["id"], "direct", "{read}");
-            break;
+            .find(|r| r["session_id"] == sid.as_str())
+            .unwrap();
+        json!({"session_id":sid,"process_gen":record["process_gen"]})
+    };
+    // `text` to `sid` as a message through the route: its delivery.
+    let mut message = |r: &mut Router, sid: &String| {
+        let target = task(&at(sid), "unused")["target"].clone();
+        let through =
+            json!({"kind":"agent","route_id":"backend","route_revision":1,"target":target});
+        let sent = notice("service:svc-work", "through a route", vec![through]);
+        let reply = publish(&mut service, r, &sent);
+        reply["result"]["message"]["recipients"][0]["delivery"].clone()
+    };
+    // Each session is reached once the host read its launch project.
+    let deadline = Instant::now() + WAIT;
+    for sid in [&in_root, &elsewhere, &inside] {
+        loop {
+            let reply = enqueue(&mut owner, &mut r, &task(&at(sid), "with no route"));
+            if reply["result"]["work"]["state"] == "queued" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "never taken: {reply}");
+            std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(Instant::now() < deadline, "never on direct: {read}");
-        std::thread::sleep(Duration::from_millis(100));
     }
-    let placed = owner.request(
-        &mut r,
-        json!({"op":"host_routes","host":host(),"include_workspace":true}),
-    );
-    assert_eq!(sessions_of(&placed), [inside.as_str()], "{placed}");
+    assert_eq!(message(&mut r, &inside)["state"], "work");
+    for sid in [&in_root, &elsewhere] {
+        let refused = message(&mut r, sid);
+        assert_eq!(refused["code"], "forbidden", "{refused}");
+    }
     drop((r, owner, service));
     rig.restart();
     within("the adoptions said", || {
