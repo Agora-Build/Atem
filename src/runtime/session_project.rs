@@ -11,7 +11,53 @@ use atem_client::session_project::{
     ProjectRepos, launch_project, matching_projects, session_project,
 };
 
-use crate::creds::place::Place;
+use serde::{Deserialize, Serialize};
+
+/// Where a command or a session is: what its credentials
+/// (designs/credentials.md "Lookup") and what it saves
+/// (memory-and-vault-scopes.md "Adding") get their scopes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// Its session; none outside any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// The repo key, when this host is in a live project that holds the
+    /// repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// The project's id, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// Which session a command is in, as the runtime says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Caller {
+    /// Its session's place; none in no session. With `untold`, the session
+    /// alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<Place>,
+    /// Why the session's repo and project can't be told yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untold: Option<String>,
+}
+
+impl Caller {
+    /// In session `sid`, whose place is `place`, or why that can't be told.
+    pub fn in_session(sid: &str, place: Result<Place, String>) -> Self {
+        let (place, untold) = match place {
+            Ok(place) => (place, None),
+            Err(why) => (Place::default(), Some(why)),
+        };
+        Self {
+            place: Some(Place {
+                session: Some(sid.into()),
+                ..place
+            }),
+            untold,
+        }
+    }
+}
 
 /// What the host judges a project by: its committed device list (none: no
 /// project) and the repos documents it accepted. The shared core's rule
@@ -34,6 +80,13 @@ impl<'a> Projects<'a> {
             self.host_id,
             Some(repo_key).filter(|key| !key.is_empty()),
         )
+    }
+
+    /// The live project of this host with `address`.
+    pub fn named(&self, address: &str) -> Option<&'a Project> {
+        self.list?
+            .project_by_address(address)
+            .filter(|project| project.hosts.iter().any(|host| host == self.host_id))
     }
 
     /// The id of the project a session there belongs to, its launch having
@@ -71,9 +124,8 @@ impl<'a> Projects<'a> {
             })
     }
 
-    /// Where a credential is looked up from there (designs/credentials.md
-    /// "Lookup"): the repo, when a live project of this host holds it, and
-    /// the project. Refused while the project is [`Projects::untold`].
+    /// Where a command or a session there is: the repo, when a live project
+    /// of this host holds it, and the project. Refused while the project is [`Projects::untold`].
     pub fn place(&self, repo_key: &str, named: Option<&str>) -> Result<Place, String> {
         if let Some(project) = self.untold(repo_key, named, |_| true) {
             return Err(format!(

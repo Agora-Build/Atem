@@ -6388,10 +6388,10 @@ confirmation (e2e-encryption.md "Atem's readings and open questions").
   input, whose last two fields are `MIGRATION_STORES` = 7, the stores
   covered as bits, memory 1, skills 2, vault 4, and `remaining`, the rows
   the pass left). `remaining` is an integer from 0 to 2^53−1: the memory
-  rows and skill versions under projects the host can't name, which the
+  rows and skill versions of repos the host can't name, which the
   pass leaves as they are (never rewritten or dropped; a host that used
-  those projects, or the project-name directory, finishes them; vault
-  fields carry no project, so a vault migrates whole). The proof binds it;
+  those repos, or the directory of repo names, finishes them; a vault's
+  sealed texts don't bind its repo, so a vault migrates whole). The proof binds it;
   a custodian takes it as given, and the Station refuses `on`
   (`migration_incomplete`) while a field under an older kid remains.
   Exactly these fields, and consistent (the host's builder and

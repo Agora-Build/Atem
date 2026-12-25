@@ -51,7 +51,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use zeroize::Zeroizing;
 
 use super::names::{self, HostDefault};
-use super::place::{Place, Words};
+use super::place::Words;
 use super::station::{CredStation, RowView, StationError};
 use crate::memory::cred_agent::{CredAgentApi, Request};
 use crate::memory::cred_keys::{
@@ -61,6 +61,7 @@ use crate::memory::cred_keys::{
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::CredPaths;
+use crate::runtime::session_project::Place;
 use crate::token::TokenSpec;
 
 /// `cred_unavailable`: anything that can clear without a change to the

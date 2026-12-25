@@ -150,8 +150,7 @@ pub mod wire {
     /// The URL of `path` (`DEVICE_PATH`, `READ_PATH`) on the relay `base`
     /// for the host `atem_device_id` (its `?id=`, percent-encoded: the
     /// Station compares it byte for byte with the session's bound host,
-    /// 403 otherwise). Not the `instance_id` `/api/vault` and `/api/memory`
-    /// take.
+    /// 403 otherwise).
     pub fn url(base: &str, path: &str, atem_device_id: &str) -> String {
         format!(
             "{}{path}?id={}",

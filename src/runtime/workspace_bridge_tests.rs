@@ -561,7 +561,7 @@ fn ws_a_launch_has_its_workspaces_project() {
         assert_eq!(record.unwrap().project_id, Some(b.clone()));
         // Its credentials are looked up from there too, the launch's own
         // first ones included.
-        let place = |project: &str| crate::creds::place::Place {
+        let place = |project: &str| crate::runtime::session_project::Place {
             session: Some(sid.into()),
             repo: Some(both.into()),
             project: Some(project.into()),

@@ -1574,7 +1574,7 @@ def build():
     s4 = by_name["S4"]
     r1 = report("R1", KID2, s4["state_hash"])
     r2 = report("R2", KID1, by_name["S1"]["state_hash"])
-    # A pass that left 37 rows under projects the host can't name.
+    # A pass that left 37 rows of repos the host can't name.
     r3 = report("R3", KID2, s4["state_hash"], remaining=37)
     reports = {"R1": r1, "R2": r2, "R3": r3}
     report_checks = []

@@ -14,8 +14,8 @@
 //! logs it; a refusal's words name scopes and names, never a value.
 use super::broker::BrokerSession;
 use super::worker_protocol::{CredentialKind, WireCredential};
-use crate::creds::place::Place;
 use crate::creds::read::{KeptRows, KeyFamily, KeyKind, LaunchRefusal};
+use crate::runtime::session_project::Place;
 use crate::session::{Provider, SessionId};
 use atem_client::session::agent_options::Refusal;
 use std::collections::BTreeMap;

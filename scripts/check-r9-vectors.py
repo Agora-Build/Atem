@@ -5079,7 +5079,7 @@ def check_key_ops(file, data, report, context):
         case.check(opened_count >= 8, f"{opened_count} seals opened")
     # The migration proof's fixed field: the stores it covers, as bits
     # (memory 1, skills with their history 2, vault with its history 4); then
-    # the rows the report says are left (under projects the host can't name),
+    # the rows the report says are left (of repos the host can't name),
     # its own `remaining`, 0 to 2^53-1, which a custodian takes as given.
     MIGRATION_STORES = 1 | 2 | 4
     for r in data["migration_reports"]["reports"]:

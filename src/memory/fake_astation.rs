@@ -591,14 +591,12 @@ pub(crate) fn unlock_with(
         .storage_kid)
 }
 
-/// The v2 key mode of a test's `mode` (K rotation v2 signs only `enabling`
-/// and `on`).
+/// The v2 key mode of a test's `mode`.
 pub(crate) fn key_mode(mode: EncryptionMode) -> atem_client::account_key::KeyMode {
     use atem_client::account_key::KeyMode;
     match mode {
         EncryptionMode::Enabling => KeyMode::Enabling,
         EncryptionMode::On => KeyMode::On,
-        other => panic!("K rotation v2 signs no {other:?} state"),
     }
 }
 
@@ -742,10 +740,9 @@ impl UnlockedDevice {
         );
     }
 
-    /// The baseline profile of a comparison: no Astation verifies it any
-    /// more, so its contexts are `off` and sync in plain text with no agent
-    /// call (K rotation v2 signs no `off` state).
-    pub(crate) fn plain(&mut self) {
+    /// No Astation verifies this profile any more: it has no encryption
+    /// context, so it syncs nothing.
+    pub(crate) fn unverify(&mut self) {
         TrustStore::update(&self.paths.trust, |trust| {
             trust.forget_retired_keys();
             Ok(())

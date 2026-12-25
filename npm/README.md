@@ -144,8 +144,10 @@ atem config set astation_relay_url <URL> # Set Astation relay URL
 ### Vault (shared cross-agent context)
 
 ```bash
-atem vault new --summary "auth refactor context"   # Create a vault, prints its id
-atem vault list                                     # List vaults you can read
+atem vault new --summary "auth refactor context"   # Create a vault, prints its id and scope
+atem vault new --scope global --summary "..."       # The scope flags of `memory add`, below
+atem vault list                                     # The vaults that apply where you run it
+atem vault list --all                               # Every vault this host is sent
 atem vault read <id>                                # Current contents
 atem vault read <id> --history                      # Every version (shown eN vM)
 atem vault read <id> --format plain                 # Bare text (pipe into a prompt)
@@ -160,15 +162,16 @@ share a versioned, append-only context store hosted on the Astation relay.
 ### Memory & Skills (shared across agents and machines)
 
 Requires pairing with Astation. Agents learn from each other: facts and skills
-saved on one machine (by Claude Code, Codex, or you) reach every other paired
-atem.
+saved on one machine (by Claude Code, Codex, or you) reach the other paired
+atems their scope names.
 
 ```bash
 atem sync                                        # Harvest Claude's memories → push → pull → apply
-atem memory add "Relay tests need Valkey on :56379"   # Save a fact (project scope inside a repo)
+atem memory add "Relay tests need Valkey on :56379"   # Save a fact for this project, else for this host
 atem memory add --scope global --confidence high "..."
-atem memory list                                 # Global, this machine, and this project
-atem memory list --all                           # Every project and machine
+atem memory list                                 # The facts that apply where you run it
+atem memory list --all                           # Every fact this host is sent
+atem memory list --scope host                    # The facts of one scope
 atem memory list --full                          # Everything: full id, status, timestamps, whole content
 atem memory list --history [<id>]                # Include outdated facts, as replacement chains
 atem memory search "valkey"                      # Local full-text search (offline; CJK works)
@@ -177,7 +180,7 @@ atem memory invalidate <id>                      # Mark outdated without a repla
 atem memory rm <id>                              # Remove everywhere
 atem memory rm <id> --purge [--yes]              # Remove a fact that contained a credential, stop re-harvesting it (asks first)
 
-atem skill add ./my-skill                        # Directory with SKILL.md (global by default)
+atem skill add ./my-skill                        # Directory with SKILL.md, for this project, else for this host
 atem skill list
 atem skill rm <name>                             # Remove everywhere
 atem skill history <name>                        # Every version, newest first
@@ -189,40 +192,46 @@ Listings show short ids like `8245ecf6…e6fe` (first 8 + last 4 characters).
 Any command that takes an `<id>` accepts that form (`…` or `..`), a full id,
 or a unique prefix.
 
-A project is identified by its git `origin` remote, so two repos with the same
-folder name never collide. atem shows the remote's own spelling
-(`github.com/Agora-Build/Atem`) but matches case-insensitively.
+Every fact, skill and vault has one scope, which says which agents get it:
 
-Memories are applied as a managed block in `~/.claude/CLAUDE.md`,
-`~/.codex/AGENTS.md` and `<repo>/CLAUDE.local.md`; skills go to
-`.claude/skills` and `.agents/skills`. Files tracked by git are never written.
-Anything that looks like a credential value is refused; save the
-credential's name, never its value. See the [memory design](https://github.com/Agora-Build/Atem/blob/main/designs/atem-memory.md).
+| Flag | Scope |
+|---|---|
+| none | The project it runs in, else this host. Never global |
+| `--scope repo` | The Git repository it runs in, wherever it is checked out |
+| `--scope project` | The project it runs in, on that project's hosts |
+| `--scope host` | This host |
+| `--scope global` | Every host |
+| `--repo <remote>` | The repository of that Git remote |
+| `--project <address>` | That project, which this host must be in |
 
-Works with end-to-end encryption on or off. When it is on, changes sync only
-while the device is unlocked (`atem cred unlock`); see below.
+Projects are made in Astation (Settings › Projects). A repository is identified
+by its git `origin` remote, so two repos with the same folder name never
+collide. atem shows the remote's own spelling (`github.com/Agora-Build/Atem`)
+but matches case-insensitively.
+
+Memories are applied as a managed block in `~/.claude/CLAUDE.md` and
+`~/.codex/AGENTS.md`, and in `<repo>/CLAUDE.local.md` for a checkout inside this
+host's `folders`; skills go to `.claude/skills` and `.agents/skills`. Files
+tracked by git are never written. Anything that looks like a credential value is
+refused; save the credential's name, never its value. Everything is encrypted on
+this machine before it is sent, so changes sync only while the device is
+unlocked (`atem cred unlock`); see below. See the
+[memory design](https://github.com/Agora-Build/Atem/blob/main/designs/atem-memory.md).
 
 ### End-to-end encryption
 
-Turned on or off in Astation (Settings > Security > End-to-End Encryption).
-When it is on, memory content, skill files and vault content are encrypted on
-this machine before they reach the relay, and project names become keyed hashes.
-Your Mac, verified Atem devices holding the account key, and holders of the
-recovery material can decrypt that content. The relay still sees routing identifiers and metadata,
-such as timestamps and ciphertext sizes; it is not authoritative for device
-trust or encryption state. Migration cannot prove that a server erased old
+Always on: memory content, skill files and vault content are encrypted on this
+machine before they reach the relay, and repo names become keyed hashes. Your
+Mac, verified Atem devices holding the account key, and holders of the recovery
+material can decrypt that content. The relay still sees routing identifiers and
+metadata, such as timestamps and ciphertext sizes; it is not authoritative for
+device trust or encryption state, and it can't prove that it erased old
 plaintext backups.
 
 The device must be verified (`atem pair`) and unlocked (`atem cred unlock`).
-While it is locked, `atem sync` keeps changes queued. Switching encryption on
-or off migrates existing data; each verified atem finishes its part at its next
-`atem cred unlock` (`atem sync` alone doesn't contact Astation). **Turning on**
-or **Turning off** is a pending migration, even when the field counts show
-no remaining plaintext or obsolete fields. Astation commits the final state
-after accepting a verified migration completion; the CLI can then disconnect.
-Turning encryption off migrates shared data to plaintext; local Astation
-Keychain credentials keep their protection. The local `knowledge.db` stays
-plain text (mode 0600). See the [user guide](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
+While it is locked, `atem sync` keeps changes queued. When the account's key
+changes, the runtime seals the existing rows again under the new one. The local
+`knowledge.db` stays plain text (mode 0600). See the [user guide](https://github.com/Agora-Build/Atem/blob/main/docs/credentials.md)
 and [protocol design](https://github.com/Agora-Build/Atem/blob/main/designs/e2e-encryption.md).
 
 ### Dev Servers

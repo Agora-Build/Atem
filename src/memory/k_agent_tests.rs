@@ -10,7 +10,7 @@ use atem_client::account_key::{
 };
 use atem_client::session::keys::ItemOutcome;
 
-use crate::memory::account_keys::{CryptOp, MISSING_KEY, NO_KEY_YET, WAITING_FOR_STATE};
+use crate::memory::account_keys::{MISSING_KEY, NO_KEY_YET, WAITING_FOR_STATE};
 use crate::memory::cred_agent::{
     CredAgentApi, KEYS_UNREADABLE, KeyPutDone, error_of, holds_k, test_agent,
 };
@@ -20,6 +20,7 @@ use crate::memory::fake_astation::{
     ACCOUNT, ASTATION_ID, CUSTODIAN, DEVICE_ID, UnlockedDevice, commit_list, make_current,
     make_listed, manager_log, sealed_device, signed_grant, signed_state, unlock_with,
 };
+use crate::memory::test_rows::{open_op, repo_op, seal_op, text_of};
 use crate::session_protocol::membership::r9log::auth;
 
 const A: &str = "0123abcd";
@@ -32,22 +33,19 @@ fn relock(device: &UnlockedDevice) {
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
 }
 
-fn seal(device: &UnlockedDevice, plain: &[u8]) -> String {
-    device
-        .agent
-        .crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", plain)])
-        .unwrap()
-        .remove(0)
-        .into_text()
-        .unwrap()
+fn seal(device: &UnlockedDevice, plain: &str) -> String {
+    text_of(
+        device
+            .agent
+            .crypt(ASTATION_ID, vec![seal_op("v", plain)])
+            .unwrap(),
+    )
 }
 
-fn open(device: &UnlockedDevice, value: &str) -> anyhow::Result<Vec<u8>> {
-    let out = device
-        .agent
-        .crypt(ASTATION_ID, vec![CryptOp::open("mem", "content", value)])?
-        .remove(0);
-    Ok(out.into_plain()?.to_vec())
+fn open(device: &UnlockedDevice, value: &str) -> anyhow::Result<String> {
+    Ok(text_of(
+        device.agent.crypt(ASTATION_ID, vec![open_op("v", value)])?,
+    ))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -129,9 +127,9 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
     assert_eq!(done.report.status.need, None);
     assert_eq!(done.report.device_id, DEVICE_ID);
     assert_eq!(done.report.device_pub, device.keys.device_pub());
-    let sealed = seal(&device, b"fact");
+    let sealed = seal(&device, "fact");
     assert!(sealed.starts_with(&format!("e1.{A}.")), "{sealed}");
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
     // On disk K is only inside the sealed payload.
     let raw = String::from_utf8(std::fs::read(&device.paths.device_keys_sealed).unwrap()).unwrap();
     assert!(!raw.contains(&STANDARD.encode([42u8; 32])));
@@ -144,14 +142,14 @@ fn a_granted_k_is_kept_sealed_and_never_handed_out() {
         error_of(
             device
                 .agent
-                .crypt(ASTATION_ID, vec![CryptOp::keyed_hash(b"x")])
+                .crypt(ASTATION_ID, vec![repo_op("github.com/a/b", None)])
         )
         .contains("atem cred unlock")
     );
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [A]);
     // Unlocked again, it comes from the file.
     unlock_with(device.agent.as_ref(), &device.server, &device.paths).unwrap();
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
 }
 
 /// Every outcome of the judgement, through the agent (e2e-encryption.md
@@ -177,8 +175,8 @@ fn every_outcome_through_the_agent() {
         put_grant(&device, &device.grant(A, [2; 32])),
         refused(KeyCode::KeyConflict)
     );
-    let sealed = seal(&device, b"fact");
-    assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+    let sealed = seal(&device, "fact");
+    assert_eq!(open(&device, &sealed).unwrap(), "fact");
     // A signer the list doesn't name (yet): pending.
     assert_eq!(
         put_state(&device, &forged_state(&device, "dev-later", KeyMode::On, A)),
@@ -299,12 +297,7 @@ fn pending_items_apply_when_the_list_moves() {
     assert_eq!(done.report.status.current_kid, None, "no key yet");
     assert_eq!(done.report.status.pending, 2);
     assert!(
-        error_of(
-            device
-                .agent
-                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
-        )
-        .contains(NO_KEY_YET)
+        error_of(device.agent.crypt(ASTATION_ID, vec![seal_op("m", "x")])).contains(NO_KEY_YET)
     );
     // The host's list catches up: both apply at the next request.
     commit_list(&paths, &ahead.log, DEVICE_ID);
@@ -326,7 +319,7 @@ fn crypt_needs_an_unlocked_agent_a_current_key_and_a_counting_state() {
     let dir = tempfile::tempdir().unwrap();
     let (paths, server, keys) = sealed_device(dir.path(), "0a1b2c3d");
     let agent = test_agent(&paths);
-    let hash = || vec![CryptOp::keyed_hash(b"x")];
+    let hash = || vec![repo_op("github.com/a/b", None)];
     assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains("atem cred unlock"));
     unlock_with(&agent, &server, &paths).unwrap();
     assert!(error_of(agent.crypt(ASTATION_ID, hash())).contains(NO_KEY_YET));
@@ -423,7 +416,7 @@ fn an_older_kid_is_wiped_when_the_k_backup_drops_it() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     // Migrating to B: A still listed, held and not retired.
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B, A]);
@@ -451,14 +444,14 @@ fn opens_under_an_older_kid_are_refused_after_on() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     assert_eq!(
         open(&device, &old).unwrap(),
-        b"old",
+        "old",
         "the migration still reads A"
     );
-    assert!(seal(&device, b"new").starts_with(&format!("e1.{B}.")));
+    assert!(seal(&device, "new").starts_with(&format!("e1.{B}.")));
     device.state(EncryptionMode::On, Some(B));
     assert!(format!("{:#}", open(&device, &old).err().unwrap()).contains("unavailable key id"));
 }
@@ -474,16 +467,10 @@ fn floor(device: &UnlockedDevice) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A keyed hash under `kid` (as a project scope asks it).
+/// A repo's hash under `kid`.
 fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
-    device
-        .agent
-        .crypt(
-            ASTATION_ID,
-            vec![CryptOp::keyed_hash_under(b"github.com/a/b", kid)],
-        )?
-        .remove(0)
-        .into_text()
+    let op = repo_op("github.com/a/b", Some(kid));
+    Ok(text_of(device.agent.crypt(ASTATION_ID, vec![op])?))
 }
 
 /// An `on` that retires A, applied while the agent is unlocked: A's `K` is
@@ -491,14 +478,14 @@ fn hash_under(device: &UnlockedDevice, kid: &str) -> anyhow::Result<String> {
 /// book. A key book rolled back to before the `on` (cred/state.json restored
 /// from an older copy: B only `enabling`, nothing retired) never opens A
 /// again: there is no `K` to open with, and the floor still retires it; a
-/// project scope's hash under A is refused (`no retained key`: its cached
+/// repo's hash under A is refused (`no retained key`: its cached
 /// hashes go).
 #[test]
 fn a_book_rolled_back_to_before_an_on_never_reopens_the_retired_kid() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     let before_on = std::fs::read(&device.paths.trust).unwrap();
     hash_under(&device, A).unwrap();
@@ -535,7 +522,7 @@ fn a_book_rolled_back_while_locked_never_reopens_the_retired_kid() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     let before_on = std::fs::read(&device.paths.trust).unwrap();
     device.agent.lock_keys().unwrap();
@@ -570,9 +557,9 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
-    let new = seal(&device, b"new");
+    let new = seal(&device, "new");
     let mut store: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&device.paths.trust).unwrap()).unwrap();
     store.as_object_mut().unwrap().remove("keys");
@@ -582,7 +569,7 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     assert_eq!(report.status.retired, [A]);
     assert_eq!(report.status.need, Some(KeyNeed::State));
     assert!(open(&device, &old).is_err());
-    assert_eq!(open(&device, &new).unwrap(), b"new");
+    assert_eq!(open(&device, &new).unwrap(), "new");
     assert_eq!(
         device.sealed_accounts().kids(ACCOUNT),
         [B, A],
@@ -596,7 +583,7 @@ fn a_fresh_book_opens_only_the_current_kid_until_a_state_counts() {
     device.state(EncryptionMode::Enabling, Some(B));
     assert_eq!(
         open(&device, &old).unwrap(),
-        b"old",
+        "old",
         "the migration reads A again"
     );
 }
@@ -609,7 +596,7 @@ fn a_damaged_floor_is_rebuilt_failing_closed() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     std::fs::write(&device.paths.retired_kids, b"{ damaged").unwrap();
     assert!(open(&device, &old).is_err());
@@ -626,7 +613,7 @@ fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
     let dir = tempfile::tempdir().unwrap();
     let mut device = UnlockedDevice::new(dir.path());
     device.set_key(EncryptionMode::Enabling, A, [1; 32]);
-    let old = seal(&device, b"old");
+    let old = seal(&device, "old");
     device.set_key(EncryptionMode::Enabling, B, [2; 32]);
     std::fs::create_dir(&device.paths.retired_kids).unwrap();
     assert!(
@@ -641,7 +628,7 @@ fn an_unread_floor_fails_closed_without_rebuilding_or_wiping() {
     );
     assert!(device.paths.retired_kids.is_dir(), "never rebuilt");
     std::fs::remove_dir(&device.paths.retired_kids).unwrap();
-    assert_eq!(open(&device, &old).unwrap(), b"old");
+    assert_eq!(open(&device, &old).unwrap(), "old");
 }
 
 /// A damaged key book stops `K` (every key request and `Crypt`), nothing
@@ -661,12 +648,7 @@ fn a_damaged_key_book_stops_k_only() {
         Some(KEYS_UNREADABLE)
     );
     assert!(
-        error_of(
-            device
-                .agent
-                .crypt(ASTATION_ID, vec![CryptOp::seal("m", "c", b"x")])
-        )
-        .contains("key book")
+        error_of(device.agent.crypt(ASTATION_ID, vec![seal_op("m", "x")])).contains("key book")
     );
     assert_eq!(
         device.agent.public_keys().unwrap(),
@@ -708,8 +690,8 @@ fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
     {
         let _failing = fail_writes_to(&device.paths.device_keys_sealed);
         for _ in 0..3 {
-            let sealed = seal(&device, b"fact");
-            assert_eq!(open(&device, &sealed).unwrap(), b"fact");
+            let sealed = seal(&device, "fact");
+            assert_eq!(open(&device, &sealed).unwrap(), "fact");
         }
         assert_eq!(logged(&device), 1);
     }
@@ -718,7 +700,7 @@ fn a_failed_reconcile_is_logged_once_until_it_succeeds() {
         [B, A],
         "not written yet"
     );
-    seal(&device, b"fact");
+    seal(&device, "fact");
     assert_eq!(device.sealed_accounts().kids(ACCOUNT), [B]);
     assert_eq!(logged(&device), 1);
 }
@@ -742,7 +724,7 @@ fn list_loads(device: &UnlockedDevice) -> usize {
 fn try_seal(device: &UnlockedDevice) -> anyhow::Result<()> {
     device
         .agent
-        .crypt(ASTATION_ID, vec![CryptOp::seal("mem", "content", b"fact")])
+        .crypt(ASTATION_ID, vec![seal_op("mem", "fact")])
         .map(drop)
 }
 

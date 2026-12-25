@@ -4,6 +4,9 @@
 //! and the cred agent are temp ones (`OpEnv`).
 use crate::app::App;
 use crate::memory::cred_agent::{CredAgentApi, test_agent};
+use crate::memory::crypto::WireRow;
+use crate::memory::model::Scope;
+use crate::memory::row_ops::VaultField;
 use crate::memory::statements::{DeviceVerified, FakeAstation, SignedWire};
 use crate::memory::verification::transcript_for;
 use crate::paths::CredPaths;
@@ -2893,8 +2896,7 @@ const SECOND_KID: &str = "89abcdef";
 /// A device of an account whose relay data is sealed under the first key
 /// (`on` FIRST_KID), now rotating to SECOND_KID (`enabling`, its K held,
 /// unlocked, its storage key held by a custodian), paired with `ASTATION`,
-/// its relay data in a stub relay (`plain`: the seeded rows left in plain
-/// text instead, as an account from before encryption has them).
+/// its relay data in a stub relay (`plain`: rows in plain text instead).
 async fn migrating_device(
     profile: &Path,
     plain: bool,
@@ -2908,7 +2910,7 @@ async fn migrating_device(
     let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
     device.set_key(EncryptionMode::On, FIRST_KID, [7; 32]);
     let state = if plain {
-        RelayState::seeded()
+        RelayState::in_plain_text()
     } else {
         let (paths, agent) = (device.paths.clone(), device.agent.clone());
         let carried = crate::test_profile::carry();
@@ -2932,6 +2934,15 @@ async fn migrating_device(
     .unwrap();
     device.set_key(EncryptionMode::Enabling, SECOND_KID, [8; 32]);
     (device, relay)
+}
+
+/// The summary and the one entry of a directory of repo names kept in vault
+/// `id`: the repo the seeded rows are of.
+fn directory(id: &str) -> [(&str, VaultField, &str); 2] {
+    [
+        (id, VaultField::Summary, crate::memory::repo_directory::NAME),
+        (id, VaultField::RepoName, "github.com/agora/atem"),
+    ]
 }
 
 /// The runtime's migrator for `device` in `profile`, run off the test's
@@ -3000,14 +3011,14 @@ fn the_runtimes_migrator_moves_the_relay_data_and_the_agent_keeps_the_report() {
     });
 }
 
-/// The runtime's migrator on a host that never used the account's project
-/// (its project_names.json forgotten, as on a freshly paired host): the
+/// The runtime's migrator on a host that never used the account's repo
+/// (its repo_names.json forgotten, as on a freshly paired host): the
 /// pass doesn't fail; it migrates the vault and leaves the fact and both
-/// skill versions under that project as they are, and the agent keeps a
+/// skill versions under that repo as they are, and the agent keeps a
 /// report that says so (`remaining`, which `key_info` serves). Once the
 /// host learns the name, the next pass migrates them and reports 0.
 #[test]
-fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
+fn the_runtimes_migrator_leaves_rows_of_unknown_repos_and_reports_them() {
     local(async {
         let dir = short_dir();
         let profile = dir.path().join("profile");
@@ -3021,8 +3032,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(
-            &device.paths.project_names,
+        crate::memory::repo_names::forget_account_at(
+            &device.paths.repo_names,
             &context.data_account,
         )
         .unwrap();
@@ -3067,18 +3078,16 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
             Migrated::Unchanged
         );
         assert_eq!(relay.lock().unwrap().next_seq, seq);
-        // project_names.json changed (a name of another project): a pass,
+        // repo_names.json changed (a name of another repo): a pass,
         // which still can't name these rows.
-        let wire = |context: crate::memory::crypto::EncryptionContext, project: &'static str| {
-            let carried = crate::test_profile::carry();
-            tokio::task::spawn_blocking(move || {
-                let _scope = carried.enter();
-                context.wire_project(project).unwrap();
-            })
-        };
-        wire(context.clone(), "github.com/agora/unrelated")
-            .await
-            .unwrap();
+        let (hasher, carried) = (context.clone(), crate::test_profile::carry());
+        tokio::task::spawn_blocking(move || {
+            let _scope = carried.enter();
+            let unrelated = Scope::Repo("github.com/agora/unrelated".into());
+            hasher.row_scopes(vec![unrelated]).unwrap();
+        })
+        .await
+        .unwrap();
         let Migrated::Reported { report, inputs } =
             run_migrator_with(&profile, &device, Some(inputs))
                 .await
@@ -3097,18 +3106,7 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
         let (sealer, seal) = (context.clone(), crate::test_profile::carry());
         let sealed = tokio::task::spawn_blocking(move || {
             let _scope = seal.enter();
-            [
-                sealer
-                    .seal(
-                        "v-9",
-                        "summary",
-                        crate::memory::project_directory::NAME.as_bytes(),
-                    )
-                    .unwrap(),
-                sealer
-                    .seal("v-9", "content", b"github.com/agora/atem")
-                    .unwrap(),
-            ]
+            sealer.seal_vault(&directory("v-9")).unwrap()
         })
         .await
         .unwrap();
@@ -3135,8 +3133,8 @@ fn the_runtimes_migrator_leaves_rows_of_unknown_projects_and_reports_them() {
     });
 }
 
-/// The runtime's pass publishes this host's names to the project-name
-/// directory (review of #312, I2): a host whose owner and agents run no
+/// The runtime's pass publishes this host's names to the directory of repo
+/// names (review of #312, I2): a host whose owner and agents run no
 /// memory command still adds what it knows, sealed under the current kid.
 #[test]
 fn the_runtimes_pass_publishes_this_hosts_names() {
@@ -3170,9 +3168,9 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
             )
             .unwrap();
             context
-                .open_many(&[
-                    (id.as_str(), "summary", summary.as_str()),
-                    (id.as_str(), "content", entry.as_str()),
+                .open_vault(&[
+                    (id.as_str(), VaultField::Summary, summary.as_str()),
+                    (id.as_str(), VaultField::RepoName, entry.as_str()),
                 ])
                 .unwrap()
         })
@@ -3180,7 +3178,7 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
         .unwrap();
         assert_eq!(
             opened,
-            [b"atem.projects".to_vec(), b"github.com/agora/atem".to_vec()]
+            ["atem.repos", "github.com/agora/atem"].map(|text| Some(text.to_string()))
         );
         // Another pass adds nothing: it holds the name.
         run_migrator(&profile, &device)
@@ -3202,14 +3200,13 @@ fn the_runtimes_pass_publishes_this_hosts_names() {
     });
 }
 
-/// The runtime's migrator reads the project-name directory first: a host
-/// that never used the account's project (its project_names.json
-/// forgotten) names it from the directory another host wrote, and migrates
+/// The runtime's migrator reads the directory of repo names first: a host
+/// that never used the account's repo (its repo_names.json forgotten) names
+/// it from the directory another host wrote, and migrates
 /// every row (nothing left).
 #[test]
-fn the_runtimes_migrator_names_projects_from_the_directory() {
+fn the_runtimes_migrator_names_repos_from_the_directory() {
     local(async {
-        use crate::memory::project_directory::NAME;
         let dir = short_dir();
         let profile = dir.path().join("profile");
         let (device, relay) = migrating_device(&profile, false).await;
@@ -3221,18 +3218,12 @@ fn the_runtimes_migrator_names_projects_from_the_directory() {
                 ASTATION, &paths, agent,
             )
             .unwrap();
-            let sealed = [
-                context.seal("v-1", "summary", NAME.as_bytes()).unwrap(),
-                context
-                    .seal("v-1", "content", b"github.com/agora/atem")
-                    .unwrap(),
-            ];
+            let sealed = context.seal_vault(&directory("v-1")).unwrap();
             (context.data_account.clone(), sealed)
         })
         .await
         .unwrap();
-        crate::memory::project_names::forget_account_at(&device.paths.project_names, &account)
-            .unwrap();
+        crate::memory::repo_names::forget_account_at(&device.paths.repo_names, &account).unwrap();
         // Another host's directory, as the relay keeps it.
         relay.lock().unwrap().vaults.insert(
             "v-1".into(),
@@ -3252,12 +3243,7 @@ fn the_runtimes_migrator_names_projects_from_the_directory() {
                 .content
                 .starts_with(&format!("e1.{SECOND_KID}."))
         );
-        assert!(
-            relay
-                .skills
-                .iter()
-                .all(|skill| skill.project.starts_with(&format!("h1.{SECOND_KID}.")))
-        );
+        assert!(relay.skills.iter().all(|skill| skill.is_under(SECOND_KID)));
     });
 }
 
@@ -3273,16 +3259,8 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
         let snapshot = |relay: &crate::memory::e2e_tests::RelayState| {
             (
                 relay.next_seq,
-                relay
-                    .memories
-                    .iter()
-                    .map(|m| m.content.clone())
-                    .collect::<Vec<_>>(),
-                relay
-                    .skills
-                    .iter()
-                    .map(|s| (s.project.clone(), s.files.clone()))
-                    .collect::<Vec<_>>(),
+                relay.memories.clone(),
+                relay.skills.clone(),
                 relay.vault_summary.clone(),
                 relay.vault_entries.clone(),
             )
@@ -3326,8 +3304,7 @@ fn a_migration_tried_again_rewrites_nothing_on_the_relay() {
 }
 
 /// A device migrating to the account's first key (`enabling FIRST_KID`, no
-/// key before it), its relay holding the account's rows from before
-/// encryption, in plain text.
+/// key before it), its relay holding rows in plain text.
 async fn first_key_device(
     profile: &Path,
 ) -> (
@@ -3339,7 +3316,7 @@ async fn first_key_device(
     paired(profile);
     let mut device = crate::memory::fake_astation::UnlockedDevice::new(profile);
     device.set_key(EncryptionMode::Enabling, FIRST_KID, [7; 32]);
-    let relay = Arc::new(std::sync::Mutex::new(RelayState::seeded()));
+    let relay = Arc::new(std::sync::Mutex::new(RelayState::in_plain_text()));
     let base = stub_relay(relay.clone()).await;
     std::fs::write(
         profile.join("config.toml"),
@@ -3352,8 +3329,8 @@ async fn first_key_device(
 /// Encryption is the only mode (#130), and a row under a kid no `k_backup`
 /// lists is no better (owner decision 2026-12-21): a host never reads,
 /// applies or seals either, under the account's first key and during a
-/// rotation. The relay keeps an account's rows from before encryption
-/// (plain), and a fact is planted under an unlisted kid: the migration
+/// rotation. The relay holds plain rows, and a fact is planted under an
+/// unlisted kid: the migration
 /// skips them (never sealed, left as they are on the relay) and still
 /// reports; a pull skips them (never applied) and its cursor passes them.
 #[test]
@@ -3371,15 +3348,18 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 let mut relay = relay.lock().unwrap();
                 let seq = relay.next_seq;
                 relay.next_seq += 1;
-                relay.memories.push(crate::memory::model::Memory {
+                let planted: crate::memory::model::Memory = crate::memory::model::Memory {
                     id: "mem-planted".into(),
-                    content: "e1.deadbeef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-                        .into(),
-                    content_hash: format!("h1.deadbeef.{}", "00".repeat(32)),
                     confidence: "high".into(),
                     seq,
                     ..Default::default()
-                });
+                };
+                let sealed = "e1.deadbeef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+                relay.memories.push(planted.with(
+                    atem_client::rows::scope::RowScope::global(),
+                    sealed.into(),
+                    format!("h1.deadbeef.{}", "00".repeat(32)),
+                ));
             }
             let report = run_migrator(&profile, &device).await.unwrap();
             assert!(report.is_some(), "{case}: plain rows don't hold the report");
@@ -3392,13 +3372,6 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 assert!(
                     relay.memories[1].content.starts_with("e1.deadbeef."),
                     "{case}: an unlisted kid's row is left as it is"
-                );
-                assert!(
-                    relay
-                        .skills
-                        .iter()
-                        .all(|skill| !skill.project.starts_with("h1.")),
-                    "{case}"
                 );
                 assert_eq!(
                     relay.vault_summary, "",
@@ -3436,6 +3409,8 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 repo: None,
                 atem_id: "atem-1".into(),
                 allow_tracked: false,
+                projects: Default::default(),
+                applied: vec![Scope::Global],
             };
             std::fs::create_dir_all(ctx.home.join(".claude")).unwrap();
             let outcome = crate::memory::sync::run_sync(
@@ -3443,7 +3418,7 @@ fn a_plain_row_is_never_sealed_or_applied() {
                 Some(&knowledge),
                 &ctx,
                 &crate::memory::sync::SyncOptions {
-                    harvest: false,
+                    harvest: None,
                     directory: false,
                 },
             )
@@ -3542,8 +3517,10 @@ fn a_replayed_row_under_an_on_retired_kid_is_skipped_and_the_pass_reports() {
                 ..Default::default()
             };
             (
-                old.encrypt_memories(vec![memory]).unwrap().remove(0),
-                old.seal("v-test", "content", b"an old entry").unwrap(),
+                old.seal_memories(vec![memory]).unwrap().remove(0),
+                old.seal_vault(&[("v-test", VaultField::Entry, "an old entry")])
+                    .unwrap()
+                    .remove(0),
             )
         })
         .await
@@ -3558,7 +3535,7 @@ fn a_replayed_row_under_an_on_retired_kid_is_skipped_and_the_pass_reports() {
         state.next_seq += 1;
         state
             .memories
-            .push(crate::memory::model::Memory { seq, ..memory });
+            .push(crate::memory::model::WireMemory { seq, ..memory });
         let entry_no = state.vault_entries.len() + 1;
         state.vault_entries.push(json!({"seq": seq + 1, "entry_no": entry_no, "version": 1,
             "kind": "content", "writer_id": "seed", "content": entry, "created_at": "2026-11-08T00:00:00Z"}));
@@ -3624,39 +3601,37 @@ fn a_lagging_list_never_blanks_a_newer_kids_vault() {
         );
         let carried = crate::test_profile::carry();
         let (paths, agent) = (newer.paths.clone(), newer.agent.clone());
-        let (summary, entry) = tokio::task::spawn_blocking(move || {
+        let sealed = tokio::task::spawn_blocking(move || {
             let _scope = carried.enter();
             let context = crate::memory::crypto::EncryptionContext::for_astation_live(
                 ASTATION, &paths, agent,
             )
             .unwrap();
-            (
-                context
-                    .seal("v-test", "summary", b"a newer key's vault")
-                    .unwrap(),
-                context
-                    .seal("v-test", "content", b"a newer key's entry")
-                    .unwrap(),
-            )
+            context
+                .seal_vault(&[
+                    ("v-test", VaultField::Summary, "a newer key's vault"),
+                    ("v-test", VaultField::Entry, "a newer key's entry"),
+                ])
+                .unwrap()
         })
         .await
         .unwrap();
         {
             let mut relay = relay.lock().unwrap();
-            relay.vault_summary = summary.clone();
+            relay.vault_summary = sealed[0].clone();
             for entry_row in &mut relay.vault_entries {
-                entry_row["content"] = json!(entry);
+                entry_row["content"] = json!(sealed[1]);
             }
         }
         let report = run_migrator(&profile, &device).await.unwrap();
         assert!(report.is_some());
         let relay = relay.lock().unwrap();
-        assert_eq!(relay.vault_summary, summary, "never blanked");
+        assert_eq!(relay.vault_summary, sealed[0], "never blanked");
         assert!(
             relay
                 .vault_entries
                 .iter()
-                .all(|row| row["content"] == json!(entry))
+                .all(|row| row["content"] == sealed[1])
         );
         assert!(
             relay

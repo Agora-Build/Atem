@@ -16,7 +16,7 @@ tell multiple atems apart in a room, that the signed device list can name
 
 | Id | Form | Purpose | Persisted |
 |----|------|---------|-----------|
-| `instance_id` | UUID v4 (e.g. `550e8400-e29b-41d4-a716-446655440000`) | canonical unique identity; the value `atem_id` is derived from; the vault client id | `config.toml` |
+| `instance_id` | UUID v4 (e.g. `550e8400-e29b-41d4-a716-446655440000`) | canonical unique identity; the value `atem_id` is derived from | `config.toml` |
 | `atem_id` | `<host>[-<filler>]-<suffix:8>`, ASCII only (e.g. `mbp-e29b41d4a-550e8400`) | the relay room id, and the host's `atem_device_id` (`host_id`) in the signed device list | `config.toml` |
 | `display_name` | 1–64 characters, any script (e.g. `私のパソコン 🚀`) | what people call the host, for Astation's apps to show beside the `atem_id` (Atem's proposal) | `config.toml` (optional) |
 
@@ -106,24 +106,23 @@ loses, for the release notes:
   them a while: they hold older memory keys older data may need), and the
   current memory key is granted again (moving `~/.config/atem/cred` aside
   by hand, the reset this design first named, would also lose the
-  credentials floor, the custody floor and the project names). The
+  credentials floor, the custody floor and the repo names). The
   runtime.log line names no reset. The old certificate's pins and the keys
   sealed under the old id are lost.
 - **Its ownership of its Memory facts**, which Atem records by `atem_id`
-  (`source_machine`, the harvest's origins, machine scope):
+  (`source_machine`, the harvest's origins, `host` scope):
   - facts harvested from Claude's memory files under the old id are no
     longer this host's: editing such a file adds a new fact and leaves the
     old one valid (both injected into every agent on every machine), and
     deleting it no longer invalidates its fact;
-  - machine-scoped facts and skills recorded under the old id drop out of
+  - facts and skills of the `host` scope under the old id drop out of
     `atem memory list` and are no longer applied here;
-  - Claude's own project facts from this host are echoed into
+  - Claude's own notes about a repo from this host are echoed into
     `CLAUDE.local.md`, since they no longer read as this machine's.
 
   Re-harvesting starts fresh under the new id. To clean up, review the
   facts with `atem memory list --history` and retire the stale ones with
-  `atem memory invalidate <id>`. (The vault is unaffected: its client id
-  is the `instance_id`.)
+  `atem memory invalidate <id>`.
 
 ### `display_name`: any script
 

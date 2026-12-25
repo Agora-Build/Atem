@@ -16,12 +16,21 @@ pub struct SkillMarker {
     pub version: i64,
     /// skill_hash of the files atem last wrote (or accepted) here.
     pub hash: String,
-    /// Which skill this dir holds. Markers written before these fields
-    /// existed parse as global / no project.
-    #[serde(default)]
+    /// The scope of the skill this dir holds.
+    #[serde(flatten)]
     pub scope: Scope,
-    #[serde(default)]
-    pub project: String,
+}
+
+impl SkillMarker {
+    /// The marker of `skill` as Atem writes it.
+    pub fn of(skill: &Skill) -> SkillMarker {
+        SkillMarker {
+            name: skill.name.clone(),
+            version: skill.version,
+            hash: skill_hash(&skill.files),
+            scope: skill.scope.clone(),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,10 +156,7 @@ pub fn write_skill_dir(dir: &Path, skill: &Skill) -> Result<()> {
                 std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
             }
         }
-        write_marker(&tmp, &SkillMarker {
-            name: skill.name.clone(), version: skill.version, hash: skill_hash(&skill.files),
-            scope: skill.scope, project: skill.project.clone(),
-        })?;
+        write_marker(&tmp, &SkillMarker::of(skill))?;
         Ok(())
     };
 
@@ -215,7 +221,7 @@ mod tests {
 
     fn skill_from(files: BTreeMap<String, Vec<u8>>, version: i64) -> Skill {
         Skill {
-            scope: Scope::Global, project: String::new(), name: "demo".into(), version,
+            scope: Scope::Global, name: "demo".into(), version,
             content_hash: skill_hash(&files), files,
             source_agent: "cli".into(), source_machine: "m".into(),
             created_at: 1, deleted: false, seq: 0,
@@ -307,32 +313,24 @@ mod tests {
         write_skill_dir(&dir, &skill_from(files, 1)).unwrap();
         std::fs::write(dir.join("SKILL.md"), "edited").unwrap();
         let now = read_skill_dir(&dir).unwrap();
-        write_marker(&dir, &SkillMarker { name: "demo".into(), version: 2, hash: skill_hash(&now), scope: Scope::Global, project: String::new() }).unwrap();
+        write_marker(&dir, &SkillMarker { name: "demo".into(), version: 2, hash: skill_hash(&now), scope: Scope::Global }).unwrap();
         let DirState::Managed(m) = dir_state(&dir) else { panic!("not managed") };
         assert!(!is_drifted(&dir, &m));
     }
 
     #[test]
-    fn old_marker_without_scope_still_parses() {
-        let m: SkillMarker = serde_json::from_str(r#"{"name":"demo","version":3,"hash":"abc"}"#).unwrap();
-        assert_eq!((m.scope, m.project.as_str(), m.version), (Scope::Global, "", 3));
-        let td = tempfile::tempdir().unwrap();
-        std::fs::write(td.path().join(MARKER_FILE), r#"{"name":"demo","version":3,"hash":"abc"}"#).unwrap();
-        assert!(matches!(dir_state(td.path()), DirState::Managed(_)));
-    }
-
-    #[test]
-    fn marker_records_scope_and_project() {
+    fn the_marker_records_the_skill() {
         let mut files = BTreeMap::new();
         files.insert("SKILL.md".to_string(), b"# s".to_vec());
         let mut skill = skill_from(files, 1);
-        skill.scope = Scope::Project;
-        skill.project = "github.com/acme/dialf".into();
+        skill.scope = Scope::Repo("github.com/acme/dialf".into());
         let out = tempfile::tempdir().unwrap();
-        let dir = out.path().join("demo");
+        let dir = out.path().join("demo-repo");
         write_skill_dir(&dir, &skill).unwrap();
-        let DirState::Managed(m) = dir_state(&dir) else { panic!("not managed") };
-        assert_eq!((m.scope, m.project.as_str()), (Scope::Project, "github.com/acme/dialf"));
+        assert_eq!(dir_state(&dir), DirState::Managed(SkillMarker::of(&skill)));
+        let text = std::fs::read_to_string(dir.join(MARKER_FILE)).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!((&json["scope"], &json["scope_id"], &json["name"]), (&"repo".into(), &"github.com/acme/dialf".into(), &"demo".into()));
     }
 
     #[test]

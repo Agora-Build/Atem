@@ -764,6 +764,16 @@ impl Roots {
         None
     }
 
+    /// Whether `dir` is one of the folders or below one, whatever symlinks
+    /// either is reached through.
+    pub fn hold(&self, dir: &Path) -> bool {
+        let canonical = |dir: &Path| std::fs::canonicalize(dir).ok();
+        canonical(dir).is_some_and(|dir| {
+            let mut roots = self.roots.iter().filter_map(|root| canonical(&root.dir));
+            roots.any(|root| dir.starts_with(root))
+        })
+    }
+
     /// The root configured exactly as `root`.
     fn root(&self, root: &str) -> Result<&Root, PathRefusal> {
         self.roots
@@ -989,7 +999,7 @@ impl KeyRead {
     }
 }
 
-/// `at`'s project key, today's rule (`memory::project`) bounded by `at`'s
+/// `at`'s project key, today's rule (`memory::repo`) bounded by `at`'s
 /// root (ruling R10, [`KeyRead`]): its repository's `origin`, else
 /// `local:<the repository root's folder name>`, when a `.git` is on the
 /// way from it up to its root; `local:<its own folder name>` when none is;

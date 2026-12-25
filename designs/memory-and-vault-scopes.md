@@ -98,7 +98,7 @@ Writes follow the same table:
 
 - An agent gets every scope that applies, each fact labelled with its scope. A closer scope hides nothing.
 - When a repo is in two of the host's projects, both projects' rows apply there, each labelled with its project.
-- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`.
+- When two skills that apply share a name, the closest scope's keeps it (repo, project, host, global). The others are installed as `<name>-<scope>`. When two projects' skills share a name, each is installed as `<name>-<project address>`. The user's own skills directory serves every checkout, so there a skill gives way to one of the same name of any repo the host can name and of any project it is in.
 - A host never stores or applies a `project` row of a project it isn't in at its committed device list, or a `host` row of another host.
 - A `repo` row whose hash the host can't name is kept and not applied.
 - Vaults are never put into an agent's files. `atem vault list` shows those whose scope applies where it runs, each with its scope. `--all` shows every vault the host is sent. `atem vault read` and `write` take the id of any vault the host is sent.
@@ -120,7 +120,7 @@ An agent or a person in a terminal can add facts, skills and vaults. They are sa
 - `--scope project` on a host in no project is refused: `This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.`
 - `--scope project` where no single project matches is refused with the addresses of the host's projects, to pick one with `--project`.
 - `--scope repo` in a folder with no Git remote is refused. Such a folder has no repo key.
-- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope.
+- What Claude saves by itself: its `project` and `reference` notes get the `repo` scope. Its `user` and `feedback` notes get the default scope of the folder they were written in.
 
 **Who saved it.** A fact and a skill version carry `source_machine`, the `atem_id` of the host that saved it, and `source_agent`. A vault carries `created_by`, and each entry `writer_id`. An app writes its device id, with `source_agent: "astation"`.
 

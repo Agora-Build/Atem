@@ -41,8 +41,8 @@ pub(crate) fn migration_lock(cred: &crate::paths::CredPaths) -> Arc<tokio::sync:
 }
 
 /// What a pass that left rows named them with: a digest of the names
-/// `project_names.json` records for the account after the pass, and of the
-/// project-name directory's names as the pass read them (`None`: it didn't
+/// `repo_names.json` records for the account after the pass, and of the
+/// names of the directory of repo names as the pass read them (`None`: it didn't
 /// read). A later pass can name more only once one of them changed (or the
 /// device list did: the runtime's part).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub fn names_digest<'a>(names: impl IntoIterator<Item = &'a str>) -> Hash32 {
 
 /// This host's migration under the counting `enabling` state of
 /// `astation_id`'s account (`crypto::migrate_account_in`: every row moved
-/// under its kid, then read back, but for the rows under a project this
+/// under its kid, then read back, but for the rows under a repo this
 /// host can't name, left and counted), one at a time per profile, then the
 /// agent's report of it (`remaining` the rows left), kept in its key book.
 /// With `unchanged` (the last pass left rows and nothing else moved), the

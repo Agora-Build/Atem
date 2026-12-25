@@ -11,7 +11,7 @@ use atem_client::credentials::{Change, Scope};
 
 use super::cmd::{self, Here, Local};
 use super::names::{self, HostDefault, Level, Target};
-use super::place::{self, Caller, Place, Told};
+use super::place::{self, Told};
 use super::read::{Failure, Found, KeyFamily, Listing, Take};
 use super::scenario::{
     self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
@@ -19,6 +19,7 @@ use super::scenario::{
 use super::station::FileStation;
 use super::tests::{Host, private, value};
 use crate::memory::cred_keys::OpenedContent;
+use crate::runtime::session_project::{Caller, Place};
 use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
 use crate::token::TokenSpec;
 

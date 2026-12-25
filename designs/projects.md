@@ -136,7 +136,8 @@ A project's repos are a document that only the account's devices can read.
 | `GET /api/project-repos/<repos_hash>` | none | `200` with the `e1.` text, or `404` |
 
 - Any host or app of the account may `GET`. A host authenticates as its
-  vault calls do ([vault.md](vault.md), "Auth model"), an app as its other
+  vault calls do ([memory-and-vault-scopes.md](memory-and-vault-scopes.md),
+  "Who calls"), an app as its other
   Station calls do. Only a manager's app may `PUT`, and it does so before it
   appends the `project_set` that names the digest.
 - A host accepts a document it opened only when, in this order: the SHA-256

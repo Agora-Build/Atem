@@ -91,7 +91,7 @@ fn publication_refused(error: &anyhow::Error) -> bool {
                 | "context profile changed"
                 | collab_context::VAULT_NEEDS_E2E
                 | collab_context::VAULT_CREDENTIAL
-                | crate::memory::project_directory::NOT_CONTEXT
+                | crate::memory::repo_directory::NOT_CONTEXT
         )
         || detail.starts_with("ambiguous vault reference")
         || detail.starts_with("limit:")
@@ -1350,12 +1350,12 @@ const NO_LIST: &str = "the device list isn't loaded yet; see `atem status`";
 
 #[cfg(test)]
 mod publication_tests {
-    /// A `--vault` naming Atem's project-name directory is refused for
+    /// A `--vault` naming Atem's directory of repo names is refused for
     /// good, never retried (review of #312, M3).
     #[test]
     fn the_directory_as_context_is_refused_not_retried() {
         let refused = |detail: &str| super::publication_refused(&anyhow::anyhow!("{detail}"));
-        assert!(refused(crate::memory::project_directory::NOT_CONTEXT));
+        assert!(refused(crate::memory::repo_directory::NOT_CONTEXT));
         assert!(!refused("relay unreachable"));
     }
 }
