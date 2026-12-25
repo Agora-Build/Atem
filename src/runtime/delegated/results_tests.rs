@@ -147,7 +147,7 @@ fn an_owed_receipt_survives_a_store_fault() {
         }
         rig.bridge.clock.skip(120_000);
         rig.bridge.mail_receipts();
-        assert_eq!(told(&rig), [other.clone()], "the later one went");
+        assert_eq!(told(&rig), std::slice::from_ref(&other), "the later one");
         assert_eq!(rows(&rig, "receipts_owed"), 1, "still owed");
         ad_sql(&rig, "DROP TRIGGER t_fail;");
         rig.bridge.mail_receipts();

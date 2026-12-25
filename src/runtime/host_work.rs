@@ -2845,27 +2845,28 @@ mod tests {
             (row(&r).state.to_string(), row(&r).state.n),
             ("delivered".into(), 1)
         );
-        let steps: [(&dyn Fn(&mut WorkRecord), &str, u64); 8] = [
+        type Change = fn(&mut WorkRecord);
+        let steps: [(Change, &str, u64); 8] = [
             (
-                &|r| r.state.set(Reason::AgentWorking),
+                |r| r.state.set(Reason::AgentWorking),
                 "delivered (agent working)",
                 2,
             ),
             (
-                &|r| r.state.set(Reason::AgentWorking),
+                |r| r.state.set(Reason::AgentWorking),
                 "delivered (agent working)",
                 2,
             ),
-            (&|r| r.state.enter(Status::Consumed), "consumed", 3),
-            (&|r| r.turn_id = Some("turn-1".into()), "consumed", 3),
-            (&|r| r.state.enter(Status::Working), "working", 4),
+            (|r| r.state.enter(Status::Consumed), "consumed", 3),
+            (|r| r.turn_id = Some("turn-1".into()), "consumed", 3),
+            (|r| r.state.enter(Status::Working), "working", 4),
             (
-                &|r| r.state.set(Reason::WaitingForApproval),
+                |r| r.state.set(Reason::WaitingForApproval),
                 "paused (waiting for approval)",
                 5,
             ),
-            (&|r| r.state.enter(Status::Working), "working", 6),
-            (&|r| r.state.set(Reason::ByOwner), "cancelled (by owner)", 7),
+            (|r| r.state.enter(Status::Working), "working", 6),
+            (|r| r.state.set(Reason::ByOwner), "cancelled (by owner)", 7),
         ];
         for (change, said, n) in steps {
             change(&mut r);
