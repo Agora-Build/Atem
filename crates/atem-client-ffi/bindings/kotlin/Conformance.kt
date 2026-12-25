@@ -9,8 +9,9 @@
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the Kotlin binding
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the Kotlin binding
 // (UniFFI + JNA), the same checks as the WASM
 // (bindings/js/conformance.mjs) and Swift runs. Usage:
 //   java -Djna.library.path=<dir of libatem_client_ffi.so> -cp … \
@@ -5612,6 +5613,113 @@ fun main(args: Array<String>) {
             else eq(reposRefusal { accept() }, c["code"].s() to c["reason"].s(), c["name"].s())
         }
         throwsCode("malformed") { projectReposAccept(utf8("{}"), "AB", "") }
+    }
+
+    // ------------------------------------------ memory, skill and vault rows
+    val rw = Json.parse(File(File(dir, "rows"), "rows-v1.json").readText())
+    val rwKid = rw["inputs"]["kid"].s()
+    fun rwK(kid: String = rwKid) = unhex(rw["inputs"]["k"][kid]["secret"].s())
+    fun rowScope(v: Any?) = RowScopeData(v["scope"].s(), v["host"].s(), v["project"].s(), v["repo"].s())
+    fun textMap(v: Any?) = v.obj().entries.associate { (key, value) -> key to value.s() }
+    // A freshly sealed text, opened as the record and field of a listed one.
+    fun boundAs(text: String, listed: Any?) =
+        eq(hex(fieldOpen(rwKid, rwK(), listed["record"].s(), listed["field"].s(), text)), listed["plain_hex"])
+    check("rows: the four scope fields, built, read and refused") {
+        for (c in rw["scopes"].arr()) {
+            val want = rowScope(c["scope"])
+            val built = when (want.scope) {
+                "global" -> rowScopeGlobal()
+                "host" -> rowScopeHost(want.host)
+                "project" -> rowScopeProject(want.project)
+                else -> rowScopeRepo(rwKid, rwK(), c["repo_key"].s())
+            }
+            eq(built, want, c["name"].s())
+            if (want.scope == "repo") eq(rowScopeRepoHash(want.repo), want)
+            rowScopeCheck(want)
+        }
+        for (c in rw["scopes_refused"].arr()) {
+            val scope = rowScope(c["scope"])
+            eq(fieldCode { rowScopeCheck(scope) }, "bad_row", c["name"].s())
+            eq(fieldCode { factSeal(rwKid, rwK(), "mem-1", scope, "text") }, "bad_row", c["name"].s())
+        }
+        for (key in rw["repo_scopes_refused"].arr()) eq(fieldCode { rowScopeRepo(rwKid, rwK(), key.s()) }, "bad_row", key.s())
+        eq(fieldCode { rowScopeRepo(rwKid, ByteArray(31), "github.com/a/b") }, "bad_key")
+    }
+    check("rows: a fact, sealed, hashed and opened") {
+        val c = rw["fact"]
+        val (id, content, hash) = listOf(c["id"].s(), c["content"].s(), c["content_hash"].s())
+        val scope = rowScope(c["scope"])
+        eq(factOpen(rwKid, rwK(), id, c["sealed"]["text"].s()), content)
+        val sealed = factSeal(rwKid, rwK(), id, scope, content)
+        eq(sealed.scope, scope)
+        eq(sealed.contentHash, hash)
+        boundAs(sealed.content, c["sealed"])
+        eq(factHashMatches(rwKid, rwK(), content, hash), true)
+        eq(factHashMatches(rwKid, rwK(), "another", hash), false)
+        for (other in rw["same_fact"].arr()) {
+            eq(sameFact(scope, hash, rowScope(other["scope"]), other["content_hash"].s()), other["same"], other["name"].s())
+        }
+        eq(fieldCode { factSeal(rwKid, rwK(), id, scope, "") }, "bad_row")
+    }
+    check("rows: a skill version, sealed, hashed and opened") {
+        val c = rw["skill"]
+        val (scope, name, version) = Triple(rowScope(c["scope"]), c["skill"].s(), c["version"].l().toULong())
+        val plain = c["files"].arr().map { it["path"].s() to it["bytes_hex"].s() }
+        fun seal(files: List<SkillFileData>) = skillSeal(rwKid, rwK(), scope, name, version, files)
+        val sealed = seal(plain.map { (path, bytes) -> SkillFileData(path, unhex(bytes)) })
+        eq(sealed.contentHash, c["content_hash"])
+        val listed = c["files"].arr().associate { it["sealed_path"]["text"].s() to it["sealed_file"]["text"].s() }
+        for (files in listOf(listed, sealed.files)) {
+            eq(files.values.count { it.isEmpty() }, 1, "the empty file")
+            val opened = skillOpen(rwKid, rwK(), scope, name, version, files)
+            eq(opened.map { it.path to hex(it.bytes) }, plain)
+        }
+        for (r in rw["skills_refused"].arr()) {
+            val kid = r["kid"].s()
+            val got = fieldCode {
+                skillOpen(kid, rwK(kid), rowScope(r["scope"]), r["skill"].s(), r["version"].l().toULong(), textMap(r["files"]))
+            }
+            eq(got, r["code"], r["name"].s())
+        }
+        for (r in rw["skill_seals_refused"].arr()) {
+            val files = r["paths"].arr().map { SkillFileData(it.s(), utf8("text")) }
+            eq(fieldCode { seal(files) }, "bad_row", r["name"].s())
+        }
+    }
+    check("rows: a vault and the directory of repo names") {
+        for (name in listOf("vault", "directory")) {
+            val c = rw[name]
+            val directory = name == "directory"
+            val (id, summary) = c["id"].s() to c["summary"]["plain"].s()
+            eq(isRepoDirectory(summary) to (summary == repoDirectorySummary()), directory to directory)
+            eq(vaultSummaryOpen(rwKid, rwK(), id, c["summary"]["sealed"]["text"].s()), summary)
+            boundAs(vaultSummarySeal(rwKid, rwK(), id, summary), c["summary"]["sealed"])
+            for (entry in c["entries"].arr()) {
+                val plain = entry["plain"].s()
+                eq(vaultEntryOpen(rwKid, rwK(), id, entry["sealed"]["text"].s()), plain)
+                val fresh = if (directory) repoDirectoryEntrySeal(rwKid, rwK(), id, plain) else vaultEntrySeal(rwKid, rwK(), id, plain)
+                boundAs(fresh, entry["sealed"])
+            }
+        }
+        val id = rw["directory"]["id"].s()
+        val read = rw["directory"]["read"]
+        val got = repoDirectoryRead(rwKid, rwK(), id, read["entries"].arr().map { it.s() })
+        eq(got.names, read["names"].arr().associate { it["repo"].s() to it["name"].s() })
+        eq(got.skipped, read["skipped"].l().toUInt())
+        for (name in rw["directory_names_refused"].arr()) {
+            eq(fieldCode { repoDirectoryEntrySeal(rwKid, rwK(), id, name.s()) }, "bad_row", name.s())
+        }
+        for (c in rw["texts_refused"].arr()) {
+            val (kid, record, text) = listOf(c["kid"].s(), c["id"].s(), c["text"].s())
+            val code = fieldCode {
+                when (c["row"]) {
+                    "fact" -> factOpen(kid, rwK(kid), record, text)
+                    "summary" -> vaultSummaryOpen(kid, rwK(kid), record, text)
+                    else -> vaultEntryOpen(kid, rwK(kid), record, text)
+                }
+            }
+            eq(code, c["code"], c["name"].s())
+        }
     }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")

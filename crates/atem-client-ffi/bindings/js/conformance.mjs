@@ -9,9 +9,10 @@
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
 // (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
-// (fixtures/keys/keys-v1.json) and the project repos document vectors
-// (fixtures/projects/project-repos-v1.json) run through the WASM binding
-// under Node. Usage:
+// (fixtures/keys/keys-v1.json), the project repos document vectors
+// (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
+// row vectors (fixtures/rows/rows-v1.json) run through the WASM binding under
+// Node. Usage:
 //   node conformance.mjs <wasm-bindgen nodejs pkg dir> <fixtures dir>
 // The same checks run through Kotlin (bindings/kotlin/Conformance.kt) and
 // Swift (bindings/swift/Tests/…/ConformanceTests.swift).
@@ -4863,6 +4864,88 @@ check("project repos: an opened document accepted for its entry, in order", () =
     else eq(refusal("repos", accept), [c.code, c.reason], c.name);
   }
   eq(refusal("invalid", () => m.projectReposAccept(utf8("{}"), "AB", ""))[0], "malformed");
+});
+
+// ---------------------------------------------- memory, skill and vault rows
+const rw = JSON.parse(readFileSync(join(fixturesDir, "rows", "rows-v1.json"), "utf8"));
+const rwKid = rw.inputs.kid;
+const rwK = (kid = rwKid) => unhex(rw.inputs.k[kid].secret);
+const rowRefused = (f, code, what) => eq(refusal("field", f)[0], code, what);
+// A freshly sealed text, opened as the record and field of a listed one.
+const boundAs = (text, listed) => eq(hex(m.fieldOpen(rwKid, rwK(), listed.record, listed.field, text)), listed.plain_hex);
+check("rows: the four scope fields, built, read and refused", () => {
+  for (const c of rw.scopes) {
+    const { scope, host, project, repo } = c.scope;
+    const built = {
+      global: () => m.rowScopeGlobal(),
+      host: () => m.rowScopeHost(host),
+      project: () => m.rowScopeProject(project),
+      repo: () => m.rowScopeRepo(rwKid, rwK(), c.repo_key),
+    }[scope]();
+    same(built, c.scope, c.name);
+    if (scope === "repo") same(m.rowScopeRepoHash(repo), c.scope);
+    m.rowScopeCheck(c.scope);
+  }
+  for (const c of rw.scopes_refused) {
+    rowRefused(() => m.rowScopeCheck(c.scope), "bad_row", c.name);
+    rowRefused(() => m.factSeal(rwKid, rwK(), "mem-1", c.scope, "text"), "bad_row", c.name);
+  }
+  for (const key of rw.repo_scopes_refused) rowRefused(() => m.rowScopeRepo(rwKid, rwK(), key), "bad_row", key);
+  rowRefused(() => m.rowScopeRepo(rwKid, new Uint8Array(31), "github.com/a/b"), "bad_key");
+});
+check("rows: a fact, sealed, hashed and opened", () => {
+  const c = rw.fact;
+  eq(m.factOpen(rwKid, rwK(), c.id, c.sealed.text), c.content);
+  const sealed = m.factSeal(rwKid, rwK(), c.id, c.scope, c.content);
+  same(sealed.scope, c.scope);
+  eq(sealed.contentHash, c.content_hash);
+  boundAs(sealed.content, c.sealed);
+  eq(m.factHashMatches(rwKid, rwK(), c.content, c.content_hash), true);
+  eq(m.factHashMatches(rwKid, rwK(), "another", c.content_hash), false);
+  for (const o of rw.same_fact) eq(m.sameFact(c.scope, c.content_hash, o.scope, o.content_hash), o.same, o.name);
+  rowRefused(() => m.factSeal(rwKid, rwK(), c.id, c.scope, ""), "bad_row");
+});
+check("rows: a skill version, sealed, hashed and opened", () => {
+  const c = rw.skill;
+  const plain = c.files.map((f) => ({ path: f.path, bytes: unhex(f.bytes_hex) }));
+  const seal = (files) => m.skillSeal(rwKid, rwK(), c.scope, c.skill, c.version, files);
+  const sealed = seal(plain);
+  eq(sealed.contentHash, c.content_hash);
+  const listed = Object.fromEntries(c.files.map((f) => [f.sealed_path.text, f.sealed_file.text]));
+  for (const files of [listed, sealed.files]) {
+    eq(Object.values(files).filter((text) => text === "").length, 1, "the empty file");
+    const opened = m.skillOpen(rwKid, rwK(), c.scope, c.skill, c.version, files);
+    eq(opened.map((f) => [f.path, hex(f.bytes)]), c.files.map((f) => [f.path, f.bytes_hex]));
+  }
+  for (const r of rw.skills_refused) {
+    rowRefused(() => m.skillOpen(r.kid, rwK(r.kid), r.scope, r.skill, r.version, r.files), r.code, r.name);
+  }
+  for (const r of rw.skill_seals_refused) {
+    rowRefused(() => seal(r.paths.map((path) => ({ path, bytes: utf8("text") }))), "bad_row", r.name);
+  }
+});
+check("rows: a vault and the directory of repo names", () => {
+  for (const c of [rw.vault, rw.directory]) {
+    const directory = c === rw.directory;
+    const summary = c.summary.plain;
+    eq([m.isRepoDirectory(summary), summary === m.repoDirectorySummary()], [directory, directory]);
+    eq(m.vaultSummaryOpen(rwKid, rwK(), c.id, c.summary.sealed.text), summary);
+    boundAs(m.vaultSummarySeal(rwKid, rwK(), c.id, summary), c.summary.sealed);
+    const seal = directory ? m.repoDirectoryEntrySeal : m.vaultEntrySeal;
+    for (const entry of c.entries) {
+      eq(m.vaultEntryOpen(rwKid, rwK(), c.id, entry.sealed.text), entry.plain);
+      boundAs(seal(rwKid, rwK(), c.id, entry.plain), entry.sealed);
+    }
+  }
+  const { id, read } = rw.directory;
+  const got = m.repoDirectoryRead(rwKid, rwK(), id, read.entries);
+  same(got.names, Object.fromEntries(read.names.map((n) => [n.repo, n.name])));
+  eq(got.skipped, read.skipped);
+  for (const name of rw.directory_names_refused) {
+    rowRefused(() => m.repoDirectoryEntrySeal(rwKid, rwK(), id, name), "bad_row", name);
+  }
+  const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
+  for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);

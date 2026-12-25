@@ -86,6 +86,8 @@ ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
 cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
 REPOS_VECTOR="atem-client-${VERSION}-projects-project-repos-v1.json"
 cp designs/protocol/fixtures/projects/project-repos-v1.json "$OUT/$REPOS_VECTOR"
+ROWS_VECTOR="atem-client-${VERSION}-rows-rows-v1.json"
+cp designs/protocol/fixtures/rows/rows-v1.json "$OUT/$ROWS_VECTOR"
 DESCRIPTOR_VECTOR="atem-client-${VERSION}-session-descriptors-v1.json"
 cp designs/protocol/fixtures/session/descriptors-v1.json "$OUT/$DESCRIPTOR_VECTOR"
 SUBMIT_VECTOR="atem-client-${VERSION}-session-submit-v1.json"
@@ -137,6 +139,6 @@ cp designs/protocol/fixtures/custody/custody-v1.json "$OUT/$CUSTODY_VECTOR"
 ./scripts/atem-client-source-pin.sh "$OUT/$PIN" apple-swiftpm "default (uniffi)" \
   "xcodebuild=$(xcodebuild -version | tr '\n' ' ' | sed 's/ *$//')" \
   "swift=$(swift --version 2>&1 | sed -n 1p)"
-(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$ITEMS_VECTOR" "$REPOS_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$IDENTITY_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$NATIVE_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "$CRED_VECTOR" "$CRED_LIST_VECTOR" "$HOST_LOCK_VECTOR" "$CUSTODY_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
+(cd "$OUT" && shasum -a 256 "$ZIP" "atem-client-${VERSION}-atem_client_ffiFFI.h" "$PIN" "$VECTOR" "$WORK_VECTOR" "$ITEMS_VECTOR" "$REPOS_VECTOR" "$ROWS_VECTOR" "$DESCRIPTOR_VECTOR" "$SUBMIT_VECTOR" "$IDENTITY_VECTOR" "$FRAMING_VECTOR" "$FRAMING_SIZE_VECTOR" "$FRAMING_HOST_VECTOR" "$CONTROL_VECTOR" "$PUSH_VECTOR" "$WIRE_VECTOR" "$MAIL_VECTOR" "$NATIVE_VECTOR" "$STATION_VECTOR" "$REQUIRED_VECTOR" "$REPORT_VECTOR" "$SIGNER_VECTOR" "$BINDING_VECTOR" "$COPY_VECTOR" "$CRED_VECTOR" "$CRED_LIST_VECTOR" "$HOST_LOCK_VECTOR" "$CUSTODY_VECTOR" "${ACK_FIXTURES[@]}" > "atem-client-${VERSION}-SHA256SUMS.txt")
 echo "Packaged into $OUT:"
 ls -l "$OUT"
