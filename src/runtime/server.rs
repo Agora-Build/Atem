@@ -1892,7 +1892,7 @@ impl Server {
                         Some(bridge) => bridge.credential_place(sid.as_str()),
                         None => Err("this host's session host isn't running".to_string()),
                     };
-                    crate::creds::place::Caller::in_session(sid.as_str(), place)
+                    crate::runtime::session_project::Caller::in_session(sid.as_str(), place)
                 });
                 self.send(id, &RuntimeMsg::Caller(caller.unwrap_or_default()));
             }

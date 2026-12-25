@@ -18,7 +18,6 @@ use zeroize::Zeroizing;
 
 use super::cmd::{self, Local};
 use super::fake_http::{Answer, FakeHttp, Length};
-use super::place::Place;
 use super::read::{Failure, Found, KeyFamily, Reader};
 use super::scenario::{self, Account};
 use super::station::{CredStation, FileStation, HttpStation};
@@ -27,6 +26,7 @@ use crate::memory::cred_keys::{CredScope, Opened, OpenedContent};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::ProfilePaths;
+use crate::runtime::session_project::Place;
 
 fn s(v: &Value) -> &str {
     v.as_str().unwrap_or_else(|| panic!("not a string: {v}"))

@@ -5,6 +5,7 @@
 use super::client::RuntimeClient;
 use super::collab::results::ReplyState;
 use super::protocol::{ClientMsg, LaunchEnv, RuntimeMsg, SessionSummary};
+use super::session_project::Caller;
 use anyhow::{Context, Result, anyhow, bail};
 use std::io::IsTerminal;
 use std::time::Duration;
@@ -57,9 +58,8 @@ pub async fn sessions(client: &mut RuntimeClient) -> Result<Vec<SessionSummary>>
     .await
 }
 
-/// Which of the runtime's sessions this process runs in, and where its
-/// credentials are looked up from (`atem cred`).
-pub async fn caller(client: &mut RuntimeClient) -> Result<crate::creds::place::Caller> {
+/// Which of the runtime's sessions this process runs in, and where that is.
+pub async fn caller(client: &mut RuntimeClient) -> Result<Caller> {
     client.send(&ClientMsg::Caller).await?;
     reply(client, "caller", |m| match m {
         RuntimeMsg::Caller(caller) => Some(caller),

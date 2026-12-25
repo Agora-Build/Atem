@@ -35,7 +35,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
-use super::place::{self, Caller, Lookup, Place, Told, UNTOLD, Words};
+use super::place::{self, Lookup, Told, UNTOLD, Words};
 use super::read::{Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved};
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
@@ -43,6 +43,7 @@ use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
 use crate::runtime::client::RuntimeClient;
+use crate::runtime::session_project::{Caller, Place};
 
 /// What a read needs from this host, all local (step 1 of "Reading").
 pub struct Local {

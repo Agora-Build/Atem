@@ -2295,7 +2295,8 @@ fn agent_commands_connect_only_to_the_running_runtime() {
 #[test]
 fn a_session_is_never_told_without_the_runtimes_answer() {
     use super::client::{Locator, RESTARTING};
-    use crate::creds::place::{Caller, UNTOLD, of_session};
+    use crate::creds::place::{UNTOLD, of_session};
+    use crate::runtime::session_project::Caller;
     local(async {
         let dir = short_dir();
         let locator = Locator::in_dir(dir.path());

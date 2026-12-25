@@ -90,6 +90,12 @@ pub fn repo_key_for(cwd: &Path) -> String {
         .unwrap_or_else(|| atem_client::repo::local_folder_key(&dir_name(cwd)))
 }
 
+/// The repo key a remote or a repo key names.
+pub fn repo_key_of(raw: &str) -> Option<String> {
+    use atem_client::repo::repo_key_of_remote;
+    repo_key_of_remote(raw).or_else(|| repo_key_of_remote(&format!("https://{raw}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

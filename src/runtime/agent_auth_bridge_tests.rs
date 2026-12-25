@@ -700,7 +700,7 @@ struct AaCreds {
             crate::runtime::cred_launch::CredRefused,
         >,
     >,
-    asked: std::sync::Mutex<Vec<crate::creds::place::Place>>,
+    asked: std::sync::Mutex<Vec<crate::runtime::session_project::Place>>,
     /// Whose key each resolution was for.
     providers: std::sync::Mutex<Vec<crate::session::Provider>>,
 }
@@ -709,7 +709,7 @@ impl crate::runtime::cred_launch::CredResolver for AaCreds {
     fn resolve(
         &self,
         provider: crate::session::Provider,
-        place: &crate::creds::place::Place,
+        place: &crate::runtime::session_project::Place,
         _: &mut crate::creds::read::KeptRows,
     ) -> Result<
         crate::runtime::worker_protocol::WireCredential,
