@@ -349,7 +349,7 @@ async fn started() -> Result<(crate::profile::Sources, Arc<Local>, Caller), Fail
         let src = src.clone();
         Arc::new(off_runtime(move || local(&src)).await?)
     };
-    let caller = place::of_session(RuntimeClient::connect_or_start().await).await?;
+    let caller = place::of_session(RuntimeClient::reconnect().await).await?;
     Ok((src, local, caller))
 }
 

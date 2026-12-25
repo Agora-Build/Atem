@@ -114,8 +114,8 @@ fn untold(why: String) -> Failure {
 }
 
 /// Which session this command is in, asked of `runtime`
-/// (`RuntimeClient::connect_or_start`): one that can't be asked is never "in
-/// no session".
+/// (`RuntimeClient::reconnect`: an agent's command never replaces the
+/// runtime it runs in). One that can't be asked is never "in no session".
 pub async fn of_session(runtime: anyhow::Result<RuntimeClient>) -> Result<Caller, Failure> {
     let failed = |e: anyhow::Error| untold(format!("{e:#}"));
     let mut runtime = runtime.map_err(failed)?;

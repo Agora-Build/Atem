@@ -207,7 +207,8 @@ impl RuntimeClient {
         }
     }
 
-    /// A frontend's way back after its runtime restarted: the next runtime
+    /// The way to the runtime of a frontend after its runtime restarted, and
+    /// of `atem cred`, which agents run inside it: the next runtime
     /// (started by the client that asked for the restart), never replacing
     /// it. When none comes up, the service as installed is started, its
     /// unit neither rewritten nor restarted (a frontend of an older build
