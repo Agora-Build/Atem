@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json) and the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) run through the Swift binding, the
@@ -5389,6 +5390,197 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // The host lock statement over designs/protocol/fixtures/credentials/
+        // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the
+        // off switch"), against the credentials vectors' device list: the
+        // statement read strictly, a manager's HostLockRequest (its counter,
+        // the confirmation the core says it asks and the purpose its
+        // signRequest() carries), the synchronous signer, and both
+        // verifiers, every refusal by class and reason. CryptoKit's
+        // signatures are randomized, so they are checked to verify (the RFC
+        // 6979 ones are the vectors').
+        let hl = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("host-lock-v1.json"))))
+        let hlInputs = o(hl["inputs"])
+        func hlFrozen() throws -> MembershipLog {
+            let frozen = try credLog()
+            let n = o(credList["now"])
+            _ = try frozen.extend(entries: [js(credList["fork"]!)], now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+            try eq(frozen.frozen() != nil, true, "the fork freezes the list")
+            return frozen
+        }
+        // A counter or a time: a decimal string.
+        func hlNumber(_ v: Any?) throws -> UInt64 {
+            guard let n = UInt64(s(v)) else { throw Failure(description: "not a u64: \(s(v))") }
+            return n
+        }
+        func hlFlag(_ v: Any?) -> Bool { (v as? Bool) == true }
+        func hlRefused(_ expect: [String: Any], _ what: String, _ f: () throws -> Void) throws {
+            let got = try credRefusal(f)
+            try eq(got.0, s(expect["class"]), what)
+            try eq(got.1, s(expect["reason"]), what)
+        }
+        check("host lock: statements read strictly, and refused by every function that takes one") {
+            let log = try credLog()
+            let statements = a(hl["statements"]).map(o)
+            try eq(statements.count, 10)
+            for c in statements {
+                let counter = try hlNumber(c["counter"])
+                let time = try hlNumber(c["time"])
+                let expect = HostLock(account: s(c["account"]), signer: s(c["signer"]), hostId: s(c["host_id"]), counter: counter,
+                    locked: hlFlag(c["locked"]), auto: hlFlag(c["auto"]), time: time)
+                try eq(try hostLockParse(statement: unhex(s(c["statement"]))), expect, s(c["name"]))
+            }
+            let refused = a(hl["parse_refused"]).map(o)
+            try eq(refused.count, 28)
+            for c in refused {
+                let statement = unhex(s(c["statement"]))
+                let name = s(c["name"])
+                try hlRefused(c, name) { _ = try hostLockParse(statement: statement) }
+                try hlRefused(c, name) { _ = try verifyHostLock(log: log, statement: statement, signature: Data(count: 64), heldCounter: 0) }
+                try hlRefused(c, name) {
+                    _ = try verifyHostLockForHost(log: log, statement: statement, signature: Data(count: 64), hostId: "dev-1", appliedCounter: 0)
+                }
+                try hlRefused(c, name) {
+                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, auto: true, time: 1, previous: statement,
+                        keyId: "mgr-1")
+                }
+            }
+        }
+        check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let requests = a(hl["requests"]).map(o)
+            try eq(requests.count, 50)
+            #if canImport(CryptoKit)
+            // The vectors' signers as the app's provider.
+            let managers = CryptoKitKeys()
+            for mem in a(hlInputs["signers"]).map(o) {
+                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            #endif
+            var routine = 0
+            var fresh = 0
+            var refused = 0
+            for c in requests {
+                let name = s(c["name"])
+                let list = hlFlag(c["frozen"]) ? frozen : log
+                let signer = s(c["signer"])
+                let hostId = s(c["host_id"])
+                let locked = hlFlag(c["locked"])
+                let auto = hlFlag(c["auto"])
+                let time = try hlNumber(c["time"])
+                let previous: Data? = (c["previous"] as? String).map { unhex($0) }
+                func build() throws -> HostLockRequest {
+                    try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, auto: auto, time: time, previous: previous,
+                        keyId: signer)
+                }
+                let e = o(c["expect"])
+                if e["class"] != nil {
+                    try hlRefused(e, name) { _ = try build() }
+                    refused += 1
+                    continue
+                }
+                let request = try build()
+                // The confirmation, and the purpose the key is asked with.
+                let isFresh = s(e["confirmation"]) == "fresh"
+                let confirmation: CredConfirmation = isFresh ? .fresh : .routine
+                let purpose: SigningPurpose = isFresh ? .hostLock : .hostLockRoutine
+                try eq(request.confirmation(), confirmation, name)
+                if isFresh { fresh += 1 } else { routine += 1 }
+                let sr = request.signRequest()
+                try eq(sr.purpose, purpose, name)
+                try eq(sr.freshConfirmation, isFresh, name)
+                try eq(sr.keyId, signer, name)
+                try eq(sr.label, "atem-host-lock-v1")
+                try eq(sr.bodyJson, nil as String?, "no body")
+                try eq(hex(sr.input), s(e["statement"]), "the statement is the input")
+                // The statement: the counter set, the fields as asked.
+                try eq(hex(request.statementBytes()), s(e["statement"]), name)
+                let lock = request.statement()
+                let counter = try hlNumber(e["counter"])
+                try eq(lock, HostLock(account: s(hlInputs["account"]), signer: signer, hostId: hostId, counter: counter, locked: locked, auto: auto,
+                    time: time), name)
+                try eq(try hostLockParse(statement: request.statementBytes()), lock, name)
+                // The vectors' signature, which a Station takes.
+                let signature = unhex(s(e["signature"]))
+                try eq(hex(try request.finish(signature: signature)), s(e["signature"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: signature, heldCounter: lock.counter - 1), lock,
+                    name)
+                #if canImport(CryptoKit)
+                // Signed at once: the provider is asked exactly that request.
+                let asked = managers.requests.count
+                let synced = try signHostLock(provider: managers, request: request)
+                try eq(managers.requests.count, asked + 1, name)
+                try eq(managers.requests[asked].purpose, purpose, name)
+                try eq(managers.requests[asked].freshConfirmation, isFresh, name)
+                try eq(hex(managers.requests[asked].input), s(e["statement"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: synced, heldCounter: lock.counter - 1), lock,
+                    name)
+                #endif
+            }
+            try eq([routine, fresh, refused], [18, 10, 22])
+            // finish takes only the signer's signature over the held statement.
+            let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+                keyId: "mgr-1")
+            let short = try credRefusal { _ = try request.finish(signature: Data(count: 63)) }
+            try eq(short.0, "bad_signature")
+            try eq(short.1, "a signature is 64 bytes")
+            #if canImport(CryptoKit)
+            let other = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+                keyId: "mgr-old")
+            try eq(try credRefusal { _ = try signHostLock(provider: managers, request: other) }.0, "bad_signature")
+            #endif
+        }
+        check("host lock: a Station and a custodian verify, each refusal by its class and reason") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify"]).map(o)
+            try eq(cases.count, 40)
+            var accepted = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let held = try hlNumber(c["held_counter"])
+                func verify() throws -> HostLock {
+                    try verifyHostLock(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        heldCounter: held)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            try eq(accepted, 8)
+        }
+        check("host lock: the host verifies its own, a past manager's only when it takes access away") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_host"]).map(o)
+            try eq(cases.count, 41)
+            var accepted = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let applied = try hlNumber(c["applied_counter"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForHost(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        hostId: s(c["host_id"]), appliedCounter: applied)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            try eq(accepted, 10)
+        }
+
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
         // custody-v1.json, r9-vectors-push-hint's unlock part and
         // r9-vectors-station-calls' custody section: the custodians at every
@@ -6188,7 +6380,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 226)
+        XCTAssertEqual(passed, 230)
     }
 }
 

@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json) and the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) run through the WASM binding
@@ -3880,6 +3881,132 @@ check("credentials: who holds which key, and what a list's change calls for", ()
     eq(m.credChangeCallsFor(view(c.before), view(c.after), credScopesOf(c.scopes)),
       { indexKey: c.expect.index_key, newKeys: credScopesOf(c.expect.new_keys), deleted: credScopesOf(c.expect.deleted) }, c.name);
   }
+});
+
+// ------------------------------------------------------------ the host lock
+// designs/protocol/fixtures/credentials/host-lock-v1.json (designs/
+// credentials.md, "Lock by hand, and the off switch"), over the credentials
+// vectors' device list: the statement read strictly, a manager's
+// HostLockRequest (its counter, the confirmation the core says it asks and
+// the purpose its signRequest() carries), the signer, and both verifiers,
+// every refusal by class and reason: the same checks as Kotlin and Swift.
+// Counters are bigints; a request's time goes in as a number (ms) and comes
+// out a bigint.
+const hl = JSON.parse(readFileSync(join(fixturesDir, "credentials", "host-lock-v1.json"), "utf8"));
+const hlFields = (l) => ({ account: l.account, signer: l.signer, hostId: l.hostId, counter: String(l.counter), locked: l.locked, auto: l.auto, time: String(l.time) });
+const hlFrozen = () => {
+  const frozen = credLog();
+  frozen.extend([str(credList.fork)], { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+  eq(frozen.frozen() != null, true, "the fork freezes the list");
+  return frozen;
+};
+// The vectors' signers: the software store's P-256 is RFC 6979.
+const hlStore = () => {
+  const store = new m.SoftwareKeyStore();
+  for (const mem of hl.inputs.signers) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  return store;
+};
+check("host lock: statements read strictly, and refused by every function that takes one", () => {
+  const log = credLog();
+  eq(hl.statements.length, 10);
+  for (const c of hl.statements) {
+    eq(hlFields(m.hostLockParse(unhex(c.statement))),
+      { account: c.account, signer: c.signer, hostId: c.host_id, counter: c.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+  }
+  eq(hl.parse_refused.length, 28);
+  for (const c of hl.parse_refused) {
+    const statement = unhex(c.statement);
+    const expect = [c.class, c.reason];
+    eq(credRefusal(() => m.hostLockParse(statement)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLock(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForHost(log, statement, new Uint8Array(64), "dev-1", 0n)), expect, c.name);
+    eq(credRefusal(() => new m.HostLockRequest(log, "mgr-1", "dev-1", true, true, 1, statement, "mgr-1")), expect, c.name);
+  }
+});
+check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  const store = hlStore();
+  eq(hl.requests.length, 50);
+  let routine = 0;
+  let fresh = 0;
+  let refused = 0;
+  for (const c of hl.requests) {
+    const list = c.frozen ? frozen : log;
+    const build = () =>
+      new m.HostLockRequest(list, c.signer, c.host_id, c.locked, c.auto, Number(c.time), c.previous === null ? null : unhex(c.previous), c.signer);
+    if (c.expect.class !== undefined) {
+      eq(credRefusal(build), [c.expect.class, c.expect.reason], c.name);
+      refused++;
+      continue;
+    }
+    const request = build();
+    // The confirmation, and the purpose the key is asked with.
+    const confirmation = request.confirmation();
+    eq(confirmation, c.expect.confirmation, c.name);
+    if (confirmation === "fresh") fresh++;
+    else routine++;
+    const sr = request.signRequest();
+    eq(sr.purpose, confirmation === "fresh" ? "host_lock" : "host_lock_routine", c.name);
+    eq(sr.freshConfirmation, confirmation === "fresh", c.name);
+    eq(sr.keyId, c.signer, c.name);
+    eq(sr.label, "atem-host-lock-v1");
+    eq(sr.bodyJson ?? null, null, "no body");
+    eq(hex(sr.input), c.expect.statement, "the statement is the input");
+    // The statement: the counter set, the fields as asked.
+    eq(hex(request.statementBytes()), c.expect.statement, c.name);
+    const lock = request.statement();
+    eq(hlFields(lock),
+      { account: hl.inputs.account, signer: c.signer, hostId: c.host_id, counter: c.expect.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+    eq(hlFields(m.hostLockParse(request.statementBytes())), hlFields(lock), c.name);
+    // Signed at once: the vectors' signature, which a Station takes.
+    const signature = m.signHostLock(store, request);
+    eq(hex(signature), c.expect.signature, c.name);
+    eq(hex(request.finish(signature)), c.expect.signature, c.name);
+    eq(hlFields(m.verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1n)), hlFields(lock), c.name);
+  }
+  eq([routine, fresh, refused], [18, 10, 22]);
+  // finish takes only the signer's signature over the held statement.
+  const request = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-1");
+  eq(credRefusal(() => request.finish(new Uint8Array(63))), ["bad_signature", "a signature is 64 bytes"]);
+  const other = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-old");
+  eq(credRefusal(() => m.signHostLock(store, other))[0], "bad_signature");
+});
+check("host lock: a Station and a custodian verify, each refusal by its class and reason", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify.length, 40);
+  let accepted = 0;
+  for (const c of hl.verify) {
+    const verify = () => m.verifyHostLock(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), BigInt(c.held_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  eq(accepted, 8);
+});
+check("host lock: the host verifies its own, a past manager's only when it takes access away", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_host.length, 41);
+  let accepted = 0;
+  for (const c of hl.verify_for_host) {
+    const verify = () =>
+      m.verifyHostLockForHost(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), c.host_id, BigInt(c.applied_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  eq(accepted, 10);
 });
 
 // ------------------------------------------------------- unlock custody

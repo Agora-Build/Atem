@@ -75,6 +75,13 @@ pub enum SignLabel {
     /// `atem-cred-grant-v1`: an index or scope key sealed to a host, over
     /// fields (its own statement, never `atem-grant-v1`).
     CredGrant,
+    /// `atem-host-lock-v1` (`credentials::host_lock`; designs/credentials.md
+    /// "Unlock", "Lock by hand, and the off switch"): a manager's statement
+    /// of one host's lock by hand and of its automatic unlock's off switch,
+    /// over fields (`enc([label, account, signer, host_id, u64(counter),
+    /// locked, auto, u64(time)])`, no JSON body), P-256 by its device-list
+    /// `auth_key`.
+    HostLock,
     /// `atem-custody` bodies (`custody`; e2e-encryption.md "Unlock custody
     /// (#234)", agreed with Astation, #120 7727695614): a host's copy of its
     /// storage key for one custodian, signed by its `host_channel_key` (its
@@ -130,6 +137,7 @@ impl SignLabel {
             SignLabel::CredManifest => "atem-cred-manifest-v1",
             SignLabel::ScopeDirectory => "atem-scope-directory-v1",
             SignLabel::CredGrant => "atem-cred-grant-v1",
+            SignLabel::HostLock => "atem-host-lock-v1",
             SignLabel::Custody => "atem-custody-v1",
             SignLabel::UnlockRequest => "atem-unlock-request-v1",
             SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
@@ -313,7 +321,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 25] = [
+    const LABELS: [SignLabel; 26] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -339,6 +347,7 @@ mod tests {
         SignLabel::UnlockGrantV2,
         SignLabel::AccountStateV2,
         SignLabel::GrantV2,
+        SignLabel::HostLock,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -368,6 +377,7 @@ mod tests {
             SignLabel::UnlockGrantV2 => 22,
             SignLabel::AccountStateV2 => 23,
             SignLabel::GrantV2 => 24,
+            SignLabel::HostLock => 25,
         }
     }
 
@@ -509,6 +519,17 @@ mod tests {
         assert_eq!(CRED_GRANT_INFO, "atem-cred-grant-info-v1");
         assert_eq!(IDX_NAME, "atem-idx-name-v1");
         assert_eq!(IDX_SCOPE, "atem-idx-scope-v1");
+    }
+
+    /// The host lock statement (designs/credentials.md "Unlock", "Lock by
+    /// hand, and the off switch"): a signing input over fields with a label
+    /// of its own, no JSON body.
+    #[test]
+    fn the_host_lock_statement_has_its_own_label() {
+        assert_eq!(SignLabel::HostLock.as_str(), "atem-host-lock-v1");
+        assert_eq!(SignLabel::of_body_type("atem-host-lock-v1"), None);
+        assert_eq!(SignLabel::of_body_type("atem-host-lock"), None);
+        assert_eq!(SignLabel::HostLock.body_version(), 1);
     }
 
     /// Unlock custody's copy (e2e-encryption.md "Unlock custody (#234)"):

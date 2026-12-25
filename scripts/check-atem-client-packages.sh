@@ -59,6 +59,7 @@ SHIPPED_VECTORS=(
   r9-vectors-resigned-copy.json:r9-vectors-resigned-copy.json
   credentials/credentials-v1.json:credentials-v1.json
   credentials/device-list-v1.json:credentials-device-list-v1.json
+  credentials/host-lock-v1.json:credentials-host-lock-v1.json
   custody/custody-v1.json:custody-v1.json
 )
 for fixture in "$ROOT"/designs/protocol/fixtures/r9-control-ack-*.json; do

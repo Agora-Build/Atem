@@ -95,7 +95,7 @@ pub fn signer_key(list: &Membership, signer: &str) -> CredResult<PublicKey> {
 /// A signature of the statement's exact bytes (`statement`, as received,
 /// whose first field is `label`: its own signing input) by `key`: 64
 /// bytes, low S, verifying (`bad_signature` otherwise).
-fn check_signature(
+pub(super) fn check_signature(
     key: &PublicKey,
     label: SignLabel,
     statement: &[u8],

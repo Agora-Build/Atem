@@ -167,6 +167,30 @@ unit_enum! {
         /// a credential statement signed any other way is `Credentials`.
         /// No `body_json`.
         CredentialsRoutine,
+        /// A manager's host lock statement (`atem-host-lock-v1`;
+        /// designs/credentials.md "Unlock", "Lock by hand, and the off
+        /// switch") that moves a flag toward access against the host's
+        /// previous statement: it clears `locked` (the lock by hand ends),
+        /// or sets `auto` (automatic unlock is allowed again). Signed over
+        /// its fields by the manager's P-256 `auth_key`. **A fresh
+        /// confirmation every time**, never a cached approval, never in
+        /// the background or a notification extension: show the host and
+        /// what changes. The statement isn't JSON: `body_json` is absent,
+        /// and `HostLockRequest.statement()` shows its fields. A host lock
+        /// statement signed any other way than through
+        /// `HostLockRequest.sign_request()` (or `sign_host_lock`) asks
+        /// this purpose.
+        HostLock,
+        /// A host lock statement the core found routine: no flag moves
+        /// toward access against the host's previous statement (`locked`
+        /// set, `auto` cleared, or both flags as they were; with no
+        /// previous statement the host counts as `locked` clear and `auto`
+        /// set). **Routine**: no confirmation, as `KeyState`; the Mac
+        /// signs it in the background, a phone while Astation is in the
+        /// foreground. Asked only by `HostLockRequest.sign_request()` (and
+        /// `sign_host_lock`), which decides it from the previous
+        /// statement. No `body_json`.
+        HostLockRoutine,
         /// A custodian's unlock grant (`atem-unlock-grant-v2`;
         /// e2e-encryption.md "Unlock custody (#234)", "The grant back"):
         /// releases one host's storage key to one unlock request, signed by
@@ -217,7 +241,8 @@ impl SigningPurpose {
     /// channel signature and a native's mail, rule 3's routine class, host
     /// signing, a service key's own control records, a verifier report,
     /// which never prompts, a manager's `K` state and grant, routine:
-    /// owner decision 2026-12-20, and a routine credentials commit).
+    /// owner decision 2026-12-20, a routine credentials commit and a
+    /// routine host lock statement).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
@@ -229,6 +254,7 @@ impl SigningPurpose {
                 | SigningPurpose::KeyState
                 | SigningPurpose::KeyGrant
                 | SigningPurpose::CredentialsRoutine
+                | SigningPurpose::HostLockRoutine
         )
     }
 }
@@ -263,6 +289,9 @@ unit_enum! {
         ScopeDirectory,
         /// `atem-cred-grant-v1`: an index or scope grant.
         CredGrant,
+        /// `atem-host-lock-v1`: a manager's host lock statement (over
+        /// fields: its bytes are its own signing input).
+        HostLock,
         /// `atem-custody-v1`: a host's custody copy of its storage key
         /// (unlock custody, #234), signed by its `host_channel_key`.
         Custody,

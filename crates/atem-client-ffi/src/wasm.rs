@@ -181,6 +181,7 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "cred_manifest" => SignLabelKind::CredManifest,
         "scope_directory" => SignLabelKind::ScopeDirectory,
         "cred_grant" => SignLabelKind::CredGrant,
+        "host_lock" => SignLabelKind::HostLock,
         "custody" => SignLabelKind::Custody,
         "unlock_grant_v2" => SignLabelKind::UnlockGrantV2,
         "account_state_v2" => SignLabelKind::AccountStateV2,
@@ -1767,6 +1768,131 @@ impl CredCommit {
 #[wasm_bindgen(js_name = signCredCommit)]
 pub fn sign_cred_commit(store: &SoftwareKeyStore, commit: &CredCommit) -> JsResult<JsValue> {
     ok(commit.0.sign_through(&*store.0))
+}
+
+/// A host lock statement read strictly (`host_lock::host_lock_parse`):
+/// `{account, signer, hostId, counter, locked, auto, time}`, `counter` and
+/// `time` bigints. Throws `kind: "credential"`, `code: "malformed"`.
+#[wasm_bindgen(js_name = hostLockParse)]
+pub fn host_lock_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::host_lock_parse(statement))
+}
+
+/// A Station's and a custodian's check of a host lock statement against
+/// `log` (`host_lock::verify_host_lock`); `heldCounter` a bigint (0n when
+/// none is held). The statement's fields, or throws `kind: "credential"`
+/// with the class as `code`.
+#[wasm_bindgen(js_name = verifyHostLock)]
+pub fn verify_host_lock(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    held_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock(
+        log.0.clone(),
+        statement,
+        signature,
+        held_counter,
+    ))
+}
+
+/// The host's own check of a host lock statement
+/// (`host_lock::verify_host_lock_for_host`); `appliedCounter` a bigint (0n
+/// when it applied none).
+#[wasm_bindgen(js_name = verifyHostLockForHost)]
+pub fn verify_host_lock_for_host(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    host_id: String,
+    applied_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_host(
+        log.0.clone(),
+        statement,
+        signature,
+        host_id,
+        applied_counter,
+    ))
+}
+
+/// A host lock statement waiting for its signature
+/// (`host_lock::HostLockRequest`): an immutable handle on the next
+/// statement of a host, its counter set by the core. The core says which
+/// confirmation it asks: `signRequest()` carries purpose
+/// `"host_lock_routine"` (no confirmation) when no flag moves toward
+/// access against `previous`, else `"host_lock"` (a fresh confirmation).
+#[wasm_bindgen]
+pub struct HostLockRequest(crate::host_lock::HostLockRequest);
+
+#[wasm_bindgen]
+impl HostLockRequest {
+    /// `time` in ms (a number); `previous` the host's newest statement's
+    /// bytes, or null when it has none.
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        log: &MembershipLog,
+        signer: String,
+        host_id: String,
+        locked: bool,
+        auto: bool,
+        time: f64,
+        previous: Option<Vec<u8>>,
+        key_id: String,
+    ) -> JsResult<HostLockRequest> {
+        Ok(HostLockRequest(err(
+            crate::host_lock::HostLockRequest::build(
+                &log.0,
+                &signer,
+                &host_id,
+                locked,
+                auto,
+                ms(time)?,
+                previous.as_deref(),
+                key_id,
+            ),
+        )?))
+    }
+
+    /// `"routine"` or `"fresh"`.
+    pub fn confirmation(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmation())
+    }
+
+    /// `{keyId, purpose: "host_lock_routine" | "host_lock",
+    /// freshConfirmation, label, input, bodyJson: null}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held statement's fields (`counter` and `time` bigints).
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.statement())
+    }
+
+    /// The held statement's exact bytes.
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+
+    /// The signature, normalized to low S, once it verifies over the held
+    /// statement under the signer's key.
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<Vec<u8>> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A host lock statement signed at once with a key of a software store
+/// (tests and tools: a manager's key is never a software key): the
+/// signature.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signHostLock)]
+pub fn sign_host_lock(store: &SoftwareKeyStore, request: &HostLockRequest) -> JsResult<Vec<u8>> {
+    err(request.0.sign_through(&*store.0))
 }
 
 /// The index key of a committed directory, as a key to grant
