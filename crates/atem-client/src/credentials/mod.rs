@@ -170,6 +170,9 @@ pub enum RefusalClass {
     /// highest a custodian has seen, or not above the last one the host
     /// applied; and its builder's, for a previous statement at 2^62.
     CounterRefused,
+    /// A manager's builder only: a commit that puts more than 15 MiB into
+    /// the Station's request ([`commit::MAX_COMMIT_SIZE`]).
+    TooLarge,
     /// A manager's signer only: the provider declined (the owner
     /// cancelled) or failed.
     SigningFailed,
@@ -190,6 +193,7 @@ impl RefusalClass {
             RefusalClass::NotListed => "not_listed",
             RefusalClass::SignerMismatch => "signer_mismatch",
             RefusalClass::CounterRefused => "counter_refused",
+            RefusalClass::TooLarge => "too_large",
             RefusalClass::SigningFailed => "signing_failed",
         }
     }
@@ -212,12 +216,13 @@ impl RefusalClass {
             | RefusalClass::Mismatch => 6,
             RefusalClass::SignerMismatch
             | RefusalClass::CounterRefused
+            | RefusalClass::TooLarge
             | RefusalClass::SigningFailed => 1,
         }
     }
 
     /// Every class, in the order above.
-    pub const ALL: [RefusalClass; 12] = [
+    pub const ALL: [RefusalClass; 13] = [
         RefusalClass::ListFrozen,
         RefusalClass::Malformed,
         RefusalClass::SignerUnknown,
@@ -229,6 +234,7 @@ impl RefusalClass {
         RefusalClass::NotListed,
         RefusalClass::SignerMismatch,
         RefusalClass::CounterRefused,
+        RefusalClass::TooLarge,
         RefusalClass::SigningFailed,
     ];
 

@@ -27,7 +27,9 @@
 //! - **a connection's rows are the same.** A commit that puts a
 //!   connection puts it in every scope its entries name, with one content;
 //! - the bounds (a sealed value's 65,536 bytes, a manifest's 1,024
-//!   entries, a counter's 2^62) and a scope key's kid used once.
+//!   entries, a counter's 2^62) and a scope key's kid used once;
+//! - **the size**: what the commit puts into the Station's request
+//!   ([`Commit::size`]) is at most 15 MiB ([`MAX_COMMIT_SIZE`]).
 //!
 //! **Which confirmation** ([`Confirmation`]) is the builder's to say, from
 //! the changes alone. A commit is routine, signed with no confirmation,
@@ -63,6 +65,7 @@
 //! every key with a new index key) are sealed one host at a time with
 //! [`grant_request`]; which hosts is [`super::holders`]'s.
 use super::grant::{GrantFor, SealedGrant, seal_grant};
+use super::holders::may_be_granted;
 use super::index::{IndexKeys, Scope};
 use super::list::NamesList;
 use super::names::{NAMES_LIST, RefKind, Reference};
@@ -79,6 +82,18 @@ use crate::encoding::Hash32;
 use crate::membership::Membership;
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroizing;
+
+/// The most a commit puts into the Station's request, counted as
+/// [`Commit::size`]: 15 MiB, which leaves 1 MiB of the request's 16 MiB for
+/// the JSON around it.
+pub const MAX_COMMIT_SIZE: usize = 15 * 1024 * 1024;
+
+/// A P-256 signature, `r ‖ s`.
+const SIGNATURE_BYTES: usize = 64;
+/// A sealed grant's encapsulated key: an X25519 public key.
+const ENCAPPED_KEY_BYTES: usize = 32;
+/// A sealed grant's ciphertext: the 32-byte key and the AEAD's tag.
+const SEALED_KEY_BYTES: usize = 32 + 16;
 
 /// The index key or a scope's key, with its kid. Wiped when dropped, never
 /// printed.
@@ -302,9 +317,24 @@ pub struct Commit {
     /// covers ([`grant_request`]); with a new index key every key again, as
     /// a scope grant names its `scope_hmac`.
     pub grants: Vec<KeyToGrant>,
+    size: usize,
 }
 
 impl Commit {
+    /// What the commit puts into the Station's request, in bytes, each part
+    /// as the text that goes into its JSON: every statement as its base64
+    /// (standard, with padding) with its signature's 88 characters; every
+    /// `c1.` text as it is; and, for each key to grant, the grant of every
+    /// host it may go to: its statement and signature, and the base64 of
+    /// its two sealed parts (44 and 64 characters). Those hosts are the
+    /// device list's: a `host` scope's one, a project's own, every current
+    /// host for the index key, `global` and a repo (the list doesn't say
+    /// which projects hold a repo, so a repo's count is the most it can
+    /// be). At most [`MAX_COMMIT_SIZE`].
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
     /// Every statement to sign, in the commit's order: the rows, the
     /// manifests, the directory.
     pub fn requests(&self) -> impl Iterator<Item = &CredStatementRequest> {
@@ -326,7 +356,8 @@ impl Commit {
 /// before, or without a scope or a stored row of the account (`mismatch`);
 /// a change that breaks a rule (`malformed`; `not_listed` for a row to
 /// delete that its manifest doesn't list); a counter out of its rule
-/// (`counter_refused`).
+/// (`counter_refused`); a commit over its size ([`MAX_COMMIT_SIZE`]:
+/// `too_large`).
 pub fn build_commit(input: &CommitInput<'_>, changes: &[Change]) -> CredResult<Commit> {
     let mut fresh = value::fresh_nonce;
     build(input, changes, &mut fresh)
@@ -986,7 +1017,7 @@ fn build(
         index_kid: index_kid.to_owned(),
         entries: pins.into_values().collect(),
     })?;
-    Ok(Commit {
+    let mut commit = Commit {
         confirmation,
         rows: commit_rows,
         deleted_rows,
@@ -994,7 +1025,66 @@ fn build(
         deleted_scopes: gone.into_keys().map(Hash32).collect(),
         directory: request(StatementKind::Directory, directory.encode())?,
         grants,
-    })
+        size: 0,
+    };
+    commit.size = size_of(input, &commit);
+    if commit.size > MAX_COMMIT_SIZE {
+        return Err(Refusal::new(
+            RefusalClass::TooLarge,
+            format!(
+                "a commit puts at most 15 MiB into its request, not {} bytes",
+                commit.size
+            ),
+        ));
+    }
+    Ok(commit)
+}
+
+/// The length of `bytes` bytes as standard base64 with padding.
+const fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+/// A statement of `bytes` bytes and its signature, as the request carries
+/// them.
+const fn signed_len(bytes: usize) -> usize {
+    base64_len(bytes) + base64_len(SIGNATURE_BYTES)
+}
+
+/// A key's grant to `device_id`, as the request will carry it once it is
+/// sealed: its length depends on no key.
+fn grant_len(input: &CommitInput<'_>, grant: &KeyToGrant, device_id: &str) -> usize {
+    let statement = Grant {
+        account: input.list.account_id().to_owned(),
+        signer: input.signer.to_owned(),
+        grant_type: grant.grant_type,
+        device_id: device_id.to_owned(),
+        device_pub: [0; 32],
+        kid: grant.kid.clone(),
+        scope_hmac: grant.scope_hmac,
+        dir_counter: grant.dir_counter,
+        sealed_hash: Hash32([0; 32]),
+    };
+    signed_len(statement.encode().len())
+        + base64_len(ENCAPPED_KEY_BYTES)
+        + base64_len(SEALED_KEY_BYTES)
+}
+
+/// [`Commit::size`] of a commit built on `input`.
+fn size_of(input: &CommitInput<'_>, commit: &Commit) -> usize {
+    let statements = commit
+        .requests()
+        .map(|request| signed_len(request.bytes().len()));
+    let texts = commit
+        .rows
+        .iter()
+        .map(|row| row.value_c1.len() + row.name_c1.len());
+    let grants = commit.grants.iter().flat_map(|grant| {
+        may_be_granted(input.list, grant.scope.as_ref())
+            .into_iter()
+            .map(move |device_id| grant_len(input, grant, device_id))
+    });
+    statements.chain(texts).chain(grants).sum()
 }
 
 /// The committed list of names: the `atem.names` row of `global`, opened

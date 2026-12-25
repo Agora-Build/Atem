@@ -20,8 +20,9 @@ mod support;
 use std::collections::BTreeSet;
 
 use atem_client::credentials::commit::{
-    Change, Commit, CommitInput, Confirmation, CredKey, DeletedRow, KeyToGrant, ScopeState,
-    StoredRow, build_commit, build_commit_with_nonces, grant_request, grant_request_with_ikm,
+    Change, Commit, CommitInput, Confirmation, CredKey, DeletedRow, KeyToGrant, MAX_COMMIT_SIZE,
+    ScopeState, StoredRow, build_commit, build_commit_with_nonces, grant_request,
+    grant_request_with_ikm,
 };
 use atem_client::credentials::floor::Floor;
 use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
@@ -53,11 +54,13 @@ use atem_client::credentials::{
 use atem_client::encoding::{Hash32, hex};
 use atem_client::hpke;
 use atem_client::membership::{
-    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Role, ServiceScope,
-    draft_on, service_add, sign_entry,
+    Action, Entry, HostNow, HostRecord, Member, MemberKind, Membership, Project, Role,
+    ServiceScope, draft_on, project_set, service_add, sign_entry,
 };
 use atem_client::repo::{remote_label, repo_key_of_remote};
 use atem_client::{KeyId, KeyProvider, SoftwareKeys};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -3098,6 +3101,203 @@ fn a_new_index_keys_refusals_are_in_their_order() {
         let refused = books.build(&list, &[rotate("0a1b2c3d")]).unwrap_err();
         assert_eq!((refused.code(), refused.reason.as_str()), refusal);
     }
+}
+
+// ---------------------------------------------------- a commit's size
+
+/// The committed list with `actions` added, each signed one ms after the
+/// last.
+fn list_with(v: &Value, actions: Vec<Action>) -> Membership {
+    let keys = list_keys(v);
+    let mut list = device_list();
+    for (i, action) in actions.iter().enumerate() {
+        let draft = list.draft("mgr-1", T0 + 200 + i as u64, action);
+        let entry = sign_entry(&keys, &KeyId::new("mgr-1"), draft).unwrap();
+        let eval = list.evaluate_objects(&[entry.object().clone()], &list_now());
+        assert_eq!(eval.stop, None, "{action:?}");
+        list = eval.next;
+    }
+    list
+}
+
+fn add_host(v: &Value, host_id: &str) -> Action {
+    let host_key = list_keys(v).public_key(&KeyId::new("host-old/host"));
+    let host = HostRecord {
+        host_id: host_id.into(),
+        host_trust_gen: 1,
+        host_key: host_key.unwrap(),
+        machine: None,
+    };
+    Action::AddHost { host }
+}
+
+/// A commit's size is the length of every text its request carries, with
+/// each key's grant sealed, signed and written to every host it goes to:
+/// the constants of a grant (its statement for that host, a signature, the
+/// two sealed parts) are what one sealed here has.
+#[test]
+fn a_commits_size_is_the_text_its_request_carries() {
+    let v = vectors();
+    let keys = signer_keys(&v);
+    // A second host, whose id is longer, and a project on the first.
+    let project = Project {
+        id: "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3".into(),
+        name: "DialF".into(),
+        address: "dialf".into(),
+        hosts: vec!["dev-1".into()],
+        messaging: false,
+        repos_hash: None,
+    };
+    let list = list_with(
+        &v,
+        vec![
+            add_host(&v, "a-second-host-with-a-longer-id"),
+            project_set(project, T0 + 201).unwrap(),
+        ],
+    );
+    let account = an_account(&list, &keys);
+    let commit = account
+        .build(
+            &list,
+            &[
+                Change::DeleteScope {
+                    scope: Scope::host("host-old").unwrap(),
+                },
+                Change::NewIndexKey {
+                    key: cred_key("0a1b2c3d", 0x2a),
+                },
+            ],
+        )
+        .unwrap();
+    let text = |bytes: &[u8]| STANDARD.encode(bytes);
+    let signed = |request: &CredStatementRequest| {
+        let signature = sign_cred_statement(&keys, &KeyId::new("mgr-1"), request).unwrap();
+        text(request.bytes()) + &text(&signature)
+    };
+    let mut body: Vec<String> = commit.requests().map(signed).collect();
+    for row in &commit.rows {
+        body.push(row.value_c1.clone());
+        body.push(row.name_c1.clone());
+    }
+    let project = Scope::project("3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3").unwrap();
+    let repo = Scope::repo("github.com/agora-build/dialf").unwrap();
+    let mut grants = Vec::new();
+    for host in list.hosts() {
+        let device = Device {
+            device_id: host.host_id.clone(),
+            device_pub: device(&v).device_pub,
+        };
+        for grant in &commit.grants {
+            // A project's key goes to its hosts, a host's own to that host.
+            let first = host.host_id == "dev-1";
+            let own = Some(Scope::host("dev-1").unwrap());
+            if !first && (grant.scope == own || grant.scope.as_ref() == Some(&project)) {
+                continue;
+            }
+            let key = CredKey::new(&grant.kid, &[7; 32]).unwrap();
+            let (sealed, request) = grant_request(&list, "mgr-1", grant, &key, &device).unwrap();
+            let sealed = text(&sealed.encapped_key) + &text(&sealed.ciphertext);
+            assert_eq!(sealed.len(), 44 + 64);
+            grants.push((grant.scope.clone(), signed(&request) + &sealed));
+        }
+    }
+    // The index key, global's and the repo's to both, the others to one.
+    assert_eq!(grants.len(), 3 * 2 + 2);
+    assert_eq!(
+        grants
+            .iter()
+            .filter(|(scope, _)| scope.as_ref() == Some(&repo))
+            .count(),
+        2
+    );
+    body.extend(grants.into_iter().map(|(_, text)| text));
+    assert_eq!(commit.size(), body.iter().map(String::len).sum::<usize>());
+    // A host scope whose host isn't current is granted to no one, nor is a
+    // project's that the list doesn't hold.
+    let first = |scope: Scope| {
+        let add = Change::AddScope {
+            scope,
+            key: cred_key("2a3b4c5d", 0x13),
+        };
+        first_commit(&list, &account.index, &[add]).unwrap().size()
+    };
+    let nobody = first(Scope::host("host-old").unwrap());
+    assert_eq!(
+        first(Scope::project("9b2e4c10-5a6f-4d3e-8c7b-1f0a2b3c4d5e").unwrap()),
+        nobody
+    );
+    assert!(first(Scope::host("dev-1").unwrap()) > nobody);
+}
+
+/// The size is the last refusal: a commit over it that breaks another rule
+/// is refused for that rule. Here the grants make it: every repo's key may
+/// go to every one of 64 hosts. A new index key is refused so when the
+/// account grew past it in two commits. (The vectors' `size` has the bound
+/// itself, made of rows.)
+#[test]
+fn a_commit_over_its_size_is_refused_last() {
+    let v = vectors();
+    let keys = signer_keys(&v);
+    let hosts = (1..64).map(|n| add_host(&v, &format!("{n:0>128}")));
+    let list = list_with(&v, hosts.collect());
+    let repos = |numbers: std::ops::Range<usize>| -> Vec<Change> {
+        numbers
+            .map(|n| Change::AddScope {
+                scope: Scope::repo(&format!("example.com/repo/{n}")).unwrap(),
+                key: cred_key(&format!("{n:08x}"), 0x16),
+            })
+            .collect()
+    };
+    let mut account = Books {
+        index: commit_index(&v),
+        directory: None,
+        scopes: vec![],
+    };
+    let refused = |account: &Books, changes: &[Change]| {
+        let refusal = account.build(&list, changes).unwrap_err();
+        (refusal.code(), refusal.reason)
+    };
+    let malformed = |reason: &str| ("malformed", reason.to_owned());
+    let too_large = |(code, reason): (&str, String)| {
+        assert_eq!(code, "too_large");
+        let size = reason
+            .strip_prefix("a commit puts at most 15 MiB into its request, not ")
+            .and_then(|rest| rest.strip_suffix(" bytes"))
+            .unwrap_or_else(|| panic!("{reason}"));
+        assert!(size.parse::<usize>().unwrap() > MAX_COMMIT_SIZE);
+    };
+    too_large(refused(&account, &repos(0..1024)));
+    assert_eq!(
+        refused(&account, &repos(0..1025)),
+        malformed("more than 1,024 entries")
+    );
+
+    let mut changes = repos(0..200);
+    changes.push(Change::AddScope {
+        scope: Scope::host("dev-1").unwrap(),
+        key: cred_key("5e6f7081", 0x16),
+    });
+    changes.push(put_for_session(
+        &Scope::host("dev-1").unwrap(),
+        "FOR_ONE",
+        "session-1",
+    ));
+    account.commit(&list, &keys, &changes);
+    account.commit(&list, &keys, &repos(200..400));
+    let rotation = [Change::NewIndexKey {
+        key: cred_key("0a1b2c3d", 0x2a),
+    }];
+    too_large(refused(&account, &rotation));
+    let host = account
+        .scopes
+        .iter_mut()
+        .find(|state| !state.rows.is_empty());
+    let host = host.unwrap();
+    host.rows[0] = renamed_row(&list, &keys, host, &host.rows[0], "OTHER");
+    assert_eq!(
+        refused(&account, &rotation),
+        ("mismatch", "a row's display name isn't its name".to_owned())
+    );
 }
 
 // ------------------------------------------------ who holds which key

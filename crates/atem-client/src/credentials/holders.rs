@@ -24,6 +24,7 @@
 use super::index::Scope;
 use super::statements::id_ok;
 use super::{CredResult, Refusal};
+use crate::membership::Membership;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A live project, as far as its credentials' keys go.
@@ -110,6 +111,27 @@ impl ListView {
             }
         }
         scopes
+    }
+}
+
+/// The current hosts of `list` a key may go to (none: the index key), as a
+/// commit's size counts its grants: a `host` scope's, that host; a
+/// project's, the hosts its entry in the list names; the index key and
+/// `global`'s, every current host. A repo's too: the list doesn't say
+/// which projects hold a repo.
+pub(super) fn may_be_granted<'a>(list: &'a Membership, scope: Option<&Scope>) -> Vec<&'a str> {
+    match scope {
+        Some(Scope::Host(host_id)) => {
+            let host = list.host(host_id);
+            host.iter().map(|host| host.host_id.as_str()).collect()
+        }
+        Some(Scope::Project(project_id)) => {
+            let hosts = list.project(project_id).map(|project| &project.hosts);
+            hosts.into_iter().flatten().map(String::as_str).collect()
+        }
+        None | Some(Scope::Global | Scope::Repo(_)) => {
+            list.hosts().map(|host| host.host_id.as_str()).collect()
+        }
     }
 }
 
