@@ -902,7 +902,7 @@ io_record! {
         /// The host's `atem_device_id`: its device-list `host_id`.
         pub device_id: String,
         pub boot_id: String,
-        /// Empty until auto-unlock tickets (build step 7).
+        /// Always empty: nothing uses it.
         pub ticket: String,
         /// The single-use X25519 key the release is sealed to.
         #[cfg_attr(feature = "wasm", serde(with = "serde_bytes"))]
