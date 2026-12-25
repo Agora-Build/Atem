@@ -464,6 +464,9 @@ struct Host<'a> {
     /// Terminal input sent, in order: (real session id, local, bytes).
     chunks: Vec<(String, bool, Vec<u8>)>,
     dropped_acks: u64,
+    /// A write waits at the PTY hold (`hold_pty_writes`): later writes
+    /// queue behind it and never reach the hold themselves.
+    at_hold: bool,
     asks: Vec<Ask>,
     /// Approval ids the link opened, and how each closed.
     approvals_opened: Vec<String>,
@@ -934,6 +937,7 @@ impl<'a> Host<'a> {
             vars: HashMap::new(),
             chunks: Vec::new(),
             dropped_acks: 0,
+            at_hold: false,
             asks: Vec::new(),
             approvals_opened: Vec::new(),
             approvals_closed: HashMap::new(),
@@ -1397,6 +1401,42 @@ impl<'a> Host<'a> {
         }
     }
 
+    /// The writes that reached the PTY hold so far: the worker's hook
+    /// leaves one `held_write` line each (`test_hooks::hold_writes`).
+    fn held_writes(&self) -> usize {
+        std::fs::read_to_string(self.sandbox.faults.join("used"))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| *line == "held_write")
+            .count()
+    }
+
+    /// For a terminal `input` sent while PTY writes are held and none
+    /// waits at the hold yet: the count of held writes before it.
+    fn input_for_the_hold(&self, json: &Value) -> Option<usize> {
+        (json["type"] == "terminal"
+            && json["data"]["op"] == "input"
+            && !self.at_hold
+            && self.sandbox.faults.join("hold").exists())
+        .then(|| self.held_writes())
+    }
+
+    /// Waits until the input just sent reached the PTY hold, so the steps
+    /// after it (the clock, a local input) find it admitted, however slow
+    /// the host is. An answer from the host instead (a refusal) ends the
+    /// wait too.
+    fn until_at_hold(&mut self, before: usize) {
+        let queued = self.queue.len();
+        let deadline = Instant::now() + SETTLE_COUNTERS;
+        while self.held_writes() == before
+            && self.queue.len() == queued
+            && Instant::now() < deadline
+        {
+            self.pump(Duration::from_millis(20));
+        }
+        self.at_hold = self.held_writes() > before;
+    }
+
     fn advance(&mut self, ms: u64) {
         self.clock += ms;
         let temp = self.sandbox.clock.with_extension("tmp");
@@ -1477,8 +1517,14 @@ impl<'a> Host<'a> {
                 self.router.astation.close(self.router.link);
                 self.attach(attachment)?;
             }
-            "hold_pty_writes" => self.marker("hold", true),
-            "flush_pty_writes" => self.marker("hold", false),
+            "hold_pty_writes" => {
+                self.at_hold = false;
+                self.marker("hold", true);
+            }
+            "flush_pty_writes" => {
+                self.at_hold = false;
+                self.marker("hold", false);
+            }
             "fail_next_pty_enqueue" => self.marker("fail_next_enqueue", true),
             "fail_next_pty_write_after_partial" => self.marker("fail_next_partial", true),
             "turn_complete" => {
@@ -2139,8 +2185,12 @@ impl<'a> Host<'a> {
         match action {
             "send" => {
                 client_ok(arg)?;
+                let held = self.input_for_the_hold(&step["json"]);
                 self.send(&step["json"]);
                 self.pump(Duration::from_millis(50));
+                if let Some(before) = held {
+                    self.until_at_hold(before);
+                }
             }
             "expect" | "expect_all" => {
                 let (ty, matches) = if action == "expect" {
