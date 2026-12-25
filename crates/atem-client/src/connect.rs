@@ -606,8 +606,10 @@ pub struct Attached {
     unlock: HashMap<String, UnlockAsked>,
     /// `key_get` and `key_put` requests awaiting their answers, by `id`.
     keys: HashMap<String, KeysAsked>,
-    /// `work_resume`, `work_done` and `activity_list` requests awaiting
-    /// their answers, by `id` (designs/messages-and-tasks.md §9, §12).
+    /// `work_resume`, `work_done` and `activity_list` requests, and the
+    /// `work_cancel`, `work_query`, `message_query` and `work_interrupt`
+    /// sent by their own methods, awaiting their answers, by `id`
+    /// (designs/messages-and-tasks.md §4.2, §9, §12).
     items: HashMap<String, crate::session::items::Request>,
     /// An `activity_list` was answered on this attachment: the host may
     /// send `activity_changed`.
@@ -760,7 +762,11 @@ impl Attached {
     /// `unlock_get` and `unlock_answer`, and `work_resume`, `work_done` and
     /// `activity_list`, are checked first, as their own
     /// methods check them: against the features the host advertised, with
-    /// their request tracked until the host answers.
+    /// their request tracked until the host answers. A `work_cancel`,
+    /// `work_query`, `message_query` or `work_interrupt` sent here is host
+    /// work's request, its answer read in host work's shape; their own
+    /// methods ([`Attached::send_work_cancel`] and the three beside it)
+    /// expect the one status shape.
     pub fn send(&mut self, message: &Value, now_ms: u64) -> Result<Vec<u8>, ConnectError> {
         let data = &message["data"];
         if message["type"] == "session" && data["op"] == "unlock_get" {
@@ -1444,6 +1450,78 @@ impl Attached {
         Ok((id, self.send_item_request(request, now_ms)?))
     }
 
+    /// `work_cancel`: cancel a task or a message, `item_id` either one's id
+    /// ([`crate::session::items::Request::WorkCancel`];
+    /// designs/messages-and-tasks.md §9, §10). Only to a host that
+    /// advertised `host.work`. The answer, a `host_work_result` with the
+    /// item's status (`{"kind":"item","item"}`), arrives as a `session`
+    /// [`Event::Family`] message (read it with
+    /// [`crate::session::items::Response::from_data`]); an answer in
+    /// another shape, or for another item, fails the record. The same op
+    /// through [`Attached::send`] is host work's request, answered and
+    /// checked in host work's shape.
+    pub fn send_work_cancel(
+        &mut self,
+        item_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_cancel(&id, &self.host_target(), item_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_query`: a task's status
+    /// ([`crate::session::items::Request::WorkQuery`];
+    /// designs/messages-and-tasks.md §4.2). Only to a host that advertised
+    /// `host.work`. As [`Attached::send_work_cancel`].
+    pub fn send_work_query(
+        &mut self,
+        task_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_query(&id, &self.host_target(), task_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `message_query`: a message's status
+    /// ([`crate::session::items::Request::MessageQuery`];
+    /// designs/messages-and-tasks.md §4.2). Only to a host that advertised
+    /// `host.messages`. As [`Attached::send_work_cancel`]; for a message to
+    /// `astation` a member device reads, the answer's item carries the
+    /// message's content too (§4.3).
+    pub fn send_message_query(
+        &mut self,
+        message_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::message_query(&id, &self.host_target(), message_id);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
+    /// `work_interrupt`: interrupt a task's running turn, and with
+    /// `rollback`, a fresh UUID v4 other than the task's, queue a rollback
+    /// task under that id ([`crate::session::items::Request::WorkInterrupt`];
+    /// host-work-v1 §11.2, designs/messages-and-tasks.md §4.2). Only to a
+    /// host that advertised `host.work`, and with `rollback`
+    /// `host.interrupt_rollback` too. As [`Attached::send_work_cancel`]:
+    /// the answer is the interrupted task's status.
+    pub fn send_work_interrupt(
+        &mut self,
+        task_id: &str,
+        rollback: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(String, Vec<u8>), ConnectError> {
+        use crate::session::items::Request;
+        let id = new_id();
+        let request = Request::work_interrupt(&id, &self.host_target(), task_id, rollback);
+        Ok((id, self.send_item_request(request, now_ms)?))
+    }
+
     /// `activity_list`: one page of the host's activity list after the
     /// cursor `after` (0 at first), of one project when `project_id` names
     /// it ([`crate::session::items::Request::ActivityList`];
@@ -1475,7 +1553,7 @@ impl Attached {
         }
     }
 
-    /// A `work_resume`, `work_done` or `activity_list`, however it was
+    /// A request of [`crate::session::items::Request`], however it was
     /// built: checked as a host work request is (its fields, the welcome's
     /// host, its feature listed) and tracked until its answer comes. At
     /// most 64 wait at once.
@@ -1504,8 +1582,9 @@ impl Attached {
         Ok(frame)
     }
 
-    /// The answer to a pending `work_resume`, `work_done` or
-    /// `activity_list` (bound to its request as a host work result is), or
+    /// The answer to a pending request of
+    /// [`crate::session::items::Request`] (bound to its request as a host
+    /// work result is), or
     /// an `activity_changed` once an `activity_list` was answered here: a
     /// `session` [`Event::Family`] message. None for any other record,
     /// which the machines below take. A record is parsed here only when one

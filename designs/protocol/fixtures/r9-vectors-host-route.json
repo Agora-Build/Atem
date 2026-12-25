@@ -85,6 +85,53 @@
       "entry_hash": "07395f7b5bce850d394f7d6643475217a4ec9b81992e775eb2cc12b31609c16c",
       "label": "H7_add_host_b",
       "note": "add_host host-b (host-evil's key), host_trust_gen 1, on E6, by dev-mac"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "remove_host",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host_id": "host-a",
+          "prev_hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
+          "seq": 8,
+          "signed_at": 1792400008000,
+          "signer": "dev-mac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "UBvqhd1gF8hZED9pYNvRT8qnb0fvZpa4UTTEycdPcI5zrp3oDlV5QIOhlO3u6P8IEVl5IWXFbLujQM5WWe8IQg"
+      },
+      "entry_hash": "33451ba314f2dac1ee586be1c090efa4c94c9cf4b8ed5ed6d9de091cd966afa5",
+      "label": "H8_remove_rekeyed_host_a",
+      "note": "remove_host host-a on H7_rekey_host_a, by dev-mac: host-a removed at its host_trust_gen 2"
+    },
+    {
+      "entry": {
+        "body": {
+          "account_id": "acct-test-1",
+          "action": "add_host",
+          "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+          "host": {
+            "host_id": "host-a",
+            "host_key": {
+              "alg": "ed25519",
+              "pub": "3qRByoXs3q5KCugpBKEztSy81PInxeea3c3KafAbowg"
+            },
+            "host_trust_gen": 2
+          },
+          "prev_hash": "5ffc366d477a107d6150599beedb706c0a6b0ff44eb0d2c45b4d3c0c8c39775e",
+          "seq": 8,
+          "signed_at": 1792400008000,
+          "signer": "dev-mac",
+          "type": "atem-membership-entry",
+          "v": 1
+        },
+        "sig": "lCR5mMpSVwtkwikOyZ5sB1qyurxb59FT6xHLrUTdyGENXKVkK4M1W1vXxGDMpjn7-x4TB7a8roUJjugGPHW2QA"
+      },
+      "entry_hash": "45e6d5ea176abd7ffea2dd5e0a9eeb321b233f70ca7f527cec31ed974fb842f4",
+      "label": "H8_readd_host_a",
+      "note": "add_host host-a again (host-evil's key), host_trust_gen 2, on H7_remove_host, by dev-mac: a current host again"
     }
   ],
   "host_features": {
@@ -1167,6 +1214,631 @@
           "v": 1
         },
         "note": "one visible character among White_Space (U+3000, U+0020, U+00A0): not blank"
+      }
+    ]
+  },
+  "removed": {
+    "invalid": [
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "malformed",
+        "label": "extra_body_field",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "note": "x",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "-qnGbhwqF3Olxz3ZtSupio9d76TJJWGR5Gl2ZhhRaghbsSUmrw1ax1Di0jBGPtLIqN2oXUZBmhyTrFAb3Mo_CQ"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "a body field beyond the body's (signed), on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "malformed",
+        "label": "short_nonce",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHg",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "pm4YTO8PeC3rcTArV7RRtM6ooTITw1B1c1K3X3yGiC4aN6_xPB69Z7EugUQXkYDYLgjzrTxWg2TiSovAJXe7BA"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "nonce of 31 bytes (signed), on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "wrong_account",
+        "label": "wrong_account",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-other",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "LCEqipEetXCA_uh6lYkBhEvwWD687-sJBXZEsZqnBx7o12N28m-m-_Q6AWc_WUpBVYzuaYQpj3ByQ0NPcWh0DA"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "account_id not the log's (signed by host-a), on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "wrong_account",
+        "label": "wrong_genesis",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "f9244b1b5b4f4eb1ff4aaebad021a0a66ab1a3164762673cb71bba6c74541b94",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "37UE-TxvV9bRtmt0CsNxJfFbwgDXK5pSWG6nFWPt8GNUafxNAQAqEAjfewH8ffOAFMFJZrJjohwsLC4k9aBBAw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "genesis_hash of the substitute chain SUB1 (signed by host-a), on L + H7_remove_host"
+      },
+      {
+        "chain": [],
+        "code": "unknown_host",
+        "label": "current_host",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "the at_head proof on L: host-a is a current host, no removed one"
+      },
+      {
+        "chain": [
+          "H7_rekey_host_a"
+        ],
+        "code": "unknown_host",
+        "label": "current_host_after_rekey",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
+                "seq": 7
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "RKVp84GgiXuG8Hcas3oWJ78zWYfh-M9uKt2-PXdQYCS0S-9TorMi6pEuOofbmakqaOZzNZRTPywLTG9lljJEAA"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "the after_rekey proof on L + H7_rekey_host_a: host-a is current at host_trust_gen 2"
+      },
+      {
+        "chain": [
+          "H7_remove_host",
+          "H8_readd_host_a"
+        ],
+        "code": "unknown_host",
+        "label": "readded_host",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "the at_head proof (the key of the removed generation) on L + H7_remove_host + H8_readd_host_a: host-a is a current host again"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "unknown_host",
+        "label": "never_a_host",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-evil",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "ZM0Gs2Rg2PjSIezm-VZHJT08a1J8mj56s67RcIm4TvAOFwdPRNe3R8ErCdEA-oHtevefPO1ZesYGbJlU5T03Cw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "host-evil was never a host (signed by its own key), on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "bad_signature",
+        "label": "another_hosts_key",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "dHKkVOEAUqGE8cVLXaUDvM5QOGpbDVpahdfCpqtCIC0IHMx6DDlt4EJbI57me_KyzKr4Wkql2yaxLy7FCvACAg"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "host-a's body signed by host-evil's key, on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "bad_signature",
+        "label": "tampered",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "other-atem",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "sna0kIyn_XGrsq1EAQaD9v4poH-aUrJHy__gD_M-OlgAhm4JnZ8shZvGDyfYiAm-tl6i4jGnUeHtXngXFEvTBg"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "atem_id changed after signing, on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_rekey_host_a",
+          "H8_remove_rekeyed_host_a"
+        ],
+        "code": "bad_signature",
+        "label": "old_key_of_a_rekeyed_host",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "the at_head proof (host_trust_gen 1's key) on L + H7_rekey_host_a + H8_remove_rekeyed_host_a: only the key of the newest add_host before the removal counts"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "stale_log",
+        "label": "stale_log",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "33451ba314f2dac1ee586be1c090efa4c94c9cf4b8ed5ed6d9de091cd966afa5",
+                "seq": 8
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "ivhL2Wwf6zmVCsdpx7l5lkz8i1LxusLjRwoLUEKl3WY84p0g7HLCb_R8V963yEoZguPw9Dr0PQg2utbFMbg-CQ"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "host-a's proof at head H8_remove_rekeyed_host_a (seq 8), beyond the verifier's head (7)"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "fork",
+        "label": "fork",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "b8eae6a0f904a2b7bda1c988147ac05ccf7b7f18ec52b1f7773a215dc18940a7",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "1JRhWBkglJE-YwANI3eyqWZsY2FYEIC_Q9Y6hHYDGzZg6nKpEKep0GfZbY0fy1ROE-o_lVA5x5HsXS4yXFtlAg"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "head C6_mac: seq 6 but not E6, on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "nonce_mismatch",
+        "label": "nonce_mismatch",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "8H0VPD11mmKU2kCgB-DnbbbYgas4CO8DUjrr8FqZ-BTd3E1d2Y3OawJMEGkk7kf3l4s5Ga14KG3xfRjBKMCxCw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "another nonce than the challenge's (an old one), on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "room_mismatch",
+        "label": "room_mismatch",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-other",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "Zyn7zwkOQqGHh2S4FeFoK-sKj7V8Kuxveyc6okCj81g9Pdu0zkiiIHBi6FxS_XvRK0LPwQVA_dInNJ7KKfjpDw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "another room than the challenge's, on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "code": "atem_id_mismatch",
+        "label": "atem_id_mismatch",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "other-atem-00000000",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "_u-KxDWkfJt-ld9tCjXhoVHuCtP41HY5JpQTcAwarBRRXCPN814DthvOWd1poCFmNRt5RNETXok0mL2Uho7vCg"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "reason": "another atem_id than the relay's, on L + H7_remove_host"
+      }
+    ],
+    "note": "A removed host's proof (designs/projects.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
+    "valid": [
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "expect": {
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "removed_at_seq": 7
+        },
+        "label": "at_head_before_the_removal",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "c1d106a27493e7132ec6378de222b1622e6eab24a752a14207f3471c1f4fa3a5",
+                "seq": 6
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "qc0I7kevOvHfFBWxnEWc77yaFTDCtrOeSTkETUsXmTcJEDSFbTjmBM8rnESPgh5VtiHnN1jG3Onysof7w6uICw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "note": "the at_head proof (head E6) on L + H7_remove_host: host-a, removed at seq 7, signed with the key of its add_host (host_trust_gen 1)"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "expect": {
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "removed_at_seq": 7
+        },
+        "label": "at_ancestor",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "7cc348b5991f0995cb2a7b9300202dc8323733484fc49bfd264800447a2d4e3d",
+                "seq": 2
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "x_z_Q08M7ZQrJbjBZWKufJRotz6LfjyFpgMlrFuW6AMb8uEcALliRKMtd8el24hWPr7J5-CAIuyd054zrbYECw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "note": "the at_ancestor proof (head E2) on L + H7_remove_host"
+      },
+      {
+        "chain": [
+          "H7_remove_host"
+        ],
+        "expect": {
+          "host_id": "host-a",
+          "host_trust_gen": 1,
+          "removed_at_seq": 7
+        },
+        "label": "at_the_removal",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "5ffc366d477a107d6150599beedb706c0a6b0ff44eb0d2c45b4d3c0c8c39775e",
+                "seq": 7
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "fDM43PnYjDkbpfGFhDculimWxbm9uuhH3KdjCiZTXDdtg5c2InZ2_YXRvpK0SmGeVsABYnVnksT4DaToJTD7Aw"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "note": "host-a's proof at head H7_remove_host itself: the head rule is verify_host_route's (the verifier's head or an ancestor), whatever the host's standing at it"
+      },
+      {
+        "chain": [
+          "H7_rekey_host_a",
+          "H8_remove_rekeyed_host_a"
+        ],
+        "expect": {
+          "host_id": "host-a",
+          "host_trust_gen": 2,
+          "removed_at_seq": 8
+        },
+        "label": "rekeyed_then_removed",
+        "message": {
+          "op": "host_route",
+          "proof": {
+            "body": {
+              "account_id": "acct-test-1",
+              "atem_id": "hosta-0000000-1a2b3c4d",
+              "genesis_hash": "93501542f5f9f4a7ce3d08f79e267d4d80df3f8e35ae852f47216e3cc559cd89",
+              "head": {
+                "hash": "f1ad4b75425ebc0be194ff5a85c795ec87449ee7460eabdc4705f91e494cf5fc",
+                "seq": 7
+              },
+              "host_id": "host-a",
+              "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+              "room": "astation-test-1",
+              "type": "atem-host-route",
+              "v": 1
+            },
+            "sig": "RKVp84GgiXuG8Hcas3oWJ78zWYfh-M9uKt2-PXdQYCS0S-9TorMi6pEuOofbmakqaOZzNZRTPywLTG9lljJEAA"
+          },
+          "type": "relay",
+          "v": 1
+        },
+        "note": "the after_rekey proof (new key, head H7_rekey_host_a) on L + H7_rekey_host_a + H8_remove_rekeyed_host_a: removed at seq 8, at the host_trust_gen of its newest add_host"
       }
     ]
   },

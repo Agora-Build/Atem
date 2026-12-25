@@ -21,6 +21,15 @@
 //! Only a verified proof gives a route. A query-string `atem_id`, the room
 //! code, a login or an old pairing never does; nothing falls back.
 //!
+//! A host the list removed gets no route: [`verify_host_route`] refuses its
+//! proof `unknown_host`. A Station that still answers such a host's
+//! `membership_fetch` for 60 seconds, up to the entry that removed it, so
+//! the host reads its removal (`designs/projects.md` §10), checks who is
+//! asking with [`verify_removed_host_route`]: the same proof, the same
+//! checks in the same order with the same codes, except that the host must
+//! be one the list removed, its key the one its newest `add_host` before
+//! the removal names. It gives no route.
+//!
 //! A Station that doesn't serve the route's account (the delegated
 //! host-work design III.5: an account disabled at Agora.Build, or no
 //! Agora.Build owner at this Station) refuses a proof **that verified**
@@ -39,7 +48,7 @@ use crate::canonical::{self, Numbers};
 use crate::domain::SignLabel;
 use crate::encoding::{Hash32, b64u, b64u_decode_array};
 use crate::error::{Error, Result};
-use crate::membership::{Head, Membership};
+use crate::membership::{Action, Head, HostRecord, Membership};
 use crate::provider::{KeyId, KeyProvider};
 use crate::signed::SignedObject;
 
@@ -79,9 +88,12 @@ pub enum HostRouteRefusal {
     /// `account_id` or `genesis_hash` isn't the log's.
     WrongAccount,
     /// `host_id` isn't a current host (`add_host`, not removed) at the log's
-    /// head.
+    /// head. From [`verify_removed_host_route`]: it isn't a removed host
+    /// there (a current host, or one no `add_host` ever named).
     UnknownHost,
-    /// `sig` doesn't verify with the host's newest `host_channel_key`.
+    /// `sig` doesn't verify with the host's newest `host_channel_key` (a
+    /// removed host's: the key of its newest `add_host` before the
+    /// removal).
     BadSignature,
     /// `head` is beyond the verifier's head: its log is behind (fetch, then
     /// challenge again).
@@ -517,13 +529,7 @@ pub fn verify_host_route(
     expected_room: &str,
     expected_atem_id: &str,
 ) -> std::result::Result<HostRoute, HostRouteRefusal> {
-    let object = SignedObject::parse(proof_json).map_err(|e| match e {
-        Error::UnknownType => malformed("type"),
-        Error::TooLarge => malformed("too large"),
-        Error::Strict(_) => malformed("not strict JSON"),
-        Error::Malformed(what) => malformed(what),
-        _ => malformed("proof"),
-    })?;
+    let object = parse_proof(proof_json)?;
     verify_object(
         log,
         &object,
@@ -531,6 +537,17 @@ pub fn verify_host_route(
         expected_room,
         expected_atem_id,
     )
+}
+
+/// A `proof` as received, read strictly as a signed object.
+fn parse_proof(proof_json: &[u8]) -> std::result::Result<SignedObject, HostRouteRefusal> {
+    SignedObject::parse(proof_json).map_err(|e| match e {
+        Error::UnknownType => malformed("type"),
+        Error::TooLarge => malformed("too large"),
+        Error::Strict(_) => malformed("not strict JSON"),
+        Error::Malformed(what) => malformed(what),
+        _ => malformed("proof"),
+    })
 }
 
 /// [`verify_host_route`] of a whole `host_route` relay message (exact
@@ -558,6 +575,61 @@ pub fn verify_host_route_message(
     )
 }
 
+/// A verified proof by a host the list removed
+/// ([`verify_removed_host_route`]): who signed it, never a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedHostRoute {
+    pub host_id: String,
+    /// The trust generation of the host's newest `add_host` before its
+    /// removal, whose key signed the proof.
+    pub host_trust_gen: u64,
+    /// The `seq` of the `remove_host` entry that removed it.
+    pub removed_at_seq: u64,
+}
+
+/// Verifies a `proof` (`{"body","sig"}` as received) as a **removed**
+/// host's: everything [`verify_host_route`] checks, in its order and with
+/// its codes, against the same inputs, except the host. `host_id` must be
+/// a host the log removed and hasn't added again (`unknown_host` for a
+/// current host and for a host no `add_host` ever named), and `sig` must
+/// be by the key its newest `add_host` before the removal names
+/// (`bad_signature`). The answer names the host, that `add_host`'s trust
+/// generation and the `seq` of the `remove_host` that removed it; it is no
+/// route ([`RelayReply::ok`] takes none of it).
+pub fn verify_removed_host_route(
+    log: &Membership,
+    proof_json: &[u8],
+    expected_nonce: &[u8; NONCE_BYTES],
+    expected_room: &str,
+    expected_atem_id: &str,
+) -> std::result::Result<RemovedHostRoute, HostRouteRefusal> {
+    let object = parse_proof(proof_json)?;
+    let (body, host_trust_gen) = verify_object_of(
+        log,
+        &object,
+        expected_nonce,
+        expected_room,
+        expected_atem_id,
+        Membership::removed_host,
+    )?;
+    // A removed host's newest `remove_host` is the one that removed it: the
+    // verifier takes a `remove_host` only of a current host.
+    let removed_at_seq = log
+        .entries()
+        .iter()
+        .rev()
+        .find(|entry| {
+            matches!(&entry.action, Action::RemoveHost { host_id } if *host_id == body.host_id)
+        })
+        .map(|entry| entry.seq)
+        .ok_or(HostRouteRefusal::UnknownHost)?;
+    Ok(RemovedHostRoute {
+        host_id: body.host_id,
+        host_trust_gen,
+        removed_at_seq,
+    })
+}
+
 fn verify_object(
     log: &Membership,
     object: &SignedObject,
@@ -565,6 +637,32 @@ fn verify_object(
     expected_room: &str,
     expected_atem_id: &str,
 ) -> std::result::Result<HostRoute, HostRouteRefusal> {
+    let (body, _) = verify_object_of(
+        log,
+        object,
+        expected_nonce,
+        expected_room,
+        expected_atem_id,
+        Membership::host,
+    )?;
+    Ok(HostRoute {
+        host_id: body.host_id,
+        head: body.head,
+    })
+}
+
+/// The one order of checks, for a current host's proof (`host_of`:
+/// [`Membership::host`]) and a removed host's
+/// ([`Membership::removed_host`]): the body and the trust generation of the
+/// record whose key signed it.
+fn verify_object_of(
+    log: &Membership,
+    object: &SignedObject,
+    expected_nonce: &[u8; NONCE_BYTES],
+    expected_room: &str,
+    expected_atem_id: &str,
+    host_of: for<'a> fn(&'a Membership, &str) -> Option<&'a HostRecord>,
+) -> std::result::Result<(HostRouteBody, u64), HostRouteRefusal> {
     if object.label() != SignLabel::HostRoute {
         return Err(malformed("type"));
     }
@@ -575,9 +673,7 @@ fn verify_object(
     if body.account_id != log.account_id() || body.genesis_hash != log.genesis_hash() {
         return Err(HostRouteRefusal::WrongAccount);
     }
-    let host = log
-        .host(&body.host_id)
-        .ok_or(HostRouteRefusal::UnknownHost)?;
+    let host = host_of(log, &body.host_id).ok_or(HostRouteRefusal::UnknownHost)?;
     object
         .verify(&host.host_key)
         .map_err(|_| HostRouteRefusal::BadSignature)?;
@@ -598,8 +694,6 @@ fn verify_object(
     if body.atem_id != expected_atem_id {
         return Err(HostRouteRefusal::AtemIdMismatch);
     }
-    Ok(HostRoute {
-        host_id: body.host_id,
-        head: body.head,
-    })
+    let host_trust_gen = host.host_trust_gen;
+    Ok((body, host_trust_gen))
 }

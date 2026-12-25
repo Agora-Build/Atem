@@ -1324,3 +1324,212 @@ fn send_item_ops_through_the_binding() {
     assert_eq!(changed.entry.status, ItemStatus::Working);
     assert!(!conn.is_closed());
 }
+
+/// `ClientConnection::send_work_cancel`, `send_work_query`,
+/// `send_message_query` and `send_work_interrupt` (designs/messages-and-tasks.md
+/// §4.2, §9, §10; host-work-v1 §11.2) through the binding, the test host
+/// answering in the one status shape: refused without their feature
+/// (`host.work`; `host.messages` for a message's query;
+/// `host.interrupt_rollback` too for an interrupt's rollback), nothing
+/// sealed; checked as the host reads them before sealing; each answer a
+/// `host_work_result` read with `item_result_read`, a message's query's
+/// with the message's content; an answer in host work's own shape closes
+/// the channel.
+#[test]
+fn send_cancel_query_and_interrupt_through_the_binding() {
+    use atem_client::session::host_work::{INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
+    use atem_client::session::items::{Content, Item, Kind, Reason, Response, ResultBody, Status};
+    use atem_client::session::messages::FEATURE as MESSAGES_FEATURE;
+    use atem_client::session::r9::Welcome;
+    use atem_client_ffi::AtemError;
+    use atem_client_ffi::items::{ItemInfo, ItemKind, ItemResult, ItemStatus, item_result_read};
+    use atem_client_ffi::types::ClientEvent;
+    use serde_json::Value;
+    const TASK: &str = "aaaaaaaa-0000-4000-8000-0000000000a1";
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-0000000000a4";
+    const MESSAGE: &str = "aaaaaaaa-0000-4000-8000-0000000000a6";
+    const ROLLBACK: &str = "aaaaaaaa-0000-4000-8000-0000000000a7";
+    const AT: u64 = 1_793_264_005_000;
+    fn answer(data: &Value, attachment_gen: &str, channel_id: &str, item: Item) -> Value {
+        Response {
+            id: ANSWER.into(),
+            re: data["id"].as_str().unwrap().into(),
+            host: serde_json::from_value(data["host"].clone()).unwrap(),
+            attachment_gen: attachment_gen.into(),
+            channel_id: channel_id.into(),
+            result: ResultBody::Item(item),
+        }
+        .to_json()
+    }
+    // The named item's status, in the one status shape.
+    fn serve(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let task = data["task_id"].as_str().unwrap_or_default();
+        let item = |kind, status, reason| Item::new(task, kind, status, reason, 8, AT).unwrap();
+        let item = match data["op"].as_str() {
+            Some("work_cancel") if task == MESSAGE => {
+                item(Kind::Message, Status::Cancelled, Some(Reason::BySender))
+            }
+            Some("work_cancel") => item(Kind::Task, Status::Cancelled, Some(Reason::ByOwner)),
+            Some("work_query") => item(Kind::Task, Status::Working, None),
+            Some("work_interrupt") => item(Kind::Task, Status::Paused, Some(Reason::Interrupted)),
+            _ => Item::new(
+                data["message_id"].as_str().unwrap(),
+                Kind::Message,
+                Status::Consumed,
+                None,
+                1,
+                AT,
+            )
+            .unwrap()
+            .with_content(Content {
+                text: "The build is green; say when to tag.".into(),
+                context: Vec::new(),
+                from_session: Some("ses-aaaaaaaaaaaa".into()),
+            })
+            .unwrap(),
+        };
+        vec![answer(data, attachment_gen, channel_id, item)]
+    }
+    // Host work's own answer to a `work_query`: no item.
+    fn host_works(data: &Value, attachment_gen: &str, channel_id: &str) -> Vec<Value> {
+        let item = Item::new(TASK, Kind::Task, Status::Working, None, 3, AT).unwrap();
+        let mut sent = answer(data, attachment_gen, channel_id, item);
+        sent["data"]["result"] = serde_json::json!({"kind": "task", "task": {"task_id": TASK}});
+        vec![sent]
+    }
+    type Serve = fn(&Value, &str, &str) -> Vec<Value>;
+    type Features = fn(&mut Welcome);
+    let attach = |features: Option<Features>, items: Option<Serve>| {
+        let log = log_l();
+        let mut core = host_core();
+        core.welcome_override = features;
+        core.items = items;
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn)
+    };
+    let request_refused = |e: AtemError| match e {
+        AtemError::Request { detail } => detail,
+        other => panic!("not a request refusal: {other:?}"),
+    };
+    let no_feature = "host feature not available";
+
+    let (_, _, conn) = attach(None, None);
+    for refused in [
+        conn.send_work_cancel(TASK.into(), 1_000),
+        conn.send_work_query(TASK.into(), 1_000),
+        conn.send_message_query(MESSAGE.into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), None, 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), no_feature);
+    }
+    assert!(!conn.is_closed());
+    // `host.work` alone: no message's query, no rollback.
+    let work_only: Features = |w| w.features.push(WORK_FEATURE.into());
+    let (_, _, conn) = attach(Some(work_only), None);
+    for refused in [
+        conn.send_message_query(MESSAGE.into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some(ROLLBACK.into()), 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), no_feature);
+    }
+    conn.send_work_interrupt(TASK.into(), None, 1_000).unwrap();
+
+    let all: Features = |w| {
+        w.features
+            .extend([WORK_FEATURE, MESSAGES_FEATURE, INTERRUPT_ROLLBACK_FEATURE].map(String::from))
+    };
+    let (mut core, mut host, conn) = attach(Some(all), Some(serve));
+    // A request the host's reader would refuse is refused before sealing.
+    for refused in [
+        conn.send_work_cancel("task-1".into(), 1_000),
+        conn.send_work_query("task-1".into(), 1_000),
+        conn.send_message_query("message-1".into(), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some(TASK.into()), 1_000),
+        conn.send_work_interrupt(TASK.into(), Some("undo-1".into()), 1_000),
+    ] {
+        assert_eq!(request_refused(refused.unwrap_err()), "invalid_request");
+    }
+    let mut answered = |out: atem_client_ffi::types::Outgoing| -> ItemInfo {
+        let events: Vec<ClientEvent> = host
+            .on_frame(&mut core, &out.frame)
+            .frames
+            .into_iter()
+            .flat_map(|reply| conn.on_frame(reply, 1_000).unwrap())
+            .collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let ClientEvent::Family { family, op, json } = &events[0] else {
+            panic!("a family event: {events:?}");
+        };
+        assert_eq!(
+            (family.as_str(), op.as_deref()),
+            ("session", Some("host_work_result"))
+        );
+        let answer = item_result_read(json.clone()).unwrap();
+        assert_eq!((answer.id.as_str(), answer.re), (ANSWER, out.id));
+        let ItemResult::Item { item } = answer.result else {
+            panic!("the answer is the item's status");
+        };
+        item
+    };
+    let reason = |item: &ItemInfo| item.reason.as_ref().map(|r| r.text.clone());
+    let item = answered(conn.send_work_cancel(TASK.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, reason(&item)),
+        (
+            TASK,
+            ItemKind::Task,
+            ItemStatus::Cancelled,
+            Some("by owner".into())
+        )
+    );
+    let item = answered(conn.send_work_cancel(MESSAGE.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, reason(&item)),
+        (
+            MESSAGE,
+            ItemKind::Message,
+            ItemStatus::Cancelled,
+            Some("by sender".into())
+        )
+    );
+    let item = answered(conn.send_work_query(TASK.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, item.n),
+        (TASK, ItemKind::Task, ItemStatus::Working, 8)
+    );
+    let item = answered(conn.send_message_query(MESSAGE.into(), 1_000).unwrap());
+    assert_eq!(
+        (item.id.as_str(), item.kind, item.status, item.n),
+        (MESSAGE, ItemKind::Message, ItemStatus::Consumed, 1)
+    );
+    let content = item.content.expect("the message's content");
+    assert_eq!(content.text, "The build is green; say when to tag.");
+    assert_eq!(content.from_session.as_deref(), Some("ses-aaaaaaaaaaaa"));
+    for rollback in [None, Some(ROLLBACK.to_owned())] {
+        let item = answered(
+            conn.send_work_interrupt(TASK.into(), rollback, 1_000)
+                .unwrap(),
+        );
+        assert_eq!(
+            (item.id.as_str(), item.status, reason(&item)),
+            (TASK, ItemStatus::Paused, Some("interrupted".into()))
+        );
+    }
+    assert!(!conn.is_closed());
+
+    // Host work's own shape is no answer to the typed send.
+    let (mut core, mut host, conn) = attach(Some(all), Some(host_works));
+    let out = conn.send_work_query(TASK.into(), 1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert!(conn.is_closed());
+}

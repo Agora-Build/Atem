@@ -16,13 +16,13 @@ use std::sync::Arc;
 
 use atem_client_ffi::AtemError;
 use atem_client_ffi::station::{
-    AckLedgerHandle, AckTransition, check_control_snapshot_consistency, relay_control_ack,
-    relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
+    AckLedgerHandle, AckTransition, RemovedHostRoute, check_control_snapshot_consistency,
+    relay_control_ack, relay_control_ack_refused, relay_control_sync, relay_control_sync_answers,
     relay_control_sync_refused, relay_control_sync_result, relay_custody_put,
     relay_custody_put_result, relay_custody_put_result_answers, relay_decode_host_features,
     relay_decode_to_host, relay_decode_to_host_with, relay_decode_to_station, relay_heads,
     relay_host_features, relay_membership_fetch, relay_membership_fetch_refused,
-    relay_membership_fetch_result, report_answer,
+    relay_membership_fetch_result, report_answer, verify_removed_host_route,
 };
 use atem_client_ffi::types::{
     ControlAckInfo, ControlEffectKind, ControlEffectResult, ControlResultKind,
@@ -1725,6 +1725,90 @@ fn host_features_vectors_through_the_bindings() {
             case["label"]
         );
     }
+}
+
+/// `r9-vectors-host-route`'s `removed` section through the bindings
+/// (`designs/projects.md` §10): each valid case names its host, the trust
+/// generation of the key that signed and the entry that removed it; each
+/// invalid one is refused `Invalid` with the route proof's code; a nonce
+/// that isn't 32 bytes is refused before the proof is read.
+#[test]
+fn removed_host_route_vectors_through_the_bindings() {
+    let file = load("r9-vectors-host-route");
+    let v = Vectors::load();
+    let now = atem_client_ffi::types::HostClock {
+        wall_ms: 1_793_264_001_000,
+        mono_ms: 1_000,
+        boot_id: "boot-1".into(),
+    };
+    let log_of = |chain: &Value| {
+        let mut wires: Vec<String> = ["E1", "E2", "E3", "E4", "E5", "E6"]
+            .iter()
+            .map(|l| v.wire(l).to_string())
+            .collect();
+        for label in chain.as_array().unwrap() {
+            let entry = file["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["label"] == *label)
+                .unwrap_or_else(|| panic!("no entry {label}"));
+            wires.push(entry["entry"].to_string());
+        }
+        atem_client_ffi::log::MembershipLog::verify(
+            ACCOUNT.into(),
+            genesis_hash().to_hex(),
+            wires,
+            now.clone(),
+        )
+        .unwrap()
+    };
+    let challenge = &file["challenge"];
+    let nonce = unhex32(&s(&challenge["nonce_hex"])).to_vec();
+    let (room, atem_id) = (s(&challenge["room"]), s(&challenge["atem_id"]));
+    let check = |case: &Value| {
+        verify_removed_host_route(
+            log_of(&case["chain"]),
+            case["message"]["proof"].to_string(),
+            nonce.clone(),
+            room.clone(),
+            atem_id.clone(),
+        )
+    };
+    let removed = &file["removed"];
+    let valid = removed["valid"].as_array().unwrap();
+    assert_eq!(valid.len(), 4);
+    for case in valid {
+        assert_eq!(
+            check(case).unwrap(),
+            RemovedHostRoute {
+                host_id: s(&case["expect"]["host_id"]),
+                host_trust_gen: case["expect"]["host_trust_gen"].as_u64().unwrap(),
+                removed_at_seq: case["expect"]["removed_at_seq"].as_u64().unwrap(),
+            },
+            "{}",
+            case["label"]
+        );
+    }
+    let invalid = removed["invalid"].as_array().unwrap();
+    assert_eq!(invalid.len(), 16);
+    for case in invalid {
+        let refused = check(case).unwrap_err();
+        assert!(
+            matches!(&refused, AtemError::Invalid { code, .. } if *code == s(&case["code"])),
+            "{}: {refused:?}",
+            case["label"]
+        );
+    }
+    // The nonce is the challenge's 32 bytes.
+    let short = verify_removed_host_route(
+        log_of(&valid[0]["chain"]),
+        valid[0]["message"]["proof"].to_string(),
+        nonce[..31].to_vec(),
+        room.clone(),
+        atem_id.clone(),
+    );
+    assert_eq!(code(short.unwrap_err()), "malformed");
 }
 
 /// Unlock custody's frames (#234): the bindings read `custody_put` and

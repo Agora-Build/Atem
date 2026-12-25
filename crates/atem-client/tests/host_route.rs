@@ -1,15 +1,17 @@
 //! The host route proof (§R9.7b) beyond the shared vectors: a fresh
 //! challenge round trip, the challenge's own refusals, a frozen verifier,
-//! the builder's bounds. Every proof refusal has a vector
-//! (`r9-vectors-host-route`, run by `vectors.rs`).
+//! the builder's bounds, and a removed host's proof (`designs/projects.md`
+//! §10) checked in the route proof's own order. Every proof refusal has a
+//! vector (`r9-vectors-host-route`, run by `vectors.rs`).
 mod support;
 
-use atem_client::encoding::b64u;
+use atem_client::encoding::{Hash32, b64u};
 use atem_client::host_route::{
-    HostChallenge, HostRouteBody, HostRouteRefusal, MAX_ID_BYTES, host_route_message,
-    sign_host_route, verify_host_route, verify_host_route_message,
+    HostChallenge, HostRouteBody, HostRouteRefusal, MAX_ID_BYTES, RemovedHostRoute,
+    host_route_message, sign_host_route, verify_host_route, verify_host_route_message,
+    verify_removed_host_route,
 };
-use atem_client::membership::Membership;
+use atem_client::membership::{Entry, Head, Membership};
 use atem_client::{KeyId, SignedObject};
 use serde_json::json;
 use support::*;
@@ -25,6 +27,25 @@ fn log_l(v: &Vectors, clock: &Clock) -> Membership {
 
 fn host_a() -> KeyId {
     KeyId::new("host-a/host_key")
+}
+
+/// Log L followed by the host-route vectors' own entries named by `more`
+/// (`H7_remove_host`: host-a removed at seq 7).
+fn log_with(v: &Vectors, clock: &Clock, more: &[&str]) -> Membership {
+    let file = load("r9-vectors-host-route");
+    let mut entries = v.entries(&["E1", "E2", "E3", "E4", "E5", "E6"]);
+    for label in more {
+        let vector = file["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == *label)
+            .unwrap_or_else(|| panic!("no entry {label}"));
+        entries.push(Entry::from_strict(&strict(&vector["entry"])).unwrap());
+    }
+    Membership::verify_chain(ACCOUNT, &v.hash("E1"), &entries, &clock.now)
+        .unwrap()
+        .membership
 }
 
 #[test]
@@ -141,6 +162,215 @@ fn a_frozen_verifier_restores_no_route() {
             ATEM_ID
         ),
         Err(HostRouteRefusal::Frozen)
+    );
+}
+
+/// A removed host's proof (`designs/projects.md` §10): the route proof's
+/// checks in its order with its codes, the host's standing apart. Each
+/// proof here has two faults that sit side by side in the order, and gets
+/// the earlier one's code; where the host's standing isn't one of the two,
+/// the relay's verifier gives a current host's proof of the same faults the
+/// same code.
+#[test]
+fn a_removed_hosts_proof_is_refused_in_the_route_proofs_order() {
+    const ROOM: &str = "astation-test-1";
+    let (v, book, clock) = (Vectors::load(), Book::load(), Clock::at(1_793_264_000_000));
+    let current = log_l(&v, &clock);
+    let removed = log_with(&v, &clock, &["H7_remove_host"]);
+    assert!(removed.host("host-a").is_none() && removed.removed_host("host-a").is_some());
+    let frozen = removed
+        .evaluate(&[strict(v.wire("C6_mac"))], &clock.now)
+        .next;
+    assert!(frozen.frozen().is_some());
+    let challenge = HostChallenge::new(ROOM);
+    let host_evil = KeyId::new("host-evil/host_key");
+
+    // host-a's body at E6 with `change` applied, signed by `key`.
+    let proof = |change: &dyn Fn(&mut HostRouteBody), key: &KeyId| -> Vec<u8> {
+        let mut body = HostRouteBody::at(&current, "host-a", ATEM_ID, &challenge);
+        change(&mut body);
+        sign_host_route(&book.provider, key, &body)
+            .unwrap()
+            .to_json()
+            .to_string()
+            .into_bytes()
+    };
+    let as_removed = |log: &Membership, proof: &[u8]| {
+        verify_removed_host_route(log, proof, &challenge.nonce, ROOM, ATEM_ID).map_err(|e| e.code())
+    };
+    let as_current = |proof: &[u8]| {
+        verify_host_route(&current, proof, &challenge.nonce, ROOM, ATEM_ID).map_err(|e| e.code())
+    };
+    let beyond = |body: &mut HostRouteBody| {
+        body.head = Head {
+            seq: 99,
+            hash: Hash32::from_hex(&"ab".repeat(32)).unwrap(),
+        }
+    };
+    let off_chain = |body: &mut HostRouteBody| body.head.hash = v.hash("C6_mac");
+    let old_nonce = |body: &mut HostRouteBody| body.nonce = [9u8; 32];
+    let other_room = |body: &mut HostRouteBody| body.room = "astation-other".into();
+    let other_atem = |body: &mut HostRouteBody| body.atem_id = "other-atem-00000000".into();
+
+    // The proof alone, with no fault: host-a at its trust generation 1,
+    // removed at seq 7; a current host's is refused, and so is the removed
+    // host's by the relay's verifier.
+    let good = proof(&|_| {}, &host_a());
+    assert_eq!(
+        verify_removed_host_route(&removed, &good, &challenge.nonce, ROOM, ATEM_ID),
+        Ok(RemovedHostRoute {
+            host_id: "host-a".into(),
+            host_trust_gen: 1,
+            removed_at_seq: 7,
+        })
+    );
+    assert_eq!(as_removed(&current, &good), Err("unknown_host"));
+    assert_eq!(
+        verify_host_route(&removed, &good, &challenge.nonce, ROOM, ATEM_ID).map_err(|e| e.code()),
+        Err("unknown_host")
+    );
+    assert!(as_current(&good).is_ok());
+
+    // malformed, then frozen: another signed type, on a frozen list.
+    let other_type = atem_client::SignedObject::sign(
+        &book.provider,
+        &host_a(),
+        json!({"type": "atem-seen", "v": 1, "x": "y"}),
+    )
+    .unwrap()
+    .to_json()
+    .to_string()
+    .into_bytes();
+    assert_eq!(as_removed(&frozen, &other_type), Err("malformed"));
+    // frozen, then wrong_account.
+    let other_account = proof(&|b| b.account_id = "acct-other".into(), &host_a());
+    assert_eq!(as_removed(&frozen, &other_account), Err("frozen"));
+    assert_eq!(as_removed(&frozen, &good), Err("frozen"));
+    // wrong_account, then unknown_host: another account, by a host the
+    // list never held.
+    let both = proof(
+        &|b| {
+            b.account_id = "acct-other".into();
+            b.host_id = "host-evil".into();
+        },
+        &host_evil,
+    );
+    assert_eq!(as_removed(&removed, &both), Err("wrong_account"));
+    // unknown_host, then bad_signature: a current host's body under
+    // another host's key; a host never added, whatever signed.
+    let wrong_key = proof(&|_| {}, &host_evil);
+    assert_eq!(as_removed(&current, &wrong_key), Err("unknown_host"));
+    let never = proof(&|b| b.host_id = "host-evil".into(), &host_evil);
+    assert_eq!(as_removed(&removed, &never), Err("unknown_host"));
+    // bad_signature, then stale_log.
+    let both = proof(&beyond, &host_evil);
+    assert_eq!(as_removed(&removed, &both), Err("bad_signature"));
+    assert_eq!(as_current(&both), Err("bad_signature"));
+    // stale_log, then nonce_mismatch (a head is beyond the list or on it,
+    // never both: `fork` follows `stale_log` with no proof holding the two).
+    let both = proof(
+        &|b| {
+            beyond(b);
+            old_nonce(b)
+        },
+        &host_a(),
+    );
+    assert_eq!(as_removed(&removed, &both), Err("stale_log"));
+    assert_eq!(as_current(&both), Err("stale_log"));
+    // fork, then nonce_mismatch.
+    let both = proof(
+        &|b| {
+            off_chain(b);
+            old_nonce(b)
+        },
+        &host_a(),
+    );
+    assert_eq!(as_removed(&removed, &both), Err("fork"));
+    assert_eq!(as_current(&both), Err("fork"));
+    // nonce_mismatch, then room_mismatch.
+    let both = proof(
+        &|b| {
+            old_nonce(b);
+            other_room(b)
+        },
+        &host_a(),
+    );
+    assert_eq!(as_removed(&removed, &both), Err("nonce_mismatch"));
+    assert_eq!(as_current(&both), Err("nonce_mismatch"));
+    // room_mismatch, then atem_id_mismatch.
+    let both = proof(
+        &|b| {
+            other_room(b);
+            other_atem(b)
+        },
+        &host_a(),
+    );
+    assert_eq!(as_removed(&removed, &both), Err("room_mismatch"));
+    assert_eq!(as_current(&both), Err("room_mismatch"));
+    // atem_id_mismatch alone, the last.
+    let last = proof(&other_atem, &host_a());
+    assert_eq!(as_removed(&removed, &last), Err("atem_id_mismatch"));
+    assert_eq!(as_current(&last), Err("atem_id_mismatch"));
+}
+
+/// The removing entry is the host's newest `remove_host`: a host removed,
+/// added again and removed again is named at its second removal, with the
+/// trust generation of the `add_host` between them, and only that
+/// `add_host`'s key signs for it.
+#[test]
+fn a_host_removed_twice_is_named_at_its_newest_removal() {
+    use atem_client::membership::{Action, sign_entry};
+    const ROOM: &str = "astation-test-1";
+    let (v, book, clock) = (Vectors::load(), Book::load(), Clock::at(1_793_264_000_000));
+    let readded = log_with(&v, &clock, &["H7_remove_host", "H8_readd_host_a"]);
+    assert_eq!(readded.host("host-a").unwrap().host_trust_gen, 2);
+    let body = readded.draft(
+        "dev-mac",
+        1_792_400_009_000,
+        &Action::RemoveHost {
+            host_id: "host-a".into(),
+        },
+    );
+    let again = sign_entry(&book.provider, &KeyId::new("dev-mac/auth"), body).unwrap();
+    let mut entries = readded.entries().to_vec();
+    entries.push(again);
+    let twice = Membership::verify_chain(ACCOUNT, &v.hash("E1"), &entries, &clock.now)
+        .unwrap()
+        .membership;
+    assert_eq!(twice.head().seq, 9);
+    let challenge = HostChallenge::new(ROOM);
+    let signed = |key: &str| {
+        let body = HostRouteBody::at(&readded, "host-a", ATEM_ID, &challenge);
+        sign_host_route(&book.provider, &KeyId::new(key), &body)
+            .unwrap()
+            .to_json()
+            .to_string()
+            .into_bytes()
+    };
+    // H8_readd_host_a names host-evil's key at trust generation 2.
+    assert_eq!(
+        verify_removed_host_route(
+            &twice,
+            &signed("host-evil/host_key"),
+            &challenge.nonce,
+            ROOM,
+            ATEM_ID
+        ),
+        Ok(RemovedHostRoute {
+            host_id: "host-a".into(),
+            host_trust_gen: 2,
+            removed_at_seq: 9,
+        })
+    );
+    assert_eq!(
+        verify_removed_host_route(
+            &twice,
+            &signed("host-a/host_key"),
+            &challenge.nonce,
+            ROOM,
+            ATEM_ID
+        ),
+        Err(HostRouteRefusal::BadSignature)
     );
 }
 

@@ -214,6 +214,10 @@ manifest), `atem-client-<version>-credentials-v1.json` and
 `atem-client-<version>-credentials-device-list-v1.json` (account
 Credentials' formats and the device list their signer classes are judged
 against, §2 "Account Credentials": two new files in the manifest),
+`atem-client-<version>-credentials-host-lock-v1.json` (the host lock
+statement, designs/credentials.md "Lock by hand, and the off switch", over
+that device list, §2 "The host lock statement": a new file in the
+manifest),
 `atem-client-<version>-custody-v1.json` (unlock custody's formats, §2
 "Unlock custody (#234)": a new file in the manifest) and the six
 `atem-client-<version>-r9-control-ack-*.json` (amended for step 4: the
@@ -881,7 +885,7 @@ account key. A service `add` or `set_roles` whose scope holds `launch`,
 
 | call | effect for the app |
 |---|---|
-| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character), else `local:<folder>` (case kept) |
+| `repo_key_of_remote(url)`, `local_folder_key(folder_name)` | a workspace's repo key, as Atem records it: the normalized `origin` remote (`github.com/agora-build/atem`, ASCII lowercase, credentials/port/outer `/`/`.git` dropped until none is left; always a key `project_repos_build` takes, none for a remote with white space or an invisible character, and none for one whose key would hold `@`, `:`, `?` or `#`: nothing is stripped or guessed, so `https://github.com/org/repo.git?x=1#frag` has no key, while `https://user:TOKEN@github.com/org/repo.git` is `github.com/org/repo`; designs/projects.md §3), else `local:<folder>` (case kept) |
 | `repo_key_hash_from_mac(kid, mac)` | **the recommended path**: `h1.<kid>.<hex>` of the HMAC-SHA256 the platform computed with `K` itself (no derived subkey) for the generation `kid` over `repo_key_hash_input(repo_key)`; the key stays in the key store (WebCrypto: `crypto.subtle.sign("HMAC", key, input)`). Memory sync's keyed hash of a repo key |
 | `repo_key_hash(account_key, repo_key)` | the software form, only for an app that already holds `K` bytes in memory (the restore and K-backup flows, as `seal_k_backup` takes them); WASM: `software-keys` builds only |
 | `is_repo_key_hash(text)` | whether `text` has that form |
@@ -1279,7 +1283,7 @@ What an app passes:
   `host_id`), `Project` (`id` its `project_id`, a lowercase UUID v4) or
   `Repo` (`id` a repo key by the core's `is_repo_key`: exactly what
   `repo_key_of_remote` makes of a remote; never a `local:` key, a label
-  or a remote as typed). A scope
+  or a remote as typed, and never text holding `@`, `:`, `?` or `#`). A scope
   outside its rule is `malformed` wherever it is passed: no scope is made
   for it.
 - **A reference**, a string: a named value's name, a connection
@@ -1386,6 +1390,90 @@ vectors' fixed seals and commits with `test-vectors`), and all three suites
 independently; the FFI's `no_lock_during_signing.rs` checks the synchronous
 signer.
 
+### The host lock statement
+
+A manager locks one host by hand, or switches its automatic unlock off,
+with one signed statement per host (designs/credentials.md, "Unlock", the
+part "Lock by hand, and the off switch"; the core's
+`credentials::host_lock`):
+
+`atem-host-lock-v1 = enc(["atem-host-lock-v1", account, signer, host_id, u64(counter), locked, auto, u64(time)])`
+
+signed and put on the wire, `{"statement", "signature"}`, as a credential
+statement is (P-256 ECDSA over SHA-256 of its exact bytes by the signer's
+`auth_key`, 64-byte `r‖s` with low S). `counter` is 1 to 2^62; `locked` and
+`auto` are one byte each, `0x00` or `0x01`; `signer` and `host_id` follow
+the id rule; `time` is the signing time in ms. Every refusal is
+`AtemError.Credential{code, detail}` with a credential statement's codes.
+In JS `counter`, `time` (out), `heldCounter`, `highestSeen` and
+`appliedCounter` are bigints; a request's `time` goes in as a number.
+
+| call | what it does |
+|---|---|
+| `host_lock_parse(statement)` | the statement's fields, `HostLock{account, signer, host_id, counter, locked, auto, time}`, read strictly (`malformed` otherwise, with the reader's reason); nothing is verified |
+| `HostLockRequest(log, signer, host_id, locked, auto, time, previous, key_id)` | the next statement of `host_id` to sign, as an immutable handle (UniFFI Object, a WASM class), built against `log` at its head for `signer` (this app's `device_id`). `previous` is the host's newest statement **as the Station gave it**, a `CredSigned{statement, signature}` (JS: `{statement, signature}`, two `Uint8Array`s), or none (`nil`, `null`) when the host has none. The app passes the Station's bytes through and never verifies or parses them first: the builder checks them. The counter is one above `previous`', or 1. Refused, in this order, the first check that fails deciding: (1) a `host_id` outside the id rule, `malformed`; (2) a `previous` whose statement doesn't read, `malformed` with the reader's reason; (3) the signer's class: `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; then `previous` as a verifier refuses it, each `detail` beginning `the previous statement`: (4) its signer, when it isn't a current manager with a P-256 `auth_key`: absent from the log (`signer_unknown`), in the log with no `auth_key` recorded for it (`signer_not_manager`: a host, the recovery key, a recovery not in effect) or with one that isn't P-256 (`signer_not_p256`, a current manager's too); (5) its signature over its exact bytes under its signer's key, `bad_signature`; (6) its account, the log's, `mismatch`; (7) its host, `host_id`, `mismatch`; (8) its counter at 2^62, which no statement follows, `counter_refused` |
+| `request.confirmation()` | **which confirmation the statement asks, decided by the core**: `Routine` (none) when no flag moves toward access, `Fresh` (the owner's fresh confirmation) when one does (`locked` set to clear, or `auto` clear to set), against: no `previous`, `locked` clear and `auto` set, so a first statement is always `Routine`; a `previous` signed by a current manager with a P-256 `auth_key` at the log's head, its flags (`locked` clear to set, `auto` set to clear, or both flags as they were is `Routine`); a `previous` signed by any other device the log recorded a P-256 `auth_key` for (removed, or without `manage`), which **can't be checked** (credentials.md, "Lock by hand, and the off switch"): its flags aren't trusted, and every statement is `Fresh` but the one with `locked` set and `auto` clear, which is `Routine`. The counter is one above `previous`' in each case |
+| `request.sign_request()` / `request.statement()` / `request.statement_bytes()` / `request.finish(signature)` | the `SignRequest` for `key_id`: purpose **`HostLockRoutine`** (`fresh_confirmation: false`) for a `Routine` statement, else **`HostLock`** (`fresh_confirmation: true`); `label` `atem-host-lock-v1`, `input` the statement itself, no `body_json`. The held statement's fields, for the confirmation; its bytes; the signature normalized to low S once it verifies under the signer's key over the held statement (`bad_signature` otherwise) |
+| `sign_host_lock(provider, request)` (Swift, Kotlin; JS `signHostLock(store, request)` with a `SoftwareKeyStore`, tests and tools only) | the provider asked `sign_request()` at once, then `finish`: the signature, or `signing_failed` when it declines (the owner cancelled) or fails, `bad_signature` when the key isn't the signer's in the log |
+| `verify_host_lock(log, statement, signature, held_counter)` | **a Station's** check, against `log` at its head, holding `held_counter` for the statement's host (0 when it holds none): the statement's fields, or refused, the first check that fails deciding: (1) the parse, `malformed`; (2) the signer's class, a credential statement's: `list_frozen`, `signer_unknown`, `signer_not_manager`, `signer_not_p256`; (3) the signature over the exact bytes, `bad_signature`; (4) the account, the log's, `mismatch`; (5) the counter, exactly one above `held_counter`, `counter_refused`. Not a custodian's: its counter rule is the next call's |
+| `verify_host_lock_for_custodian(log, statement, signature, highest_seen)` | **a custodian's** check of the statement it read from the Station for a request (automatic unlock's condition 2), against `log` at its head: `highest_seen` is the highest counter this custodian has seen for the statement's host (0 when it has seen none; the app keeps it per host and raises it to each accepted statement's counter). Refused as `verify_host_lock` through (4); then (5) the counter, not below `highest_seen`, `counter_refused`. A counter equal to `highest_seen` is the statement the custodian saw already, read again, and is accepted. A statement refused `signer_not_manager` can't be checked (its signer was removed or lost `manage` after the Station took it): the app asks a person, and passes that statement to `HostLockRequest` as `previous` for the one their approval signs. One refused `signer_unknown` names a signer this app's log doesn't hold, which may be behind the Station's: fetch the log and check again |
+| `verify_host_lock_for_host(log, statement, signature, host_id, applied_counter)` | the host's own check, against its committed `log` **at its committed head whatever the log's state** (a frozen log too: this check has no `list_frozen`, so a lock or an off switch still reaches a host whose log froze, and a clearing statement is still judged by its signer's standing there): `host_id` its own id, `applied_counter` the counter of the last statement it applied (0 when none). Refused, the first check that fails deciding: (1) the parse, `malformed`; (2) the signer's class: `signer_unknown`, `signer_not_manager`, `signer_not_p256`, but a statement with `locked` set or `auto` clear, which only takes access away, is also taken from a device that held `manage` at an earlier entry of the log (removed, or without `manage` since), under the `auth_key` the log recorded for it (`signer_not_p256` when that key isn't P-256); (3) the signature, `bad_signature`; (4) the account, `mismatch`; (5) the host, this one, `mismatch`; (6) the counter, above `applied_counter`, `counter_refused` |
+
+An app never decides which statement needs the owner: it asks the purpose
+`sign_request()` carries. `HostLock` asks a fresh confirmation every time
+(show the host and what changes: unlocked by hand, or automatic unlock
+allowed again); `HostLockRoutine` asks none, so the apps also sign it by
+themselves when the Station reports a second copy of the host. A provider
+asked the bare label `atem-host-lock-v1` outside a `HostLockRequest` is
+asked the fresh purpose.
+
+Atem's readings in the core, for Astation's confirmation: the verifiers'
+order is the credential verifiers' (the signer's class and the signature
+before the account); a frozen log refuses `list_frozen` in the builder, in
+a Station's verifier and in a custodian's (a custodian on a frozen log
+releases nothing), and nothing at the host, which judges at its committed
+head; a past manager's key is the one the log recorded for it and must be
+P-256; neither the builder nor a Station's or a custodian's verifier asks
+that `host_id` names a host of the log (the Station keeps a host id's
+statement across a re-pairing: credentials.md, "At pairing"); `time` is any
+8-byte value. On `previous`: the builder checks its signature whoever
+signed it, a current manager's under its key and any other signer's under
+the key the log recorded for it, so a statement whose flags were changed is
+refused (`bad_signature`) and never decides a confirmation; a `previous`
+whose signer the log recorded no P-256 `auth_key` for can't have a
+signature that verifies, and is refused with the verifier's code
+(`signer_unknown` for a signer absent from the app's log, which may be
+behind the Station's: fetch the log and build again); with no `previous`
+the builder can't tell a host that has no statement from a Station that
+withheld one: a statement at counter 1 is then refused by a Station that
+holds one and by a host that applied one. A custodian's verifier compares
+counters only: a statement at exactly `highest_seen` is taken as the one
+seen already, whatever it says.
+
+Adding `SigningPurpose.HostLock` and `HostLockRoutine` and the
+`SignLabelKind` `HostLock` is a source change for an app that switches
+over them exhaustively.
+
+Tests: `credentials/host-lock-v1.json` (10 statements read and written
+exactly; the 28 the reader refuses; the builder's 89 cases, each with the
+`previous` a Station gave (`{statement, signature}` or null), its counter,
+its confirmation and its RFC 6979 signature byte for byte, or its refusal:
+25 routine, 23 fresh, 41 refused, among them no `previous`, one that
+verifies in every pair of states, one that can't be checked in every pair
+of states (a removed manager's, a member's without `manage`, a service's),
+and forged ones (flags changed under the old signature, a current
+manager's and a removed one's); the 40 cases of a Station's verifier, the
+42 of a custodian's and the 48 of the host's own, 11 of them on a frozen
+list, with each function's refusal codes in their order), over
+`credentials/device-list-v1.json` and its keys, runs in the core's
+`tests/host_lock.rs` (which also pins every adjacent pair of each order,
+and a demoted manager and a removed Ed25519 one, which the vectors' list
+doesn't hold, at the host, frozen too, and as the signer of `previous`),
+the FFI's `tests/host_lock.rs` and all three suites (CryptoKit's and the
+JDK's signatures checked to verify);
+`python3 -I scripts/gen-host-lock-vectors.py --check` checks the file
+independently.
+
 ### Unlock custody (#234)
 
 Built (`atem_client_ffi::custody` and `push`'s unlock hint over the core's
@@ -1450,6 +1538,15 @@ UTF-8 is refused `malformed`, never changed), `relay_custody_put_result`
 and `relay_custody_put_result_answers(put, result)` (§9 "Custody puts"). The
 per-device read's challenge is Astation's format; the core reserves only
 its label, `custody_read_label()` (`astation-custody-read-v1`).
+
+**Astation's own labels, reserved.** Two more labels are Astation's, as
+the read challenge's is: the core gives each as a string and builds, signs
+and reads nothing under it, and no Atem label equals either.
+
+| Function (WASM) | Label | What Astation signs under it |
+|---|---|---|
+| `rows_request_label()` (`rowsRequestLabel`) | `astation-rows-request-v1` | an app's request to its Station for memory, skill and vault rows, by its device's `auth_key` (designs/memory-and-vault-scopes.md) |
+| `host_unlocked_label()` (`hostUnlockedLabel`) | `astation-host-unlocked-v1` | a custodian's report to its Station that a host accepted its grant and was unlocked (designs/credentials.md "Unlock") |
 
 **Unlock, for a custodian:**
 
@@ -1671,7 +1768,8 @@ agent uses the same field seal: there is one definition.
   says which key a text needs; nothing is authenticated until it opens.
 - `project_repos_build(project_id, repos)` → `ProjectReposData{project_id,
   repos, document, repos_hash}`: a new document with a fresh random salt, the
-  repos (canonical repo keys, any order, 1 to 256, each once) sorted by bytes.
+  repos (canonical repo keys, any order, 1 to 256, each once; a key holds
+  none of `@`, `:`, `?` and `#`) sorted by bytes.
   Build one whenever a project's repos change. `document` is its exact bytes:
   never encode it again.
 - `project_repos_read(document)` reads bytes strictly;
@@ -1721,23 +1819,29 @@ package (UniFFI and WASM). Vectors
 | `item_status_info(status)` | `ItemStatusInfo{name, in_receipt, message, task}`: its wire name, whether a receipt may carry it (never `sent` or `relayed`), and whether a message or a task can have it |
 | `item_finished(kind, status)` | whether an item of that kind with that status is finished (§5): `completed` or `cancelled`, or, for a message, `consumed`. The one answer to "is this item over": a status alone doesn't say |
 | `item_reason_read(status, text)` | the reason beside a status (§6), `ItemReason{text, kind, host, k, n, sessions, turn_over}`: `kind` an `ItemReasonKind`, one of the table's 23 or `Unknown` for a text the table doesn't hold beside that status (show `text` as it is); `host` for `<host> is offline`, `k` and `n` for `taken by <k> of <n> agents`, `sessions` for `several agents match: <session ids>`; `turn_over` for a Paused task's reason, false while its turn waits for a person, true once the turn is over and a person decides (`send_work_resume`, `send_work_done` or a cancel). None for a text no reason may be (empty, over 256 bytes, a control or format character) |
-| `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on that host, from 1; `content` (`ItemContent{text, context, from_session}`: text that isn't blank, or at least one context snapshot) only on a message to `astation` read by a manager (§4.3) |
+| `item_read(item_json)` | an item's status on one host as a channel request is answered (§4.2), `ItemInfo{id, kind, status, reason, n, at, content}`: `n` the status's counter on the target host, from 1, or 0 for a sending host's own status before the target's first receipt (`sent` and `relayed` only with `n` 0; `n` 0 only with `sent`, `relayed` or `cancelled`); `content` (`ItemContent{text, context, from_session}`: text that isn't blank, or at least one context snapshot) only on a message to `astation` read by a manager (§4.3) |
 | `item_replaces(n, held_n)` | whether a status with counter `n` replaces the one held with `held_n` for the same item on the same host: the higher counter wins (§7) |
 | `item_address_parse(text)` | an address (§3): `ItemAddress` `Astation` (the word `astation`, any case) or `Project{project, host, repo, session}` (`project[/host[/repo[/session]]]`); a repo part holds no control or format character and no white space |
 | `item_address_format(project, host, repo, session)` | the text `item_address_parse` reads back as those parts; a repo or session part needs the host part |
 | `item_target_session(account_id, atem_device_id, host_trust_gen, session_id, process_gen)`, `item_target_project(account_id, atem_device_id, host_trust_gen, project_id, repo, session)` | a channel request's `target` (§4.2) as canonical JSON: the welcome's host triple with one session named directly, or a project's id with an address's repo and session parts |
 | `ClientConnection::send_work_resume(task_id, request_id, now)`, `send_work_done(task_id, request_id, now)` | → `Outgoing{id, frame}`: a person's decision about a task Paused with its turn over (§9): deliver it to its agent again, or take it as done as it stands. Only to a host listing `host.work` (else `Request`, "host feature not available", nothing sealed); `request_id` a UUID v4 the app keeps, the same request again returning the task's status |
+| `ClientConnection::send_work_cancel(item_id, now)` | → `Outgoing{id, frame}`: cancel a task or a message (§9, §10), `item_id` either one's id. Only to a host listing `host.work`. Answered with the item's status in the one status shape (`item_result_read`) |
+| `ClientConnection::send_work_query(task_id, now)`, `send_message_query(message_id, now)` | → `Outgoing{id, frame}`: a task's status, a message's status (§4.2). Only to a host listing `host.work`; `host.messages` for a message's. Answered as a cancel is; a message to `astation` a member device reads comes with its `content` (§4.3) |
+| `ClientConnection::send_work_interrupt(task_id, rollback_task_id, now)` | → `Outgoing{id, frame}`: interrupt a task's running turn (host-work-v1 §11.2), answered with the task's status. Only to a host listing `host.work`. With `rollback_task_id`, a fresh UUID v4 other than `task_id`, the host also queues a rollback task under that id (follow it with `send_work_query`); that form goes only to a host listing `host.interrupt_rollback` too |
 | `ClientConnection::send_activity_list(project_id, after, now)` | → `Outgoing{id, frame}`: the host's activity entries with `seq` above `after` (0 for the start), of one project with `project_id`, at most 64 a page (§12). Only to a host listing `host.activity` |
-| `item_result_read(message_json)` | the answer to one of the three, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
+| `item_result_read(message_json)` | the answer to one of the seven, a `session` `Family` event with `op` `host_work_result` (its `json`, the whole session message): `ItemResultMessage{id, re, result}`, `result` an `ItemResult` `Item{item}` or `Activity{page}` (`ActivityPage{entries, next, more}`: ask again with `next` as `after` while `more`) |
 | `activity_changed_read(message_json)` | after an answered `activity_list`, each change arrives on that channel as a `session` `Family` event with `op` `activity_changed`: `ActivityChangedMessage{id, entry}`. The app gets every `activity_changed` the host sends on that channel: the host decides which changes follow (the channel's latest answered `activity_list`), and the bindings filter none by project |
 | `activity_entry_read(entry_json)` | one entry (§12), `ActivityEntry{seq, id, kind, project_id, from, to, status, reason, n, created_at, changed_at}`: `from` an `ActivityFrom{sender, session}`, `to` an `ActivityTo` `Host{host_id, sessions}` or `Astation`; any of the eight statuses, `n` 0 before the target's first receipt (`sent`, `relayed`, or a `cancelled` the host recorded itself), else from 1; no text, context or answer |
-| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the three requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check, and whether a result answers a request (not the channel binding, which only the connection has). Each takes the whole session message |
+| `item_request_check(message_json)`, `item_request_available(message_json, features)`, `item_result_answers(request_json, result_json)` | the checks the connection applies, for a message an app holds: the seven requests' strict reader (nothing returned; one it refuses is `Invalid{malformed}` with why as its `detail`), its feature check (a `work_interrupt` with `rollback` needs `host.interrupt_rollback` beside `host.work`), and whether a result answers a request: the status of the item it names, a task's for a decision, a `work_query` and a `work_interrupt` (never the rollback task's), a task's or a message's for a `work_cancel`, a message's for a `message_query`, which alone may come with the message's content (not the channel binding, which only the connection has). Each takes the whole session message |
 
-The connection tracks each of the three requests: a result that doesn't
-answer it (another task or kind, a page that doesn't follow the cursor or
+The connection tracks each of the seven requests: a result that doesn't
+answer it (another item or kind, a page that doesn't follow the cursor or
 the project asked for) fails `on_frame` with `malformed` and closes the
 channel, and an `activity_changed` before an `activity_list` was answered
-on the attachment is refused the same way. A refused request arrives as
+on the attachment is refused the same way. `work_cancel`, `work_query`,
+`message_query` and `work_interrupt` are tracked so only when their own
+sends made them: the same op through the generic `send` is host work's
+request, its answer read in host work's shape. A refused request arrives as
 `ClientEvent::Error` with `re` its `id`. A refused value is
 `Invalid{malformed}` with the core's reason as its `detail` (the member or
 rule that refuses it, the vectors' `why`); JSON that isn't strict is
@@ -1749,6 +1853,9 @@ reason's `kind` its snake_case name, `"unknown"` included), `ItemResult`,
 `itemFinished(kind, status)` takes the two wire names, `itemRequestCheck`
 throws for a refused request, and
 `sendWorkResume(taskId, requestId, nowMs)`, `sendWorkDone`,
+`sendWorkCancel(itemId, nowMs)`, `sendWorkQuery(taskId, nowMs)`,
+`sendMessageQuery(messageId, nowMs)`,
+`sendWorkInterrupt(taskId, rollbackTaskId?, nowMs)` and
 `sendActivityList(projectId?, after, nowMs)` are the sends. The receipt a
 host seals in an `atem-result` (§7) and a target's reader are the core's
 only (hosts read them), not exported.
@@ -1778,10 +1885,12 @@ feature `host`, never in an app build. JS: `verifyAstationMessageHint`,
 with `software-keys`.
 
 Tests: `host-work/items-v1.json` runs in the core's `tests/items.rs` and
-the FFI's `tests/items.rs`, and in three checks of each conformance suite
+the FFI's `tests/items.rs`, and in four checks of each conformance suite
 (every status and reason; items, entries and addresses read and targets
-built; the three requests, their results and `activity_changed`, with an
-unattached connection refusing each send); `r9-vectors-push-hint`'s
+built; the seven requests, their results and `activity_changed`, with an
+unattached connection refusing each send; `work_cancel`, `work_query`,
+`message_query` and `work_interrupt` with their features, a rollback's
+gate, their answers and their sends); `r9-vectors-push-hint`'s
 `astation_message*` in the core's `tests/astation_message_hint.rs`, the
 FFI's `tests/astation_message_hints.rs` (the host's builder byte for byte
 with `host` and `test-vectors`) and two checks of each suite (both
@@ -1789,7 +1898,9 @@ verifiers, open, acks; the 29 refusals with the book, sequences, refused
 facts, the other kinds). The typed sends run against the test host in the
 core's `tests/client_e2e.rs` and the FFI's
 `tests/no_lock_during_signing.rs` (refused without the features, a
-decision's status read, a page and an `activity_changed` read).
+decision's status read, a page and an `activity_changed` read; a cancel's,
+a query's and an interrupt's status read, a message's query's with its
+content, an answer in host work's own shape refused).
 
 ### Control records (delegated host work)
 
@@ -2084,13 +2195,15 @@ errors: ProviderError.Cancelled{reason} | UnknownKey | OpenFailed | Failed{reaso
   | `StationBinding` | a native manager's Station binding proof (`atem-station-binding`, §2 "A manager's Station binding proof"): it decides which Agora.Build account's state controls whether a Station serves this account's hosts; the body is the Station's challenge, checked by the core (show the Station, the action, the R9 account, the Agora.Build account in `subject`, for a transfer the old owner too, and that line) | fresh, every time: never the 5-minute reuse |
   | `Credentials` | a manager's account Credentials statement (`atem-cred-row-v1`, `atem-cred-manifest-v1`, `atem-scope-directory-v1`, `atem-cred-grant-v1`, §2 "Account Credentials"), signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()` and what the app knows: the scope, the names, what changes; for a grant, the host and the scope); one confirmation may cover one write's statements | fresh, every time: never a cached approval |
   | `CredentialsRoutine` | a statement of a credentials commit the core found routine (§2 "Account Credentials", credentials.md "The two kinds"): a connection's new secret in the same scopes (its public fields and its sessions as committed), ended sessions taken from a `sessions` row, or connections' entries with no scope added to the list of names, and nothing else; the same labels and input as `Credentials`, no `body_json`. Asked only by `CredCommit.sign_requests()` and `sign_cred_commit`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
+  | `HostLock` | a manager's host lock statement that moves a flag toward access (`atem-host-lock-v1`, §2 "The host lock statement"): `locked` cleared (a host locked by hand unlocked) or `auto` set (automatic unlock allowed again), or any statement but `locked` set with `auto` clear after a previous statement that can't be checked, signed over its fields by a current manager's P-256 key; no `body_json` (show the request's `statement()`: the host and what changes) | fresh, every time: never a cached approval |
+  | `HostLockRoutine` | a host lock statement the core found routine: `locked` set, `auto` cleared, or both flags as the host's previous statement had them (after a previous statement that can't be checked, only `locked` set with `auto` clear); the same label and input as `HostLock`, no `body_json`. Asked only by `HostLockRequest.sign_request()` and `sign_host_lock`, never chosen by the app | routine: no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `UnlockGrant` | a custodian's unlock grant (`atem-unlock-grant-v2`, §2 "Unlock custody (#234)"): one host's storage key released to one unlock request, signed over its fields by the custodian's P-256 `auth_key`; `body_json` always present (refuse an `UnlockGrant` request without it): the statement's fields, `confirmations` (`["fresh"]`, or `["fresh","stale_key"]`) and for a copy beyond W `stale_key{days, host, date}`. Ask each confirmation in order and sign only once each was given: the stale-key one is distinct, after the first, states the key's age in days, the host and the date (normative; the wording is the app's: "If <host> was used after <date>, deny and reset it"), never remembered, batched or reused | fresh, every time: never the 5-minute reuse, never in the background or a notification extension |
   | `KeyState` | a manager's `atem-account-state-v2` (§2 "K rotation v2 (#234)"): `enabling` starts a kid's migration on every host, `on` finishes it; signed over its fields by the manager's P-256 `auth_key`; no `body_json` (the statement isn't JSON): the kid and the mode are `KeyStatementRequest.statement()` | routine (owner decision 2026-12-20, #234): no confirmation; the Mac signs it in the background, a phone while Astation is in the foreground |
   | `KeyGrant` | a manager's `atem-grant-v2`: one listed kid's `K` sealed to one host's device key, answering its `key_needed` hint over its channel; no `body_json`: show the host and the kid from `statement()` | routine (owner decision 2026-12-20, #234): it hands a key the account already shares to a host the device list holds current, so the Mac signs it in the background, a phone while Astation is in the foreground |
 
   `fresh_confirmation` is true for every purpose but `Channel`,
   `NativeMail`, `HostSigning`, `ServiceControl`, `VerifierReport`,
-  `CredentialsRoutine`, `KeyState` and `KeyGrant`. A control record's purpose comes from
+  `CredentialsRoutine`, `HostLockRoutine`, `KeyState` and `KeyGrant`. A control record's purpose comes from
   the signer its body names, never from the key asked. A fresh confirmation covers exactly `body_json` (show the
   account, head and seq, applicant keys, roles, scope, expiry); a changed
   body needs a new one; never in the background or a notification
@@ -2305,7 +2418,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (228 checks in JS, 230 in Kotlin and in Swift: the same 228
+- **Conformance** (235 checks in JS, 237 in Kotlin and in Swift: the same 235
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2329,7 +2442,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 228 and 230 above): `custody/custody-v1.json`'s
+  language, of the 235 and 237 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2344,7 +2457,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 228 and 230 above):
+  conformance checks per language, of the 235 and 237 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2357,13 +2470,13 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 228 and 230
+  core and the FFI; five conformance checks per language, of the 235 and 237
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fourteen conformance checks per language, of the 228 and 230 above):
+  fourteen conformance checks per language, of the 235 and 237 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 20 a scope refuses, 18 of them in Kotlin and Swift, whose scope kind
@@ -2385,6 +2498,24 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   host and the recovery key as signers (`signer_not_manager`) and verifies a
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
+- **The host lock statement** (`tests/host_lock.rs` in the core and the
+  FFI; five conformance checks per language, of the 235 and 237 above):
+  `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
+  the 10 statements read strictly and the 28 the reader refuses, by
+  `host_lock_parse`, the three verifiers and the builder; a manager's
+  `HostLockRequest` over the builder's 89 cases, each given the vectors'
+  `previous` as it is, with its counter, the confirmation it asks, the
+  purpose its signer is asked (`HostLockRoutine` or `HostLock`), the
+  vectors' signature finished and verified by a Station's and a
+  custodian's verifier, and the synchronous signer (41 refused before
+  signing; a frozen list and forged previous statements among them; after
+  a previous statement a custodian can't check, 14 fresh and 7 routine);
+  the 40 cases of `verify_host_lock`, the 42 of
+  `verify_host_lock_for_custodian` (11 accepted, two of them the highest
+  seen again) and the 48 of `verify_host_lock_for_host` (13 accepted, three
+  of them on a frozen list, where eight more are refused and none
+  `list_frozen`), each refusal with its class and reason (§2 "The host lock
+  statement").
 - **Host mail** (planned, host role; four conformance checks per language,
   of the 70 and 72 above): every entry of `r9-vectors-host-envelope`
   extends log L to its hash, the builders reproduce every `built` object
@@ -2398,7 +2529,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 228 and 230 above): every
+  checks in JS, nine in Kotlin and Swift, of the 235 and 237 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2476,7 +2607,10 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grammar (`every_snapshot_case_through_the_binding`); and
   `r9-vectors-host-route`'s `host_features` through `relay_host_features`
   and `relay_decode_host_features`
-  (`host_features_vectors_through_the_bindings`).
+  (`host_features_vectors_through_the_bindings`), and its `removed`
+  section through `verify_removed_host_route`
+  (`removed_host_route_vectors_through_the_bindings`; one conformance
+  check per language, of the 235 and 237 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
@@ -2846,6 +2980,7 @@ and opens no gate.
 | `relay_heads(feeds, membership)` | each covering feed's `RelayFeedHead{origin, feed_id, head, station_time}` (at most 64, a feed once) and the device list's `LogHead`. Send it on every (re)connection, every 30 seconds and at once when a record is stored. `membership` is the stored log's `LogHead` exactly: the host compares `seq` and hash (**Atem's reading, for Astation**, step 4, 2026-11-13; host-work-v1 §11.4, "The gate") |
 | `relay_membership_fetch_result(head, entries)` | the device list's head and the entries after the host's `after` (signed objects' JSON), at most 64: an R9.3 carriage |
 | `relay_control_sync_refused(code)`, `relay_membership_fetch_refused(code)`, `relay_control_ack_refused(code)` | a refusal of that call on this link (`code`: `RelayRefusalCode::Forbidden`, the only one); never send an empty page or an ack instead. `relay_decode_to_host` reads them as `ControlSyncRefused{code}`, `MembershipFetchRefused{code}`, `ControlAckRefused{code}` |
+| `verify_removed_host_route(log, proof_json, nonce, room, atem_id)` (WASM `verifyRemovedHostRoute`) | a route proof (`{"body","sig"}`, the `proof` of a `host_route` message as received) checked as a **removed** host's, against your own list, your challenge (`nonce`, its 32 bytes: Swift `Data`, Kotlin `ByteArray`, JS `Uint8Array`; `room`) and the connection's `atem_id`: `RemovedHostRoute{host_id, host_trust_gen, removed_at_seq}` (JS `{hostId, hostTrustGen, removedAtSeq}`), the host, the trust generation of its newest `add_host` before the removal, whose key signed, and the `seq` of the `remove_host` that removed it. For the Station that refused the route `unknown_host` and still answers that host's `membership_fetch` for 60 seconds, up to and including that entry (`designs/projects.md` §10); it gives no route. Every check of the route proof (session-v1 R9.7b) in its order with its codes, as `Invalid{code}`: `malformed`, `frozen`, `wrong_account`, `unknown_host` (no removed host at your head: a current host, one added again, or one never added), `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`, `room_mismatch`, `atem_id_mismatch`; a `nonce` that isn't 32 bytes is `Invalid{malformed}` before the proof is read. Vectors: `r9-vectors-host-route`'s `removed` |
 | `relay_control_sync(request_id, origin, feed_id, after)`, `relay_control_ack(ack)`, `relay_membership_fetch(after)`, `relay_decode_to_host(message)` | the host's side, for tests and other hosts (`request_id`: the caller's, a fresh lowercase UUID v4 for every call; `relay_decode_to_host` reads a page as `ControlSyncResult{request_id, origin, feed_id, after, head, station_time, records}`) |
 | `relay_decode_to_host_with(message, accept)` | `relay_decode_to_host` with the fields `RelayAccept{mailbox}` turns on: `RelayToHostWithMailbox{message, mailbox}`, `message` as `relay_decode_to_host` reads it and, beside a `heads` read with `mailbox: true` on a connection whose host announced `host.senders` (`host_features`), the host's own `RelayMailboxHead{mailbox_id, head}` when the Station announces one (`None` otherwise; host-work-v1 §11.5 rule 6, the core's `Heads::decode_with`). With `mailbox: false` it is `relay_decode_to_host` exactly (a `heads` carrying `mailbox` is `Invalid{unknown_field}`). The mailbox calls are `relay_mailbox_decode_to_host`'s (below) |
 | `relay_host_features(features)`, `relay_decode_host_features(message)` | a host's `host_features{features}`, sent once after each verified route proof on its connection (`host.senders`, the one defined name): the builder (each name 1 to 64 bytes of `[a-z0-9._-]`, at most 8, distinct) and the Station's strict reader (at most 1 KiB, exactly its four keys), which gives the listed names this build defines and ignores the others; `Invalid{code}` (`too_large`, `not_strict_json`, `malformed`) for anything else, which a Station ignores and logs. Accept it only on a link whose latest route proof verified, and keep it only for that connection: a new proof, a refusal, a suspension or the connection's end retires it |

@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json) and the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) run through the WASM binding
@@ -1812,6 +1813,27 @@ check("Station calls: fixture acks read and write back; pages, heads and fetches
   throwsCode(() => m.relayDecodeToStation(str({ type: "relay", op: "push_hint", hints: [] })), "wrong_message");
   throwsCode(() => m.relayDecodeToStation("{"), "not_strict");
 });
+// designs/protocol/fixtures/r9-vectors-host-route.json's `removed` section
+// (designs/projects.md §10): a route proof checked as a removed host's.
+check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)", () => {
+  const route = load("r9-vectors-host-route");
+  const own = Object.fromEntries(route.entries.map((e) => [e.label, str(e.entry)]));
+  const logOf = (chain) => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...chain.map((label) => own[label])], NOW);
+  const nonce = unhex(route.challenge.nonce_hex);
+  const { room, atem_id: atemId } = route.challenge;
+  const run = (c) => m.verifyRemovedHostRoute(logOf(c.chain), str(c.message.proof), nonce, room, atemId);
+  const { valid, invalid } = route.removed;
+  eq(valid.length, 4, "valid cases");
+  for (const c of valid) {
+    eq(run(c), { hostId: c.expect.host_id, hostTrustGen: c.expect.host_trust_gen, removedAtSeq: c.expect.removed_at_seq }, c.label);
+  }
+  eq(invalid.length, 16, "invalid cases");
+  for (const c of invalid) {
+    const e = throwsCode(() => run(c), c.code);
+    eq([e.kind, e.code], ["invalid", c.code], c.label);
+  }
+  throwsCode(() => m.verifyRemovedHostRoute(logOf(valid[0].chain), str(valid[0].message.proof), nonce.slice(0, 31), room, atemId), "malformed");
+});
 check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance", () => {
   const refusals = [
     [m.relayControlSyncRefused, "control_sync_refused"],
@@ -3049,7 +3071,7 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
-    ["workspaces", "workspace_list", 73],
+    ["workspaces", "workspace_list", 76],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],
@@ -3163,8 +3185,9 @@ check("host work: rollback refusals", () => {
 // designs/protocol/fixtures/host-work/items-v1.json: a message or a task,
 // its eight statuses and their reasons, an item's status and an activity
 // entry as an app reads them, addresses, a channel request's target, and
-// the requests work_resume, work_done and activity_list with their results
-// and activity_changed. No host serves them yet. A refused value is
+// the seven requests (work_resume, work_done, work_cancel, work_query,
+// message_query, work_interrupt and activity_list) with their results and
+// activity_changed. No host serves them yet. A refused value is
 // `malformed` with the core's reason (the vectors' `why`) as its detail.
 const items = loadWork("items-v1");
 const refusedFor = (f, why, what) => {
@@ -3254,9 +3277,14 @@ check("items: every status and reason reads as the vectors say (§5, §6)", () =
   }
 });
 check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)", () => {
-  eq(items.items.length, 19);
+  eq(items.items.length, 26);
   for (const c of items.items) same(itemObject(m.itemRead(str(c.result.item))), c.result.item, c.name);
-  eq(items.items_refused.length, 40);
+  // A sending host's own status of an item it sent, before the target's
+  // first receipt: sent, relayed, or a cancelled it recorded, with n 0.
+  const own = items.items.map((c) => m.itemRead(str(c.result.item))).filter((i) => Number(i.n) === 0);
+  eq(own.length, 7);
+  eq([...new Set(own.map((i) => i.status))].sort(), ["cancelled", "relayed", "sent"]);
+  eq(items.items_refused.length, 47);
   for (const c of items.items_refused) refusedFor(() => m.itemRead(str(c.result.item)), c.why, c.name);
   throwsCode(() => m.itemRead('{"n":1,"n":2}'), "not_strict_json");
   // Of two statuses of one item on one host, the higher counter is kept.
@@ -3297,28 +3325,33 @@ check("items: items, entries and addresses read as the vectors say; targets are 
   }
   eq(built.length, 10, `the refused targets a builder is asked for: ${built}`);
 });
-check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)", () => {
+// A `work_interrupt` that carries a `rollback`: it needs
+// `host.interrupt_rollback` beside its feature, and a gate names it with
+// `rollback: true`.
+const asksRollback = (c) => "rollback" in c.message.data;
+check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)", () => {
   const session = (data) => str({ type: "session", data });
-  eq(items.requests.length, 5);
+  eq(items.requests.length, 11);
   for (const c of items.requests) {
     m.itemRequestCheck(str(c.message));
-    eq(m.itemRequestAvailable(str(c.message), [c.feature]), true, `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), [c.feature]), !asksRollback(c), `${c.name}: its feature`);
+    eq(m.itemRequestAvailable(str(c.message), [c.feature, "host.interrupt_rollback"]), true, `${c.name}: its feature and a rollback's`);
     eq(m.itemRequestAvailable(str(c.message), []), false, `${c.name}: no feature`);
   }
-  eq(items.requests_refused.length, 18);
+  eq(items.requests_refused.length, 34);
   for (const c of items.requests_refused) {
     refusedFor(() => m.itemRequestCheck(str(c.message)), c.why, c.name);
     eq(m.itemRequestAvailable(str(c.message), ["host.work", "host.activity"]), false, c.name);
   }
-  eq(items.gates.length, 7);
+  eq(items.gates.length, 18);
   for (const g of items.gates) {
-    const request = items.requests.find((c) => c.message.data.op === g.request);
+    const request = items.requests.find((c) => c.message.data.op === g.request && asksRollback(c) === (g.rollback === true));
     eq(m.itemRequestAvailable(str(request.message), g.features), g.available, str(g));
   }
   throwsCode(() => m.itemRequestCheck("not json"), "not_strict_json");
   refusedFor(() => m.itemRequestCheck(str(items.requests[0].message.data)), "not a session message", "a request's data alone");
   // A result as the Family event carries it: the whole session message.
-  eq(items.results.length, 6);
+  eq(items.results.length, 18);
   for (const c of items.results) {
     const read = m.itemResultRead(session(c.result));
     eq(read.id, c.result.id, c.name);
@@ -3329,9 +3362,9 @@ check("items: work_resume, work_done and activity_list, their results and activi
     same(body, c.result.result, c.name);
     refusedFor(() => m.itemResultRead(str(c.result)), "not a session message", c.name);
   }
-  eq(items.results_refused.length, 17);
+  eq(items.results_refused.length, 19);
   for (const c of items.results_refused) refusedFor(() => m.itemResultRead(session(c.result)), c.why, c.name);
-  eq(items.answers.length, 21);
+  eq(items.answers.length, 44);
   for (const c of items.answers) eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
   eq(items.activity_changed.length, 3);
   for (const c of items.activity_changed) {
@@ -3351,6 +3384,52 @@ check("items: work_resume, work_done and activity_list, their results and activi
   throwsCode(() => conn.sendWorkDone(task, decision, 1000), "request");
   throwsCode(() => conn.sendActivityList(undefined, 0, 1000), "request");
   throwsCode(() => conn.sendActivityList(undefined, -1, 1000), "malformed");
+});
+check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)", () => {
+  const session = (data) => str({ type: "session", data });
+  // Each of the four with the feature a host lists to serve it.
+  const features = { work_cancel: "host.work", work_query: "host.work", message_query: "host.messages", work_interrupt: "host.work" };
+  const four = items.requests.filter((c) => c.message.data.op in features);
+  eq(four.length, 6);
+  for (const c of four) eq(c.feature, features[c.message.data.op], c.name);
+  eq(four.filter((c) => c.message.data.op === "work_cancel").length, 2, "a cancel of a task, and one of a message");
+  // An interrupt's rollback goes only to a host listing
+  // host.interrupt_rollback too.
+  const rollback = four.filter(asksRollback);
+  eq(rollback.length, 1);
+  eq(rollback[0].message.data.op, "work_interrupt");
+  const asked = str(rollback[0].message);
+  eq(m.itemRequestAvailable(asked, ["host.work", "host.interrupt_rollback"]), true);
+  eq(m.itemRequestAvailable(asked, ["host.work"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.interrupt_rollback"]), false);
+  eq(m.itemRequestAvailable(asked, ["host.delegated", "host.interrupt_rollback"]), false);
+  // The answers: the status of the item the request names.
+  const answers = items.answers.filter((c) => c.request.data.op in features);
+  eq(answers.length, 22);
+  eq(answers.filter((c) => c.answers).length, 12);
+  for (const c of answers) {
+    eq(m.itemResultAnswers(str(c.request), session(c.result)), c.answers, c.name);
+    if (!c.answers) continue;
+    const read = m.itemResultRead(session(c.result));
+    eq(read.result.type, "item", c.name);
+    const d = c.request.data;
+    eq(read.result.item.id, d.op === "message_query" ? d.message_id : d.task_id, c.name);
+  }
+  // A cancel names a task or a message; only a message's query brings a
+  // message's content.
+  const content = answers.filter((c) => c.result.result.item !== undefined && "text" in c.result.result.item);
+  eq(content.map((c) => [c.request.data.op, c.answers]), [["message_query", true], ["work_cancel", false]]);
+  eq(answers.some((c) => c.answers && c.request.data.op === "work_cancel" && c.result.result.item.kind === "message"), true);
+  // The typed sends: a connection that isn't attached refuses each
+  // (`request`); the bindings' Rust tests send them to a host.
+  const conn = new m.ClientConnection("host-a", "native", "dev-phone", "dev-phone/auth", undefined, undefined);
+  const task = rollback[0].message.data.task_id;
+  const message = four.find((c) => c.message.data.op === "message_query").message.data.message_id;
+  throwsCode(() => conn.sendWorkCancel(task, 1000), "request");
+  throwsCode(() => conn.sendWorkQuery(task, 1000), "request");
+  throwsCode(() => conn.sendMessageQuery(message, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, undefined, 1000), "request");
+  throwsCode(() => conn.sendWorkInterrupt(task, rollback[0].message.data.rollback.task_id, 1000), "request");
 });
 
 // ------------------------------------------------------ session descriptors
@@ -3504,13 +3583,13 @@ check("credentials: derivations, remotes and names", () => {
 check("credentials: the four scopes, the lookup's order and the references", () => {
   // A scope takes its own id. The two kinds a typed binding can't write
   // are refused here by the binding's own reader of the scope.
-  eq(cred.scopes.invalid.length, 20);
+  eq(cred.scopes.invalid.length, 21);
   let typed = 0;
   for (const c of cred.scopes.invalid) {
     if (["global", "host", "project", "repo"].includes(c.scope)) typed++;
     eq(credRefusal(() => m.credScopeHmac(credIndex, credScopeOf(c)))[0], "malformed", str(c));
   }
-  eq(typed, 18);
+  eq(typed, 19);
   eq(cred.scopes.order.length, 6);
   for (const c of cred.scopes.order) eq(m.credReadOrder(c.repo ?? null, c.project ?? null, c.host ?? null), credScopesOf(c.order), str(c));
   eq(credRefusal(() => m.credReadOrder(null, "not-a-uuid", null))[0], "malformed");
@@ -4030,6 +4109,195 @@ check("credentials: who holds which key, and what a list's change calls for", ()
   }
 });
 
+// ------------------------------------------------------------ the host lock
+// designs/protocol/fixtures/credentials/host-lock-v1.json (designs/
+// credentials.md, "Lock by hand, and the off switch"), over the credentials
+// vectors' device list: the statement read strictly, a manager's
+// HostLockRequest (the host's previous statement passed as a Station gave
+// it, {statement, signature} or null; its counter, the confirmation the core
+// says it asks and the purpose its signRequest() carries), the signer, and
+// the three verifiers (a Station's, a custodian's, the host's own), every
+// refusal by class and reason: the same checks as Kotlin and Swift.
+// Counters are bigints; a request's time goes in as a number (ms) and comes
+// out a bigint.
+const hl = JSON.parse(readFileSync(join(fixturesDir, "credentials", "host-lock-v1.json"), "utf8"));
+const hlFields = (l) => ({ account: l.account, signer: l.signer, hostId: l.hostId, counter: String(l.counter), locked: l.locked, auto: l.auto, time: String(l.time) });
+const hlFrozen = () => {
+  const frozen = credLog();
+  frozen.extend([str(credList.fork)], { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+  eq(frozen.frozen() != null, true, "the fork freezes the list");
+  return frozen;
+};
+// The vectors' signers: the software store's P-256 is RFC 6979.
+const hlStore = () => {
+  const store = new m.SoftwareKeyStore();
+  for (const mem of hl.inputs.signers) {
+    if (mem.alg === "p256") store.insertP256(mem.device_id, unhex(mem.secret));
+    else store.insertEd25519(mem.device_id, unhex(mem.secret));
+  }
+  return store;
+};
+check("host lock: statements read strictly, and refused by every function that takes one", () => {
+  const log = credLog();
+  eq(hl.statements.length, 10);
+  for (const c of hl.statements) {
+    eq(hlFields(m.hostLockParse(unhex(c.statement))),
+      { account: c.account, signer: c.signer, hostId: c.host_id, counter: c.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+  }
+  eq(hl.parse_refused.length, 28);
+  for (const c of hl.parse_refused) {
+    const statement = unhex(c.statement);
+    const expect = [c.class, c.reason];
+    eq(credRefusal(() => m.hostLockParse(statement)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLock(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForCustodian(log, statement, new Uint8Array(64), 0n)), expect, c.name);
+    eq(credRefusal(() => m.verifyHostLockForHost(log, statement, new Uint8Array(64), "dev-1", 0n)), expect, c.name);
+    const previous = { statement, signature: new Uint8Array(64) };
+    eq(credRefusal(() => new m.HostLockRequest(log, "mgr-1", "dev-1", true, true, 1, previous, "mgr-1")), expect, c.name);
+  }
+});
+check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  const store = hlStore();
+  eq(hl.requests.length, 89);
+  let routine = 0;
+  let fresh = 0;
+  let refused = 0;
+  // After a previous statement that can't be checked (its signer isn't a
+  // current manager): how many asked the fresh confirmation, how many none.
+  const unchecked = [0, 0];
+  for (const c of hl.requests) {
+    const list = c.frozen ? frozen : log;
+    // The previous statement, passed through as a Station gave it.
+    const previous = () => (c.previous === null ? null : { statement: unhex(c.previous.statement), signature: unhex(c.previous.signature) });
+    const build = () =>
+      new m.HostLockRequest(list, c.signer, c.host_id, c.locked, c.auto, Number(c.time), previous(), c.signer);
+    if (c.expect.class !== undefined) {
+      eq(credRefusal(build), [c.expect.class, c.expect.reason], c.name);
+      refused++;
+      continue;
+    }
+    const request = build();
+    // The confirmation, and the purpose the key is asked with.
+    const confirmation = request.confirmation();
+    eq(confirmation, c.expect.confirmation, c.name);
+    if (confirmation === "fresh") fresh++;
+    else routine++;
+    const sr = request.signRequest();
+    eq(sr.purpose, confirmation === "fresh" ? "host_lock" : "host_lock_routine", c.name);
+    eq(sr.freshConfirmation, confirmation === "fresh", c.name);
+    eq(sr.keyId, c.signer, c.name);
+    eq(sr.label, "atem-host-lock-v1");
+    eq(sr.bodyJson ?? null, null, "no body");
+    eq(hex(sr.input), c.expect.statement, "the statement is the input");
+    // The statement: the counter set, the fields as asked.
+    eq(hex(request.statementBytes()), c.expect.statement, c.name);
+    const lock = request.statement();
+    eq(hlFields(lock),
+      { account: hl.inputs.account, signer: c.signer, hostId: c.host_id, counter: c.expect.counter, locked: c.locked, auto: c.auto, time: c.time }, c.name);
+    eq(hlFields(m.hostLockParse(request.statementBytes())), hlFields(lock), c.name);
+    // Signed at once: the vectors' signature, which a Station takes.
+    const signature = m.signHostLock(store, request);
+    eq(hex(signature), c.expect.signature, c.name);
+    eq(hex(request.finish(signature)), c.expect.signature, c.name);
+    eq(hlFields(m.verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1n)), hlFields(lock), c.name);
+    // A custodian that saw the previous statement takes it, and again once
+    // seen.
+    for (const seen of [lock.counter - 1n, lock.counter]) {
+      eq(hlFields(m.verifyHostLockForCustodian(list, request.statementBytes(), signature, seen)), hlFields(lock), c.name);
+    }
+    const before = previous();
+    if (before === null) {
+      eq([String(lock.counter), confirmation], ["1", "routine"], c.name);
+      continue;
+    }
+    const beforeCounter = m.hostLockParse(before.statement).counter;
+    eq(String(lock.counter), String(beforeCounter + 1n), c.name);
+    // One a custodian can't check leaves only `locked` set with `auto` clear
+    // routine.
+    let cantBeChecked = null;
+    try {
+      m.verifyHostLockForCustodian(list, before.statement, before.signature, beforeCounter);
+    } catch (e) {
+      cantBeChecked = e.code;
+    }
+    if (cantBeChecked !== null) {
+      eq(cantBeChecked, "signer_not_manager", c.name);
+      eq(confirmation === "routine", c.locked && !c.auto, c.name);
+      unchecked[confirmation === "fresh" ? 0 : 1]++;
+    }
+  }
+  eq([routine, fresh, refused], [25, 23, 41]);
+  eq(unchecked, [14, 7]);
+  // finish takes only the signer's signature over the held statement.
+  const request = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-1");
+  eq(credRefusal(() => request.finish(new Uint8Array(63))), ["bad_signature", "a signature is 64 bytes"]);
+  const other = new m.HostLockRequest(log, "mgr-1", "dev-1", false, true, 7, null, "mgr-old");
+  eq(credRefusal(() => m.signHostLock(store, other))[0], "bad_signature");
+});
+check("host lock: a Station verifies, each refusal by its class and reason", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify.length, 40);
+  let accepted = 0;
+  for (const c of hl.verify) {
+    const verify = () => m.verifyHostLock(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), BigInt(c.held_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  eq(accepted, 8);
+});
+check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_custodian.length, 42);
+  let accepted = 0;
+  let again = 0;
+  for (const c of hl.verify_for_custodian) {
+    const seen = BigInt(c.highest_seen);
+    const verify = () => m.verifyHostLockForCustodian(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), seen);
+    if (c.expect.accepted) {
+      const lock = verify();
+      eq(hlFields(lock), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      eq(lock.counter >= seen, true, c.name);
+      if (lock.counter === seen) again++;
+      accepted++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+    }
+  }
+  // Two of them the statement the custodian saw already, read again.
+  eq([accepted, again], [11, 2]);
+});
+check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too", () => {
+  const log = credLog();
+  const frozen = hlFrozen();
+  eq(hl.verify_for_host.length, 48);
+  let accepted = 0;
+  // On a frozen list: accepted, and refused by another code than list_frozen.
+  const onFrozen = [0, 0];
+  for (const c of hl.verify_for_host) {
+    const verify = () =>
+      m.verifyHostLockForHost(c.frozen ? frozen : log, unhex(c.statement), unhex(c.signature), c.host_id, BigInt(c.applied_counter));
+    if (c.expect.accepted) {
+      eq(hlFields(verify()), hlFields(m.hostLockParse(unhex(c.statement))), c.name);
+      accepted++;
+      if (c.frozen) onFrozen[0]++;
+    } else {
+      eq(credRefusal(verify), [c.expect.class, c.expect.reason], c.name);
+      eq(c.expect.class !== "list_frozen", true, c.name);
+      if (c.frozen) onFrozen[1]++;
+    }
+  }
+  eq(accepted, 13);
+  eq(onFrozen, [3, 8]);
+});
+
 // ------------------------------------------------------- unlock custody
 // Unlock custody (#234) over designs/protocol/fixtures/custody/
 // custody-v1.json, r9-vectors-push-hint's unlock part and
@@ -4077,6 +4345,8 @@ check("custody: the custodians and standings at every head", () => {
   eq(m.custodyStanding(custLogs[13], "dev-desk"), "not_p256");
   eq(m.custodyStanding(custLogs[13], "dev-newmac"), "custodian");
   eq(m.custodyReadLabel(), "astation-custody-read-v1");
+  eq(m.rowsRequestLabel(), "astation-rows-request-v1");
+  eq(m.hostUnlockedLabel(), "astation-host-unlocked-v1");
 });
 check("custody: every object reads with its derived values", () => {
   let read = 0;

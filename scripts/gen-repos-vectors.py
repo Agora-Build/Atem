@@ -152,6 +152,10 @@ PROJECT = "the document names another project than the entry"
 WHITE_SPACE = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
 
 
+# What no repo key holds (projects.md section 3).
+EXCLUDED = "@:?#"
+
+
 def ascii_lower(text):
     return text.translate({c: c + 32 for c in range(ord("A"), ord("Z") + 1)})
 
@@ -175,7 +179,9 @@ def repo_key_of_remote(url):
         path = path[:-4] if path.endswith(".git") else path
     key = f"{host}/{path}"
     hidden = any(c in WHITE_SPACE or unicodedata.category(c) in ("Cc", "Cf") for c in key)
-    return None if not host or not path or hidden or key.startswith("local:") else key
+    # A repo key holds none of the four: such a remote has no key.
+    excluded = any(c in EXCLUDED for c in key)
+    return None if not host or not path or hidden or excluded or key.startswith("local:") else key
 
 
 def repo_key_ok(key):
@@ -386,6 +392,10 @@ def make():
         ("a_trailing_slash", ID, salt, [ATEM + "/"], REPO_KEY),
         ("a_git_suffix_and_a_slash", ID, salt, [ATEM + "/.git/"], REPO_KEY),
         ("a_folder_key_with_a_path", ID, salt, ["local:x/y"], REPO_KEY),
+        ("an_at_sign", ID, salt, ["github.com/agora-build/atem@v1"], REPO_KEY),
+        ("a_colon", ID, salt, ["github.com/agora-build/a:tem"], REPO_KEY),
+        ("a_question_mark", ID, salt, ["github.com/agora-build/atem?x=1"], REPO_KEY),
+        ("a_number_sign", ID, salt, ["github.com/agora-build/atem#frag"], REPO_KEY),
         ("white_space", ID, salt, ["github.com/agora-build/a tem"], REPO_KEY),
         ("a_control_character", ID, salt, ["github.com/agora-build/a\x00tem"], REPO_KEY),
         ("a_format_character", ID, salt, ["github.com/agora-build/a\u200btem"], REPO_KEY),
@@ -507,6 +517,18 @@ def make():
         ("https://host/.git", None),
         ("https://host/a b", None),
         ("https://local:x/y", None),
+        # A key holds none of `@`, `:`, `?`, `#`: nothing is stripped or
+        # guessed, the remote has no key. Git reads the first as the host
+        # `user` and the path `TOKEN@github.com/org/repo.git`.
+        ("user:TOKEN@github.com/org/repo.git", None),
+        ("https://github.com/org/repo.git?x=1#frag", None),
+        ("https://host/org/repo@v1", None),
+        ("https://host/org/re:po", None),
+        ("https://host/org/repo?x=1", None),
+        ("https://host/org/repo#frag", None),
+        # Credentials and a port before the path are dropped, as before.
+        ("https://user:TOKEN@github.com/org/repo.git", "github.com/org/repo"),
+        ("https://user@github.com:8443/org/repo.git", "github.com/org/repo"),
     ]:
         assert repo_key_of_remote(remote) == key and (key is None or repo_key_ok(key)), remote
         remotes.append({"remote": remote, "key": key})

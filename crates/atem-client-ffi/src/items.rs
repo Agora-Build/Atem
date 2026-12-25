@@ -17,8 +17,10 @@
 //! - [`item_address_parse`] and [`item_address_format`]: an address (§3);
 //! - [`item_target_session`] and [`item_target_project`]: a channel
 //!   request's `target` (§4.2);
-//! - `ClientConnection::send_work_resume`, `send_work_done` and
-//!   `send_activity_list` send the three requests (§9, §12); their answers
+//! - `ClientConnection::send_work_resume`, `send_work_done`,
+//!   `send_work_cancel`, `send_work_query`, `send_message_query`,
+//!   `send_work_interrupt` and `send_activity_list` send the seven requests
+//!   (§4.2, §9, §12); their answers
 //!   arrive as `session` `Family` events with `op` `host_work_result`, read
 //!   by [`item_result_read`], and after an answered `activity_list` each
 //!   `activity_changed` arrives the same way, read by
@@ -167,12 +169,17 @@ record! {
     pub struct ItemInfo {
         pub id: String,
         pub kind: ItemKind,
-        /// One a receipt carries: never `Sent` or `Relayed`.
+        /// Any of the eight. `Sent` and `Relayed` are a sending host's own:
+        /// it answers them for an item it sent, before the target's first
+        /// receipt.
         pub status: ItemStatus,
         pub reason: Option<ItemReason>,
-        /// The status's counter on that host, from 1: of two statuses of one
+        /// The status's counter on the target host: of two statuses of one
         /// item on one host, keep the one with the higher `n`
-        /// ([`item_replaces`]).
+        /// ([`item_replaces`]). 0 while no receipt came from the target
+        /// host: always with `Sent` and `Relayed`, and with a `Cancelled`
+        /// the sending host recorded itself. Every other status has `n`
+        /// from 1.
         pub n: u64,
         /// When the host recorded the status (ms).
         pub at: u64,
@@ -239,9 +246,10 @@ record! {
 }
 
 data_enum! {
-    /// What a `host_work_result` answers one of the three requests with.
+    /// What a `host_work_result` answers one of the seven requests with.
     pub enum ItemResult {
-        /// `work_resume` and `work_done`: the task's status.
+        /// Every request but `activity_list`: the status of the item it
+        /// named. A `message_query`'s may carry the message's content.
         Item { item: ItemInfo },
         /// `activity_list`: a page.
         Activity { page: ActivityPage },
@@ -249,7 +257,8 @@ data_enum! {
 }
 
 record! {
-    /// A `host_work_result` answering `work_resume`, `work_done` or
+    /// A `host_work_result` answering `work_resume`, `work_done`,
+    /// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
     /// `activity_list`.
     pub struct ItemResultMessage {
         pub id: String,
@@ -476,8 +485,10 @@ pub fn item_reason_read(status: ItemStatus, text: String) -> Option<ItemReason> 
 /// Reads an `item` object (`{id, kind, status, reason?, n, at}`, with the
 /// `text`, `context` and `from_session` of a message to `astation` that a
 /// manager reads): exactly its members, no `null`, a status its kind can
-/// have and a receipt carries, a reason that reads beside it (Paused and
-/// Cancelled always carry one), `n` from 1.
+/// have, a reason that reads beside it (Paused and Cancelled always carry
+/// one), `sent` and `relayed` only with `n` 0, and `n` 0 only with `sent`,
+/// `relayed` or `cancelled` (a sending host's own status, before the
+/// target's first receipt).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_read(item_json: String) -> Result<ItemInfo> {
     let item = Item::read(&strict(&item_json)?).map_err(AtemError::malformed)?;
@@ -492,7 +503,8 @@ pub fn item_replaces(n: u64, held_n: u64) -> bool {
     items::replaces(n, held_n)
 }
 
-/// Checks `message_json`, a whole `work_resume`, `work_done` or
+/// Checks `message_json`, a whole `work_resume`, `work_done`,
+/// `work_cancel`, `work_query`, `message_query`, `work_interrupt` or
 /// `activity_list` request (`{"type":"session","data":{…}}`), by the shared
 /// core's strict reader: what the connection's typed sends build. One the
 /// reader refuses is `Invalid{malformed}` with why as its `detail` (a host
@@ -505,11 +517,13 @@ pub fn item_request_check(message_json: String) -> Result<()> {
 }
 
 /// Whether a host whose welcome lists `features` is sent `message_json`,
-/// one of the three requests: false when the reader refuses it
-/// ([`item_request_check`]), else whether its feature is listed
-/// (`host.work` for `work_resume` and `work_done`, `host.activity` for
-/// `activity_list`). The connection's typed sends refuse it otherwise
-/// (`Request` "host feature not available").
+/// one of the seven requests: false when the reader refuses it
+/// ([`item_request_check`]), else whether its feature is listed:
+/// `host.work` for `work_resume`, `work_done`, `work_cancel`, `work_query`
+/// and `work_interrupt`, `host.messages` for `message_query`,
+/// `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
+/// needs `host.interrupt_rollback` too. The connection's typed sends
+/// refuse it otherwise (`Request` "host feature not available").
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     request_of(&message_json).is_some_and(|request| request.available_in(&features))
@@ -520,9 +534,9 @@ fn request_of(message_json: &str) -> Option<Request> {
     Request::from_data(&data).ok()
 }
 
-/// Reads the answer to `work_resume`, `work_done` or `activity_list` from
+/// Reads the answer to one of the seven requests from
 /// the message a `ClientEvent::Family` carries (`op` `host_work_result`):
-/// the decided task's status, or a page of the activity list (at most 64
+/// the named item's status, or a page of the activity list (at most 64
 /// entries in ascending `seq`). The connection already took it only as
 /// the answer to its request on this channel. Their refusals arrive as
 /// `ClientEvent::Error` with `re` the request's `id`.
@@ -549,10 +563,14 @@ fn response_of(message_json: &str) -> Result<Response> {
 }
 
 /// Whether `result_json`, a `host_work_result` message, reads and answers
-/// `request_json`, one of the three requests (both whole messages). What
+/// `request_json`, one of the seven requests (both whole messages). What
 /// it checks beyond [`item_result_read`]: the result's `re` is the
-/// request's `id` and its `host` the request's; a decision is answered by
-/// the status of the task it named; an `activity_list` by a page whose
+/// request's `id` and its `host` the request's; a decision, a `work_query`
+/// and a `work_interrupt` are answered by the status of the task they
+/// named (never an interrupt's rollback task's), a `work_cancel` by the
+/// status of the task or the message it named, a `message_query` by the
+/// status of the message it named, which alone may carry the message's
+/// content; an `activity_list` by a page whose
 /// entries all come after the cursor asked with and belong to the project
 /// asked for, its `next` never behind that cursor and ahead of it when
 /// `more`. Not checked: the channel binding, which only the connection

@@ -684,7 +684,15 @@ impl HostConn {
             && value["type"] == "session"
             && matches!(
                 data["op"].as_str(),
-                Some("work_resume" | "work_done" | "activity_list")
+                Some(
+                    "work_resume"
+                        | "work_done"
+                        | "activity_list"
+                        | "work_cancel"
+                        | "work_query"
+                        | "message_query"
+                        | "work_interrupt"
+                )
             )
         {
             let a = &core.attachments[&self.id];

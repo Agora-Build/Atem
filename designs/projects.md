@@ -112,7 +112,12 @@ A project's repos are a document that only the account's devices can read.
   in ASCII lowercase, without credentials or port, and with no outer `/` and
   no `.git` ending, stripped until neither applies
   (`git@github.com:Agora-Build/Atem.git` gives `github.com/agora-build/atem`).
-  It holds no control or format character and no white space.
+  It holds no control or format character and no white space, and none of
+  `@`, `:`, `?` and `#`: a remote that would give a key holding one has no
+  repo key, and nothing is stripped or guessed
+  (`https://github.com/org/repo.git?x=1#frag` has none;
+  `https://user:TOKEN@github.com/org/repo.git` gives `github.com/org/repo`,
+  its credentials dropped with the rest of what stands before the host).
   A checkout with no usable `origin` has none.
 - The document is strict JSON (R9.1) with exactly these fields, at most
   65,536 bytes. Its bytes are what its writer wrote; nobody encodes it again.

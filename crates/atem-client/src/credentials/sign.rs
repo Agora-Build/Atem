@@ -17,7 +17,9 @@
 //!
 //! What every writing manager keeps to (Atem's readings, agreed with
 //! Astation, #236 7671136081): one statement per counter (a retry resends
-//! the bytes it signed), counters never restart, its own durable floor,
+//! the bytes it signed; a commit a Station refused outright, with the
+//! directory unmoved, is built again at the same counters, #320
+//! 8053786038), counters never restart, its own durable floor,
 //! and a takeover at least 2^32 above the counters it read; it refuses to
 //! sign a counter more than 2^33 above the highest it can verify
 //! ([`check_counter`], [`takeover_counter`]).
