@@ -1028,7 +1028,9 @@ fn reads_and_the_floor() {
     let v = file();
     let log = log();
     let grants: Vec<CredSigned> = v["grants"].as_array().unwrap().iter().map(signed).collect();
-    for c in v["reads"].as_array().unwrap() {
+    let reads = v["reads"].as_array().unwrap();
+    assert_eq!(reads.len(), 15);
+    for c in reads {
         let outcome = cred_check_read(
             log.clone(),
             CredReadInput {
@@ -1670,6 +1672,9 @@ fn change_from(json: &Value) -> CredChange {
             scope: scope(),
             key: key_from(json),
         },
+        "new_index_key" => CredChange::NewIndexKey {
+            key: key_from(json),
+        },
         "names" => CredChange::Names {
             list: list_from(&json["content"]),
         },
@@ -1747,7 +1752,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
     let log = log();
     let keys = Keys::new(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
+    assert_eq!(cases.len(), 21);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -1833,6 +1838,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
             .map(key_to_grant_from)
             .collect();
         assert_eq!(commit.grants(), grants, "{name}");
+        assert_eq!(u64::from(commit.size()), u(&expect["size"]), "{name}");
 
         // What the signer's key is asked: one request per statement, in the
         // commit's order, its purpose the commit's confirmation.
@@ -1970,7 +1976,7 @@ fn a_commit_is_built_whole_and_says_its_confirmation() {
 fn a_commit_that_breaks_a_rule_is_refused() {
     let v = file();
     let refusals = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refusals.len(), 38);
+    assert_eq!(refusals.len(), 42);
     for case in refusals {
         let name = s(&case["name"]);
         let (code, detail) = refused(build_case(&v, case), &name);
@@ -1987,6 +1993,46 @@ fn a_commit_that_breaks_a_rule_is_refused() {
             _ => s(&case["reason"]),
         };
         assert_eq!(detail, reason, "{name}");
+    }
+}
+
+/// A commit's size: the vectors' commit at the bound is built and says its
+/// count, the one over it is refused `too_large`.
+#[test]
+fn a_commit_over_its_size_is_refused() {
+    let v = file();
+    let size = &v["commits"]["size"];
+    let scope = scope_from(&size["scope"]);
+    let input = CredCommitInput {
+        signer: s(&v["inputs"]["signer"]),
+        index: key_from(&v["commits"]["index"]),
+        floor: floor_of(&v["floor"]["start"]),
+        directory: None,
+        scopes: vec![],
+    };
+    let put = |i: u64, length: u64| CredChange::Put {
+        scope: scope.clone(),
+        reference: format!("LARGE_{i:03}"),
+        content: CredContent::Value {
+            value: "x".repeat(length as usize),
+            sessions: vec![s(&size["session"])],
+        },
+    };
+    let rows = u(&size["rows"]);
+    let cases = size["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let mut changes = vec![CredChange::AddScope {
+            scope: scope.clone(),
+            key: key_from(size),
+        }];
+        changes.extend((0..rows - 1).map(|i| put(i, u(&size["largest"]))));
+        changes.push(put(rows - 1, u(&case["last"])));
+        let signer = s(&v["inputs"]["signer"]);
+        match CredCommit::new(log(), input.clone(), changes, signer) {
+            Ok(commit) => assert_eq!(u64::from(commit.size()), u(&case["size"])),
+            Err(e) => assert_eq!(cred_code(&e), (s(&case["class"]), s(&case["reason"]))),
+        }
     }
 }
 

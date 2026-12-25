@@ -25,7 +25,9 @@ use atem_client::credentials::commit::{
     grant_request_with_ikm,
 };
 use atem_client::credentials::floor::Floor;
-use atem_client::credentials::grant::{GrantFor, open_grant_with_secret, seal_grant_with_ikm};
+use atem_client::credentials::grant::{
+    GrantFor, SealedGrant, open_grant_with_secret, seal_grant_with_ikm,
+};
 use atem_client::credentials::holders::{
     HostKeys, KeyChanges, ListView, LiveProject, change_calls_for, keys_called_for,
 };
@@ -1080,7 +1082,7 @@ fn grants_reproduce_and_open() {
     let account = s(&v["inputs"]["account"]);
     let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
     let grants = v["grants"].as_array().unwrap();
-    assert_eq!(grants.len(), 4);
+    assert_eq!(grants.len(), 8);
     for g in grants {
         let grant_type = GrantType::parse(s(&g["type"])).unwrap();
         let scope_hmac = (!s(&g["scope_hmac"]).is_empty()).then(|| h(&g["scope_hmac"]));
@@ -1326,14 +1328,18 @@ fn floor_json(f: &Floor) -> Value {
     json!({"counter": f.counter(), "hash": f.hash().map(|x| x.to_hex())})
 }
 
+/// Each read's outcome and floor; what one that passes opens, with the
+/// device's secret alone: its grants give the index key, which gives the
+/// names, and the scope's key, which opens the value.
 #[test]
 fn whole_reads() {
     let v = vectors();
     let list = device_list();
     let dev = device(&v);
     let all_grants: Vec<Signed> = v["grants"].as_array().unwrap().iter().map(signed).collect();
+    let device_secret = unhex32(s(&v["inputs"]["device_x25519_secret"]));
     let reads = v["reads"].as_array().unwrap();
-    assert_eq!(reads.len(), 13);
+    assert_eq!(reads.len(), 15);
     for c in reads {
         let name = s(&c["case"]);
         let grants: Vec<Signed> = c["grant_refs"]
@@ -1369,7 +1375,51 @@ fn whole_reads() {
             "{name}: {outcome:?}"
         );
         match &outcome.result {
-            Ok(_) => assert!(expect.get("class").is_none(), "{name}"),
+            Ok(row) => {
+                assert!(expect.get("class").is_none(), "{name}");
+                let open = |grant_type: GrantType, kid: &str| {
+                    let grant = c["grant_refs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| &v["grants"][u(i) as usize])
+                        .find(|g| g["type"] == grant_type.as_str() && g["kid"] == kid)
+                        .unwrap();
+                    let record = signed(grant);
+                    let verified =
+                        verify_grant(&list, &dev, &record.statement, &record.signature).unwrap();
+                    let sealed = SealedGrant {
+                        encapped_key: unhex32(s(&grant["encapped_key"])),
+                        ciphertext: unhex(s(&grant["ciphertext"])),
+                    };
+                    open_grant_with_secret(&verified, &sealed, &device_secret).unwrap()
+                };
+                let pinned = refetch.as_ref().unwrap_or(&directory);
+                let pinned = Directory::parse(&pinned.statement).unwrap();
+                let index = IndexKeys::derive(&open(GrantType::Index, &pinned.index_kid));
+                let scope = scope_from(&c["scope"]);
+                let reference = Reference::parse(s(&c["name"])).unwrap();
+                assert_eq!(index.scope_hmac(&scope), row.scope_hmac, "{name}");
+                assert_eq!(
+                    index.name_hmac(&row.scope_hmac, reference.as_str()),
+                    Ok(row.name_hmac),
+                    "{name}"
+                );
+                let binding = TextBinding {
+                    account: s(&v["inputs"]["account"]).into(),
+                    scope_hmac: row.scope_hmac,
+                    kid: row.kid.clone(),
+                    name_hmac: row.name_hmac,
+                    version: row.version,
+                };
+                let key = open(GrantType::Scope, &row.kid);
+                let content =
+                    open_value(&key, &binding, &reference, &scope, s(&c["value_c1"])).unwrap();
+                let Content::Value(value) = &content else {
+                    panic!("{name}: a named value");
+                };
+                assert_eq!(value.value().expose(), s(&expect["value"]), "{name}");
+            }
             Err(r) => {
                 assert_eq!(r.code(), s(&expect["class"]), "{name}");
                 assert_eq!(r.reason, s(&expect["reason"]), "{name}");
@@ -1945,6 +1995,7 @@ fn change_from(json: &Value) -> Change {
             scope: scope(),
             key: key(),
         },
+        "new_index_key" => Change::NewIndexKey { key: key() },
         "names" => Change::Names(list_from(&json["content"]).unwrap()),
         "remove_sessions" => Change::RemoveSessions {
             scope: scope(),
@@ -2012,7 +2063,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
     let list = device_list();
     let keys = signer_keys(&v);
     let cases = v["commits"]["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 19);
+    assert_eq!(cases.len(), 21);
     let mut routine = Vec::new();
     for case in cases {
         let name = s(&case["name"]);
@@ -2091,6 +2142,7 @@ fn commits_reproduce_byte_for_byte_and_say_their_confirmation() {
             .map(key_to_grant)
             .collect();
         assert_eq!(commit.grants, grants, "{name}");
+        assert_eq!(commit.size() as u64, u(&expect["size"]), "{name}");
 
         // A reader takes it: the directory above the one before, each
         // manifest its pin, each row its manifest's entry.
@@ -2145,7 +2197,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
     let v = vectors();
     let list = device_list();
     let refused = v["commits"]["refused"].as_array().unwrap();
-    assert_eq!(refused.len(), 38);
+    assert_eq!(refused.len(), 42);
     let mut reasons = BTreeSet::new();
     for case in refused {
         let refusal = build_case(&v, &list, case).expect_err(s(&case["name"]));
@@ -2153,7 +2205,7 @@ fn the_builder_refuses_a_commit_that_breaks_a_rule() {
         assert_eq!(refusal.reason, s(&case["reason"]), "{}", case["name"]);
         reasons.insert(refusal.reason);
     }
-    assert_eq!(reasons.len(), 35);
+    assert_eq!(reasons.len(), 39);
 }
 
 /// The first commit of an account, by the core, with fresh nonces.
@@ -3227,6 +3279,54 @@ fn a_commits_size_is_the_text_its_request_carries() {
         nobody
     );
     assert!(first(Scope::host("dev-1").unwrap()) > nobody);
+}
+
+/// The vectors' bound: a commit of rows with the largest value, at the
+/// bound and 4 characters over it.
+#[test]
+fn a_commit_at_its_size_is_taken_and_one_over_it_refused() {
+    let v = vectors();
+    let list = device_list();
+    let index = commit_index(&v);
+    let size = &v["commits"]["size"];
+    assert_eq!(u(&size["max"]), MAX_COMMIT_SIZE as u64);
+    let scope = scope_from(&size["scope"]);
+    let (rows, largest) = (u(&size["rows"]), u(&size["largest"]) as usize);
+    let put = |i: u64, value: &str| {
+        let content = Content::value(Secret::copy_of(value))
+            .and_then(|content| content.with_sessions(vec![s(&size["session"]).into()]));
+        content.map(|content| Change::Put {
+            scope: scope.clone(),
+            reference: Reference::parse(&format!("LARGE_{i:03}")).unwrap(),
+            content,
+        })
+    };
+    let cases = size["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        let mut changes = vec![Change::AddScope {
+            scope: scope.clone(),
+            key: CredKey::new(s(&size["kid"]), &unhex32(s(&size["key"]))).unwrap(),
+        }];
+        changes.extend((1..rows).map(|i| put(i - 1, &"x".repeat(largest)).unwrap()));
+        let last = "x".repeat(u(&case["last"]) as usize);
+        changes.push(put(rows - 1, &last).unwrap());
+        match first_commit(&list, &index, &changes) {
+            Ok(commit) => assert_eq!(commit.size() as u64, u(&case["size"])),
+            Err(refusal) => {
+                assert_eq!(refusal.code(), s(&case["class"]));
+                assert_eq!(refusal.reason, s(&case["reason"]));
+            }
+        }
+    }
+    // The largest value is the largest a row takes.
+    let one_more = put(0, &"x".repeat(largest + 1)).unwrap();
+    let add = Change::AddScope {
+        scope: scope.clone(),
+        key: cred_key("5e6f7081", 0x16),
+    };
+    let refusal = first_commit(&list, &index, &[add, one_more]).unwrap_err();
+    assert_eq!(refusal.reason, "a sealed value is at most 65,536 bytes");
 }
 
 /// The size is the last refusal: a commit over it that breaks another rule

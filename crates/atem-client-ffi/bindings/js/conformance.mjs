@@ -3728,7 +3728,7 @@ check("credentials: every refusal, its class and reason in the order, and the ca
 check("credentials: whole reads and the floor", () => {
   const log = credLog();
   const grants = cred.grants.map(credSigned);
-  eq(cred.reads.length, 13);
+  eq(cred.reads.length, 15);
   for (const c of cred.reads) {
     const o = m.credCheckRead(log, {
       device: credDevice, floor: credFloor(c.floor), grants: c.grant_refs.map((i) => grants[i]), directory: credSigned(c.directory),
@@ -3849,6 +3849,7 @@ const credChangeOf = (j) => {
     case "add_scope": return { type: "add_scope", scope, key: credKeyOf(j) };
     case "delete_scope": return { type: "delete_scope", scope };
     case "new_key": return { type: "new_key", scope, key: credKeyOf(j) };
+    case "new_index_key": return { type: "new_index_key", key: credKeyOf(j) };
     case "names": return { type: "names", list: credListOf(j.content) };
     case "remove_sessions": return { type: "remove_sessions", scope, reference: j.ref, sessions: j.sessions };
     default: throw new Error(`no such change: ${j.change}`);
@@ -3861,7 +3862,7 @@ const credGrantStr = (g) => ({ ...g, dirCounter: String(g.dirCounter) });
 check("credentials: a commit, byte for byte, says which confirmation it asks", () => {
   const log = credLog();
   const store = credStore();
-  eq(cred.commits.cases.length, 19);
+  eq(cred.commits.cases.length, 21);
   const routine = [];
   for (const c of cred.commits.cases) {
     const e = c.expect;
@@ -3883,6 +3884,7 @@ check("credentials: a commit, byte for byte, says which confirmation it asks", (
     eq(commit.deletedScopes(), e.deleted_scopes, c.name);
     eq(hex(commit.directory()), e.directory.statement, c.name);
     eq(commit.grants().map(credGrantStr), e.grants.map((g) => credGrantStr(credKeyToGrantOf(g))), c.name);
+    eq(commit.size(), e.size, c.name);
     // What the signer's key is asked: one request per statement, in the
     // commit's order, its purpose the commit's confirmation.
     const signed = [...e.rows, ...e.manifests, e.directory];
@@ -3935,7 +3937,7 @@ check("credentials: a commit, byte for byte, says which confirmation it asks", (
 });
 check("credentials: a commit that breaks a rule, or isn't on a verified state, is refused", () => {
   const log = credLog();
-  eq(cred.commits.refused.length, 38);
+  eq(cred.commits.refused.length, 42);
   // A manifest that isn't the directory's pin, or isn't its scope's, is
   // refused by the binding's own check of the state, in the reader's words.
   const bindingsWords = {
@@ -3965,6 +3967,24 @@ check("credentials: a commit that breaks a rule, or isn't on a verified state, i
   eq(first.directory, null, "the account's first commit");
   eq(credRefusal(() => build(first, (i) => { i.floor = { counter: 3n, hash: null }; }))[0], "counter_refused");
   eq(credRefusal(() => build(first, (i) => { i.index.key = i.index.key.slice(1); }))[0], "malformed", "a short index key");
+});
+check("credentials: a commit at its size is taken, one over it refused", () => {
+  const z = cred.commits.size;
+  const scope = credScopeOf(z.scope);
+  const put = (i, length) => ({
+    type: "put", scope, reference: `LARGE_${String(i).padStart(3, "0")}`,
+    content: { type: "value", value: "x".repeat(length), sessions: [z.session] },
+  });
+  const build = (last) => {
+    const changes = [{ type: "add_scope", scope, key: credKeyOf(z) }];
+    for (let i = 0; i < z.rows; i++) changes.push(put(i, i === z.rows - 1 ? last : z.largest));
+    const input = { signer: credSigner, index: credKeyOf(cred.commits.index), floor: credStartFloor(), directory: null, scopes: [] };
+    return new m.CredCommit(credLog(), input, changes, credSigner);
+  };
+  const [at, over] = z.cases;
+  eq(at.size, z.max);
+  eq(build(at.last).size(), at.size);
+  eq(credRefusal(() => build(over.last)), [over.class, over.reason]);
 });
 check("credentials: a commit's keys, granted to current hosts", () => {
   const log = credLog();

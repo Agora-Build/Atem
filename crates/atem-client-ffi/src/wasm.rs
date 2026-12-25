@@ -1665,8 +1665,8 @@ impl CredCommit {
     /// `changes` is a list of `{type: "put", scope, reference, content}`,
     /// `{type: "delete", scope, reference}`, `{type: "add_scope", scope,
     /// key}`, `{type: "delete_scope", scope}`, `{type: "new_key", scope,
-    /// key}`, `{type: "names", list}` and `{type: "remove_sessions", scope,
-    /// reference, sessions}`.
+    /// key}`, `{type: "new_index_key", key}`, `{type: "names", list}` and
+    /// `{type: "remove_sessions", scope, reference, sessions}`.
     #[wasm_bindgen(constructor)]
     pub fn new(
         log: &MembershipLog,
@@ -1739,6 +1739,12 @@ impl CredCommit {
     /// dirCounter}]`.
     pub fn grants(&self) -> JsResult<JsValue> {
         to_js_big(&self.0.grants())
+    }
+
+    /// What the commit puts into the Station's request, in bytes, its
+    /// grants to every host they may go to included: at most 15 MiB.
+    pub fn size(&self) -> u32 {
+        self.0.size()
     }
 
     /// Every statement to sign (`Uint8Array`s), in order: the rows, the

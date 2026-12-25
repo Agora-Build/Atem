@@ -105,10 +105,10 @@ pub enum AtemError {
     /// (`malformed`, `signer_unknown`, `signer_not_manager`,
     /// `signer_not_p256`, `bad_signature`, `mismatch`), a read's
     /// `no_grant` and `not_listed`, and a manager's `signer_mismatch`,
-    /// `counter_refused` and `signing_failed`; `detail` the reason, in the
-    /// vectors' words. `cred_refusal_exit(code)` is `atem cred get`'s exit
-    /// code for it. A new variant: an app that switches over `AtemError`
-    /// exhaustively needs a source change.
+    /// `counter_refused`, `too_large` and `signing_failed`; `detail` the
+    /// reason, in the vectors' words. `cred_refusal_exit(code)` is `atem
+    /// cred get`'s exit code for it. A new variant: an app that switches
+    /// over `AtemError` exhaustively needs a source change.
     Credential { code: String, detail: String },
     /// Unlock custody (#234) refused (`atem_client::custody`;
     /// e2e-encryption.md "Unlock custody (#234)"): `code` the core's stable
