@@ -138,7 +138,9 @@ without a prefix are the base (r7.x) scenarios, `r8-*` files carry
 vectors, and host, client and relay scenarios). `digest-vectors.json` holds
 the canonical-digest vectors. `credentials/credentials-v1.json` holds the
 account Credentials vectors (e2e-encryption.md, "Test vectors (build step
-5)"), written by `scripts/gen-cred-vectors.py`; no runner reads it yet.
+5)"), written by `scripts/gen-cred-vectors.py`; atem-client's
+`tests/credentials.rs` runs them, and the host's read runs its reads
+(`src/creds/tests.rs`).
 `credentials/host-lock-v1.json` holds the host lock statement's vectors
 (designs/credentials.md, "Lock by hand, and the off switch"), over the
 credentials vectors' device list, written by

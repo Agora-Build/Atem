@@ -104,12 +104,12 @@ remembers, to Astation's credential picker, encrypted to the paired Astation. An
 unlocked atem also sends it on its own whenever it connects to Astation (the
 TUI, `atem pair`, and right after `atem cred unlock`), so you need
 `atem cred projects` only to send it right away from another repo.
-`atem cred get NAME` (the value on stdout: this project's, else global) and
-`atem cred list` (names, never values) read the account's credentials from
+`atem cred get NAME` (the value on stdout: this repo's, project's, host's, else
+every host's), `atem cred list` (names, never values) and `atem cred default`
+(what a service alone means here) read the account's credentials from
 your Station, each value encrypted end to end and opened only by this
 device's unlocked keys. Until a manager has saved credentials in Astation's
-Credentials editor the Station holds none, and a read exits 3 ("no
-credentials grant yet"). See the
+Credentials editor the list is empty. See the
 [encryption design](https://github.com/Agora-Build/Atem/blob/main/designs/e2e-encryption.md).
 
 Updated clients and cred agents retain the remote's original capitalization,

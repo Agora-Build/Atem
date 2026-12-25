@@ -2289,6 +2289,68 @@ fn agent_commands_connect_only_to_the_running_runtime() {
     });
 }
 
+/// `atem cred` asks the runtime which session it is in: one that is
+/// restarting is waited for and one that isn't running is started; one that
+/// can't be asked leaves the place untold (exit 1), never "in no session".
+#[test]
+fn a_session_is_never_told_without_the_runtimes_answer() {
+    use super::client::{Locator, RESTARTING};
+    use crate::creds::place::{Caller, UNTOLD, of_session};
+    local(async {
+        let dir = short_dir();
+        let locator = Locator::in_dir(dir.path());
+        let socket = locator.socket.clone();
+        let restarting = tokio::net::UnixListener::bind(&socket).unwrap();
+        let gone = tokio::task::spawn_local(async move {
+            let (stream, _) = restarting.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut hello = String::new();
+            BufReader::new(read).read_line(&mut hello).await.unwrap();
+            let refused = super::protocol::encode_runtime(&RuntimeMsg::Error {
+                text: format!("{RESTARTING} for a client"),
+                op: Some("hello".into()),
+            });
+            write.write_all(refused.as_bytes()).await.unwrap();
+        });
+        let root = dir.path().to_path_buf();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let start = || {
+            assert!(gone.is_finished(), "started once the other one is gone");
+            std::fs::remove_file(&socket)?;
+            let listener = tokio::net::UnixListener::bind(&socket)?;
+            tokio::task::spawn_local(serve(
+                app(&root),
+                listener,
+                Options {
+                    idle: Duration::from_secs(600),
+                    uid: own_uid(),
+                    launcher: launcher(&root),
+                    profile: None,
+                    clock: Default::default(),
+                    ops: crate::runtime::ops::OpEnv::unavailable(),
+                },
+                async {
+                    let _ = stopped.await;
+                },
+            ));
+            Ok(())
+        };
+        let runtime =
+            RuntimeClient::connect_or_start_with(&locator, start, Duration::from_secs(5)).await;
+        assert_eq!(of_session(runtime).await, Ok(Caller::default()));
+
+        // One that can't be started.
+        let dir = short_dir();
+        let locator = Locator::in_dir(dir.path());
+        let start = || anyhow::bail!("no runtime here");
+        let runtime =
+            RuntimeClient::connect_or_start_with(&locator, start, Duration::from_secs(5)).await;
+        let failure = of_session(runtime).await.unwrap_err();
+        assert_eq!((failure.exit, failure.code.as_str()), (1, UNTOLD));
+        assert_eq!(failure.detail, "no runtime here");
+    });
+}
+
 #[test]
 fn agent_commands_name_both_protocols_when_the_runtime_speaks_another() {
     use super::client::Locator;

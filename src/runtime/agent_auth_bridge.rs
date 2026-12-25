@@ -150,7 +150,7 @@ impl RemoteLaunch {
             .then(|| agent_auth::bin(request.provider, &env.env))
             .flatten();
         // `credentials`, its settings check passed: the account's
-        // credential for its workspace's project, resolved now, before the
+        // credential looked up from its place, resolved now, before the
         // spawn; a refusal spawns nothing (e2e-encryption.md "The
         // `credentials` launch mode", "Before the spawn").
         let (decision, credential, refused) = match decision {
@@ -166,12 +166,11 @@ impl RemoteLaunch {
             }
             agent_auth::Decision::Spawn(_) if self.auth == agent_auth::AuthMode::Credentials => {
                 let mut rows = crate::creds::read::KeptRows::default();
-                let resolved =
-                    crate::runtime::cred_launch::project_of(self.workspace.project.as_deref())
-                        .and_then(|project| {
-                            self.creds
-                                .resolve(request.provider, Some(project), &mut rows)
-                        });
+                let resolved = self
+                    .place
+                    .as_ref()
+                    .map_err(|why| crate::runtime::cred_launch::no_place(why))
+                    .and_then(|place| self.creds.resolve(request.provider, place, &mut rows));
                 match resolved {
                     Ok(credential) => {
                         request.cred_rows = rows;
