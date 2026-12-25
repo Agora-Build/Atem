@@ -1,5 +1,5 @@
 //! The host's read path against the vectors
-//! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 13
+//! (`designs/protocol/fixtures/credentials/credentials-v1.json`): the 15
 //! whole reads, the 11 `cred_get` cases, the 39 `resolve_anthropic` cases
 //! and the 17 `resolve_openai` cases (Codex's key), each through `Reader`
 //! with the real in-process cred agent (its credential ops, the device key
@@ -149,15 +149,16 @@ fn case_order(case: &Value) -> Vec<Scope> {
     Scope::read_order(case["repo"].as_str(), None, None).unwrap()
 }
 
-/// The vectors' 13 whole reads of the repo's `ANTHROPIC_API_KEY`,
-/// through the host: the Station answers with each read's statements, the
-/// floor starts at each read's, and the exit, the refusal's class and
-/// reason and the floor after (in `cred/state.json`) are the vectors'.
+/// The vectors' 15 whole reads through the host (13 of the repo's
+/// `ANTHROPIC_API_KEY`, 2 of a name in `global` after a new index key): the
+/// Station answers with each read's statements, the floor starts at each
+/// read's, and the exit, the refusal's class and reason and the floor after
+/// (in `cred/state.json`) are the vectors'.
 #[test]
 fn the_vectors_whole_reads_through_the_host() {
     let v = scenario::vectors();
     let reads = v["reads"].as_array().unwrap();
-    assert_eq!(reads.len(), 13);
+    assert_eq!(reads.len(), 15);
     let device = scenario::device();
     for case in reads {
         let name = s(&case["case"]);
@@ -165,15 +166,17 @@ fn the_vectors_whole_reads_through_the_host() {
         host.set_floor(&case["floor"]);
         let station = FileStation::new(scenario::read_case_doc(&v, case));
         let order = Scope::read_order(Some(s(&v["inputs"]["repo_key"])), None, None).unwrap();
-        let got = host
-            .reader(&station, &device)
-            .get(&order, "ANTHROPIC_API_KEY");
+        let got = host.reader(&station, &device).get(&order, s(&case["name"]));
         let expect = &case["expect"];
         match got {
             Ok(found) => {
                 assert_eq!(expect["exit"], 0, "{name}");
-                assert_eq!(value(&found), "sk-ant-test-dialf", "{name}");
-                assert_eq!(scope_name(&found.scope), "repo", "{name}");
+                assert_eq!(value(&found), s(&expect["value"]), "{name}");
+                assert_eq!(
+                    scope_name(&found.scope),
+                    s(&case["scope"]["scope"]),
+                    "{name}"
+                );
             }
             Err(failure) => {
                 assert_eq!(
@@ -190,9 +193,7 @@ fn the_vectors_whole_reads_through_the_host() {
         assert_eq!(floor_json(host.floor()), expect["floor_after"], "{name}");
         // Read again: the floor kept, nothing lowered.
         let again = FileStation::new(scenario::read_case_doc(&v, case));
-        let _ = host
-            .reader(&again, &device)
-            .get(&order, "ANTHROPIC_API_KEY");
+        let _ = host.reader(&again, &device).get(&order, s(&case["name"]));
         assert_eq!(
             floor_json(host.floor()),
             expect["floor_after"],
@@ -1604,7 +1605,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             name: s(&case["case"]).into(),
             doc: scenario::read_case_doc(&v, case),
             order: Scope::read_order(Some(s(&v["inputs"]["repo_key"])), None, None).unwrap(),
-            credential: "ANTHROPIC_API_KEY".into(),
+            credential: s(&case["name"]).into(),
             floor: Some(case["floor"].clone()),
         });
     }
@@ -1632,7 +1633,7 @@ fn the_vectors_over_http_are_the_stand_ins() {
             floor: None,
         });
     }
-    assert_eq!(reads.len(), 11 + 13 + 2 + 4);
+    assert_eq!(reads.len(), 11 + 15 + 2 + 4);
     for HttpCase {
         name,
         doc,
