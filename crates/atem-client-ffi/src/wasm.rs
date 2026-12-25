@@ -2056,9 +2056,7 @@ pub fn session_descriptor_read(descriptor_json: String) -> JsResult<JsValue> {
 }
 
 /// Whether the shared core's strict reader takes a whole host-work request
-/// (what `sendJson` seals): the owner's `work_query`, `reply_query`,
-/// `work_interrupt` and `work_resolve` may name a host sender's selector
-/// task (its UUID v5, host-work-v1 §11.2, §11.5).
+/// (what `sendJson` seals).
 #[wasm_bindgen(js_name = hostWorkRequestValid)]
 pub fn host_work_request_valid(message_json: String) -> bool {
     crate::host_work::host_work_request_valid(message_json)
@@ -2325,8 +2323,7 @@ pub fn framing_folds_to_marker(line: String) -> bool {
 /// A task's rendered size, as a JS number (`markJson` a host-work
 /// `MarkTask` or `undefined`, `contextJson` a JSON array of host-work
 /// `ContextSnapshot`s). A size-only preflight: compare it with 32,768, or
-/// with 28,672 when the task has attachments, which a message with a mark
-/// always has (its screenshot). The host stays authoritative.
+/// with 28,672 when the task has attachments or a mark. The host stays authoritative.
 #[wasm_bindgen(js_name = framingCheckedLen)]
 pub fn framing_checked_len(
     text: String,
@@ -3671,8 +3668,8 @@ fn native_mail(v: JsValue) -> JsResult<crate::native_mail::NativeMailData> {
     })
 }
 
-/// `{type: "cancel", taskId}`, `{type: "interrupt", taskId,
-/// rollbackTaskId?}` or `{type: "complete", taskId, resultJson}`.
+/// `{type: "cancel", taskId}` or `{type: "interrupt", taskId,
+/// rollbackTaskId?}`.
 #[cfg(feature = "software-keys")]
 fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
     use crate::native_mail::NativeStopData;
@@ -3691,14 +3688,9 @@ fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
             task_id: String,
             rollback_task_id: Option<String>,
         },
-        Complete {
-            task_id: String,
-            result_json: String,
-        },
     }
-    let s: S = serde_wasm_bindgen::from_value(v).map_err(|_| {
-        bad("stop {type: cancel | interrupt | complete, taskId, rollbackTaskId?, resultJson}")
-    })?;
+    let s: S = serde_wasm_bindgen::from_value(v)
+        .map_err(|_| bad("stop {type: cancel | interrupt, taskId, rollbackTaskId?}"))?;
     Ok(match s {
         S::Cancel { task_id } => NativeStopData::Cancel { task_id },
         S::Interrupt {
@@ -3707,13 +3699,6 @@ fn native_stop(v: JsValue) -> JsResult<crate::native_mail::NativeStopData> {
         } => NativeStopData::Interrupt {
             task_id,
             rollback_task_id,
-        },
-        S::Complete {
-            task_id,
-            result_json,
-        } => NativeStopData::Complete {
-            task_id,
-            result_json,
         },
     })
 }
@@ -5273,7 +5258,8 @@ fn mail_host(v: JsValue, what: &str) -> JsResult<crate::mailbox::MailHostData> {
 }
 
 /// A body's fields as JS passes them: `{accountId, genesisHash, sender,
-/// recipient, encKid, id, createdAt, expiresAt, signedAtHead: {seq, hash}}`.
+/// recipient, encKid, id, createdAt, expiresAt, signedAtHead: {seq, hash},
+/// item?: {kind, projectId}}` (`item` an envelope's only).
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
     let get =
@@ -5290,6 +5276,7 @@ fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
             "createdAt",
             "expiresAt",
             "signedAtHead",
+            "item",
         ],
         "mail fields",
     )?;
@@ -5316,6 +5303,8 @@ fn mail_fields(v: JsValue) -> JsResult<crate::host_mail::MailFieldsData> {
         created_at: time("createdAt")?,
         expires_at: time("expiresAt")?,
         signed_at_head: head(head_value)?,
+        item: serde_wasm_bindgen::from_value(get("item"))
+            .map_err(|_| bad("mail fields: item {kind, projectId}"))?,
     })
 }
 
@@ -5359,28 +5348,19 @@ fn mail_recipient(v: JsValue) -> JsResult<crate::host_mail::MailRecipientData> {
     })
 }
 
-/// `{recipient: {hostId, hostTrustGen}, messageId, cancelCompleteIds,
-/// taskIds}`.
+/// `{recipient: {hostId, hostTrustGen}, itemId, cancelIds}`.
 #[cfg(all(feature = "software-keys", feature = "host"))]
 fn mail_outbox(v: JsValue) -> JsResult<crate::host_mail::MailOutboxData> {
     let get =
         |k: &str| js_sys::Reflect::get(&v, &JsValue::from_str(k)).unwrap_or(JsValue::UNDEFINED);
-    mail_keys_only(
-        &v,
-        &["recipient", "messageId", "cancelCompleteIds", "taskIds"],
-        "outbox",
-    )?;
-    let ids = |k: &str| -> JsResult<Vec<String>> {
-        serde_wasm_bindgen::from_value(get(k))
-            .map_err(|_| bad(&format!("outbox: {k} is a list of ids")))
-    };
+    mail_keys_only(&v, &["recipient", "itemId", "cancelIds"], "outbox")?;
     Ok(crate::host_mail::MailOutboxData {
         recipient: mail_host(get("recipient"), "outbox recipient")?,
-        message_id: get("messageId")
+        item_id: get("itemId")
             .as_string()
-            .ok_or_else(|| bad("outbox: messageId is a string"))?,
-        cancel_complete_ids: ids("cancelCompleteIds")?,
-        task_ids: ids("taskIds")?,
+            .ok_or_else(|| bad("outbox: itemId is a string"))?,
+        cancel_ids: serde_wasm_bindgen::from_value(get("cancelIds"))
+            .map_err(|_| bad("outbox: cancelIds is a list of ids"))?,
     })
 }
 

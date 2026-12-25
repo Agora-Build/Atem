@@ -1018,8 +1018,8 @@ pub fn local_launch_checked(
 /// `config_dir`, recorded in `state`'s workspace records (the created
 /// workspace enclosing it, if any; launches go only into a `ready` one);
 /// none outside every folder, under a hidden or symlinked component, or
-/// when the records can't be read (the session runs as before, and no
-/// route reaches it: a `runtime.log` line, once per cause).
+/// when the records can't be read (the session runs as before: a
+/// `runtime.log` line, once per cause).
 /// Blocking (the disk and Git): off the pass.
 pub fn local_workspace(config_dir: &Path, state: &Path, cwd: &Path) -> Option<ResolvedWorkspace> {
     workspace_in(&Config::load(config_dir).config, state, cwd)
@@ -1064,7 +1064,7 @@ fn log_once(cause: &str) {
         .unwrap_or(false);
     if first {
         eprintln!(
-            "atem runtime: a local launch's workspace can't be told: {cause}; its session belongs to no workspace, and no route reaches it"
+            "atem runtime: a local launch's workspace can't be told: {cause}; its session belongs to no workspace"
         );
     }
 }

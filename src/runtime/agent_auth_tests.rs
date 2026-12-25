@@ -20,7 +20,7 @@ fn config(provider: &str, extra: &str) -> String {
 /// in use.
 fn problem(provider: &str, extra: &str) -> Option<String> {
     let table = config(provider, extra).parse::<toml::Table>().unwrap();
-    let (config, mut problems) = Config::read(&table, None);
+    let (config, mut problems) = Config::read(&table);
     assert!(problems.len() <= 1, "{problems:?}");
     assert_eq!(config.profile("agent").is_none(), !problems.is_empty());
     problems

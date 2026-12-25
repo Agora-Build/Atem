@@ -13,6 +13,7 @@ pub const MAX_ENTRIES: usize = 50;
 pub const MAX_BYTES: usize = 4096;
 
 pub const CREDENTIAL_INSTRUCTION: &str = "Credentials are never stored in memory. Save a credential's name, never its value, and never paste a credential value into memory, skills, or instruction files.";
+pub const CRED_RUN_INSTRUCTION: &str = "To use a credential, run the command with it: `atem cred run NAME -- COMMAND` sets it for that command only (`--env-file FILE` fills in the file's `VAR=credential:NAME` lines). `atem cred list` shows the names.";
 pub const CODEX_CAPTURE_INSTRUCTION: &str = "To save a durable fact for future sessions, run `atem memory add --agent codex \"<fact>\"`.";
 pub const CODEX_REPLACE_INSTRUCTION: &str = "If a saved fact is outdated, run `atem memory replace <id> \"<new fact>\"`.";
 

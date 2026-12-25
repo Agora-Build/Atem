@@ -8,15 +8,16 @@
 //!   it (`attempt_receipt`: only host-work's request for that task): still
 //!   `accepted`, it waits for its turn and holds its session, unless an
 //!   event that settles the task applies (a revocation, a removal, a
-//!   narrowing off the target, a route change, a frozen, held or faulted
-//!   device list): then it is withdrawn first and the task takes the
-//!   event's state once the withdrawal is confirmed (I.5.5); started, the
+//!   narrowing off the target, a frozen, held or faulted device list): then
+//!   it is withdrawn first and the task takes the event's state once the
+//!   withdrawal is confirmed (I.5.5); started, the
 //!   attempts are over and the task follows that receipt; withdrawn,
 //!   rejected or never admitted, the attempt ends with that proof and the
 //!   task takes the event's state (the start check's, kept with the
 //!   attempt), in one `BEGIN IMMEDIATE` transaction, the state first, so it
 //!   beats `too many attempts`;
-//! - **waiting** (`queued`, `blocked`) gets an attempt when conditions 1 to
+//! - **waiting** (`queued`, `blocked`), sent to an address, first gets its
+//!   agent (`target.rs`), then an attempt when conditions 1 to
 //!   6 hold (the deadline on the delegated clock): one `BEGIN IMMEDIATE`
 //!   transaction makes the attempt and the task's `submitting`, it commits,
 //!   then the attempt's prompt is submitted (only the task's live attempt,
@@ -31,11 +32,11 @@
 //! The events of design I.3.3 reach a task through the start check's
 //! conditions (`may_start`, `Event::outcome`): its sender's grant expiring
 //! and its control generation moving fail nothing; a narrowing fails only
-//! an unstarted task the grant no longer covers, a route change only an
-//! unstarted one; a removal or a revocation cancels an unstarted one
-//! (`sender revoked`). What a device-list entry or a control record does to
-//! a running turn is `effects`'. Tasks awaiting their result or of unknown
-//! outcome are kept.
+//! an unstarted task the grant no longer covers; a removal or a revocation
+//! cancels an unstarted one (`sender revoked`). What a device-list entry or
+//! a control record does to a running turn is `effects`'. Tasks awaiting
+//! their result or of unknown outcome are kept.
+use super::delegated_target::{NO_AGENT_RUNNING, Placed};
 use super::*;
 use crate::runtime::delegated::attempts::{Attempt, AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::start::{Event, StartTask, may_start};
@@ -70,7 +71,7 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
-        let sid = r.task.target.session_id.clone();
+        let sid = r.session_id().to_owned();
         // Design I.4.4: an attempt still waiting to start, or a turn still
         // running, at the deadline: an interrupt intent, durable before the
         // pass carries it out (after this loop).
@@ -139,13 +140,34 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<()> {
-        let sid = r.task.target.session_id.clone();
-        let order = (r.principal.clone(), sid.clone());
         // No reading of the delegated clock: nothing is compared with a
         // deadline, so nothing starts; the task waits as it is.
         let Some(now_d) = now_d else {
             return Ok(());
         };
+        let placed = self.place(r, cx.sessions);
+        let Some(target) = r.agent.clone() else {
+            // Its sender's standing and its deadline end it first. Several
+            // agents matching end it at once, also while it would wait: the
+            // set is fixed the first time it isn't empty. With none it waits.
+            let checked = may_start(&self.start_view(), &StartTask::of(r), Some(now_d));
+            return match (checked.map_err(|event| event.outcome()), placed) {
+                (Err((state, detail)), _) if state.terminal() => self.settle_task(r, state, detail),
+                (_, Placed::Several(why)) => self.settle_task(r, WorkState::Cancelled, &why),
+                (Err((_, detail)), _) => self.block(r, detail),
+                (Ok(()), _) => self.block(r, NO_AGENT_RUNNING),
+            };
+        };
+        let sid = target.session_id.clone();
+        if placed == Placed::Now {
+            let store = self.work.store.as_ref().unwrap();
+            store.save_work(r)?;
+            // The pass asked this only of the sessions tasks ran on already.
+            if store.holds_unknown_outcome(&sid)? {
+                occupied.insert(sid.clone());
+            }
+        }
+        let order = (r.principal.clone(), sid.clone());
         let task = StartTask::of(r);
         // Conditions 1 (the deadline) and 2 to 5. The view's lock is let go
         // before anything calls into the session host.
@@ -180,7 +202,7 @@ impl HostBridge {
             .store
             .as_ref()
             .unwrap()
-            .attachment_paths(&r.attachment_owner, &r.task.attachments);
+            .attachment_paths(&r.attachment_owner, &r.task.screenshots());
         let Ok(paths) = paths else {
             return self.block(r, "waiting for verified screenshot attachments");
         };
@@ -189,7 +211,7 @@ impl HostBridge {
         let Some(att) = self.host_work_attachment().map(str::to_string) else {
             return Ok(());
         };
-        let Some((binding, _)) = self.host.binding_for_work(&att, &r.task.target) else {
+        let Some((binding, _)) = self.host.binding_for_work(&att, &target) else {
             return self.block(r, "target session unavailable");
         };
         // A journal that halted earlier in this pass (the view's halt is the
@@ -406,8 +428,8 @@ impl HostBridge {
 
     /// The live attempt `a` of `r` waits `accepted` (unstarted, design
     /// I.3.2): when an event that settles the task applies now (the sender
-    /// revoked or removed, its grant narrowed off the target, its route
-    /// changed, the device list frozen, held or faulted: `may_start`'s, so
+    /// revoked or removed, its grant narrowed off the target, the device list
+    /// frozen, held or faulted: `may_start`'s, so
     /// the details are the dispatch's own), the attempt is withdrawn in the
     /// session host and, once that is confirmed, ended, the task taking the
     /// event's state (design I.3.3, I.5.5, I.5.6; VII.A test 6). True when
@@ -423,9 +445,9 @@ impl HostBridge {
         now_d: Option<u64>,
         cx: &mut Cx,
     ) -> anyhow::Result<bool> {
-        if self.host.journal_halted() {
+        let Some(target) = r.agent.clone().filter(|_| !self.host.journal_halted()) else {
             return Ok(false);
-        }
+        };
         let checked = may_start(&self.start_view(), &StartTask::of(r), now_d);
         let Err(event) = checked else {
             return Ok(false);
@@ -436,7 +458,7 @@ impl HostBridge {
         // The request is in the journal (`accepted`), so the withdrawal
         // finds it by its id: these values go nowhere.
         let immutable = Immutable {
-            target: r.task.target.clone(),
+            target,
             payload_digest: String::new(),
             provenance: self.provenance(r),
         };
@@ -502,8 +524,7 @@ impl HostBridge {
                 .ok_or_else(|| anyhow::anyhow!("no task {}", r.task.task_id))?;
         }
         self.start_view().forget(&a.attempt_id);
-        let sid = r.task.target.session_id.clone();
-        self.drop_prompt_pause(&sid, &a.attempt_id);
+        self.drop_prompt_pause(r.session_id(), &a.attempt_id);
         Ok(())
     }
 
@@ -534,35 +555,17 @@ impl HostBridge {
     /// admitted to (its process and its launch project: `""` matches a session
     /// recorded with none, ruling R10, only for a task admitted under no
     /// `projects` scope; a scoped sender's task never reaches such a session).
-    /// A message's task also needs its route to reach it (its profile's
-    /// provider, a workspace the route covers). What it waits for, if it waits.
+    /// What it waits for, if it waits.
     pub(super) fn delegated_session_blocker(
         &self,
         r: &WorkRecord,
         cx: &Cx,
     ) -> Option<&'static str> {
-        let sid = r.task.target.session_id.as_str();
+        let sid = r.session_id();
         let Some(s) = SessionId::parse(sid).and_then(|id| cx.sessions.get(&id)) else {
             return Some("target session unavailable");
         };
-        // Not `session_matches`: this check compares the project the task
-        // was admitted with (`r.project`), and a route or profile
-        // `runtime.toml` no longer holds leaves the session unavailable
-        // here (the start check's condition 4 refuses a changed route or
-        // profile on its own, before this).
-        let reaches = r.route.as_ref().is_none_or(|accepted| {
-            let config = &self.work.config;
-            config
-                .profile(&accepted.profile_id)
-                .is_some_and(|p| s.provider == p.provider)
-                && config
-                    .route(&accepted.route_id)
-                    .is_some_and(|route| self.session_in_route(s, route))
-        });
-        if s.process_gen != r.task.target.process_gen
-            || !reaches
-            || !self.session_project_is(sid, &r.project)
-        {
+        if s.process_gen != r.process_gen() || !self.session_project_is(sid, &r.project) {
             return Some("target session unavailable");
         }
         if !s.is_live() || !s.chat_v1 || s.chat.status().state != ChatState::Ready {

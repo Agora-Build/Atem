@@ -107,14 +107,9 @@ impl Rig {
             &env_file,
             &json!({"CLAUDE_CLI_BIN": bin, "FAKE_DIR": fake}).to_string(),
         );
-        let principals = [
-            format!("member:{MAC}"),
-            format!("member:{PHONE}"),
-            format!("service:{SVC}"),
-        ];
         private(
             &sandbox.config().join("runtime.toml"),
-            &hosting_toml(&sandbox.home, &env_file, &principals),
+            &hosting_toml(&sandbox.home, &env_file),
         );
         // The relay's challenge at connect is the Station's: the fake
         // Station verifies the proof and answers the verdict.

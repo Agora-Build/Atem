@@ -344,7 +344,7 @@ fn atem_lines_go_and_tags_are_masked_where_the_viewer_masks_them() {
         "u-1",
         1,
         &format!(
-            "[atem {TAG}] Atem task 3f2a from service:svc-work, route backend\n\
+            "[atem {TAG}] Atem task 3f2a from service:svc-work\n\
              Run the **relay** tests\n[atem {TAG}] Answer with: atem message reply"
         ),
     );

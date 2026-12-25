@@ -1487,8 +1487,8 @@ fn send_item_ops_through_the_binding() {
 #[test]
 fn send_cancel_query_and_interrupt_through_the_binding() {
     use atem_client::session::host_work::{INTERRUPT_ROLLBACK_FEATURE, WORK_FEATURE};
+    use atem_client::session::items::MESSAGES_FEATURE;
     use atem_client::session::items::{Content, Item, Kind, Reason, Response, ResultBody, Status};
-    use atem_client::session::messages::FEATURE as MESSAGES_FEATURE;
     use atem_client::session::r9::Welcome;
     use atem_client_ffi::AtemError;
     use atem_client_ffi::items::{ItemInfo, ItemKind, ItemResult, ItemStatus, item_result_read};

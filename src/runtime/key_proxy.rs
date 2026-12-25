@@ -1,27 +1,29 @@
-//! A per-session key proxy on 127.0.0.1, for the `credentials` sign-in mode
-//! (designs/agent-auth.md §2; designs/e2e-encryption.md "The `credentials`
-//! launch mode", Atem #237). It speaks its agent's provider's API
-//! ([`Api`]): Claude Code gets `ANTHROPIC_BASE_URL` pointing here and a
-//! random session token as `ANTHROPIC_AUTH_TOKEN` ([`agent_env`]); Codex
-//! gets a custom model provider whose `base_url` is
+//! A key proxy on 127.0.0.1: one a session for the `credentials` sign-in
+//! mode (designs/agent-auth.md §2; designs/e2e-encryption.md "The
+//! `credentials` launch mode", Atem #237), and one a connection for a
+//! command of `atem cred run` ([`Api::Connection`], designs/credentials.md
+//! "Connections on the host"; `creds::run`). For a session it speaks its
+//! agent's provider's API ([`Api`]): Claude Code gets `ANTHROPIC_BASE_URL`
+//! pointing here and a random session token as `ANTHROPIC_AUTH_TOKEN`
+//! ([`agent_env`]); Codex gets a custom model provider whose `base_url` is
 //! `http://127.0.0.1:<port>/v1` ([`codex_base_url`]) and whose `env_key`
 //! variable, [`CODEX_TOKEN_ENV`], holds the token. The proxy checks the
 //! token, puts the real key from a [`KeySource`] in its place and forwards
 //! to the key's upstream, streaming both bodies. The key never enters the
-//! agent.
+//! agent, or the command.
 //!
 //! Answers the proxy gives itself: Anthropic's error shape,
 //! `{"type":"error","error":{"type":…,"message":…}}`, or OpenAI's,
 //! `{"error":{"message":…,"type":…,"code":…}}` (its `code` #237's code, or
-//! the proxy's own word below), the message naming #237's code where there
-//! is one. Every 401, 403, 404, 405, 413 and 426 also carries `Connection:
-//! close`.
+//! the proxy's own word below; a connection's proxy too), the message naming
+//! #237's code where there is one. Every 401, 403, 404, 405, 413 and 426
+//! also carries `Connection: close`.
 //!
 //! | Cause | Status | `error.type` (OpenAI's `code`) |
 //! |---|---|---|
 //! | `Host` other than `127.0.0.1:<port>` or `localhost:<port>` (or two `Host` headers) | 403 | `permission_error` (`host_not_allowed`) |
 //! | missing or wrong session token | 401 | `authentication_error` (`invalid_session_token`) |
-//! | a WebSocket upgrade, OpenAI only (Codex falls back to HTTP at once) | 426 | `invalid_request_error` (`websocket_not_supported`) |
+//! | a WebSocket upgrade, not for Anthropic (Codex falls back to HTTP at once) | 426 | `invalid_request_error` (`websocket_not_supported`) |
 //! | path not in `allowed_paths` | 404 | `not_found_error` (`not_found`) |
 //! | method not allowed for the path (`Allow` names it; nothing is forwarded) | 405 | `invalid_request_error` (`method_not_allowed`) |
 //! | body over `max_body_bytes` | 413 | `request_too_large` (`request_too_large`) |
@@ -42,14 +44,17 @@
 //! query, whole for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without
 //! the leading `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs
 //! take it: Codex's `/v1/responses` goes to `https://api.openai.com/v1` +
-//! `/responses`).
+//! `/responses`), whole for a connection.
 //!
 //! Paths and methods ([`Api::default_paths`], [`methods_for`]): Anthropic's
 //! `/v1/messages` and `/v1/messages/count_tokens` take POST only,
 //! `/v1/models` and `/v1/models/*` GET only; OpenAI's (Codex) are
 //! `/v1/responses` (every turn, SSE) and `/v1/memories/trace_summarize`
 //! (only with Codex's memories feature on), POST only; any other path an
-//! `allowed_paths` rule adds takes POST.
+//! `allowed_paths` rule adds takes POST. A connection takes any path under
+//! its base URL (none with a `..` in it, encoded or not) and every method
+//! but `TRACE` (its answer repeats the request, the key included) and
+//! `CONNECT`.
 //!
 //! Everything else, the upstream's own errors included, passes through as
 //! sent. Nothing here logs; keys and the token appear in no `Debug` output.
@@ -152,6 +157,9 @@ pub const DEFAULT_PATHS: [&str; 4] = [
 /// false`).
 pub const OPENAI_PATHS: [&str; 2] = ["/v1/responses", "/v1/memories/trace_summarize"];
 
+/// The `allowed_paths` rule for every path.
+const ANY_PATH: &str = "/**";
+
 /// Codex's custom provider's `env_key`: the variable holding the session
 /// token. Never one of Codex's own key names, so nothing of the user's
 /// login mixes in; and `CODEX_`-prefixed, because Codex loads
@@ -160,9 +168,8 @@ pub const OPENAI_PATHS: [&str; 2] = ["/v1/responses", "/v1/memories/trace_summar
 /// `ILLEGAL_ENV_VAR_PREFIX`, Codex 0.173), so that file can't replace it.
 pub const CODEX_TOKEN_ENV: &str = "CODEX_ATEM_PROXY_TOKEN";
 
-/// Whose API the proxy speaks: its agent's provider's. It decides the
-/// paths and methods forwarded, the error shape of the proxy's own answers
-/// and the words naming the key.
+/// Whose API the proxy speaks. It decides the paths and methods forwarded,
+/// the error shape of the proxy's own answers and the words naming the key.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Api {
     /// Claude Code: Anthropic's Messages API.
@@ -170,6 +177,9 @@ pub enum Api {
     Anthropic,
     /// Codex: OpenAI's Responses API, through a custom model provider.
     OpenAi,
+    /// The service of a connection with a `base_url` (`atem cred run`):
+    /// any path under it.
+    Connection,
 }
 
 impl Api {
@@ -178,6 +188,7 @@ impl Api {
         let paths: &[&str] = match self {
             Api::Anthropic => &DEFAULT_PATHS,
             Api::OpenAi => &OPENAI_PATHS,
+            Api::Connection => &[ANY_PATH],
         };
         paths.iter().map(|p| p.to_string()).collect()
     }
@@ -187,6 +198,7 @@ impl Api {
         match self {
             Api::Anthropic => "Anthropic",
             Api::OpenAi => "OpenAI",
+            Api::Connection => "service",
         }
     }
 }
@@ -202,8 +214,9 @@ pub struct ProxyLimits {
     /// The longest wait for the upstream's response head, and the longest gap
     /// between body chunks either way. Never a limit on a whole stream.
     pub idle_timeout: Duration,
-    /// Paths forwarded: exact, or ending in `/*` for exactly one more segment
-    /// of `[A-Za-z0-9._:@-]`. Queries pass through unchecked.
+    /// Paths forwarded: exact, ending in `/*` for exactly one more segment
+    /// of `[A-Za-z0-9._:@-]`, or `/**` for every path without a `..`.
+    /// Queries pass through unchecked.
     pub allowed_paths: Vec<String>,
     /// Lets the fake upstream be `http://` on loopback (tests, and the
     /// debug builds' `ATEM_TEST_CRED_UPSTREAM`).
@@ -488,7 +501,7 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
     // Codex's Responses over a WebSocket: never proxied (its provider sets
     // `supports_websockets = false`); a 426 has Codex fall back to HTTP at
     // once.
-    if api == Api::OpenAi && websocket_upgrade(req.headers()) {
+    if api != Api::Anthropic && websocket_upgrade(req.headers()) {
         return error(
             api,
             StatusCode::UPGRADE_REQUIRED,
@@ -634,12 +647,12 @@ async fn serve(shared: &Shared, req: Request<Body>) -> Response<Body> {
 }
 
 /// The agent's path and query as they go after the key's base URL: whole
-/// for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`), without its leading
-/// `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as OpenAI's SDKs take it:
-/// `/v1/responses` goes to `<base>/responses`).
+/// for a connection and for Anthropic (`ANTHROPIC_BASE_URL` has no `/v1`),
+/// without its leading `/v1` for OpenAI (`OPENAI_BASE_URL` has it, as
+/// OpenAI's SDKs take it: `/v1/responses` goes to `<base>/responses`).
 fn upstream_target(api: Api, target: &str) -> &str {
     match api {
-        Api::Anthropic => target,
+        Api::Anthropic | Api::Connection => target,
         Api::OpenAi => target
             .strip_prefix("/v1")
             .filter(|rest| rest.starts_with('/'))
@@ -648,12 +661,13 @@ fn upstream_target(api: Api, target: &str) -> &str {
 }
 
 /// The methods a path takes (see the module doc): Anthropic's models
-/// paths GET, every other path POST.
+/// paths GET, a connection's any but `TRACE` and `CONNECT`, every other
+/// path POST.
 fn methods_for(api: Api, path: &str) -> &'static [&'static str] {
-    if api == Api::Anthropic && (path == "/v1/models" || path.starts_with("/v1/models/")) {
-        &["GET"]
-    } else {
-        &["POST"]
+    match api {
+        Api::Anthropic if path == "/v1/models" || path.starts_with("/v1/models/") => &["GET"],
+        Api::Connection => &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        _ => &["POST"],
     }
 }
 
@@ -846,6 +860,8 @@ fn upstream_url(base_url: &str, target: &str, http_loopback: bool) -> Option<req
 }
 
 enum PathRule {
+    /// `/**`: every path that can't leave the base URL ([`climbs`]).
+    Any,
     Exact(String),
     /// The prefix, ending in `/`, and one more segment.
     OneSegment(String),
@@ -853,6 +869,9 @@ enum PathRule {
 
 impl PathRule {
     fn parse(rule: &str) -> anyhow::Result<PathRule> {
+        if rule == ANY_PATH {
+            return Ok(PathRule::Any);
+        }
         let (path, wildcard) = match rule.strip_suffix("/*") {
             Some(prefix) => (prefix, true),
             None => (rule, false),
@@ -861,7 +880,7 @@ impl PathRule {
             .strip_prefix('/')
             .is_some_and(|rest| rest.split('/').all(safe_segment));
         if !segments_ok {
-            bail!("key proxy path rule {rule:?}: expected /segment[/segment…][/*]");
+            bail!("key proxy path rule {rule:?}: expected /segment[/segment…][/*] or /**");
         }
         Ok(if wildcard {
             PathRule::OneSegment(format!("{path}/"))
@@ -872,6 +891,7 @@ impl PathRule {
 
     fn allows(&self, path: &str) -> bool {
         match self {
+            PathRule::Any => path.starts_with('/') && !climbs(path),
             PathRule::Exact(p) => path == p,
             PathRule::OneSegment(prefix) => {
                 path.strip_prefix(prefix.as_str()).is_some_and(safe_segment)
@@ -888,6 +908,15 @@ fn safe_segment(s: &str) -> bool {
         && s != ".."
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._:@-".contains(&b))
+}
+
+/// Whether `path` has a `..` between `/` or `\`, any of them written as it
+/// is or percent-encoded: `url` resolves only a whole encoded segment, and
+/// a server may decode before it resolves.
+fn climbs(path: &str) -> bool {
+    urlencoding::decode_binary(path.as_bytes())
+        .split(|b| matches!(b, b'/' | b'\\'))
+        .any(|segment| segment == b"..")
 }
 
 /// The agent's body, chunk by chunk, failing once past `max` bytes (with
@@ -1024,15 +1053,15 @@ fn too_large(api: Api) -> Response<Body> {
 }
 
 /// The proxy's own answer in `api`'s error shape: Anthropic's
-/// `{"type":"error","error":{"type","message"}}`, or OpenAI's
-/// `{"error":{"message","type","code"}}`.
+/// `{"type":"error","error":{"type","message"}}`, or OpenAI's (a
+/// connection's too) `{"error":{"message","type","code"}}`.
 fn error(api: Api, status: StatusCode, kind: &str, code: &str, message: &str) -> Response<Body> {
     let body = match api {
         Api::Anthropic => serde_json::json!({
             "type": "error",
             "error": {"type": kind, "message": message},
         }),
-        Api::OpenAi => serde_json::json!({
+        Api::OpenAi | Api::Connection => serde_json::json!({
             "error": {"message": message, "type": kind, "code": code},
         }),
     };

@@ -161,7 +161,7 @@ fn custody_puts_go_on_a_routed_link() {
     assert_eq!(ops.iter().filter(|op| *op == "custody_put").count(), 1);
 }
 
-/// With a `runtime.toml` (a profile and a route for the Mac), the control
+/// With a `runtime.toml` (a profile), the control
 /// feed syncs and the gate opens, and custody's puts go and are answered on
 /// the same link.
 #[test]

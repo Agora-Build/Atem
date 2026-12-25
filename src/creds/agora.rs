@@ -12,6 +12,7 @@ use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use super::cmd::{AskUnlock, Lookups};
+use super::hidden::Hidden;
 use super::place::Told;
 use super::read::{Failure, Found, Take};
 use crate::memory::cred_keys::OpenedContent;
@@ -193,7 +194,7 @@ impl Project {
     }
 }
 
-fn another_answer() -> Failure {
+pub(super) fn another_answer() -> Failure {
     Failure::unavailable("the cred agent answered with something else than was asked")
 }
 
@@ -232,12 +233,7 @@ impl Values {
                                     ..
                                 }) => Ok((reference_to(&word), value)),
                                 Ok(_) => Err(another_answer()),
-                                Err(mut failure) => {
-                                    if !failure.detail.contains(&word) {
-                                        failure.detail = format!("{word}: {}", failure.detail);
-                                    }
-                                    Err(failure)
-                                }
+                                Err(failure) => Err(failure.naming(&word)),
                             },
                         )
                         .collect::<Result<_, _>>()
@@ -272,31 +268,19 @@ impl Values {
     }
 
     /// `text` with every value in it, as it is or in a JSON string, replaced
-    /// by its reference: the longest where one is part of another, and none
-    /// looked for in a reference put there.
+    /// by its reference ([`Hidden::pass`]).
     fn hide_in_text(&self, text: &str) -> String {
         let mut values = Vec::new();
-        for (reference, value) in self.0.iter().filter(|(_, v)| !v.is_empty()) {
+        for (reference, value) in &self.0 {
             let json = Zeroizing::new(serde_json::json!(value.as_str()).to_string());
-            values.push((value.clone(), reference));
-            values.push((json[1..json.len() - 1].to_string().into(), reference));
+            values.push((value.clone(), reference.clone()));
+            values.push((
+                json[1..json.len() - 1].to_string().into(),
+                reference.clone(),
+            ));
         }
-        values.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
-        let (mut out, mut rest) = (String::new(), text);
-        while let Some(next) = rest.chars().next() {
-            let here = values.iter().find(|(v, _)| rest.starts_with(v.as_str()));
-            rest = match here {
-                Some((value, reference)) => {
-                    out.push_str(reference);
-                    &rest[value.len()..]
-                }
-                None => {
-                    out.push(next);
-                    &rest[next.len_utf8()..]
-                }
-            };
-        }
-        out
+        let (out, _) = Hidden::new(values).pass(text.as_bytes(), false);
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
@@ -315,7 +299,8 @@ mod tests {
     use super::*;
 
     /// References get their values in a start request, and a text shown gets
-    /// the references back, in a JSON string too.
+    /// the references back, in a JSON string too; the newline at a value's
+    /// end stays, and a value repeated without it is hidden as well.
     #[test]
     fn values_go_in_and_are_hidden() {
         let values = Values(
@@ -328,7 +313,8 @@ mod tests {
             "list": ["credential:B", "credential:C", 3],
             "text": "not credential:A",
         });
-        let shown = body.clone();
+        let mut shown = body.clone();
+        shown["list"][0] = "credential:B\n".into();
         values.fill(&mut body);
         assert_eq!(
             body,
@@ -339,7 +325,10 @@ mod tests {
             })
         );
         assert_eq!(values.hide(&body.to_string()), shown.to_string());
-        assert_eq!(values.hide("bad key sk-1\"x\n"), "bad key credential:B");
+        for end in ["\n", ", try again"] {
+            let shown = format!("bad key credential:B{end}");
+            assert_eq!(values.hide(&format!("bad key sk-1\"x{end}")), shown);
+        }
     }
 
     /// A JSON answer that repeats a value stays the JSON it was, whatever

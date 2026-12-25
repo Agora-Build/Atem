@@ -1,33 +1,29 @@
-# Agent hosting: remote launch, messages and notifications
+# Agent hosting: remote launch and directed work
 
-Status: implemented and released (Atem v0.8.2; principals default to the paired Astation since v0.8.3).
+Status: implemented and released (Atem v0.8.2).
 **Delegated work** (the host runs a
 native member's or a covered service's task while its sender is offline) and host senders
 run on every paired host (section 2).
 **Agent workspaces, Stages 1 and 2** ([agent-workspaces.md](agent-workspaces.md)):
 `runtime.toml`'s `folders` and profiles that name no directory, launches into
-workspaces under the owner's folders, routes that cover any workspace,
+workspaces under the owner's folders,
 `workspace_list` and `workspace_browse`, and created workspaces (`{create}`
 in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
-clones, `atem status`'s `Workspaces:`). Not built: launch on message with a
-created workspace.
+clones, `atem status`'s `Workspaces:`).
 **Not implemented:** automatic remote launch when work arrives, and durable
 delivery through the Station (outbox, replay, offline senders); section 12
 lists the rest.
 
 Agent hosting lets an authorized device or service start a new Claude Code or
-Codex session on this machine, send it messages and queue work for it. Every
+Codex session on this machine and queue work for its agents. Every
 paired host does it, on the machine's one `atem runtime`. The wire contract is
 [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md). The runtime,
 workers and sessions are described in [agent-runtime.md](agent-runtime.md);
 principals, scopes and the device list in [account-trust.md](account-trust.md)
 and the r9 appendix of [protocol/atem-session-v1.md](protocol/atem-session-v1.md).
 
-Agent collaboration adds messaging between
-agents in this runtime, including selectors, context publication, correlated
-replies and local launch on message (stage 1, released in v0.8.5). It adds one
-read-only remote op, `reply_query` (section 7); the remote contract described
-here otherwise retains its existing admission rules.
+Agents send each other tasks too, on this host and on the account's other
+hosts, by an address: [messages-and-tasks.md](messages-and-tasks.md).
 
 ## 1. What it does
 
@@ -37,9 +33,8 @@ here otherwise retains its existing admission rules.
   `workspace_browse`. The
   runtime starts the original `claude` or `codex` CLI there in a new worker,
   as `atem agent launch` does. No agent needs to run beforehand.
-- **Messages.** Text, exact memory/vault snapshots, or both, to one or many
-  recipients: a host notice, a project notice or a task for one agent.
-- **Directed work.** A task is queued per session and delivered as a normal
+- **Directed work.** A task, with exact memory/vault snapshots when it needs
+  them, is queued per session and delivered as a normal
   prompt when the agent is ready. Completion is an explicit, correlated result.
 - **Screenshots.** Chisel/mark tasks carry an uploaded PNG that the agent reads
   from a private local file.
@@ -61,7 +56,7 @@ Hosting needs:
 ## 2. Configuration: `runtime.toml`
 
 `~/.config/atem/runtime.toml` says where agents may start and, optionally,
-how they are launched and who may send them work. None is needed: with no
+how they are launched. None is needed: with no
 file the host has the built-in profiles and no folder. The sample is
 [configs/runtime.example.toml](../configs/runtime.example.toml).
 
@@ -108,17 +103,11 @@ folders = ["~/Dev"]                             # where agents may start
 # args = ["--profile", "oss"]
 # env_names = ["OSS_API_KEY"]
 # env_file = "/home/me/.config/atem/backend-env.json"
-
-# [[routes]]
-# id = "backend"
-# revision = 1
-# profile_id = "backend-codex"
-# principals = [...]                            # default: the paired Astation
-# paths = ["src/backend"]                       # default: any workspace under the folders
 ```
 
-A profile says how to launch an agent, a workspace where it works, a route
-who may give it work ([agent-workspaces.md](agent-workspaces.md) §2).
+A profile says how to launch an agent, a workspace where it works
+([agent-workspaces.md](agent-workspaces.md) §2). Who may give it work is the
+device list's (section 4).
 
 **Built-in profiles.** Every host has `claude` (Claude Code) and `codex`
 (Codex), revision 1, each its provider's minimal profile: no extra
@@ -133,11 +122,11 @@ what isn't in use is a problem, reported:
 
 - A bad entry is skipped whole, never one key of it (dropping one key can
   widen access: a repo without its `refs` would allow every ref): a
-  `[[profiles]]`, `[[repos]]` or `[[routes]]` entry with an unknown key, a
+  `[[profiles]]` or `[[repos]]` entry with an unknown key, a
   wrong type or a failed rule, or sharing its id with another entry; a
   `folders` path that fails its checks. A built-in profile whose
   replacement was skipped is not used either: that id is unavailable, and
-  the problem says so. A route whose profile isn't in use is skipped too.
+  the problem says so.
 - An unknown top-level key or table is skipped. A bad value of a limit is
   too, and the limit takes its default.
 - A file that isn't TOML (or isn't private, or isn't UTF-8): a running
@@ -211,33 +200,6 @@ worktree of one bare clone per repo, kept in `runtime/repos/` (the repo's
 last segment, 8 hex of its key's hash, `.git`); how one is made, deleted,
 expired and pruned is [agent-workspaces.md](agent-workspaces.md) §3.
 
-A route (`id`, `revision`, `profile_id`, `principals`) names a profile and who
-may send work to sessions that match it; its `revision` follows the profile's
-rule. It covers its profile's sessions in any workspace under the roots;
-with `paths` (root-relative prefixes, matched by component: `a` covers
-`a/b`, not `ab`; no hidden component), only those in a workspace at or
-under one of them. A route with `launch = "on_message"` launches into the
-workspace the send names (`--workspace`, `--path`), else its one `paths`
-entry. At most 64 profiles and 64 routes. A route has no display label of its
-own (its `labels` are selectors that address agents in local collaboration,
-never sent to clients): clients show its profile's `label`.
-
-A task (`work_enqueue`) needs no route: who may send one to a session is
-[messages-and-tasks.md](messages-and-tasks.md) §2. Routes are for messages
-and local collaboration.
-
-Workers adopted from a build before workspaces have no
-workspace: no route reaches them (their messages' queued tasks don't run)
-until they're launched again, and `runtime.log` says so for each as it is adopted.
-
-**Principals.** Entries are `member:<device_id>`, `service:<device_id>` or
-`browser:<grant_id>`: enrolled identities, not hostnames or logins. A
-route with no `principals` is open to the paired Astation only:
-`member:<astation id>`, the id `atem status` shows on its Pairing line. A list
-of its own replaces that default. Without a pairing and without a list, the
-route is skipped. The local list adds consent; it never widens the caller's
-account permissions (section 4).
-
 **Tasks and host senders.** Every paired host runs both; no setting turns
 them on or off. A task keeps running after its sender leaves, whoever sent
 it, and only signed data stops it (the device list, the task's deadline,
@@ -245,16 +207,10 @@ the Station's control records; section 4, "What a task needs"). The welcome
 lists `host.delegated`, `host.interrupt_rollback`, `host.native_mail`,
 `host.task_hints` and `host.senders`.
 
-Other Atem hosts of the account send this host messages and tasks under one
+Other Atem hosts of the account send this host tasks under one
 rule, the device list's ([projects.md](projects.md) §6): both are current
 hosts, and a live project whose `messaging` is `true` lists both (a
-manager's entry, projects.md §2). No route consents to it: a route's
-`principals` hold no entry for another host (a route naming
-`project:<name>` or `host:<host_id>` is skipped: "is not a principal"),
-and a host the rule admits reaches the agents of every route.
-Labels only address:
-`labels = ["project:build"]` lets a `project:build` selector reach a
-route's agents.
+manager's entry, projects.md §2).
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
 A `runtime/host-work.sqlite` that can't be opened (damaged, not private,
 held locked) holds host work until it opens: services are refused (`busy`,
@@ -289,8 +245,7 @@ or `CLAUDE_CODE_OAUTH_TOKEN` (`no_key`); `oauth` removes the provider's key
 names, refuses a key set in Claude Code's settings (`settings_key`) and checks
 the CLI's own sign-in first: signed out, the launch stays `starting` while the
 person launching signs the CLI in through Astation (agent-auth.md §4); a
-launch with no channel behind it (a local launch, a launch on message through
-a local route or by a host sender) fails instead; `credentials` removes them
+launch with no channel behind it (a local launch) fails instead; `credentials` removes them
 too, runs the same settings check, and resolves the account's Anthropic
 credential from Atem Credentials before the spawn, the session's worker
 holding the key proxy the agent reaches it through (refused `no_key` or a
@@ -315,10 +270,8 @@ removed profile fences launches that haven't started, a launch waiting for
 its agent's sign-in included (`sign_in_canceled`, [agent-auth.md](agent-auth.md)
 §4). Raise `revision` when approvals or launch settings (`provider`, `args`,
 `auth`, `model`, `models`) change: requests name the revision they were made
-under, a mismatch is `forbidden`, and a message's work queued under an older
-revision, or under a route that no longer lists its sender, fails at once
-for every sender (`route changed`). A profile edit that keeps its id and revision is no change of
-approval: its queued work stays blocked until it expires, and clients keep
+under, and a mismatch is `forbidden`. After a profile edit that keeps its id
+and revision, clients keep
 reading the profile's options under the old revision. Running sessions keep
 what their launch had (their `models` too). A mistake in the file turns nothing off: a
 skipped entry reads as a removed one (so a skipped profile fences its
@@ -396,9 +349,8 @@ succeeds (a paired and verified host's `atem pair` installs a missing one),
 ## 4. Who may launch and send work
 
 Every request needs the caller's current account permission (checked from
-the device list on each request). A message to an agent also needs the
-owner's local consent in `runtime.toml` (a route). A launch needs no local
-consent: pairing is the consent, and whoever the device list lets launch may
+the device list on each request). Nothing needs a local consent: pairing is
+the consent, and whoever the device list lets launch may
 use any profile.
 
 | Action | Native member | Service | Browser grant |
@@ -406,16 +358,11 @@ use any profile.
 | List and use profiles, launch | `control` role | `launch` op, no `sessions` restriction | `launch` op, no session in the grant |
 | List and browse workspaces | as launching | same | same |
 | Enqueue and manage work | `control` role | `notify` and `prompt` ops | `notify` and `prompt` ops |
-| Host or project notices, uploads | any member | `message` op | refused |
-| Local consent | route `principals` (messages); a task and a launch need none | same | none: a browser sends no message |
+| Uploads | any member | `message` op | refused |
 
-- **A task needs no local consent.** A member device holding `control` sends
-  one to any session on the host; a service or a browser grant to a session
+- A member device holding `control` sends a task
+  to any session on the host; a service or a browser grant to a session
   its scope covers ([messages-and-tasks.md](messages-and-tasks.md) §2).
-- Notices need no local consent. A native member can store host and project
-  notices; a service needs `message` and its scope must cover the destination.
-  A task sent as a message's `agent` recipient needs both rows: the message
-  permission and the work permission with route consent.
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
 - A service restricted to `projects` (project ids, [projects.md](projects.md)
@@ -432,8 +379,7 @@ use any profile.
   §11.6 has each sender's row:
   - no `revoke` record, no removal or hold, and no device-list update
     deferred on this host; the list not frozen, held or faulted;
-  - its current grant still covers the target with `notify` and `prompt`,
-    and a message's route still lists it at the recorded revision;
+  - its current grant still covers the target with `notify` and `prompt`;
   - the revocation gate open: the host read its own Station's control feed
     up to the head the Station announced in the last 60 seconds, and
     fetched the device list up to its head. A native member's task (and a
@@ -441,11 +387,11 @@ use any profile.
     a caught-up channel of its own. A service no feed covers waits until one
     does.
 
-  `local` needs only a usable list and, for a message, its route: it runs
+  `local` needs only a usable list: it runs
   with the Station unreachable. The sender's channel and `control_gen` are no
   conditions: a grant's expiry or renewal changes nothing, and the task runs
-  while its sender is offline. A narrowing or a message's route change fails
-  only unstarted tasks (`sender's authorization narrowed`, `route changed`),
+  while its sender is offline. A narrowing fails
+  only unstarted tasks (`sender's authorization narrowed`),
   a removal, a revoke or a changed key cancels them (`sender revoked`), and a
   hold pauses them (`paused`). A task waiting for the gate (`revocations not yet
   checked`), a hold or a deferred entry (`device list update pending`)
@@ -468,27 +414,25 @@ use any profile.
   room names are labels, not authority.
 - **Security is at user authentication.** Who may reach an agent is decided
   here: the device list authenticates the caller and carries its account
-  permission (the table above), and a route that lists it is your consent to its
-  messages. Every request is bound to its channel's principal, is checked
+  permission (the table above). Every request is bound to its channel's principal, is checked
   against current authority when accepted and again before it dispatches, and
   travels only inside end-to-end `atem-ch1` channels that the Station can't
   read or alter. A principal allowed to reach an agent (here, or with
   `control` over its session) acts through it with your permissions on this
   machine: the agent's shell, files and Atem commands, including `atem
-  message send` (its tasks are `local` and may reach every route that lists
-  `local`), Memory, skills and the vault. Atem doesn't track who prompted an
-  agent, so listing a principal, or granting it `control`, lets it act as you
+  message send`, Memory, skills and the vault. Atem doesn't track who prompted an
+  agent, so granting a principal `control` lets it act as you
   through your agents. The agent's own tool approvals still apply to each
-  command (agent collaboration, section 6). This holds on every host: since
+  command. This holds on every host: since
   v0.9.0 (#128) a host without a pinned device list serves no remote client
   (earlier builds served r8 sessions to the paired Astation over a link that
-  is neither end to end nor authenticated at Atem's end), and agent
-  collaboration refuses to run there until `atem pair` pins a list.
+  is neither end to end nor authenticated at Atem's end), and `atem message`
+  refuses to run there until `atem pair` pins a list.
   Atem's own lines in a rendered prompt are
   framed (a tag per prompt, counted blocks, look-alikes of its marker escaped;
   the delegated host-work design, III.2, and host-work v1 §4 "Rendering"), so
   sender text can't imitate them; a principal with `control` can still write
-  anything directly (agent collaboration, section 17). The live tag goes to
+  anything directly. The live tag goes to
   principals with `control` only: chat-v1 replaces every tag Atem drew with a
   same-length placeholder for attachments without `control`, and their
   terminal-v1 frames pause from a framed prompt's paste until its turn ends
@@ -501,7 +445,7 @@ use any profile.
   cut short, a dead tag on the screen after its turn, and a tag an agent
   copies into another session's output stay visible; the rule line tells the
   agent that nothing it reads after the prompt is Atem's, whatever tag it
-  carries (section 17 has the details).
+  carries.
 
 ## 5. Remote launch
 
@@ -578,57 +522,34 @@ or more `models`, the list: a controller switches the model with a session-v1
 `sign_in: "needed"` until it answers normally or restarts (§4 there). Both
 survive a runtime restart in the worker record.
 
-## 6. Messages and notices
+## 6. Sending work from Atem agents
 
-A message is one immutable envelope: a sender (the channel's principal),
-1–32 recipients in one account, inline text, up to 8 exact context snapshots,
-or both, and an expiry ≤ 24 h after creation. Each recipient has its own id,
-host and destination:
-
-| Destination | Effect |
-|---|---|
-| `host` | A durable notice for this host; no agent input |
-| `project` | A durable notice for a route; no agent input |
-| `agent` | A task for one live session through the route (section 7) |
-
-The envelope, every local recipient decision and every task commit in one
-transaction before the reply. One refused recipient doesn't drop the others; a
-refusal is final for that message id. The sender queries progress with
-`message_query`; agent recipients carry their task's state. There is no inbox
-command and no separate mailbox.
-
-The receiver takes the sender from the authenticated channel and pins its key.
-A forwarding service can't speak for a member: it publishes as itself.
-
-A service scoped to `projects` reaches an `agent` recipient whose session
-belongs to a project its scope lists ([projects.md](projects.md) §4, §7),
-and a `project` notice's route only when the route consents to it and at
-least one of its live sessions is in the service's scope (a profile names
-no project, its workspaces do; Atem's reading, for Astation, host-work-v1
-§5, "Publish").
-
-The client helper `Message::publications()` builds one request per host from
-one envelope. It is an in-memory builder, not an outbox: the client keeps the
-envelope and retries each host until it accepted.
-
-**Not implemented:** nothing on the host shows or applies a stored remote
-notice. The remote receiver accepts only snapshots the publisher resolved,
-and checks their digests, not their publication. The local collaboration
-sender publishes Memory and reads back pinned Memory/Vault versions before
-it queues their exact snapshots.
+An agent on a paired host sends another agent a task with `atem message send
+--task --to ADDRESS TEXT` ([messages-and-tasks.md](messages-and-tasks.md) §3,
+§14): on this host its task is `local`, on another host it goes, as a host
+sender's, through that host's mailbox on the Station (section 14, "Host
+senders on a dev host"). Its context is
+published and frozen before the task is made. The agent that got a task may
+answer it, whoever sent it, with `atem message reply`; a
+task completes when its turn ends, its answer that reply or else the turn's
+last text, delivered once, as data, into the session that sent it, when that
+session is still there. `atem message` connects only
+to the running runtime (it never starts or replaces one). An agent's sends are
+`local` whoever prompted it (section 4). A database fault pauses local work without fencing it (sends, a
+reply and a cancel are refused until `atem runtime restart`,
+queued tasks wait); a halted session journal holds local tasks
+the same way until that restart; a mistake in `runtime.toml` pauses nothing.
 
 ## 7. Directed work
 
-A task comes from `work_enqueue` or from an `agent` message recipient. It names
-an exact target: a live session (launched locally or remotely) of its
-process generation, whose launch record the runtime has read. A message's
-recipient also names a route: the session's provider is the route's
-profile's and its workspace one the route covers (under a root configured now and, with `paths`,
-at or under one of them). A session outside every root, or in a root
-itself, has no workspace, and no route reaches it. A session whose
+A task names a session of its
+process generation directly (launched locally or remotely, its launch record
+read), or an address, whose one agent the host finds when the task is looked
+at ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md) §4
+"Enqueue"). A session
+outside every root, or in a root itself, has no workspace; one whose
 workspace's project couldn't be read (a native's launch there; host-work-v1
-§3, "Workspaces") matches routes as any
-other for callers not scoped to `projects`; it belongs to no project, so it
+§3, "Workspaces") belongs to no project, so no address leads to it and it
 is in no `projects` scope. The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
@@ -641,6 +562,8 @@ blocked while:
 
 - an earlier task holds the session;
 - its sender may not start it now (section 4);
+- no agent matches its address (it then holds nothing), or several do, which
+  ends it;
 - the target session is gone, not live, has no chat, or isn't `ready`
   (working, waiting or unknown);
 - the terminal has unsent input (a draft);
@@ -668,7 +591,7 @@ never on its sender's channel
   never sent again once it started.
 
 **Results.** Every task completes at its turn's end, whoever sent it (a
-`work_enqueue` task, a message's agent recipient, another host's task, a
+`work_enqueue` task, another host's task, a
 local one; owner decision 2026-12-24, designs/messages-and-tasks.md §8),
 with the turn's final answer as its result (feature `host.turn_results`, listed with
 hosting on; designs/task-results.md §1, agreed with Astation, #120
@@ -680,7 +603,7 @@ reply; its `result` is the snapshot naming that reply, read with
 `reply_query`. An interrupted turn fails the task (`turn interrupted`), the
 deadline's interrupt expires it (`interrupted at deadline`); the details
 are exact texts clients match. Nobody completes a task from the sender's
-side: `work_complete` is answered `invalid_request`, nothing recorded. A
+side. A
 task whose explicit reply's context still publishes when its turn ends is
 `awaiting_result` until that reply is submitted, which completes it; it no
 longer holds the session.
@@ -720,15 +643,16 @@ deadline completes it. A sender with 64 unresolved outcomes, or a host with
 
 ## 8. Screenshots and Chisel/mark
 
-Chisel/mark is a message with an `agent` recipient and a `mark` payload: page
+Chisel/mark is a task with a `mark`: page
 URL and title, up to 128 annotations, and one PNG screenshot descriptor. It
-uses the same route, authority, queue, receipts and turn-end result as other
+uses the same authority, queue, receipts and turn-end result as other
 work. There is no separate mark queue, no model triage and no background
 `claude -p`.
 
-1. The publisher uploads the PNG with `attachment_put` in chunks of ≤ 96 KiB,
+1. The sender uploads the PNG with `attachment_put` in chunks of ≤ 96 KiB,
    each acknowledged after it is durable. PNGs are 33 bytes to 8 MiB.
-2. It publishes the message with the same descriptor. Publishing first is
+2. It sends the task (`work_enqueue`) with the same descriptor in its mark.
+   Sending it first is
    allowed: the task stays blocked until the bytes are complete.
 3. At dispatch the runtime checks the digest and PNG header, writes the file to
    `<config>/runtime/attachments/<owner>/<attachment_id>.png` (`<owner>` is a
@@ -747,7 +671,7 @@ reads `.chisel/tasks/` files.
 ## 9. Durable records
 
 `<config>/runtime/host-work.sqlite` (0600, full-sync commits) holds launch
-records, work records, messages with their receipts, and upload bytes. Each
+records, work records and upload bytes. Each
 record is committed before it is acknowledged. Values of environment variables
 are never stored.
 
@@ -762,16 +686,16 @@ started, and starts an empty one. Nothing it held could be honored again:
 every request names the host, trust generation included, so a retry for the
 old identity is `stale_target`.
 
-Records are never deleted. Every launch, task, message and reply row stays for
+Records are never deleted. Every launch, task and reply row stays for
 the life of the database, so a query or a retry is always answered from its
 record. A day after a record settled past its deadline, the runtime (about once
 a minute) drops its payloads only: a task's prompt and context text, a
-message's inline text and context text, a reply's text, and the bytes of an
+sent item's text and context text, a reply's text, and the bytes of an
 upload (with its cached PNG) that no open task names. Ids, principals,
 revisions, session ids, states, details, digests, sizes, timestamps and a
 task's attachment descriptors stay, and so do a completed task's result (the
 snapshot naming its reply, or a resolution's) and a
-message's `mark`. The queries keep answering (`reply_query` says `dropped:
+task's `mark`. The queries keep answering (`reply_query` says `dropped:
 true`), and a retry is deduplicated by the digest stored at acceptance: the
 identical request returns the recorded receipt, other content is
 `request_id_reused`. The 4,096-record limits count records not yet closed this
@@ -802,14 +726,14 @@ Astation (2026-11-14, #120 comment 6885269470)**).
 
 | Item | Limit |
 |---|---|
-| Profiles, routes | 64 each; 64 principals each |
+| Profiles | 64 |
 | Open launch records | 4,096 (a record closes when its payloads are dropped; none is deleted) |
-| Open work records, messages, local sends | 4,096 each (same) |
+| Open work records, items sent from this host | 4,096 each (same) |
 | Unfinished tasks (queued, blocked, submitting, submitted; not those awaiting a result or of unknown outcome) | 256 |
-| Local collaboration | 32 agents per message; 30 messages per session per hour and 8 per workflow, built in (a message counts once, however many agents it reaches) |
+| Items sent with `atem message send` | 30 in any hour from a session; 8 of a workflow sent from this host, and 8 taken from other hosts |
 | Uploads | 256 identities, 128 MiB declared bytes (partial uploads included) |
 | Live sessions | 16 (remote launches included) |
-| Request size | 256 KiB; message envelope 240 KiB |
+| Request size | 256 KiB; another host's sealed request 240 KiB |
 | Request and task lifetime | ≤ 24 h |
 | Host-work requests waiting for the runtime's next pass | 64 |
 
@@ -834,8 +758,8 @@ Tasks and control records add these (section 2):
 - **Station** carries the channels like any r9 traffic (see
   [astation-connection.md](astation-connection.md) and
   [protocol/station-route-v1.md](protocol/station-route-v1.md)). Chisel's
-  online sender posts the PNG to a Station endpoint, which uploads and publishes
-  as a service over one r9 channel. That sender lives in the Station and Chisel
+  online sender posts the PNG to a Station endpoint, which uploads it and sends
+  the task as a service over one r9 channel. That sender lives in the Station and Chisel
   repositories.
 - **Portal and Auth** handle service enrollment requests and service tokens; a
   managing device signs the service and its scope into the device list. Strict
@@ -844,33 +768,10 @@ Tasks and control records add these (section 2):
 
 ## 12. Planned (not implemented)
 
-- **Not implemented:** automatic launch when remote work arrives. A coordinator
-  can launch, wait for readiness, then enqueue. Local collaboration supports
-  `launch = "on_message"` on an explicitly approved route, and so, with host
-  senders on (section 2), does a host sender's message that asks for it
-  (host-work-v1 §11.5, "A `select`'s `launch`").
-- **Not implemented:** durable delivery through the Station: atomic
-  write-and-notify with memory or vault, an outbox, replay with cursors across
-  replicas, and delivery to an offline host. Today a sender must reach the host
-  while it is online.
 - **Not implemented:** sending work while the host is offline, except from a
   native member (designs/offline-tasks.md) and another host: their sealed
   envelopes wait in the receiving host's mailbox. An accepted task runs
   while its sender is offline (section 7).
-- **Not implemented:** remote selector routing and context subscriptions.
-  Remote senders resolve recipients (host, route, session, process)
-  themselves.
-  Local collaboration expands selectors once and persists that resolution, and
-  so, with host senders on, does a host sender's receiving host.
-- **Not implemented:** cross-instance result routing and workflow limits.
-  A remote sender reads a task's answer with `reply_query` (feature
-  `host.reply`); progress goes back
-  through `work_query`/`message_query`. Local collaboration has durable workflow
-  limits counted in messages and one correlated reply per task for every
-  sender, delivered into a local sender's agent only with origin-route
-  consent. With host senders on, a host sender's results come back
-  through the mailbox and are delivered the same way, and its workflow's
-  limits count across hosts (host-work-v1 §11.5).
 - **Not implemented:** progress push. Launch and task status are query-only.
 - **Not implemented:** deleting, archiving or compacting records in
   `host-work.sqlite` (every receipt is kept and only payloads go, section 9),
@@ -879,38 +780,14 @@ Tasks and control records add these (section 2):
 - **Not implemented:** launching into a new clone or Git worktree; profiles name
   existing directories.
 
-### Sending work from Atem agents
-
-Agent collaboration stage 1 is released in
-v0.8.5: agents in this runtime can address work by project, tag or
-`atem_id`, with a durable outbox, publish-before-notify and one correlated
-answer per task. It uses this receiver and its approved routes.
-The agent may answer any task, whoever sent it, with `atem message reply`; a
-task completes when its turn ends, its answer that reply or else the turn's
-last text, delivered once, as data, into a local sender's session when its
-origin route takes results. `atem message` and `atem agent tag` connect only
-to the running runtime (they never start or replace one). An agent's sends are
-`local` whoever prompted it, so a route that lists `local` takes work from
-every principal that may reach the agents that send (agent collaboration,
-section 6). A database fault pauses local work without fencing it (sends, a
-reply and a cancel are refused until `atem runtime restart`,
-queued tasks wait); a halted session journal holds local tasks
-the same way until that restart; a mistake in `runtime.toml` pauses nothing.
-A session is launched only for `atem message send --launch` on a route
-with `launch = "on_message"`, and only for a Claude Code profile.
-Cross-instance sending, as host senders through the Station mailbox, runs on
-every paired host (section 2; section 14, "Host senders on a dev
-host"). **Not implemented:** the
-shared directory.
-
 ## 13. Tests
 
 `tests/host_work_binary.rs` runs the real runtime, encrypted r9 clients and
 fake CLIs in temp profiles: a skipped `runtime.toml` entry and a file that
 isn't TOML with the host still on, approved exports, launch deduplication and adoption after restart,
 scoped and local consent, drafts, leases, approvals, cancel and expiry, sender
-fencing and the failures it causes, route changes, a task that names no route, launches through
-a file that stops being TOML, message fanout, uploads, mark tasks, replies read with
+fencing and the failures it causes, launches through
+a file that stops being TOML, uploads, mark tasks, replies read with
 `reply_query`, records kept with their payloads dropped, and sign-in modes and
 models (an `env` launch refused for no key, a signed-out `oauth` launch
 signed in through the fake CLI's login, one failed by a restart while it
@@ -941,12 +818,12 @@ Host senders run the same way:
 `tests/host_mail_binary.rs` covers one real receiving host's mailbox and
 admission against the fake Station's mailbox (the sending host played by the
 test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
-replies delivered as data, cancel, launch on message, lost
+replies delivered as data, cancel, lost
 answers, a kill, a project whose messaging stops, the limits). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
 tests. In every build `tests/host_features_binary.rs` covers what a paired
 host runs from its start and across a restart, and
-`tests/host_senders_binary.rs` a message and its reply between two hosts
+`tests/host_senders_binary.rs` a task and its reply between two hosts
 across a runtime restart.
 
 ```bash
@@ -962,7 +839,7 @@ build: nothing turns it on.
 1. **What it needs.**
    - A verified pairing with a pinned device list (`atem pair`; run it
      again if the verification didn't finish).
-   - `runtime.toml` with the folders, and any profiles and routes, the
+   - `runtime.toml` with the folders, and any profiles, the
      check uses (sections 2 and 4).
    - The selected Station ([astation-connection.md](astation-connection.md)).
      It must announce this host's own feed in `heads`, even an empty one,
@@ -1032,27 +909,9 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    `pairing/host_enc_generated`) is the one it revealed in the
    verification ceremony and kept with the pin; at its start a pinned host
    that holds none for its trust generation makes one.
-2. **`runtime.toml`.** No route names another host: which hosts may send
+2. **`runtime.toml`.** It says nothing of other hosts: which hosts may send
    this one work is the device list's (item 3; [projects.md](projects.md)
-   §6), and a host it admits reaches the agents of every route (a host's
-   `host_id` is its `atem_id`). To send, a route for
-   the sending agents that lists `local`; with
-   `results = true` on that route, replies come back into the session that
-   sent. Labels only address: a `project:<address>` selector goes to the
-   hosts of the project with that address and reaches there the agents of
-   routes or instances labelled `project:<address>`, and an `atem:<atem_id>`
-   selector every agent of that host. For example, on both hosts (each
-   sends and receives), with the profiles of section 2:
-
-   ```toml
-   [[routes]]
-   id = "backend"
-   revision = 1
-   profile_id = "backend"
-   principals = ["local"]                   # local agents send through it
-   labels = ["project:build"]               # a `project:build` selector reaches its agents
-   results = true                           # replies to what this route's agents sent come back to them
-   ```
+   §6).
 3. **The device list** (Astation signs these; Atem signs none):
    - each host's `host_enc_key` entry: signed in the verification ceremony
      right after its `add_host` (host-work-v1 §11.5; Astation #310), which
@@ -1064,9 +923,8 @@ host-work-v1 §11.5). Each host is set up as above, plus:
      ([projects.md](projects.md) §2), signed once every verifier of the
      account confirmed that it knows the action (the device check, §9).
 
-   A sending host plans only hosts its own list gives a current key and a
-   live project with `messaging` on that holds both (`atem message send` says which hosts
-   a `project:` fan-out skipped, and why), and sends only while its list
+   A sending host sends only to a host its own list gives a current key, under
+   a live project with `messaging` on that holds both, and only while its list
    shows it a current host at its trust generation.
 4. **The Station.** Both hosts use the same one. It adds `mailbox` to the
    `heads` of a connection whose host announced `host.senders`

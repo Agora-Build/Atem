@@ -128,7 +128,7 @@ admission); task-results.md (a task completes at its turn's end); task-delete.md
 | Item | Choice |
 |---|---|
 | The object | A third signed, sealed object, `atem-native-envelope`, in §11.5's shape and suite, with its own signing and seal labels. Sender `{device_id}`, signed by the native's device-list `auth_key` (P-256 or Ed25519, as pinned) |
-| Contents | `task` (the inner fields of `work_enqueue`, no attachments), `cancel`, `interrupt`, `complete` |
+| Contents | `task` (the inner fields of `work_enqueue`, no attachments), `cancel`, `interrupt` |
 | Ids | The body's `id` is a fresh object id, never the task id, so task ids stay sealed. Dedup: the mailbox by `(device_id, id)`; the host by `task_id` against its permanent records, across the mailbox and the channel |
 | Expiry | A task's `expires_at` is its envelope's (at most 24 h after `created_at`): the deadline counts from composing |
 | Where the Station keeps it | A **second mailbox per host**, the native mailbox: same calls, same rules, its own `mailbox_id`, cursor and quotas. Host senders' objects never enter it, and natives' never enter theirs |
@@ -247,7 +247,6 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
 | `cancel` | `{"kind":"cancel","task_id":"<UUID v4>"}` | `work_cancel` |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>"}` | `work_interrupt` (host-work-v1 §11.2), the sender holding `interrupt`; by mail it reaches only the sender's own task (§3.5), never another's as a native holding `control` may over a channel (**Atem's reading, agreed with Astation, #120 7808168877**: the agreed row read "or the owner"; the owner's decision of 2026-12-18 keeps it, §9) |
 | `interrupt` | `{"kind":"interrupt","task_id":"<UUID v4>","rollback":{"task_id":"<UUID v4>"}}` | Stop and roll back (owner decision 2026-12-15, agreed with Astation, #120 7808168877): `work_interrupt {task_id, rollback}`; the host stops the turn, then queues a rollback task of that id to the same session, behind the stopped turn (the agent does the undo). `rollback` is exactly `{task_id}`, a fresh UUID v4 other than `task_id` |
-| `complete` | `{"kind":"complete","task_id":"<UUID v4>","result":<memory or vault snapshot>}` | None: nobody completes a task from the sender's side (task-results.md §1.5). The shared core reads and builds it; a host refuses it as a plaintext that doesn't read (`plaintext_malformed`: a refusal row, no inbox row, no early stop; §3.5) |
 
 - `host` and `task.target` name the body's account and recipient
   (`host_id`, `host_trust_gen`); else `plaintext_mismatch`.
@@ -263,8 +262,7 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
   task, its digest or its record. A pad holding anything else (no
   free-form field from a phone, review of rows 1 to 3), and a stop
   carrying one, are `plaintext_malformed`. So every task object is over
-  4 KiB and §2.3's reserve stays free for a `cancel` or `interrupt`, and a
-  `complete` whose result is small. "As a put carries it" is the size
+  4 KiB and §2.3's reserve stays free for a `cancel` or `interrupt`. "As a put carries it" is the size
   Astation's Station measures, a put's `put.object_bytes()`: the test
   `the_builder_pads_a_task_over_4_kib_and_never_a_stop` measures it on a
   put built with `MailboxPut::new` and on one read from the phone's HTTPS
@@ -273,8 +271,6 @@ Strict I-JSON with no `null`, canonical, as §11.5's (host-work-v1:5067-5111).
   envelope (the rollback prompt, task-delete.md); the task queues behind the
   stopped turn (FIFO per session). An offline Delete of a task not started
   is a `cancel`.
-- No `message_publish`: Astation asked for tasks. Messages keep routes
-  (task-results.md §5, settled item 2).
 
 **Why no attachments.** A screenshot is up to 8 MiB in 96 KiB chunks
 (host-work-v1 §6), far over the plaintext bound (§1.7), and §11.5 carries none
@@ -317,16 +313,10 @@ with attachments waits on the phone for a channel.
 ### 1.7 Bounds
 
 Every plaintext at most 240 KiB (`host_mail/mod.rs:95`), so every object fits
-a mailbox call (`:100`). **A valid task never comes near it:** `WorkTask::valid`
+a mailbox call (`:100`). A valid task never comes near it: `WorkTask::valid`
 holds the framed prompt, its text and its context snapshots together, to
 32,768 bytes (`framing::checked_len`; host-work-v1 §4), so a task's
-plaintext, JSON-escaped, stays well under 100 KiB. **Only a `complete` can
-pass the bound:** its result snapshot holds up to 128 KiB of text, which
-JSON escaping can more than double. The builder refuses such a `complete`
-before anything is signed (`TooLarge`).
-Corrected 2026-12-15: the first version reasoned from a prompt of 17 KiB
-and 8 snapshots of 128 KiB, which `WorkTask::valid` never admits together,
-and said a task over the bound waits for a channel; none can be.
+plaintext, JSON-escaped, stays well under 100 KiB.
 
 ### 1.8 The receiver's checks (`open_native_envelope`)
 
@@ -480,15 +470,12 @@ and the Station follows the reference mailbox (#120 7689760742, item 4):
   object is over 4 KiB:** the shared core's builder pads every `task`
   plaintext with the fewest spaces that put its object, as a put carries it,
   over 4,096 bytes (§1.5's `pad`), and never pads a stop. A `cancel` or
-  `interrupt` is at most 4 KiB, and so is a `complete` whose result is
-  small; a `complete` with a large result is over 4 KiB and gets no
-  reserve. So the reserve stays free for them, and a full queue of tasks
-  never blocks their `cancel` or `interrupt` (or a small `complete`),
+  `interrupt` is at most 4 KiB. So the reserve stays free for them, and a
+  full queue of tasks never blocks their `cancel` or `interrupt`,
   whichever limit is full. Without the pad a typical task (1.3 to 1.6 KB) would be small
   too, and 64 of them would hold a stop out of the sender's share (review
   of rows 1 and 2, 2026-12-15). The pad is **Atem's proposal, agreed with
-  Astation, #120 7808168877** (a wire change to the agreed plaintext), and
-  so is this wording of the reserve (its phones send no `complete`); host
+  Astation, #120 7808168877** (a wire change to the agreed plaintext); host
   senders' reserve has the same property, and Astation wants the same pad
   there, behind a feature so older receivers never see it (low priority,
   not built).
@@ -667,7 +654,7 @@ signature covers and the Station saw. Such a refusal hands back only what
 the record needs, `NativeClosed {task_id, workflow_id, expires_at}`: the
 task's ids as read (UUID v4s) and the body's `expires_at`, never the task
 that failed its checks (review of rows 1 and 2, L3; for admission, §8
-row 6). A `plaintext_mismatch` (the task's `host`, target or deadline
+row 6). A closed record names no agent: its task reached none. A `plaintext_mismatch` (the task's `host`, target or deadline
 contradicting the body, or the object's `id` equal to an id the plaintext
 names: the task's, its workflow's, a stop's or a rollback's) carries
 nothing and leaves no record.
@@ -703,10 +690,6 @@ whichever transport enqueued it.
   `not running`. With `rollback` it does what #265's channel
   `work_interrupt` with `rollback` does: the rollback task queued to the
   same session, run next.
-- **A `complete` is no stop:** nobody completes a task from the sender's
-  side (task-results.md §1.5). The page that reads one refuses it as a
-  plaintext that doesn't read (`plaintext_malformed`): its claim and a
-  refusal row, no inbox row, no early stop, nothing reported.
 
 No answer goes anywhere: the task's own state says what the stop did (its
 `cancelled` detail, or a state the stop came too late for).

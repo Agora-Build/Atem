@@ -2868,7 +2868,9 @@ final class ConformanceTests: XCTestCase {
             return MailFieldsData(
                 accountId: s(b["account_id"]), genesisHash: s(b["genesis_hash"]), sender: mailHost(b["sender"]), recipient: mailHost(b["recipient"]),
                 encKid: s(o(b["recipient"])["enc_kid"]), id: s(b["id"]), createdAt: u(b["created_at"]), expiresAt: u(b["expires_at"]),
-                signedAtHead: LogHead(seq: u(head["seq"]), hash: s(head["hash"])))
+                signedAtHead: LogHead(seq: u(head["seq"]), hash: s(head["hash"])),
+                // An envelope's item; a result has none.
+                item: b["kind"].map { MailItemData(kind: s($0) == "task" ? .task : .message, projectId: s(b["project_id"])) })
         }
         // The keys it accepts, and every key it made (`generated`), by their key ids.
         func mailRecipient(_ r: Any?) throws -> MailRecipientData {
@@ -2879,7 +2881,7 @@ final class ConformanceTests: XCTestCase {
         }
         func mailOutbox(_ v: Any?) -> MailOutboxData {
             let x = o(v)
-            return MailOutboxData(recipient: mailHost(x["recipient"]), messageId: s(x["message_id"]), cancelCompleteIds: a(x["cancel_complete_ids"]).map(s), taskIds: a(x["task_ids"]).map(s))
+            return MailOutboxData(recipient: mailHost(x["recipient"]), itemId: s(x["item_id"]), cancelIds: a(x["cancel_ids"]).map(s))
         }
         func sha256Hex(_ text: String) -> String { SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined() }
         // A verdict as `expect` writes it; an open's plaintext against the object's.
@@ -3090,8 +3092,7 @@ final class ConformanceTests: XCTestCase {
             let taskId = s(v["task_id"])
             switch s(v["kind"]) {
             case "cancel": return .cancel(taskId: taskId)
-            case "interrupt": return .interrupt(taskId: taskId, rollbackTaskId: (v["rollback"] as? [String: Any]).map { s($0["task_id"]) })
-            default: return .complete(taskId: taskId, resultJson: js(v["result"]!))
+            default: return .interrupt(taskId: taskId, rollbackTaskId: (v["rollback"] as? [String: Any]).map { s($0["task_id"]) })
             }
         }
         func natSealed(_ label: String) -> String { s(o(natObject[label]!["sealed"])["plaintext"]) }
@@ -3190,7 +3191,7 @@ final class ConformanceTests: XCTestCase {
             try sameBody(task, "task")
             if Data(task.objectJson.utf8).count <= 4096 { throw Failure(description: "a task over 4 KiB") }
             try eq(try opened(task), .open(plainJson: try unpadded(natSealed("task")), sender: "member:dev-phone"))
-            for label in ["cancel", "interrupt", "interrupt_rollback", "complete"] {
+            for label in ["cancel", "interrupt", "interrupt_rollback"] {
                 let text = natSealed(label)
                 let stop = try nativeMailSealStop(provider: phone, authKeyId: "dev-phone/auth", log: try natList(natB), mail: natMail(label), stop: try natStop(text))
                 try sameBody(stop, label)
@@ -3202,7 +3203,7 @@ final class ConformanceTests: XCTestCase {
             guard case let .open(_, sender) = try opened(desk) else { throw Failure(description: "dev-desk's task doesn't open") }
             try eq(sender, "member:dev-desk")
             // Every signature a routine NativeMail one, its body shown.
-            try eq(phone.requests.count, 6)
+            try eq(phone.requests.count, 5)
             for r in phone.requests {
                 try eq(r.purpose, .nativeMail)
                 try eq(r.freshConfirmation, false)
@@ -4007,7 +4008,7 @@ final class ConformanceTests: XCTestCase {
             let replies = a(requests["answers"]).map(o).filter {
                 s(o(o($0["result"])["result"])["kind"]) == "reply" && s(o(o($0["request"])["data"])["op"]) == "reply_query"
             }
-            try eq(replies.count, 9)
+            try eq(replies.count, 7)
             for c in replies {
                 let reply = o(o(c["result"])["result"])["reply"]
                 let task = s(o(o(c["request"])["data"])["task_id"])
@@ -4016,18 +4017,15 @@ final class ConformanceTests: XCTestCase {
             }
         }
         // Every request case read as the core reads it (what sendJson
-        // seals): the owner's work_query, reply_query, work_interrupt and
-        // work_resolve name a host sender's selector task (its UUID v5,
-        // host-work-v1 §11.2, §11.5), read as strictly as a UUID v4; the
-        // other task ops keep a UUID v4. And every answers case correlated
+        // seals). And every answers case correlated
         // as the connection correlates a result it reads.
-        check("host work: request vectors and result correlation (§11.2, §11.5)") {
+        check("host work: request vectors and result correlation") {
             let cases = a(requests["cases"]).map(o)
             for c in cases {
                 let text = c["raw"] != nil ? s(c["raw"]) : js(o(c["message"]))
                 try eq(hostWorkRequestValid(messageJson: text), c["valid"] as! Bool, s(c["name"]))
             }
-            for name in ["work_query_selector_task", "reply_query_selector_task", "work_interrupt_selector_task", "work_resolve_selector_task", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
+            for name in ["enqueue_to_a_project", "enqueue_with_a_mark", "approved_profile_launch_workspace_id", "approved_profile_launch_workspace_path", "approved_profile_launch_workspace_create", "workspace_list", "workspace_browse_root", "workspace_delete", "agent_options", "launch_report", "launch_sign_in_code", "launch_with_auth_none", "launch_with_auth_and_model"] {
                 try eq(cases.contains { s($0["name"]) == name && ($0["valid"] as! Bool) }, true, name)
             }
             // A launch without its workspace isn't sealed any more
@@ -4037,7 +4035,7 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(hostWorkRequestValid(messageJson: "not json"), false)
             let answers = a(requests["answers"]).map(o)
-            try eq(answers.count, 65)
+            try eq(answers.count, 60)
             for c in answers {
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), c["answers"] as! Bool, s(c["name"]))
             }
@@ -4048,14 +4046,12 @@ final class ConformanceTests: XCTestCase {
             try eq(hostWorkResultAnswers(requestJson: js(o(answering["request"])), resultJson: doubled), false, "a duplicate key")
         }
 
-        // The owner's reply_query of a host sender's selector task
-        // (host-work-v1 §11.2; Astation's ask, #120 comment 7082465179): the
-        // request reads and its uppercase, version 3 and variant forms
+        // A reply_query of a task (host-work-v1 §4 "Reply"): the request
+        // reads and its UUID v5, uppercase, version 3 and variant forms
         // don't; no reply yet and a reply in each state answer it, each with
-        // the selector task's own result_id; another task's reply, the same
-        // reply to a work_query and a status to the reply_query answer
-        // nothing.
-        check("host work: the owner's reply_query of a selector task (§11.2)") {
+        // the task's own result_id; another task's reply, the same reply to
+        // a work_query and a status to the reply_query answer nothing.
+        check("host work: a task's replies answer its reply_query (§4)") {
             func named(_ list: String, _ name: String) throws -> [String: Any] {
                 guard let c = a(requests[list]).map(o).first(where: { s($0["name"]) == name }) else {
                     throw Failure(description: "\(name) missing")
@@ -4063,8 +4059,9 @@ final class ConformanceTests: XCTestCase {
                 return c
             }
             for (name, valid) in [
-                ("reply_query_selector_task", true),
-                ("reply_query_selector_task_upper_case", false),
+                ("reply_query", true),
+                ("reply_query_task_id_version_5", false),
+                ("reply_query_task_id_upper_case", false),
                 ("reply_query_task_id_version_3", false),
                 ("reply_query_task_id_variant", false),
             ] {
@@ -4072,60 +4069,60 @@ final class ConformanceTests: XCTestCase {
                 try eq(c["valid"] as! Bool, valid, name)
                 try eq(hostWorkRequestValid(messageJson: js(o(c["message"]))), valid, name)
             }
-            let selectorCase = try named("cases", "reply_query_selector_task")
-            let selector = s(o(o(selectorCase["message"])["data"])["task_id"])
+            let asked = try named("cases", "reply_query")
+            let task = s(o(o(asked["message"])["data"])["task_id"])
             let states: [(String, String?)] = [
-                ("null_reply_answers_its_selector_task", nil),
-                ("reply_publishing_answers_its_selector_task", "publishing"),
-                ("reply_submitted_answers_its_selector_task", "submitted"),
-                ("reply_refused_answers_its_selector_task", "refused"),
-                ("reply_dropped_answers_its_selector_task", "submitted"),
+                ("null_reply_answers", nil),
+                ("reply_publishing_answers_its_task", "publishing"),
+                ("reply_submitted_answers_its_task", "submitted"),
+                ("reply_refused_answers_its_task", "refused"),
+                ("reply_dropped_answers_its_task", "submitted"),
             ]
             for (name, state) in states {
                 let c = try named("answers", name)
                 let data = o(o(c["request"])["data"])
                 try eq(s(data["op"]), "reply_query", name)
-                try eq(s(data["task_id"]), selector, name)
+                try eq(s(data["task_id"]), task, name)
                 let reply = o(o(c["result"])["result"])["reply"]
                 if let state = state {
                     try eq(s(o(reply)["state"]), state, name)
-                    try eq(s(o(reply)["result_id"]), hostWorkResultId(taskId: selector), name)
+                    try eq(s(o(reply)["result_id"]), hostWorkResultId(taskId: task), name)
                 } else {
                     try eq(reply is NSNull, true, name)
                 }
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), true, name)
             }
-            let droppedCase = try named("answers", "reply_dropped_answers_its_selector_task")
+            let droppedCase = try named("answers", "reply_dropped_answers_its_task")
             let dropped = o(o(o(droppedCase["result"])["result"])["reply"])
             try eq(dropped["dropped"] as! Bool, true)
             for name in [
-                "another_tasks_reply_does_not_answer_a_selector_task",
+                "reply_for_another_task_does_not_answer",
                 "a_reply_does_not_answer_a_work_query",
                 "a_work_status_does_not_answer_a_reply_query",
             ] {
                 let c = try named("answers", name)
-                try eq(s(o(o(c["request"])["data"])["task_id"]), selector, name)
+                try eq(s(o(o(c["request"])["data"])["task_id"]), task, name)
                 try eq(hostWorkResultAnswers(requestJson: js(o(c["request"])), resultJson: js(o(c["result"]))), false, name)
             }
         }
 
         // Every reply result of the vectors (results, host-work-v1 §4
         // "Reply") through hostWorkResultAnswers, as the answer to the
-        // owner's reply_query of the selector task (reply_query_selector_task,
+        // reply_query of the task (reply_query,
         // whose id and host every result names): as written, a case answers
-        // exactly when it is valid and its result_id is the selector task's
+        // exactly when it is valid and its result_id is the task's
         // (reply_submitted's and reply_dropped's name no task, so they
-        // don't); moved to the selector task's result_id (each case whose own
+        // don't); moved to the task's result_id (each case whose own
         // is a lowercase UUID v5: not the two about the id's form), exactly
         // when it is valid.
-        check("host work: reply results read as the core reads them (§4, §11.2)") {
-            guard let selectorCase = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "reply_query_selector_task" }) else {
-                throw Failure(description: "reply_query_selector_task missing")
+        check("host work: reply results read as the core reads them (§4)") {
+            guard let asked = a(requests["cases"]).map(o).first(where: { s($0["name"]) == "reply_query" }) else {
+                throw Failure(description: "reply_query missing")
             }
-            let request = js(o(selectorCase["message"]))
-            let derived = hostWorkResultId(taskId: s(o(o(selectorCase["message"])["data"])["task_id"]))
+            let request = js(o(asked["message"]))
+            let derived = hostWorkResultId(taskId: s(o(o(asked["message"])["data"])["task_id"]))
             let replies = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "reply" }
-            try eq(replies.count, 15)
+            try eq(replies.count, 13)
             let lowercaseV5 = try NSRegularExpression(pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
             var moved = 0
             for c in replies {
@@ -4140,11 +4137,11 @@ final class ConformanceTests: XCTestCase {
                     body["reply"] = reply
                     var movedResult = result
                     movedResult["result"] = body
-                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(movedResult)), valid, "\(s(c["name"])): as the selector task's")
+                    try eq(hostWorkResultAnswers(requestJson: request, resultJson: js(movedResult)), valid, "\(s(c["name"])): as the task's")
                     moved += 1
                 }
             }
-            try eq(moved, 13)
+            try eq(moved, 11)
         }
 
         // Every work result of the vectors (results, host-work-v1 §4
@@ -4153,7 +4150,7 @@ final class ConformanceTests: XCTestCase {
         // result names, with the result's task_id): it answers exactly when
         // it is valid. Among them a completed status whose result is the
         // snapshot naming its task's own reply, with the reply's digest and
-        // without, a selector task's too (designs/task-results.md §1.2,
+        // without (designs/task-results.md §1.2,
         // agreed with Astation, #120 7689758065), and every other result
         // snapshot refused.
         check("host work: work results read as the core reads them (task results)") {
@@ -4163,7 +4160,7 @@ final class ConformanceTests: XCTestCase {
             let query = o(queryCase["message"])
             try eq(hostWorkRequestValid(messageJson: js(query)), true, "work_query")
             let works = a(requests["results"]).map(o).filter { s(o(o($0["result"])["result"])["kind"]) == "work" }
-            try eq(works.count, 48)
+            try eq(works.count, 46)
             var naming = 0
             for c in works {
                 let valid = c["valid"] as! Bool
@@ -4178,7 +4175,7 @@ final class ConformanceTests: XCTestCase {
                     naming += 1
                 }
             }
-            try eq(naming, 5)
+            try eq(naming, 4)
             for name in ["work_completed_naming_another_tasks_reply", "work_completed_result_copies_the_reply", "work_completed_naming_another_version"] {
                 try eq(works.contains { s($0["name"]) == name && !($0["valid"] as! Bool) }, true, name)
             }
@@ -4243,7 +4240,7 @@ final class ConformanceTests: XCTestCase {
                 try eq(try named(name)["valid"] as! Bool, false, name)
             }
             let gates = a(requests["gates"]).map(o)
-            try eq(gates.count, 11)
+            try eq(gates.count, 9)
             for g in gates {
                 let features = a(g["features"]).map { s($0) }
                 let message = o(try named(s(g["request"]))["message"])

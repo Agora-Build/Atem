@@ -866,7 +866,7 @@ impl HostBridge {
                             return Ok(());
                         }
                         let immutable = Immutable {
-                            target: r.task.target.clone(),
+                            target: r.attempted_at()?,
                             payload_digest: String::new(),
                             provenance: self.provenance(&r),
                         };

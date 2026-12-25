@@ -3,9 +3,7 @@
 //!
 //! `ClientConnection` already checks what the core checks: a host-work
 //! request the app sends (`send_json`) is refused before it is sealed when
-//! it isn't valid (a `message_publish` whose Message has a `select`
-//! recipient included: no channel admits one, host-work-v1 §11.5), and a
-//! `host_work_result` it reads is taken only when it answers its request (a
+//! it isn't valid, and a `host_work_result` it reads is taken only when it answers its request (a
 //! `reply_query`'s non-null reply only with the asked task's `result_id`;
 //! a `work` status only of the task the request named). One that answers
 //! nothing fails `on_frame` with `malformed` and the connection closes the
@@ -16,10 +14,7 @@
 //! - [`host_work_result_id`] gives an app the same derivation, for a reply
 //!   it holds or shows;
 //! - [`host_work_request_valid`] is the reader `send_json` applies, for an
-//!   app's own check before it sends (the owner's `work_query`,
-//!   `reply_query`, `work_interrupt` and `work_resolve` name a host sender's
-//!   selector task, its UUID v5, as well as a UUID v4: host-work-v1 §11.2,
-//!   §11.5);
+//!   app's own check before it sends;
 //! - [`host_work_result_answers`] is the strict reader and the request
 //!   correlation the connection applies to a result, for a result an app
 //!   holds (not its binding to the channel, which it has none of);
@@ -51,10 +46,7 @@ pub fn host_work_result_id(task_id: String) -> String {
 /// Whether the shared core's strict reader takes `message_json`, a whole
 /// host-work request (`{"type":"session","data":{…}}`, host-work-v1 §1):
 /// the check `ClientConnection::send_json` makes before it seals one (the
-/// welcome's features and host aside). The owner's `work_query`,
-/// `reply_query`, `work_interrupt` and `work_resolve` may name a host
-/// sender's selector task (a lowercase UUID v5, §11.2, §11.5); every other
-/// op naming a task takes a UUID v4. Valid says nothing of who may name
+/// welcome's features and host aside). Valid says nothing of who may name
 /// the task: the host answers a caller that may not exactly as it answers
 /// a missing task.
 #[cfg_attr(feature = "uniffi", uniffi::export)]

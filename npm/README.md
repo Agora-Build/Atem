@@ -92,7 +92,8 @@ Run atem pair first.` and never starts pairing or verification.
 first updates Atem's runtime, which starts the agent, to the new build).
 
 `atem cred get NAME` (the value on stdout: this repo's, project's, host's, else
-every host's), `atem cred list` (names, never values) and `atem cred default`
+every host's), `atem cred run NAME -- COMMAND` (a command with it in its
+environment), `atem cred list` (names, never values) and `atem cred default`
 (what a service alone means here) read the account's credentials from
 your Station, each value encrypted end to end and opened only by this
 device's unlocked keys. Until a manager has saved credentials in Astation's

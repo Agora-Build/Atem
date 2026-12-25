@@ -20,19 +20,19 @@ fn mark_of(rig: &LocalRig, id: &str) -> Option<TaskMark> {
     rig.sessions[&rig.sid].chat.task_mark(id).cloned()
 }
 
-/// A local message to the rig's session, published, and passes until its
+/// A task of this host's own to the rig's session, and passes until its
 /// prompt is pasted (the work pass dispatches it on its own cadence): the
-/// message, its task's id and its prompt's receipt id. None of the passes
+/// task, its id and its prompt's receipt id. None of the passes
 /// reads the agent's answer to the paste: they end with the one that pasted.
-async fn local_task(rig: &mut LocalRig) -> (Message, String, String) {
-    let message = rig.message();
-    rig.publish(&message);
-    let task = message.recipients[0].recipient_id.clone();
+async fn local_task(rig: &mut LocalRig) -> (WorkTask, String, String) {
+    let sent = rig.task();
+    rig.enqueue(&sent);
+    let task = sent.task_id.clone();
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
-        let receipt = rig.work(&message).status.receipt_id;
+        let receipt = rig.work(&sent).status.receipt_id;
         if rig.bridge.prompts.contains_key(&receipt) {
-            return (message, task, receipt);
+            return (sent, task, receipt);
         }
         assert!(Instant::now() < deadline, "the prompt pasted");
         for s in rig.sessions.values_mut() {
@@ -43,8 +43,8 @@ async fn local_task(rig: &mut LocalRig) -> (Message, String, String) {
     }
 }
 
-/// The mark of the rig's local task `task` (its text as `rig.message`
-/// sets it).
+/// The mark of the rig's local task `task` (its text as `rig.task` sets
+/// it).
 fn local_mark(task: &str) -> TaskMark {
     TaskMark {
         task_id: task.into(),
@@ -127,7 +127,7 @@ fn messages_of<'a>(seen: &'a [Value], id: &str) -> Vec<&'a Value> {
 fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| prompt_message(r, &receipt).is_some()).await;
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, Some(local_mark(&task)), "marked as it came");
@@ -141,7 +141,7 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
         );
         assert!(rig.bridge.task_turns.nothing_noted(), "spent once marked");
         assert_eq!(
-            rig.work(&message).user_message_id.as_ref(),
+            rig.work(&sent).user_message_id.as_ref(),
             Some(&user.message_id),
             "stored as it was marked"
         );
@@ -188,7 +188,7 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
             }
         }
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
             .await;
         // Typed in the terminal: no task's.
         rig.bridge
@@ -227,15 +227,15 @@ fn a_tasks_user_message_carries_its_task_and_a_typed_one_none() {
 fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| {
             prompt_message(r, &receipt)
-                .is_some_and(|u| r.work(&message).user_message_id.as_ref() == Some(&u.message_id))
+                .is_some_and(|u| r.work(&sent).user_message_id.as_ref() == Some(&u.message_id))
         })
         .await;
         let user = prompt_message(&rig, &receipt).unwrap().message_id;
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
             .await;
         // The worker's snapshot, as a new broker takes it.
         let session = rig.sessions.get_mut(&rig.sid).unwrap();
@@ -268,7 +268,7 @@ fn a_replaced_history_is_marked_again_and_a_drop_keeps_the_id() {
         // Settled a day past its deadline: its payloads go at the next
         // cleanup, and with them its mark's prompt, in its session.
         let store = rig.bridge.work.store.as_ref().unwrap();
-        let mut record = rig.work(&message);
+        let mut record = rig.work(&sent);
         record.status.state = WorkState::Completed;
         record.task.expires_at = 1;
         store.save_work(&record).unwrap();
@@ -346,7 +346,7 @@ fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         let mut seen = chat_seen(&mut rig, &mut ch, "ph-1");
         // As a restart loses it: the prompt's receipt isn't noted.
         rig.bridge.task_turns.forget();
@@ -358,7 +358,7 @@ fn a_task_turn_seen_unnoted_is_marked_once_stored_and_sent_again() {
         rig.until(|r| mark_of(r, &user.message_id).is_some()).await;
         assert_eq!(mark_of(&rig, &user.message_id), Some(local_mark(&task)));
         assert_eq!(
-            rig.work(&message).user_message_id.as_ref(),
+            rig.work(&sent).user_message_id.as_ref(),
             Some(&user.message_id)
         );
         seen.extend(chat_seen(&mut rig, &mut ch, "ph-1"));
@@ -377,14 +377,14 @@ fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         let mut seen = chat_seen(&mut rig, &mut ch, "ph-1");
         rig.bridge.task_turns.forget();
         seen.extend(until_its_message(&mut rig, &mut ch, &receipt, false).await);
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, Some(local_mark(&task)), "marked in that pass");
         assert_eq!(
-            rig.work(&message).user_message_id.as_ref(),
+            rig.work(&sent).user_message_id.as_ref(),
             Some(&user.message_id)
         );
         seen.extend(chat_seen(&mut rig, &mut ch, "ph-1"));
@@ -400,7 +400,7 @@ fn a_task_turn_seen_unnoted_goes_unmarked_first_when_the_pass_runs_with_it() {
 fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         // The agent's record of the pasted prompt waits unread.
         // The chat's 10 s go by without its acceptance.
         let late = Instant::now() + Duration::from_secs(11);
@@ -419,14 +419,14 @@ fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
                 sessions: &mut rig.sessions,
             },
         );
-        rig.until(|r| r.work(&message).status.state == WorkState::OutcomeUnknown)
+        rig.until(|r| r.work(&sent).status.state == WorkState::OutcomeUnknown)
             .await;
         // The agent's record of it, read now: the chat pairs it with the
         // prompt.
         rig.until(|r| prompt_message(r, &receipt).is_some()).await;
         let user = prompt_message(&rig, &receipt).unwrap();
         assert_eq!(user.task, Some(local_mark(&task)));
-        let record = rig.work(&message);
+        let record = rig.work(&sent);
         assert_eq!(record.status.state, WorkState::OutcomeUnknown);
         assert_eq!(record.user_message_id.as_ref(), Some(&user.message_id));
         assert!(rig.bridge.task_turns.nothing_noted());
@@ -439,44 +439,12 @@ fn a_prompt_paired_after_the_chats_timeout_is_marked_and_stored() {
 /// work pass, while the task it answers keeps its own.
 #[test]
 fn a_result_delivery_carries_no_mark() {
-    use crate::runtime::collab::results::{self, Origin, OriginRoute, ReturnGrant};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        // The rig's session sends to itself, through a route that takes
-        // results.
-        rig.bridge.work.config.routes[0].results = true;
-        let (message, task, receipt) = local_task(&mut rig).await;
-        let record = rig.work(&message);
-        {
-            let store = rig.bridge.work.store.as_ref().unwrap();
-            let tx = store.db.unchecked_transaction().unwrap();
-            results::save_grant(
-                &tx,
-                &ReturnGrant {
-                    task_id: task.clone(),
-                    message_id: message.message_id.clone(),
-                    workflow_id: message.workflow_id.clone(),
-                    origin: Origin {
-                        target: record.task.target.clone(),
-                        control_gen: rig.bridge.host.control_gen("local"),
-                        route: Some(OriginRoute {
-                            id: "r".into(),
-                            revision: 1,
-                            profile_id: "p".into(),
-                            profile_revision: 1,
-                            project: "local:project".into(),
-                            results: true,
-                        }),
-                    },
-                    recipient: record.task.target.clone(),
-                    expires_at: message.expires_at,
-                    ended: None,
-                },
-            )
-            .unwrap();
-            tx.commit().unwrap();
-        }
-        rig.until(|r| r.work(&message).turn_id.is_some()).await;
+        // The rig's session sends to itself.
+        let (sent, task, receipt) = local_task(&mut rig).await;
+        grant(&rig, &sent);
+        rig.until(|r| r.work(&sent).turn_id.is_some()).await;
         assert!(reply(&mut rig, &task, "DELIVERED_REPLY", &[]).is_ok());
         // The lease the task took given back before its turn ends (local
         // input wins), so the delivery that follows takes a fresh one.
@@ -489,7 +457,7 @@ fn a_result_delivery_carries_no_mark() {
             )
             .unwrap();
         std::fs::write(rig.fake.join("complete"), "").unwrap();
-        rig.until(|r| r.work(&message).status.state == WorkState::Completed)
+        rig.until(|r| r.work(&sent).status.state == WorkState::Completed)
             .await;
         let delivery = |r: &LocalRig| {
             results::load(&r.bridge.work.store.as_ref().unwrap().db, &task)
@@ -532,10 +500,10 @@ fn a_gap_reloads_recovered_message_is_marked_from_the_store() {
         let os = ManualOs::at(host_now().wall_ms);
         let (_, log) = delegated(&mut rig, root, &os, true);
         let mut ch = phone_chat(&mut rig, &log, "ph-1");
-        let (message, task, receipt) = local_task(&mut rig).await;
+        let (sent, task, receipt) = local_task(&mut rig).await;
         rig.until(|r| {
             prompt_message(r, &receipt)
-                .is_some_and(|u| r.work(&message).user_message_id.as_ref() == Some(&u.message_id))
+                .is_some_and(|u| r.work(&sent).user_message_id.as_ref() == Some(&u.message_id))
         })
         .await;
         let user = prompt_message(&rig, &receipt).unwrap().message_id;

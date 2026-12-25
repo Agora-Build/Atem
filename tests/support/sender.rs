@@ -20,22 +20,24 @@
 //! runtime's envelopes ([`SenderHost::open_envelope`]) and sends statuses
 //! and results back ([`SenderHost::result_of`]).
 
-use super::r9log::{TestLog, secret};
+use super::r9log::{TestLog, project_id, secret};
 use super::station::FakeStation;
 use atem_client::encoding::{Hash32, b64u_decode};
 use atem_client::host_mail::mailbox::{MailboxPut, MailboxToHost, PutRefusal};
 use atem_client::host_mail::{
-    EnvelopePlain, ExpectedResult, HostRef, MailFields, ResultPlain, ResultVerdict, VerifiedMail,
-    accept_result, seal_envelope, seal_result, unseal_envelope, unseal_result,
+    EnvelopePlain, ExpectedResult, HostRef, ItemRequest, MailFields, MailItem, ResultPlain,
+    ResultVerdict, SealedTarget, VerifiedMail, accept_result, seal_envelope, seal_result,
+    unseal_envelope, unseal_result,
 };
-use atem_client::host_principal::host_principal;
 use atem_client::membership::Head;
 use atem_client::membership::Membership;
 use atem_client::membership::entry::Action;
-use atem_client::session::host_work::{ContextSnapshot, HostTarget};
-use atem_client::session::messages::{Destination, Message, MessageKind, Recipient};
+use atem_client::session::items::Kind;
 use atem_client::{Alg, KeyId, KeyProvider, PublicKey, SignedObject, SoftwareKeys};
 use std::path::Path;
+
+/// The project (its label, [`project_id`]) this host sends under.
+pub const PROJECT: &str = "hm";
 
 /// How long an object lives (its `expires_at` after now).
 const LIFE_MS: u64 = 60 * 60 * 1000;
@@ -94,6 +96,16 @@ impl Receiver {
             enc_pub: keys.public_key(&key).unwrap(),
         }
     }
+}
+
+/// A task a sending host sends: its envelope's id and times, and what is
+/// sealed.
+#[derive(Debug, Clone)]
+pub struct Item {
+    pub id: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub request: ItemRequest,
 }
 
 /// A sending host: its id and trust generation in the device list, and its
@@ -203,72 +215,42 @@ impl SenderHost {
         .unwrap()
     }
 
-    /// A Message of this host's to `to`, one `select` recipient
-    /// (`selectors`, `budget`), `text`: fresh ids, made a second ago,
+    /// A task of this host's saying `text` for the one agent of
+    /// [`PROJECT`] on the host it goes to: fresh ids, made a second ago,
     /// alive an hour.
-    pub fn message(&self, to: &Receiver, selectors: &[&str], budget: u32, text: &str) -> Message {
+    pub fn task(&self, text: &str) -> Item {
         let now = now_ms();
-        Message {
-            message_id: uuid(),
-            workflow_id: uuid(),
-            sender: host_principal(&self.host_id),
-            kind: MessageKind::Request,
-            reply_to: None,
-            from_session: None,
+        Item {
+            id: uuid(),
             created_at: now - 1_000,
             expires_at: now + LIFE_MS,
-            recipients: vec![Recipient {
-                recipient_id: uuid(),
-                host: HostTarget {
-                    account_id: self.account.clone(),
-                    atem_device_id: to.host_id.clone(),
-                    host_trust_gen: to.host_trust_gen,
+            request: ItemRequest {
+                target: SealedTarget {
+                    repo: None,
+                    session: None,
                 },
-                destination: Destination::Select {
-                    selectors: selectors.iter().map(|s| s.to_string()).collect(),
-                    budget,
-                    launch: false,
-                },
-            }],
-            text: text.to_owned(),
-            context: vec![],
-            mark: None,
+                workflow_id: uuid(),
+                from_session: None,
+                text: text.to_owned(),
+                context: vec![],
+                reply_to: None,
+            },
         }
     }
 
-    /// `message` (this host's) as a request to `to`, signed at `signed_at`:
-    /// the body's id and times are the Message's.
-    pub fn request_of(&self, to: &Receiver, signed_at: Head, message: &Message) -> SignedObject {
-        let mut fields = self.fields(to, signed_at);
-        fields.id = message.message_id.clone();
-        fields.created_at = message.created_at;
-        fields.expires_at = message.expires_at;
-        let plain = EnvelopePlain::Request {
-            message: message.clone(),
-        };
-        self.seal(&fields, &plain, to)
+    /// `item` (this host's) as a request to `to`, signed at `signed_at`.
+    pub fn request_of(&self, to: &Receiver, signed_at: Head, item: &Item) -> SignedObject {
+        let mut fields = self.envelope(to, signed_at);
+        fields.id = item.id.clone();
+        fields.created_at = item.created_at;
+        fields.expires_at = item.expires_at;
+        self.seal(&fields, &EnvelopePlain::Request(item.request.clone()), to)
     }
 
-    /// A `cancel` of task `task_id`, or with `result` its `complete`, to
-    /// `to`.
-    pub fn stop(
-        &self,
-        to: &Receiver,
-        signed_at: Head,
-        task_id: &str,
-        result: Option<ContextSnapshot>,
-    ) -> SignedObject {
-        let fields = self.fields(to, signed_at);
-        let plain = match result {
-            Some(result) => EnvelopePlain::Complete {
-                task_id: task_id.to_owned(),
-                result,
-            },
-            None => EnvelopePlain::Cancel {
-                task_id: task_id.to_owned(),
-            },
-        };
-        self.seal(&fields, &plain, to)
+    /// A `cancel` of the item `id` to `to`.
+    pub fn cancel_of(&self, to: &Receiver, signed_at: Head, id: &str) -> SignedObject {
+        let fields = self.envelope(to, signed_at);
+        self.seal(&fields, &EnvelopePlain::Cancel { id: id.to_owned() }, to)
     }
 
     /// A result object a receiving host sent back to this host, verified
@@ -316,7 +298,19 @@ impl SenderHost {
         accept_result(object, list, &me, expected, &self.keys, now_ms())
     }
 
-    /// An object's body fields to `to`, signed at `signed_at` (a head that
+    /// An envelope's body fields: [`SenderHost::fields`] of a task sent
+    /// under [`PROJECT`].
+    fn envelope(&self, to: &Receiver, signed_at: Head) -> MailFields {
+        MailFields {
+            item: Some(MailItem {
+                kind: Kind::Task,
+                project_id: project_id(PROJECT),
+            }),
+            ..self.fields(to, signed_at)
+        }
+    }
+
+    /// A result's body fields to `to`, signed at `signed_at` (a head that
     /// holds this host's `add_host`): a fresh id, made a second ago, alive
     /// for an hour.
     pub fn fields(&self, to: &Receiver, signed_at: Head) -> MailFields {
@@ -337,42 +331,18 @@ impl SenderHost {
             created_at: now - 1_000,
             expires_at: now + LIFE_MS,
             signed_at_head: signed_at,
+            item: None,
         }
     }
 
-    /// A request to `to`: a Message of this host's to a host notice there,
-    /// `text`.
+    /// A request to `to` saying `text` ([`SenderHost::task`]).
     pub fn request(&self, to: &Receiver, signed_at: Head, text: &str) -> SignedObject {
-        let fields = self.fields(to, signed_at);
-        let message = Message {
-            message_id: fields.id.clone(),
-            workflow_id: uuid(),
-            sender: host_principal(&self.host_id),
-            kind: MessageKind::Request,
-            reply_to: None,
-            from_session: None,
-            created_at: fields.created_at,
-            expires_at: fields.expires_at,
-            recipients: vec![Recipient {
-                recipient_id: uuid(),
-                host: HostTarget {
-                    account_id: self.account.clone(),
-                    atem_device_id: to.host_id.clone(),
-                    host_trust_gen: to.host_trust_gen,
-                },
-                destination: Destination::Host,
-            }],
-            text: text.to_owned(),
-            context: vec![],
-            mark: None,
-        };
-        self.seal(&fields, &EnvelopePlain::Request { message }, to)
+        self.request_of(to, signed_at, &self.task(text))
     }
 
-    /// A cancel of a task of `to`'s.
+    /// A cancel of an item `to` doesn't have.
     pub fn cancel(&self, to: &Receiver, signed_at: Head) -> SignedObject {
-        let fields = self.fields(to, signed_at);
-        self.seal(&fields, &EnvelopePlain::Cancel { task_id: uuid() }, to)
+        self.cancel_of(to, signed_at, &uuid())
     }
 
     /// A result to `to` (a refusal of one of its objects).
@@ -390,17 +360,17 @@ impl SenderHost {
     pub fn forged(&self, to: &Receiver, signed_at: Head) -> SignedObject {
         let mut other = SoftwareKeys::new();
         other.insert_ed25519(Self::key(), &secret("a forger's key"));
-        let fields = self.fields(to, signed_at);
-        let plain = EnvelopePlain::Cancel { task_id: uuid() };
+        let fields = self.envelope(to, signed_at);
+        let plain = EnvelopePlain::Cancel { id: uuid() };
         seal_envelope(&other, &Self::key(), &fields, &plain, &to.enc_pub).unwrap()
     }
 
     /// A cancel naming `to` but sealed to `other`'s key (its `enc_kid`
     /// `other`'s): for another recipient.
     pub fn sealed_to(&self, to: &Receiver, other: &Receiver, signed_at: Head) -> SignedObject {
-        let mut fields = self.fields(to, signed_at);
+        let mut fields = self.envelope(to, signed_at);
         fields.enc_kid = atem_client::keys::enc_kid(&other.enc_pub).unwrap();
-        let plain = EnvelopePlain::Cancel { task_id: uuid() };
+        let plain = EnvelopePlain::Cancel { id: uuid() };
         seal_envelope(&self.keys, &Self::key(), &fields, &plain, &other.enc_pub).unwrap()
     }
 

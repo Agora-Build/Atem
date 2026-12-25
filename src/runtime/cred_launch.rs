@@ -160,15 +160,22 @@ impl CredResolver for HostResolver {
         #[allow(unused_mut)]
         let (mut upstream, mut value) = (resolved.upstream, resolved.credential);
         #[cfg(debug_assertions)]
-        if let Some(fake) = super::test_hooks::cred_upstream() {
-            upstream = fake;
-            value = test_dummy(&value);
-        }
+        to_test_upstream(&mut upstream, &mut value);
         Ok(WireCredential {
             kind: wire_kind(resolved.kind),
             upstream,
             value,
         })
+    }
+}
+
+/// Sends `key` to the debug builds' fake upstream, when one is set
+/// (`ATEM_TEST_CRED_UPSTREAM`), as its [`test_dummy`].
+#[cfg(debug_assertions)]
+pub fn to_test_upstream(upstream: &mut String, key: &mut zeroize::Zeroizing<String>) {
+    if let Some(fake) = super::test_hooks::cred_upstream() {
+        *upstream = fake;
+        *key = test_dummy(key);
     }
 }
 

@@ -1,4 +1,4 @@
-//! Host-approved launch profiles, directed-work routes and durable outcomes.
+//! Host-approved launch profiles, tasks and durable outcomes.
 use anyhow::{Context, Result, anyhow, bail};
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::agent_options;
@@ -6,7 +6,8 @@ use atem_client::session::host_work::{
     ContextKind, ContextSnapshot, HostTarget, LaunchState, LaunchStatus, ProfileInfo, WorkState,
     WorkStatus, WorkTask,
 };
-use atem_client::session::messages::{Delivery, Message, MessageReceipt, RecipientReceipt};
+use atem_client::session::items::{Aim, Target};
+use atem_client::session::wire;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -61,7 +62,6 @@ pub struct Config {
     /// configuration lists only those that passed their checks on disk
     /// ([`Roots::usable`](super::workspaces::Roots::usable)).
     pub folders: Vec<String>,
-    pub instance: Instance,
     /// The limits on workspaces.
     pub workspaces: WorkspacesConfig,
     /// What Atem may clone into a new workspace.
@@ -69,18 +69,15 @@ pub struct Config {
     /// The built-in profiles ([`builtin_profiles`]) no `[[profiles]]` entry
     /// took the id of, then the file's.
     pub profiles: Vec<Profile>,
-    pub routes: Vec<Route>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             folders: Vec::new(),
-            instance: Instance::default(),
             workspaces: WorkspacesConfig::default(),
             repos: Vec::new(),
             profiles: builtin_profiles(),
-            routes: Vec::new(),
         }
     }
 }
@@ -158,11 +155,6 @@ pub fn ref_allowed(patterns: &[String], name: &str) -> bool {
     })
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Instance {
-    pub labels: Vec<String>,
-}
-
 /// Configuration and CLI durations have the same bounded seconds/minutes/hours syntax.
 pub fn duration_ms(text: &str) -> Option<u64> {
     let (number, unit) = text.split_at_checked(text.len().checked_sub(1)?)?;
@@ -180,66 +172,6 @@ pub fn duration_ms(text: &str) -> Option<u64> {
         .ok()?
         .checked_mul(multiplier)
         .filter(|ms| (1_000..=86_400_000).contains(ms))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RouteLaunch {
-    #[default]
-    Off,
-    OnMessage,
-}
-
-pub fn label_problem(label: &str) -> Option<String> {
-    let Some(name) = ["project:", "tag:"]
-        .iter()
-        .find_map(|prefix| label.strip_prefix(prefix))
-    else {
-        return Some("owner labels are project: or tag:".into());
-    };
-    if name.is_empty()
-        || name.len() > 32
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        Some("names are 1-32 of a-z, 0-9 and -".into())
-    } else {
-        None
-    }
-}
-
-fn labels_problem(labels: &[String]) -> Option<String> {
-    if labels.len() > 64 {
-        return Some("at most 64 labels".into());
-    }
-    labels
-        .iter()
-        .find_map(|label| label_problem(label).map(|p| format!("label {label:?}: {p}")))
-}
-
-/// What is wrong with a route's `paths`, if anything: at most 64, each a
-/// path relative to a folder that a request could name (no leading `/`, no
-/// `.` or `..`, no empty or hidden component: a workspace under a hidden
-/// directory is never a session's or a launch's,
-/// [`Roots::locate`](super::workspaces::Roots::locate)), listed once.
-fn paths_problem(paths: &[String]) -> Option<String> {
-    if paths.len() > 64 {
-        return Some("at most 64 paths".into());
-    }
-    let mut seen = BTreeSet::new();
-    paths.iter().find_map(|path| {
-        if !atem_client::session::workspace::request_path_ok(path, false) {
-            Some(format!(
-                "paths: {path:?} must be a path relative to a folder (no leading `/`, no `.` or \
-                 `..`, no empty or hidden component)"
-            ))
-        } else if !seen.insert(path.as_str()) {
-            Some(format!("paths: {path:?} is listed twice"))
-        } else {
-            None
-        }
-    })
 }
 
 /// How to launch an agent (designs/agent-workspaces.md §2): its provider,
@@ -267,95 +199,21 @@ pub struct Profile {
     pub models: Option<Vec<String>>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub struct Route {
-    pub id: String,
-    pub revision: u64,
-    pub profile_id: String,
-    /// None in the file: the paired Astation ([`Config::load`]).
-    pub principals: Vec<String>,
-    pub labels: Vec<String>,
-    /// Folder-relative path prefixes its sessions' workspaces must be
-    /// under; none: any workspace (designs/agent-workspaces.md §6).
-    pub paths: Vec<String>,
-    pub launch: RouteLaunch,
-    pub results: bool,
-}
-
-impl Route {
-    /// Whether a workspace at `path` (relative to its root) is one this
-    /// route covers: any, without `paths`; else one at or under one of
-    /// them, by component (`proj-a` covers `proj-a/x`, not `proj-ab`).
-    pub fn covers_path(&self, path: &str) -> bool {
-        self.paths.is_empty()
-            || self.paths.iter().any(|prefix| {
-                path == prefix
-                    || path
-                        .strip_prefix(prefix.as_str())
-                        .is_some_and(|rest| rest.starts_with('/'))
-            })
-    }
-}
-
-fn principal_ok(principal: &str) -> bool {
-    ["member:", "service:", "browser:"].iter().any(|prefix| {
-        principal
-            .strip_prefix(prefix)
-            .is_some_and(atem_client::session::wire::is_opaque_id)
-    })
-}
-
-/// What is wrong with a route's principals (after the paired Astation
-/// filled an empty list), if anything.
-fn principals_problem(principals: &[String]) -> Option<String> {
-    if principals.is_empty() {
-        return Some(
-            "no principals: list them, or pair with Astation (`atem pair`) so the paired \
-             Astation is the default"
-                .into(),
-        );
-    }
-    if principals.len() > 64 {
-        return Some("at most 64 principals".into());
-    }
-    principals.iter().find_map(|p| {
-        if principal_ok(p) || p.as_str() == "local" {
-            return None;
-        }
-        Some(format!(
-            "{} is not a principal: use `member:<id>`, `service:<id>`, `browser:<id>` or `local` \
-             (this runtime's own agents)",
-            shown(p)
-        ))
-    })
-}
-
-/// `member:<id>` of the Astation the profile at `dir` is paired with (its
-/// current binding), the default launch principal.
-fn paired_member(dir: &Path) -> Option<String> {
-    let paths = crate::paths::ProfilePaths::in_dir(dir).pairing;
-    crate::records::PairingRecord::load(&paths)
-        .ok()
-        .flatten()
-        .filter(|r| r.binding.is_some())
-        .map(|r| format!("member:{}", r.astation_id))
-}
-
-/// A profile's or route's revision a client can name: from 1 to 2^53 − 1,
-/// the largest integer every reader takes (host-work-v1 §1); `host_profiles`,
-/// `host_launch` and a message's agent recipient carry it.
+/// A profile's revision a client can name: from 1 to 2^53 − 1, the largest
+/// integer every reader takes (host-work-v1 §1); `host_profiles` and
+/// `host_launch` carry it.
 fn revision_ok(revision: u64) -> bool {
     (1..=atem_client::canonical::MAX_SAFE_INTEGER).contains(&revision)
 }
 
 const REVISION_RULE: &str = "revision must be 1 to 9007199254740991 (2^53 - 1)";
 
-/// A key, an id or a principal as a problem shows it: in backticks, without
-/// control characters, cut at 64 characters. A problem names the entry, the
-/// key and the rule. Where the rule is about a name, it shows that name (a
-/// folder's path, an `auth` mode, a model name, a route's label, path or
-/// principal); it never shows what could hold a secret: an argument, an
-/// `env_names` entry, `env_file`, a repo's `url`, an unknown key's value.
+/// A key or an id as a problem shows it: in backticks, without control
+/// characters, cut at 64 characters. A problem names the entry, the key and
+/// the rule. Where the rule is about a name, it shows that name (a folder's
+/// path, an `auth` mode, a model name); it never shows what could hold a
+/// secret: an argument, an `env_names` entry, `env_file`, a repo's `url`, an
+/// unknown key's value.
 fn shown(name: &str) -> String {
     let cut: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
     format!("`{cut}`")
@@ -540,72 +398,6 @@ fn profile_rule(p: &Profile) -> Option<String> {
     }
 }
 
-/// A `[[routes]]` entry; `paired`: the principal of one that lists none.
-fn read_route(
-    entry: &toml::Table,
-    paired: Option<&String>,
-    profiles: &[Profile],
-) -> Result<Route, String> {
-    only_keys(
-        entry,
-        &[
-            "id",
-            "revision",
-            "profile_id",
-            "principals",
-            "labels",
-            "paths",
-            "launch",
-            "results",
-        ],
-    )?;
-    let mut principals = strings(entry, "principals")?.unwrap_or_default();
-    if principals.is_empty() {
-        principals.extend(paired.cloned());
-    }
-    let route = Route {
-        id: required(entry, "id")?,
-        revision: number(entry, "revision")?.ok_or("`revision` is missing")?,
-        profile_id: required(entry, "profile_id")?,
-        principals,
-        labels: strings(entry, "labels")?.unwrap_or_default(),
-        paths: strings(entry, "paths")?.unwrap_or_default(),
-        launch: match string(entry, "launch")?.as_deref() {
-            None | Some("off") => RouteLaunch::Off,
-            Some("on_message") => RouteLaunch::OnMessage,
-            Some(_) => return Err("`launch` must be `off` or `on_message`".into()),
-        },
-        results: flag(entry, "results")?.unwrap_or_default(),
-    };
-    match route_rule(&route, profiles) {
-        Some(problem) => Err(problem),
-        None => Ok(route),
-    }
-}
-
-/// What is wrong with a route, if anything; `profiles`: those in use.
-fn route_rule(r: &Route, profiles: &[Profile]) -> Option<String> {
-    let profile = profiles.iter().find(|p| p.id == r.profile_id);
-    if !atem_client::session::wire::is_opaque_id(&r.id) {
-        Some("id must be 1-64 letters, digits, `.`, `_`, `:` or `-`".to_string())
-    } else if !revision_ok(r.revision) {
-        Some(REVISION_RULE.into())
-    } else if profile.is_none() {
-        Some("profile_id names no profile in use".into())
-    } else if r.launch == RouteLaunch::OnMessage && profile.is_some_and(|p| p.provider != "claude")
-    {
-        // Codex reports nothing until a first prompt is typed in its
-        // terminal, so a launched one would never become ready.
-        Some("launch on message supports Claude Code profiles only for now".into())
-    } else if let Some(problem) = labels_problem(&r.labels) {
-        Some(problem)
-    } else if let Some(problem) = paths_problem(&r.paths) {
-        Some(problem)
-    } else {
-        principals_problem(&r.principals)
-    }
-}
-
 /// A `[[repos]]` entry.
 fn read_repo(entry: &toml::Table) -> Result<RepoConfig, String> {
     use atem_client::session::workspace::{MAX_REF_PATTERNS, is_repo_key, ref_pattern_ok};
@@ -726,17 +518,6 @@ fn read_limits(value: &toml::Value, problems: &mut Vec<String>) -> WorkspacesCon
     limits
 }
 
-/// `[instance]`, read whole or not at all.
-fn read_instance(value: &toml::Value) -> Result<Instance, String> {
-    let table = value.as_table().ok_or("must be a table")?;
-    only_keys(table, &["labels"])?;
-    let labels = strings(table, "labels")?.unwrap_or_default();
-    match labels_problem(&labels) {
-        Some(problem) => Err(problem),
-        None => Ok(Instance { labels }),
-    }
-}
-
 /// A file that doesn't parse: the parser's own reason and line; never the
 /// file's text.
 fn syntax_problem(text: &str, error: &toml::de::Error) -> String {
@@ -818,11 +599,10 @@ impl Config {
     /// - No file: the built-in profiles and no folder.
     /// - A bad entry is skipped whole, never one key of it (dropping a key
     ///   can widen access: a repo without its `refs` would allow every
-    ///   ref): a `[[profiles]]`, `[[repos]]` or `[[routes]]` entry with an
-    ///   unknown key, a wrong type or a failed rule, or whose id another
-    ///   entry has too; a `folders` path that fails its form or its checks
-    ///   on disk; `[instance]`. A built-in profile whose replacement was
-    ///   skipped isn't used either.
+    ///   ref): a `[[profiles]]` or `[[repos]]` entry with an unknown key, a
+    ///   wrong type or a failed rule, or whose id another entry has too; a
+    ///   `folders` path that fails its form or its checks on disk. A built-in
+    ///   profile whose replacement was skipped isn't used either.
     /// - An unknown top-level key or table is skipped; a bad value of a
     ///   limit takes its default.
     /// - A file that can't be read as TOML (not private, not UTF-8, a
@@ -855,7 +635,7 @@ impl Config {
                 Ok(text) => match text.parse::<toml::Table>() {
                     Err(error) => unread(syntax_problem(text, &error)),
                     Ok(table) => {
-                        let (config, problems) = Self::read(&table, paired_member(dir));
+                        let (config, problems) = Self::read(&table);
                         kept().insert(dir.to_path_buf(), config.clone());
                         (config, problems)
                     }
@@ -872,9 +652,9 @@ impl Config {
     }
 
     /// `table` (a `runtime.toml`) as a configuration, with what was
-    /// skipped and why ([`Config::load`]); `paired`: the principal of a
-    /// route that lists none. The folders are checked for their form only.
-    pub(super) fn read(table: &toml::Table, paired: Option<String>) -> (Self, Vec<String>) {
+    /// skipped and why ([`Config::load`]). The folders are checked for their
+    /// form only.
+    pub(super) fn read(table: &toml::Table) -> (Self, Vec<String>) {
         use atem_client::session::wire::is_opaque_id;
         use atem_client::session::workspace::{MAX_REPOS, is_repo_key};
         let mut problems = Vec::new();
@@ -886,15 +666,6 @@ impl Config {
             .get("workspaces")
             .map(|value| read_limits(value, &mut problems))
             .unwrap_or_default();
-        let instance = match table.get("instance").map(read_instance) {
-            None => Instance::default(),
-            Some(Ok(instance)) => instance,
-            Some(Err(why)) => {
-                problems.push(format!("[instance] skipped: {why}"));
-                Instance::default()
-            }
-        };
-
         let listed = entries(table, "repos", &mut problems);
         let (ids, twice) = entry_ids(&listed, "repo", is_repo_key);
         let mut repos = Vec::new();
@@ -942,51 +713,24 @@ impl Config {
             }
         }
 
-        let listed = entries(table, "routes", &mut problems);
-        let (ids, twice) = entry_ids(&listed, "id", is_opaque_id);
-        let mut routes = Vec::new();
-        for ((position, entry), id) in listed.iter().zip(&ids) {
-            let read = match id {
-                Some(id) if twice.contains(id) => Err("another entry has the same id".into()),
-                _ if routes.len() == 64 => Err("at most 64 routes".into()),
-                _ => read_route(entry, paired.as_ref(), &profiles),
-            };
-            match read {
-                Ok(route) => routes.push(route),
-                Err(why) => problems.push(format!(
-                    "{} skipped: {why}",
-                    entry_name("routes", *position, *id)
-                )),
-            }
-        }
-
-        const KNOWN: [&str; 6] = [
-            "folders",
-            "workspaces",
-            "instance",
-            "repos",
-            "profiles",
-            "routes",
-        ];
+        const KNOWN: [&str; 4] = ["folders", "workspaces", "repos", "profiles"];
         for key in table.keys().filter(|key| !KNOWN.contains(&key.as_str())) {
             problems.push(format!("{} skipped: unknown key", shown(key)));
         }
         let config = Self {
             folders,
-            instance,
             workspaces,
             repos,
             profiles,
-            routes,
         };
         (config, problems)
     }
 
-    /// `text` (a `runtime.toml`) as a test's configuration: no pairing, no
-    /// check on disk, and no problem in it.
+    /// `text` (a `runtime.toml`) as a test's configuration: no check on
+    /// disk, and no problem in it.
     #[cfg(test)]
     pub fn parsed(text: &str) -> Self {
-        let (config, problems) = Self::read(&text.parse().expect("TOML"), None);
+        let (config, problems) = Self::read(&text.parse().expect("TOML"));
         assert!(problems.is_empty(), "{problems:?}");
         config
     }
@@ -1018,35 +762,6 @@ impl Config {
 
     pub fn profile(&self, id: &str) -> Option<&Profile> {
         self.profiles.iter().find(|p| p.id == id)
-    }
-    pub fn route(&self, id: &str) -> Option<&Route> {
-        self.routes.iter().find(|r| r.id == id)
-    }
-
-    /// The route or profile approval a message's or a local task was
-    /// accepted under (`a`) is no longer this one: the route is gone or has
-    /// another revision or profile, no longer names the task's principal,
-    /// or its profile has another revision (the start check's condition 4).
-    /// A profile names no project: a task's is its session's workspace's,
-    /// fixed at launch. A task sent to a session has no route
-    /// ([`AcceptedRoute`]): nothing here changes it.
-    ///
-    /// A host sender is named by no route: its consent is the device
-    /// list's (designs/projects.md section 6), which the start check reads
-    /// itself.
-    pub fn route_changed(&self, a: &Accepted) -> bool {
-        let Some(accepted) = &a.route else {
-            return false;
-        };
-        let Some(route) = self.route(&accepted.route_id) else {
-            return true;
-        };
-        route.revision != accepted.route_revision
-            || !(a.principal.starts_with("host:") || route.principals.contains(&a.principal))
-            || route.profile_id != accepted.profile_id
-            || self
-                .profile(&route.profile_id)
-                .is_none_or(|p| p.revision != accepted.profile_revision)
     }
 }
 
@@ -1330,13 +1045,18 @@ pub struct WorkRecord {
     pub principal: String,
     #[serde(default)]
     pub attachment_owner: String,
-    /// The route a message's task, a local one or a result's delivery was
-    /// accepted on. None for a task sent to a session (`work_enqueue`, a
-    /// native's `task`, a rollback task).
+    /// The session on another host, or on this one, that sent it: none from
+    /// a host's terminal, and for a member device's, a service's or a browser
+    /// grant's task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub route: Option<AcceptedRoute>,
+    pub from_session: Option<String>,
+    /// The agent it runs on: the session its target names or, of an address,
+    /// the one that matched it, recorded once and kept
+    /// (designs/messages-and-tasks.md §3). None while no agent matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<wire::Target>,
     /// The repo key of its session's workspace, fixed at that session's
-    /// launch (`""`: none).
+    /// launch (`""`: none, or no agent yet).
     pub project: String,
     /// The project its session's launch named, by id (designs/projects.md
     /// §4): with `project`, what the task's project is judged by at each
@@ -1358,13 +1078,6 @@ pub struct WorkRecord {
     /// written before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_message_id: Option<String>,
-    /// The message a remote sender's task came from (`message_publish`):
-    /// Atem's lines around its text name it, and its mark is rendered with
-    /// it, at dispatch (delegated host-work design III.2). None for a
-    /// `work_enqueue` task and for the runtime's own local tasks, whose
-    /// lines come from the outbox.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<MessageFrame>,
     /// Who sent the task and what it was admitted under (design I.1.3,
     /// I.4.1), frozen before the enqueue was answered.
     pub delegated: crate::runtime::delegated::Admission,
@@ -1417,14 +1130,37 @@ pub struct WorkRecord {
     pub rollback_of: Option<RollbackOf>,
 }
 
-/// The route, and its profile's approval, a message's task or a local one
-/// was accepted on, each at its revision then.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AcceptedRoute {
-    pub route_id: String,
-    pub route_revision: u64,
-    pub profile_id: String,
-    pub profile_revision: u64,
+/// The session `target` names directly; none of an address.
+pub fn named_session(target: &Target) -> Option<wire::Target> {
+    let Aim::Session {
+        session_id,
+        process_gen,
+    } = target.aim()
+    else {
+        return None;
+    };
+    let host = target.host().clone();
+    Some(wire::Target {
+        account_id: host.account_id,
+        atem_device_id: host.atem_device_id,
+        host_trust_gen: host.host_trust_gen,
+        session_id: session_id.clone(),
+        process_gen: process_gen.clone(),
+    })
+}
+
+/// `agent` as a task's target.
+pub fn session_target(agent: &wire::Target) -> Result<Target> {
+    let host = HostTarget {
+        account_id: agent.account_id.clone(),
+        atem_device_id: agent.atem_device_id.clone(),
+        host_trust_gen: agent.host_trust_gen,
+    };
+    let aim = Aim::Session {
+        session_id: agent.session_id.clone(),
+        process_gen: agent.process_gen.clone(),
+    };
+    Target::new(host, aim).map_err(|part| anyhow!("invalid target ({part})"))
 }
 
 /// What a rollback task undoes ([`WorkRecord::rollback_of`]).
@@ -1434,32 +1170,103 @@ pub struct RollbackOf {
     pub task_id: String,
 }
 
-/// What a message's task renders around its text: the message's id and
-/// its mark. The sender is the task's own principal (a publisher can only
-/// send as itself).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MessageFrame {
-    pub message_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mark: Option<atem_client::session::mark::MarkTask>,
-}
-
-/// What a task was accepted under besides its admission record: the route
-/// and profile approval of one that has a route, its sender's principal,
-/// which the route names, and its session's project.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Accepted {
-    pub principal: String,
-    pub route: Option<AcceptedRoute>,
-    pub project: String,
-}
-
 impl WorkRecord {
-    pub fn accepted(&self) -> Accepted {
-        Accepted {
-            principal: self.principal.clone(),
-            route: self.route.clone(),
-            project: self.project.clone(),
+    /// A record of `task`, queued, admitted under `admission`: from
+    /// `from_session`, at the session its target names, if it names one.
+    pub fn new(
+        admission: crate::runtime::delegated::Admission,
+        attachment_owner: String,
+        from_session: Option<String>,
+        task: WorkTask,
+        digest: String,
+        detail: &str,
+    ) -> Self {
+        Self {
+            principal: admission.principal.clone(),
+            attachment_owner,
+            from_session,
+            agent: named_session(&task.target),
+            project: String::new(),
+            named: None,
+            digest,
+            status: WorkStatus {
+                task_id: task.task_id.clone(),
+                receipt_id: uuid::Uuid::new_v4().to_string(),
+                state: WorkState::Queued,
+                detail: detail.to_owned(),
+                result: None,
+                resolved: None,
+            },
+            task,
+            turn_id: None,
+            user_message_id: None,
+            delegated: admission,
+            deadline_passed: false,
+            cancel_id: None,
+            list_stop: None,
+            rollback_of: None,
+        }
+    }
+
+    /// A test's queued task of `admission`'s sender, for a session of host
+    /// `host` of `acct`.
+    #[cfg(test)]
+    pub fn for_test(admission: crate::runtime::delegated::Admission) -> Self {
+        let uuid = || uuid::Uuid::new_v4().to_string();
+        let agent = wire::Target {
+            account_id: "acct".into(),
+            atem_device_id: "host".into(),
+            host_trust_gen: 1,
+            session_id: "ses-aaaaaaaaaaaa".into(),
+            process_gen: uuid(),
+        };
+        let task = WorkTask {
+            task_id: uuid(),
+            workflow_id: uuid(),
+            target: session_target(&agent).unwrap(),
+            expires_at: u64::MAX >> 12,
+            prompt: "build it".into(),
+            context: vec![],
+            attachments: vec![],
+            mark: None,
+        };
+        let digest = atem_client::session::host_work::digest(task.task_id.as_bytes());
+        Self {
+            project: "local:project".into(),
+            ..Self::new(
+                admission,
+                String::new(),
+                None,
+                task,
+                digest,
+                "waiting for a ready agent",
+            )
+        }
+    }
+
+    /// The agent an attempt of it was made at.
+    pub fn attempted_at(&self) -> Result<wire::Target> {
+        self.agent
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("task {} has no agent", self.task.task_id))
+    }
+
+    /// The session it runs on; `""` while no agent matched its address.
+    pub fn session_id(&self) -> &str {
+        self.agent.as_ref().map_or("", |a| &a.session_id)
+    }
+
+    /// That session's process; `""` while there is none.
+    pub fn process_gen(&self) -> &str {
+        self.agent.as_ref().map_or("", |a| &a.process_gen)
+    }
+
+    /// The project its target names (an address): the one it was sent under.
+    /// None for a task sent to a session.
+    pub fn target_project(&self) -> Option<&str> {
+        match self.task.target.aim() {
+            Aim::Project { project_id, .. } => Some(project_id),
+            Aim::Session { .. } => None,
         }
     }
 
@@ -1474,11 +1281,8 @@ impl WorkRecord {
     fn drop_payload(&mut self) {
         self.task.prompt.clear();
         drop_context(&mut self.task.context);
-        // A mark's URL, title and annotations are the sender's text too
-        // (the message's record keeps them, as it keeps its mark).
-        if let Some(message) = self.message.as_mut() {
-            message.mark = None;
-        }
+        // A mark's URL, title and annotations are the sender's text too.
+        self.task.mark = None;
         let task_id = &self.task.task_id;
         if let Some(result) = self
             .status
@@ -1496,13 +1300,6 @@ pub(super) fn drop_context(context: &mut [ContextSnapshot]) {
     for snapshot in context {
         snapshot.text.clear();
     }
-}
-
-/// A message's inline text and its context's text go; its ids, sender,
-/// recipients, times and mark stay.
-fn drop_message_payload(message: &mut Message) {
-    message.text.clear();
-    drop_context(&mut message.context);
 }
 
 /// How long a settled record keeps its payloads past its deadline
@@ -1524,9 +1321,9 @@ pub struct TaskTurn {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Dropped {
     pub tasks: usize,
-    pub messages: usize,
+    pub sends: usize,
     pub uploads: usize,
-    /// The sessions those tasks were sent to: their task turns' marks lose
+    /// The sessions those tasks ran on: their task turns' marks lose
     /// the prompts (designs/task-results.md §3.4).
     pub task_sessions: BTreeSet<String>,
 }
@@ -1550,67 +1347,22 @@ pub struct KeptDropped {
 }
 
 /// The records due to close (`Store::payloads_due`): ids of tasks, of
-/// messages (remote or local; a local send never accepted has only its
-/// outbox row) and of launches.
+/// items sent from here and of launches.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Due {
     tasks: Vec<String>,
-    messages: Vec<String>,
+    sends: Vec<String>,
     launches: Vec<String>,
 }
 
-/// The tables whose records count toward `MAX_RECORDS` while open, with
-/// their id column.
-const TRACKED: [(&str, &str); 4] = [
-    ("work", "id"),
-    ("messages", "id"),
-    ("outbox", "message_id"),
-    ("launches", "id"),
-];
+/// The tables whose records count toward `MAX_RECORDS` while open.
+const TRACKED: [&str; 3] = ["work", "outbox", "launches"];
 
 /// The records of `table` (`TRACKED`) that count toward `MAX_RECORDS`:
 /// those not closed yet. Read from `open_records` by its key, so closed
 /// records are never stepped over.
 pub(super) fn open_records(db: &Connection, table: &str) -> Result<usize> {
     Ok(db.query_row(OPEN_COUNT, [table], |r| r.get(0))?)
-}
-
-/// Whether the store `db` writes (in the caller's transaction) has room
-/// for one more message with `work`: open messages and tasks within
-/// [`MAX_RECORDS`], unfinished tasks within [`MAX_QUEUED`] (a task
-/// inserted already settled, as a host sender's task an early stop
-/// cancelled, takes no queue slot). Every message's acceptance checks it.
-pub(super) fn message_room(db: &Connection, work: &[WorkRecord]) -> Result<bool> {
-    let active: usize = db.query_row(UNFINISHED, [], |r| r.get(0))?;
-    let queued = work.iter().filter(|t| !t.status.state.terminal()).count();
-    Ok(open_records(db, "messages")? < MAX_RECORDS
-        && open_records(db, "work")? + work.len() <= MAX_RECORDS
-        && active + queued <= MAX_QUEUED)
-}
-
-/// `record` and its tasks `work` inserted (in the caller's transaction),
-/// each task's `state` its record's: every message's acceptance.
-pub(super) fn insert_message(
-    db: &Connection,
-    record: &MessageRecord,
-    work: &[WorkRecord],
-) -> Result<()> {
-    db.execute(
-        "INSERT INTO messages(id,record) VALUES(?1,?2)",
-        params![record.message.message_id, serde_json::to_string(record)?],
-    )?;
-    for r in work {
-        let state = serde_json::to_value(r.status.state)?;
-        db.execute(
-            "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
-            params![
-                r.task.task_id,
-                serde_json::to_string(r)?,
-                state.as_str().unwrap_or_default()
-            ],
-        )?;
-    }
-    Ok(())
 }
 
 const OPEN_COUNT: &str = "SELECT count(*) FROM open_records WHERE kind=?1";
@@ -1636,22 +1388,10 @@ const DUE_TASKS: &str = "SELECT w.id FROM open_records o CROSS JOIN work w ON w.
         OR c.state NOT IN ('completed','failed','cancelled','expired','outcome_unknown')))
     ORDER BY w.rowid";
 
-/// Messages past the cutoff whose tasks all settled (one of unknown outcome
-/// counting as settled, as in `DUE_TASKS`).
-const DUE_MESSAGES: &str = "SELECT m.id FROM open_records o CROSS JOIN messages m ON m.id=o.id
-    WHERE o.kind='messages' AND json_extract(m.record,'$.message.expires_at')<=?1
-    AND NOT EXISTS(SELECT 1 FROM json_each(m.record,'$.receipt.recipients') r
-        JOIN work w ON w.id=json_extract(r.value,'$.recipient_id')
-        WHERE json_extract(r.value,'$.delivery.state')='work'
-        AND w.state NOT IN ('completed','failed','cancelled','expired','outcome_unknown'))
-    ORDER BY m.rowid";
-
-/// Local sends never accepted (refused or expired) past the cutoff.
-const DUE_SENDS: &str = "SELECT x.message_id FROM open_records o
-    CROSS JOIN outbox x ON x.message_id=o.id
+/// Items sent from here past the cutoff, whatever became of them.
+const DUE_SENDS: &str = "SELECT x.id FROM open_records o CROSS JOIN outbox x ON x.id=o.id
     WHERE o.kind='outbox' AND x.state!='publishing'
-    AND NOT EXISTS(SELECT 1 FROM messages m WHERE m.id=x.message_id)
-    AND json_extract(x.envelope,'$.expires_at')<=?1
+    AND json_extract(x.record,'$.expires_at')<=?1
     ORDER BY x.rowid";
 
 /// Launches no longer starting past the cutoff.
@@ -1682,26 +1422,19 @@ const OPEN_LAUNCHES: &str = "SELECT l.record FROM open_records o
 const OPEN_TASKS: &str = "SELECT w.id,w.record FROM open_records o
     CROSS JOIN work w ON w.id=o.id WHERE o.kind='work' ORDER BY w.rowid";
 
-/// An open task names upload `?2` of owner `?1`.
+/// An open task names upload `?2` of owner `?1`, among its attachments or as
+/// its mark's screenshot.
 const NAMED_UPLOAD: &str = "SELECT EXISTS(SELECT 1 FROM open_records o
-    CROSS JOIN work w ON w.id=o.id CROSS JOIN json_each(w.record,'$.task.attachments') a
+    CROSS JOIN work w ON w.id=o.id
     WHERE o.kind='work' AND json_extract(w.record,'$.attachment_owner')=?1
-    AND json_extract(a.value,'$.attachment_id')=?2)";
+    AND (json_extract(w.record,'$.task.mark.screenshot.attachment_id')=?2
+        OR EXISTS(SELECT 1 FROM json_each(w.record,'$.task.attachments') a
+            WHERE json_extract(a.value,'$.attachment_id')=?2)))";
 
 /// The tables whose rows are kept for good (the records and what belongs
 /// to them): no recurring or per-request query may scan one.
 #[cfg(test)]
-const KEPT: [&str; 9] = [
-    "work",
-    "messages",
-    "outbox",
-    "launches",
-    "results",
-    "return_grants",
-    "resolutions",
-    "origins",
-    "publications",
-];
+const KEPT: [&str; 5] = ["work", "outbox", "launches", "results", "return_grants"];
 
 /// The query plan of `sql` on `db` (any parameter bound to `'x'`), and
 /// those of its steps that scan a `KEPT` table, by its name or an alias.
@@ -1761,13 +1494,6 @@ pub(super) fn valid_owner(owner: &str) -> bool {
     atem_client::session::wire::is_digest(owner)
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct MessageRecord {
-    pub sender_key: serde_json::Value,
-    pub message: Message,
-    pub receipt: MessageReceipt,
-}
-
 /// What a kept reply needs besides its two columns in `results` (design
 /// I.4.7: `retain_until_ms`, when its text and context may drop, 30 days
 /// after its task settled, `Store::write_work`; and `kept_bytes`, the bytes
@@ -1797,13 +1523,13 @@ fn track_open_records(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS open_records (kind TEXT NOT NULL, id TEXT NOT NULL,
         PRIMARY KEY(kind,id)) WITHOUT ROWID;",
     )?;
-    for (table, id) in TRACKED {
+    for table in TRACKED {
         db.execute_batch(&format!(
             "CREATE TRIGGER IF NOT EXISTS {table}_opened AFTER INSERT ON {table} BEGIN
-                INSERT OR IGNORE INTO open_records(kind,id) VALUES('{table}',NEW.{id});
+                INSERT OR IGNORE INTO open_records(kind,id) VALUES('{table}',NEW.id);
             END;
             CREATE TRIGGER IF NOT EXISTS {table}_deleted AFTER DELETE ON {table} BEGIN
-                DELETE FROM open_records WHERE kind='{table}' AND id=OLD.{id};
+                DELETE FROM open_records WHERE kind='{table}' AND id=OLD.id;
             END;"
         ))?;
     }
@@ -1818,8 +1544,8 @@ fn record_text(row: &rusqlite::Row, i: usize) -> rusqlite::Result<String> {
 
 /// `work_waits` holds one row per task awaiting its result or of unknown
 /// outcome: when it is next due (`due_ms`: its deadline, compared with the
-/// delegated clock; a record that isn't JSON is due at once) and its target
-/// session. Triggers on `work` keep it, so the scheduling passes read these
+/// delegated clock; a record that isn't JSON is due at once) and the session
+/// it ran on. Triggers on `work` keep it, so the scheduling passes read these
 /// columns through their indexes and never a task's record
 /// (`Store::settle_due`, `holds_unknown_outcome`).
 ///
@@ -1830,7 +1556,7 @@ fn track_waits(db: &Connection) -> Result<()> {
     let waiting = "('awaiting_result','outcome_unknown')";
     let checked = "(SELECT CASE WHEN json_valid(NEW.record) THEN NEW.record ELSE '{}' END AS r)";
     let new = "NEW.id,NEW.state,coalesce(json_extract(r,'$.task.expires_at'),0),
-        json_extract(r,'$.task.target.session_id')";
+        json_extract(r,'$.agent.session_id')";
     let held = "NOT (NEW.state='outcome_unknown' AND json_extract(r,'$.deadline_passed') IS 1)";
     db.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS work_waits (id TEXT PRIMARY KEY, state TEXT NOT NULL,
@@ -1861,21 +1587,12 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS work (id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL,
         hint_id TEXT);
     CREATE INDEX IF NOT EXISTS work_state ON work(state);
-    CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS outbox (
-        message_id TEXT PRIMARY KEY, envelope TEXT NOT NULL, state TEXT NOT NULL,
-        detail TEXT NOT NULL, next_try_ms INTEGER NOT NULL, created_ms INTEGER NOT NULL);
+        id TEXT PRIMARY KEY, record TEXT NOT NULL, state TEXT NOT NULL,
+        detail TEXT NOT NULL, next_try_ms INTEGER NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0, created_ms INTEGER NOT NULL);
     CREATE INDEX IF NOT EXISTS outbox_state ON outbox(state);
     CREATE INDEX IF NOT EXISTS outbox_created ON outbox(created_ms);
-    CREATE TABLE IF NOT EXISTS resolutions (
-        message_id TEXT NOT NULL, recipient_id TEXT NOT NULL, task_id TEXT PRIMARY KEY,
-        route_id TEXT NOT NULL, session_id TEXT NOT NULL, process_gen TEXT NOT NULL,
-        record TEXT NOT NULL);
-    CREATE INDEX IF NOT EXISTS resolution_message ON resolutions(message_id);
-    CREATE INDEX IF NOT EXISTS resolution_session ON resolutions(session_id);
-    CREATE TABLE IF NOT EXISTS publications (
-        message_id TEXT PRIMARY KEY, record TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS origins (message_id TEXT PRIMARY KEY, record TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS return_grants (task_id TEXT PRIMARY KEY, record TEXT NOT NULL,
         state TEXT NOT NULL DEFAULT 'open');
     CREATE INDEX IF NOT EXISTS grant_state ON return_grants(state);
@@ -1890,7 +1607,6 @@ const TABLES: &str = "
         kept_bytes INTEGER);
     CREATE INDEX IF NOT EXISTS result_state ON results(state);
     CREATE INDEX IF NOT EXISTS result_work ON results(work_id);
-    CREATE INDEX IF NOT EXISTS result_digest ON results(digest);
     CREATE TABLE IF NOT EXISTS counters (
         key TEXT NOT NULL, window_start_ms INTEGER NOT NULL, count INTEGER NOT NULL,
         PRIMARY KEY(key,window_start_ms));
@@ -2252,59 +1968,6 @@ impl Store {
         .collect()
     }
 
-    pub fn message(&self, id: &str) -> Result<Option<MessageRecord>> {
-        let text: Option<String> = self
-            .db
-            .query_row("SELECT record FROM messages WHERE id=?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        text.map(|s| serde_json::from_str(&s).context("invalid message record"))
-            .transpose()
-    }
-
-    /// Progress is recovered from the same work records the scheduler updates.
-    pub fn message_receipt(&self, record: &MessageRecord) -> Result<MessageReceipt> {
-        let mut receipt = record.receipt.clone();
-        for RecipientReceipt {
-            recipient_id,
-            delivery,
-        } in &mut receipt.recipients
-        {
-            if matches!(delivery, Delivery::Work { .. }) {
-                let work = self
-                    .work(recipient_id)?
-                    .ok_or_else(|| anyhow!("missing message work"))?;
-                *delivery = Delivery::Work {
-                    work: (&work.status).into(),
-                };
-            }
-        }
-        Ok(receipt)
-    }
-
-    /// The immutable envelope, local recipient decisions and all executable
-    /// deliveries become durable together. No acknowledgment precedes commit.
-    pub fn accept_message(&self, record: &MessageRecord, work: &[WorkRecord]) -> Result<()> {
-        self.accept_message_with(record, work, |_| Ok(()))
-    }
-
-    pub(super) fn accept_message_with(
-        &self,
-        record: &MessageRecord,
-        work: &[WorkRecord],
-        extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
-    ) -> Result<()> {
-        let tx = self.db.unchecked_transaction()?;
-        if !message_room(&tx, work)? {
-            bail!("message receipt capacity reached");
-        }
-        insert_message(&tx, record, work)?;
-        extra(&tx)?;
-        tx.commit()?;
-        Ok(())
-    }
-
     /// The records `sql` reads (one `record` column; `params`).
     fn records<T: serde::de::DeserializeOwned>(
         &self,
@@ -2562,10 +2225,7 @@ impl Store {
     /// native mailbox (each one a claimed object of a native holding
     /// `control`), and it closes as any settled record does, a day past its
     /// deadline. A record of its id there already is `request_id_reused`
-    /// (the caller deduplicated first). A refused task's closed record keeps
-    /// only its ids and deadline: its target's `session_id` and
-    /// `process_gen` are empty, which code walking records' targets must
-    /// allow for.
+    /// (the caller deduplicated first).
     pub fn insert_closed(&self, record: &WorkRecord) -> Result<()> {
         if !matches!(record.status.state, WorkState::Failed | WorkState::Expired) {
             bail!("a closed record is failed or expired");
@@ -2669,10 +2329,8 @@ impl Store {
     /// one is never read again): tasks completed, failed, cancelled or
     /// expired whose reply is no longer publishing and whose reply's
     /// carrier (the task delivering it to its local sender) settled too;
-    /// messages whose tasks all settled; local sends never accepted
-    /// (refused or expired); launches no longer starting. Every task of a
-    /// message has the message's deadline (`Message::task`, the local
-    /// `local_task`), and a reply's carrier its task's.
+    /// items sent from here; launches no longer starting. A reply's carrier
+    /// has its task's deadline.
     fn payloads_due(&self, cutoff: u64) -> Result<Due> {
         let ids = |sql: &str| -> Result<Vec<String>> {
             let mut q = self.db.prepare(sql)?;
@@ -2681,11 +2339,9 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             Ok(ids)
         };
-        let mut messages = ids(DUE_MESSAGES)?;
-        messages.extend(ids(DUE_SENDS)?);
         Ok(Due {
             tasks: ids(DUE_TASKS)?,
-            messages,
+            sends: ids(DUE_SENDS)?,
             launches: ids(DUE_LAUNCHES)?,
         })
     }
@@ -2697,10 +2353,9 @@ impl Store {
     /// (`WorkRecord::drop_payload`); its reply's text and context
     /// (`Reply::drop_payload`) only once its 30 days after the settling passed,
     /// until then kept in its own budget (design I.4.7; `kept_bytes`,
-    /// `drop_kept_replies`), the task closed all the same; a message's text and
-    /// context text, and those of its local outbox envelope and publication;
-    /// the uploads that only closed tasks name (their bytes and cached PNG; the
-    /// tasks keep their descriptors). A launch carries none. Each record leaves
+    /// `drop_kept_replies`), the task closed all the same; the text and context
+    /// of an item sent from here; the uploads that only closed tasks name
+    /// (their bytes and cached PNG). A launch carries none. Each record leaves
     /// `open_records` in the same transaction. A live task is never touched,
     /// nor what it needs; an upload no task ever named stays (its own bound
     /// holds it). Returns whose payloads it dropped.
@@ -2709,12 +2364,9 @@ impl Store {
         if due == Due::default() {
             return Ok(Dropped::default());
         }
-        // `self.work`, `self.save_work` and `self.message` run on the same
-        // connection, inside this transaction.
+        // `self.work` and `self.save_work` run on the same connection, inside
+        // this transaction.
         let tx = self.db.unchecked_transaction()?;
-        let text = |sql: &str, id: &str| -> Result<Option<String>> {
-            Ok(tx.query_row(sql, [id], |r| r.get(0)).optional()?)
-        };
         let close = |table: &str, id: &str| -> Result<()> {
             tx.execute(
                 "DELETE FROM open_records WHERE kind=?1 AND id=?2",
@@ -2729,7 +2381,12 @@ impl Store {
             let Some(mut record) = self.readable_work(id)? else {
                 continue;
             };
-            task_sessions.insert(record.task.target.session_id.clone());
+            if let Some(agent) = &record.agent {
+                task_sessions.insert(agent.session_id.clone());
+            }
+            for a in record.task.screenshots() {
+                uploads.insert((record.attachment_owner.clone(), a.attachment_id.clone()));
+            }
             record.drop_payload();
             self.save_work(&record)?;
             let reply = tx
@@ -2757,40 +2414,18 @@ impl Store {
                     )?;
                 }
             }
-            for a in &record.task.attachments {
-                uploads.insert((record.attachment_owner.clone(), a.attachment_id.clone()));
-            }
             close("work", id)?;
         }
-        for id in &due.messages {
-            if let Some(mut record) = self.message(id)? {
-                drop_message_payload(&mut record.message);
-                tx.execute(
-                    "UPDATE messages SET record=?2 WHERE id=?1",
-                    params![id, serde_json::to_string(&record)?],
-                )?;
-                close("messages", id)?;
-            }
-            if let Some(envelope) = text("SELECT envelope FROM outbox WHERE message_id=?1", id)? {
-                let mut envelope: Message = serde_json::from_str(&envelope)?;
-                drop_message_payload(&mut envelope);
-                tx.execute(
-                    "UPDATE outbox SET envelope=?2 WHERE message_id=?1",
-                    params![id, serde_json::to_string(&envelope)?],
-                )?;
-                close("outbox", id)?;
-            }
-            if let Some(publication) =
-                text("SELECT record FROM publications WHERE message_id=?1", id)?
-            {
-                let mut publication: super::collab::Publication =
-                    serde_json::from_str(&publication)?;
-                publication.drop_payload();
-                tx.execute(
-                    "UPDATE publications SET record=?2 WHERE message_id=?1",
-                    params![id, serde_json::to_string(&publication)?],
-                )?;
-            }
+        for id in &due.sends {
+            let record: String =
+                tx.query_row("SELECT record FROM outbox WHERE id=?1", [id], |r| r.get(0))?;
+            let mut sent: super::collab::Sent = serde_json::from_str(&record)?;
+            sent.drop_payload();
+            tx.execute(
+                "UPDATE outbox SET record=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&sent)?],
+            )?;
+            close("outbox", id)?;
         }
         for id in &due.launches {
             close("launches", id)?;
@@ -2824,7 +2459,7 @@ impl Store {
         tx.commit()?;
         Ok(Dropped {
             tasks: due.tasks.len(),
-            messages: due.messages.len(),
+            sends: due.sends.len(),
             uploads: removed.len(),
             task_sessions,
         })
@@ -2957,13 +2592,13 @@ impl Store {
         }
         // Where its turn is found again by its session's process
         // (`task_turns`; designs/task-results.md §3.2).
-        if let Some(message) = &record.user_message_id {
+        if let (Some(message), Some(agent)) = (&record.user_message_id, &record.agent) {
             self.db.execute(
                 "INSERT OR IGNORE INTO task_turns(session_id,process_gen,user_message_id,task_id)
                 VALUES(?1,?2,?3,?4)",
                 params![
-                    record.task.target.session_id,
-                    record.task.target.process_gen,
+                    agent.session_id,
+                    agent.process_gen,
                     message,
                     record.task.task_id
                 ],
@@ -3087,6 +2722,7 @@ pub(in crate::runtime) fn hot_journal_store(state: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime::collab::{self, Sent};
     use atem_client::session::host_work::digest;
     use atem_client::session::wire::Target;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -3117,9 +2753,9 @@ mod tests {
             report: None,
         }
     }
-    /// What a payload drop counted: tasks, messages and uploads.
+    /// What a payload drop counted: tasks, sent items and uploads.
     fn counts(dropped: Dropped) -> (usize, usize, usize) {
-        (dropped.tasks, dropped.messages, dropped.uploads)
+        (dropped.tasks, dropped.sends, dropped.uploads)
     }
     /// The admission record of a task of [`task`]'s sender, a native
     /// member.
@@ -3138,57 +2774,34 @@ mod tests {
             mailbox: None,
         }
     }
+    /// A native member's task for a session of this host, queued.
     fn task() -> WorkRecord {
-        let task_id = uuid::Uuid::new_v4().to_string();
+        let agent = Target {
+            account_id: "account".into(),
+            atem_device_id: "host".into(),
+            host_trust_gen: 1,
+            session_id: crate::session::SessionId::new().to_string(),
+            process_gen: uuid::Uuid::new_v4().to_string(),
+        };
+        let task = WorkTask {
+            attachments: vec![],
+            task_id: uuid::Uuid::new_v4().to_string(),
+            workflow_id: uuid::Uuid::new_v4().to_string(),
+            target: session_target(&agent).unwrap(),
+            expires_at: 100,
+            prompt: "build API".into(),
+            context: vec![ContextSnapshot {
+                kind: ContextKind::Vault,
+                id: "contract".into(),
+                version: 1,
+                digest: digest(b"API"),
+                text: "API".into(),
+            }],
+            mark: None,
+        };
         WorkRecord {
-            delegated: admission(),
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            principal: "member:phone".into(),
-            attachment_owner: String::new(),
-            message: None,
-            route: Some(AcceptedRoute {
-                route_id: "backend".into(),
-                route_revision: 1,
-                profile_id: "backend".into(),
-                profile_revision: 1,
-            }),
             project: "local:home".into(),
-            named: None,
-            digest: digest(b"task"),
-            task: WorkTask {
-                attachments: vec![],
-                task_id: task_id.clone(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                target: Target {
-                    account_id: "account".into(),
-                    atem_device_id: "host".into(),
-                    host_trust_gen: 1,
-                    session_id: crate::session::SessionId::new().to_string(),
-                    process_gen: uuid::Uuid::new_v4().to_string(),
-                },
-                expires_at: 100,
-                prompt: "build API".into(),
-                context: vec![ContextSnapshot {
-                    kind: ContextKind::Vault,
-                    id: "contract".into(),
-                    version: 1,
-                    digest: digest(b"API"),
-                    text: "API".into(),
-                }],
-            },
-            status: WorkStatus {
-                task_id,
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state: WorkState::Queued,
-                detail: String::new(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
+            ..WorkRecord::new(admission(), String::new(), None, task, digest(b"task"), "")
         }
     }
 
@@ -3204,7 +2817,7 @@ mod tests {
         store.bind(&host()).unwrap();
         let mut record = task();
         assert!(store.enqueue(&record).unwrap());
-        let target = record.task.target.clone();
+        let target = record.agent.clone().unwrap();
         let (sid, pg) = (target.session_id.as_str(), target.process_gen.as_str());
         assert_eq!(store.task_turns(sid, pg).unwrap(), []);
         record.status.state = WorkState::Submitted;
@@ -3231,7 +2844,7 @@ mod tests {
         assert_eq!(store.task_turns("ses-other", pg).unwrap(), []);
         // Another task of the process whose user message isn't known.
         let mut other = task();
-        other.task.target = target.clone();
+        other.agent = Some(target.clone());
         assert!(store.enqueue(&other).unwrap());
         assert_eq!(
             store.task_turns(sid, pg).unwrap(),
@@ -3330,8 +2943,8 @@ mod tests {
         store.bind(&host()).unwrap();
         let binding = |r: &WorkRecord| Binding {
             task_id: r.task.task_id.clone(),
-            session_id: r.task.target.session_id.clone(),
-            process_gen: r.task.target.process_gen.clone(),
+            session_id: r.session_id().into(),
+            process_gen: r.process_gen().into(),
             turn_id: "turn-1".into(),
         };
         let answer = |r: &WorkRecord, text: &str| {
@@ -3687,7 +3300,7 @@ mod tests {
 
     /// A task awaiting its result holds no session, agent or queue slot
     /// (spec section 10): more of them than the queue takes still leave room
-    /// for a remote enqueue, a local send and a result delivery. The record
+    /// for another task and a result delivery. The record
     /// bound and their expiry bound them.
     #[test]
     fn tasks_awaiting_a_result_hold_no_queue_slot() {
@@ -3696,35 +3309,9 @@ mod tests {
         store.bind(&host()).unwrap();
         awaiting(&store, MAX_QUEUED + 1);
         assert!(store.has_room().unwrap(), "a result delivery fits");
-        assert!(store.enqueue(&task()).unwrap(), "a remote enqueue fits");
-        let work = task();
-        let message = Message {
-            kind: Default::default(),
-            reply_to: None,
-            from_session: Some(crate::session::SessionId::new().to_string()),
-            mark: None,
-            message_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: work.task.workflow_id.clone(),
-            sender: "local".into(),
-            created_at: 1,
-            expires_at: 100,
-            text: "a local send".into(),
-            context: vec![],
-            recipients: vec![],
-        };
-        let record = MessageRecord {
-            sender_key: serde_json::json!("local"),
-            message: message.clone(),
-            receipt: MessageReceipt {
-                message_id: message.message_id.clone(),
-                digest: message.digest(),
-                sender: "local".into(),
-                recipients: vec![],
-            },
-        };
-        store.accept_message(&record, &[work]).unwrap();
+        assert!(store.enqueue(&task()).unwrap(), "another task fits");
         // Unfinished work still has its bound.
-        for _ in 2..MAX_QUEUED {
+        for _ in 1..MAX_QUEUED {
             assert!(store.enqueue(&task()).unwrap());
         }
         assert!(!store.has_room().unwrap());
@@ -3814,7 +3401,7 @@ mod tests {
     /// detail `write interrupted`: its id.
     fn unknown_on(store: &Store, session: &str, expires_at: u64) -> String {
         let mut r = task();
-        r.task.target.session_id = session.into();
+        r.agent.as_mut().unwrap().session_id = session.into();
         r.task.expires_at = expires_at;
         assert!(store.enqueue(&r).unwrap());
         r.status.state = WorkState::OutcomeUnknown;
@@ -4043,8 +3630,8 @@ mod tests {
         let reply = Reply {
             binding: Binding {
                 task_id: r.task.task_id.clone(),
-                session_id: r.task.target.session_id.clone(),
-                process_gen: r.task.target.process_gen.clone(),
+                session_id: r.session_id().into(),
+                process_gen: r.process_gen().into(),
                 turn_id: "turn-1".into(),
             },
             text: text.into(),
@@ -4152,8 +3739,8 @@ mod tests {
             let reply = Reply {
                 binding: Binding {
                     task_id: late_id.clone(),
-                    session_id: late.task.target.session_id.clone(),
-                    process_gen: late.task.target.process_gen.clone(),
+                    session_id: late.session_id().into(),
+                    process_gen: late.process_gen().into(),
                     turn_id: "turn-1".into(),
                 },
                 text: "a reply after the resolution".into(),
@@ -4551,35 +4138,51 @@ mod tests {
         }
     }
 
-    /// A message from `local`, to nobody in particular.
-    fn envelope(expires_at: u64) -> Message {
-        Message {
-            kind: Default::default(),
-            reply_to: None,
-            from_session: Some(crate::session::SessionId::new().to_string()),
-            mark: None,
-            message_id: uuid::Uuid::new_v4().to_string(),
+    /// A task sent from here, by a session, a memory in its context.
+    fn sent(expires_at: u64) -> Sent {
+        let origin = task().agent.unwrap();
+        Sent {
+            task_id: uuid::Uuid::new_v4().to_string(),
             workflow_id: uuid::Uuid::new_v4().to_string(),
-            sender: "local".into(),
+            project_id: "ab".repeat(16),
+            host_id: "host".into(),
+            host_trust_gen: 1,
+            repo: None,
+            session: None,
+            origin: Some(crate::runtime::collab::results::Origin {
+                target: origin,
+                control_gen: 1,
+            }),
             created_at: 1,
             expires_at,
-            text: "the message's text".into(),
-            context: vec![snapshot("the message's context")],
-            recipients: vec![],
+            text: "the sent text".into(),
+            specs: vec![crate::runtime::collab_context::ContextSpec::Memory {
+                memory: Box::new(memory()),
+            }],
+            context: vec![snapshot("the sent context")],
         }
+    }
+
+    /// `sent`'s row in the outbox, `state`.
+    fn put_sent(db: &Connection, sent: &Sent, state: &str) {
+        db.execute(
+            "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
+            VALUES(?1,?2,?3,'',0,0)",
+            params![sent.task_id, serde_json::to_string(sent).unwrap(), state],
+        )
+        .unwrap();
     }
 
     /// Rows a day past their deadline keep everything but their payloads
     /// once settled: a task's prompt and context text with its reply's
-    /// text and context, a message's text and context text with its outbox
-    /// envelope's and publication's, and the uploads that only such tasks
-    /// name (bytes and cached PNG). Rows inside the margin, live tasks and
-    /// what a live task needs (an upload, the reply its delivery carries) keep
-    /// theirs. Nothing is deleted but upload bytes, and a second pass reads
-    /// nothing it already dropped.
+    /// text and context, a sent item's text and context text, and the uploads
+    /// that only such tasks name (bytes and cached PNG). Rows inside the
+    /// margin, live tasks and what a live task needs (an upload, the reply its
+    /// delivery carries) keep theirs. Nothing is deleted but upload bytes, and
+    /// a second pass reads nothing it already dropped.
     #[test]
     fn settled_records_keep_everything_but_their_payloads_a_day_past_their_deadline() {
-        use crate::runtime::collab::results::{self, Binding, Origin, Reply};
+        use crate::runtime::collab::results::{self, Binding, Reply};
         use crate::runtime::collab_context::ContextSpec;
         use atem_client::session::attachments::Attachment;
         let dir = tempfile::tempdir().unwrap();
@@ -4610,7 +4213,7 @@ mod tests {
                     ],
                 )
                 .unwrap();
-            for a in &r.task.attachments {
+            for a in r.task.screenshots() {
                 store
                     .db
                     .execute(
@@ -4633,8 +4236,8 @@ mod tests {
             let reply = Reply {
                 binding: Binding {
                     task_id: task.task.task_id.clone(),
-                    session_id: task.task.target.session_id.clone(),
-                    process_gen: task.task.target.process_gen.clone(),
+                    session_id: task.session_id().into(),
+                    process_gen: task.process_gen().into(),
                     turn_id: "turn-1".into(),
                 },
                 text: "the reply".into(),
@@ -4684,32 +4287,20 @@ mod tests {
             .unwrap();
         // Settled, a day past its deadline: its payloads go, and the upload
         // only it names; its reply's 30 days later.
-        let settled = put(
-            WorkRecord {
-                // A message's task: its mark is the sender's text too.
-                message: Some(MessageFrame {
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    mark: Some(atem_client::session::mark::MarkTask {
-                        mark_id: "mark_1".into(),
-                        url: "http://localhost:3000/".into(),
-                        title: "the sender's title".into(),
-                        screenshot: gone_upload.clone(),
-                        annotations: vec![],
-                    }),
-                }),
-                ..due(old, vec![gone_upload.clone(), kept_upload.clone()])
-            },
-            WorkState::Completed,
-        );
+        let mut marked = due(old, vec![kept_upload.clone()]);
+        // Its mark is the sender's text too.
+        marked.task.mark = Some(atem_client::session::mark::MarkTask {
+            mark_id: "mark_1".into(),
+            url: "http://localhost:3000/".into(),
+            title: "the sender's title".into(),
+            screenshot: gone_upload.clone(),
+            annotations: vec![],
+        });
+        let settled = put(marked, WorkState::Completed);
         let id = settled.task.task_id.clone();
         let replied = reply(&settled, "submitted", None);
-        for sql in [
-            "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}','ended')",
-            "INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,session_id,process_gen,record)
-            VALUES('none','none',?1,'r','s','p','{}')",
-        ] {
-            store.db.execute(sql, [&id]).unwrap();
-        }
+        let grant = "INSERT INTO return_grants(task_id,record,state) VALUES(?1,'{}','ended')";
+        store.db.execute(grant, [&id]).unwrap();
         // Inside the margin, or live: kept. A live task keeps its upload.
         let inside = put(due(recent, vec![]), WorkState::Failed);
         let live = put(due(old, vec![kept_upload.clone()]), WorkState::Submitted);
@@ -4720,134 +4311,24 @@ mod tests {
         let carried = put(due(old, vec![]), WorkState::Expired);
         let delivery = put(due(old, vec![]), WorkState::Queued);
         reply(&carried, "submitted", Some(&delivery.task.task_id));
-        // Messages: one whose tasks all settled loses its payload (its
-        // outbox envelope's too); one with a live task keeps it. Their
-        // settled tasks lose theirs either way.
-        let message = |tasks: &[&WorkRecord]| -> String {
-            let mut message = envelope(old);
-            message.recipients = tasks
-                .iter()
-                .map(|t| atem_client::session::messages::Recipient {
-                    recipient_id: t.task.task_id.clone(),
-                    host: host(),
-                    destination: atem_client::session::messages::Destination::Agent {
-                        route_id: "backend".into(),
-                        route_revision: 1,
-                        target: t.task.target.clone(),
-                    },
-                })
-                .collect();
-            let record = MessageRecord {
-                sender_key: serde_json::json!("local"),
-                receipt: MessageReceipt {
-                    message_id: message.message_id.clone(),
-                    digest: message.digest(),
-                    sender: "local".into(),
-                    recipients: tasks
-                        .iter()
-                        .map(|t| RecipientReceipt {
-                            recipient_id: t.task.task_id.clone(),
-                            delivery: Delivery::Work {
-                                work: (&t.status).into(),
-                            },
-                        })
-                        .collect(),
-                },
-                message,
-            };
-            let id = record.message.message_id.clone();
-            store
-                .db
-                .execute(
-                    "INSERT INTO messages(id,record) VALUES(?1,?2)",
-                    params![id, serde_json::to_string(&record).unwrap()],
-                )
-                .unwrap();
-            store
-                .db
-                .execute(
-                    "INSERT INTO outbox(message_id,envelope,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,?2,'accepted','',0,0)",
-                    params![id, serde_json::to_string(&record.message).unwrap()],
-                )
-                .unwrap();
-            store
-                .db
-                .execute(
-                    "INSERT INTO origins(message_id,record) VALUES(?1,'{}')",
-                    [&id],
-                )
-                .unwrap();
-            for t in tasks {
-                store
-                    .db
-                    .execute(
-                        "INSERT INTO resolutions(message_id,recipient_id,task_id,route_id,
-                        session_id,process_gen,record) VALUES(?1,'r',?2,'backend',?3,'p','{}')",
-                        params![id, t.task.task_id, t.task.target.session_id],
-                    )
-                    .unwrap();
-            }
-            id
-        };
         let finished = [
             put(due(old, vec![]), WorkState::Completed),
             put(due(old, vec![]), WorkState::Cancelled),
         ];
         reply(&finished[0], "submitted", None);
-        let done = message(&[&finished[0], &finished[1]]);
-        let held = [
-            put(due(old, vec![]), WorkState::Expired),
-            put(due(old, vec![]), WorkState::AwaitingResult),
-        ];
-        let waiting = message(&[&held[0], &held[1]]);
-        // Local sends never accepted: a refused one loses its payload (its
-        // publication's memory text too), one still publishing keeps it.
-        let mut sends = Vec::new();
-        for state in ["refused", "publishing"] {
-            let message = envelope(old);
-            let publication = crate::runtime::collab::Publication {
-                atem_id: "atem-host".into(),
-                origin: Origin {
-                    target: settled.task.target.clone(),
-                    control_gen: 1,
-                    route: None,
-                },
-                context: vec![ContextSpec::Memory {
-                    memory: Box::new(memory()),
-                }],
-                remote: None,
-            };
-            store
-                .db
-                .execute(
-                    "INSERT INTO outbox(message_id,envelope,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,?2,?3,'',0,0)",
-                    params![
-                        message.message_id,
-                        serde_json::to_string(&message).unwrap(),
-                        state
-                    ],
-                )
-                .unwrap();
-            store
-                .db
-                .execute(
-                    "INSERT INTO publications(message_id,record) VALUES(?1,?2)",
-                    params![
-                        message.message_id,
-                        serde_json::to_string(&publication).unwrap()
-                    ],
-                )
-                .unwrap();
-            sends.push(message.message_id);
-        }
+        let waiting = put(due(old, vec![]), WorkState::AwaitingResult);
+        // Sent from here: an accepted and a refused one lose their payload
+        // (a memory's text too), one still publishing keeps it.
+        let sends = ["accepted", "refused", "publishing"].map(|state| {
+            let sent = sent(old);
+            put_sent(&store.db, &sent, state);
+            sent.task_id
+        });
         let mut l = launch();
         l.expires_at = old;
         l.status.state = LaunchState::Failed;
         assert!(store.reserve_launch(&l).unwrap());
 
-        let receipt = store.message(&done).unwrap().unwrap().receipt;
         // The verified cache files of the uploads.
         let cache = |a: &Attachment| {
             let dir = dir.path().join("attachments").join(&owner);
@@ -4857,33 +4338,16 @@ mod tests {
         for a in [&gone_upload, &kept_upload] {
             std::fs::write(cache(a), b"png").unwrap();
         }
-        let tables = [
-            "work",
-            "results",
-            "return_grants",
-            "resolutions",
-            "messages",
-            "outbox",
-            "origins",
-            "publications",
-            "launches",
-        ];
+        let tables = ["work", "results", "return_grants", "outbox", "launches"];
         let rows: Vec<i64> = tables.iter().map(|t| count(t)).collect();
         // Nothing is due a millisecond earlier.
         assert_eq!(store.drop_payloads(now - 1).unwrap(), Dropped::default());
-        assert_eq!(counts(store.drop_payloads(now).unwrap()), (4, 2, 1));
+        assert_eq!(counts(store.drop_payloads(now).unwrap()), (3, 2, 1));
         // Every record stays.
         assert_eq!(rows, tables.iter().map(|t| count(t)).collect::<Vec<_>>());
         let work = |r: &WorkRecord| store.work(&r.task.task_id).unwrap().unwrap();
-        assert_eq!(
-            work(&settled).message,
-            Some(MessageFrame {
-                message_id: settled.message.as_ref().unwrap().message_id.clone(),
-                mark: None,
-            }),
-            "the mark goes, the message id stays"
-        );
-        for gone in [&settled, &finished[0], &finished[1], &held[0]] {
+        assert!(work(&settled).task.mark.is_none());
+        for gone in [&settled, &finished[0], &finished[1]] {
             let kept = work(gone);
             assert_eq!(kept.task.prompt, "", "{}", gone.task.task_id);
             assert_eq!(kept.task.context[0].text, "");
@@ -4892,7 +4356,7 @@ mod tests {
             assert_eq!(kept.status, gone.status);
             assert_eq!(kept.digest, gone.digest);
         }
-        for kept in [&inside, &live, &publishing, &carried, &delivery, &held[1]] {
+        for kept in [&inside, &live, &publishing, &carried, &delivery, &waiting] {
             assert_eq!(work(kept).task, kept.task, "{}", kept.task.task_id);
         }
         let stored_reply =
@@ -4923,61 +4387,26 @@ mod tests {
             assert!(!row.reply.dropped);
             assert_eq!(row.reply.text, "the reply");
         }
-        let message_text = |id: &str| {
-            let record = store.message(id).unwrap().unwrap();
-            (record.message.text, record.message.context[0].text.clone())
-        };
-        assert_eq!(message_text(&done), (String::new(), String::new()));
-        assert_eq!(store.message(&done).unwrap().unwrap().receipt, receipt);
         // `atem message status` says so, and still lists the context.
-        let view = &crate::runtime::collab::views(&store, Some(&done), None, true).unwrap()[0];
-        let result = view.tasks[0].result.as_ref().unwrap();
-        assert!(result.dropped && result.text.is_empty());
-        assert_eq!(result.context[0].digest, digest(b"the reply's context"));
-        assert_eq!(
-            message_text(&waiting),
-            ("the message's text".into(), "the message's context".into())
-        );
-        let outbox = |id: &str| -> Message {
-            serde_json::from_str(
-                &store
-                    .db
-                    .query_row(
-                        "SELECT envelope FROM outbox WHERE message_id=?1",
-                        [id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .unwrap(),
-            )
-            .unwrap()
-        };
-        let publication = |id: &str| -> crate::runtime::collab::Publication {
-            serde_json::from_str(
-                &store
-                    .db
-                    .query_row(
-                        "SELECT record FROM publications WHERE message_id=?1",
-                        [id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .unwrap(),
-            )
-            .unwrap()
-        };
-        let memory_text = |id: &str| match &publication(id).context[0] {
-            ContextSpec::Memory { memory } => memory.content.clone(),
-            ContextSpec::Vault { .. } => unreachable!(),
-        };
-        for (id, text, memory) in [
-            (&done, "", None),
-            (&waiting, "the message's text", None),
-            (&sends[0], "", Some("")),
-            (&sends[1], "the message's text", Some("a remembered fact")),
-        ] {
-            assert_eq!(outbox(id).text, text, "{id}");
-            if let Some(memory) = memory {
-                assert_eq!(memory_text(id), memory, "{id}");
-            }
+        let id = &finished[0].task.task_id;
+        let reply = collab::view(&store, id, "host", None, true).unwrap().reply;
+        let reply = reply.unwrap();
+        assert!(reply.dropped && reply.text.is_empty());
+        assert_eq!(reply.context[0].digest, digest(b"the reply's context"));
+        for (id, texts) in sends.iter().zip([
+            ["", "", ""],
+            ["", "", ""],
+            ["the sent text", "the sent context", "a remembered fact"],
+        ]) {
+            let (sent, ..) = collab::sent(&store.db, id).unwrap().unwrap();
+            let ContextSpec::Memory { memory } = &sent.specs[0] else {
+                panic!("a memory reference");
+            };
+            assert_eq!(
+                [&sent.text, &sent.context[0].text, &memory.content],
+                texts,
+                "{id}"
+            );
         }
         let uploads = |a: &Attachment| -> i64 {
             store
@@ -5019,7 +4448,7 @@ mod tests {
                     carried.task.task_id.clone(),
                     delivery.task.task_id.clone()
                 ],
-                messages: vec![],
+                sends: vec![],
                 launches: vec![],
             }
         );
@@ -5030,24 +4459,8 @@ mod tests {
         assert_eq!(rows, tables.iter().map(|t| count(t)).collect::<Vec<_>>());
     }
 
-    /// A send never accepted, with its publication.
-    fn publication() -> crate::runtime::collab::Publication {
-        crate::runtime::collab::Publication {
-            atem_id: "atem-host".into(),
-            origin: crate::runtime::collab::results::Origin {
-                target: task().task.target,
-                control_gen: 1,
-                route: None,
-            },
-            context: vec![crate::runtime::collab_context::ContextSpec::Memory {
-                memory: Box::new(memory()),
-            }],
-            remote: None,
-        }
-    }
-
     /// The record caps count open records only: a store holding
-    /// `MAX_RECORDS` tasks, messages, local sends and launches settled a
+    /// `MAX_RECORDS` tasks, sent items and launches settled a
     /// day past their deadline refuses each new one until the pass closes
     /// them, then takes it again (and counts it while it is open).
     #[test]
@@ -5057,23 +4470,12 @@ mod tests {
         store.bind(&host()).unwrap();
         let now = 10 * PAYLOAD_RETENTION_MS;
         let old = now - PAYLOAD_RETENTION_MS;
-        let receipt = |message: &Message| MessageRecord {
-            sender_key: serde_json::json!("local"),
-            receipt: MessageReceipt {
-                message_id: message.message_id.clone(),
-                digest: digest(b"message"),
-                sender: "local".into(),
-                recipients: vec![],
-            },
-            message: message.clone(),
-        };
         let tx = store.db.unchecked_transaction().unwrap();
         for _ in 0..MAX_RECORDS {
             let mut t = task();
             t.task.expires_at = old;
             t.status.state = WorkState::Completed;
-            let m = envelope(old);
-            let send = envelope(old);
+            put_sent(&tx, &sent(old), "refused");
             let mut l = launch();
             l.expires_at = old;
             l.status.state = LaunchState::Failed;
@@ -5082,17 +4484,6 @@ mod tests {
                     "INSERT INTO work(id,record,state) VALUES(?1,?2,'completed')",
                     &t.task.task_id,
                     serde_json::to_string(&t).unwrap(),
-                ),
-                (
-                    "INSERT INTO messages(id,record) VALUES(?1,?2)",
-                    &m.message_id,
-                    serde_json::to_string(&receipt(&m)).unwrap(),
-                ),
-                (
-                    "INSERT INTO outbox(message_id,envelope,state,detail,next_try_ms,created_ms)
-                    VALUES(?1,?2,'refused','',0,0)",
-                    &send.message_id,
-                    serde_json::to_string(&send).unwrap(),
                 ),
                 (
                     "INSERT INTO launches(id,record) VALUES(?1,?2)",
@@ -5104,24 +4495,23 @@ mod tests {
             }
         }
         tx.commit().unwrap();
-        let config = crate::runtime::collab::LIMITS;
         let open = || -> Vec<usize> {
-            ["work", "messages", "outbox", "launches"]
+            ["work", "outbox", "launches"]
                 .iter()
                 .map(|t| open_records(&store.db, t).unwrap())
                 .collect()
         };
         let take = || -> Vec<Result<()>> {
-            let m = envelope(now + 60_000);
-            let send = envelope(now + 60_000);
+            let tx = store.db.unchecked_transaction().unwrap();
+            let sent = collab::record(&tx, &sent(now + 60_000), "publishing", "");
+            tx.commit().unwrap();
             vec![
                 store.enqueue(&task()).map(drop),
-                store.accept_message(&receipt(&m), &[]),
-                crate::runtime::collab::reserve_context(&store, &config, &send, &publication()),
+                sent,
                 store.reserve_launch(&launch()).map(drop),
             ]
         };
-        assert_eq!(open(), [MAX_RECORDS; 4]);
+        assert_eq!(open(), [MAX_RECORDS; 3]);
         assert!(!store.has_room().unwrap());
         for refused in take() {
             assert!(
@@ -5134,14 +4524,14 @@ mod tests {
         }
         assert_eq!(
             counts(store.drop_payloads(now).unwrap()),
-            (MAX_RECORDS, 2 * MAX_RECORDS, 0)
+            (MAX_RECORDS, MAX_RECORDS, 0)
         );
-        assert_eq!(open(), [0; 4]);
+        assert_eq!(open(), [0; 3]);
         assert!(store.has_room().unwrap());
         for taken in take() {
             taken.unwrap();
         }
-        assert_eq!(open(), [1; 4]);
+        assert_eq!(open(), [1; 3]);
     }
 
     /// The payload pass, the cap counts and the open-record readers read
@@ -5154,7 +4544,6 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         for sql in [
             DUE_TASKS,
-            DUE_MESSAGES,
             DUE_SENDS,
             DUE_LAUNCHES,
             NAMED_UPLOAD,
@@ -5262,12 +4651,8 @@ mod tests {
                 "INSERT INTO work(id,record,state) VALUES('x','{}','queued')",
             ),
             (
-                "messages",
-                "INSERT INTO messages(id,record) VALUES('x','{}')",
-            ),
-            (
                 "outbox",
-                "INSERT INTO outbox(message_id,envelope,state,detail,next_try_ms,created_ms)
+                "INSERT INTO outbox(id,record,state,detail,next_try_ms,created_ms)
                 VALUES('x','{}','publishing','',0,0)",
             ),
             (
@@ -5277,90 +4662,12 @@ mod tests {
         ] {
             store.db.execute(sql, []).unwrap();
             assert_eq!(open_records(&store.db, table).unwrap(), 1, "{table}");
-            let id = if table == "outbox" {
-                "message_id"
-            } else {
-                "id"
-            };
             store
                 .db
-                .execute(&format!("DELETE FROM {table} WHERE {id}='x'"), [])
+                .execute(&format!("DELETE FROM {table} WHERE id='x'"), [])
                 .unwrap();
             assert_eq!(open_records(&store.db, table).unwrap(), 0, "{table}");
         }
-    }
-
-    #[test]
-    fn message_and_work_commit_atomically_and_survive_recovery() {
-        use atem_client::session::messages::{Destination, Recipient};
-        let dir = tempfile::tempdir().unwrap();
-        let first = task();
-        let mut second = task();
-        let mut message = Message {
-            kind: Default::default(),
-            reply_to: None,
-            from_session: None,
-            mark: None,
-            message_id: uuid::Uuid::new_v4().to_string(),
-            workflow_id: first.task.workflow_id.clone(),
-            sender: first.principal.clone(),
-            created_at: 1,
-            expires_at: 100,
-            text: "do the work".into(),
-            context: vec![],
-            recipients: vec![Recipient {
-                recipient_id: first.task.task_id.clone(),
-                host: host(),
-                destination: Destination::Agent {
-                    route_id: "backend".into(),
-                    route_revision: 1,
-                    target: first.task.target.clone(),
-                },
-            }],
-        };
-        let mut record = MessageRecord {
-            sender_key: serde_json::json!({}),
-            message: message.clone(),
-            receipt: MessageReceipt {
-                message_id: message.message_id.clone(),
-                digest: message.digest(),
-                sender: message.sender.clone(),
-                recipients: vec![RecipientReceipt {
-                    recipient_id: first.task.task_id.clone(),
-                    delivery: Delivery::Work {
-                        work: (&first.status).into(),
-                    },
-                }],
-            },
-        };
-        let store = Store::open(dir.path()).unwrap();
-        store.bind(&host()).unwrap();
-        // A conflicting task halfway through the transaction rolls back the
-        // envelope and every earlier recipient, so a retry can still succeed.
-        second.task.task_id = first.task.task_id.clone();
-        assert!(
-            store
-                .accept_message(&record, &[first.clone(), second])
-                .is_err()
-        );
-        assert!(store.message(&message.message_id).unwrap().is_none());
-        assert!(store.work(&first.task.task_id).unwrap().is_none());
-        store
-            .accept_message(&record, std::slice::from_ref(&first))
-            .unwrap();
-        let mut submitted = first;
-        submitted.status.state = WorkState::Submitting;
-        store.save_work(&submitted).unwrap();
-        drop(store);
-        let store = Store::open(dir.path()).unwrap();
-        store.recover(&BTreeMap::new(), &|_| false).unwrap();
-        record = store.message(&message.message_id).unwrap().unwrap();
-        let receipt = store.message_receipt(&record).unwrap();
-        assert!(
-            matches!(&receipt.recipients[0].delivery, Delivery::Work { work } if work.state == WorkState::Submitting)
-        );
-        message.text.push('!');
-        assert_ne!(record.receipt.digest, message.digest());
     }
 
     #[test]
@@ -5412,12 +4719,9 @@ mod tests {
     }
 
     /// `text` read as a `runtime.toml` (no disk): the configuration and its
-    /// problems; a route that lists no principals takes `member:owner`.
+    /// problems.
     fn read(text: &str) -> (Config, Vec<String>) {
-        Config::read(
-            &text.parse::<toml::Table>().unwrap(),
-            Some("member:owner".into()),
-        )
+        Config::read(&text.parse::<toml::Table>().unwrap())
     }
 
     /// `text` read with no problem.
@@ -5439,7 +4743,7 @@ mod tests {
     }
 
     /// This user's home as the one folder (it exists wherever the tests
-    /// run), a Codex profile and its route.
+    /// run) and a Codex profile.
     const PROFILE: &str = r#"
 folders = ["~"]
 
@@ -5448,11 +4752,6 @@ id = "backend-codex"
 revision = 1
 label = "Backend Codex"
 provider = "codex"
-
-[[routes]]
-id = "backend"
-revision = 1
-profile_id = "backend-codex"
 "#;
 
     /// With no file a host has the two built-in profiles, each its
@@ -5464,7 +4763,7 @@ profile_id = "backend-codex"
         assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
         assert!(loaded.config == Config::default());
         assert!(loaded.config.folders.is_empty() && loaded.roots.configured().is_empty());
-        assert!(loaded.config.repos.is_empty() && loaded.config.routes.is_empty());
+        assert!(loaded.config.repos.is_empty());
         let shown: Vec<(&str, &str, &str, u64)> = loaded
             .config
             .profiles
@@ -5523,56 +4822,8 @@ profile_id = "backend-codex"
         assert!(private_read(dir.path(), 10_000).is_err());
     }
 
-    /// A route that names no principals is open to the paired Astation
-    /// (unpaired, it is skipped: it would be open to no one); a list of its
-    /// own replaces that. A profile names none: whoever the device list
-    /// lets launch may use it.
-    #[test]
-    fn a_routes_principals_default_to_the_paired_astation() {
-        let dir = tempfile::tempdir().unwrap();
-        write_config(dir.path(), PROFILE);
-        let loaded = Config::load(dir.path());
-        assert_eq!(
-            loaded.problems,
-            [
-                "[[routes]] entry 1 (`backend`) skipped: no principals: list them, or pair with \
-              Astation (`atem pair`) so the paired Astation is the default"
-            ]
-        );
-        assert!(loaded.config.routes.is_empty());
-        crate::pairing::tests::write_bound(dir.path(), "astation-X1", 2, "binding-1", ("s", "t"));
-        let config = Config::load(dir.path()).config;
-        assert_eq!(config.routes[0].principals, ["member:astation-X1"]);
-        write_config(
-            dir.path(),
-            &format!("{PROFILE}principals = [\"service:svc-1\"]\n"),
-        );
-        let config = Config::load(dir.path()).config;
-        assert_eq!(config.routes[0].principals, ["service:svc-1"]);
-        // `principals` is no key of a profile: the entry is skipped whole
-        // (and its route with it), the rest stays in use.
-        write_config(
-            dir.path(),
-            &PROFILE.replace(
-                "provider = \"codex\"\n",
-                "provider = \"codex\"\nprincipals = [\"service:svc-1\"]\n",
-            ),
-        );
-        let loaded = Config::load(dir.path());
-        assert_eq!(
-            loaded.problems,
-            [
-                "[[profiles]] entry 1 (`backend-codex`) skipped: unknown key `principals`",
-                "[[routes]] entry 1 (`backend`) skipped: profile_id names no profile in use",
-            ]
-        );
-        assert_eq!(ids(&loaded.config.profiles), ["claude", "codex"]);
-        assert!(loaded.config.routes.is_empty());
-        assert_eq!(loaded.config.folders, ["~"]);
-    }
-
-    /// One mistake doesn't turn the host off: a `[[profiles]]`, `[[repos]]`
-    /// or `[[routes]]` entry with an unknown key, a wrong type or a failed
+    /// One mistake doesn't turn the host off: a `[[profiles]]` or
+    /// `[[repos]]` entry with an unknown key, a wrong type or a failed
     /// rule is skipped whole, the problem naming its table, position, id
     /// and the rule; every other entry stays in use.
     #[test]
@@ -5617,15 +4868,12 @@ profile_id = "backend-codex"
             let (config, problems) = read(&format!("{text}{second}"));
             assert_eq!(
                 problems,
-                [
-                    format!("[[profiles]] entry 1 (`backend-codex`) skipped: {why}"),
-                    "[[routes]] entry 1 (`backend`) skipped: profile_id names no profile in use"
-                        .to_string(),
-                ]
+                [format!(
+                    "[[profiles]] entry 1 (`backend-codex`) skipped: {why}"
+                )]
             );
             assert_eq!(ids(&config.profiles), ["claude", "codex", "other"]);
             assert_eq!(config.profile("other").unwrap().revision, 3);
-            assert!(config.routes.is_empty());
             assert_eq!(config.folders, ["~"]);
         }
         // An entry without a usable id is named by its position alone.
@@ -5639,26 +4887,14 @@ profile_id = "backend-codex"
             ),
             "[[profiles]] entry 1 skipped: id must be 1-64 letters, digits, `.`, `_`, `:` or `-`"
         );
-        // A route: its own rules, and one of a profile that isn't in use.
-        assert_eq!(
-            problem(&format!("{PROFILE}launch = \"always\"\n")),
-            "[[routes]] entry 1 (`backend`) skipped: `launch` must be `off` or `on_message`"
-        );
-        assert_eq!(
-            problem(&PROFILE.replace("profile_id = \"backend-codex\"", "profile_id = \"nope\"")),
-            "[[routes]] entry 1 (`backend`) skipped: profile_id names no profile in use"
-        );
-        // A route may name a built-in profile.
-        let config = clean("[[routes]]\nid = \"any\"\nrevision = 1\nprofile_id = \"claude\"\n");
-        assert_eq!(config.routes[0].profile_id, "claude");
         // Not a table at all.
         assert_eq!(
             problem("profiles = [1]\n"),
             "[[profiles]] entry 1 skipped: must be a table"
         );
         assert_eq!(
-            problem("routes = \"backend\"\n"),
-            "`routes` skipped: must be a list of tables (`[[routes]]`)"
+            problem("repos = \"backend\"\n"),
+            "`repos` skipped: must be a list of tables (`[[repos]]`)"
         );
     }
 
@@ -5695,23 +4931,12 @@ profile_id = "backend-codex"
         );
         assert_eq!(ids(&config.profiles), ["claude"]);
         assert!(config.profile("codex").is_none());
-        // A route of the unavailable profile goes with it.
-        let (config, problems) = read(
-            "[[profiles]]\nid = \"codex\"\nrevision = 0\nlabel = \"Codex\"\nprovider = \"codex\"\n\
-             [[routes]]\nid = \"r\"\nrevision = 1\nprofile_id = \"codex\"\n",
-        );
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(
-            problems[0].ends_with("; the built-in profile `codex` is unavailable"),
-            "{problems:?}"
-        );
-        assert!(config.routes.is_empty() && ids(&config.profiles) == ["claude"]);
         // Another id adds one, after the built-ins.
         let config = clean(PROFILE);
         assert_eq!(ids(&config.profiles), ["claude", "codex", "backend-codex"]);
     }
 
-    /// Entries sharing an id (profiles, routes) or a repo are all skipped:
+    /// Entries sharing an id (profiles) or a repo are all skipped:
     /// which one the owner meant isn't known.
     #[test]
     fn entries_sharing_an_id_are_all_skipped() {
@@ -5729,10 +4954,6 @@ profile_id = "backend-codex"
             ]
         );
         assert_eq!(ids(&config.profiles), ["claude", "codex"]);
-        let route = "[[routes]]\nid = \"r\"\nrevision = 1\nprofile_id = \"codex\"\n";
-        let (config, problems) = read(&format!("{route}{route}"));
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        assert!(config.routes.is_empty());
         let repo = "[[repos]]\nrepo = \"github.com/a/b\"\nurl = \"git@github.com:a/b.git\"\n";
         let (config, problems) = read(&format!("{repo}{repo}"));
         assert_eq!(
@@ -5766,7 +4987,8 @@ profile_id = "backend-codex"
         let plain = clean(PROFILE);
         let (config, problems) = read(&format!(
             "version = 2\nenabled = true\n{PROFILE}\n[collab]\nsend = true\n[delegated]\n\
-             enabled = true\n[host_senders]\nenabled = false\n"
+             enabled = true\n[host_senders]\nenabled = false\n[instance]\n\
+             labels = [\"tag:x\"]\n[[routes]]\nid = \"r\"\nrevision = 1\n"
         ));
         assert!(config == plain);
         let mut problems = problems;
@@ -5778,6 +5000,8 @@ profile_id = "backend-codex"
                 "`delegated` skipped: unknown key",
                 "`enabled` skipped: unknown key",
                 "`host_senders` skipped: unknown key",
+                "`instance` skipped: unknown key",
+                "`routes` skipped: unknown key",
                 "`version` skipped: unknown key",
             ]
         );
@@ -5822,9 +5046,8 @@ profile_id = "backend-codex"
         assert_eq!(problems, ["[workspaces] skipped: must be a table"]);
     }
 
-    /// A profile's and a route's revision is one every reader takes, 1 to
-    /// 2^53 − 1 (a `host_profiles` result, a `host_launch` or
-    /// a message naming it): an entry with a bigger
+    /// A profile's revision is one every reader takes, 1 to 2^53 − 1 (a
+    /// `host_profiles` result, a `host_launch`): an entry with a bigger
     /// one (TOML holds up to 2^63 − 1) is skipped, naming the rule;
     /// 2^53 − 1 itself is in use. A profile's label is the readers' rule
     /// (`host_work::is_label`): 1-128 bytes, so 64 two-byte characters but
@@ -5833,32 +5056,18 @@ profile_id = "backend-codex"
     #[test]
     fn revisions_and_labels_are_what_every_reader_takes() {
         let profile = "revision = 1\nlabel";
-        let route = "[[routes]]\nid = \"backend\"\nrevision = 1";
-        assert!(PROFILE.contains(profile) && PROFILE.contains(route));
-        let profile_revision = |n: u64| PROFILE.replace(profile, &format!("revision = {n}\nlabel"));
-        let route_revision = |n: u64| {
-            PROFILE.replace(
-                route,
-                &format!("[[routes]]\nid = \"backend\"\nrevision = {n}"),
-            )
-        };
+        assert!(PROFILE.contains(profile));
+        let with_revision = |n: u64| PROFILE.replace(profile, &format!("revision = {n}\nlabel"));
         let max = atem_client::canonical::MAX_SAFE_INTEGER;
         for n in [0, max + 1, i64::MAX as u64] {
-            let (_, problems) = read(&profile_revision(n));
             assert_eq!(
-                problems[0],
+                problem(&with_revision(n)),
                 format!("[[profiles]] entry 1 (`backend-codex`) skipped: {REVISION_RULE}"),
                 "{n}"
             );
-            assert_eq!(
-                problem(&route_revision(n)),
-                format!("[[routes]] entry 1 (`backend`) skipped: {REVISION_RULE}"),
-                "{n}"
-            );
         }
-        let config = clean(&profile_revision(max));
+        let config = clean(&with_revision(max));
         assert_eq!(config.profile("backend-codex").unwrap().revision, max);
-        assert_eq!(clean(&route_revision(max)).routes[0].revision, max);
         // Bytes, not characters: 64 two-byte characters fit, 65 don't.
         let (fits, over) = ("é".repeat(64), "é".repeat(65));
         for (label, ok) in [
@@ -5891,13 +5100,12 @@ profile_id = "backend-codex"
     /// `folders`: each an absolute path or `~/…`, no `.` or `..`, listed
     /// once; one that isn't is skipped by its position. `[[repos]]`: a
     /// project key, a URL, ref patterns of the wire's form; a repo with a
-    /// bad `refs` is skipped whole, never read as allowing every ref. A
-    /// route's `paths`: relative to a folder.
+    /// bad `refs` is skipped whole, never read as allowing every ref.
     #[test]
-    fn folders_repos_and_route_paths_are_checked() {
+    fn folders_and_repos_are_checked() {
         let config = clean(PROFILE);
         assert_eq!(config.folders, ["~"]);
-        assert!(config.repos.is_empty() && config.routes[0].paths.is_empty());
+        assert!(config.repos.is_empty());
         assert!(clean("").folders.is_empty() && clean("folders = []\n").folders.is_empty());
         for (folders, skipped) in [
             ("[\"relative/dir\"]", "must be an absolute path or `~/…`"),
@@ -5984,21 +5192,6 @@ profile_id = "backend-codex"
                 "{pattern}: {problems:?}"
             );
         }
-        // A route's paths.
-        for path in [
-            "/abs", "a/../b", "..", "a//b", "a/", ".", ".hidden", "a/.cache",
-        ] {
-            let (config, problems) = read(&format!("{PROFILE}paths = [{path:?}]"));
-            assert!(config.routes.is_empty(), "{path}");
-            assert!(
-                problems[0].starts_with(&format!(
-                    "[[routes]] entry 1 (`backend`) skipped: paths: {path:?} must be"
-                )),
-                "{path}: {problems:?}"
-            );
-        }
-        let config = clean(&format!("{PROFILE}paths = [\"proj-a\", \"team/b\"]"));
-        assert_eq!(config.routes[0].paths, ["proj-a", "team/b"]);
     }
 
     /// A ref pattern: an exact name, `prefix/*` (any depth under it, not
@@ -6020,20 +5213,6 @@ profile_id = "backend-codex"
         assert!(!ref_allowed(&[], "main"));
     }
 
-    /// A route covers a workspace's path by component; with no `paths`,
-    /// every one.
-    #[test]
-    fn a_route_covers_paths_by_component() {
-        let mut config = clean(PROFILE);
-        let route = &mut config.routes[0];
-        assert!(route.covers_path("anything/at/all") && route.covers_path(""));
-        route.paths = vec!["proj-a".into()];
-        assert!(route.covers_path("proj-a") && route.covers_path("proj-a/sub"));
-        assert!(!route.covers_path("proj-ab") && !route.covers_path("x/proj-a"));
-        route.paths.push("team/b".into());
-        assert!(route.covers_path("team/b/c") && !route.covers_path("team"));
-    }
-
     /// The folders are checked on disk at each load: each must be an
     /// existing directory of this user's with no symlinked component, and
     /// none may be inside another. One that fails is skipped and named; the
@@ -6044,7 +5223,7 @@ profile_id = "backend-codex"
         let base = dir.path().canonicalize().unwrap();
         let with_folders = |folders: &[&Path]| {
             let list: Vec<String> = folders.iter().map(|r| format!("{r:?}")).collect();
-            format!("{PROFILE}principals = [\"member:owner\"]\n").replace(
+            PROFILE.replace(
                 "folders = [\"~\"]",
                 &format!("folders = [{}]", list.join(", ")),
             )
@@ -6071,7 +5250,6 @@ profile_id = "backend-codex"
             ids(&loaded.config.profiles),
             ["claude", "codex", "backend-codex"]
         );
-        assert_eq!(loaded.config.routes.len(), 1);
         // It is made: in use at the next load.
         std::fs::create_dir(&missing).unwrap();
         let loaded = Config::load(&base);
@@ -6106,9 +5284,8 @@ profile_id = "backend-codex"
         let base = dir.path().canonicalize().unwrap();
         let folder = base.join("work");
         std::fs::create_dir(&folder).unwrap();
-        let good = format!("{PROFILE}principals = [\"member:owner\"]\n")
-            .replace("\"~\"", &format!("{folder:?}"));
-        let broken = format!("{good}\n[[routes]\nid = \"x\"\n");
+        let good = PROFILE.replace("\"~\"", &format!("{folder:?}"));
+        let broken = format!("{good}\n[[repos]\nrepo = \"x\"\n");
         let line = good.matches('\n').count() + 2;
         // A start with it: the built-ins, no folder.
         write_config(&base, &broken);
@@ -6238,13 +5415,15 @@ profile_id = "backend-codex"
         let config = clean(EXAMPLE);
         assert_eq!(config.folders, ["~/Dev"]);
         assert_eq!(ids(&config.profiles), ["claude", "codex"]);
-        assert!(config.routes.is_empty() && config.repos.is_empty());
+        assert!(config.repos.is_empty());
         for gone in [
             "version",
             "enabled",
             "[collab]",
             "[delegated]",
             "[host_senders]",
+            "routes",
+            "[instance]",
             "runtime start",
             "runtime check",
         ] {
@@ -6254,9 +5433,8 @@ profile_id = "backend-codex"
 
     const EXAMPLE: &str = include_str!("../../configs/runtime.example.toml");
 
-    /// The example's commented profiles, route, repo and labels load once
-    /// uncommented: each `# [[…]]` or `# [instance]` block up to its lone
-    /// `#` or blank line.
+    /// The example's commented limits, repo and profiles load once
+    /// uncommented: each `# […]` block up to its lone `#` or blank line.
     #[test]
     fn the_examples_commented_entries_load_uncommented() {
         let mut text = "folders = [\"~\"]\n".to_string();
@@ -6275,17 +5453,7 @@ profile_id = "backend-codex"
                 }
             }
         }
-        assert_eq!(
-            blocks,
-            [
-                "workspaces",
-                "repos",
-                "profiles",
-                "profiles",
-                "routes",
-                "instance"
-            ]
-        );
+        assert_eq!(blocks, ["workspaces", "repos", "profiles", "profiles"]);
         let config = clean(&text);
         let claude = config.profile("mobile-claude").unwrap();
         assert_eq!(claude.auth_modes(), [AuthMode::Oauth, AuthMode::Env]);
@@ -6297,134 +5465,8 @@ profile_id = "backend-codex"
             config.profile("backend-codex").unwrap().args,
             ["--profile", "oss"]
         );
-        assert_eq!(config.routes[0].paths, ["backend"]);
         assert_eq!(config.repos[0].refs, ["main", "release/*"]);
-        assert_eq!(
-            config.instance.labels,
-            ["project:backend", "tag:workstation"]
-        );
         assert_eq!(config.workspaces.max, 64);
-    }
-
-    #[test]
-    fn labels_and_routes_parse_with_defaults() {
-        let config = clean(PROFILE);
-        assert!(config.instance.labels.is_empty());
-        let route = &config.routes[0];
-        assert_eq!(route.principals, ["member:owner"]);
-        assert!(route.labels.is_empty());
-        assert!(route.launch == RouteLaunch::Off);
-        assert!(!route.results);
-        let config = clean(&format!(
-            "{PROFILE}results = true\nlabels = [\"tag:api\"]\n"
-        ));
-        let route = &config.routes[0];
-        assert!(route.results);
-        assert_eq!(route.labels, ["tag:api"]);
-    }
-
-    /// The one problem of [`PROFILE`] with `extra` after its route, which
-    /// is skipped.
-    fn route_problem(extra: &str) -> String {
-        let (config, mut problems) = read(&format!("{PROFILE}{extra}"));
-        assert!(config.routes.is_empty(), "{extra}");
-        assert_eq!(problems.len(), 1, "{problems:?}");
-        let problem = problems.remove(0);
-        problem
-            .strip_prefix("[[routes]] entry 1 (`backend`) skipped: ")
-            .unwrap_or_else(|| panic!("{problem}"))
-            .to_string()
-    }
-
-    #[test]
-    fn labels_say_what_and_where() {
-        assert_eq!(
-            route_problem("labels = [\"tag:Auth\"]"),
-            "label \"tag:Auth\": names are 1-32 of a-z, 0-9 and -"
-        );
-        assert!(
-            route_problem("labels = [\"self:x\"]").contains("owner labels are project: or tag:")
-        );
-        let labels = (0..65)
-            .map(|i| format!("\"tag:t{i}\""))
-            .collect::<Vec<_>>()
-            .join(",");
-        assert_eq!(
-            route_problem(&format!("labels = [{labels}]")),
-            "at most 64 labels"
-        );
-        // `[instance]` is read whole or not at all.
-        let (config, problems) = read(&format!(
-            "{PROFILE}\n[instance]\nlabels = [\"tag:ok\", \"tag:Auth\"]"
-        ));
-        assert!(config.instance.labels.is_empty());
-        assert_eq!(config.routes.len(), 1);
-        assert_eq!(
-            problems,
-            ["[instance] skipped: label \"tag:Auth\": names are 1-32 of a-z, 0-9 and -"]
-        );
-        assert_eq!(
-            problem("[instance]\nname = \"x\"\n"),
-            "[instance] skipped: unknown key `name`"
-        );
-    }
-
-    /// Spec section 5: stage 1 launches only Claude Code sessions. Codex
-    /// reports nothing before a first prompt is typed, so a launched one
-    /// would never become ready; a route that asks for it is skipped (and a
-    /// Codex route that doesn't is fine).
-    #[test]
-    fn launch_on_message_supports_claude_profiles_only() {
-        assert_eq!(
-            route_problem("launch = \"on_message\""),
-            "launch on message supports Claude Code profiles only for now"
-        );
-        let config = clean(&format!(
-            "{}launch = \"on_message\"",
-            PROFILE.replace("provider = \"codex\"", "provider = \"claude\"")
-        ));
-        assert!(config.routes[0].launch == RouteLaunch::OnMessage);
-        clean(&format!("{PROFILE}launch = \"off\""));
-    }
-
-    /// `local` (this runtime's own agents) is a route's principal.
-    #[test]
-    fn local_is_a_route_principal() {
-        let config = clean(&format!("{PROFILE}principals = [\"local\"]"));
-        assert_eq!(config.routes[0].principals, ["local"]);
-    }
-
-    /// A route's principal problem names the forms a route takes.
-    #[test]
-    fn the_route_principal_problem_lists_the_forms() {
-        let problem = route_problem("principals = [\"anyone\"]");
-        assert!(
-            problem.starts_with("`anyone` is not a principal"),
-            "{problem}"
-        );
-        assert!(problem.contains("`local`"), "{problem}");
-        for principal in ["`project:<name>`", "`host:<host_id>`"] {
-            assert!(!problem.contains(principal), "{problem}");
-        }
-    }
-
-    /// [`PROFILE`] whose route names `principals` (a TOML array).
-    fn route_principals(principals: &str) -> Config {
-        clean(&format!("{PROFILE}principals = {principals}"))
-    }
-
-    /// A host sender is named by no route (designs/projects.md section 6:
-    /// who may message whom is the device list's): `project:<name>` and
-    /// `host:<host_id>` are no principals of a route.
-    #[test]
-    fn a_route_names_no_host_sender() {
-        let ok = route_principals(r#"["local"]"#);
-        assert_eq!(ok.routes[0].principals, ["local"]);
-        for other in [r#"["project:astation"]"#, r#"["host:host-b"]"#] {
-            let problem = route_problem(&format!("principals = {other}"));
-            assert!(problem.contains("is not a principal"), "{problem}");
-            assert!(!problem.contains("host senders"), "{problem}");
-        }
     }
 
     /// Pairing is the consent to launch: whoever the device list lets

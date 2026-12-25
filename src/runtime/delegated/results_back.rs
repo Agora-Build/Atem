@@ -12,40 +12,30 @@
 //!   sent (`mail_result_sent`), in one transaction ([`result_sent`]), or
 //!   clears the mark when the sender can't receive one ([`clear_result`]).
 //!   One result per task: a task with one sent is never owed again.
-//! - **On the sending host: what came back** (`remote_tasks`), per message,
-//!   host and recipient: the resolution B's first status recorded (each
-//!   task with its receipt, or `no_match`, `stored` or `refused` with no
-//!   task), each task's state as the newest status says (a status applies
-//!   only when made after the one recorded, [`apply_status`]; a resolution
-//!   never changes), and a task's reply once its result came
+//! - **On the sending host: what came back** (`remote_tasks`), a row per item
+//!   sent to another host, made with its envelope: its task's state as the
+//!   newest status says (a status applies only when made after the one
+//!   recorded, [`apply_status`]), and its reply once its result came
 //!   ([`record_reply`]: once, its delivery `due`, or `kept` with why, with
 //!   the `add_host` generation and membership epoch its sender held). A
 //!   reply `due` is delivered by the bridge into the session that sent the
-//!   message (`queued`, with the delivery task's id, [`delivery_id`]) or
-//!   kept with why; once that task ends the row settles ([`settle`],
-//!   [`delivery_says`]): `delivered`, `kept` with why, or `unknown`. A
-//!   task id is its host's for one message: a status naming one another
-//!   message of that host holds isn't taken. Each status and result is
+//!   item (`queued`, with the delivery task's id) or kept with why; once
+//!   that task ends the row settles ([`settle`], [`delivery_says`]):
+//!   `delivered`, `kept` with why, or `unknown`. Each status and result is
 //!   judged first (`accept_result_among`, in the bridge) against
 //!   [`candidates`]: the rows a result from that host may answer.
 use super::remote_send;
-use crate::runtime::collab::{RemoteReplyView, RemoteStopView, RemoteTaskView, RemoteView};
+use crate::runtime::collab::{CancelView, ItemView, ReplyView, Sent, references, state_name};
 use anyhow::Result;
-use atem_client::host_mail::{ExpectedResult, HostRef, MailBody, Recipient, accept_result_among};
-use atem_client::membership::Membership;
+use atem_client::host_mail::status::{Delivery, RecipientReceipt};
+use atem_client::host_mail::{ExpectedResult, HostRef};
 use atem_client::session::host_work::{
-    ContextKind, ContextSnapshot, MAX_LIFETIME_MS, ResultReply, WorkState, digest,
+    ContextKind, ContextSnapshot, MAX_LIFETIME_MS, ReplyState, ResultReply, digest,
 };
-use atem_client::session::messages::{ContextReference, Delivery, RecipientReceipt, WorkProgress};
-use atem_client::{KeyProvider, SignedObject};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashMap;
 
-/// A reply kept, never delivered: the route that sent the message takes no
-/// results (collaboration §10: shown by `atem message status`, never
-/// prompted).
-pub const NO_RESULTS: &str = "reply kept, not delivered: the sending route doesn't take results";
-/// A reply kept: its return grant ran out (the message's expiry) first.
+/// A reply kept: its return grant ran out (the item's expiry) first.
 pub const GRANT_EXPIRED: &str = "reply kept, not delivered: its return grant expired";
 /// A reply kept: its task ended at the host that ran it.
 pub const TASK_ENDED: &str = "reply kept, not delivered: its task ended";
@@ -63,20 +53,17 @@ pub(crate) const TABLES: &str = "
             AND NOT EXISTS(SELECT 1 FROM mail_result_sent WHERE task_id=NEW.task_id);
     END;
     CREATE TABLE IF NOT EXISTS remote_tasks (
-        message_id TEXT NOT NULL, host_id TEXT NOT NULL, recipient_id TEXT NOT NULL,
-        task_id TEXT NOT NULL, receipt_id TEXT NOT NULL, state TEXT NOT NULL,
-        detail TEXT NOT NULL, result TEXT, at_ms INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+        task_id TEXT PRIMARY KEY, host_id TEXT NOT NULL, state TEXT NOT NULL DEFAULT '',
+        detail TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0,
+        expires_at INTEGER NOT NULL,
         reply TEXT, reply_at INTEGER, delivery TEXT, delivery_detail TEXT, work_id TEXT,
-        sender_gen INTEGER, sender_epoch INTEGER,
-        PRIMARY KEY(message_id, host_id, recipient_id, task_id));
-    CREATE INDEX IF NOT EXISTS remote_tasks_host ON remote_tasks(host_id, task_id);
+        sender_gen INTEGER, sender_epoch INTEGER);
     CREATE INDEX IF NOT EXISTS remote_tasks_delivery ON remote_tasks(delivery)
         WHERE delivery IN ('due', 'queued');
     CREATE INDEX IF NOT EXISTS remote_tasks_work ON remote_tasks(work_id)
         WHERE work_id IS NOT NULL;
     CREATE INDEX IF NOT EXISTS remote_tasks_replies ON remote_tasks(expires_at)
         WHERE reply IS NOT NULL;
-    CREATE INDEX IF NOT EXISTS remote_tasks_by_task ON remote_tasks(task_id);
     CREATE INDEX IF NOT EXISTS remote_deliveries_host
         ON remote_deliveries(host_id, host_trust_gen, created_ms);
     CREATE TRIGGER IF NOT EXISTS mail_result_submitted AFTER UPDATE OF state ON results
@@ -111,82 +98,47 @@ pub fn result_sent(tx: &Transaction, task_id: &str, n: i64) -> Result<()> {
     clear_result(tx, task_id)
 }
 
-/// One of this host's rows a result from a host may answer (design II.4.4):
-/// a request's delivery row to it at its generation, sealed and put (or
-/// about to be), with what the row expects back.
-#[derive(Debug, Clone)]
-pub struct Candidate {
-    pub message_id: String,
-    pub host_id: String,
-    pub recipient_id: String,
-    /// The message's expiry: its return grant's.
-    pub expires_at: u64,
-    /// A status recorded its resolution.
-    pub resolved: bool,
-    pub expected: ExpectedResult,
+/// What came back of `sent`, awaited from now on: nothing yet.
+pub fn await_status(tx: &Transaction, sent: &Sent) -> Result<()> {
+    tx.execute(
+        "INSERT INTO remote_tasks(task_id, host_id, expires_at) VALUES(?1, ?2, ?3)",
+        params![sent.task_id, sent.host_id, sent.expires_at],
+    )?;
+    Ok(())
 }
 
-/// The request rows to `sender` (its host at its generation) made since
-/// `since_ms` that were sealed (a row refused before it was sealed never
-/// reached it), each with what it expects back: the tasks of the recorded
-/// resolution, and its cancel envelopes.
-pub fn candidates(db: &Connection, sender: &HostRef, since_ms: u64) -> Result<Vec<Candidate>> {
+/// The items this host sent to `sender` (its host at its generation) since
+/// `since_ms`, each with what it expects back: its own id and its cancel
+/// envelopes'.
+pub fn candidates(db: &Connection, sender: &HostRef, since_ms: u64) -> Result<Vec<ExpectedResult>> {
     let mut q = db.prepare(
-        "SELECT d.message_id, d.recipient_id, o.expires_at FROM remote_deliveries d
-        JOIN mail_outbox o ON o.n=d.outbox_n
-        WHERE d.kind='request' AND d.host_id=?1 AND d.host_trust_gen=?2 AND d.created_ms>=?3
-        ORDER BY d.created_ms",
+        "SELECT task_id, kind, object_id FROM remote_deliveries
+        WHERE host_id=?1 AND host_trust_gen=?2 AND created_ms>=?3 ORDER BY kind DESC, created_ms",
     )?;
-    let rows: Vec<(String, String, u64)> = q
-        .query_map(
-            params![sender.host_id, sender.host_trust_gen, since_ms],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?
-        .collect::<rusqlite::Result<_>>()?;
-    // What the rows expect, read once for the host (review L7): the
-    // recorded resolutions' entries and the cancel envelopes, by message.
-    let by_message = |sql: &str| -> Result<HashMap<String, Vec<String>>> {
-        let mut q = db.prepare(sql)?;
-        let mut found: HashMap<String, Vec<String>> = HashMap::new();
-        for row in q.query_map([&sender.host_id], |r| Ok((r.get(0)?, r.get(1)?)))? {
-            let (message, id): (String, String) = row?;
-            found.entry(message).or_default().push(id);
+    let rows = q.query_map(
+        params![sender.host_id, sender.host_trust_gen, since_ms],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let mut found: Vec<ExpectedResult> = Vec::new();
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let (item_id, kind, object_id): (String, String, String) = row?;
+        // The requests come first.
+        if kind == "request" {
+            at.insert(item_id.clone(), found.len());
+            found.push(ExpectedResult {
+                recipient: sender.clone(),
+                item_id,
+                cancel_ids: Vec::new(),
+            });
+        } else if let Some(i) = at.get(&item_id) {
+            found[*i].cancel_ids.push(object_id);
         }
-        Ok(found)
-    };
-    let mut recorded = by_message(RECORDED_OF_HOST)?;
-    let mut stops = by_message(
-        "SELECT message_id, object_id FROM remote_deliveries WHERE host_id=?1
-        AND kind='cancel'",
-    )?;
-    Ok(rows
-        .into_iter()
-        .map(|(message_id, recipient_id, expires_at)| {
-            let recorded = recorded.remove(&message_id).unwrap_or_default();
-            Candidate {
-                expected: ExpectedResult {
-                    recipient: sender.clone(),
-                    message_id: message_id.clone(),
-                    cancel_complete_ids: stops.remove(&message_id).unwrap_or_default(),
-                    task_ids: recorded.iter().filter(|t| !t.is_empty()).cloned().collect(),
-                },
-                resolved: !recorded.is_empty(),
-                message_id,
-                host_id: sender.host_id.clone(),
-                recipient_id,
-                expires_at,
-            }
-        })
-        .collect())
+    }
+    Ok(found)
 }
 
-/// Whether host `?1`'s task `?2` is recorded for another message than `?3`.
-pub const RECORDED_ELSEWHERE: &str = "SELECT EXISTS(SELECT 1 FROM remote_tasks
-    WHERE host_id=?1 AND task_id=?2 AND message_id!=?3)";
-/// Host `?1`'s recorded resolutions' entries: (message id, task id).
-pub const RECORDED_OF_HOST: &str = "SELECT message_id, task_id FROM remote_tasks WHERE host_id=?1";
-
-/// How far back a result's row may have been made: a message lives at
+/// How far back a result's row may have been made: an item lives at
 /// most 24 h, and a result made at its end 24 h more.
 pub const CANDIDATES_SINCE_MS: u64 = 2 * MAX_LIFETIME_MS;
 
@@ -200,39 +152,6 @@ pub fn kept(db: &Connection, limit: usize) -> Result<Vec<(String, Vec<u8>)>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// Whether `object`, a result from a host of this host's sends kept now,
-/// would wait for its status (ruling R49): it verifies and opens, names a
-/// task no recorded resolution holds, and one of this host's rows to its
-/// sender has no status yet.
-pub fn would_wait(
-    db: &Connection,
-    list: &Membership,
-    me: &Recipient,
-    provider: &dyn KeyProvider,
-    object: &SignedObject,
-    now_ms: u64,
-) -> Result<bool> {
-    let (_, body) = MailBody::from_object(object)?;
-    let since = now_ms.saturating_sub(CANDIDATES_SINCE_MS);
-    let candidates = candidates(db, &body.sender, since)?;
-    if candidates.iter().all(|c| c.resolved) {
-        return Ok(false);
-    }
-    let rows: Vec<_> = candidates.iter().map(|c| c.expected.clone()).collect();
-    let judged = accept_result_among(object, list, me, &rows, provider, now_ms);
-    Ok(judged.unanswered_task.is_some())
-}
-
-/// The kept result `object_hash` waits for its status: counted toward the
-/// waiting bound ([`would_wait`]).
-pub fn mark_waiting(tx: &Transaction, object_hash: &str) -> Result<()> {
-    tx.execute(
-        "UPDATE mailbox_results SET waiting=1 WHERE object_hash=?1",
-        [object_hash],
-    )?;
-    Ok(())
-}
-
 /// The kept result `object_hash` judged: gone, in the transaction that
 /// applied it.
 pub fn judged(tx: &Transaction, object_hash: &str) -> Result<()> {
@@ -243,203 +162,49 @@ pub fn judged(tx: &Transaction, object_hash: &str) -> Result<()> {
     Ok(())
 }
 
-fn state_name(state: WorkState) -> String {
-    serde_json::to_value(state)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_default()
-}
-
-/// A status of `c`'s host, made at `at`, naming `recipients`: applied when
-/// made after the one recorded for the message and host (statuses arrive
-/// in any order). The first records the resolution of `c`'s recipient
-/// (each task, or its `no_match`, `stored` or `refused` with no task) and
-/// moves the row: `refused` with the code for a refused recipient, else
-/// `accepted`. A later one updates the recorded tasks only: a resolution
-/// never changes. Whether it applied.
+/// The status of the item `expected` names, made at `at`: applied when made
+/// after the one recorded (statuses arrive in any order). Its row moves:
+/// `refused` with the code for a refused item, else `accepted`, its task's
+/// state recorded.
 pub fn apply_status(
     tx: &Transaction,
-    c: &Candidate,
-    recipients: &[RecipientReceipt],
-    at: u64,
-) -> Result<bool> {
-    let recorded: Option<u64> = tx.query_row(
-        "SELECT max(at_ms) FROM remote_tasks WHERE message_id=?1 AND host_id=?2",
-        [&c.message_id, &c.host_id],
-        |r| r.get(0),
-    )?;
-    if recorded.is_some_and(|recorded| at <= recorded) {
-        return Ok(false);
-    }
-    let Some(receipt) = recipients.iter().find(|r| r.recipient_id == c.recipient_id) else {
-        return Ok(false);
-    };
-    let tasks: Vec<&WorkProgress> = match &receipt.delivery {
-        Delivery::Work { work } => vec![work],
-        Delivery::Resolved { tasks } => tasks.iter().collect(),
-        _ => vec![],
-    };
-    let first = recorded.is_none();
-    if first {
-        let (state, detail) = match &receipt.delivery {
-            Delivery::Stored {} => ("stored", String::new()),
-            Delivery::NoMatch {} => ("no_match", String::new()),
-            Delivery::Refused { code } => ("refused", code.clone()),
-            _ => ("", String::new()),
-        };
-        if !state.is_empty() {
-            insert(tx, c, "", "", state, &detail, None, at)?;
-        }
-        for task in &tasks {
-            // A task id is its host's for one message (a selector task id
-            // derives from the message): one another message of this host
-            // already names isn't taken, and the recipient says why
-            // (review L3), so a result for it answers that message only.
-            let elsewhere: bool = tx.query_row(
-                RECORDED_ELSEWHERE,
-                params![c.host_id, task.task_id, c.message_id],
-                |r| r.get(0),
-            )?;
-            if elsewhere {
-                let why = format!("task id {} is another message's", task.task_id);
-                insert(tx, c, "", "", "refused", &why, None, at)?;
-                continue;
-            }
-            insert(
-                tx,
-                c,
-                &task.task_id,
-                &task.receipt_id,
-                &state_name(task.state),
-                &task.detail,
-                task.result.as_ref(),
-                at,
-            )?;
-        }
-        match &receipt.delivery {
-            Delivery::Refused { code } => {
-                remote_send::refused_by_receiver(tx, &c.message_id, &c.host_id, code)?
-            }
-            _ => remote_send::accepted(tx, &c.message_id, &c.host_id)?,
-        };
-    } else {
-        for task in &tasks {
-            tx.execute(
-                "UPDATE remote_tasks SET state=?4, detail=?5, result=?6
-                WHERE message_id=?1 AND host_id=?2 AND task_id=?3 AND task_id!=''",
-                params![
-                    c.message_id,
-                    c.host_id,
-                    task.task_id,
-                    state_name(task.state),
-                    task.detail,
-                    task.result
-                        .as_ref()
-                        .map(serde_json::to_string)
-                        .transpose()?
-                ],
-            )?;
-        }
-    }
-    // A cancel of a task whose effect this status shows is done (design
-    // II.4.4: put until a status shows it).
-    for task in &tasks {
-        remote_send::status_shown(
-            tx,
-            &c.message_id,
-            &c.host_id,
-            &task.task_id,
-            &state_name(task.state),
-        )?;
-    }
-    tx.execute(
-        "UPDATE remote_tasks SET at_ms=?3 WHERE message_id=?1 AND host_id=?2",
-        params![c.message_id, c.host_id, at],
-    )?;
-    Ok(true)
-}
-
-/// A task on another host this host's message reached, as its newest
-/// status has it: what `atem message cancel` of it needs.
-#[derive(Debug, Clone)]
-pub struct RemoteTask {
-    pub message_id: String,
-    pub host_id: String,
-    /// The generation its message's envelope went to.
-    pub host_trust_gen: u64,
-    pub recipient_id: String,
-    pub task_id: String,
-    pub state: String,
-    /// The message's expiry.
-    pub expires_at: u64,
-}
-
-/// The tasks on other hosts named `task_id` (a status recorded them): one,
-/// unless two hosts named a task alike.
-pub fn remote_task(db: &Connection, task_id: &str) -> Result<Vec<RemoteTask>> {
-    if task_id.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut q = db.prepare(
-        "SELECT t.message_id, t.host_id, d.host_trust_gen, t.recipient_id, t.task_id, t.state,
-            t.expires_at
-        FROM remote_tasks t JOIN remote_deliveries d
-            ON d.object_id=t.message_id AND d.host_id=t.host_id AND d.kind='request'
-        WHERE t.task_id=?1",
-    )?;
-    let rows = q.query_map([task_id], |r| {
-        Ok(RemoteTask {
-            message_id: r.get(0)?,
-            host_id: r.get(1)?,
-            host_trust_gen: r.get(2)?,
-            recipient_id: r.get(3)?,
-            task_id: r.get(4)?,
-            state: r.get(5)?,
-            expires_at: r.get(6)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn insert(
-    tx: &Transaction,
-    c: &Candidate,
-    task_id: &str,
-    receipt_id: &str,
-    state: &str,
-    detail: &str,
-    result: Option<&atem_client::session::messages::ContextReference>,
+    expected: &ExpectedResult,
+    receipt: &RecipientReceipt,
     at: u64,
 ) -> Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO remote_tasks(message_id, host_id, recipient_id, task_id,
-            receipt_id, state, detail, result, at_ms, expires_at)
-        VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        params![
-            c.message_id,
-            c.host_id,
-            c.recipient_id,
-            task_id,
-            receipt_id,
-            state,
-            detail,
-            result.map(serde_json::to_string).transpose()?,
-            at,
-            c.expires_at
-        ],
+    let (id, host) = (&expected.item_id, &expected.recipient.host_id);
+    let (state, detail) = match &receipt.delivery {
+        Delivery::Work { work } => (state_name(work.state), work.detail.as_str()),
+        Delivery::Refused { .. } => (String::new(), ""),
+    };
+    let newer = tx.execute(
+        "UPDATE remote_tasks SET state=?3, detail=?4, at_ms=?5
+        WHERE task_id=?1 AND host_id=?2 AND at_ms<?5",
+        params![id, host, state, detail, at],
     )?;
-    Ok(())
+    if newer == 0 {
+        return Ok(());
+    }
+    match &receipt.delivery {
+        Delivery::Refused { code } => remote_send::refused_by_receiver(tx, id, host, code)?,
+        Delivery::Work { .. } => remote_send::accepted(tx, id, host)?,
+    };
+    // A cancel whose effect this status shows is done: put until a status
+    // shows it.
+    remote_send::status_shown(tx, host, id, &state)
 }
 
-/// The object-level refusal of `object_id` by `c`'s host (the request, or
-/// one of its cancel envelopes): that row `refused` with the code.
-pub fn apply_refusal(tx: &Transaction, c: &Candidate, object_id: &str, code: &str) -> Result<()> {
-    remote_send::refused_by_receiver(tx, object_id, &c.host_id, code)?;
-    Ok(())
+/// The state of the task `task_id` on its host, as the newest status has it;
+/// `""` while none came.
+pub fn remote_state(db: &Connection, task_id: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT state FROM remote_tasks WHERE task_id=?1",
+        [task_id],
+        |r| r.get(0),
+    )?)
 }
 
-/// The reply to `c`'s task `task_id`, recorded once (another copy, or
+/// The reply to the item `expected` names, recorded once (another copy, or
 /// another reply, changes nothing): `due` for delivery, or with `kept`
 /// never delivered, with why. `sender`: the `add_host` generation and the
 /// membership epoch its sender held when it was accepted (review M1: it is
@@ -447,21 +212,19 @@ pub fn apply_refusal(tx: &Transaction, c: &Candidate, object_id: &str, code: &st
 /// recorded now.
 pub fn record_reply(
     tx: &Transaction,
-    c: &Candidate,
-    task_id: &str,
+    expected: &ExpectedResult,
     reply: &ResultReply,
     kept: Option<&str>,
     at: u64,
     sender: (u64, u64),
 ) -> Result<bool> {
     Ok(tx.execute(
-        "UPDATE remote_tasks SET reply=?4, reply_at=?5, delivery=?6, delivery_detail=?7,
-            sender_gen=?8, sender_epoch=?9
-        WHERE message_id=?1 AND host_id=?2 AND task_id=?3 AND reply IS NULL",
+        "UPDATE remote_tasks SET reply=?3, reply_at=?4, delivery=?5, delivery_detail=?6,
+            sender_gen=?7, sender_epoch=?8
+        WHERE task_id=?1 AND host_id=?2 AND reply IS NULL",
         params![
-            c.message_id,
-            c.host_id,
-            task_id,
+            expected.item_id,
+            expected.recipient.host_id,
             serde_json::to_string(reply)?,
             at,
             if kept.is_some() { "kept" } else { "due" },
@@ -473,13 +236,11 @@ pub fn record_reply(
 }
 
 /// A remote task's reply waiting for its delivery, or delivered: its key,
-/// the state B last said, the reply, the message's workflow and expiry.
+/// the state its host last said, the reply, the item's workflow and expiry.
 #[derive(Debug, Clone)]
 pub struct Delivering {
-    pub message_id: String,
-    pub host_id: String,
-    pub recipient_id: String,
     pub task_id: String,
+    pub host_id: String,
     pub state: String,
     /// Always read (a row whose reply doesn't read is never listed).
     pub reply: Option<ResultReply>,
@@ -495,34 +256,32 @@ pub struct Delivering {
     pub work: Option<(String, String)>,
 }
 
-const DELIVERING: &str = "SELECT t.message_id, t.host_id, t.recipient_id, t.task_id, t.state,
-    t.reply, coalesce(json_extract(o.envelope, '$.workflow_id'), ''), t.expires_at, t.work_id,
+const DELIVERING: &str = "SELECT t.task_id, t.host_id, t.state, t.reply,
+    coalesce(json_extract(o.record, '$.workflow_id'), ''), t.expires_at, t.work_id,
     coalesce(t.sender_gen, 0), coalesce(t.sender_epoch, 0), w.state,
     CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.status.detail') END
-    FROM remote_tasks t LEFT JOIN outbox o ON o.message_id=t.message_id
+    FROM remote_tasks t LEFT JOIN outbox o ON o.id=t.task_id
     LEFT JOIN work w ON w.id=t.work_id";
 
 fn delivering(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Delivering, String)> {
-    let reply = r.get(5)?;
+    let reply = r.get(3)?;
     Ok((
         Delivering {
-            message_id: r.get(0)?,
+            task_id: r.get(0)?,
             host_id: r.get(1)?,
-            recipient_id: r.get(2)?,
-            task_id: r.get(3)?,
-            state: r.get(4)?,
+            state: r.get(2)?,
             reply: None,
-            workflow_id: r.get(6)?,
-            expires_at: r.get(7)?,
-            work_id: r.get(8)?,
-            sender_gen: r.get(9)?,
-            sender_epoch: r.get(10)?,
+            workflow_id: r.get(4)?,
+            expires_at: r.get(5)?,
+            work_id: r.get(6)?,
+            sender_gen: r.get(7)?,
+            sender_epoch: r.get(8)?,
             work: r
-                .get::<_, Option<String>>(11)?
+                .get::<_, Option<String>>(9)?
                 .map(|state| {
                     Ok::<_, rusqlite::Error>((
                         state,
-                        r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                        r.get::<_, Option<String>>(10)?.unwrap_or_default(),
                     ))
                 })
                 .transpose()?,
@@ -621,17 +380,9 @@ pub fn settle(
     detail: Option<&str>,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE remote_tasks SET delivery=?5, delivery_detail=?6
-        WHERE message_id=?1 AND host_id=?2 AND recipient_id=?3 AND task_id=?4
-            AND delivery='queued'",
-        params![
-            d.message_id,
-            d.host_id,
-            d.recipient_id,
-            d.task_id,
-            delivery,
-            detail
-        ],
+        "UPDATE remote_tasks SET delivery=?2, delivery_detail=?3
+        WHERE task_id=?1 AND delivery='queued'",
+        params![d.task_id, delivery, detail],
     )?;
     Ok(())
 }
@@ -639,9 +390,9 @@ pub fn settle(
 /// `d`'s reply queued for delivery as the task `work_id`, in `tx`.
 pub fn delivered(tx: &Transaction, d: &Delivering, work_id: &str) -> Result<()> {
     tx.execute(
-        "UPDATE remote_tasks SET delivery='queued', delivery_detail=NULL, work_id=?5
-        WHERE message_id=?1 AND host_id=?2 AND recipient_id=?3 AND task_id=?4",
-        params![d.message_id, d.host_id, d.recipient_id, d.task_id, work_id],
+        "UPDATE remote_tasks SET delivery='queued', delivery_detail=NULL, work_id=?2
+        WHERE task_id=?1",
+        params![d.task_id, work_id],
     )?;
     Ok(())
 }
@@ -649,15 +400,14 @@ pub fn delivered(tx: &Transaction, d: &Delivering, work_id: &str) -> Result<()> 
 /// `d`'s reply kept as data, never delivered, with why, in `tx`.
 pub fn keep(tx: &Transaction, d: &Delivering, why: &str) -> Result<()> {
     tx.execute(
-        "UPDATE remote_tasks SET delivery='kept', delivery_detail=?5
-        WHERE message_id=?1 AND host_id=?2 AND recipient_id=?3 AND task_id=?4",
-        params![d.message_id, d.host_id, d.recipient_id, d.task_id, why],
+        "UPDATE remote_tasks SET delivery='kept', delivery_detail=?2 WHERE task_id=?1",
+        params![d.task_id, why],
     )?;
     Ok(())
 }
 
 /// The remote reply the local task `work_id` delivers, if it delivers one:
-/// its task's id at the host, the host, and the reply.
+/// its item's id, the host, and the reply.
 pub fn delivery_of(
     db: &Connection,
     work_id: &str,
@@ -692,11 +442,11 @@ pub fn snapshot(task_id: &str, host_id: &str, reply: &ResultReply) -> ContextSna
     }
 }
 
-/// How long past its message's expiry another host's reply keeps its text
+/// How long past its item's expiry another host's reply keeps its text
 /// and context here (as a settled task's payload, a day).
 const KEEP_REPLY_MS: u64 = 24 * 60 * 60 * 1000;
 
-/// Replies whose message expired [`KEEP_REPLY_MS`] or more before `now_ms`
+/// Replies whose item expired [`KEEP_REPLY_MS`] or more before `now_ms`
 /// (the delegated clock's `D`) dropped to their ids and digest (the
 /// mailbox's minute prune, never under a clock anchor); their rows stay.
 pub fn prune_replies(db: &Connection, now_ms: u64) -> Result<usize> {
@@ -714,117 +464,66 @@ pub fn prune_replies(db: &Connection, now_ms: u64) -> Result<usize> {
 /// 1).
 pub const WAITING_FOR_MAILBOX: &str = "waiting for the Station to announce this host's mailbox";
 
-/// The delivery rows of `message_id` to other hosts and what came back
-/// (`atem message status`).
-/// `announced`: puts may go now (else a `ready` row waits for the
-/// Station's announcement).
-pub fn views(db: &Connection, message_id: &str, announced: bool) -> Result<Vec<RemoteView>> {
-    let mut tasks = db.prepare(
-        "SELECT t.recipient_id, t.task_id, t.state, t.detail, t.reply, t.delivery,
-            t.delivery_detail, w.state,
-            CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.status.detail') END
-        FROM remote_tasks t LEFT JOIN work w ON w.id=t.work_id
-        WHERE t.message_id=?1 AND t.host_id=?2 ORDER BY t.rowid",
-    )?;
-    let rows = remote_send::rows(db, message_id)?;
-    // Each task's cancels, in the order they were made.
-    let stops_of = |host: &str, task: &str| -> Vec<RemoteStopView> {
-        rows.iter()
-            .filter(|s| s.kind != "request" && s.host_id == host)
-            .filter(|s| s.task_id.as_deref() == Some(task))
-            .map(|s| RemoteStopView {
-                kind: s.kind.clone(),
-                state: s.state.clone(),
-                code: s.code.clone(),
-                detail: if s.state == "ready" && !announced {
-                    WAITING_FOR_MAILBOX.into()
-                } else {
-                    s.detail.clone()
-                },
-            })
-            .collect()
+/// `item`, sent to another host and accepted here, as what came back shows
+/// it: its task's state once a status came, else its delivery row's, its
+/// reply and its cancels. `announced`: puts may go now (else a `ready` row
+/// waits for the Station's announcement).
+pub fn view(db: &Connection, item: ItemView, announced: bool) -> Result<ItemView> {
+    let says = |row: &remote_send::Row| {
+        if row.state == "ready" && !announced {
+            WAITING_FOR_MAILBOX.into()
+        } else {
+            row.detail.clone()
+        }
     };
-    rows.iter()
-        .filter(|row| row.kind == "request")
-        .cloned()
-        .map(|row| {
-            let mut tasks = tasks
-                .query_map([message_id, &row.host_id], task_view)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for task in &mut tasks {
-                task.stops = stops_of(&row.host_id, &task.task_id);
-            }
-            Ok(RemoteView {
-                status_pending: tasks.is_empty()
-                    && !matches!(row.state.as_str(), "skipped" | "refused" | "expired"),
-                detail: if row.state == "ready" && !announced {
-                    WAITING_FOR_MAILBOX.into()
-                } else {
-                    row.detail
-                },
-                host_id: row.host_id,
-                state: row.state,
-                code: row.code,
-                tasks,
+    let rows = remote_send::rows(db, &item.task_id)?;
+    let mut item = ItemView {
+        cancels: rows
+            .iter()
+            .filter(|row| row.kind == "cancel")
+            .map(|row| CancelView {
+                state: row.state.clone(),
+                detail: says(row),
             })
-        })
-        .collect()
-}
-
-/// One row of `remote_tasks` as `atem message status` shows it: a reply
-/// that doesn't read shows as none.
-fn task_view(r: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteTaskView> {
-    let reply: Option<ResultReply> = r
-        .get::<_, Option<String>>(4)?
-        .and_then(|text| serde_json::from_str(&text).ok());
-    let delivery: Option<String> = r.get(5)?;
-    let why: Option<String> = r.get(6)?;
-    let work: Option<(String, String)> = r
-        .get::<_, Option<String>>(7)?
-        .map(|state| {
-            Ok::<_, rusqlite::Error>((state, r.get::<_, Option<String>>(8)?.unwrap_or_default()))
-        })
-        .transpose()?;
-    let (delivered, says, _) = delivery_says(
-        delivery.as_deref(),
-        why.as_deref(),
-        work.as_ref().map(|(s, d)| (s.as_str(), d.as_str())),
-    );
-    Ok(RemoteTaskView {
-        stops: Vec::new(),
-        recipient_id: r.get(0)?,
-        task_id: r.get(1)?,
-        state: r.get(2)?,
-        detail: r.get(3)?,
-        reply: reply.map(|reply| RemoteReplyView {
+            .collect(),
+        ..item
+    };
+    if let Some(row) = rows.iter().find(|row| row.kind == "request") {
+        (item.state, item.detail) = (row.state.clone(), says(row));
+    }
+    let came = db
+        .query_row(
+            "SELECT t.state, t.detail, t.reply, t.delivery, t.delivery_detail, w.state,
+                CASE WHEN json_valid(w.record) THEN json_extract(w.record, '$.status.detail') END
+            FROM remote_tasks t LEFT JOIN work w ON w.id=t.work_id WHERE t.task_id=?1",
+            [&item.task_id],
+            |r| {
+                let text = |i| r.get::<_, Option<String>>(i);
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    [text(2)?, text(3)?, text(4)?, text(5)?, text(6)?],
+                ))
+            },
+        )
+        .optional()?;
+    let Some((state, detail, [reply, delivery, why, work, work_detail])) = came else {
+        return Ok(item);
+    };
+    if !state.is_empty() {
+        (item.state, item.detail) = (state, detail);
+    }
+    let work = work.as_deref().zip(work_detail.as_deref());
+    // A reply that doesn't read shows as none.
+    item.reply = reply
+        .and_then(|text| serde_json::from_str::<ResultReply>(&text).ok())
+        .map(|reply| ReplyView {
+            detail: delivery_says(delivery.as_deref(), why.as_deref(), work).1,
+            context: references(&reply.context),
             result_id: reply.result_id,
+            state: ReplyState::Submitted,
             text: reply.text,
             dropped: reply.dropped,
-            context: reply
-                .context
-                .iter()
-                .map(|c| ContextReference {
-                    kind: c.kind,
-                    id: c.id.clone(),
-                    version: c.version,
-                    digest: c.digest.clone(),
-                })
-                .collect(),
-            delivered,
-            delivery: says,
-        }),
-    })
-}
-
-/// The id of the local task delivering `host_id`'s reply to its task
-/// `task_id` of message `message_id`: one per (message, host, task), so a
-/// task id a host reuses across messages never shares a delivery (review
-/// L3). UUIDv5 of `delivery:` and the JSON array of the three.
-pub fn delivery_id(message_id: &str, host_id: &str, task_id: &str) -> String {
-    let name = serde_json::to_string(&[message_id, host_id, task_id]).expect("three strings");
-    uuid::Uuid::new_v5(
-        &uuid::Uuid::NAMESPACE_OID,
-        format!("delivery:{name}").as_bytes(),
-    )
-    .to_string()
+        });
+    Ok(item)
 }

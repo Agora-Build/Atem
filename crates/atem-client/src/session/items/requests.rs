@@ -12,16 +12,19 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{Item, Kind, Reason, Status, built, check_state, number, object, read_state, text};
+use super::{
+    Item, Kind, MAX_AGENTS, Reason, Status, built, check_state, number, object, read_state, text,
+};
 use crate::canonical::MAX_SAFE_INTEGER;
 use crate::identity::atem_id_ok;
 use crate::membership::entry::id_ok;
 use crate::session::host_work::{
     HostTarget, INTERRUPT_ROLLBACK_FEATURE, MAX_REQUEST_BYTES, Rollback, WORK_FEATURE,
 };
-use crate::session::messages::{FEATURE as MESSAGES_FEATURE, MAX_RECIPIENTS};
 use crate::session::wire::{is_session_id, is_uuid_v4};
 
+/// `message_publish` and `message_query`. No host lists it yet.
+pub const MESSAGES_FEATURE: &str = "host.messages";
 /// `activity_list` and `activity_changed`.
 pub const ACTIVITY_FEATURE: &str = "host.activity";
 /// An activity page holds at most this many entries.
@@ -477,7 +480,7 @@ impl Entry {
             EntryTo::Astation => self.kind == Kind::Message,
             EntryTo::Host { host_id, sessions } => {
                 let most = match self.kind {
-                    Kind::Message => MAX_RECIPIENTS,
+                    Kind::Message => MAX_AGENTS,
                     Kind::Task => 1,
                 };
                 id_ok(host_id)
@@ -620,7 +623,7 @@ impl Entry {
                 None => Vec::new(),
                 Some(list) => list
                     .as_array()
-                    .filter(|list| (1..=MAX_RECIPIENTS).contains(&list.len()))
+                    .filter(|list| (1..=MAX_AGENTS).contains(&list.len()))
                     .and_then(|list| {
                         list.iter()
                             .map(|s| s.as_str().map(str::to_owned))

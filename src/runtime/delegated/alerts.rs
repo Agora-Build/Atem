@@ -91,7 +91,7 @@ impl Store {
             alert_id: uuid::Uuid::new_v4().to_string(),
             seq,
             kind: AlertKind::OutcomeUnknown,
-            session_id: task.task.target.session_id.clone(),
+            session_id: task.session_id().to_owned(),
             task_id: task.task.task_id.clone(),
             sender: wire_sender(&task.principal, &host_id),
             host_id,
@@ -248,67 +248,26 @@ pub fn reason_with_note(reason: &str, unresolved: u32) -> String {
 mod tests {
     use super::*;
     use crate::runtime::delegated::{Admission, DelegatedSender};
-    use atem_client::session::host_work::{WorkStatus, WorkTask, digest};
-    use atem_client::session::wire::Target;
     use serde_json::json;
 
     /// A task of `sender` (a native member's, but for `local`), queued.
     fn record(sender: &str) -> WorkRecord {
-        let task_id = uuid::Uuid::new_v4().to_string();
         let kind = match sender.split_once(':') {
             Some((_, id)) => DelegatedSender::Native {
                 device_id: id.into(),
             },
             None => DelegatedSender::Local,
         };
-        WorkRecord {
+        WorkRecord::for_test(Admission {
             principal: sender.into(),
-            attachment_owner: String::new(),
-            route: None,
-            project: "local:project".into(),
-            named: None,
-            digest: digest(b"task"),
-            task: WorkTask {
-                attachments: vec![],
-                task_id: task_id.clone(),
-                workflow_id: uuid::Uuid::new_v4().to_string(),
-                target: Target {
-                    account_id: "acct".into(),
-                    atem_device_id: "host".into(),
-                    host_trust_gen: 1,
-                    session_id: "ses-aaaaaaaaaaaa".into(),
-                    process_gen: uuid::Uuid::new_v4().to_string(),
-                },
-                expires_at: u64::MAX >> 12,
-                prompt: "build it".into(),
-                context: vec![],
-            },
-            status: WorkStatus {
-                task_id,
-                receipt_id: uuid::Uuid::new_v4().to_string(),
-                state: WorkState::Queued,
-                detail: String::new(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
-            message: None,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            delegated: Admission {
-                principal: sender.into(),
-                principal_key: "ab".repeat(32),
-                sender: kind,
-                ops_at_admission: vec!["notify".into(), "prompt".into()],
-                scope_at_admission: serde_json::Value::Null,
-                grant_expires_at: None,
-                device_list_seq: 3,
-                mailbox: None,
-            },
-        }
+            principal_key: "ab".repeat(32),
+            sender: kind,
+            ops_at_admission: vec!["notify".into(), "prompt".into()],
+            scope_at_admission: serde_json::Value::Null,
+            grant_expires_at: None,
+            device_list_seq: 3,
+            mailbox: None,
+        })
     }
 
     /// `sender`'s task, enqueued and then written `outcome_unknown` with

@@ -422,6 +422,12 @@ impl Lookups {
         }
     }
 
+    /// Whether the command is in a session, or that isn't known: no read was
+    /// made yet.
+    pub fn in_session(&self) -> bool {
+        self.caller.get().is_none_or(|c| c.place.is_some())
+    }
+
     /// The caller, from `ask` until it could tell: one whose repo or project
     /// isn't known yet is asked for again at the next read.
     pub(super) async fn caller(

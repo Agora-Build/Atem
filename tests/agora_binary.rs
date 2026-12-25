@@ -574,10 +574,16 @@ fn start_agent(host: &Host, config: &str) -> Ran {
     let background = ["serv", "convo", "--background", "--config", config];
     let started = ran(host.command(&background, &host.checkout()));
     assert_eq!(started.code, 0, "{started:?}");
-    within("the agent to start", || {
-        log_text(host).contains("Agent running")
-    });
-    started
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let log = log_text(host);
+        if log.contains("Agent running") {
+            return started;
+        }
+        let waiting = std::time::Instant::now() < deadline;
+        assert!(waiting, "the agent didn't start; its log:\n{log}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// `serv kill` says when the voice agent couldn't be told to leave.

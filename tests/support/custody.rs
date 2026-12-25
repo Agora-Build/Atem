@@ -19,7 +19,7 @@ use super::astation::{
 use super::delegated::{WAIT, hosting_toml, private, replace};
 use super::host_clock::HostClock;
 use super::r9::write_pin;
-use super::r9log::{MAC, TestLog, secret};
+use super::r9log::{TestLog, secret};
 use super::station::FakeStation;
 use atem_client::custody::CustodyObject;
 use base64::Engine;
@@ -76,7 +76,7 @@ pub struct Setup {
     pub via: Via,
     /// The list is pinned at the start (else the test pins it).
     pub pinned: bool,
-    /// A `runtime.toml` with a profile and a route for the Mac (the fake
+    /// A `runtime.toml` with a profile (the fake
     /// Claude).
     pub hosting: bool,
     /// The cred agent started and unlocked.
@@ -185,7 +185,7 @@ impl Rig {
             );
             private(
                 &sandbox.config().join("runtime.toml"),
-                &hosting_toml(&sandbox.home, &env_file, &[format!("member:{MAC}")]),
+                &hosting_toml(&sandbox.home, &env_file),
             );
         }
         let head = log.log.head();
@@ -627,9 +627,7 @@ impl Rig {
 
     /// The host-work store, if it exists.
     pub fn db(&self) -> Option<rusqlite::Connection> {
-        let path = self.sandbox.config().join("runtime/host-work.sqlite");
-        path.exists()
-            .then(|| rusqlite::Connection::open(path).unwrap())
+        super::open_store(&self.sandbox.config().join("runtime/host-work.sqlite"))
     }
 
     // ------------------------------------------------- the cred agent

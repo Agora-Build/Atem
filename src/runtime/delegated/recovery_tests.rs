@@ -82,7 +82,6 @@ fn kinds(steps: &[RecoveryStep]) -> Vec<&'static str> {
             RecoveryStep::SessionJournal { .. } => "session journal",
             RecoveryStep::PendingIntents(_) => "pending intents",
             RecoveryStep::Reconcile(_) => "reconcile",
-            RecoveryStep::Routes(_) => "routes",
             RecoveryStep::Deadlines(_) => "deadlines",
             RecoveryStep::GatesClosed => "gates closed",
         })
@@ -98,17 +97,6 @@ fn reconciled(steps: &[RecoveryStep], task: &str) -> Option<(WorkState, String)>
             .map(|t: &Recovered| (t.state, t.detail.clone())),
         _ => None,
     })
-}
-
-/// The tasks the routes step failed.
-fn routed_out(steps: &[RecoveryStep]) -> Vec<String> {
-    steps
-        .iter()
-        .find_map(|s| match s {
-            RecoveryStep::Routes(tasks) => Some(tasks.clone()),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// The tasks the deadlines step expired.
@@ -151,7 +139,7 @@ fn submitted_attempt(rig: &mut LocalRig, task: &str, prompt: &str) -> String {
     let (mut binding, _) = rig
         .bridge
         .host
-        .binding_for_work(&att, &record.task.target)
+        .binding_for_work(&att, &record.attempted_at().unwrap())
         .unwrap();
     binding.lease_epoch = None;
     let data = json!({"v": 1, "op": "submit", "id": uuid::Uuid::new_v4().to_string(),
@@ -197,12 +185,10 @@ fn hold_host_work(rig: &mut LocalRig) {
 }
 
 /// Design I.6.2: before anything is dispatched, the recovery runs its
-/// seven steps in order (identity, the session journal, the pending
-/// interrupt intents, the reconciliation, the routes, the deadlines, the
-/// gates), each settling what is its own: an attempt waiting `accepted` at
-/// the crash is reconciled (withdrawn at recovery, so `queued`), a message's
-/// task of a route changed while the runtime was down fails `route changed`, one
-/// whose deadline passed on the delegated clock (its boot-time counter on,
+/// six steps in order (identity, the session journal, the pending interrupt
+/// intents, the reconciliation, the deadlines, the gates), each settling
+/// what is its own: an attempt waiting `accepted` at the crash is reconciled
+/// (withdrawn at recovery, so `queued`), a task whose deadline passed on the delegated clock (its boot-time counter on,
 /// the wall clock set an hour back) expires; every gate is closed after,
 /// so the withdrawn task waits for its gate and no new attempt was made.
 #[test]
@@ -212,24 +198,11 @@ fn recovery_runs_in_the_designs_order() {
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
-        let mut rm2 = rig
-            .bridge
-            .work
-            .config
-            .routes
-            .iter()
-            .find(|r| r.id == "rm")
-            .unwrap()
-            .clone();
-        rm2.id = "rm2".into();
-        rig.bridge.work.config.routes.push(rm2);
         let running = phone_task(&mut rig, &phone, "ORDER_RUNNING", start + 3 * HOUR);
         turn_journaled(&mut rig, &running, "ORDER_RUNNING").await;
         let accepted = phone_task(&mut rig, &phone, "ORDER_ACCEPTED", start + 3 * HOUR);
-        let routed = phone_task(&mut rig, &phone, "ORDER_ROUTED", start + 3 * HOUR);
-        through_route(&rig, &routed, "rm2");
         let late = phone_task(&mut rig, &phone, "ORDER_LATE", start + 10 * MIN);
-        for task in [&accepted, &routed, &late] {
+        for task in [&accepted, &late] {
             blocked(
                 &mut rig,
                 task,
@@ -238,17 +211,8 @@ fn recovery_runs_in_the_designs_order() {
             .await;
         }
         let attempt = attempt_behind_the_turn(&mut rig, &accepted, "ORDER_ACCEPTED");
-        // While the runtime is down: the route `rm2` gets a new revision,
-        // and 20 minutes pass on the boot-time counter while the wall clock
-        // is set an hour back.
-        rig.bridge
-            .work
-            .config
-            .routes
-            .iter_mut()
-            .find(|r| r.id == "rm2")
-            .unwrap()
-            .revision = 2;
+        // While the runtime is down: 20 minutes pass on the boot-time
+        // counter while the wall clock is set an hour back.
         os.pass(20 * MIN);
         os.0.lock().unwrap().wall_ms -= 80 * MIN;
         let steps = restart(&mut rig, root, &os, false, true);
@@ -259,7 +223,6 @@ fn recovery_runs_in_the_designs_order() {
                 "session journal",
                 "pending intents",
                 "reconcile",
-                "routes",
                 "deadlines",
                 "gates closed"
             ],
@@ -280,12 +243,7 @@ fn recovery_runs_in_the_designs_order() {
             reconciled(&steps, &running).map(|(state, _)| state),
             Some(WorkState::Submitted)
         );
-        assert_eq!(routed_out(&steps), std::slice::from_ref(&routed));
         assert_eq!(expired(&steps), std::slice::from_ref(&late));
-        assert_eq!(
-            settled(&rig, &routed),
-            (WorkState::Failed, details::ROUTE_CHANGED.into())
-        );
         assert_eq!(
             settled(&rig, &late),
             (WorkState::Expired, "expired before submission".into())
@@ -312,7 +270,7 @@ fn recovery_runs_in_the_designs_order() {
         passes(&mut rig, 3);
         let text = input(&rig);
         assert_eq!(text.matches("ORDER_ACCEPTED").count(), 1);
-        assert!(!text.contains("ORDER_ROUTED") && !text.contains("ORDER_LATE"));
+        assert!(!text.contains("ORDER_LATE"));
     });
 }
 
@@ -752,9 +710,8 @@ fn a_control_state_that_doesnt_read_starts_no_delegated_task() {
 /// Ruling T32b (Task 32 review I1): a damaged control state never reads as
 /// a service no feed covers. The bot, covered and since revoked by records the
 /// feeds committed, is refused `busy` while a part of the state doesn't
-/// read: its `work_enqueue` and its `message_publish` with an agent
-/// recipient store nothing, and its query, `message_query` and completion
-/// of its own work are refused while the owner still reads; a native's
+/// read: its `work_enqueue` stores nothing, and its queries of its own work
+/// are refused while the owner still reads; a native's
 /// task is still admitted, and waits `revocations not yet checked`. Once
 /// the store is repaired, after a restart, the bot is revoked.
 #[test]
@@ -774,10 +731,6 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
             "BOT_BEFORE_THE_DAMAGE_REPLY",
         )
         .await;
-        // A message of the bot's, its task waiting at the closed gate.
-        rig.bridge.start_view().gates = Gates::default();
-        let (earlier, _) = message_from(&rig, BOT, "rs", "BOT_EARLIER_MESSAGE", None);
-        ask_req(&mut rig, &s.bot, &earlier).unwrap();
         commit_bot_records(
             &rig,
             &s.log,
@@ -820,25 +773,14 @@ fn a_damaged_control_state_never_makes_a_service_v1() {
         let req = phone_enqueue(&rig, "BOT_WHILE_DAMAGED");
         assert_eq!(ask_req(&mut rig, &s.bot, &req), busy());
         assert!(!stored(&rig, &enqueued(&req)));
-        // Its publish with an agent recipient: `busy`, nothing stored.
-        let (publish, recipient) = message_from(&rig, BOT, "rs", "BOT_MESSAGE_WHILE_DAMAGED", None);
-        assert_eq!(ask_req(&mut rig, &s.bot, &publish), busy());
-        assert!(!stored(&rig, &recipient));
-        let hw::Request::Publish { message, .. } = &publish else {
-            unreachable!()
-        };
-        let store = rig.bridge.work.store.as_ref().unwrap();
-        assert!(store.message(&message.message_id).unwrap().is_none());
         // Its own work: `busy`; the owner reads it.
         assert_eq!(ask(&mut rig, &s.bot, Q::Query(&task)), busy());
         assert_eq!(ask(&mut rig, &s.bot, Q::Reply(&task)), busy());
-        assert_eq!(ask(&mut rig, &s.bot, Q::Message(&earlier)), busy());
         assert_eq!(settled(&rig, &task).0, WorkState::AwaitingResult);
         assert_eq!(
             status(ask(&mut rig, &s.mac, Q::Query(&task))).state,
             WorkState::AwaitingResult
         );
-        assert!(ask(&mut rig, &s.mac, Q::Message(&earlier)).is_ok());
         // A native's task is admitted, and waits.
         let phone = phone_task(&mut rig, &s.phone, "PHONE_WHILE_DAMAGED", start + 2 * HOUR);
         rig.bridge.start_view().gates.open_own_station(ORIGIN);

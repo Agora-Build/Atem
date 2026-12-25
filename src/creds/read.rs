@@ -135,6 +135,14 @@ impl Failure {
         Self::new(3, RefusalClass::NoGrant.code(), detail)
     }
 
+    /// The failure of `word`'s lookup, one of several: it names it.
+    pub fn naming(mut self, word: &str) -> Self {
+        if !self.detail.contains(word) {
+            self.detail = format!("{word}: {}", self.detail);
+        }
+        self
+    }
+
     /// The scope the read stopped at, which the reason then starts with.
     pub fn at(mut self, scope: &Scope, words: &Words<'_>) -> Self {
         if self.scope.is_none() {
@@ -189,12 +197,14 @@ pub enum Take {
     Key,
 }
 
-/// A credential found: its reference, the scope and version of its row, and
-/// what was taken of it (a value is wiped when dropped).
+/// A credential found: its reference, the scope and version of its row, the
+/// hash of the row's sealed text (another for each writing of it), and what
+/// was taken of it (a value is wiped when dropped).
 pub struct Found {
     pub reference: Reference,
     pub scope: Scope,
     pub version: u64,
+    pub ct_hash: Hash32,
     pub content: OpenedContent,
 }
 
@@ -1079,6 +1089,7 @@ impl Reader<'_> {
                     reference: reference.clone(),
                     scope: scope.clone(),
                     version: row.version,
+                    ct_hash: row.ct_hash,
                     content,
                 }));
             }

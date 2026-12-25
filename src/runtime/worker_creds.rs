@@ -610,6 +610,20 @@ fn proxied_env(
 ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
     use std::ffi::OsString;
     vars.retain(|(name, _)| !name.to_str().is_some_and(strip));
+    let mut vars = to_loopback(vars);
+    for (name, value) in proxy {
+        vars.push((OsString::from(name), OsString::from(value)));
+    }
+    vars
+}
+
+/// `vars` with `127.0.0.1` and `localhost` in `NO_PROXY` and `no_proxy`
+/// beside what they hold: no HTTP proxy of the host's sits before a key
+/// proxy.
+pub fn to_loopback(
+    mut vars: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    use std::ffi::OsString;
     for name in ["NO_PROXY", "no_proxy"] {
         let existing = vars
             .iter()
@@ -631,45 +645,39 @@ fn proxied_env(
         vars.retain(|(k, _)| k != name);
         vars.push((OsString::from(name), OsString::from(entries.join(","))));
     }
-    for (name, value) in proxy {
-        vars.push((OsString::from(name), OsString::from(value)));
-    }
     vars
 }
 
-/// The key proxy's limits for this worker: the defaults for its agent's
-/// provider's API (`api`), and in debug builds an `http://` loopback
-/// upstream allowed when the first credential names one (only the debug
-/// hook `ATEM_TEST_CRED_UPSTREAM` gives one: a credential's own base URL is
+/// A key proxy's limits: the defaults for `api`, and in debug builds an
+/// `http://` loopback `upstream` allowed (only the debug hook
+/// `ATEM_TEST_CRED_UPSTREAM` gives one: a credential's own base URL is
 /// `https://` by #237's rule).
-pub fn proxy_limits(
-    api: super::key_proxy::Api,
-    first: &WireCredential,
-) -> super::key_proxy::ProxyLimits {
+pub fn proxy_limits(api: super::key_proxy::Api, upstream: &str) -> super::key_proxy::ProxyLimits {
     let limits = super::key_proxy::ProxyLimits::for_api(api);
     #[cfg(any(test, debug_assertions))]
     let limits = super::key_proxy::ProxyLimits {
-        allow_http_loopback: first.upstream.starts_with("http://127.0.0.1:"),
+        allow_http_loopback: upstream.starts_with("http://127.0.0.1:"),
         ..limits
     };
     #[cfg(not(any(test, debug_assertions)))]
-    let _ = first;
+    let _ = upstream;
     limits
 }
 
 /// No core dumps and no ptrace by the same user (Linux): the worker of a
 /// `credentials` session holds the credential, as the cred agent does its
-/// keys. The agent's own process is dumpable again after its `exec`.
-/// Memory is locked only where the key is held ([`lock_key`]), never the
-/// whole process: the worker runs many threads, and `mlockall` with
-/// `MCL_FUTURE` would count every later mapping (thread stacks, malloc
-/// arenas) against a finite `RLIMIT_MEMLOCK` until one failed mid-session
-/// (#295 review). Elsewhere a no-op.
+/// keys and `atem cred run` its command's. The agent's (or command's) own
+/// process is dumpable again after its `exec`. Memory is locked only where
+/// the key is held ([`lock_key`]), never the whole process: the worker runs
+/// many threads, and `mlockall` with `MCL_FUTURE` would count every later
+/// mapping (thread stacks, malloc arenas) against a finite
+/// `RLIMIT_MEMLOCK` until one failed mid-session (#295 review). Elsewhere a
+/// no-op.
 pub fn harden() {
     #[cfg(target_os = "linux")]
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) } != 0 {
         eprintln!(
-            "atem worker: PR_SET_DUMPABLE failed ({})",
+            "atem: PR_SET_DUMPABLE failed ({})",
             std::io::Error::last_os_error()
         );
     }
@@ -693,7 +701,7 @@ pub fn lock_key(key: &UpstreamKey) {
         && !LOGGED.swap(true, Ordering::SeqCst)
     {
         eprintln!(
-            "atem worker: the credential's memory couldn't be locked ({}); it could reach swap",
+            "atem: the credential's memory couldn't be locked ({}); it could reach swap",
             std::io::Error::last_os_error()
         );
     }

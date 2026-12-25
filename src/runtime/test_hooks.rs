@@ -840,9 +840,10 @@ pub fn cred_station() -> Option<std::path::PathBuf> {
     None
 }
 
-/// The upstream a `credentials` session's key proxy forwards to in place
-/// of the credential's own (`ATEM_TEST_CRED_UPSTREAM`, read once by the
-/// runtime: an `http://127.0.0.1:<port>` fake), in debug builds only.
+/// The upstream a key proxy forwards to in place of the credential's own
+/// (`ATEM_TEST_CRED_UPSTREAM`, read once, by the runtime for a
+/// `credentials` session and by `atem cred run`: an
+/// `http://127.0.0.1:<port>` fake), in debug builds only.
 #[cfg_attr(any(test, not(debug_assertions)), allow(dead_code))]
 pub fn cred_upstream() -> Option<String> {
     #[cfg(debug_assertions)]

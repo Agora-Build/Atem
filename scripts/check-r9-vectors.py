@@ -89,8 +89,7 @@ order, a final's `not_before` included, what the Station sends at each
 `expect_report`, and each `expect_start`: a revocation's start from the
 own revoke's `revoked_at_ms` or `issued_at`, lowered by every learned
 date) from the steps; and, from host-work-v1 §4 and §11.2, the
-verdicts of `host-work/requests-v1`'s requests that name a task (the
-owner's ops naming a host sender's selector task among them), of its `work`
+verdicts of `host-work/requests-v1`'s requests that name a task, of its `work`
 results (a completed status whose result names its task's own reply among
 them: designs/task-results.md §1.2) and `reply` results and of its
 `answers` correlation; its `turn_end_details`, the contract texts of a
@@ -3285,13 +3284,10 @@ UUID_V4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 def delegated_task(facts):
     """The task an alert may name (host-work-v1 §11.3): a UUID v4 task of a
     `member:`, `service:`, `browser:` or `host:` sender (an id of 1-128 bytes
-    of [A-Za-z0-9._:-]), or a host sender's selector task (its UUID v5,
-    host-work-v1 §11.5)."""
-    sender_ok = re.fullmatch(r"(member|service|browser|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
-    task = facts["task_id"]
-    return sender_ok and (
-        re.fullmatch(UUID_V4, task) is not None
-        or facts["sender"].startswith("host:") and re.fullmatch(UUID_V5, task) is not None
+    of [A-Za-z0-9._:-])."""
+    return (
+        re.fullmatch(r"(member|service|browser|host):[A-Za-z0-9._:-]{1,128}", facts["sender"]) is not None
+        and re.fullmatch(UUID_V4, facts["task_id"]) is not None
     )
 
 
@@ -5210,18 +5206,10 @@ def check_delegated_wire(file, data, report, context):
         if has != [True, True] or data_.get("kind") != "prompt":
             return False
         sender = data_["sender"]
-        # A UUID v4 task, or a host sender's selector task (its UUID v5,
-        # host-work-v1 §11.5).
-        task = data_["task_id"]
         return (
             isinstance(sender, str)
             and re.fullmatch(r"(member|service|browser|host):" + ID, sender) is not None
-            and (
-                uuid4(task)
-                or sender.startswith("host:")
-                and isinstance(task, str)
-                and re.fullmatch(UUID_V5, task) is not None
-            )
+            and uuid4(data_["task_id"])
         )
 
     def nat(v):
@@ -5394,8 +5382,9 @@ MAIL_BODY_KEYS = sorted(
         "created_at", "expires_at", "signed_at_head", "sealed_hash",
     ]
 )
-MAX_MESSAGE_BYTES = 240 * 1024  # host-work-v1 §5: a Message's bound, and every other plaintext's
-REQUEST_WRAPPER_BYTES = len('{"kind":"request","message":}')  # 29
+# An envelope's body names its item too (designs/messages-and-tasks.md §4.1).
+MAIL_ITEM_KEYS = ["kind", "project_id"]
+MAX_PLAINTEXT_BYTES = 240 * 1024  # every plaintext between hosts
 MAX_MAIL_OBJECT_BYTES = 512 * 1024  # one mailbox call (owner choice 13)
 MAX_LIFETIME_MS = 24 * 3600 * 1000
 MAX_CREATED_AHEAD_MS = 60_000
@@ -5407,8 +5396,8 @@ MAIL_REASONS = {
     "enc_key_not_accepted", "unknown_sender", "removed_sender", "stale_sender_generation", "generation_ahead",
     "no_messaging_project", "signed_at_head_wrong_hash", "not_the_recipient", "bad_signature", "bad_times",
     "lifetime_too_long", "expired", "created_too_far_ahead", "sealed_hash_mismatch", "open_failed",
-    "plaintext_null", "plaintext_too_large", "plaintext_malformed", "plaintext_mismatch",
-    "attachments_not_allowed", "invalid_message", "does_not_answer_outbox_row", "result_id_mismatch",
+    "plaintext_null", "plaintext_too_large", "plaintext_malformed", "invalid_item",
+    "does_not_answer_outbox_row", "result_id_mismatch",
     "result not delivered: no project with messaging holds both hosts", "result not delivered: sender removed",
 }
 UUID_V5 = r"[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
@@ -5427,8 +5416,7 @@ def uuid_v5(namespace, name):
     return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}"
 
 
-# RFC 9562's NAMESPACE_OID: a reply's result_id and a selector's task ids
-# (host-work-v1 §11.5).
+# RFC 9562's NAMESPACE_OID: a reply's result_id (host-work-v1 §11.5).
 NAMESPACE_OID = "6ba7b812-9dad-11d1-80b4-00c04fd430c8"
 
 
@@ -5486,14 +5474,20 @@ def mail_evidence(wire):
 
 def mail_well_formed(wire):
     """Check 1's strict reading of a mailbox object: exact fields in their
-    grammar, a sealed part of the right shape, a body within 4,096 bytes."""
+    grammar (an envelope's `kind` and `project_id` too), a sealed part of
+    the right shape, a body within 4,096 bytes."""
     try:
         if sorted(wire) != ["body", "ct", "enc", "sig"]:
             return False
         body = wire["body"]
-        if not isinstance(body, dict) or sorted(body) != MAIL_BODY_KEYS:
+        if not isinstance(body, dict) or body.get("type") not in MAIL_LABELS:
             return False
-        if body["type"] not in MAIL_LABELS or body["v"] != 1 or type(body["v"]) is not int:
+        envelope = body["type"] == "atem-envelope"
+        if sorted(body) != sorted(MAIL_BODY_KEYS + (MAIL_ITEM_KEYS if envelope else [])):
+            return False
+        if envelope and not (body["kind"] in ITEM_KINDS and is_uuid(body["project_id"], 4)):
+            return False
+        if body["v"] != 1 or type(body["v"]) is not int:
             return False
         if not (isinstance(body["account_id"], str) and 1 <= len(body["account_id"].encode()) <= 128):
             return False
@@ -5548,10 +5542,9 @@ def has_null(value):
 
 
 def snapshot_ok(s, task_id=None):
-    """A context snapshot as work_complete takes one (memory or vault); with
-    `task_id`, a complete's, also a `result` snapshot naming that task's own
-    reply: its id `result:<result_id(task_id)>` (host-work-v1 §11.5, Atem's
-    reading for Astation)."""
+    """A context snapshot (memory or vault); with `task_id`, a completed
+    status's, also a `result` snapshot naming that task's own reply: its id
+    `result:<result_id(task_id)>` (host-work-v1 §11.5)."""
     if not (
         isinstance(s, dict)
         and sorted(s) == ["digest", "id", "kind", "text", "version"]
@@ -5613,11 +5606,10 @@ WORK_STATES = {
     "queued", "blocked", "submitting", "submitted", "awaiting_result",
     "completed", "failed", "cancelled", "expired", "outcome_unknown",
 }
-MAX_SELECT_AGENTS = 32  # one message reaches at most 32 agents (collaboration §5)
 
 
 def work_receipt_ok(w):
-    """A §5 `work` receipt as a sealed plaintext carries it: task_id,
+    """A task's status as a sealed plaintext carries it: task_id,
     receipt_id (UUID v4), state, detail, and `result` (a reference {kind, id,
     version, digest}) exactly when completed, omitted while null."""
     if not isinstance(w, dict):
@@ -5632,9 +5624,8 @@ def work_receipt_ok(w):
     if ("result" in w) != (w["state"] == "completed"):
         return False
     r = w.get("result")
-    # A task its host sender completed with the reply it got back carries
-    # that `result` snapshot's reference, naming its own reply (host-work-v1
-    # §11.5).
+    # A task completed with its reply carries that `result` snapshot's
+    # reference, naming its own reply (host-work-v1 §11.5).
     own = isinstance(r, dict) and r.get("id") == "result:" + result_id_of(w["task_id"])
     return r is None or (
         isinstance(r, dict)
@@ -5646,57 +5637,61 @@ def work_receipt_ok(w):
     )
 
 
-def delivery_ok(recipient_id, d):
-    """One recipient's delivery in a status object (host-work-v1 §5
-    "Publish", and §11.5 "Status forms of a selector's resolution"):
-    stored; refused with a code a receipt carries; work, its task the
-    recipient's own; no_match, exactly {state}; resolved, 1 to 32 work
-    receipts each naming a distinct selector task (a UUID v5), never the
-    recipient's id."""
-    if not isinstance(d, dict):
+def receipt_ok(item_id, recipients):
+    """A status's `recipients` (host-work-v1 §11.5): the one receipt of the
+    item, whose recipient and whose task are the item's own id: refused with
+    a code a receipt carries, or work."""
+    if not (isinstance(recipients, list) and len(recipients) == 1 and isinstance(recipients[0], dict)):
         return False
-    state = d.get("state")
-    if state == "stored":
-        return sorted(d) == ["state"]
-    if state == "refused":
+    r = recipients[0]
+    if sorted(r) != ["delivery", "recipient_id"] or r["recipient_id"] != item_id or not isinstance(r["delivery"], dict):
+        return False
+    d = r["delivery"]
+    if d.get("state") == "refused":
         return sorted(d) == ["code", "state"] and d["code"] in ("forbidden", "stale_target")
-    if state == "work":
-        return sorted(d) == ["state", "work"] and work_receipt_ok(d["work"]) and d["work"]["task_id"] == recipient_id
-    if state == "no_match":
-        return sorted(d) == ["state"]
-    if state == "resolved":
-        tasks = d.get("tasks")
-        if sorted(d) != ["state", "tasks"] or not isinstance(tasks, list) or not 1 <= len(tasks) <= MAX_SELECT_AGENTS:
-            return False
-        if not all(work_receipt_ok(t) and is_uuid(t["task_id"], 5) for t in tasks):
-            return False
-        ids = [t["task_id"] for t in tasks]
-        return len(set(ids)) == len(ids) and recipient_id not in ids
-    return False
+    return d.get("state") == "work" and sorted(d) == ["state", "work"] and work_receipt_ok(d["work"]) and d["work"]["task_id"] == item_id
 
 
-def receipts_ok(recipients):
-    ids = [r.get("recipient_id") for r in recipients if isinstance(r, dict)]
+def item_request_shape_ok(value):
+    """An envelope's `request` (designs/messages-and-tasks.md §4.1): its
+    exact fields, the ids and the target in their grammar. What its text and
+    context may be is `item_request_ok`'s."""
+    names = ["context", "kind", "target", "text", "workflow_id"]
+    if sorted(value) != sorted(names + [k for k in ("from_session", "reply_to") if k in value]):
+        return False
+    target = value["target"]
     return (
-        isinstance(recipients, list)
-        and 1 <= len(recipients)
-        and len(ids) == len(recipients) == len(set(ids))
-        and all(is_uuid(i, 4) for i in ids)
-        and all(
-            sorted(r) == ["delivery", "recipient_id"]
-            and delivery_ok(r["recipient_id"], r["delivery"])
-            for r in recipients
-        )
+        isinstance(target, dict) and set(target) <= {"repo", "session"}
+        and ("repo" not in target or _repo_part(target["repo"]))
+        and ("session" not in target or _session_id(target["session"]))
+        and is_uuid(value["workflow_id"], 4)
+        and ("from_session" not in value or _session_id(value["from_session"]))
+        and ("reply_to" not in value or is_uuid(value["reply_to"], 4))
+        and isinstance(value["text"], str)
+        and _snapshots_shaped(value["context"])
     )
 
 
+def item_request_ok(value, body):
+    """Whether a request is an item of the body's kind a host may take: a
+    task as work_enqueue takes one (`work_task_valid`), answering no
+    message; a message's text and context as §1 has them."""
+    if body["kind"] == "message":
+        return content_ok(value["text"], value["context"])
+    r, target = body["recipient"], value["target"]
+    return "reply_to" not in value and work_task_valid({
+        "task_id": body["id"], "workflow_id": value["workflow_id"],
+        "target": dict(target, account_id=body["account_id"], atem_device_id=r["host_id"],
+                       host_trust_gen=r["host_trust_gen"], project_id=body["project_id"]),
+        "expires_at": body["expires_at"], "prompt": value["text"], "context": value["context"],
+    })
+
+
 def mail_plaintext(kind, plain):
-    """Step 6's strict reading of a plaintext: (reason, value). Strict I-JSON
-    with no null, one of the shapes with exactly its fields, within its bound
-    (a request's Message 240 KiB, so its plaintext 29 bytes more; every other
-    plaintext 240 KiB) and nothing but its canonical form."""
-    bound = MAX_MESSAGE_BYTES + (REQUEST_WRAPPER_BYTES if kind == "atem-envelope" else 0)
-    if len(plain) > bound:
+    """Step 6's strict reading of a plaintext: (reason, value). At most
+    240 KiB, strict I-JSON with no null, one of the shapes with exactly its
+    fields, and nothing but its canonical form."""
+    if len(plain) > MAX_PLAINTEXT_BYTES:
         return "plaintext_too_large", None
     try:
         text = plain.decode("utf-8")
@@ -5710,30 +5705,16 @@ def mail_plaintext(kind, plain):
     shape = sorted(value)
     k = value["kind"]
     if kind == "atem-envelope":
-        task_ok = lambda t: is_uuid(t, 4) or is_uuid(t, 5)
-        if k == "request" and shape == ["kind", "message"] and isinstance(value["message"], dict):
-            if len(jcs(value["message"]).encode()) > MAX_MESSAGE_BYTES:
-                return "plaintext_too_large", None
-        elif k == "cancel" and shape == ["kind", "task_id"] and task_ok(value["task_id"]):
-            pass
-        elif k == "complete" and shape == ["kind", "result", "task_id"] and task_ok(value["task_id"]) and snapshot_ok(value["result"], value["task_id"]):
-            pass
-        else:
-            return "plaintext_malformed", None
+        ok = k == "request" and item_request_shape_ok(value) or k == "cancel" and shape == ["id", "kind"] and is_uuid(value["id"], 4)
+    elif k == "status" and "object_id" in value:
+        ok = shape == ["kind", "object_id", "refused"] and is_uuid(value["object_id"], 4) and value["refused"] in MAIL_REFUSAL_CODES
+    elif k == "status":
+        ok = shape == ["kind", "message_id", "recipients"] and is_uuid(value["message_id"], 4) and receipt_ok(value["message_id"], value["recipients"])
+    elif k == "result":
+        ok = shape == ["kind", "reply", "task_id"] and is_uuid(value["task_id"], 4) and reply_ok(value["reply"])
     else:
-        if k == "status" and "object_id" in value:
-            ok = shape == ["kind", "object_id", "refused"] and is_uuid(value["object_id"], 4) and value["refused"] in MAIL_REFUSAL_CODES
-        elif k == "status":
-            ok = shape == ["kind", "message_id", "recipients"] and is_uuid(value["message_id"], 4) and receipts_ok(value["recipients"])
-        elif k == "result":
-            ok = shape == ["kind", "reply", "task_id"] and (is_uuid(value["task_id"], 4) or is_uuid(value["task_id"], 5)) and reply_ok(value["reply"])
-        else:
-            ok = False
-        if not ok:
-            return "plaintext_malformed", None
-    if not (kind == "atem-envelope" and k == "request") and len(plain) > MAX_MESSAGE_BYTES:
-        return "plaintext_too_large", None
-    if jcs(value) != text:
+        ok = False
+    if not ok or jcs(value) != text:
         return "plaintext_malformed", None
     return None, value
 
@@ -5819,9 +5800,11 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
     if sgen < newest:
         return refused("stale_sender_generation")
     generation_ahead = sgen > newest
-    # The sender may message this host at this list's head. A result of one
-    # that may not is kept as data, not refused.
-    may_message = not removed and bool(hosts.messaging_projects(sid, receiver["host_id"]))
+    # The sender may message this host at this list's head: an envelope under
+    # the project it names (designs/messages-and-tasks.md §4.1). A result of
+    # one that may not is kept as data, not refused.
+    projects = hosts.messaging_projects(sid, receiver["host_id"])
+    may_message = not removed and (body["project_id"] in projects if envelope else bool(projects))
     if not ahead:
         if removed and (envelope or generation_ahead):
             return refused("removed_sender")
@@ -5865,30 +5848,19 @@ def mail_verdict(wire, call, hosts, receiver_keys, generated, receiver, now, out
         return authenticated(reason)
     principal = "host:" + sid
     if envelope:
-        if value["kind"] == "request":
-            message = value["message"]
-            if (message.get("message_id"), message.get("created_at"), message.get("expires_at"), message.get("sender")) != (
-                body["id"], body["created_at"], body["expires_at"], principal
-            ):
-                return authenticated("plaintext_mismatch")
-            # No attachments in this version: no mark (a task's attachments
-            # are its message's mark).
-            if "mark" in message:
-                return authenticated("attachments_not_allowed")
-            # A host sender's Message (the part of valid_from_host written here).
-            if message.get("kind", "request") != "request" or "reply_to" in message or "from_session" in message:
-                return authenticated("invalid_message")
+        if value["kind"] == "request" and not item_request_ok(value, body):
+            return authenticated("invalid_item")
         return {"verdict": "open", "sender": principal}, plain
     # A reply names its task (host-work-v1 §11.5, "result_id"): checked with
     # the plaintext, before the outbox row.
     if value["kind"] == "result" and value["reply"]["result_id"] != result_id_of(value["task_id"]):
         return authenticated("result_id_mismatch")
     answers = (
-        value.get("message_id") == outbox["message_id"]
+        value.get("message_id") == outbox["item_id"]
         if value["kind"] == "status" and "message_id" in value
-        else value["object_id"] in [outbox["message_id"]] + outbox["cancel_complete_ids"]
+        else value["object_id"] in [outbox["item_id"]] + outbox["cancel_ids"]
         if value["kind"] == "status"
-        else value["task_id"] in outbox["task_ids"]
+        else value["task_id"] == outbox["item_id"]
     )
     if not answers:
         return authenticated("does_not_answer_outbox_row")
@@ -5993,13 +5965,9 @@ def check_host_envelope(file, data, report, context):
                 case.equal((len(plain), sha256(plain).hex()), (sealed["plaintext_bytes"], sealed["plaintext_sha256"]), f"opens for {to}: its length and SHA-256")
             case.equal(hpke_seal(keys.public(to, "enc"), info, plain, ikm), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
             plaintexts[label] = plain
-            # The objects at the bounds: a Message of exactly 240 KiB in its
-            # 29-byte wrapper, and one a byte longer.
             at_bound = {"request_max": 0, "request_over": 1}
             if label in at_bound:
-                message_size = len(jcs(json.loads(plain)["message"]).encode())
-                want = MAX_MESSAGE_BYTES + at_bound[label]
-                case.equal((message_size, len(plain)), (want, want + REQUEST_WRAPPER_BYTES), "Message and plaintext at the bound")
+                case.equal(len(plain), MAX_PLAINTEXT_BYTES + at_bound[label], "the plaintext at the bound")
             if vector["built"]:
                 reason, _ = mail_plaintext(body["type"], plain)
                 case.equal(reason, None, "a builder's plaintext: strict, canonical, within its bound")
@@ -6026,8 +5994,8 @@ def check_host_envelope(file, data, report, context):
         )
         case.equal(reasons, MAIL_REASONS, f"each of the {len(MAIL_REASONS)} reasons derived")
         # A result failing both the result_id check and the row's: its
-        # reply names another task's result_id, and the row doesn't list
-        # its task. The result_id check runs first (Atem's reading, agreed).
+        # reply names another task's result_id, and the row isn't its
+        # task's. The result_id check runs first (Atem's reading, agreed).
         both = []
         for c, got in verdicts:
             plain = plaintexts.get(c["object"])
@@ -6036,7 +6004,7 @@ def check_host_envelope(file, data, report, context):
             value = json.loads(plain)
             if value.get("kind") != "result":
                 continue
-            if value["reply"]["result_id"] != result_id_of(value["task_id"]) and value["task_id"] not in c["outbox"]["task_ids"]:
+            if value["reply"]["result_id"] != result_id_of(value["task_id"]) and value["task_id"] != c["outbox"]["item_id"]:
                 both.append((c["label"], got.get("reason")))
         case.check(both and all(reason == "result_id_mismatch" for _, reason in both), f"a result failing both checks is result_id_mismatch ({both})")
     with report.case(file, "status forms") as case:
@@ -6047,11 +6015,7 @@ def check_host_envelope(file, data, report, context):
                 value = json.loads(plain)
                 for r in value.get("recipients", []):
                     forms.add(r["delivery"]["state"])
-        case.check({"no_match", "resolved"} <= forms, f"a status carries each selector form ({sorted(forms)})")
-        resolved = json.loads(objects["status_resolved"]["sealed"]["plaintext"])
-        task = resolved["recipients"][0]["delivery"]["tasks"][0]["task_id"]
-        name = json.dumps([resolved["message_id"], resolved["recipients"][0]["recipient_id"], "ses-ab23cd45ef67"], separators=(",", ":"))
-        case.equal(task, uuid_v5(NAMESPACE_OID, name.encode()), "the example's task is the selector task id of session ses-ab23cd45ef67")
+        case.equal(forms, {"refused", "work", "stored"}, "each delivery of a status's receipt, and one no status carries")
     with report.case(file, "result_id") as case:
         # host-work-v1 §11.5's examples of the derivation.
         case.equal(
@@ -6154,19 +6118,15 @@ def _text(v):
 
 def work_task_shape_ok(t):
     """A WorkTask as work_enqueue's reader takes its shape (host-work-v1
-    §4): exactly its fields (attachments only when there is one), each of
-    its type. What makes it one work_enqueue takes is work_task_valid's."""
+    §4): exactly its fields (attachments and a mark only when there is one),
+    each of its type, its target one session or a project. What makes it one
+    work_enqueue takes is work_task_valid's."""
     if not isinstance(t, dict):
         return False
     base = ["context", "expires_at", "prompt", "target", "task_id", "workflow_id"]
-    if sorted(t) not in (sorted(base), sorted(base + ["attachments"])):
+    if sorted(t) != sorted(base + [k for k in ("attachments", "mark") if k in t]):
         return False
-    target = t["target"]
-    if not (isinstance(target, dict) and sorted(target) == ["account_id", "atem_device_id", "host_trust_gen", "process_gen", "session_id"]):
-        return False
-    if not all(_text(target[k]) for k in ("account_id", "atem_device_id", "process_gen", "session_id")):
-        return False
-    if not (safe_int(target["host_trust_gen"]) and safe_int(t["expires_at"])):
+    if item_target_why(t["target"]) is not None or not safe_int(t["expires_at"]):
         return False
     if not all(_text(t[k]) for k in ("task_id", "workflow_id", "prompt")):
         return False
@@ -6179,17 +6139,30 @@ def work_task_shape_ok(t):
     )
     if not (isinstance(t["context"], list) and all(snapshot(s) for s in t["context"])):
         return False
-    if "attachments" in t:
-        a = t["attachments"]
-        attachment = lambda x: (
-            isinstance(x, dict)
-            and sorted(x) == ["attachment_id", "digest", "media_type", "size"]
-            and all(_text(x[k]) for k in ("attachment_id", "digest", "media_type"))
-            and safe_int(x["size"])
-        )
-        # An empty list isn't the canonical form (omitted).
-        return isinstance(a, list) and len(a) >= 1 and all(attachment(x) for x in a)
-    return True
+    attachment = lambda x: (
+        isinstance(x, dict)
+        and sorted(x) == ["attachment_id", "digest", "media_type", "size"]
+        and all(_text(x[k]) for k in ("attachment_id", "digest", "media_type"))
+        and safe_int(x["size"])
+    )
+    annotation = lambda x: (
+        isinstance(x, dict)
+        and sorted(x) == ["text", "tool", "x", "y"]
+        and _text(x["text"]) and _text(x["tool"]) and safe_int(x["x"]) and safe_int(x["y"])
+    )
+    if "mark" in t:
+        m = t["mark"]
+        if not (
+            isinstance(m, dict)
+            and sorted(m) == ["annotations", "mark_id", "screenshot", "title", "url"]
+            and all(_text(m[k]) for k in ("mark_id", "title", "url"))
+            and attachment(m["screenshot"])
+            and isinstance(m["annotations"], list) and all(annotation(x) for x in m["annotations"])
+        ):
+            return False
+    a = t.get("attachments", [{}])
+    # An empty list isn't the canonical form (omitted).
+    return "attachments" not in t or isinstance(a, list) and len(a) >= 1 and all(attachment(x) for x in a)
 
 
 def _clean(text):
@@ -6198,27 +6171,21 @@ def _clean(text):
 
 
 def work_task_valid(t):
-    """A WorkTask work_enqueue takes (host-work-v1 §4), its target already
-    the request's host: a prompt with something besides White_Space, UUID v4
-    task and workflow ids, a session id and a UUID v4 process generation,
+    """A WorkTask work_enqueue takes (host-work-v1 §4), without a mark or
+    attachments, its target already the request's host and read: a prompt
+    with something besides White_Space, UUID v4 task and workflow ids,
     a prompt of at most 17 KiB without NUL or another control character but
-    newline and tab, at most 8 snapshots each memory or vault as
-    work_complete takes them with a clean text, at most 4 attachments, and
-    a framed prompt within 32,768 bytes."""
-    target = t["target"]
+    newline and tab, at most 8 memory or vault snapshots with a clean text,
+    and a framed prompt within 32,768 bytes."""
     prompt = t["prompt"]
     if all(c in WHITE_SPACE for c in prompt):
         return False
     if not (is_uuid(t["task_id"], 4) and is_uuid(t["workflow_id"], 4)):
         return False
-    if not (re.fullmatch(SESSION_ID, target["session_id"]) and is_uuid(target["process_gen"], 4)):
-        return False
     if len(prompt.encode()) > MAX_TASK_PROMPT_BYTES or "\0" in prompt or not _clean(prompt):
         return False
     context = t["context"]
     if len(context) > 8 or not all(task_snapshot_ok(s) and _clean(s["text"]) for s in context):
-        return False
-    if len(t.get("attachments", [])) > 4:
         return False
     raw = len(prompt.encode()) + sum(len(s["text"].encode()) for s in context)
     if raw > MAX_FRAMED_PROMPT_BYTES:
@@ -6231,9 +6198,9 @@ def work_task_valid(t):
 
 def native_plaintext(plain):
     """§1.8 step 6's strict reading: (reason, value). At most 240 KiB, strict
-    I-JSON, no null, one of the four kinds with exactly its fields (an
+    I-JSON, no null, one of the three kinds with exactly its fields (an
     interrupt's rollback exactly {task_id}, a UUID v4 other than the task's;
-    a complete's snapshot memory or vault; a task's optional pad, spaces
+    a task's optional pad, spaces
     (U+0020) only, at most 4,096 bytes, read and dropped: reviews of rows 1
     to 3, Atem's proposal), and nothing but its canonical form. `delete` is
     no kind (owner decision 2026-12-15). The value has no pad."""
@@ -6275,8 +6242,6 @@ def native_plaintext(plain):
         )
     elif k == "interrupt":
         ok = shape == ["kind", "task_id"] and v4("task_id")
-    elif k == "complete":
-        ok = shape == ["kind", "result", "task_id"] and v4("task_id") and task_snapshot_ok(value["result"])
     else:
         ok = False
     if not ok or jcs(value) != text:
@@ -6300,7 +6265,7 @@ def native_says(value, body):
     rollback's: an object id is fresh, security review M2 and the review of
     row 2), a task's host and target are the body's
     account and recipient and its expires_at the body's (else
-    plaintext_mismatch); no attachments (attachments_not_allowed); a
+    plaintext_mismatch); no attachments and no mark (attachments_not_allowed); a
     WorkTask work_enqueue takes (invalid_task). None when it passes."""
     named = value["task"]["task_id"] if value["kind"] == "task" else value["task_id"]
     rollback = value.get("rollback", {}).get("task_id")
@@ -6315,7 +6280,7 @@ def native_says(value, body):
     named = {k: target[k] for k in ("account_id", "atem_device_id", "host_trust_gen")}
     if host != ours or named != host or task["expires_at"] != body["expires_at"]:
         return "plaintext_mismatch"
-    if task.get("attachments"):
+    if "attachments" in task or "mark" in task:
         return "attachments_not_allowed"
     if not work_task_valid(task):
         return "invalid_task"
@@ -6678,7 +6643,7 @@ def check_native_envelope(file, data, report, context):
                 case.equal((len(plain), sha256(plain).hex()), (sealed["plaintext_bytes"], sealed["plaintext_sha256"]), f"opens for {to}: its length and SHA-256")
             case.equal(hpke_seal(keys.public(to, "enc"), info, plain, ikm), (enc_bytes, ct), "sealed again from ikmE: the same enc and ct")
             plaintexts[label] = plain
-            at_bound = {"complete_max": 0, "complete_over": 1}
+            at_bound = {"task_max": 0, "task_over": 1}
             if label in at_bound:
                 case.equal(len(plain), MAX_NATIVE_PLAINTEXT_BYTES + at_bound[label], "the plaintext at the bound")
             if vector["built"]:
@@ -6757,7 +6722,7 @@ def check_native_envelope(file, data, report, context):
             if v["built"] and text is not None:
                 value = json.loads(text)
                 kinds.add(value["kind"] + ("+rollback" if "rollback" in value else ""))
-        case.equal(kinds, {"task", "cancel", "interrupt", "interrupt+rollback", "complete"}, "a built object of every kind")
+        case.equal(kinds, {"task", "cancel", "interrupt", "interrupt+rollback"}, "a built object of every kind")
         algs = {key_of(objects[c["object"]]["signed_with"])[0] for c in data["checks"] if c["expect"]["verdict"] == "open"}
         case.equal(algs, {"p256", "ed25519"}, "opens signed by a P-256 and an Ed25519 native")
 
@@ -8134,19 +8099,16 @@ def check_mailbox_calls(file, data, report, context):
         sizes = {v["label"]: v["bytes"] for v in data["native_objects"]}
         case.check(sizes["n1"] <= NATIVE_RESERVED_OBJECT_BYTES < sizes["big1"], f"a small object ({sizes['n1']}) and a large one ({sizes['big1']}) on either side of 4 KiB")
         case.equal((sizes["stop_4096"], sizes["stop_4097"]), (4096, 4097), "the stops at the line")
-        # Review of row 2: what each carries, opened with its host's key: a
-        # task (every big one) padded over 4 KiB, a stop (a complete) not.
+        # Review of row 2: each big one, opened with its host's key, is a task
+        # padded over 4 KiB. A small one's plaintext is only its size.
         objects = {v["label"]: v["object"] for v in data["native_objects"]}
         for label, v in objects.items():
-            if not (label.startswith("big") or label in ("n1", "stop_4096", "stop_4097")):
+            if not label.startswith("big"):
                 continue
             body = v["body"]
             to = "host-a-enc-1" if body["recipient"]["host_id"] == "host-a" else "host-b-enc-1"
             plain = json.loads(hpke_open(unhex(keys.keys[to]["enc"]["secret_hex"]), b64u_decode(v["enc"]), b64u_decode(v["ct"]), native_seal_info(body)))
-            if label.startswith("big"):
-                case.check(plain["kind"] == "task" and set(plain.get("pad", "x")) == {" "} and sizes[label] > NATIVE_RESERVED_OBJECT_BYTES, f"{label}: a task padded over 4 KiB")
-            else:
-                case.check(plain["kind"] == "complete" and "pad" not in plain, f"{label}: a stop, unpadded")
+            case.check(plain["kind"] == "task" and set(plain.get("pad", "x")) == {" "} and sizes[label] > NATIVE_RESERVED_OBJECT_BYTES, f"{label}: a task padded over 4 KiB")
 
     for v in data["object_hash"]:
         with report.case(file, f"object_hash {v['name']}") as case:
@@ -10123,13 +10085,10 @@ OP_FEATURES = {
     "work_enqueue": "host.work",
     "work_query": "host.work",
     "work_cancel": "host.work",
-    "work_complete": "host.work",
     "reply_query": "host.reply",
     "work_interrupt": "host.delegated",
     "work_resolve": "host.delegated",
     "alert_list": "host.alerts",
-    "message_publish": "host.messages",
-    "message_query": "host.messages",
     "attachment_put": "host.attachments",
 }
 
@@ -10177,14 +10136,9 @@ TASK_OPS = {
     "work_query": [],
     "reply_query": [],
     "work_cancel": [],
-    "work_complete": ["result"],
     "work_interrupt": [],
     "work_resolve": ["resolution"],
 }
-# The owner's ops (§11.2): they name a host sender's selector task (its
-# UUID v5, §11.5) as well as a UUID v4; the others a UUID v4 only.
-# `reply_query` among them: Astation's ask, #120 comment 7082465179.
-OWNER_TASK_OPS = {"work_query", "reply_query", "work_interrupt", "work_resolve"}
 WORK_STATES = {
     "queued", "blocked", "submitting", "submitted", "awaiting_result",
     "completed", "failed", "cancelled", "expired", "outcome_unknown",
@@ -10194,8 +10148,7 @@ MAX_REQUEST_BYTES = 256 * 1024
 
 
 def task_snapshot_ok(s):
-    """A context snapshot a channel's work_complete or work_resolve{done}
-    carries (§4): memory or vault (a `result` kind is local only), exactly
+    """A context snapshot a channel's work_resolve{done} carries (§4): memory or vault (a `result` kind is local only), exactly
     its fields, an opaque id, a version from 1, a text of at most 128 KiB
     without NUL whose SHA-256 is the digest."""
     return (
@@ -10234,8 +10187,8 @@ def host_target_ok(h):
 def task_request_ok(text):
     """A whole request naming a task, as host-work-v1 §1, §4 and §11.2 write
     it: strict JSON, `{"type":"session","data":{...}}`, the op's exact
-    fields, v 1, a UUID v4 id, the host, the task id (a lowercase UUID v4,
-    or for the owner's ops a UUID v5 too), and the op's own field;
+    fields, v 1, a UUID v4 id, the host, the task id (a lowercase UUID v4),
+    and the op's own field;
     `work_interrupt`'s optional `rollback` exactly `{task_id}`, a lowercase
     UUID v4 other than the interrupted task's (owner decision 2026-12-15,
     for Astation's agreement)."""
@@ -10255,14 +10208,11 @@ def task_request_ok(text):
     if len(json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode()) > MAX_REQUEST_BYTES:
         return False
     task = d["task_id"]
-    task_ok = is_uuid(task, 4) or op in OWNER_TASK_OPS and is_uuid(task, 5)
-    if not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and task_ok):
+    if not (d["v"] == 1 and type(d["v"]) is int and is_uuid(d["id"], 4) and host_target_ok(d["host"]) and is_uuid(task, 4)):
         return False
     if rollback:
         r = d["rollback"]
         return isinstance(r, dict) and sorted(r) == ["task_id"] and is_uuid(r["task_id"], 4) and r["task_id"] != task
-    if op == "work_complete":
-        return task_snapshot_ok(d["result"])
     if op == "work_resolve":
         r = d["resolution"]
         if not isinstance(r, dict):
@@ -10291,15 +10241,13 @@ def naming_result_ok(s, task_id):
     """The `result` snapshot naming task `task_id`'s own reply, as a
     `completed` status may carry it (designs/task-results.md §1.2, agreed
     with Astation, #120 7689758065; host-work-v1 §11.5): `snapshot_ok`'s
-    `result` branch, the one reading of a complete's (exactly a snapshot's
+    `result` branch (exactly a snapshot's
     fields, its digest its text's SHA-256, and `names_reply`'s naming)."""
     return isinstance(s, dict) and s.get("kind") == "result" and snapshot_ok(s, task_id)
 
 
 def work_status_ok(w):
-    """A `work` status (§4 "Status", §11.2): its task a UUID v4 or a host
-    sender's selector task (its UUID v5: a status answers only the request
-    that named its task), the attempt's UUID v4 `receipt_id`, a state, a
+    """A `work` status (§4 "Status", §11.2): its task a UUID v4, the attempt's UUID v4 `receipt_id`, a state, a
     detail of at most 1024 bytes, a result exactly when completed (a
     memory or vault snapshot, or the one naming the task's own reply:
     task-results §1.2), and `resolved` only on a settled status, never
@@ -10311,7 +10259,7 @@ def work_status_ok(w):
         return False
     result = w.get("result")
     return (
-        (is_uuid(w["task_id"], 4) or is_uuid(w["task_id"], 5))
+        is_uuid(w["task_id"], 4)
         and is_uuid(w["receipt_id"], 4)
         and w["state"] in WORK_STATES
         and isinstance(w["detail"], str) and len(w["detail"].encode()) <= 1024
@@ -10386,8 +10334,7 @@ def reply_result_ok(r):
 def task_answer(request, result):
     """Whether a result (its data) answers a request naming a task: its `re`
     and host, then a reply naming the task's `result_id` (or none yet), or
-    the task's own status (with `work_complete`'s result, or settled the way
-    `work_resolve` asked)."""
+    the task's own status (settled the way `work_resolve` asked)."""
     d = request["data"]
     if result["re"] != d["id"] or result["host"] != d["host"]:
         return False
@@ -10397,8 +10344,6 @@ def task_answer(request, result):
     if body["kind"] != "work" or op == "reply_query" or body["work"]["task_id"] != d["task_id"]:
         return False
     w = body["work"]
-    if op == "work_complete":
-        return w.get("result") == d["result"]
     if op == "work_resolve":
         r = d["resolution"]
         settled = w["state"] == "failed" if r["kind"] == "failed" else w["state"] == "completed" and w.get("result") == r["result"]
@@ -10408,14 +10353,10 @@ def task_answer(request, result):
 
 def check_host_work_task_requests(file, data, report):
     """host-work/requests-v1's requests that name a task (§4, §11.2): each
-    case's verdict recomputed from the rules as written there (the owner's
-    `work_query`, `reply_query`, `work_interrupt` and `work_resolve` take a
-    host sender's selector task, its UUID v5, as well as a UUID v4,
-    Astation's asks on #120 comments 7028723996 and 7082465179; the other
-    ops a UUID v4 only); its `work` results' (a selector task's status among
-    them) and `reply` results' (a selector task's reply in each state among
-    them); and the `answers` cases' correlation, each result read first.
-    The file's other cases are the Rust runner's and the binding suites'."""
+    case's verdict recomputed from the rules as written there; its `work`
+    and `reply` results'; and the `answers` cases' correlation, each result
+    read first. The file's other cases are the Rust runner's and the binding
+    suites'."""
 
     def op_of(c):
         m = c.get("message")
@@ -10423,16 +10364,7 @@ def check_host_work_task_requests(file, data, report):
 
     with report.case(file, "task requests") as case:
         cases = [c for c in data["cases"] if op_of(c) in TASK_OPS]
-        for op in OWNER_TASK_OPS:
-            case.check(
-                any(op_of(c) == op and c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
-                f"{op}: a selector task's id read",
-            )
-            case.check(
-                any(op_of(c) == op and not c["valid"] and isinstance(c["message"]["data"].get("task_id"), str) and c["message"]["data"]["task_id"].lower() != c["message"]["data"]["task_id"] for c in cases),
-                f"{op}: an uppercase id refused",
-            )
-        for op in set(TASK_OPS) - OWNER_TASK_OPS:
+        for op in TASK_OPS:
             case.check(
                 any(op_of(c) == op and not c["valid"] and is_uuid(c["message"]["data"]["task_id"], 5) for c in cases),
                 f"{op}: a UUID v5 refused",
@@ -10456,7 +10388,6 @@ def check_host_work_task_requests(file, data, report):
         # §1.2): a request's result is a memory or vault snapshot, never
         # the one naming the task's reply.
         request_result = {
-            "work_complete": lambda d: d.get("result"),
             "work_resolve": lambda d: (d.get("resolution") or {}).get("result"),
         }
         for op, result_of in request_result.items():
@@ -10474,10 +10405,8 @@ def check_host_work_task_requests(file, data, report):
             case.equal(task_request_ok(text), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'} by §4 and §11.2's rules")
     with report.case(file, "work results") as case:
         works = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "work"]
-        case.check(any(c["valid"] and is_uuid(c["result"]["result"]["work"]["task_id"], 5) for c in works), "a selector task's status read")
         # Results at the turn's end (task-results §1.2): a completed status
-        # naming its task's own reply, with the reply's digest and without,
-        # a selector task's too; any other `result` snapshot refused.
+        # naming its task's own reply, with the reply's digest and without; any other `result` snapshot refused.
         def named(c):
             w = c["result"]["result"]["work"]
             r = w.get("result")
@@ -10488,13 +10417,12 @@ def check_host_work_task_requests(file, data, report):
             except ValueError:
                 return None
 
-        def naming_read(c, with_digest, version):
+        def naming_read(c, with_digest):
             n = named(c)
-            return c["valid"] and n is not None and isinstance(n[1], dict) and ("digest" in n[1]) == with_digest and is_uuid(n[0], version)
+            return c["valid"] and n is not None and isinstance(n[1], dict) and ("digest" in n[1]) == with_digest
 
-        case.check(any(naming_read(c, True, 4) for c in works), "a completed status naming its task's reply read")
-        case.check(any(naming_read(c, False, 4) for c in works), "a completed status naming no reply read")
-        case.check(any(naming_read(c, True, 5) for c in works), "a selector task's completed status naming its reply read")
+        case.check(any(naming_read(c, True) for c in works), "a completed status naming its task's reply read")
+        case.check(any(naming_read(c, False) for c in works), "a completed status naming no reply read")
         for name in (
             "work_completed_naming_another_tasks_reply",
             "work_completed_result_copies_the_reply",
@@ -10507,11 +10435,10 @@ def check_host_work_task_requests(file, data, report):
             case.equal(work_result_ok(c["result"]), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "reply results") as case:
         replies = [c for c in data["results"] if isinstance(c["result"].get("result"), dict) and c["result"]["result"].get("kind") == "reply"]
-        selector_result = result_id_of("80160896-4fcd-5e6e-adac-98bac5497321")
         for state in ("publishing", "submitted", "refused"):
             case.check(
-                any(c["valid"] and c["result"]["result"]["reply"]["state"] == state and c["result"]["result"]["reply"]["result_id"] == selector_result for c in replies),
-                f"a selector task's {state} reply read",
+                any(c["valid"] and c["result"]["result"]["reply"] and c["result"]["result"]["reply"]["state"] == state for c in replies),
+                f"a {state} reply read",
             )
         case.check(any(c["valid"] and c["result"]["result"]["reply"]["dropped"] is True for c in replies), "a dropped reply read")
         for c in replies:
@@ -10525,8 +10452,8 @@ def check_host_work_task_requests(file, data, report):
             case.check(work_result_ok(c["result"]) or reply_result_ok(c["result"]), f"{c['name']}: its result reads")
             case.equal(task_answer(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.check(
-            any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and is_uuid(c["request"]["data"]["task_id"], 5) and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
-            "a selector task's reply answers its reply_query",
+            any(c["answers"] and c["request"]["data"]["op"] == "reply_query" and c["result"]["result"]["kind"] == "reply" and c["result"]["result"]["reply"] is not None for c in data["answers"]),
+            "a task's reply answers its reply_query",
         )
         case.check(
             all(
@@ -10540,11 +10467,10 @@ def check_host_work_task_requests(file, data, report):
             body = c["result"]["result"]
             return body["kind"] == "work" and isinstance(body["work"].get("result"), dict) and body["work"]["result"]["kind"] == "result"
 
-        for op, answers in (("work_query", True), ("work_complete", False)):
-            case.check(
-                any(c["answers"] == answers and c["request"]["data"]["op"] == op and naming_status(c) for c in data["answers"]),
-                f"a status naming its task's reply {'answers' if answers else 'does not answer'} a {op}",
-            )
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "work_query" and naming_status(c) for c in data["answers"]),
+            "a status naming its task's reply answers a work_query",
+        )
 
 
 # ------------------------------- host-work/requests-v1 (turn end details)
@@ -11705,7 +11631,7 @@ ITEM_FEATURES = {
 # A `work_interrupt` with `rollback` goes only to a host listing this too
 # (host-work-v1 §11.2).
 ITEM_ROLLBACK_FEATURE = "host.interrupt_rollback"
-MAX_ITEM_SESSIONS = 32  # the agents one message reaches (host-work-v1 §5)
+MAX_ITEM_SESSIONS = 32  # the agents one message reaches (messages-and-tasks.md §3)
 MAX_ACTIVITY_ENTRIES = 64
 MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
 
@@ -11838,6 +11764,19 @@ def _snapshots_shaped(value):
     )
 
 
+def content_ok(text, context):
+    """A message's text and context (§1): at most 16 KiB with no control
+    character but a line feed or a tab, 0 to 8 memory or vault snapshots,
+    and text that isn't blank or at least one snapshot."""
+    return (
+        len(text.encode()) <= 16 * 1024
+        and (any(c not in WHITE_SPACE for c in text) or len(context) >= 1)
+        and not any(is_control(c) and c not in "\n\t" for c in text)
+        and len(context) <= 8
+        and all(task_snapshot_ok(s) for s in context)
+    )
+
+
 def item_why(value):
     """An `item` object (§4.2): exactly `id`, `kind`, `status`, `n`, `at`
     and an optional `reason`; a message to astation that a member device
@@ -11875,11 +11814,7 @@ def item_why(value):
         return why
     if content and not (
         value["kind"] == "message"
-        and len(value["text"].encode()) <= 16 * 1024
-        and (any(c not in WHITE_SPACE for c in value["text"]) or len(value["context"]) >= 1)
-        and not any(is_control(c) and c not in "\n\t" for c in value["text"])
-        and len(value["context"]) <= 8
-        and all(task_snapshot_ok(s) for s in value["context"])
+        and content_ok(value["text"], value["context"])
         and ("from_session" not in value or _session_id(value["from_session"]))
     ):
         return "content"
@@ -11901,7 +11836,7 @@ def receipt_why(plain):
     host-work-v1 §4 "Reply" with each of its members, comes only with
     `completed`, in state `submitted` and not dropped, its `result_id` the
     task's."""
-    if len(plain.encode()) > MAX_MESSAGE_BYTES:
+    if len(plain.encode()) > MAX_PLAINTEXT_BYTES:
         return "not strict JSON"
     try:
         value = json.loads(plain, object_pairs_hook=_no_duplicates, parse_float=_no_float, parse_constant=_no_constant, parse_int=_safe_integer)

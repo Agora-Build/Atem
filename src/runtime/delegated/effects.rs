@@ -259,8 +259,7 @@ pub(super) fn interrupt(
 mod tests {
     use super::*;
     use crate::runtime::delegated::{Admission, DelegatedSender};
-    use crate::session_protocol::wire::Target;
-    use atem_client::session::host_work::{self as hw, HostTarget, WorkStatus, WorkTask};
+    use atem_client::session::host_work::HostTarget;
     use std::cell::RefCell;
 
     thread_local! {
@@ -272,64 +271,21 @@ mod tests {
         TRACED.with(|t| t.borrow_mut().push(sql.to_string()));
     }
 
-    fn uuid() -> String {
-        uuid::Uuid::new_v4().to_string()
-    }
-
     /// `principal`'s task, `queued`: its id.
     fn task_of(store: &Store, principal: &str) -> String {
-        let task_id = uuid();
         let device_id = principal.split_once(':').unwrap().1.to_string();
-        let r = WorkRecord {
+        let r = WorkRecord::for_test(Admission {
             principal: principal.into(),
-            attachment_owner: String::new(),
-            route: None,
-            project: "local:project".into(),
-            named: None,
-            digest: hw::digest(task_id.as_bytes()),
-            task: WorkTask {
-                task_id: task_id.clone(),
-                workflow_id: uuid(),
-                target: Target {
-                    account_id: "acct".into(),
-                    atem_device_id: "host".into(),
-                    host_trust_gen: 1,
-                    session_id: "ses-aaaaaaaaaaaa".into(),
-                    process_gen: uuid(),
-                },
-                expires_at: u64::MAX / 2,
-                prompt: "do it".into(),
-                context: vec![],
-                attachments: vec![],
-            },
-            status: WorkStatus {
-                task_id: task_id.clone(),
-                receipt_id: uuid(),
-                state: WorkState::Queued,
-                detail: WAITING_FOR_A_READY_AGENT.into(),
-                result: None,
-                resolved: None,
-            },
-            turn_id: None,
-            user_message_id: None,
-            message: None,
-            deadline_passed: false,
-            cancel_id: None,
-            list_stop: None,
-            rollback_of: None,
-            delegated: Admission {
-                principal: principal.into(),
-                principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Service { device_id },
-                ops_at_admission: vec!["notify".into(), "prompt".into()],
-                scope_at_admission: serde_json::Value::Null,
-                grant_expires_at: None,
-                device_list_seq: 3,
-                mailbox: None,
-            },
-        };
+            principal_key: "ab".repeat(32),
+            sender: DelegatedSender::Service { device_id },
+            ops_at_admission: vec!["notify".into(), "prompt".into()],
+            scope_at_admission: serde_json::Value::Null,
+            grant_expires_at: None,
+            device_list_seq: 3,
+            mailbox: None,
+        });
         store.enqueue(&r).unwrap();
-        task_id
+        r.task.task_id
     }
 
     /// Review m4: a record's actions read the tasks they act on

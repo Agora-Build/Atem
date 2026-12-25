@@ -954,7 +954,7 @@ async fn key_proxy_for(
                 Provider::Claude => Api::Anthropic,
                 Provider::Codex => Api::OpenAi,
             };
-            let limits = proxy_limits(api, &credential);
+            let limits = proxy_limits(api, &credential.upstream);
             let times = options.creds.times;
             let source = CredSource::keeping(credential, times.keep);
             let proxy = super::key_proxy::start(source.clone(), limits)

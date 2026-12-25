@@ -1,6 +1,6 @@
 // `atem message cancel` of a task on another host (design II.4.4, II.7;
-// host-work-v1 §11.5, "On the sending host"): the task id a status named
-// routes to a sealed `cancel` envelope, its own delivery row, put every 10
+// host-work-v1 §11.5, "On the sending host"): the item's id goes in a sealed
+// `cancel` envelope, its own delivery row, put every 10
 // minutes until a status shows its effect, the host answers it by its own
 // id, or it expires. Nothing here seals a `complete`: nobody completes a
 // task from the sender's side (designs/messages-and-tasks.md §8). Shares
@@ -9,56 +9,53 @@
 
 use crate::runtime::protocol::{RemoteStop, StopOutcome};
 
-/// This host's send to B, B's status naming its one task in `state`
-/// applied: the message, its recipient and the task.
-fn rs_task(rig: &mut LocalRig, host: &mut MbHost, state: WorkState) -> (String, String, String) {
-    let (m, r) = rb_send(rig);
-    let task = rb_task_id(&m, &r);
-    let status = rs_status(rig, host, host_now().wall_ms, (&m, &r, &task), state);
+/// This host's send to B, B's status naming its task in `state` applied: the
+/// item's id, which is its task's.
+fn rs_task(rig: &mut LocalRig, host: &mut MbHost, state: WorkState) -> String {
+    let task = rb_send(rig);
+    let status = rs_status(rig, host, host_now().wall_ms, &task, state);
     rb_receive(rig, host, &[status]);
-    (m, r, task)
+    task
 }
 
-/// A stop row: (kind, task id, state, code, detail).
-type RsRow = (String, Option<String>, String, Option<String>, String);
+/// A cancel's row: (state, code, detail).
+type RsRow = (String, Option<String>, String);
 
-/// What `atem message cancel` says of a stop to B.
-fn rs_said(outcome: StopOutcome) -> Option<RemoteStop> {
-    Some(RemoteStop {
+/// What `atem message cancel` says of a cancel of `task` at B.
+fn rs_said(task: &str, outcome: StopOutcome) -> (String, Option<RemoteStop>) {
+    let stop = RemoteStop {
         host: "host-b".into(),
         outcome,
-    })
+    };
+    (task.into(), Some(stop))
 }
 
-/// The stop rows of `message`.
-fn rs_rows(rig: &LocalRig, message: &str) -> Vec<RsRow> {
-    crate::runtime::delegated::remote_send::rows(
-        &rig.bridge.work.store.as_ref().unwrap().db,
-        message,
-    )
-    .unwrap()
-    .into_iter()
-    .filter(|r| r.kind != "request")
-    .map(|r| (r.kind, r.task_id, r.state, r.code, r.detail))
-    .collect()
+/// The cancel rows of the task `task`.
+fn rs_rows(rig: &LocalRig, task: &str) -> Vec<RsRow> {
+    rs_of_kind(rig, task, "cancel")
 }
 
-/// The state of `message`'s request row to B.
-fn rs_request(rig: &LocalRig, message: &str) -> String {
-    crate::runtime::delegated::remote_send::rows(
-        &rig.bridge.work.store.as_ref().unwrap().db,
-        message,
-    )
-    .unwrap()
-    .into_iter()
-    .find(|r| r.kind == "request")
-    .unwrap()
-    .state
+fn rs_of_kind(rig: &LocalRig, task: &str, kind: &str) -> Vec<RsRow> {
+    rig.bridge
+        .work
+        .store
+        .as_ref()
+        .unwrap()
+        .db
+        .prepare(
+            "SELECT state, code, detail FROM remote_deliveries
+            WHERE task_id=?1 AND kind=?2 ORDER BY created_ms",
+        )
+        .unwrap()
+        .query_map([task, kind], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
 }
 
-/// The engine row of the stop `kind` of `message`: its object id, state,
-/// policy and bytes.
-fn rs_engine(rig: &LocalRig, message: &str, kind: &str) -> (String, String, String, Vec<u8>) {
+/// The engine row of the cancel of `task`: its object id, state, policy and
+/// bytes.
+fn rs_engine(rig: &LocalRig, task: &str) -> (String, String, String, Vec<u8>) {
     rig.bridge
         .work
         .store
@@ -67,39 +64,25 @@ fn rs_engine(rig: &LocalRig, message: &str, kind: &str) -> (String, String, Stri
         .db
         .query_row(
             "SELECT o.object_id, o.state, o.policy, o.bytes FROM remote_deliveries d
-            JOIN mail_outbox o ON o.n=d.outbox_n WHERE d.message_id=?1 AND d.kind=?2",
-            [message, kind],
+            JOIN mail_outbox o ON o.n=d.outbox_n WHERE d.task_id=?1 AND d.kind='cancel'",
+            [task],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .unwrap()
 }
 
-/// B's status of `message` naming `task` (its recipient `recipient`) in
-/// `state`, made `at`.
-fn rs_status(
-    rig: &LocalRig,
-    host: &MbHost,
-    at: u64,
-    (message, recipient, task): (&str, &str, &str),
-    state: WorkState,
-) -> Value {
-    let mut progress = rb_progress(message, recipient, RB_SESSION, state, "on B");
-    progress.task_id = task.into();
+/// B's status of its task `task` in `state`, made `at`.
+fn rs_status(rig: &LocalRig, host: &MbHost, at: u64, task: &str, state: WorkState) -> Value {
+    let mut progress = rb_progress(task, state, "on B");
     if state == WorkState::Completed {
-        progress.result = Some(atem_client::session::messages::ContextReference {
+        progress.result = Some(atem_client::host_mail::status::ContextReference {
             kind: hw::ContextKind::Memory,
             id: "mem_rs".into(),
             version: 1,
             digest: hw::digest(b"done"),
         });
     }
-    let status = rb_status(
-        message,
-        recipient,
-        Delivery::Resolved {
-            tasks: vec![progress],
-        },
-    );
+    let status = rb_status(task, Delivery::Work { work: progress });
     rb_from_b(rig, host, at, &status)
 }
 
@@ -116,10 +99,10 @@ fn a_cancel_is_put_until_a_status_shows_the_task_cancelled() {
         let mut host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let (m, r, task) = rs_task(&mut rig, &mut host, WorkState::Queued);
+        let task = rs_task(&mut rig, &mut host, WorkState::Queued);
         assert_eq!(
             rig.bridge.collab_cancel(None, &task).unwrap(),
-            rs_said(StopOutcome::Sent)
+            rs_said(&task, StopOutcome::Sent)
         );
         let other = Store::open(&root.join("runtime")).unwrap();
         let committed: i64 = other
@@ -132,22 +115,18 @@ fn a_cancel_is_put_until_a_status_shows_the_task_cancelled() {
             .unwrap();
         assert_eq!(committed, 1, "committed before any put");
         assert_eq!(
-            rs_rows(&rig, &m),
+            rs_rows(&rig, &task),
             [(
-                "cancel".into(),
-                Some(task.clone()),
                 "ready".into(),
                 None,
                 "waiting to be put in the host's mailbox".into()
             )]
         );
-        let (id, state, policy, bytes) = rs_engine(&rig, &m, "cancel");
+        let (id, state, policy, bytes) = rs_engine(&rig, &task);
         assert_eq!((state.as_str(), policy.as_str()), ("queued", "repeat"));
         assert_eq!(
             sp_open(&rig, &bytes),
-            atem_client::host_mail::EnvelopePlain::Cancel {
-                task_id: task.clone()
-            }
+            atem_client::host_mail::EnvelopePlain::Cancel { id: task.clone() }
         );
         let object = atem_client::host_mail::parse_object(&bytes).unwrap();
         let (_, body) = atem_client::host_mail::MailBody::from_object(&object).unwrap();
@@ -162,23 +141,23 @@ fn a_cancel_is_put_until_a_status_shows_the_task_cancelled() {
             .db
             .query_row(
                 "SELECT expires_at FROM mail_outbox WHERE object_id=?1",
-                [&m],
+                [&task],
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(body.expires_at, expires, "alive while its message is");
+        assert_eq!(body.expires_at, expires, "alive while its item is");
         // A second cancel while the first stands: nothing more, and it says
         // so (review L4).
         assert_eq!(
             rig.bridge.collab_cancel(None, &task).unwrap(),
-            rs_said(StopOutcome::Pending)
+            rs_said(&task, StopOutcome::Pending)
         );
-        assert_eq!(rs_rows(&rig, &m).len(), 1);
+        assert_eq!(rs_rows(&rig, &task).len(), 1);
         let puts = sp_out(&mut rig);
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0].object().to_json().to_string().into_bytes(), bytes);
         sp_stored(&mut rig, &puts[0]);
-        assert_eq!(rs_rows(&rig, &m)[0].2, "sent");
+        assert_eq!(rs_rows(&rig, &task)[0].0, "sent");
         sp_d(&rig, t + 10 * 60_000);
         let again = sp_out(&mut rig);
         assert_eq!(again.len(), 1, "put again in 10 minutes");
@@ -186,22 +165,20 @@ fn a_cancel_is_put_until_a_status_shows_the_task_cancelled() {
         sp_stored(&mut rig, &again[0]);
         // B's status shows the effect: accepted, put no more.
         let at = host_now().wall_ms + 1;
-        let shown = rs_status(&rig, &host, at, (&m, &r, &task), WorkState::Cancelled);
+        let shown = rs_status(&rig, &host, at, &task, WorkState::Cancelled);
         rb_receive(&mut rig, &mut host, &[shown]);
-        let rows = rs_rows(&rig, &m);
+        let rows = rs_rows(&rig, &task);
         assert_eq!(
-            (rows[0].2.as_str(), rows[0].4.as_str()),
+            (rows[0].0.as_str(), rows[0].2.as_str()),
             ("accepted", "the host's status shows the task cancelled")
         );
-        assert_eq!(rs_engine(&rig, &m, "cancel").1, "done");
-        // `atem message status` shows it under its task.
-        let view = rig.bridge.collab_status(None, Some(&m)).unwrap();
+        assert_eq!(rs_engine(&rig, &task).1, "done");
+        // `atem message status` shows it under its item.
+        let view = rig.bridge.collab_status(None, &task).unwrap();
         assert_eq!(
-            view[0].remote[0].tasks[0].stops,
-            [crate::runtime::collab::RemoteStopView {
-                kind: "cancel".into(),
+            view.cancels,
+            [crate::runtime::collab::CancelView {
                 state: "accepted".into(),
-                code: None,
                 detail: "the host's status shows the task cancelled".into(),
             }]
         );
@@ -226,9 +203,9 @@ fn a_stop_the_host_refuses_by_its_own_id_is_put_no_more() {
         let mut host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let (m, _, task) = rs_task(&mut rig, &mut host, WorkState::Blocked);
+        let task = rs_task(&mut rig, &mut host, WorkState::Blocked);
         rig.bridge.collab_cancel(None, &task).unwrap();
-        let (id, ..) = rs_engine(&rig, &m, "cancel");
+        let (id, ..) = rs_engine(&rig, &task);
         let refusal = ResultPlain::Refusal {
             object_id: id.clone(),
             refused: "busy".into(),
@@ -236,17 +213,16 @@ fn a_stop_the_host_refuses_by_its_own_id_is_put_no_more() {
         let object = rb_from_b(&rig, &host, t, &refusal);
         rb_receive(&mut rig, &mut host, &[object]);
         assert_eq!(
-            rs_rows(&rig, &m),
+            rs_rows(&rig, &task),
             [(
-                "cancel".into(),
-                Some(task),
                 "refused".into(),
                 Some("busy".into()),
                 "refused by the host (busy)".into()
             )]
         );
-        assert_eq!(rs_engine(&rig, &m, "cancel").1, "done");
-        assert_eq!(rs_request(&rig, &m), "accepted", "the request's row");
+        assert_eq!(rs_engine(&rig, &task).1, "done");
+        let request = rs_of_kind(&rig, &task, "request");
+        assert_eq!(request[0].0, "accepted", "the request's row");
     });
 }
 
@@ -261,7 +237,7 @@ fn who_may_stop_a_remote_task_and_when() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         sp_d(&rig, host_now().wall_ms);
-        let (m, _, task) = rs_task(&mut rig, &mut host, WorkState::Queued);
+        let task = rs_task(&mut rig, &mut host, WorkState::Queued);
         let stranger = SessionId::parse("ses-zzzzzzzzzzzz").unwrap();
         assert_eq!(
             rig.bridge
@@ -269,13 +245,13 @@ fn who_may_stop_a_remote_task_and_when() {
                 .unwrap_err()
                 .to_string(),
             format!(
-                "task {task} is not one of this session's messages; only the session that sent it (or the owner, outside any session) cancels it"
+                "item {task} wasn't sent by this session; only the session that sent it (or the owner, outside any session) cancels it"
             )
         );
-        assert!(rs_rows(&rig, &m).is_empty());
+        assert!(rs_rows(&rig, &task).is_empty());
         let sid = rig.sid.clone();
         assert!(rig.bridge.collab_cancel(Some(&sid), &task).is_ok());
-        assert_eq!(rs_rows(&rig, &m).len(), 1);
+        assert_eq!(rs_rows(&rig, &task).len(), 1);
         // Started at B, or ended there: not cancelled, nothing kept.
         for (state, name) in [
             (WorkState::Submitted, "submitted"),
@@ -283,7 +259,7 @@ fn who_may_stop_a_remote_task_and_when() {
             (WorkState::Failed, "failed"),
             (WorkState::OutcomeUnknown, "outcome_unknown"),
         ] {
-            let (m, _, task) = rs_task(&mut rig, &mut host, state);
+            let task = rs_task(&mut rig, &mut host, state);
             let refused = rig.bridge.collab_cancel(None, &task);
             assert_eq!(
                 refused.unwrap_err().to_string(),
@@ -291,13 +267,13 @@ fn who_may_stop_a_remote_task_and_when() {
                     "task {task} on host host-b is {name}; only a task that hasn't started can be cancelled"
                 )
             );
-            assert!(rs_rows(&rig, &m).is_empty(), "{state:?}");
+            assert!(rs_rows(&rig, &task).is_empty(), "{state:?}");
         }
     });
 }
 
 /// A stop that can't be sealed now (B no longer a current host at its
-/// generation) is refused with why, nothing kept; one past its message's
+/// generation) is refused with why, nothing kept; one past its item's
 /// expiry too.
 #[test]
 fn a_stop_that_cant_go_is_refused_with_why() {
@@ -307,14 +283,14 @@ fn a_stop_that_cant_go_is_refused_with_why() {
         let mut host = sp_host(&mut rig, root, &os);
         let t = host_now().wall_ms;
         sp_d(&rig, t);
-        let (m, _, task) = rs_task(&mut rig, &mut host, WorkState::Queued);
+        let task = rs_task(&mut rig, &mut host, WorkState::Queued);
         sp_d(&rig, t + 2 * HOUR);
         assert_eq!(
             rig.bridge
                 .collab_cancel(None, &task)
                 .unwrap_err()
                 .to_string(),
-            format!("task {task}'s message expired")
+            format!("task {task} expired")
         );
         sp_d(&rig, t);
         sign_and_carry(
@@ -332,6 +308,6 @@ fn a_stop_that_cant_go_is_refused_with_why() {
                 .to_string(),
             "host host-b is no longer a current host at trust generation 1"
         );
-        assert!(rs_rows(&rig, &m).is_empty());
+        assert!(rs_rows(&rig, &task).is_empty());
     });
 }

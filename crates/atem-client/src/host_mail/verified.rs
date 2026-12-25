@@ -155,9 +155,7 @@ mod tests {
 
     fn request(r: &Rig) -> SignedObject {
         let f = r.fields();
-        let plain = EnvelopePlain::Request {
-            message: message(&f),
-        };
+        let plain = EnvelopePlain::Request(crate::host_mail::test_support::request());
         seal_envelope(&r.sender, &r.host_key, &f, &plain, &r.enc_pub).unwrap()
     }
 
@@ -182,16 +180,21 @@ mod tests {
         let verified = VerifiedMail::verify(&parsed, &r.host_key_public()).unwrap();
         assert_eq!(
             unseal_envelope(&r.receiver, &r.enc_key, &verified).unwrap(),
-            EnvelopePlain::Request {
-                message: message(&f)
-            }
+            EnvelopePlain::Request(crate::host_mail::test_support::request())
         );
 
         let status = ResultPlain::Refusal {
             object_id: ID2.into(),
             refused: "invalid_request".into(),
         };
-        let result = seal_result(&r.sender, &r.host_key, &f, &status, &r.enc_pub).unwrap();
+        let result = seal_result(
+            &r.sender,
+            &r.host_key,
+            &r.result_fields(),
+            &status,
+            &r.enc_pub,
+        )
+        .unwrap();
         let verified = VerifiedMail::verify(&result, &r.host_key_public()).unwrap();
         assert_eq!(verified.kind(), MailKind::Result);
         assert_eq!(
@@ -244,7 +247,12 @@ mod tests {
             VerifiedMail::verify(&moved, &key).map(|_| ()),
             Err(Error::BadSignature)
         );
-        let retyped = edited(&object, |v| v["body"]["type"] = json!("atem-result"));
+        let retyped = edited(&object, |v| {
+            let body = v["body"].as_object_mut().unwrap();
+            body.insert("type".into(), json!("atem-result"));
+            body.remove("kind");
+            body.remove("project_id");
+        });
         assert_eq!(
             VerifiedMail::verify(&retyped, &key).map(|_| ()),
             Err(Error::BadSignature)
@@ -282,7 +290,7 @@ mod tests {
             r.enc_pub.as_32().unwrap(),
             &crate::host_mail::seal_info(MailKind::Envelope, &f),
             b"",
-            br#"{"kind":"cancel","task_id":"7a2d3b5f-4c8e-4f9b-8d12-3e6a8b0c4d5f"}"#,
+            br#"{"id":"7a2d3b5f-4c8e-4f9b-8d12-3e6a8b0c4d5f","kind":"cancel"}"#,
         )
         .unwrap();
         let mut flipped = sealed.clone();
@@ -317,9 +325,7 @@ mod tests {
         let r = Rig::new();
         let f = r.fields();
         let key = r.host_key_public();
-        let plain = EnvelopePlain::Cancel {
-            task_id: ID2.into(),
-        };
+        let plain = EnvelopePlain::Cancel { id: ID2.into() };
         let mut attacker = SoftwareKeys::new();
         attacker
             .generate(KeyId::new("attacker"), Alg::Ed25519)

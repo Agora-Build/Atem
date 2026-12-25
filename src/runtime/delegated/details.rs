@@ -1,6 +1,7 @@
 //! The `detail` texts of the delegated lifecycle, exactly as host-work-v1
 //! §11.6 "Details" gives them: display text clients don't parse, whose
-//! texts are exact. A test compares them with the table, byte for byte.
+//! texts are exact. (`no agent running` and `several agents match: …` are
+//! contract texts of the shared core's, `atem_client::session::items::Reason`.) A test compares them with the table, byte for byte.
 
 /// `blocked`: the sender is held (a `hold` record).
 pub const PAUSED: &str = "paused";
@@ -28,8 +29,9 @@ pub const SENDER_REVOKED: &str = "sender revoked";
 /// sender and this host are no longer in one project with messaging on
 /// (designs/projects.md §6).
 pub const AUTHORIZATION_NARROWED: &str = "sender's authorization narrowed";
-/// `failed`: the route's revision, principals or profile changed.
-pub const ROUTE_CHANGED: &str = "route changed";
+/// `failed`: a launch's profile, or its workspace, is no longer the one it
+/// was approved for.
+pub const PROFILE_CHANGED: &str = "profile changed";
 /// `failed`: a frozen, faulted or held device list.
 pub const AUTHORITY_CHANGED: &str = "sender's authority changed";
 /// `failed`: 8 attempts.
@@ -120,7 +122,7 @@ pub const ALL: [&str; 26] = [
     JOURNAL_HALTED,
     SENDER_REVOKED,
     AUTHORIZATION_NARROWED,
-    ROUTE_CHANGED,
+    PROFILE_CHANGED,
     AUTHORITY_CHANGED,
     TOO_MANY_ATTEMPTS,
     EXPIRED_BEFORE_THE_SPAWN,
@@ -189,7 +191,7 @@ mod tests {
             (blocked, vec![JOURNAL_HALTED]),
             ("`cancelled`", vec![SENDER_REVOKED]),
             (failed, vec![AUTHORIZATION_NARROWED]),
-            (failed, vec![ROUTE_CHANGED]),
+            (failed, vec![PROFILE_CHANGED]),
             (failed, vec![AUTHORITY_CHANGED]),
             (failed, vec![TOO_MANY_ATTEMPTS]),
             (failed, vec![EXPIRED_BEFORE_THE_SPAWN]),

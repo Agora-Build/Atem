@@ -7,11 +7,10 @@
 //!   the host's device list: still a member under that key (a new key is a
 //!   new member, R9.2), no `revoke` record, its grant unexpired, `notify`
 //!   and `prompt` in that grant, and the grant still covering the task's
-//!   target (design I.3.3: "readable within the new grant"; a `projects`
-//!   scope by the project the task's session belongs to,
-//!   designs/projects.md §4). A changed `control_gen` doesn't forbid
-//!   anything (a renewal, any `set_roles`), and neither does a route
-//!   change (I.4.5). A browser grant is the sender of its own tasks: its
+//!   target (design I.3.3: "readable within the new grant"): the session
+//!   its agent is and the project that one belongs to, or what its address
+//!   names while it has no agent (`StartTask::reaches`). A changed `control_gen` doesn't forbid
+//!   anything (a renewal, any `set_roles`; I.4.5). A browser grant is the sender of its own tasks: its
 //!   channel's authority is its grant's, resolved for each request (R9.6),
 //!   and the grant never changes. `local` has no channel: the sending
 //!   session and the owner's terminal ask on the host's own socket
@@ -99,8 +98,8 @@ pub struct Grounds<'a> {
     /// The time a grant's expiry is compared with: the host's wall clock,
     /// or the delegated clock's `D` when that is later.
     pub now_ms: u64,
-    /// The project the task's session belongs to (designs/projects.md §4;
-    /// none: it belongs to none, and a `projects` scope leaves it out).
+    /// The task's project (`StartTask::reaches`; none: its session belongs to
+    /// none, and a `projects` scope leaves it out).
     pub project: Option<&'a str>,
 }
 
@@ -233,34 +232,6 @@ fn sender_authority(
     Ok(())
 }
 
-/// Who a caller is to a message's tasks together (`message_query`
-/// and a `message_publish` retry), from what [`interaction`] said of each:
-/// every task must let it through; a refusal that stands (`forbidden`) is
-/// answered whatever the recipients' order, before one that can't be
-/// decided yet (`busy`), so a caller that would be refused anyway isn't
-/// told to retry (Task 32 re-review N3). With none refused: the owner when
-/// any task saw the owner in it.
-pub fn every_caller(
-    each: impl IntoIterator<Item = Result<Caller, Refused>>,
-) -> Result<Caller, Refused> {
-    let mut caller = Caller::Sender;
-    let mut undecided = None;
-    for one in each {
-        match one {
-            Ok(Caller::Owner) => caller = Caller::Owner,
-            Ok(Caller::Sender) => {}
-            Err(refused) if refused.code() == "busy" => {
-                undecided.get_or_insert(refused);
-            }
-            Err(refused) => return Err(refused),
-        }
-    }
-    match undecided {
-        Some(refused) => Err(refused),
-        None => Ok(caller),
-    }
-}
-
 /// A native member holding `control` at the head, under its own key: the
 /// owner's voice (design I.4.5).
 pub fn owner(caller_principal: &str, caller_key: &[u8], list: &Membership) -> bool {
@@ -284,38 +255,6 @@ mod tests {
     const HOST: &str = "host-i";
     const S1: &str = "ses-aaaaaaaaaaaa";
     const S2: &str = "ses-bbbbbbbbbbbb";
-
-    /// Task 32 re-review N3: a message's tasks answer as one: a definitive
-    /// refusal (`forbidden`) wins over one that can't be decided yet
-    /// (`busy`) whatever the order of the recipients; otherwise the first
-    /// `busy`; with none, the owner when any task saw one.
-    #[test]
-    fn a_definitive_refusal_wins_over_busy_in_either_order() {
-        use Refused::*;
-        let both = |a: Result<Caller, Refused>, b| {
-            (
-                every_caller([a, b]).map_err(Refused::code),
-                every_caller([b, a]).map_err(Refused::code),
-            )
-        };
-        assert_eq!(
-            both(Err(Unchecked), Err(NotCovered)),
-            (Err("forbidden"), Err("forbidden"))
-        );
-        assert_eq!(
-            both(Err(Unchecked), Err(Revoked)),
-            (Err("forbidden"), Err("forbidden"))
-        );
-        assert_eq!(
-            both(Ok(Caller::Sender), Err(Unchecked)),
-            (Err("busy"), Err("busy"))
-        );
-        assert_eq!(
-            both(Ok(Caller::Sender), Ok(Caller::Owner)),
-            (Ok(Caller::Owner), Ok(Caller::Owner))
-        );
-        assert_eq!(every_caller([]), Ok(Caller::Sender));
-    }
 
     /// A bot expiry a day ahead (the verifier's limit is 90 days).
     fn later() -> u64 {

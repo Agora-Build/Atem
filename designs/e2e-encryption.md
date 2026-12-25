@@ -5005,13 +5005,15 @@ another origin.
 ### Commands
 
 atem, read-only (needs a pairing: `auth::require_pairing`).
-Built: `atem cred get`, `atem cred list` and `atem cred default`, with the
-exit codes below (their Station calls over HTTP), `atem
+Built: `atem cred get`, `atem cred run`, `atem cred list` and `atem cred
+default`, with the exit codes below (their Station calls over HTTP), `atem
 cred unlock` and `atem cred lock`, and `atem status` shows the lock state, since when and why. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--repo <remote>] [--project <address>] [--global]
                       # value only → stdout (an Agora connection: its App ID)
+atem cred run <name>… [--env-file <file>] -- <command>
+                      # the command with them in its environment (credentials.md "`atem cred run`")
 atem cred list [<name or service>] [--repo <remote>] [--project <address>] [--global]
                       # name, service, where, usable here, description; never values
 atem cred default <service>[:<name>] [--clear]
@@ -5230,8 +5232,8 @@ constant time.
 **As built** (Atem's readings where the text above leaves a case open,
 for Astation's confirmation):
 - **Which launches.** Every launch of a profile listing `credentials`:
-  `host_launch` (naming it or defaulting to it), a local route's or a host
-  sender's launch on message, a delegated sender's launch. A Claude profile
+  `host_launch` (naming it or defaulting to it), a delegated sender's
+  launch. A Claude profile
   whose `args` pass `--settings` is skipped when `runtime.toml` loads (and
   so is a Codex `credentials` profile whose `args` pass `codex_args`'s,
   "Codex" below); a launch whose
@@ -5312,8 +5314,9 @@ for Astation's confirmation):
   answer to a refresh asked before it is ignored, so a resolve that finished
   just after the lock never brings the key back.
 - **Debug builds only:** `ATEM_TEST_CRED_UPSTREAM=http://127.0.0.1:<port>`,
-  read once by the runtime, points a resolved credential at a loopback fake
-  (the worker's proxy then allows `http` to it) with a dummy value,
+  read once by the runtime, and by `atem cred run` for a connection, points
+  a resolved credential at a loopback fake (the key proxy then allows `http`
+  to it) with a dummy value,
   `atem-test-<SHA-256 of the value>`, never the value itself; and
   `ATEM_TEST_CRED_REFRESH_MS`, read by the worker, shortens its refresh and
   its answer wait; both for the binary tests.

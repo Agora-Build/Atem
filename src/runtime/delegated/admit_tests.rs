@@ -9,8 +9,8 @@
 // starts with `ad_`.
 
 use crate::runtime::delegated::admit;
+use atem_client::host_mail::status::{Delivery, RecipientReceipt, WorkProgress};
 use atem_client::host_mail::{EnvelopePlain, ResultPlain};
-use atem_client::session::messages::{Delivery, RecipientReceipt, WorkProgress};
 
 /// B as this host's own host senders' tests name it.
 const AD_B: &str = "host-b";
@@ -20,49 +20,45 @@ fn ad_here(rig: &LocalRig) -> HostTarget {
     rig.bridge.work_host()
 }
 
-/// B's Message to this host, one recipient per destination: fresh ids,
-/// alive an hour.
-fn ad_message(rig: &LocalRig, destinations: Vec<Destination>) -> Message {
-    let now = host_now().wall_ms;
-    Message {
-        message_id: uuid::Uuid::new_v4().to_string(),
-        workflow_id: uuid::Uuid::new_v4().to_string(),
-        sender: "host:host-b".into(),
-        kind: Default::default(),
-        reply_to: None,
+/// B's task for project `build` on this host: fresh ids, alive an hour.
+fn ad_item(rig: &LocalRig) -> WorkTask {
+    let aim = Aim::Project {
+        project_id: mb_item().project_id,
+        repo: None,
+        session: None,
+    };
+    WorkTask {
+        target: Target::new(ad_here(rig), aim).unwrap(),
+        expires_at: host_now().wall_ms + HOUR,
+        prompt: "AD_TASK".into(),
+        ..rig.task()
+    }
+}
+
+/// `item` as B's `request` carries it.
+fn ad_plain(item: &WorkTask) -> EnvelopePlain {
+    let Aim::Project { repo, session, .. } = item.target.aim().clone() else {
+        panic!("a project's");
+    };
+    EnvelopePlain::Request(atem_client::host_mail::ItemRequest {
+        target: atem_client::host_mail::SealedTarget { repo, session },
+        workflow_id: item.workflow_id.clone(),
         from_session: None,
-        created_at: now - 1_000,
-        expires_at: now + HOUR,
-        recipients: destinations
-            .into_iter()
-            .map(|destination| Recipient {
-                recipient_id: uuid::Uuid::new_v4().to_string(),
-                host: ad_here(rig),
-                destination,
-            })
-            .collect(),
-        text: "AD_TASK".into(),
-        context: vec![],
-        mark: None,
-    }
+        text: item.prompt.clone(),
+        context: item.context.clone(),
+        reply_to: None,
+    })
 }
 
-fn ad_select(selectors: &[&str], budget: u32) -> Destination {
-    Destination::Select {
-        selectors: selectors.iter().map(|s| s.to_string()).collect(),
-        budget,
-        launch: false,
-    }
-}
-
-/// `plain` as B's envelope `id` to this host (its times `created_at` and
-/// `expires_at`), signed at this list's head, sealed with the shared core.
+/// `plain`, about `item`, as B's envelope `id` to this host (its times
+/// `created_at` and `expires_at`), signed at this list's head, sealed with the shared core.
 fn ad_seal(
     rig: &LocalRig,
     host: &MbHost,
     id: &str,
     created_at: u64,
     expires_at: u64,
+    item: atem_client::host_mail::MailItem,
     plain: &EnvelopePlain,
 ) -> Value {
     let list = rig.bridge.membership.as_ref().unwrap().membership();
@@ -82,6 +78,7 @@ fn ad_seal(
         created_at,
         expires_at,
         signed_at_head: list.head(),
+        item: Some(item),
     };
     atem_client::host_mail::seal_envelope(
         &host.sender,
@@ -94,17 +91,16 @@ fn ad_seal(
     .to_json()
 }
 
-/// B's request of `message`.
-fn ad_request(rig: &LocalRig, host: &MbHost, message: &Message) -> Value {
+/// B's request of `item`.
+fn ad_request(rig: &LocalRig, host: &MbHost, item: &WorkTask) -> Value {
     ad_seal(
         rig,
         host,
-        &message.message_id,
-        message.created_at,
-        message.expires_at,
-        &EnvelopePlain::Request {
-            message: message.clone(),
-        },
+        &item.task_id,
+        host_now().wall_ms - 1_000,
+        item.expires_at,
+        mb_item(),
+        &ad_plain(item),
     )
 }
 
@@ -146,16 +142,16 @@ fn ad_deliver(rig: &mut LocalRig, host: &mut MbHost, objects: &[Value]) {
     }
 }
 
-/// `plain`, B's object `id`, written into the inbox as the mailbox writes
-/// an opened one (signed at this list's head unless `signed_seq`).
+/// `mail`, B's object `id`, written into the inbox as the mailbox writes an
+/// opened one (signed at this list's head unless `signed_seq`).
 fn ad_inbox(
     rig: &LocalRig,
     id: &str,
     expires_at: u64,
     signed_seq: Option<u64>,
-    plain: &EnvelopePlain,
+    mail: &admit::Mail,
 ) {
-    ad_inbox_from(rig, AD_B, id, expires_at, signed_seq, plain);
+    ad_inbox_from(rig, AD_B, id, expires_at, signed_seq, mail);
 }
 
 /// [`ad_inbox`] of `sender`'s object.
@@ -165,14 +161,9 @@ fn ad_inbox_from(
     id: &str,
     expires_at: u64,
     signed_seq: Option<u64>,
-    plain: &EnvelopePlain,
+    mail: &admit::Mail,
 ) {
     let seq = signed_seq.unwrap_or_else(|| rig.bridge.membership.as_ref().unwrap().head().seq);
-    let kind = match plain {
-        EnvelopePlain::Request { .. } => "request",
-        EnvelopePlain::Cancel { .. } => "cancel",
-        EnvelopePlain::Complete { .. } => "complete",
-    };
     rig.bridge
         .work
         .store
@@ -185,8 +176,8 @@ fn ad_inbox_from(
             rusqlite::params![
                 sender,
                 id,
-                kind,
-                plain.to_bytes().unwrap().as_slice(),
+                mail.kind(),
+                serde_json::to_vec(mail).unwrap(),
                 expires_at,
                 format!("x-{id}"),
                 seq
@@ -195,31 +186,24 @@ fn ad_inbox_from(
         .unwrap();
 }
 
-/// B's request of `message`, written into the inbox.
-fn ad_inbox_request(rig: &LocalRig, message: &Message) {
-    ad_inbox(
-        rig,
-        &message.message_id,
-        message.expires_at,
-        None,
-        &EnvelopePlain::Request {
-            message: message.clone(),
-        },
-    );
+/// B's request of `item`, written into the inbox.
+fn ad_inbox_request(rig: &LocalRig, item: &WorkTask) {
+    let mail = admit::Mail::Request {
+        task: Box::new(item.clone()),
+        from_session: None,
+    };
+    ad_inbox(rig, &item.task_id, item.expires_at, None, &mail);
 }
 
 /// B's `cancel` of `task_id`, written into the inbox: its object id.
 fn ad_inbox_cancel(rig: &LocalRig, task_id: &str, expires_at: u64) -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    let plain = EnvelopePlain::Cancel {
-        task_id: task_id.into(),
-    };
-    ad_inbox(rig, &id, expires_at, None, &plain);
+    let mail = admit::Mail::Cancel { id: task_id.into() };
+    ad_inbox(rig, &id, expires_at, None, &mail);
     id
 }
 
-/// A result snapshot, as a resolution or a `complete` plaintext carries
-/// one.
+/// A result snapshot, as a completed task carries one.
 fn ad_snapshot() -> hw::ContextSnapshot {
     hw::ContextSnapshot {
         kind: hw::ContextKind::Memory,
@@ -283,26 +267,29 @@ fn ad_latest(rig: &LocalRig) -> ResultPlain {
     ad_statuses(rig).pop().expect("a status").1
 }
 
-/// The receipts of `message`'s latest status.
-fn ad_receipts(rig: &LocalRig, message: &Message) -> Vec<RecipientReceipt> {
-    ad_statuses(rig)
+/// `item`'s latest status: its one receipt.
+fn ad_receipt(rig: &LocalRig, item: &WorkTask) -> RecipientReceipt {
+    let mut receipts = ad_statuses(rig)
         .into_iter()
         .rev()
         .find_map(|(_, plain)| match plain {
             ResultPlain::Status {
                 message_id,
                 recipients,
-            } if message_id == message.message_id => Some(recipients),
+            } if message_id == item.task_id => Some(recipients),
             _ => None,
         })
-        .expect("a status of the message")
+        .expect("a status of the item");
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].recipient_id, item.task_id);
+    receipts.remove(0)
 }
 
-/// A recipient's resolved tasks.
-fn ad_resolved(receipt: &RecipientReceipt) -> &[WorkProgress] {
-    match &receipt.delivery {
-        Delivery::Resolved { tasks } => tasks,
-        other => panic!("not resolved: {other:?}"),
+/// `item`'s task, as its latest status has it.
+fn ad_progress(rig: &LocalRig, item: &WorkTask) -> WorkProgress {
+    match ad_receipt(rig, item).delivery {
+        Delivery::Work { work } => work,
+        other => panic!("not a task's: {other:?}"),
     }
 }
 
@@ -322,25 +309,20 @@ fn ad_gate_for(rig: &LocalRig, host_id: &str) -> bool {
     )
 }
 
-/// The tasks of `message` on this host.
-fn ad_tasks(rig: &LocalRig, message: &Message) -> Vec<WorkRecord> {
-    let db = &rig.bridge.work.store.as_ref().unwrap().db;
-    let mut q = db
-        .prepare(
-            "SELECT record FROM work WHERE json_extract(record,'$.message.message_id')=?1
-            ORDER BY rowid",
-        )
-        .unwrap();
-    q.query_map([&message.message_id], |r| r.get::<_, String>(0))
-        .unwrap()
-        .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
-        .collect()
+/// The task of `item` on this host, if it was admitted.
+fn ad_work(rig: &LocalRig, item: &WorkTask) -> Option<WorkRecord> {
+    let store = rig.bridge.work.store.as_ref().unwrap();
+    store.work(&item.task_id).unwrap()
 }
 
 /// `task`'s state set by hand (as a dispatch or a reply would move it).
 fn ad_set_state(rig: &LocalRig, task: &WorkRecord, state: WorkState) {
     let mut r = task.clone();
     r.status.state = state;
+    // Dispatched: it has its agent.
+    if r.agent.is_none() {
+        rig.bridge.record_agent(&mut r, rig.agent());
+    }
     // A completed task carries its result.
     r.status.result = (state == WorkState::Completed).then(ad_snapshot);
     rig.bridge
@@ -352,19 +334,17 @@ fn ad_set_state(rig: &LocalRig, task: &WorkRecord, state: WorkState) {
         .unwrap();
 }
 
-/// A status's single recipient's single task, with its state.
-fn ad_one_state(rig: &LocalRig, message: &Message) -> (WorkState, String) {
-    let receipts = ad_receipts(rig, message);
-    let task = &ad_resolved(&receipts[0])[0];
-    (task.state, task.detail.clone())
+/// `item`'s latest status: its task's state and detail.
+fn ad_one_state(rig: &LocalRig, item: &WorkTask) -> (WorkState, String) {
+    let task = ad_progress(rig, item);
+    (task.state, task.detail)
 }
 
-/// A request to this host's agents (`atem:host`) through the mailbox
-/// becomes one task, delegated as host B's (its admission recorded from
-/// B's membership epoch, through the first route its session matches), the
-/// message's record and its status, all in one commit (read by another connection) with the inbox row gone; the
-/// status is a `resolved` receipt naming the selector task id (§11.5's
-/// derivation, checked against the shared vector) and put until stored.
+/// A request through the mailbox becomes one task under the item's own id,
+/// delegated as host B's (its admission recorded from B's membership epoch),
+/// its agent not looked for yet, and its status, all in one commit (read by
+/// another connection) with the inbox row gone; the status names the item's
+/// task and is put until stored.
 /// Until it is admitted, its row holds B's task starts only; admitted, with
 /// the head read, B's gate opens too.
 #[test]
@@ -373,21 +353,21 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 4)]);
-        let object = ad_request(&rig, &host, &message);
+        let item = ad_item(&rig);
+        let object = ad_request(&rig, &host, &item);
         ad_deliver(&mut rig, &mut host, &[object]);
         assert_eq!(ad_inbox_rows(&rig), 1, "opened, waiting for admission");
         assert!(!mb_gate(&rig), "B's row holds B's starts");
         assert!(ad_gate_for(&rig, "host-c"), "only B's");
         // A status that can't be written undoes the whole admission: no
-        // message, no task, the inbox row kept for the next pass.
+        // task, the inbox row kept for the next pass.
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
         db.execute_batch(
             "CREATE TRIGGER t_block BEFORE INSERT ON mail_outbox BEGIN SELECT RAISE(ABORT,'blocked'); END;",
         )
         .unwrap();
         ad_admit(&mut rig);
-        let counts = |rig: &LocalRig| -> (i64, i64, i64) {
+        let counts = |rig: &LocalRig| -> (i64, i64) {
             rig.bridge
                 .work
                 .store
@@ -395,19 +375,18 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
                 .unwrap()
                 .db
                 .query_row(
-                    "SELECT (SELECT count(*) FROM messages),
-                        (SELECT count(*) FROM work WHERE json_extract(record,'$.principal')='host:host-b'),
+                    "SELECT (SELECT count(*) FROM work WHERE json_extract(record,'$.principal')='host:host-b'),
                         (SELECT count(*) FROM mailbox_inbox)",
                     [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .unwrap()
         };
-        assert_eq!(counts(&rig), (0, 0, 1), "nothing of it committed");
+        assert_eq!(counts(&rig), (0, 1), "nothing of it committed");
         let db = &rig.bridge.work.store.as_ref().unwrap().db;
         db.execute_batch("DROP TRIGGER t_block;").unwrap();
         ad_admit(&mut rig);
-        assert_eq!(counts(&rig), (1, 1, 0), "admitted at the next try");
+        assert_eq!(counts(&rig), (1, 0), "admitted at the next try");
         let other = Store::open(&root.join("runtime")).unwrap();
         let (tasks, inbox, statuses): (i64, i64, i64) = other
             .db
@@ -420,287 +399,133 @@ fn a_request_is_admitted_with_its_status_in_one_commit() {
             )
             .unwrap();
         assert_eq!((tasks, inbox, statuses), (1, 0, 1));
-        let task = &ad_tasks(&rig, &message)[0];
+        let task = ad_work(&rig, &item).unwrap();
         assert_eq!(task.principal, "host:host-b");
-        assert_eq!(task.route, Some(accepted_route("r")));
-        assert_eq!(task.status.state, WorkState::Queued);
-        assert_eq!(task.task.target.session_id, rig.sid.as_str());
+        assert_eq!(task.task, item);
+        assert_eq!((task.agent, task.status.state), (None, WorkState::Queued));
         let admission = &task.delegated;
         assert_eq!(admission.principal, "host:host-b");
         let epoch = host.s.log.log.host_membership_epoch("host-b").unwrap();
         assert_eq!(admission.host_admitted(), Some(("host-b", epoch)));
-        let expected = atem_client::session::select::selector_task_id(
-            &message.message_id,
-            &message.recipients[0].recipient_id,
-            rig.sid.as_str(),
-        );
-        assert_eq!(task.task.task_id, expected);
-        // The derivation admission calls is §11.5's (its shared vector).
-        assert_eq!(
-            atem_client::session::select::selector_task_id(
-                "3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
-                "7c6b5a49-3827-4e16-9d05-f4e3d2c1b0a9",
-                "ses-ab23cd45ef67"
-            ),
-            "80160896-4fcd-5e6e-adac-98bac5497321"
-        );
-        let receipts = ad_receipts(&rig, &message);
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(receipts[0].recipient_id, message.recipients[0].recipient_id);
-        let resolved = ad_resolved(&receipts[0]);
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].task_id, expected);
-        assert_eq!(resolved[0].state, WorkState::Queued);
+        let shown = ad_progress(&rig, &item);
+        assert_eq!(shown.task_id, item.task_id);
+        assert_eq!(shown.state, WorkState::Queued);
         assert_eq!(ad_statuses(&rig)[0].0, "queued", "put until stored");
         assert!(mb_gate(&rig), "B's row decided, the head read");
     });
 }
 
-/// §11.5 "Status forms": a selector matching no agent is `no_match`; an
-/// agent recipient through a route that isn't at the revision it names is
-/// `refused{forbidden}`; once no project with `messaging` holds B and this
-/// host, a `select` and a host notice are `refused{forbidden}`. Nothing is
-/// queued for any of them.
+/// Nothing of B's is taken that this host's list doesn't allow under the
+/// item's own project (designs/projects.md §6), whatever other project holds
+/// both hosts: a project with messaging off, or one that isn't live, is
+/// `forbidden`; an item for this host at another trust generation is
+/// `stale_target`. Each is refused by the item's id, and nothing is queued.
 #[test]
-fn select_resolves_to_no_match_or_forbidden() {
+fn a_request_its_project_doesnt_allow_is_refused() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let none = ad_message(&rig, vec![ad_select(&["tag:nobody"], 4)]);
-        ad_inbox_request(&rig, &none);
-        ad_admit(&mut rig);
-        let receipts = ad_receipts(&rig, &none);
-        assert_eq!(receipts[0].delivery, Delivery::NoMatch {});
-        // An agent recipient through `rh` at a revision it isn't at.
-        let host_target = ad_here(&rig);
-        let agent = Destination::Agent {
-            route_id: "rh".into(),
-            route_revision: 9,
-            target: wire::Target {
-                account_id: host_target.account_id.clone(),
-                atem_device_id: host_target.atem_device_id.clone(),
-                host_trust_gen: host_target.host_trust_gen,
-                session_id: rig.sid.to_string(),
-                process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-            },
+        let refused = |rig: &mut LocalRig, item: WorkTask, code: &str| {
+            ad_inbox_request(rig, &item);
+            ad_admit(rig);
+            assert_eq!(
+                ad_latest(rig),
+                ResultPlain::Refusal {
+                    object_id: item.task_id.clone(),
+                    refused: code.into()
+                }
+            );
+            assert!(ad_work(rig, &item).is_none());
+            assert_eq!(ad_inbox_rows(rig), 0);
         };
-        let stale_route = ad_message(&rig, vec![agent]);
-        ad_inbox_request(&rig, &stale_route);
-        ad_admit(&mut rig);
-        assert_eq!(
-            ad_receipts(&rig, &stale_route)[0].delivery,
-            Delivery::Refused {
-                code: "forbidden".into()
-            }
-        );
-        // The project's messaging turned off: nothing from B is taken.
+        let under = |rig: &LocalRig, project: &str| {
+            let mut item = ad_item(rig);
+            let aim = Aim::Project {
+                project_id: crate::session_protocol::membership::r9log::project_id(project),
+                repo: None,
+                session: None,
+            };
+            item.target = Target::new(ad_here(rig), aim).unwrap();
+            item
+        };
+        let none = under(&rig, "no such project");
+        refused(&mut rig, none, "forbidden");
+        let mut stale = ad_item(&rig);
+        let here = HostTarget {
+            host_trust_gen: 2,
+            ..ad_here(&rig)
+        };
+        stale.target = Target::new(here, stale.target.aim().clone()).unwrap();
+        refused(&mut rig, stale, "stale_target");
+        // `build`'s messaging turned off, `more` holding both with it on.
+        let more = hs_project("more", "more", &["host", "host-b"], true);
+        sign_and_carry(&mut rig, &mut host.s, more);
         sign_and_carry(&mut rig, &mut host.s, hs_muted());
         rig.bridge.sync_list_view();
         mb_tick(&mut rig, &mut host, 0);
-        let muted = ad_message(&rig, vec![ad_select(&["atem:host"], 4), Destination::Host]);
-        ad_inbox_request(&rig, &muted);
+        let muted = ad_item(&rig);
+        refused(&mut rig, muted, "forbidden");
+        let other = under(&rig, "more");
+        ad_inbox_request(&rig, &other);
         ad_admit(&mut rig);
-        let receipts = ad_receipts(&rig, &muted);
-        for receipt in &receipts {
-            assert_eq!(
-                receipt.delivery,
-                Delivery::Refused {
-                    code: "forbidden".into()
-                }
-            );
-        }
-        assert_eq!(receipts.len(), 2);
-        for m in [&none, &stale_route, &muted] {
-            assert!(ad_tasks(&rig, m).is_empty());
-        }
-        assert_eq!(ad_inbox_rows(&rig), 0);
-    });
-}
-
-/// A message starts no agent: one carrying `launch` on the wire, to a
-/// route with no agent and `launch = "on_message"` still in its file, is
-/// handled as one without it: `no_match`, nothing launched, nothing queued.
-#[test]
-fn a_message_carrying_launch_to_a_route_with_no_agent_starts_nothing() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        sp_host(&mut rig, root, &os);
-        std::fs::create_dir_all(root.join("empty")).unwrap();
-        let mut route = rig.bridge.work.config.route("rh").unwrap().clone();
-        route.id = "empty".into();
-        route.paths = vec!["empty".into()];
-        route.launch = crate::runtime::host_work::RouteLaunch::OnMessage;
-        rig.bridge.work.config.routes.push(route);
-        let message = ad_message(
-            &rig,
-            vec![Destination::Select {
-                selectors: vec!["atem:host/empty".into()],
-                budget: 4,
-                launch: true,
-            }],
-        );
-        ad_inbox_request(&rig, &message);
-        ad_admit(&mut rig);
-        assert_eq!(
-            ad_receipts(&rig, &message)[0].delivery,
-            Delivery::NoMatch {}
-        );
-        assert!(ad_tasks(&rig, &message).is_empty());
-        assert_eq!(rows(&rig, "launches"), 0);
-        assert!(rig.bridge.work.pending.is_empty());
-        assert!(rig.bridge.work.launches.is_empty());
-        assert_eq!(ad_inbox_rows(&rig), 0);
-    });
-}
-
-/// A session of route `rh`'s profile besides the rig's: its id (not
-/// waited for: a candidate once added).
-async fn ad_second_session(rig: &mut LocalRig, root: &Path) -> SessionId {
-    let launcher = Launcher::InProcess(InProcess {
-        state: root.join("runtime"),
-        socket_dir: root.join("ws"),
-        chat_root: root.join("chat"),
-    });
-    let request = rig.request_in(&root.join("project"));
-    let fake = root.join("fake-second");
-    std::fs::create_dir_all(&fake).unwrap();
-    let bin =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/approvals/fake-agent.py");
-    let (handle, created) = launcher
-        .spawn(
-            request.clone(),
-            LaunchEnv(vec![
-                ("PATH".into(), "/usr/bin:/bin".into()),
-                ("HOME".into(), root.display().to_string()),
-                ("CLAUDE_CLI_BIN".into(), bin.display().to_string()),
-                ("FAKE_DIR".into(), fake.display().to_string()),
-            ]),
-        )
-        .await
-        .unwrap();
-    let sid = request.session_id.clone();
-    rig.sessions.insert(
-        sid.clone(),
-        BrokerSession::launched(handle, &request, created),
-    );
-    rig.bridge.session_added(&sid);
-    sid
-}
-
-/// A recipient's budget bounds its resolution (two agents match, budget 1:
-/// one task, in resolve's fixed order), and a second recipient reaches
-/// both; recipients for another host (another device, or this one at
-/// another trust generation) are left out of the status, and a request
-/// with none for this host is refused `stale_target`.
-#[test]
-fn budgets_bound_a_selector_and_other_hosts_recipients_are_ignored() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let _host = sp_host(&mut rig, root, &os);
-        let second = ad_second_session(&mut rig, root).await;
-        let mut message = ad_message(
-            &rig,
-            vec![
-                ad_select(&["atem:host"], 1),
-                ad_select(&["atem:host/rh"], 2),
-                Destination::Host,
-            ],
-        );
-        // Its third recipient is another host's.
-        message.recipients[2].host.atem_device_id = "host-c".into();
-        ad_inbox_request(&rig, &message);
-        ad_admit(&mut rig);
-        let receipts = ad_receipts(&rig, &message);
-        assert_eq!(receipts.len(), 2, "only this host's recipients");
-        let first = ad_resolved(&receipts[0]);
-        assert_eq!(first.len(), 1, "budget 1");
-        assert_eq!(ad_resolved(&receipts[1]).len(), 2);
-        // Resolve's order: the route, then the session's start.
-        let order: Vec<_> = ad_resolved(&receipts[1])
-            .iter()
-            .map(|t| t.task_id.clone())
-            .collect();
-        let sessions: Vec<_> = [rig.sid.clone(), second.clone()]
-            .iter()
-            .map(|sid| {
-                atem_client::session::select::selector_task_id(
-                    &message.message_id,
-                    &message.recipients[1].recipient_id,
-                    sid.as_str(),
-                )
-            })
-            .collect();
-        assert_eq!(order, sessions);
-        assert_eq!(ad_tasks(&rig, &message).len(), 3);
-        // None for this host's current triple: refused.
-        let mut stale = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        stale.recipients[0].host.host_trust_gen = 2;
-        ad_inbox_request(&rig, &stale);
-        ad_admit(&mut rig);
-        assert_eq!(
-            ad_latest(&rig),
-            ResultPlain::Refusal {
-                object_id: stale.message_id.clone(),
-                refused: "stale_target".into()
-            }
-        );
-        assert!(ad_tasks(&rig, &stale).is_empty());
+        assert!(ad_work(&rig, &other).is_some());
     });
 }
 
 /// Design II.4.2 "Duplicates", entry criterion 2: the same request again
 /// re-sends its current status and changes nothing; the same id with other
 /// content is `request_id_reused`, the first standing; an id another
-/// principal used here is `request_id_reused` too. After the mailbox's
+/// principal, or an item this host sent, used here is `request_id_reused` too. After the mailbox's
 /// claims were pruned, a copy of the request that comes through the
-/// mailbox again is still deduplicated against the message record.
+/// mailbox again is still deduplicated against the task's record.
 #[test]
-fn duplicates_are_judged_against_the_message_records() {
+fn duplicates_are_judged_against_the_task_records() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        let object = ad_request(&rig, &host, &message);
+        let item = ad_item(&rig);
+        let object = ad_request(&rig, &host, &item);
         ad_deliver(&mut rig, &mut host, std::slice::from_ref(&object));
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(ad_work(&rig, &item).is_some());
         // The same content again: its status again, nothing else.
-        ad_inbox_request(&rig, &message);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(ad_work(&rig, &item).is_some());
         assert_eq!(ad_statuses(&rig).len(), 2);
-        assert_eq!(ad_receipts(&rig, &message).len(), 1);
+        ad_receipt(&rig, &item);
         // Other content under its id.
-        let mut other = message.clone();
-        other.text = "AD_OTHER".into();
+        let mut other = item.clone();
+        other.prompt = "AD_OTHER".into();
         ad_inbox_request(&rig, &other);
         ad_admit(&mut rig);
         assert_eq!(
             ad_latest(&rig),
             ResultPlain::Refusal {
-                object_id: message.message_id.clone(),
+                object_id: item.task_id.clone(),
                 refused: "request_id_reused".into()
             }
         );
-        assert_eq!(ad_tasks(&rig, &message)[0].task.prompt, "AD_TASK");
-        // An id the local sender used here.
-        let local = rig.message();
-        rig.publish(&local);
-        let mut taken = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        taken.message_id = local.message_id.clone();
-        ad_inbox_request(&rig, &taken);
-        ad_admit(&mut rig);
-        assert_eq!(
-            ad_latest(&rig),
-            ResultPlain::Refusal {
-                object_id: local.message_id.clone(),
-                refused: "request_id_reused".into()
-            }
-        );
+        assert_eq!(ad_work(&rig, &item).unwrap().task.prompt, "AD_TASK");
+        // The id of a task of this host's own, and of an item it sent to B.
+        let local = rig.task();
+        rig.enqueue(&local);
+        let sent = sp_send(&mut rig, "build/host-b").unwrap();
+        for id in [local.task_id, sent] {
+            let mut taken = ad_item(&rig);
+            taken.task_id = id.clone();
+            ad_inbox_request(&rig, &taken);
+            ad_admit(&mut rig);
+            assert_eq!(
+                ad_latest(&rig),
+                ResultPlain::Refusal {
+                    object_id: id,
+                    refused: "request_id_reused".into()
+                }
+            );
+        }
         // The mailbox's claims pruned (a clock step it saw as synchronized):
         // the same object read again opens again, and admission's own
         // record still deduplicates it.
@@ -716,87 +541,74 @@ fn duplicates_are_judged_against_the_message_records() {
         ad_deliver(&mut rig, &mut host, &[object]);
         assert_eq!(ad_inbox_rows(&rig), 1, "opened again: no claim");
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &message).len(), 1, "admitted once");
+        assert!(ad_work(&rig, &item).is_some(), "admitted once");
         assert_eq!(ad_statuses(&rig).len(), statuses + 1);
-        assert_eq!(ad_receipts(&rig, &message).len(), 1);
+        ad_receipt(&rig, &item);
     });
 }
 
-/// VII.B 34 and 35: a request with a mark is refused authenticated when it
-/// opens (`attachments_not_allowed`), and so is one whose lifetime is too
-/// long (`lifetime_too_long`): each refusal marked for its sender is
-/// reported once, `{"kind":"status","object_id","refused":
-/// "invalid_request"}`, its mark cleared in that commit. Nothing is queued.
+/// An envelope whose body's `kind` is `message`, which this host takes none
+/// of (`kind_not_accepted`), and one whose lifetime is too long
+/// (`lifetime_too_long`) are refused authenticated when they open: each
+/// refusal marked for its sender is reported once,
+/// `{"kind":"status","object_id","refused":"invalid_request"}`, its mark
+/// cleared in that commit. Nothing is queued.
 #[test]
 fn refusals_marked_for_their_sender_are_reported_once() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let host_target = ad_here(&rig);
-        let mut marked = ad_message(
+        let note = ad_item(&rig);
+        let message = ad_seal(
             &rig,
-            vec![Destination::Agent {
-                route_id: "rh".into(),
-                route_revision: 1,
-                target: wire::Target {
-                    account_id: host_target.account_id.clone(),
-                    atem_device_id: host_target.atem_device_id.clone(),
-                    host_trust_gen: host_target.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-            }],
-        );
-        marked.mark = Some(atem_client::session::mark::MarkTask {
-            mark_id: "mark_ad".into(),
-            url: "http://localhost:3000/".into(),
-            title: "Page".into(),
-            screenshot: atem_client::session::attachments::Attachment {
-                attachment_id: uuid::Uuid::new_v4().to_string(),
-                digest: hw::digest(b"png"),
-                size: 68,
-                media_type: "image/png".into(),
+            &host,
+            &note.task_id,
+            host_now().wall_ms - 1_000,
+            note.expires_at,
+            atem_client::host_mail::MailItem {
+                kind: atem_client::session::items::Kind::Message,
+                ..mb_item()
             },
-            annotations: vec![],
-        });
-        let mark = ad_request(&rig, &host, &marked);
-        let mut long = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        long.expires_at = long.created_at + 2 * hw::MAX_LIFETIME_MS;
+            &ad_plain(&note),
+        );
+        let mut long = ad_item(&rig);
+        long.expires_at += 2 * hw::MAX_LIFETIME_MS;
         let too_long = ad_request(&rig, &host, &long);
-        ad_deliver(&mut rig, &mut host, &[mark, too_long]);
+        ad_deliver(&mut rig, &mut host, &[message, too_long]);
         assert_eq!(ad_inbox_rows(&rig), 0);
-        let reports: i64 = rig
+        let reasons: Vec<String> = rig
             .bridge
             .work
             .store
             .as_ref()
             .unwrap()
             .db
-            .query_row(
-                "SELECT count(*) FROM mailbox_refused WHERE report=1",
-                [],
-                |r| r.get(0),
-            )
+            .prepare("SELECT reason FROM mailbox_refused WHERE report=1 ORDER BY n")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert_eq!(reports, 2);
+        assert_eq!(reasons, ["kind_not_accepted", "lifetime_too_long"]);
         ad_admit(&mut rig);
         ad_admit(&mut rig);
         let statuses: Vec<ResultPlain> = ad_statuses(&rig).into_iter().map(|(_, p)| p).collect();
         assert_eq!(
             statuses,
-            [&marked.message_id, &long.message_id].map(|id| ResultPlain::Refusal {
+            [&note.task_id, &long.task_id].map(|id| ResultPlain::Refusal {
                 object_id: id.clone(),
                 refused: "invalid_request".into()
             })
         );
-        assert!(ad_tasks(&rig, &marked).is_empty());
+        assert!(ad_work(&rig, &note).is_none());
     });
 }
 
-/// II.9's limits, as a channel member's publish meets them, refuse a host
-/// sender's request whole, `busy`, recorded for good (a resend gets
-/// `busy` again): `per_workflow` messages per workflow, the 256
+/// The limits, as a channel member's task meets them, refuse a host sender's
+/// request whole, `busy`, recorded for good (a resend gets `busy` again):
+/// `per_workflow` items per workflow (designs/messages-and-tasks.md §13), the
+/// 256
 /// unfinished tasks, and the unresolved outcomes of its sender.
 #[test]
 fn the_limits_refuse_a_request_busy() {
@@ -804,30 +616,30 @@ fn the_limits_refuse_a_request_busy() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let busy = |rig: &LocalRig, m: &Message| {
+        let busy = |rig: &LocalRig, m: &WorkTask| {
             assert_eq!(
                 ad_latest(rig),
                 ResultPlain::Refusal {
-                    object_id: m.message_id.clone(),
+                    object_id: m.task_id.clone(),
                     refused: "busy".into()
                 }
             );
-            assert!(ad_tasks(rig, m).is_empty());
+            assert!(ad_work(rig, m).is_none());
         };
-        // `per_workflow`: a workflow's messages up to the limit are
+        // `per_workflow`: a workflow's items up to the limit are
         // admitted, the next refused, and refused again when resent.
-        let first = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let first = ad_item(&rig);
         ad_inbox_request(&rig, &first);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &first).len(), 1);
+        assert!(ad_work(&rig, &first).is_some());
         for _ in 1..crate::runtime::collab::LIMITS.per_workflow {
-            let mut next = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+            let mut next = ad_item(&rig);
             next.workflow_id = first.workflow_id.clone();
             ad_inbox_request(&rig, &next);
             ad_admit(&mut rig);
-            assert_eq!(ad_tasks(&rig, &next).len(), 1);
+            assert!(ad_work(&rig, &next).is_some());
         }
-        let mut second = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let mut second = ad_item(&rig);
         second.workflow_id = first.workflow_id.clone();
         ad_inbox_request(&rig, &second);
         ad_admit(&mut rig);
@@ -849,7 +661,7 @@ fn the_limits_refuse_a_request_busy() {
                 )
                 .unwrap();
         }
-        let full = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let full = ad_item(&rig);
         ad_inbox_request(&rig, &full);
         ad_admit(&mut rig);
         busy(&rig, &full);
@@ -876,7 +688,7 @@ fn the_limits_refuse_a_request_busy() {
                 )
                 .unwrap();
         }
-        let unresolved = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let unresolved = ad_item(&rig);
         ad_inbox_request(&rig, &unresolved);
         ad_admit(&mut rig);
         busy(&rig, &unresolved);
@@ -884,7 +696,7 @@ fn the_limits_refuse_a_request_busy() {
 }
 
 /// Design II.7, II.8: B's `cancel` cancels its own queued or blocked task
-/// (`cancelled before submission`) and enqueues the message's current
+/// (`cancelled before submission`) and enqueues the task's current
 /// status. One that isn't reached is also answered by its own object id
 /// (ruling R48), so the sending host stops resending it: `busy` when its
 /// task's state doesn't allow it (running), `forbidden` when B has no
@@ -911,29 +723,29 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
             );
         };
         let admitted = |rig: &mut LocalRig| {
-            let message = ad_message(rig, vec![ad_select(&["atem:host"], 1)]);
-            ad_inbox_request(rig, &message);
+            let item = ad_item(rig);
+            ad_inbox_request(rig, &item);
             ad_admit(rig);
-            let task = ad_tasks(rig, &message).remove(0);
-            (message, task)
+            let task = ad_work(rig, &item).unwrap();
+            (item, task)
         };
-        let (message, task) = admitted(&mut rig);
+        let (item, task) = admitted(&mut rig);
         // Running: the cancel isn't reached, `busy`.
         ad_set_state(&rig, &task, WorkState::Submitted);
         let stop = ad_inbox_cancel(&rig, &task.task.task_id, expires);
         ad_admit(&mut rig);
-        assert_eq!(ad_one_state(&rig, &message).0, WorkState::Submitted);
+        assert_eq!(ad_one_state(&rig, &item).0, WorkState::Submitted);
         refused(&rig, &stop, "busy");
         // Blocked: cancelled.
         ad_set_state(&rig, &task, WorkState::Blocked);
         ad_inbox_cancel(&rig, &task.task.task_id, expires);
         ad_admit(&mut rig);
         assert_eq!(
-            ad_one_state(&rig, &message),
+            ad_one_state(&rig, &item),
             (WorkState::Cancelled, "cancelled before submission".into())
         );
         // Another sender's stop of B's task: nothing, and no status.
-        let (message, task) = admitted(&mut rig);
+        let (item, task) = admitted(&mut rig);
         let statuses = ad_statuses(&rig).len();
         let other = uuid::Uuid::new_v4().to_string();
         ad_inbox_from(
@@ -942,14 +754,17 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
             &other,
             expires,
             None,
-            &EnvelopePlain::Cancel {
-                task_id: task.task.task_id.clone(),
+            &admit::Mail::Cancel {
+                id: task.task.task_id.clone(),
             },
         );
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(ad_statuses(&rig).len(), statuses);
-        assert_eq!(ad_tasks(&rig, &message)[0].status.state, WorkState::Queued);
+        assert_eq!(
+            ad_work(&rig, &item).unwrap().status.state,
+            WorkState::Queued
+        );
         // B removed: its cancel reaches nothing, and nothing is answered
         // (the device list's own effects, which would cancel the queued
         // task, don't run here).
@@ -960,7 +775,10 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
         ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
-        assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
+        assert_eq!(
+            ad_work(&rig, &queued).unwrap().status.state,
+            WorkState::Queued
+        );
         assert_eq!(ad_statuses(&rig).len(), statuses);
         // Added again, in the project again: tasks admitted before the
         // removal are the owner's alone, `forbidden`.
@@ -972,141 +790,16 @@ fn a_cancel_reaches_only_the_senders_current_tasks() {
         mb_tick(&mut rig, &mut host, 0);
         let cancel = ad_inbox_cancel(&rig, &queued_task.task.task_id, expires);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &queued)[0].status.state, WorkState::Queued);
+        assert_eq!(
+            ad_work(&rig, &queued).unwrap().status.state,
+            WorkState::Queued
+        );
         refused(&rig, &cancel, "forbidden");
         assert_eq!(ad_inbox_rows(&rig), 0);
     });
 }
 
-/// B's `complete` of `task_id` to this host, sealed with the shared core
-/// and signed at the list's head: the object and its id.
-fn ad_complete_from_b(rig: &LocalRig, host: &MbHost, task_id: &str) -> (Value, String) {
-    let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let now = host_now().wall_ms;
-    let id = uuid::Uuid::new_v4().to_string();
-    let fields = atem_client::host_mail::MailFields {
-        account_id: "acct".into(),
-        genesis_hash: list.genesis_hash(),
-        sender: atem_client::host_mail::HostRef {
-            host_id: AD_B.into(),
-            host_trust_gen: 1,
-        },
-        recipient: atem_client::host_mail::HostRef {
-            host_id: "host".into(),
-            host_trust_gen: 1,
-        },
-        enc_kid: atem_client::keys::enc_kid(&host.enc_pub).unwrap(),
-        id: id.clone(),
-        created_at: now - 1_000,
-        expires_at: now + HOUR,
-        signed_at_head: list.head(),
-    };
-    let object = atem_client::host_mail::seal_envelope(
-        &host.sender,
-        &atem_client::KeyId::new("host-b"),
-        &fields,
-        &EnvelopePlain::Complete {
-            task_id: task_id.into(),
-            result: ad_snapshot(),
-        },
-        &host.enc_pub,
-    )
-    .unwrap()
-    .to_json();
-    (object, id)
-}
-
-/// Nobody completes a task from the sender's side
-/// (designs/messages-and-tasks.md §8): B's `complete`, sealed with the
-/// shared core and read through the mailbox, is refused as a plaintext
-/// that doesn't read (`plaintext_malformed`: claimed, a refusal row,
-/// reported to B as `invalid_request` by its own object id): no inbox row,
-/// no early stop, its task as it was, whether the task is here or not. A
-/// `complete` row an earlier build left in the inbox is refused at
-/// admission as a row that no longer reads (`malformed`), reported the
-/// same way, the task as it was.
-#[test]
-fn a_host_senders_complete_is_refused_as_a_plaintext_that_doesnt_read() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let os = ManualOs::at(host_now().wall_ms);
-        let mut host = sp_host(&mut rig, root, &os);
-        let expires = host_now().wall_ms + HOUR;
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
-        ad_admit(&mut rig);
-        let task = ad_tasks(&rig, &message).remove(0);
-        ad_set_state(&rig, &task, WorkState::AwaitingResult);
-        let before = stored_record(&rig, &task.task.task_id);
-        let reason = |rig: &LocalRig, id: &str| -> Option<String> {
-            use rusqlite::OptionalExtension;
-            rig.bridge
-                .work
-                .store
-                .as_ref()
-                .unwrap()
-                .db
-                .query_row(
-                    "SELECT reason FROM mailbox_refused WHERE object_id=?1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .unwrap()
-        };
-        let refused = |rig: &LocalRig, id: &str| {
-            assert!(
-                ad_statuses(rig).iter().any(|(_, s)| *s
-                    == ResultPlain::Refusal {
-                        object_id: id.into(),
-                        refused: "invalid_request".into()
-                    }),
-                "{id}"
-            );
-        };
-        let absent = uuid::Uuid::new_v4().to_string();
-        for task_id in [task.task.task_id.as_str(), absent.as_str()] {
-            let (object, id) = ad_complete_from_b(&rig, &host, task_id);
-            ad_deliver(&mut rig, &mut host, &[object]);
-            assert_eq!(ad_inbox_rows(&rig), 0, "no inbox row");
-            assert_eq!(reason(&rig, &id).as_deref(), Some("plaintext_malformed"));
-            ad_admit(&mut rig);
-            refused(&rig, &id);
-        }
-        let db = &rig.bridge.work.store.as_ref().unwrap().db;
-        assert!(admit::stops(db).unwrap().is_empty(), "no early stop");
-        assert_eq!(
-            serde_json::to_value(stored_record(&rig, &task.task.task_id)).unwrap(),
-            serde_json::to_value(&before).unwrap()
-        );
-        // A row an earlier build wrote.
-        let old = uuid::Uuid::new_v4().to_string();
-        ad_inbox(
-            &rig,
-            &old,
-            expires,
-            None,
-            &EnvelopePlain::Complete {
-                task_id: task.task.task_id.clone(),
-                result: ad_snapshot(),
-            },
-        );
-        ad_admit(&mut rig);
-        assert_eq!(ad_inbox_rows(&rig), 0);
-        assert_eq!(reason(&rig, &old).as_deref(), Some("malformed"));
-        ad_admit(&mut rig);
-        refused(&rig, &old);
-        let db = &rig.bridge.work.store.as_ref().unwrap().db;
-        assert!(admit::stops(db).unwrap().is_empty());
-        assert_eq!(
-            serde_json::to_value(stored_record(&rig, &task.task.task_id)).unwrap(),
-            serde_json::to_value(&before).unwrap()
-        );
-    });
-}
-
-/// Ruling R38: a cancel that opens before its request (B named the task by
-/// its recipient's id) is kept as an early stop, and its request's
+/// Ruling R38: a cancel that opens before its request is kept as an early stop, and its request's
 /// admission cancels the task at once; one past its expiry is dropped and
 /// the request's task queues; a 33rd early stop of one sender stays in
 /// the inbox (holding its sender's task starts only, ruling R47) until a
@@ -1119,37 +812,21 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         let now = host_now().wall_ms;
-        let host_target = ad_here(&rig);
-        let agent = |rig: &LocalRig| Destination::Agent {
-            route_id: "rh".into(),
-            route_revision: 1,
-            target: wire::Target {
-                account_id: host_target.account_id.clone(),
-                atem_device_id: host_target.atem_device_id.clone(),
-                host_trust_gen: host_target.host_trust_gen,
-                session_id: rig.sid.to_string(),
-                process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-            },
-        };
         // The mailbox read to its head: the gate's part opens.
         ad_deliver(&mut rig, &mut host, &[]);
         assert!(mb_gate(&rig));
-        let early = ad_message(&rig, vec![agent(&rig)]);
-        let task_id = early.recipients[0].recipient_id.clone();
+        let early = ad_item(&rig);
+        let task_id = early.task_id.clone();
         ad_inbox_cancel(&rig, &task_id, now + HOUR);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
         assert_eq!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db).unwrap(),
-            [("host-b".to_string(), task_id.clone(), "cancel".to_string())]
+            [("host-b".to_string(), task_id.clone())]
         );
         ad_inbox_request(&rig, &early);
         ad_admit(&mut rig);
-        let receipts = ad_receipts(&rig, &early);
-        let Delivery::Work { work } = &receipts[0].delivery else {
-            panic!("not work");
-        };
-        assert_eq!(work.state, WorkState::Cancelled);
+        assert_eq!(ad_one_state(&rig, &early).0, WorkState::Cancelled);
         assert!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
                 .unwrap()
@@ -1157,8 +834,8 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         );
         // Past its expiry on `D`: dropped by the minute prune, the
         // request's task queues.
-        let late = ad_message(&rig, vec![agent(&rig)]);
-        ad_inbox_cancel(&rig, &late.recipients[0].recipient_id, now + 60_000);
+        let late = ad_item(&rig);
+        ad_inbox_cancel(&rig, &late.task_id, now + 60_000);
         ad_admit(&mut rig);
         sp_d(&rig, now + 60_000);
         rig.bridge.work.mail.pruned_at = None;
@@ -1171,15 +848,18 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
         sp_d(&rig, now);
         ad_inbox_request(&rig, &late);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &late)[0].status.state, WorkState::Queued);
+        assert_eq!(
+            ad_work(&rig, &late).unwrap().status.state,
+            WorkState::Queued
+        );
         // 32 kept (the first expiring in a minute); a 33rd stays in the
         // inbox.
         for i in 0..32 {
             let expires = if i == 0 { now + 60_000 } else { now + HOUR };
             ad_inbox_cancel(&rig, &uuid::Uuid::new_v4().to_string(), expires);
         }
-        let last = ad_message(&rig, vec![agent(&rig)]);
-        ad_inbox_cancel(&rig, &last.recipients[0].recipient_id, now + HOUR);
+        let last = ad_item(&rig);
+        ad_inbox_cancel(&rig, &last.task_id, now + HOUR);
         ad_admit(&mut rig);
         assert_eq!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
@@ -1202,21 +882,24 @@ fn a_stop_before_its_request_is_kept_and_applied_at_admission() {
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
                 .unwrap()
                 .into_iter()
-                .map(|(_, task, _)| task)
+                .map(|(_, task)| task)
                 .collect::<Vec<_>>()
         };
         assert_eq!(kept(&rig).len(), 31);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0, "the 33rd taken");
         assert_eq!(kept(&rig).len(), 32);
-        assert!(kept(&rig).contains(&last.recipients[0].recipient_id));
+        assert!(kept(&rig).contains(&last.task_id));
         mb_tick(&mut rig, &mut host, 0);
         assert!(mb_gate(&rig));
         // Its request: admitted, its task cancelled at once.
         ad_inbox_request(&rig, &last);
         ad_admit(&mut rig);
         assert_eq!(ad_inbox_rows(&rig), 0);
-        assert_eq!(ad_tasks(&rig, &last)[0].status.state, WorkState::Cancelled);
+        assert_eq!(
+            ad_work(&rig, &last).unwrap().status.state,
+            WorkState::Cancelled
+        );
         assert_eq!(kept(&rig).len(), 31);
     });
 }
@@ -1235,7 +918,7 @@ fn ad_with_host_c(rig: &mut LocalRig, host: &mut MbHost) {
     mb_tick(rig, host, 0);
 }
 
-/// Host `host_id`'s task of `prompt` through route `rh` (as
+/// Host `host_id`'s task of `prompt` for project `build` (as
 /// [`host_task`] makes B's), admitted on the host's committed list now: its
 /// id.
 fn ad_task_of(
@@ -1247,12 +930,12 @@ fn ad_task_of(
 ) -> String {
     let id = phone_task(rig, &s.phone, prompt, expires_at);
     let list = rig.bridge.membership.as_ref().unwrap().membership();
-    let epoch = host_sender_permits(list, "host", host_id, None).unwrap();
+    let epoch = host_sender_permits(list, "host", host_id, &mb_item().project_id, None).unwrap();
     let admission = Admission::for_host(list, host_id, epoch).unwrap();
     let store = rig.bridge.work.store.as_ref().unwrap();
     let mut r = store.work(&id).unwrap().unwrap();
     r.principal = format!("host:{host_id}");
-    r.route = Some(accepted_route("rh"));
+    r.task.target = ad_item(rig).target;
     r.delegated = admission;
     store.save_work(&r).unwrap();
     id
@@ -1311,8 +994,8 @@ fn an_undecided_inbox_row_holds_only_its_own_senders_starts() {
         let b_attempt = attempt_behind_the_turn(&mut rig, &b_task, "AD_G_B");
         attempt_behind_the_turn(&mut rig, &c_task, "AD_G_C");
         hold_host_work(&mut rig);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         mb_tick(&mut rig, &mut host, 0);
         assert!(!ad_gate_for(&rig, "host-b"), "B's own row");
         assert!(ad_gate_for(&rig, "host-c"), "not another sender's");
@@ -1368,8 +1051,8 @@ fn a_row_a_store_fault_keeps_undecided_holds_only_its_own_senders_starts() {
         let b_task = host_task(&mut rig, &host.s, "AD_F_B", start + HOUR);
         let c_task = ad_task_of(&mut rig, &host.s, "host-c", "AD_F_C", start + HOUR);
         ad_fault_on_b(&rig);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         mb_tick(&mut rig, &mut host, 0);
         rig.bridge.work.scheduled = Instant::now();
         rig.until_within(Duration::from_secs(20), |r| input(r).contains("AD_F_C"))
@@ -1415,8 +1098,8 @@ fn an_undecided_inbox_row_holds_its_sender_across_a_restart() {
         let b_task = host_task(&mut rig, &host.s, "AD_R_B", start + HOUR);
         let c_task = ad_task_of(&mut rig, &host.s, "host-c", "AD_R_C", start + HOUR);
         ad_fault_on_b(&rig);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         let read = mb_store_cursor(&rig).expect("read").1;
         restart(&mut rig, root, &os, false, false);
         // The Station link again, its feed and device-list parts stood in:
@@ -1461,8 +1144,8 @@ fn unread_objects_a_reset_and_a_skipped_request_hold_every_host_sender() {
         let both = |rig: &LocalRig| (ad_gate_for(rig, "host-b"), ad_gate_for(rig, "host-c"));
         assert_eq!(both(&rig), (true, true));
         // A row of B's: B's only, as `atem status` says.
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         mb_tick(&mut rig, &mut host, 0);
         assert_eq!(both(&rig), (false, true));
         // (No native mailbox part: this rig runs host senders alone.)
@@ -1520,8 +1203,8 @@ fn a_store_whose_inbox_cant_be_read_holds_every_host_sender() {
         ad_with_host_c(&mut rig, &mut host);
         ad_deliver(&mut rig, &mut host, &[]);
         let both = |rig: &LocalRig| (ad_gate_for(rig, "host-b"), ad_gate_for(rig, "host-c"));
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         mb_tick(&mut rig, &mut host, 0);
         assert_eq!(both(&rig), (false, true));
         let db = |rig: &LocalRig, sql: &str| {
@@ -1563,10 +1246,10 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
-        let task = ad_tasks(&rig, &message).remove(0);
+        let task = ad_work(&rig, &item).unwrap();
         let owed = |rig: &LocalRig| rows(rig, "mail_status_owed");
         assert_eq!(owed(&rig), 0);
         for state in [
@@ -1579,10 +1262,10 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
             assert_eq!(owed(&rig), 1, "{state:?}");
             rig.bridge.mail_statuses();
             assert_eq!(owed(&rig), 0);
-            assert_eq!(ad_one_state(&rig, &message).0, state);
+            assert_eq!(ad_one_state(&rig, &item).0, state);
         }
         // A detail alone changes no state: nothing owed.
-        let mut r = ad_tasks(&rig, &message).remove(0);
+        let mut r = ad_work(&rig, &item).unwrap();
         r.status.detail = "another detail".into();
         rig.bridge
             .work
@@ -1601,7 +1284,7 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         sp_stored(&mut rig, &put[0]);
         // The project's messaging turned off fails an unstarted task:
         // owed, sent.
-        let queued = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let queued = ad_item(&rig);
         ad_inbox_request(&rig, &queued);
         ad_admit(&mut rig);
         sign_and_carry(&mut rig, &mut host.s, hs_muted());
@@ -1617,12 +1300,16 @@ fn a_status_is_owed_at_each_change_and_supersedes_the_unstored_one() {
         assert_eq!(states[4], "done", "stored, not superseded");
         // A task awaiting its result at its deadline expires (`settle_due`):
         // owed, sent.
-        let late = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let late = ad_item(&rig);
         sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
         ad_inbox_request(&rig, &late);
         ad_admit(&mut rig);
-        ad_set_state(&rig, &ad_tasks(&rig, &late)[0], WorkState::AwaitingResult);
+        ad_set_state(
+            &rig,
+            &ad_work(&rig, &late).unwrap(),
+            WorkState::AwaitingResult,
+        );
         rig.bridge.mail_statuses();
         let store = rig.bridge.work.store.as_ref().unwrap();
         store.settle_due(late.expires_at).unwrap();
@@ -1645,17 +1332,19 @@ fn a_pass_admits_mail_while_the_gate_is_closed() {
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
         assert!(!mb_gate(&rig), "the mailbox isn't read yet");
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let sid = rig.sid.clone();
+        rig.joins(&sid).await;
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         rig.until(|r| rows(r, "mailbox_inbox") == 0).await;
-        let task = ad_tasks(&rig, &message).remove(0);
-        assert_eq!(ad_receipts(&rig, &message).len(), 1);
+        let task = ad_work(&rig, &item).unwrap();
+        ad_receipt(&rig, &item);
         rig.until(|r| {
-            ad_tasks(r, &message)[0].status.detail == details::REVOCATIONS_NOT_YET_CHECKED
+            ad_work(r, &item).unwrap().status.detail == details::REVOCATIONS_NOT_YET_CHECKED
         })
         .await;
         assert_eq!(
-            ad_tasks(&rig, &message)[0].status.state,
+            ad_work(&rig, &item).unwrap().status.state,
             WorkState::Blocked,
             "{:?}",
             task.status
@@ -1673,12 +1362,12 @@ fn no_status_goes_to_a_sender_with_no_key() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = mb_host(&mut rig, root, &os);
         mb_tick(&mut rig, &mut host, 0);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(ad_work(&rig, &item).is_some());
         assert_eq!(rows(&rig, "mail_outbox"), 0);
-        ad_set_state(&rig, &ad_tasks(&rig, &message)[0], WorkState::Blocked);
+        ad_set_state(&rig, &ad_work(&rig, &item).unwrap(), WorkState::Blocked);
         rig.bridge.mail_statuses();
         assert_eq!(rows(&rig, "mail_outbox"), 0);
         assert_eq!(rows(&rig, "mail_status_owed"), 0, "none owed");
@@ -1694,8 +1383,8 @@ fn a_status_committed_before_a_crash_is_put_after_it() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
         let other = Store::open(&root.join("runtime")).unwrap();
         let committed: Vec<u8> = other
@@ -1803,10 +1492,10 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
-        let task = ad_tasks(&rig, &message).remove(0);
+        let task = ad_work(&rig, &item).unwrap();
         // Its task can't be written.
         let db = |rig: &LocalRig, sql: &str| {
             rig.bridge
@@ -1843,10 +1532,10 @@ fn a_row_that_cant_be_decided_is_settled_after_bounded_tries() {
         // passes below take real time, which must not count toward it.
         rig.manual_clock();
         // Neither the failing row nor the failing report holds the next row.
-        let next = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
+        let next = ad_item(&rig);
         ad_inbox_request(&rig, &next);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &next).len(), 1, "the next row admitted");
+        assert!(ad_work(&rig, &next).is_some(), "the next row admitted");
         assert_eq!(ad_inbox_rows(&rig), 1, "the failing cancel kept");
         for _ in 1..MAX_ADMIT_FAILURES + 4 {
             ad_admit(&mut rig);
@@ -2148,7 +1837,7 @@ fn a_host_senders_stop_reconciles_an_outcome_unknown_task_first() {
 
 /// Ruling R45: the sender's resend of an admitted request, read while the
 /// mailbox's claim holds (a duplicate there, never reaching admission),
-/// marks the message's status owed again, so a status the Station lost
+/// marks the task's status owed again, so a status the Station lost
 /// goes again. Only once the latest status was stored (the Station may
 /// have lost it since): one still waiting to be stored is put again
 /// anyway, the same object, and isn't superseded by a copy of itself
@@ -2159,8 +1848,8 @@ fn a_duplicate_of_an_admitted_request_sends_its_status_again() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        let object = ad_request(&rig, &host, &message);
+        let item = ad_item(&rig);
+        let object = ad_request(&rig, &host, &item);
         ad_deliver(&mut rig, &mut host, std::slice::from_ref(&object));
         ad_admit(&mut rig);
         assert_eq!(ad_statuses(&rig).len(), 1);
@@ -2178,8 +1867,8 @@ fn a_duplicate_of_an_admitted_request_sends_its_status_again() {
         let statuses = ad_statuses(&rig);
         assert_eq!(statuses.len(), 2, "sent again");
         assert_eq!(statuses[1].0, "queued");
-        assert_eq!(ad_receipts(&rig, &message).len(), 1);
-        assert_eq!(ad_tasks(&rig, &message).len(), 1, "nothing admitted twice");
+        ad_receipt(&rig, &item);
+        assert!(ad_work(&rig, &item).is_some(), "nothing admitted twice");
     });
 }
 
@@ -2206,8 +1895,8 @@ fn a_reread_of_an_admitted_request_owes_no_status() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        let object = ad_request(&rig, &host, &message);
+        let item = ad_item(&rig);
+        let object = ad_request(&rig, &host, &item);
         ad_deliver(&mut rig, &mut host, std::slice::from_ref(&object));
         ad_admit(&mut rig);
         rig.bridge.mail_statuses();
@@ -2273,23 +1962,8 @@ fn an_early_stop_kept_before_a_removal_and_a_re_add_no_longer_applies() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let host_target = ad_here(&rig);
-        let message = ad_message(
-            &rig,
-            vec![Destination::Agent {
-                route_id: "rh".into(),
-                route_revision: 1,
-                target: wire::Target {
-                    account_id: host_target.account_id.clone(),
-                    atem_device_id: host_target.atem_device_id.clone(),
-                    host_trust_gen: host_target.host_trust_gen,
-                    session_id: rig.sid.to_string(),
-                    process_gen: rig.sessions[&rig.sid].process_gen.clone(),
-                },
-            }],
-        );
-        let task_id = message.recipients[0].recipient_id.clone();
-        let stop = ad_inbox_cancel(&rig, &task_id, host_now().wall_ms + HOUR);
+        let item = ad_item(&rig);
+        let stop = ad_inbox_cancel(&rig, &item.task_id, host_now().wall_ms + HOUR);
         ad_admit(&mut rig);
         assert_eq!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
@@ -2303,9 +1977,12 @@ fn an_early_stop_kept_before_a_removal_and_a_re_add_no_longer_applies() {
         sp_b_key(&mut rig, &mut host, 2);
         sign_and_carry(&mut rig, &mut host.s, hs_joined());
         rig.bridge.sync_list_view();
-        ad_inbox_request(&rig, &message);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
-        assert_eq!(ad_tasks(&rig, &message)[0].status.state, WorkState::Queued);
+        assert_eq!(
+            ad_work(&rig, &item).unwrap().status.state,
+            WorkState::Queued
+        );
         assert!(
             admit::stops(&rig.bridge.work.store.as_ref().unwrap().db)
                 .unwrap()
@@ -2339,13 +2016,13 @@ fn admission_runs_when_due_not_every_pass() {
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
         hold_host_work(&mut rig);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        let object = ad_request(&rig, &host, &message);
+        let item = ad_item(&rig);
+        let object = ad_request(&rig, &host, &item);
         ad_deliver(&mut rig, &mut host, &[object]);
         assert_eq!(ad_inbox_rows(&rig), 1);
         ticks(&mut rig, 1);
         assert_eq!(ad_inbox_rows(&rig), 0, "admitted on the next pass");
-        assert_eq!(ad_tasks(&rig, &message).len(), 1);
+        assert!(ad_work(&rig, &item).is_some());
         rig.bridge
             .work
             .store
@@ -2433,8 +2110,8 @@ fn no_status_goes_to_a_sender_re_verified_since() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let mut host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
         ad_admit(&mut rig);
         assert_eq!(ad_statuses(&rig).len(), 1);
         // B at trust generation 2: a new host key, and its encryption key
@@ -2463,7 +2140,7 @@ fn no_status_goes_to_a_sender_re_verified_since() {
             atem_client::membership::host_enc_key("host-b", 2, &enc_key, &sig, false, 0).unwrap();
         sign_and_carry(&mut rig, &mut host.s, action);
         rig.bridge.sync_list_view();
-        ad_set_state(&rig, &ad_tasks(&rig, &message)[0], WorkState::Blocked);
+        ad_set_state(&rig, &ad_work(&rig, &item).unwrap(), WorkState::Blocked);
         assert_eq!(rows(&rig, "mail_status_owed"), 1);
         rig.bridge.mail_statuses();
         assert_eq!(rows(&rig, "mail_status_owed"), 0);
@@ -2471,31 +2148,28 @@ fn no_status_goes_to_a_sender_re_verified_since() {
     });
 }
 
-/// Review L6: a request whose message expired before admission took it (a
+/// Review L6: a request whose item expired before admission took it (a
 /// long pause, an outage) is refused `busy`, recorded, and makes no task:
 /// none past its deadline counts toward `per_workflow` or takes room.
 #[test]
-fn a_message_already_expired_is_not_admitted() {
+fn an_item_already_expired_is_not_admitted() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        let message = ad_message(&rig, vec![ad_select(&["atem:host"], 1)]);
-        ad_inbox_request(&rig, &message);
-        sp_d(&rig, message.expires_at);
+        let item = ad_item(&rig);
+        ad_inbox_request(&rig, &item);
+        sp_d(&rig, item.expires_at);
         ad_admit(&mut rig);
         assert_eq!(
             ad_latest(&rig),
             ResultPlain::Refusal {
-                object_id: message.message_id.clone(),
+                object_id: item.task_id.clone(),
                 refused: "busy".into()
             }
         );
-        assert!(ad_tasks(&rig, &message).is_empty());
-        assert_eq!(
-            counted(&rig, &format!("receive:{}", message.workflow_id)),
-            0
-        );
+        assert!(ad_work(&rig, &item).is_none());
+        assert_eq!(counted(&rig, &format!("receive:{}", item.workflow_id)), 0);
     });
 }
 

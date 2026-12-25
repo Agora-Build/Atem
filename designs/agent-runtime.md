@@ -17,9 +17,8 @@ remote session creation from a profile and directed-work notifications; see
 [the host-work extension](protocol/atem-host-work-v1.md). A host with a
 pinned device list hosts, and a paired host's runtime never exits when idle;
 the private `runtime.toml` only says where agents may start (`folders`, which
-`atem pair` asks for once) and changes the built-in profiles. A route without `principals` is open to the
-paired Astation only. On a machine that isn't paired the on-demand lifetime
-below is unchanged.
+`atem pair` asks for once) and changes the built-in profiles. On a machine
+that isn't paired the on-demand lifetime below is unchanged.
 
 ## Product decisions
 
@@ -270,7 +269,7 @@ inside the runtime, so they only connect to the one that is running
 (`RuntimeClient::connect_existing`). They never start a runtime, never replace
 one of another build and fail with a message when none runs or its protocol
 differs, so an agent can't restart the runtime in the middle of its own task.
-`atem cred get|list|default`, and on a host in a project a memory, skill or
+`atem cred get|run|list|default`, and on a host in a project a memory, skill or
 vault command that needs the default scope, which agents run too, can't go on
 without the runtime's answer (`caller`): they wait for one that is restarting and start one
 when none runs (`RuntimeClient::reconnect`), and never replace one of another
@@ -381,9 +380,10 @@ HTTP-only commands (`atem sync`, `memory`, `skill`, `vault`) are unchanged.
 Everything Astation sees of sessions is atem-session: the contract is
 [protocol/atem-session-v1.md](protocol/atem-session-v1.md), and
 [protocol/README.md](protocol/README.md) gives the overview. Since v0.8.2,
-Chisel/mark tasks arrive as directed-work messages with uploaded screenshots
+Chisel/mark tasks arrive as tasks (`work_enqueue`) with a mark and an
+uploaded screenshot
 ([protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md#6-attachments-and-mark));
-an old `markTaskAssignment` fails with "Chisel/mark requires message_publish
+an old `markTaskAssignment` fails with "Chisel/mark requires work_enqueue
 with a mark payload and uploaded screenshot; upgrade the Astation/Chisel
 sender".
 

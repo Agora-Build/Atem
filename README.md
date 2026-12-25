@@ -166,6 +166,7 @@ and phones.
 atem cred list                          # The account's credentials and which work here, never values
 atem cred get OPENAI_API_KEY            # Its value on stdout: this repo's, project's, host's, else every host's
 atem cred get OPENAI_API_KEY --global   # Every host's only (--repo <remote>, --project <address> for others)
+atem cred run NPM_TOKEN -- npm publish  # A command with it in its environment (--env-file FILE fills in a file's)
 atem cred default Agora:prod            # What "Agora" alone means here (--clear undoes it)
 ```
 
@@ -275,13 +276,11 @@ folders = ["~/Dev"]
 Agents work in workspaces, directories under those folders, and a launch names
 its workspace. With no `folders` nothing can be launched from outside, and
 `atem status` says so on its `Folders:` line. A session outside every folder,
-or in a folder itself, belongs to no workspace and no route reaches it. Two
+or in a folder itself, belongs to no workspace. Two
 launch profiles are built in, `claude` (Claude Code) and `codex` (Codex); add a
 `[[profiles]]` entry only to change arguments, model or environment (one with
 the id `claude` or `codex` replaces that built-in). Whoever your device list
-lets launch may use any profile. A route without `principals` is open to the
-Astation this Atem is paired with; list principals only to allow other devices
-or services. The running runtime rereads the file every second, and one
+lets launch may use any profile. The running runtime rereads the file every second, and one
 mistake doesn't turn the host off: a bad entry (an unknown key, a wrong type, a
 failed rule) is skipped whole, so is an unknown top-level key or table, a bad
 limit takes its default, and with a file that isn't TOML the running runtime
@@ -317,14 +316,6 @@ Astation deletes it (unsaved work only when you confirm), and an idle Git
 one with nothing to save expires after `idle_days` (see
 [agent workspaces](designs/agent-workspaces.md) §3). `atem status` counts
 them on its `Workspaces:` line.
-
-Messages carry ordinary text, versioned memory/vault context, or both, to one or
-many explicit recipients. Receiving a notice does not grant agent control.
-Agent recipients still use approved routes and normal prompt receipts, and
-progress stays on the original message/task receipt. Clients send through
-admitted native or service channels. Not implemented yet: durable delivery
-through the Station (publication, replay, offline senders) and direct
-Atem-to-Atem senders.
 
 Chisel/mark uses this same task queue. Its annotated PNG uploads separately over
 the encrypted channel; the task names an immutable screenshot reference. Atem
@@ -434,37 +425,41 @@ set `hooks = false` under `[codex]` in `~/.config/atem/config.toml` — the next
 
 ### Agents asking agents
 
-Local collaboration lets an Atem-launched agent ask other agents in the same
-runtime to work, then receive a correlated reply. A paired machine's agents
-may send; in the private `runtime.toml` (with `folders`), give receiving
-routes `principals = ["local"]` and labels such as `labels = ["tag:backend"]`.
-A route reaches its profile's agents in any workspace under the folders (with
-`paths`, only those under its prefixes); agents outside every folder aren't
-reached. A route's own `principals` replaces the default
-(the paired Astation), so list your Astation's `member:<id>` beside `"local"`
-if that route should keep serving it (`atem status` shows the paired Astation's ID).
-From inside an agent:
+An agent Atem launched can send a task to another agent, on another host of
+the account or on its own, and gets the answer back in its session. The two
+hosts must be in one project whose messaging is on (a manager sets that in
+Astation); nothing is configured on a host. The address is
+`project[/host[/repo[/session]]]`: a project's address, a host id or any start
+of it that one host of the project has, a repo's short name, a session id.
+From inside an agent, or from your own terminal:
 
 ```bash
-atem message directory tag:backend
-atem message send --to tag:backend "Review the API contract"
-atem message status MESSAGE_ID
+atem message directory
+atem message send --task --to build/laptop/api "Review the API contract"
+atem message status ID
+atem message cancel ID
 # From the receiving agent, using the task ID in its prompt:
-atem message reply --task TASK_ID "Contract verified"
+atem message reply ID "Contract verified"
 ```
+
+An `ID` is the task's id or its first 8 or more characters. A task goes to one
+host: with no host in the address, the project's one other host (your own host
+only when you name it). There it runs on the one agent whose session belongs to
+the project and matches the rest of the address: with none it waits until its
+expiry, with several it ends and says which.
 
 Tasks use the normal per-session queue and wait for readiness, drafts,
 approvals and control leases. A task completes when its agent's turn ends:
 its answer is the reply the agent made with `atem message reply` (for a task
-from any sender: a local agent, Astation's apps, an integration), else the
-last text the agent wrote in that turn. Nobody completes a task from the
-sender's side.
-Remote senders read the answer with `reply_query`. A workflow (the chain of
-messages one request starts) is limited to 8 messages (`per_workflow`); a
-message counts once however many agents it reaches, and replies count against
-nothing. `results = true` on the originating route also queues the reply into
-its agent; otherwise it remains visible through status. `--memory ID` and
-`--vault ID[:ENTRY]@VERSION` attach exact context to a message (a reply names
+from any sender: another agent, Astation's apps, an integration), else the
+last text the agent wrote in that turn. Atem gives the answer to the session
+that asked, as data; when that session is gone, or you asked from your
+terminal, `atem message status` shows it.
+Remote senders read the answer with `reply_query`. A session sends at most 30
+tasks in an hour, and a workflow (the chain of tasks one request starts) at
+most 8; replies count against
+nothing. `--memory ID` and
+`--vault ID[:ENTRY]@VERSION` attach exact context to a task (a reply names
 its vault entry: `ID:ENTRY@VERSION`). A vault entry's text comes from the
 relay, so `--vault` works only while your account's end-to-end encryption is
 on, and an entry holding a credential value is refused. The `atem message`
@@ -478,14 +473,14 @@ to its sender and checked against the sender's current permission when it is
 accepted and again before it runs; host work travels only in end-to-end
 encrypted r9 channels the Station can't read or alter. A host with no pinned
 device list serves no remote client at all (r8 admission was removed in v0.9.0,
-#128); agent collaboration refuses to run there until `atem pair`
+#128); `atem message` refuses to run there until `atem pair`
 pins a list. In every prompt Atem builds
 around a sender's text, each of Atem's own lines starts with a tag drawn at
 random for that prompt once the sender's text is fixed, and the sender's text
 sits in counted blocks. The tag is the guarantee: a line without it, or
 inside a block, is never Atem's, and nothing the agent reads later (tool
 output, files, pages, messages) is, whatever tag it carries. So text a sender
-writes can't pass for Atem's lines (a message header, a result's "as data"
+writes can't pass for Atem's lines (a task's header, a result's "as data"
 label), earlier tags included. As an extra, a sender's line that starts like Atem's marker
 `[atem` gets a `|` in front: in any case or width, after white space or
 invisible format characters (Unicode's Cf and Default_Ignorable), or spelled
@@ -502,28 +497,26 @@ tag still on the screen, and a tag an agent copies into another session's
 output.
 The framing tells the agent where text came from; it doesn't stop the agent
 from acting on it.
-Whoever may reach an agent (a route that lists it, or `control` over its
-session) acts through it with your permissions on this machine: the agent's
-shell, files and Atem commands, including `atem message send` (its tasks are
-`local` and reach every route that lists `local`), Memory, skills and the
-vault. Atem doesn't track who prompted an agent, so list a principal on a
-route, or give it `control`, only if you'd let it act as you;
-`local` on a route decides what your agents may
-reach. Each agent's own tool approvals still apply.
+Whoever may reach an agent (`control` over its session, a grant that covers
+it, or a host of a project with messaging on) acts through it with your
+permissions on this machine: the agent's
+shell, files and Atem commands, including `atem message send`, Memory, skills
+and the
+vault. Atem doesn't track who prompted an agent, so give a principal
+`control`, or put a host in such a project, only if you'd let it act as you.
+Each agent's own tool approvals still apply.
 
 A mistake in `runtime.toml` pauses nothing: the entry it is in is skipped, and
 the rest goes on. A sender that goes away cancels nothing: its tasks still run and the
 answer is kept for you (`atem message status`). A task whose sender's
-authority or route approval changed fails at once (`sender's authority
-changed`, `route changed`). Records are kept; a day after a task settles past
-its deadline only its text is dropped. A machine sends at most 30 messages an
-hour per sending agent and 8 per workflow. Result prompts are off by default.
+authority changed fails at once (`sender's authority
+changed`). Records are kept; a day after a task settles past
+its deadline only its text is dropped.
 
-See the [runtime sample](configs/runtime.example.toml). This stage is local and
-released in v0.8.5. A paired host also runs tasks from your
-phone, which keep running after the phone leaves, and delivers
-messages between agents on two Atem hosts of one account
-([agent hosting](designs/agent-hosting.md) section 2).
+A paired host also runs tasks from your
+phone, which keep running after the phone leaves. See
+[messages and tasks](designs/messages-and-tasks.md) and
+[agent hosting](designs/agent-hosting.md) section 2.
 
 ### Vault (shared cross-agent context)
 
@@ -775,7 +768,7 @@ Optional features use their own file; not every installation needs all four.
 | File | Sample | Purpose |
 |---|---|---|
 | `config.toml` | [config.example.toml](configs/config.example.toml) | General CLI/TUI settings, Astation/relay endpoints and generated machine identity |
-| `runtime.toml` | [runtime.example.toml](configs/runtime.example.toml) | The folders agents may start in, launch profiles and notification routes |
+| `runtime.toml` | [runtime.example.toml](configs/runtime.example.toml) | The folders agents may start in and launch profiles |
 | `convo.toml` | [convo.example.toml](configs/convo.example.toml) | `atem serv convo` agent, model, voice and RTC settings |
 | `webhooks.toml` | [webhooks.example.toml](configs/webhooks.example.toml) | `atem serv webhooks` listener, signature validation and tunnel settings |
 
@@ -847,7 +840,7 @@ Files in `~/.config/atem/`:
 | File | Contents | Encryption |
 |------|----------|------------|
 | `config.toml` | Non-sensitive settings (Astation/relay URLs, extra_hostnames), this atem's generated identity (`instance_id`, `atem_id`) and its optional `display_name` | None |
-| `runtime.toml` | The folders agents may start in, launch profiles and notification routes | None (chmod 0600) |
+| `runtime.toml` | The folders agents may start in and launch profiles | None (chmod 0600) |
 | `convo.toml` | ConvoAI agent config (provider params, API keys or the credentials that hold them) | None (chmod 0600) |
 | `webhooks.toml` | Webhook listener, HMAC validation and tunnel settings | None |
 | `pairing/` | The Astation pairing: `pairing.enc` (Astation id, session) and `trust_gen` (a counter `atem unpair` moves on) | `pairing.enc` AES-256-GCM (machine-bound) |

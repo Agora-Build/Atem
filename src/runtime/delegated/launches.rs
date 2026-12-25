@@ -25,7 +25,7 @@
 //!   written or spawned) the check runs again, with the fences, the file
 //!   re-read (a profile it no longer holds as approved, or a workspace no
 //!   longer the same directory at the same place of the same project and
-//!   agent configuration decision, is `route changed`) and the pass's `D`
+//!   agent configuration decision, is `profile changed`) and the pass's `D`
 //!   from the start view: a wait hands the
 //!   launch back to the queue, a refusal fails it. That is the launch's
 //!   linearization point: after the spawn, up to the worker's `start`, its
@@ -214,7 +214,7 @@ impl HostBridge {
                             start.workspace.no_repo_config,
                         ) =>
                 {
-                    PreSpawn::Fail(details::ROUTE_CHANGED)
+                    PreSpawn::Fail(details::PROFILE_CHANGED)
                 }
                 LaunchVerdict::Go => PreSpawn::Go,
             }

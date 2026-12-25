@@ -1,8 +1,9 @@
 //! The `target` of a task or a message on a channel
 //! (designs/messages-and-tasks.md §4.2): the host triple with either one
 //! session named directly, or a project with an optional repo and session
-//! (an address the host resolves). Today's Task and Message don't carry it.
+//! (an address the host resolves).
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 
 use super::address::repo_part_ok;
@@ -28,7 +29,7 @@ pub enum Aim {
 }
 
 /// A channel request's `target`. Only [`Target::new`] and [`Target::read`]
-/// make one.
+/// (its `Deserialize` too) make one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
     host: HostTarget,
@@ -151,5 +152,17 @@ impl Target {
             }
         };
         Target::new(host, aim)
+    }
+}
+
+impl Serialize for Target {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_json().serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Target {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Target, D::Error> {
+        Target::read(&Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }

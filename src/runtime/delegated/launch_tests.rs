@@ -15,7 +15,7 @@ use crate::session_protocol::membership::ListState;
 const HOUR_MS: u64 = 3_600_000;
 
 /// `runtime.toml`: the rig's profile `p` (at `revision`), which the phone
-/// may launch too, its routes `r` (`local`) and `rm` (the phone).
+/// may launch too.
 fn phone_toml(root: &Path, revision: u64) -> String {
     format!(
         r#"{head}
@@ -24,16 +24,6 @@ id = "p"
 revision = {revision}
 label = "p"
 provider = "claude"
-[[routes]]
-id = "r"
-revision = 1
-profile_id = "p"
-principals = ["local"]
-[[routes]]
-id = "rm"
-revision = 1
-profile_id = "p"
-principals = ["{PHONE}"]
 "#,
         head = rig_toml_head(root)
     )
@@ -358,7 +348,7 @@ fn a_clearable_reason_waits_then_expired_before_the_spawn() {
 /// Design I.4.3, "Launches": a reason that can't clear ends a delegated
 /// launch `failed` at once with the event's detail, nothing spawned: the
 /// sender revoked or removed (`sender revoked`), narrowed off `launch`
-/// (`sender's authorization narrowed`), its profile changed (`route
+/// (`sender's authorization narrowed`), its profile changed (`profile
 /// changed`). Never `outcome_unknown`, also when the reason arrives after
 /// the launch was handed out: its check at the spawn boundary fails it.
 #[test]
@@ -402,7 +392,7 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         let id = phone_launch(&mut rig, &phone, 60_000);
         configure(&mut rig, root, &phone_toml(root, 2));
         assert!(handed(&mut rig).is_empty());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         configure(&mut rig, root, &phone_toml(root, 1));
         // Handed out, then revoked before its spawn: the check fails it
         // there, nothing spawned, and the launch is `failed`.
@@ -430,10 +420,10 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         std::fs::write(root.join("runtime.toml"), phone_toml(root, 2)).unwrap();
         assert_eq!(
             launches[0].check.as_ref().unwrap()(),
-            PreSpawn::Fail(details::ROUTE_CHANGED)
+            PreSpawn::Fail(details::PROFILE_CHANGED)
         );
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         // So does its workspace, changed before its spawn (review M4):
         // another directory in its place.
         configure(&mut rig, root, &phone_toml(root, 1));
@@ -445,11 +435,11 @@ fn an_unclearable_reason_fails_at_once_never_outcome_unknown() {
         std::fs::create_dir(root.join("project")).unwrap();
         assert_eq!(
             launches[0].check.as_ref().unwrap()(),
-            PreSpawn::Fail(details::ROUTE_CHANGED)
+            PreSpawn::Fail(details::PROFILE_CHANGED)
         );
         assert!(!(launches[0].guard)());
         assert!(spawn(&mut rig, root, &launches[0]).await.is_some());
-        failed_with(&rig, &id, details::ROUTE_CHANGED);
+        failed_with(&rig, &id, details::PROFILE_CHANGED);
         assert_eq!(rig.sessions.len(), 1, "nothing spawned");
     });
 }
