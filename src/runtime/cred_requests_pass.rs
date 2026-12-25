@@ -56,16 +56,16 @@ impl HostBridge {
         reference: String,
         why: String,
     ) -> anyhow::Result<Option<String>> {
-        if !self.custody_list() || !self.work_store_ready(&self.work_host()) {
+        let ready = self.custody_list() && self.work_store_ready(&self.work_host());
+        let Some(store) = self.cred_requests_store().filter(|_| ready) else {
             bail!("this host can't keep an access request now (see `atem status`)");
-        }
+        };
         let place = match from {
             Some(sid) => self
                 .credential_place(sid.as_str())
                 .map_err(|e| anyhow!(e))?,
             None => Place::default(),
         };
-        let store = self.work.store.as_ref().expect("ready above");
         let same = |other: &str| other.eq_ignore_ascii_case(&reference);
         if let Some(sid) = from
             && kept::denied(&store.db, sid.as_str())?
@@ -147,19 +147,27 @@ impl HostBridge {
         replies
     }
 
+    /// The store, while it is of the pairing whose list is open: an earlier
+    /// pairing's requests aren't for this one's custodians. `work_pass`, just
+    /// before, made it the one of the identity the host runs under.
+    fn cred_requests_store(&self) -> Option<&Store> {
+        let of_this_pairing = !self.work.error && self.runs_under_pin();
+        self.work.store.as_ref().filter(|_| of_this_pairing)
+    }
+
     /// The open requests' ends and hints.
     fn cred_requests_kept(&mut self, cx: &Cx) -> anyhow::Result<()> {
-        let Some(store) = self.work.store.as_ref().filter(|_| !self.work.error) else {
-            return Ok(());
-        };
-        let runs = |sid: &str| lock_pass::runs(cx.sessions, sid);
-        kept::forget_denied(&store.db, runs)?;
-        let now = host_now().wall_ms;
         let tracked: BTreeMap<String, Vec<String>> = self
             .r9
             .episodes_delivered::<CredRequest>()
             .into_iter()
             .collect();
+        let Some(store) = self.cred_requests_store() else {
+            return Ok(());
+        };
+        let runs = |sid: &str| lock_pass::runs(cx.sessions, sid);
+        kept::forget_denied(&store.db, runs)?;
+        let now = host_now().wall_ms;
         let mut room = CredRequest::MAX.saturating_sub(tracked.len());
         let (mut opens, mut ended) = (Vec::new(), Vec::new());
         for Open { request, hinted } in kept::open(&store.db)? {
@@ -217,7 +225,7 @@ impl HostBridge {
         call: CredsRequest,
         cx: &Cx,
     ) -> anyhow::Result<Option<serde_json::Value>> {
-        let Some(store) = self.work.store.as_ref().filter(|_| !self.work.error) else {
+        let Some(store) = self.cred_requests_store() else {
             return Ok(None);
         };
         match call {

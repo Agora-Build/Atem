@@ -215,23 +215,27 @@ fn the_answer_comes_into_the_session_as_atems_line() {
     });
 }
 
+/// A request from a terminal made at `created_at`.
+fn made_at(created_at: u64) -> CredRequest {
+    CredRequest {
+        request_id: uuid::Uuid::new_v4().to_string(),
+        reference: "A_KEY".into(),
+        why: WHY.into(),
+        session_id: None,
+        project_id: None,
+        repo: None,
+        created_at,
+        expires_at: created_at + REQUEST_LIFETIME_MS,
+    }
+}
+
 /// Unanswered, a request ends with its 24 hours or with its session.
 #[test]
 fn a_request_ends_with_its_day_or_its_session() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         lock_rig(&mut rig, root);
-        let created_at = host_now().wall_ms - REQUEST_LIFETIME_MS;
-        let old = CredRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            reference: "A_KEY".into(),
-            why: WHY.into(),
-            session_id: None,
-            project_id: None,
-            repo: None,
-            created_at,
-            expires_at: created_at + REQUEST_LIFETIME_MS,
-        };
+        let old = made_at(host_now().wall_ms - REQUEST_LIFETIME_MS);
         kept::add(db(&rig), &old).unwrap();
         let of_session = ask(&mut rig, true, FISH).unwrap();
         let of_terminal = ask(&mut rig, false, FISH).unwrap();
