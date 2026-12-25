@@ -732,6 +732,32 @@ mod tests {
         assert!(!store.due_checkouts().unwrap().contains(&root.to_string()));
     }
 
+    /// A project has the `seq` of the entry that put this host in it: a later
+    /// change of the project isn't one, and a leave or a removal ends it.
+    #[test]
+    fn a_project_has_the_entry_that_put_this_host_in_it() {
+        let mut rig = Rig::new();
+        let joined = |rig: &Rig| {
+            rig.commit();
+            let joined = committed_host(&rig.pairing).unwrap().joined();
+            ["app", "web"].map(|project| joined.get(&project_id(project)).copied())
+        };
+        assert_eq!(joined(&rig), [Some(3), Some(4)]);
+        rig.log.set_project("app", &[HOST], true);
+        assert_eq!(joined(&rig), [Some(3), Some(4)]);
+        rig.log.set_project("app", &[], true);
+        assert_eq!(joined(&rig), [None, Some(4)]);
+        rig.log.set_project("app", &[HOST], true);
+        assert_eq!(joined(&rig), [Some(7), Some(4)]);
+        rig.remove();
+        rig.log.add_host(HOST, 2, &secret("paired again"));
+        assert_eq!(joined(&rig), [None, None]);
+        rig.log.set_project("web", &[HOST], false);
+        assert_eq!(joined(&rig), [None, Some(10)]);
+        rig.log.remove_project("web");
+        assert_eq!(joined(&rig), [None, None]);
+    }
+
     /// The text of what a host left is nowhere in the store's file any more,
     /// the search index included, which still finds the rest.
     #[test]
