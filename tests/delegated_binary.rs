@@ -2313,9 +2313,9 @@ fn interrupt(dev: &mut Dev, r: &mut Router, tid: &Value) -> Value {
 /// turn); one Esc reaches the agent and no intent is stored (a one-shot
 /// request). The service, neither the sender nor the owner, is `forbidden`
 /// (its channel let the request through: it holds `notify`). The turn
-/// ends interrupted, the task awaits its result (`turn interrupted`), and
-/// the same request then answers that status with `not running`, which
-/// isn't stored.
+/// ends interrupted, the task fails (`turn interrupted`), and the same
+/// request then answers that status with `not running`, which isn't
+/// stored.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

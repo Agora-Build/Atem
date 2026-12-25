@@ -40,9 +40,9 @@
 //!   the Station share.
 //!
 //! Errors: a record its parse refuses is `Invalid{code}` (`malformed`,
-//! `unknown_field`, `field_not_allowed`, `not_for_host_principal`,
-//! `wrong_type`, or the signed-object layer's code); a state that doesn't
-//! load is `Stored{code}`; a copy that doesn't discharge its original is
+//! `unknown_field`, `field_not_allowed`, `wrong_type`, or the
+//! signed-object layer's code); a state that doesn't load is
+//! `Stored{code}`; a copy that doesn't discharge its original is
 //! `Invalid{code, detail}` with the copy check's code.
 use std::sync::Arc;
 
