@@ -233,6 +233,6 @@ impl HostBridge {
 }
 
 /// Not started: `queued` or `blocked`.
-fn unstarted(r: &WorkRecord) -> bool {
+pub(super) fn unstarted(r: &WorkRecord) -> bool {
     matches!(r.status.state, WorkState::Queued | WorkState::Blocked)
 }

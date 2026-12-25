@@ -1137,6 +1137,36 @@ fn the_owner_rolls_back_a_bots_task() {
     });
 }
 
+/// host-work-v1 §11.2: a browser grant with `interrupt` stops its own
+/// running task and rolls it back: the rollback task ends with the grant,
+/// sooner than the 24 hours another sender's gets.
+#[test]
+fn a_browsers_rollback_task_ends_with_its_grant() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        r9_link_up(&mut rig);
+        let (_, browser) = phones_browser(&mut s, &BROWSER_OPS_INTERRUPT);
+        let task = phone_task(&mut rig, &browser, "BROWSER_ROLLBACK", start + 5 * MIN);
+        turn_journaled(&mut rig, &task, "BROWSER_ROLLBACK").await;
+        let rb = rollback_id();
+        assert_eq!(
+            status(ask(&mut rig, &browser, Q::InterruptRollback(&task, &rb))).state,
+            WorkState::Submitted
+        );
+        let r = rollback_record(&rig, &rb).expect("the rollback task stored");
+        assert_eq!(r.principal, browser.name());
+        assert_eq!(Some(r.task.expires_at), browser.expires_at);
+        settle(&mut rig).await;
+        rig.until(|r| escs(r) == 1).await;
+        turn_interrupted(&mut rig, &task).await;
+        let line = atem_client::session::framing::rollback_line(&task, true);
+        turn_journaled(&mut rig, &rb, &line).await;
+    });
+}
+
 /// The task's sender holding `interrupt` but no longer `prompt` (its grant
 /// narrowed after it enqueued): it no longer has authority over the task,
 /// so the request is `forbidden` as without `rollback`, nothing written or

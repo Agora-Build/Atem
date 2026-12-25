@@ -483,13 +483,17 @@ fn an_uncovered_services_tasks_wait_for_its_cover() {
     });
 }
 
-/// A browser grant of the phone's for this host (`notify`, `prompt` and
-/// `view`), as its channel resolves it on `s`'s list: its id and authority.
-fn phones_browser(s: &mut Senders) -> (String, Authority) {
+/// The ops of a browser grant that sends tasks.
+const BROWSER_OPS: [&str; 3] = ["notify", "prompt", "view"];
+/// And with `interrupt`.
+const BROWSER_OPS_INTERRUPT: [&str; 4] = ["interrupt", "notify", "prompt", "view"];
+
+/// A browser grant of the phone's for this host, holding `ops`, as its
+/// channel resolves it on `s`'s list: its id and authority.
+fn phones_browser(s: &mut Senders, ops: &[&str]) -> (String, Authority) {
     let (id, wall) = (uuid::Uuid::new_v4().to_string(), host_now().wall_ms);
-    let ops = ["notify", "prompt", "view"];
     let ends = wall + BROWSER_MS;
-    let (grant, _) = (s.log).grant("dev-phone", &id, "host", 1, None, &ops, wall, ends);
+    let (grant, _) = (s.log).grant("dev-phone", &id, "host", 1, None, ops, wall, ends);
     let grant = atem_client::principal::BrowserGrant::parse(grant).unwrap();
     let browser = Authority::of_grant(&grant, &s.log.log, "host", 1, wall, &|_| false).unwrap();
     (id, browser)
@@ -521,7 +525,7 @@ fn a_revoked_grants_waiting_task_ends_and_its_running_one_goes_on() {
         let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         r9_link_up(&mut rig);
         let mut phone = hello_as(&mut rig, &s.log, "phone-1", phone_identity()).unwrap();
-        let (grant_id, browser) = phones_browser(&mut s);
+        let (grant_id, browser) = phones_browser(&mut s, &BROWSER_OPS);
         let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
         let (_, frame) = phone.revoke_grant(&grant_id, 1).unwrap();
         envelope_in(&mut rig, &envelope::frame("phone-1", &frame));
@@ -548,7 +552,7 @@ fn a_browsers_tasks_end_with_its_issuers_control() {
             let os = ManualOs::at(start);
             let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
             r9_link_up(&mut rig);
-            let (_, browser) = phones_browser(&mut s);
+            let (_, browser) = phones_browser(&mut s, &BROWSER_OPS);
             let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
             let entry = match removed {
                 true => s.log.remove("dev-phone"),
@@ -566,6 +570,53 @@ fn a_browsers_tasks_end_with_its_issuers_control() {
             assert!(!input(&rig).contains("BROWSER_QUEUED"));
         });
     }
+}
+
+/// designs/messages-and-tasks.md §6, host-work-v1 §11.2: a browser grant
+/// queries its own tasks, reads their replies and cancels one that waits; it
+/// interrupts a turn only with the op `interrupt`, and resolves none.
+/// Another grant of the same native's, holding `interrupt` too, does
+/// nothing with them.
+#[test]
+fn a_browser_grant_acts_on_its_own_tasks_only() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
+        r9_link_up(&mut rig);
+        let (_, browser) = phones_browser(&mut s, &BROWSER_OPS);
+        let (_, other) = phones_browser(&mut s, &BROWSER_OPS_INTERRUPT);
+        let (running, queued) = browser_tasks(&mut rig, &browser, start).await;
+        for task in [&running, &queued] {
+            assert_eq!(
+                status(ask(&mut rig, &browser, Q::Query(task))).task_id,
+                *task
+            );
+            for q in [
+                Q::Query(task),
+                Q::Reply(task),
+                Q::Cancel(task),
+                Q::Interrupt(task),
+            ] {
+                assert_eq!(ask(&mut rig, &other, q), forbidden());
+            }
+        }
+        assert_eq!(ask(&mut rig, &browser, Q::Interrupt(&running)), forbidden());
+        assert_eq!(
+            oo_resolve(&mut rig, &browser, &running, "resolved").1,
+            forbidden()
+        );
+        assert_eq!(
+            status(ask(&mut rig, &browser, Q::Cancel(&queued))).state,
+            WorkState::Cancelled
+        );
+        complete(&mut rig, &running).await;
+        assert!(!reply_text(ask(&mut rig, &browser, Q::Reply(&running))).is_empty());
+        assert_eq!(ask(&mut rig, &other, Q::Reply(&running)), forbidden());
+        assert_eq!(escs(&rig), 0);
+        assert!(!input(&rig).contains("BROWSER_QUEUED"));
+    });
 }
 
 /// A service's `hello` on the bridge's r9 engine (channel `handle`, its

@@ -32,14 +32,15 @@
 //!   ruling T26a): the stops still run (`stops_without_a_list`), on the
 //!   scheduling pass's 100 ms cadence, once the store was recovered and
 //!   with no receipt-database fault. Each such pass takes a fresh `D`,
-//!   writes the deadline's intents and carries every pending intent out. A
+//!   writes the deadline's intents, ends the tasks that wait past their
+//!   deadline and carries every pending intent out. A
 //!   deadline interrupt only takes execution away (a stop always wins,
 //!   ruling T4d), and the turn's own lease goes on renewing meanwhile.
 //!   Nothing else of the scheduling pass runs: nothing is dispatched,
-//!   reconciled, settled or launched, so host-work starts nothing new. The
-//!   one record a stop changes: an attempt still waiting `accepted` at its
-//!   deadline is withdrawn and its task expires (`expired before
-//!   submission`). An attempt already `accepted` behind another turn
+//!   reconciled or launched, so host-work starts nothing new. The records a
+//!   deadline changes: a task that waits expires (`expired before
+//!   submission`), and so does one whose attempt still waits `accepted`,
+//!   which is withdrawn. An attempt already `accepted` behind another turn
 //!   follows the session host's queue and its start check (PR 8 review
 //!   n2). No request is served meanwhile (no channel is open without a
 //!   pinned list), and both mailboxes' stops wait: no list says who sent
@@ -82,12 +83,14 @@
 //!   running yet gets that durable stop intent too (`InterruptPlan::stop`):
 //!   a mailbox object can't be asked again. Its answer goes nowhere
 //!   (`admit_native.rs`).
+use super::delegated_recovery::unstarted;
 use super::*;
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::authority::interrupter;
 use crate::runtime::delegated::intents::{
     AttemptNow, Decision, Intent, IntentReason, intents_pass,
 };
+use crate::runtime::delegated::start::Event;
 use crate::session_protocol::host::{HostInterrupt, Immutable, Withdrawal};
 
 /// Design I.4.4: the task `r` waits to start or runs
@@ -231,7 +234,8 @@ impl HostBridge {
 
     /// Ruling T26a: the host's device list stopped being pinned while it
     /// ran, and the stops still run (see the module doc):
-    /// a fresh `D`, the deadline's intents of tasks past it, every pending
+    /// a fresh `D`, the deadline's intents of tasks past it, a task that
+    /// waits past its deadline settled (`expired`), every pending
     /// intent carried out. Only once the store was recovered, with no
     /// receipt-database fault; on the
     /// scheduling pass's cadence, whose time the caller took.
@@ -250,9 +254,12 @@ impl HostBridge {
         }
         let now_d = self.take_reading();
         let stopped = (|| -> anyhow::Result<()> {
-            for r in self.work.store.as_ref().unwrap().active_tasks()? {
+            for mut r in self.work.store.as_ref().unwrap().active_tasks()? {
                 if past_deadline(&r, now_d) {
                     self.deadline_intent(&r)?;
+                } else if unstarted(&r) && now_d.is_some_and(|d| d >= r.task.expires_at) {
+                    let (state, detail) = Event::Expired.outcome();
+                    self.settle_task(&mut r, state, detail)?;
                 }
             }
             self.carry_out_intents(cx).map(|_| ())
@@ -855,9 +862,9 @@ impl HostBridge {
     /// `work_enqueue` of `a` to that session would be
     /// ([`HostBridge::admit_new_task`], among the live `sessions`), nothing
     /// stored: to the same session and process generation, in the same
-    /// workflow; its deadline the longest a
-    /// `work_enqueue` may ask for from `wall` (`MAX_LIFETIME_MS`: a
-    /// rollback is never cut off half done by its own deadline); no context
+    /// workflow; its deadline the longest a `work_enqueue` of `a` may ask
+    /// for from `wall` (`MAX_LIFETIME_MS`, a browser grant's never past the
+    /// grant: a rollback is never cut off half done sooner); no context
     /// or attachments. Its stored prompt is Atem's instruction only
     /// (`framing::rollback_line`), the task's own prompt read at dispatch
     /// (`render_task_prompt`). Its refusal is the check's own: its caller
@@ -871,16 +878,20 @@ impl HostBridge {
         wall: u64,
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<WorkRecord, HostWorkError> {
+        let admission = self.admission(a)?;
+        let grant_ends = admission.grant_expires_at.filter(|_| a.is_browser());
         let task = hw::WorkTask {
             task_id: rb.task_id.clone(),
             workflow_id: of.task.workflow_id.clone(),
             target: of.task.target.clone(),
-            expires_at: wall.saturating_add(hw::MAX_LIFETIME_MS),
+            expires_at: wall
+                .saturating_add(hw::MAX_LIFETIME_MS)
+                .min(grant_ends.unwrap_or(u64::MAX)),
             prompt: atem_client::session::framing::rollback_line(&of.task.task_id, false),
             context: vec![],
             attachments: vec![],
         };
-        let mut record = self.new_work_record(a, self.admission(a)?, digest, &task);
+        let mut record = self.new_work_record(a, admission, digest, &task);
         record.rollback_of = Some(crate::runtime::host_work::RollbackOf {
             task_id: of.task.task_id.clone(),
         });

@@ -689,6 +689,35 @@ fn a_host_whose_list_stopped_opening_still_interrupts_a_turn_at_its_deadline() {
     });
 }
 
+/// host-work-v1 §11.6: a task that waits when the device list stops opening
+/// ends at its deadline, `expired`, without a list too; one not past its
+/// deadline goes on waiting.
+#[test]
+fn a_waiting_task_expires_at_its_deadline_without_a_list() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let (phone, _) = delegated(&mut rig, root, &os, true);
+        let running = phone_task(&mut rig, &phone, "LISTLESS_RUNNING", start + 3 * HOUR);
+        turn_journaled(&mut rig, &running, "LISTLESS_RUNNING").await;
+        let behind = "waiting for an earlier task on this session";
+        let short = phone_task(&mut rig, &phone, "LISTLESS_SHORT", start + 10 * MIN);
+        blocked(&mut rig, &short, behind).await;
+        let long = phone_task(&mut rig, &phone, "LISTLESS_LONG", start + 2 * HOUR);
+        blocked(&mut rig, &long, behind).await;
+        rig.list_fails();
+        passes(&mut rig, 1);
+        assert_eq!(settled(&rig, &short).0, WorkState::Blocked);
+        os.pass(10 * MIN);
+        passes(&mut rig, 1);
+        assert_eq!(settled(&rig, &short), outcome(Event::Expired));
+        assert_eq!(settled(&rig, &long).0, WorkState::Blocked);
+        assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
+        assert!(!input(&rig).contains("LISTLESS_SHORT"));
+    });
+}
+
 /// Task 26 review M1: a turn that ended interrupted for another reason (an
 /// Esc at the terminal, before the deadline) reads `turn interrupted`, not
 /// `interrupted at deadline`, though the pass that reconciles it after the
