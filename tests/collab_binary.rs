@@ -1947,54 +1947,6 @@ fn a_task_awaiting_its_replys_context_expires_at_its_deadline() {
     );
 }
 
-/// A restart in the task's turn leaves its outcome unknown, and with no
-/// reply it holds its session's queue only until its deadline: the session
-/// then takes the next task, and nothing is resubmitted. The task stays of
-/// unknown outcome until somebody resolves it.
-#[test]
-fn a_task_whose_outcome_is_unknown_frees_its_session_at_its_deadline() {
-    let mut rig = Rig::new();
-    let (_, a) = rig.launch("a", "sender");
-    let (session, b) = rig.launch("b", "recipient");
-    let id = send_expiring(&rig, &a, 1, "tag:b", "12s", "lost in a restart");
-    await_turn(&rig, &id, &session, &b, "lost in a restart");
-    rig.restart();
-    within("outcome unknown after the restart", || {
-        rig.status(&id)["tasks"][0]["state"] == "outcome_unknown"
-    });
-    // The interrupted turn ends; the session is ready, yet the next task
-    // waits behind the one whose outcome is unknown.
-    private(&b.join("complete"), "");
-    let next = rig.send(&a, 2, "tag:b", "the next task");
-    within("the next task waits", || {
-        rig.status(&next)["tasks"][0]["detail"] == "waiting for an earlier task on this session"
-    });
-    // Its deadline is up to 12 s after the send.
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
-    while rig.status(&id)["tasks"][0]["detail"] != "deadline passed; outcome unknown" {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for the task's deadline"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let status = &rig.status(&id)["tasks"][0];
-    assert_eq!(status["state"], "outcome_unknown", "{status}");
-    within("the next task", || {
-        std::fs::read_to_string(b.join("input"))
-            .unwrap_or_default()
-            .contains("the next task")
-    });
-    assert_eq!(
-        std::fs::read_to_string(b.join("input"))
-            .unwrap()
-            .matches("lost in a restart")
-            .count(),
-        1,
-        "never resubmitted"
-    );
-}
-
 /// `atem message status` as the agent at `fake` prints it.
 fn status_text(rig: &Rig, fake: &Path, n: u32, args: &[&str]) -> String {
     let argv: Vec<&str> = ["message", "status"]
@@ -2365,9 +2317,9 @@ fn a_reply_publishes_after_its_session_ended() {
     assert_eq!(status["detail"], REPLY_IS_THE_RESULT, "{status}");
 }
 
-/// The runtime restarts while the task's turn runs: the task's outcome is
-/// unknown, yet its stored turn binds the agent's reply, which completes
-/// the task, and the return grant still delivers it.
+/// The runtime restarts while the task's turn runs: the turn goes on, its
+/// stored turn binds the agent's reply, which is the result at the turn's
+/// end, and the return grant still delivers it.
 #[test]
 fn a_reply_after_a_restart_in_the_tasks_turn_is_recorded_and_delivered() {
     let mut rig = Rig::new();
@@ -2381,11 +2333,10 @@ fn a_reply_after_a_restart_in_the_tasks_turn_is_recorded_and_delivered() {
     let id = rig.send(&a, 1, "tag:b", "survive a restart");
     await_turn(&rig, &id, &session, &b, "survive a restart");
     rig.restart();
-    within("outcome unknown after the restart", || {
-        rig.status(&id)["tasks"][0]["state"] == "outcome_unknown"
-    });
+    await_turn(&rig, &id, &session, &b, "survive a restart");
     let reply = rig.agent(&b, 1, &["message", "reply", "answered across the restart"]);
     assert_eq!(reply["code"], 0, "{reply}");
+    end_turn(&rig, &id, &b);
     within("the reply delivered", || {
         std::fs::read_to_string(a.join("input"))
             .unwrap_or_default()

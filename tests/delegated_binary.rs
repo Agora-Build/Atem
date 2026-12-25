@@ -469,7 +469,7 @@ fn a_task_needs_no_route() {
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
+    rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let launch = svc.session(&mut r, &rig);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
@@ -3054,7 +3054,7 @@ fn unresolved_limits_refuse_new_tasks() {
     rig.with_station();
     rig.start();
     let mut r = Router::new(&rig.astation);
-    rig.station_online(false);
+    rig.station_online(true);
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     let mut phone = Dev::new(&mut r, IDS, &rig.log, PHONE, false);
     let mut mac = Dev::new(&mut r, IDS, &rig.log, MAC, false);

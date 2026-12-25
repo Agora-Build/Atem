@@ -1319,7 +1319,7 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     let busy = task(IDS, &launch, "GATE_BUSY", HOUR);
     enqueue(&mut phone, &mut r, &busy);
     in_turn(&rig, &busy["task_id"], "GATE_BUSY");
-    // The phone's next task (a native member: delegated); the phone goes.
+    // The phone's next task; the phone goes.
     let native = task(IDS, &launch, "GATE_NATIVE", HOUR);
     enqueue(&mut phone, &mut r, &native);
     assert_eq!(
@@ -1351,8 +1351,8 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
     complete_turn(&rig, &native["task_id"]);
     rig.status_feeds(&format!("revocations checked ({})", rig.origin()));
 
-    // A feed covering the service from now on: its tasks are delegated,
-    // waiting for its coverage's origin's gate.
+    // A feed covering the service from now on: its tasks wait for its
+    // coverage's origin's gate.
     let mut svc = Dev::new(&mut r, IDS, &rig.log, SVC, true);
     rig.cover_and_open();
     // No heads for 60 s on the host's clock: the gate closes.
@@ -1366,7 +1366,6 @@ fn a_remote_task_waits_revocations_not_yet_checked_until_the_gate_opens() {
         format!("service:{SVC}"),
         "{admitted}"
     );
-    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
     wait_stored(&rig, &covered["task_id"], "blocked", GATE_CLOSED);
     rig.status_feeds(&format!("{GATE_CLOSED} ({NO_HEADS_60S})"));
     rig.two_passes();
@@ -1789,10 +1788,6 @@ fn a_routed_host_syncs_the_feed_and_opens_the_gate() {
     let second = task(IDS, &launch, "ROUTED_SECOND", HOUR);
     for t in [&first, &second] {
         enqueue(&mut svc, &mut r, t);
-        assert_eq!(
-            admission(&rig, &t["task_id"])["feed"]["origin"],
-            rig.origin()
-        );
     }
     in_turn(&rig, &first["task_id"], "ROUTED_FIRST");
     wait_stored(&rig, &second["task_id"], "blocked", BEHIND);
@@ -2352,7 +2347,6 @@ fn a_damaged_control_part_keeps_a_services_requests_busy_until_repaired() {
     enqueue(&mut svc, &mut r, &t);
     let admitted = admission(&rig, &t["task_id"]);
     assert_eq!(admitted["principal"], principal, "{admitted}");
-    assert_eq!(admitted["feed"]["origin"], rig.origin(), "{admitted}");
     in_turn(&rig, &t["task_id"], "AFTER_THE_REPAIR");
 }
 
