@@ -6558,7 +6558,12 @@ The sender's channel and online status are not conditions.
   §11.5), an unreadable control state, a device list that is frozen, held,
   faulted, not open or deferred, its effects not written yet, a repos
   document it lacks, no reading of the clock below, or a halted journal.
-  `atem status` says which.
+  `atem status` says which. A task shows it only when its agent could take it
+  now: an agent's own reason (`no agent running`, `agent working`, `agent not
+  ready`) goes first. The gate closes for a moment with every object that
+  reaches the mailbox, and each change of a reason is a receipt in another
+  host's: told first, two hosts with a waiting task of each other's would
+  send receipts without end.
 - **Deferred entries.** While the host's last carriage or relay fetch
   stopped at a deferred device-list entry, every remote sender's unstarted
   task waits (`host not ready`), for at most the

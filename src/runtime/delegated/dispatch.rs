@@ -25,7 +25,8 @@
 //! - **waiting on its sender or on the host** (`sender on hold`, `host not
 //!   ready`) doesn't hold its session (§11.6), so later tasks of other
 //!   senders may pass it; the sender's own later tasks there wait behind it,
-//!   so one sender's tasks keep their order.
+//!   so one sender's tasks keep their order. Its reason is its agent's while
+//!   that one waits too ([`before_the_host`]).
 //!
 //! The events of design I.3.3 reach a task through the start check's
 //! conditions (`may_start`): its sender's grant expiring and its control
@@ -139,7 +140,8 @@ impl HostBridge {
             let checked = may_start(&self.start_view(), &StartTask::of(r), Some(now_d));
             let reason = match (checked, placed) {
                 (Err(reason), _) if ends(&reason) => reason,
-                (_, Placed::Several(reason)) | (Err(reason), _) => reason,
+                (_, Placed::Several(reason)) => reason,
+                (Err(reason), _) => before_the_host(reason, || Some(Reason::NoAgentRunning)),
                 (Ok(()), _) => Reason::NoAgentRunning,
             };
             return self.give(r, reason);
@@ -153,23 +155,21 @@ impl HostBridge {
         // Conditions 1 (the deadline) and 2 to 5. The view's lock is let go
         // before anything calls into the session host.
         let checked = may_start(&self.start_view(), &task, Some(now_d));
-        if let Err(reason) = checked {
-            if !ends(&reason) {
-                waits
-                    .by_sender
-                    .entry(order)
-                    .or_insert_with(|| reason.clone());
-            }
-            return self.give(r, reason);
-        }
-        // One sender's tasks keep their order behind one that lets the
-        // session go (what ends a task applies to it all the same).
-        if let Some(reason) = waits.by_sender.get(&order) {
-            return self.give(r, reason.clone());
-        }
+        // It waits for its sender or its host, or behind an earlier task of
+        // its sender's there that does (one sender's tasks keep their
+        // order): it lets the session go.
+        let held = match checked {
+            Err(reason) if ends(&reason) => return self.give(r, reason),
+            Err(reason) => Some(waits.by_sender.entry(order).or_insert(reason).clone()),
+            Ok(()) => waits.by_sender.get(&order).cloned(),
+        };
         // Condition 1, no earlier task of its session holds it (one that is
         // gone, none holds), then condition 6.
         let blocker = self.delegated_session_blocker(r, cx);
+        if let Some(reason) = held {
+            let busy = || occupied.contains(&sid).then_some(Reason::AgentWorking);
+            return self.give(r, before_the_host(reason, || blocker.or_else(busy)));
+        }
         if blocker != Some(Reason::NoAgentRunning) && !occupied.insert(sid.clone()) {
             return self.give(r, Reason::AgentWorking);
         }
@@ -521,6 +521,18 @@ impl HostBridge {
             || self.host.prompt_block(sid).is_some()
             || self.host.lease_holder(sid).is_some();
         held.then_some(Reason::AgentNotReady)
+    }
+}
+
+/// The reason a task that waits with `reason` shows: what its agent waits for
+/// goes before `host not ready`, which comes and goes with every object the
+/// host still has to read. (Each change of a reason is a receipt, itself such
+/// an object for its reader: two hosts with a waiting task of each other's
+/// would never stop.)
+fn before_the_host(reason: Reason, agent: impl FnOnce() -> Option<Reason>) -> Reason {
+    match reason {
+        Reason::HostNotReady => agent().unwrap_or(reason),
+        _ => reason,
     }
 }
 

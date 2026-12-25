@@ -645,7 +645,7 @@ fn a_kill_of_the_receiving_host_after_admission_applies_once() {
 /// list doesn't have the entry yet; designs/projects.md §6): A's unstarted
 /// task on B is Cancelled, `messaging off`, the one in its turn once its
 /// turn is interrupted, and so is A's later envelope, never admitted
-/// (`no_messaging_project`): A hears of each.
+/// (`messaging_off`): A hears of each.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -670,9 +670,7 @@ fn a_sender_whose_project_stops_messaging_is_refused_and_its_tasks_stopped() {
     support::delegated::wait_stored(&pair.b, &t1, "cancelled", "messaging off");
     let third = pair.send(3, TO_B, "HS_REFUSED");
     pair.b.within("A's envelope refused", || {
-        pair.b
-            .count("mailbox_refused", "reason='no_messaging_project'")
-            == 1
+        pair.b.count("mailbox_refused", "reason='messaging_off'") == 1
     });
     assert_eq!(pair.b.count("work", &format!("id='{third}'")), 0);
     for id in [&first, &second, &third] {

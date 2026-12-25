@@ -62,7 +62,8 @@
 //! judged again after each device-list advance. When the head is **not**
 //! beyond this list's, that head settles the standing and the generation: an unknown sender at or
 //! below it is `unknown_sender`, a removed one `removed_sender`, a project
-//! that doesn't let it message this host `no_messaging_project`, and a claimed
+//! that doesn't let it message this host `messaging_off` or
+//! `sender_left_the_project`, and a claimed
 //! generation the list doesn't hold, or
 //! whose `add_host` comes after `signed_at_head.seq`, is `generation_ahead`:
 //! at a head this list holds it knows the list the sender signed at

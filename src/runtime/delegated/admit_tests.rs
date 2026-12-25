@@ -1233,7 +1233,8 @@ fn a_pass_admits_mail_while_the_gate_is_closed() {
 
 /// designs/messages-and-tasks.md §7: an address that leads to no agent gets
 /// its sender one receipt, which says so, not one of the task taken and
-/// another of what it waits for.
+/// another of what it waits for; nor any more while mail that comes in
+/// closes the gate until it is read.
 #[test]
 fn a_task_with_no_agent_sends_one_receipt() {
     local_test(async |root| {
@@ -1245,18 +1246,24 @@ fn a_task_with_no_agent_sends_one_receipt() {
         rig.sessions.clear();
         ad_inbox_request(&rig, &item);
         // The runtime's own passes, the rig's Station link as it is.
-        for _ in 0..4 {
-            rig.bridge.work.scheduled = Instant::now();
-            rig.bridge.work_pass(&mut Cx {
-                client: &rig.app.astation_client,
-                sessions: &mut rig.sessions,
-            });
-        }
+        let four_passes = |rig: &mut LocalRig| {
+            for _ in 0..4 {
+                rig.bridge.work.scheduled = Instant::now();
+                rig.bridge.work_pass(&mut Cx {
+                    client: &rig.app.astation_client,
+                    sessions: &mut rig.sessions,
+                });
+            }
+        };
+        four_passes(&mut rig);
         assert_eq!(rows(&rig, "mailbox_inbox"), 0);
-        assert_eq!(
-            ad_told(&rig, &item.task_id),
-            ["delivered (no agent running) n 2"]
-        );
+        let told = ["delivered (no agent running) n 2"];
+        assert_eq!(ad_told(&rig, &item.task_id), told);
+        assert!(mb_gate(&rig));
+        mb_heads(&mut rig, MB_MAILBOX, 1);
+        four_passes(&mut rig);
+        assert!(!mb_gate(&rig), "one more to read");
+        assert_eq!(ad_told(&rig, &item.task_id), told);
     });
 }
 

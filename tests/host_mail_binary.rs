@@ -1647,17 +1647,18 @@ fn the_gates_mailbox_part_waits_for_the_head_and_the_inbox() {
 
 /// Ruling R35: a flood of results over the sending host's results' share
 /// (64) leaves the 65th on the Station (no row, no done; back-pressure,
-/// never loss) and host senders' gate's mailbox part open: results start
-/// no work. A request over its inbox share (32) left there closes it until
+/// never loss) and host senders' gate's mailbox part open, and so does a
+/// request over its inbox share (32): neither stops anything. A cancel left
+/// there closes it until
 /// admission frees room and the host reads it again (the rewind to just
 /// before the result, which still finds no room and stays there, holding
-/// nothing); then it waits for admission as any opened request.
+/// nothing); then it waits for admission as any opened stop.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
+fn a_results_flood_leaves_the_gate_open_and_a_skipped_cancel_closes_it() {
     const ROOM: &str = "a mailbox object waits on the Station for room in this host's inbox";
     let rig = Rig::start(Via::Relay);
     let to = rig.receiver(1);
@@ -1697,12 +1698,18 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     });
     assert_eq!(rig.inbox().len(), 32);
     assert_eq!(rig.station().mailbox_positions(), [65, 98]);
-    rig.until_mailbox("closed by the request", |m| m["closed"] == ROOM);
+    rig.until_mailbox("held by the inbox alone", |m| holds_only(m, &[SENDER]));
+    rig.put(&rig.sender.cancel(&to, head));
+    rig.within("the cancel read", || {
+        rig.cursor() == Some((mailbox_id.clone(), 99)) && rig.owed().is_empty()
+    });
+    assert_eq!(rig.station().mailbox_positions(), [65, 98, 99]);
+    rig.until_mailbox("closed by the cancel", |m| m["closed"] == ROOM);
     // Admission takes the inbox: room frees, the host reads again from the
-    // result's position; the request opens, the result still waits.
+    // result's position; the two open, the result still waits.
     rig.admit_all();
-    rig.within("the request read again", || {
-        rig.inbox().len() == 1 && rig.owed().is_empty()
+    rig.within("both read again", || {
+        rig.inbox().len() == 2 && rig.owed().is_empty()
     });
     assert_eq!(rig.station().mailbox_positions(), [65]);
     rig.until_mailbox("waiting for admission", |m| holds_only(m, &[SENDER]));
@@ -1712,7 +1719,7 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     rig.offline();
 }
 
-/// Review finding 1 (ruling R35), two senders: a request of A's over A's
+/// Review finding 1 (ruling R35), two senders: a cancel of A's over A's
 /// inbox share (32) is left on the Station, then one of B's over B's. Room
 /// frees for B only: the re-read leaves A's again and opens B's. Then
 /// admission drains the inbox and the cursor rewinds again, the re-read's
@@ -1723,20 +1730,23 @@ fn a_results_flood_leaves_the_gate_open_and_a_skipped_request_closes_it() {
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_STATE_DUMP hook"
 )]
-fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
+fn a_cancel_left_again_on_a_reread_holds_the_gate_until_read_again() {
     let rig = Rig::start_two();
     let to = rig.receiver(1);
     let head = rig.log.log.head();
     let b = SenderHost::new(&rig.log, OTHER_HOST, 1, &secret("host mail other host"));
     {
         let mut station = rig.station();
-        for n in 0..33 {
+        for n in 0..32 {
             let request = rig.sender.request(&to, head, &format!("A {n}"));
             rig.sender.put_stored(&mut station, &request);
         }
-        for n in 0..33 {
+        rig.sender
+            .put_stored(&mut station, &rig.sender.cancel(&to, head));
+        for n in 0..32 {
             b.put_stored(&mut station, &b.request(&to, head, &format!("B {n}")));
         }
+        b.put_stored(&mut station, &b.cancel(&to, head));
     }
     let mailbox_id = rig.station().mailbox_id();
     rig.online();
@@ -1767,7 +1777,7 @@ fn a_request_left_again_on_a_reread_holds_the_gate_until_read_again() {
     });
     assert_eq!(mailbox["open"], false, "{mailbox}");
     rig.two_passes();
-    assert_eq!(rig.mailbox()["open"], false, "A's request isn't read again");
+    assert_eq!(rig.mailbox()["open"], false, "A's cancel isn't read again");
     rig.answer(held);
     rig.serve_until("A's read again", |rig| {
         rig.inbox().len() == 1 && rig.owed().is_empty()
@@ -2135,7 +2145,7 @@ fn a_kill_after_admission_applies_nothing_twice() {
     rig.within("the owed done answered", || rig.owed().is_empty());
     rig.until_receipt(&item.id, Status::Delivered, Some(Reason::NoAgentRunning));
     rig.two_passes();
-    assert_eq!(rig.put_ids().len(), 1, "put once: {:?}", rig.put_ids());
+    assert_eq!(rig.put_ids().len(), 1, "put once: {:?}", rig.receipts());
     assert_eq!(rig.receipts().len(), 1);
     assert_eq!(rig.count("work"), 1);
     assert!(rig.inbox().is_empty());
@@ -2145,7 +2155,7 @@ fn a_kill_after_admission_applies_nothing_twice() {
 /// its sender could message this host (admission held meanwhile) and
 /// admitted after their project's `messaging` was turned off is Cancelled,
 /// `messaging off`, no task run; an envelope read after it is refused at its
-/// opening (`no_messaging_project`), its receipt the same; with messaging on
+/// opening (`messaging_off`), its receipt the same; with messaging on
 /// again a request is admitted.
 #[test]
 #[cfg_attr(
@@ -2176,7 +2186,7 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
     rig.within("refused", || {
         rig.refused()
             .iter()
-            .any(|(reason, _)| reason == "no_messaging_project")
+            .any(|(reason, _)| reason == "messaging_off")
     });
     rig.until_receipt(&late.id, Status::Cancelled, Some(Reason::MessagingOff));
     assert!(!rig.admitted(&late.id));
@@ -2192,7 +2202,7 @@ fn a_request_opened_before_messaging_went_off_is_refused_at_its_admission() {
 /// delivering the sending host's envelopes; the Mac connects to this host
 /// and carries the entry on its channel. The host applies it: the
 /// sender's waiting task is Cancelled, `messaging off`, and its envelopes
-/// are refused (`no_messaging_project`).
+/// are refused (`messaging_off`).
 #[test]
 #[cfg_attr(
     not(debug_assertions),
@@ -2226,7 +2236,7 @@ fn a_withheld_project_entry_carried_by_a_native_stops_and_refuses() {
     rig.within("refused", || {
         rig.refused()
             .iter()
-            .any(|(reason, _)| reason == "no_messaging_project")
+            .any(|(reason, _)| reason == "messaging_off")
     });
     assert!(!rig.admitted(&late.id));
 }

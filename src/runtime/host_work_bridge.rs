@@ -3582,11 +3582,11 @@ provider = "claude"
 
     /// A device-list write fault while a completed task's answer waits to
     /// be delivered: the task completed at its turn's end, the delivery of
-    /// its answer queued behind the sender's own running turn. The delivery
-    /// waits as any `local` task does (`host not ready`): the answer isn't
-    /// pasted into the sender while the list is held, and is, once, after the
-    /// restart that ends the halt (the list reconciled), once the sender is
-    /// ready. The return grant, `consumed` when the delivery was queued, stays
+    /// its answer queued behind the sender's own running turn. That turn over,
+    /// the delivery waits as any `local` task does (`host not ready`): the
+    /// answer isn't pasted into the sender while the list is held, and is,
+    /// once, after the restart that ends the halt (the list reconciled). The
+    /// return grant, `consumed` when the delivery was queued, stays
     /// `consumed` through both: the fault fenced `local` in memory only (the
     /// journal halted first), so the restart brings back the control
     /// generation the grant was made under, and a consumed grant permits no
@@ -3666,10 +3666,12 @@ provider = "claude"
             assert_eq!(kept.reply.text, ANSWER);
             assert_eq!(kept.work_id.as_deref(), Some(delivery.as_str()));
 
-            // The fault: the delivery waits as any `local` task does; the
-            // grant is as it was (no grant is looked at while the list is
-            // held), and so are the task and its reply.
+            // The fault, then the end of the sender's own turn: it is ready,
+            // and the delivery waits as any `local` task does; the grant is
+            // as it was (no grant is looked at while the list is held), and
+            // so are the task and its reply.
             device_list_fault(&mut rig);
+            std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| said(r, &delivery) == "delivered (host not ready)")
                 .await;
             idle(&mut rig, 300).await;
@@ -3688,8 +3690,6 @@ provider = "claude"
             restart_reconciled(&mut rig);
             rig.until(|r| !r.bridge.local_attachment().is_empty()).await;
             assert_eq!(rig.bridge.host.control_gen("local"), granted_under);
-            // The sender's own turn ends: it is ready, and gets the answer.
-            std::fs::write(rig.fake.join("complete"), "").unwrap();
             rig.until(|r| pasted(r) == 1).await;
             // The grants looked at again: this one stays consumed, its one
             // delivery used.
@@ -3714,7 +3714,9 @@ provider = "claude"
             let (done, queued) = completed_and_waiting(&mut rig).await;
             let accepted = rig.bridge.host.control_gen("local");
             rig.bridge.host.journal_mut().fail_append_of(1, false);
-            let effects = rig.bridge.host.fence_principal("service:other", 0);
+            // The controller's own fence: its lease goes, so the journal is
+            // all that holds the task.
+            let effects = rig.bridge.host.fence_principal("service:holder", 0);
             rig.bridge.exec(
                 effects,
                 &mut Cx {

@@ -5143,8 +5143,8 @@ a redirected copy, stale, newer and unheld generations, a tampered
 `sealed_hash`, `signed_at_head` before the sender's generation or naming a
 wrong hash, removed and unknown senders, and two hosts that no live
 project with `messaging` on holds at the receiver's head (projects.md §6:
-the sender or the receiver out of the project, `messaging` off, the
-project removed, each `no_messaging_project`; a removed host's envelope
+the sender or the receiver out of the project, `sender_left_the_project`;
+`messaging` off or the project removed, `messaging_off`; a removed host's envelope
 refused even when signed beyond the receiver's head, its result waiting;
 an envelope of a host out of the project waiting when signed beyond that
 head, and opening once the list holds the `project_set` that put the host

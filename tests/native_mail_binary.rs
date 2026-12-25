@@ -932,7 +932,9 @@ fn a_task_put_through_the_native_mailbox_is_hinted_to_its_sender() {
             .all(|h| h.device_id() == PHONE && h.key().hint_id == hint_id)
     );
     assert!(opened.iter().all(|p| p.task_id == tid.as_str().unwrap()));
-    assert_eq!(opened[0].status, Status::Delivered, "{opened:?}");
+    // The status it has when the host signs the hint.
+    let taken = [Status::Delivered, Status::Consumed, Status::Working];
+    assert!(taken.contains(&opened[0].status), "{opened:?}");
     assert_eq!(
         (opened[1].status, opened[1].reason.as_ref()),
         (Status::Completed, None)

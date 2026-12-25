@@ -222,9 +222,9 @@ fn recovery_runs_in_the_designs_order() {
         assert_eq!(reconciled(&steps, &running).as_deref(), Some("working"));
         assert_eq!(reconciled(&steps, &late), None);
         assert_eq!(said(&rig, &late), "cancelled (expired)");
-        // The gates closed: the withdrawn task waits for its own, and its
-        // first attempt is its only one.
-        assert_eq!(said(&rig, &accepted), "delivered (host not ready)");
+        // The gates closed: the withdrawn task waits (for its agent first),
+        // and its first attempt is its only one.
+        assert_eq!(said(&rig, &accepted), "delivered (agent working)");
         assert_eq!(
             attempts(&rig, &accepted),
             [(attempt.clone(), Some("withdrawn".into()))]
@@ -531,7 +531,7 @@ fn expiries_are_compared_with_the_delegated_clock_at_the_start() {
         restart(&mut rig, root, &os, false, true);
         assert_eq!(said(&rig, &waiting), "cancelled (expired)");
         assert_eq!(said(&rig, &publishing), "cancelled (expired)");
-        assert_eq!(said(&rig, &later), "delivered (host not ready)");
+        assert_eq!(said(&rig, &later), "delivered (agent working)");
         assert_eq!(said(&rig, &running), "working");
         rig.bridge.start_view().gates.open_own_station(ORIGIN);
         complete(&mut rig, &running).await;

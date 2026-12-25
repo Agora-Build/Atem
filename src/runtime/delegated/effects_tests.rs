@@ -1752,7 +1752,7 @@ async fn a_pre_cover_task(rig: &mut LocalRig, s: &Senders, start: u64) -> (Strin
     service_hello(rig, &s.log, "bot-1", "svc-bot").unwrap();
     let busy = phone_running(rig, s, "PHONE_BUSY", start).await;
     let waiting = bot_task(rig, s, "PRE_COVER", start + HOUR);
-    waits(rig, &waiting, "host not ready").await;
+    waits(rig, &waiting, "agent working").await;
     envelope_in(rig, &envelope::close("bot-1", Some("client_gone")));
     passes(rig, 1);
     assert!(!attached(rig, BOT));
