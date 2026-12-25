@@ -263,10 +263,12 @@ there's no window where it's readable by others:
   last clean sync time, the account keys and this host's projects the list
   named at a pull (one that is new starts the pull again from 0; a project's
   goes with its rows), and, on a host that was removed, the `seq` of the own
-  `remove_host` all of the above was last deleted for (by the account of the
-  device list). A host removed while it was off, and paired again, finds a
-  later one in its list and deletes it then.
+  `remove_host` the store was last emptied for (by the account of the device
+  list). A host removed while it was off, and paired again, finds a later one
+  in its list and empties the store then.
 - `harvest_map`: see above.
+- `checkouts`: the root of each checkout whose agents' files Atem wrote (`""`:
+  the user's own files), recorded before it writes them.
 - Drift is detected with the hash stored in each skill's `.atem-skill`
   marker.
 
@@ -466,6 +468,12 @@ credential named in memory is always fetched when it is used, never copied.
   create.** A name clash with an unmanaged skill is reported as skipped.
 - A directory atem wrote for a skill that is deleted, no longer applies here
   or has another name now is removed, unless the user edited it.
+- When the device list takes a project from this host, or removes the host,
+  the runtime deletes the rows and then writes the agents' files again in every
+  recorded checkout; the directories of skills it deleted go, unless the user
+  edited them. A checkout that is gone is dropped from the record, and one that
+  can't be written is tried again when the runtime starts next. A removed host
+  drops each once its files are clean.
 - **Drift:** if a managed skill on disk no longer matches the hash atem
   last wrote there, someone edited it locally. atem won't overwrite it. The
   report says so and suggests `atem skill add <dir>` to push the edit.
@@ -750,15 +758,15 @@ atem status                         # its Memory: lines: pending ops, last sync,
    kept); the search index follows through triggers. The pull begins by
    deleting what this host may not hold any more
    ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "When things
-   change"), and so does each page's transaction. When this host's projects
-   changed since the pull began, or its cursor went back, the page isn't
-   stored, and the next sync goes on. A row in another
-   host's scope, or of a project this host isn't in, is dropped. A row of a
-   repo this machine can't name is kept unnamed (see "Repos not known here
-   yet"); it never stops the pull, and neither does a skill version
-   that doesn't open here, which is held (see "Skill versions that don't
-   open here"). While a push of a skill is queued, its pulled rows never
-   replace the local copy (see "Relay API").
+   change"), and so does each page's transaction. When the device list changed
+   what this host may hold since the pull began, or its cursor went back, the
+   page isn't stored, and the next sync goes on. A row in another host's
+   scope, or of a project this host isn't in, is dropped. A row of a repo this
+   machine can't name is kept unnamed (see "Repos not known here yet"); it
+   never stops the pull, and neither does a skill version that doesn't open
+   here, which is held (see "Skill versions that don't open here"). While a
+   push of a skill is queued, its pulled rows never replace the local copy
+   (see "Relay API").
 4. **Resolve** unnamed rows whose repo is now known (recorded in
    `repo_names.json`, or learned now: the checkout the sync runs in, the
    directory of repo names, and after a rotation the repos this machine

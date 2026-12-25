@@ -127,6 +127,7 @@ CREATE TABLE IF NOT EXISTS skills (
 CREATE TABLE IF NOT EXISTS pending_ops (n INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL,
   refused_for_now INTEGER NOT NULL DEFAULT 0, refused_since INTEGER, refused_run INTEGER, refused_state TEXT);
 CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS checkouts (root TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS harvest_map (
   origin TEXT PRIMARY KEY, memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, status TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS replacements (new_id TEXT NOT NULL, old_id TEXT NOT NULL, PRIMARY KEY (new_id, old_id));
@@ -287,17 +288,19 @@ impl Store {
 
     /// Deletes all it holds, cursors and unsent changes included, for this
     /// host's own `remove_host` at `removal` in `account`'s list; nothing
-    /// when that was done. In the caller's transaction (`may_hold::compare`).
-    pub fn empty_for(&self, account: &str, removal: u64) -> Result<()> {
+    /// (`false`) when that was done. `checkouts` says where some of it still
+    /// is, and stays. In the caller's transaction (`may_hold::compare`).
+    pub fn empty_for(&self, account: &str, removal: u64) -> Result<bool> {
         let (key, removal) = (emptied_for_key(account), i64::try_from(removal)?);
         if self.get_state(&key)? == removal {
-            return Ok(());
+            return Ok(false);
         }
         for table in ["pending_ops", "memories", "skills", "held_skills", "replacements", "harvest_map"] {
             self.conn.execute(&format!("DELETE FROM {table}"), [])?;
         }
         self.conn.execute("DELETE FROM sync_state WHERE key NOT LIKE 'emptied_for:%'", [])?;
-        self.set_state(&key, removal)
+        self.set_state(&key, removal)?;
+        Ok(true)
     }
 
     /// Deletes every row of a project outside `stay`, with its unsent
@@ -324,6 +327,26 @@ impl Store {
         ] {
             self.conn.execute(&delete, params![stay])?;
         }
+        Ok(())
+    }
+
+    // ── where the agents' files were written ────────────────────────────
+    /// Records that the agents' files in the checkout at `root` are written
+    /// from here on: when the device list takes something from this host,
+    /// they are written again (`may_hold::settle`). `""`: the user's own.
+    pub fn record_checkout(&self, root: &str) -> Result<()> {
+        self.conn.execute("INSERT OR IGNORE INTO checkouts (root) VALUES (?1)", params![root])?;
+        Ok(())
+    }
+
+    pub fn checkouts(&self) -> Result<Vec<String>> {
+        let mut found = self.conn.prepare("SELECT root FROM checkouts ORDER BY root")?;
+        let roots = found.query_map([], |r| r.get(0))?;
+        Ok(roots.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn forget_checkout(&self, root: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM checkouts WHERE root = ?1", params![root])?;
         Ok(())
     }
 

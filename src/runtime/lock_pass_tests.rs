@@ -69,7 +69,7 @@ fn cred(rig: &LocalRig) -> CredState {
 
 /// The store of the profile `root` has, with rows and unsent changes of
 /// each project in `projects`, of this host (`own`) and of the account
-/// (`global`).
+/// (`global`), and Claude's own file recorded as written.
 fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
     use crate::memory::model::Scope;
     use crate::session_protocol::membership::r9log::project_id;
@@ -77,6 +77,8 @@ fn stored(root: &Path, projects: &[&str]) -> crate::memory::store::Store {
     for project in projects {
         put(&store, &Scope::Project(project_id(project)), project);
     }
+    std::fs::create_dir_all(root.join("profile/home/.claude")).unwrap();
+    store.record_checkout("").unwrap();
     put(&store, &Scope::Host("host".into()), "own");
     put(&store, &Scope::Global, "global");
     store
@@ -270,6 +272,11 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
         let store = stored(root, &[]);
         pass_until_state(&mut rig, LockState::Unlocked, CredCause::Grant);
         assert_eq!(names(&store), ["global", "own"]);
+        let written = root.join("profile/home/.claude/CLAUDE.md");
+        let written = || std::fs::read_to_string(&written).unwrap_or_default();
+        pass_until(&mut rig, "the agents' files", |_| {
+            written().contains("a fact of own")
+        });
         let known = log.entries.len();
         log.add_native("dev-tablet", &["view"]);
         let host_id = "host".to_string();
@@ -289,6 +296,8 @@ fn a_host_that_reads_its_removal_deletes_its_keys() {
             assert!(!profile.join(gone).exists(), "{gone}");
         }
         assert!(names(&store).is_empty());
+        assert!(!written().contains("a fact of"), "{}", written());
+        assert!(store.checkouts().unwrap().is_empty());
     });
 }
 
@@ -338,11 +347,15 @@ fn a_host_that_leaves_a_project_deletes_what_it_stored_of_it() {
         pass_until_state(&mut rig, LockState::Locked, CredCause::Removed);
         assert_eq!(names(&store), ["app", "global", "own", "web"], "refused");
 
+        let written = root.join("profile/home/.claude/CLAUDE.md");
+        pass_until(&mut rig, "the agents' files", |_| written.exists());
+        std::fs::remove_file(&written).unwrap();
         let pages = log.entries[known..].iter();
         rig.app.removal = pages.map(|e| vec![e.object().clone()]).collect();
         pass_until(&mut rig, "the entry", |_| {
             names(&store) == ["global", "own", "web"]
         });
+        pass_until(&mut rig, "them again", |_| written.exists());
     });
 }
 

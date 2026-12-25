@@ -72,8 +72,9 @@ pub struct Locks {
     /// the runtime started.
     projects: Option<(Head, BTreeSet<String>)>,
     /// The head changed since the stored memory and skills were last
-    /// compared with the list (`memory::may_hold`).
-    compare: bool,
+    /// compared with the list (`memory::may_hold`); whether the host left a
+    /// project then, so that the agents' files are to be written again.
+    compare: Option<bool>,
     paths: Option<crate::paths::CredPaths>,
     /// `unlock_begin`s waiting for the unlock's request: the attachment and
     /// the `id` of each.
@@ -99,7 +100,7 @@ impl Locks {
             asking: None,
             refused: false,
             projects: None,
-            compare: false,
+            compare: None,
             paths,
             begins: Vec::new(),
             wanted: false,
@@ -120,9 +121,10 @@ impl Locks {
             .into_iter()
             .map(|project| project.id.clone())
             .collect();
-        self.compare = true;
         let before = self.projects.replace((head, now.clone()));
-        before.map(|(_, before)| !before.is_subset(&now))
+        let left = before.map(|(_, before)| !before.is_subset(&now));
+        self.compare = Some(left != Some(false) || self.compare == Some(true));
+        left
     }
 
     /// The Station's statement, when it was asked for and has come.
@@ -194,11 +196,11 @@ impl HostBridge {
         // host deletes is the holder's to begin.
         if !waits
             && !own_removal
-            && std::mem::take(&mut self.locks.compare)
+            && let Some(files) = self.locks.compare.take()
             && let Some(paths) = self.locks.paths.clone()
         {
             std::thread::spawn(move || {
-                if let Err(error) = crate::memory::may_hold::settle(&paths) {
+                if let Err(error) = crate::memory::may_hold::settle(&paths, files) {
                     eprintln!(
                         "atem runtime: memory: what this host may not hold stays until the next start: {error:#}"
                     );

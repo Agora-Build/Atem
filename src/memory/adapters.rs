@@ -15,13 +15,15 @@ pub enum Mark {
     Applied,
     Skipped,
     Clash,
+    /// It couldn't be written, so it holds what it held.
+    Failed,
 }
 
 impl Mark {
     pub fn symbol(&self) -> &'static str {
         match self {
             Mark::Applied => "✓",
-            Mark::Skipped => "◐",
+            Mark::Skipped | Mark::Failed => "◐",
             Mark::Clash => "✗",
         }
     }
@@ -323,7 +325,7 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     let current = if existed {
         match std::fs::read_to_string(path) {
             Ok(t) => t,
-            Err(e) => return line(Mark::Skipped, target, format!("skipped: unreadable ({})", e)),
+            Err(e) => return line(Mark::Failed, target, format!("skipped: unreadable ({})", e)),
         }
     } else {
         String::new()
@@ -332,15 +334,15 @@ fn write_block(path: &Path, repo_root: Option<&Path>, mems: &[Memory], agent: Ag
     let rendered = block::render_block(&sel, &agent.instructions());
     let next = match block::splice(&current, &rendered) {
         Ok(n) => n,
-        Err(e) => return line(Mark::Skipped, target, format!("skipped: {}", e)),
+        Err(e) => return line(Mark::Failed, target, format!("skipped: {}", e)),
     };
     if next != current {
         if let Some(dir) = path.parent()
             && let Err(e) = std::fs::create_dir_all(dir) {
-            return line(Mark::Skipped, target, format!("skipped: {}", e));
+            return line(Mark::Failed, target, format!("skipped: {}", e));
         }
         if let Err(e) = write_atomic(path, &next) {
-            return line(Mark::Skipped, target, format!("skipped: {}", e));
+            return line(Mark::Failed, target, format!("skipped: {}", e));
         }
     }
     if let (Some(root), false) = (repo_root, existed) {
@@ -376,28 +378,53 @@ pub fn apply_skills(agent: Agent, ctx: &Ctx, skills: &[Skill]) -> Vec<ReportLine
     report
 }
 
+/// The directories in `root` that hold a skill Atem wrote at `level`.
+fn managed(root: &Path, level: Level) -> Vec<(PathBuf, SkillMarker)> {
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    dirs.into_iter()
+        .filter_map(|dir| match skills_fs::dir_state(&dir) {
+            DirState::Managed(marker) if Level::of(&marker.scope) == level => Some((dir, marker)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn known(marker: &SkillMarker, skills: &[Skill]) -> bool {
+    skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name)
+}
+
 /// Removes the directories in `root` that hold a skill of `skills` and
 /// aren't in `installs`. One of a skill this store doesn't have is left.
 fn remove_left(root: &Path, checkout: Option<&Path>, level: Level, installs: &[(String, &Skill)], skills: &[Skill], ctx: &Ctx) -> Vec<ReportLine> {
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(root).into_iter().flatten().flatten().map(|e| e.path()).collect();
-    dirs.sort();
-    dirs.iter()
-        .filter(|dir| !installs.iter().any(|(name, _)| dir.file_name().is_some_and(|at| at == name.as_str())))
-        .filter_map(|dir| {
-            let DirState::Managed(marker) = skills_fs::dir_state(dir) else { return None };
-            let known = skills.iter().any(|s| s.scope == marker.scope && s.name == marker.name);
-            if !known || Level::of(&marker.scope) != level {
-                return None;
-            }
-            Some(match kept(dir, checkout, &marker, ctx) {
-                Some(kept) => kept,
-                None => match std::fs::remove_dir_all(dir) {
-                    Ok(()) => line(Mark::Applied, display_path(dir, ctx), "removed"),
-                    Err(e) => line(Mark::Skipped, display_path(dir, ctx), format!("skipped: {}", e)),
-                },
-            })
-        })
+    managed(root, level).iter()
+        .filter(|(dir, _)| !installs.iter().any(|(name, _)| dir.file_name().is_some_and(|at| at == name.as_str())))
+        .filter(|(_, marker)| known(marker, skills))
+        .map(|(dir, marker)| remove(dir, checkout, marker, ctx))
         .collect()
+}
+
+/// Removes what [`remove_left`] leaves of what this host may not hold any
+/// more (`may_hold`): the directories of skills that aren't in `skills`, the
+/// store's, and whose scope is `gone`.
+pub fn remove_gone(ctx: &Ctx, skills: &[Skill], gone: impl Fn(&Scope) -> bool) -> Vec<ReportLine> {
+    let mut report = Vec::new();
+    for agent in Agent::all().into_iter().filter(|agent| agent.discover(ctx)) {
+        for level in [Level::User, Level::Checkout] {
+            let Some((root, checkout)) = agent.skills_dir(ctx, level) else { continue };
+            let dirs = managed(&root, level).into_iter().filter(|(_, marker)| gone(&marker.scope) && !known(marker, skills));
+            report.extend(dirs.map(|(dir, marker)| remove(&dir, checkout, &marker, ctx)));
+        }
+    }
+    report
+}
+
+/// Removes the skill directory `dir` Atem wrote, unless it stays ([`kept`]).
+fn remove(dir: &Path, checkout: Option<&Path>, marker: &SkillMarker, ctx: &Ctx) -> ReportLine {
+    kept(dir, checkout, marker, ctx).unwrap_or_else(|| match std::fs::remove_dir_all(dir) {
+        Ok(()) => line(Mark::Applied, display_path(dir, ctx), "removed"),
+        Err(e) => line(Mark::Failed, display_path(dir, ctx), format!("skipped: {}", e)),
+    })
 }
 
 /// Why the skill directory `dir` Atem wrote stays as it is, if it does:
@@ -433,7 +460,7 @@ fn apply_one_skill(dir: &Path, checkout: Option<&Path>, s: &Skill, ctx: &Ctx) ->
         DirState::Missing => {}
     }
     if let Err(e) = skills_fs::write_skill_dir(dir, s) {
-        return line(Mark::Skipped, target, format!("skipped: {}", e));
+        return line(Mark::Failed, target, format!("skipped: {}", e));
     }
     if let (Some(root), DirState::Missing) = (checkout, state) {
         let _ = gitguard::exclude_locally(root, dir);
@@ -658,7 +685,7 @@ mod tests {
         let broken = format!("# mine\n{}\n", crate::memory::block::BEGIN);
         std::fs::write(&f, &broken).unwrap();
         let report = apply_memory(Agent::Claude, &ctx, &[]);
-        assert_eq!(report[0].mark, Mark::Skipped);
+        assert_eq!(report[0].mark, Mark::Failed);
         assert_eq!(read(f), broken);
     }
 

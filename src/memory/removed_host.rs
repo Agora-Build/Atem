@@ -11,8 +11,9 @@ use crate::paths::CredPaths;
 /// Deletes this host's device keys, those of earlier pairings too
 /// (`<name>.retired-<stamp>`), its copies of the list of names and of the
 /// directory of repo names, its defaults, its channel key, and what it
-/// stores of the account's memory and skills. Nothing left to delete is no
-/// error: it runs once more each time the runtime starts.
+/// stores of the account's memory and skills, from the agents' files too.
+/// Nothing left to delete is no error: it runs once more each time the
+/// runtime starts.
 pub fn delete(paths: &CredPaths) -> Result<()> {
     let lock = TrustStore::lock(&paths.trust)?;
     for entry in std::fs::read_dir(&paths.dir)?.flatten() {
@@ -27,7 +28,7 @@ pub fn delete(paths: &CredPaths) -> Result<()> {
     drop(lock);
     let pairing = crate::paths::ProfilePaths::in_dir(paths.profile_dir()).pairing;
     crate::session_protocol::membership::forget_host_key(&pairing)?;
-    crate::memory::may_hold::settle(paths)
+    crate::memory::may_hold::settle(paths, true)
 }
 
 #[cfg(test)]

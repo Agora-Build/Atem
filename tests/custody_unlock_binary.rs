@@ -867,15 +867,26 @@ fn a_sessions_read_opens_the_keys_for_it_alone() {
     second.end();
 }
 
+/// The next entry of the list, which has `hosts` in the project `dialf`,
+/// committed by the host. The project's id.
+fn put_in_project(rig: &mut Rig, hosts: &[&str]) -> String {
+    let project = rig.log.set_project("dialf", hosts, false);
+    let entry = rig.log.wire().pop().unwrap();
+    let carried = rig.carry(vec![entry]);
+    assert!(carried.starts_with("Committed"), "{carried}");
+    project
+}
+
 /// A host that reads its own removal in the device list locks, whatever
-/// unlocked it, then deletes its keys, those of its channels included;
-/// `atem status` says why.
+/// unlocked it, then deletes its keys, those of its channels included, and
+/// all it stores of memory and skills, from the agents' files too; `atem
+/// status` says why. One that leaves a project deletes only that project's.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn a_removed_host_deletes_its_keys() {
+fn a_removed_host_deletes_its_keys_and_its_memory() {
     let mut rig = locked_host(vec![KEEPER], false);
     {
         let mut router = Router::on(&rig.astation, rig.link);
@@ -889,6 +900,33 @@ fn a_removed_host_deletes_its_keys() {
     assert!(cred.device_keys_sealed.exists());
     let pairing = rig.sandbox.config().join("pairing");
     assert!(pairing.join("host_channel_key").exists());
+    std::fs::create_dir_all(rig.sandbox.home.join(".claude")).unwrap();
+    let project = put_in_project(&mut rig, &[HOST]);
+    for fact in ["Release on Tuesdays", "The fan is loud"] {
+        let add = ["memory", "add", fact, "--scope", "global"];
+        let (_, said, done) = rig.sandbox.atem(&add);
+        assert!(done, "{fact}: {said}");
+    }
+    // The first is the project's: the sandbox's own id isn't the list's, so
+    // its commands are in no project.
+    let store = rusqlite::Connection::open(rig.sandbox.config().join("knowledge.db")).unwrap();
+    let of_project =
+        "UPDATE memories SET scope = 'project', scope_id = ?1 WHERE content LIKE 'Rel%'";
+    assert_eq!(store.execute(of_project, [&project]).unwrap(), 1);
+    drop(store);
+    rig.sandbox.atem(&["sync"]);
+    let facts = |rig: &Rig| {
+        let (list, _, _) = rig.sandbox.atem(&["memory", "list", "--all"]);
+        ["Release on Tuesdays", "The fan is loud"].map(|fact| list.contains(fact))
+    };
+    assert_eq!(facts(&rig), [true, true]);
+    put_in_project(&mut rig, &[]);
+    support::within("the project's fact deleted", || {
+        facts(&rig) == [false, true]
+    });
+    let claudes = rig.sandbox.home.join(".claude/CLAUDE.md");
+    let claudes = || std::fs::read_to_string(&claudes).unwrap();
+    assert!(claudes().contains("The fan is loud"));
     let removal = Action::RemoveHost {
         host_id: HOST.into(),
     };
@@ -899,6 +937,10 @@ fn a_removed_host_deletes_its_keys() {
         !cred.device_keys_sealed.exists()
             && !cred.unlock_auth_key.exists()
             && !pairing.join("host_channel_key").exists()
+    });
+    support::within("its memory deleted", || facts(&rig) == [false, false]);
+    support::within("the agents' files cleaned", || {
+        !claudes().contains("The fan is loud")
     });
     // The keys values are sealed to for this host: the file stays, with
     // their ids alone (a missing file would be answered with a new key).

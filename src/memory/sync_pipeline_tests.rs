@@ -11,13 +11,14 @@ use crate::memory::crypto::{
     CRYPT_BATCH_BYTES, CRYPT_BATCH_OPS, EncryptionContext, EncryptionMode,
 };
 use crate::memory::fake_astation::{
-    ASTATION_ID, DEVICE_ID, UnlockedDevice, commit_list, manager_log, unlock_with,
+    ASTATION_ID, CUSTODIAN, DEVICE_ID, UnlockedDevice, commit_list, manager_log, unlock_with,
 };
 use crate::memory::row_ops::{CryptOp, VaultField};
 use crate::memory::skill_wire::WireSkill;
 use crate::memory::test_rows::{repo_hash, seal_memory, seal_skill};
 use crate::paths::CredPaths;
 use crate::session_protocol::membership::r9log::{TestLog, project_id};
+use atem_client::membership::entry::Action;
 use atem_client::rows::scope::RowScope;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -4508,13 +4509,42 @@ async fn a_project_left_during_a_pull_is_stored_no_further() {
         .unwrap();
     assert_eq!(of_project(&s, "app"), 0);
     assert!(out.relay_error, "not a whole sync: {:?}", out.notes);
-    assert_eq!(out.notes, [PROJECTS_CHANGED_NOTE]);
+    assert_eq!(out.notes, [LIST_CHANGED_NOTE]);
     let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
         .await
         .unwrap();
     assert!(!out.relay_error && out.notes.is_empty(), "{:?}", out.notes);
     assert_eq!(of_project(&s, "app"), 0);
     assert_eq!(s.get_state(&memory_cursor_key(ASTATION_ID)).unwrap(), 300);
+}
+
+/// Nor is what was on its way to a host when it was removed.
+#[tokio::test]
+async fn a_host_removed_during_a_pull_stores_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (device.paths.clone(), device.server.astation.clone());
+    let relay = a_relay();
+    seed_sealed(&relay, &device, 3);
+    let answer = keeping_relay(relay);
+    let (base, _log) = stub_relay(Box::new(move |m, p, body| {
+        if m == "GET" && p.starts_with("/api/memory?") {
+            commit(&paths, &astation, |log| {
+                let host_id = DEVICE_ID.to_string();
+                log.append(CUSTODIAN, Action::RemoveHost { host_id });
+            });
+        }
+        answer(m, p, body)
+    }))
+    .await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    let out = run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+        .await
+        .unwrap();
+    assert!(out.notes.contains(&LIST_CHANGED_NOTE.into()), "{out:?}");
+    assert!(s.history_memories().unwrap().is_empty());
 }
 
 /// A pull begins with the comparison, whatever it is then sent: what the

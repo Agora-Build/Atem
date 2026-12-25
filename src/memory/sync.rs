@@ -10,7 +10,7 @@ use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, Mo
 use crate::memory::crypto::{total, Planner, WireRow};
 use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
-use crate::memory::may_hold;
+use crate::memory::may_hold::{self, Compared};
 use crate::memory::harvest::{claude_memory_dir, harvest_dir, origin_prefix, Harvested, NoteScopes};
 use crate::memory::model::{content_hash, new_memory_id, now_secs, skill_hash, HeldSkill, Memory, PulledSkill, Scope, Skill, WireMemory};
 use crate::memory::secrets::{find_secrets, skill_file_problems};
@@ -824,9 +824,9 @@ pub fn cursor_advances(page_max: i64, since: i64, page_len: usize) -> bool {
     page_len < PULL_LIMIT as usize || page_max > since
 }
 
-/// A pull stopped at a page (`pull_pages`): the device list changed this
-/// host's projects, or its store was emptied.
-const PROJECTS_CHANGED_NOTE: &str = "this host's projects changed during the sync; the next sync goes on with the rest";
+/// A pull stopped at a page (`pull_pages`): the device list changed what this
+/// host may hold.
+const LIST_CHANGED_NOTE: &str = "the device list changed this host's projects during the sync; the next sync goes on with the rest";
 const STUCK_CURSOR_NOTE: &str = "relay returned a page that doesn't advance the cursor; stopping pull";
 
 /// Returns the highest seq seen (the next cursor).
@@ -914,7 +914,18 @@ fn shadowed_note(ctx: &Ctx, skill: &Skill) -> String {
     )
 }
 
+/// Writes the agents' files where a command runs, the user's own and its
+/// checkout's, once it recorded both.
 pub fn apply_all(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
+    store.record_checkout("")?;
+    if let Some(root) = ctx.repo.as_ref().and_then(|repo| repo.root.to_str()) {
+        store.record_checkout(root)?;
+    }
+    apply_again(store, ctx)
+}
+
+/// [`apply_all`] where they are recorded.
+pub fn apply_again(store: &Store, ctx: &Ctx) -> Result<Vec<ReportLine>> {
     let mems = store.live_memories()?;
     let skills = store.all_skills()?;
     let mut report = Vec::new();
@@ -1496,21 +1507,22 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 /// unopened (`Ctx::sent`).
 async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
     let pairing = client.pairing();
-    let compare = |store: &Store| -> Result<Option<BTreeMap<String, String>>> {
-        Ok(may_hold::compare(store, &pairing)?.map(|host| host.projects()))
+    // What a page may be stored by: this host's last removal and its projects.
+    let compare = |store: &Store| -> Result<Option<(Option<u64>, BTreeMap<String, String>)>> {
+        Ok(may_hold::compare(store, &pairing)?.map(|Compared { host, .. }| (host.removal(), host.projects())))
     };
     let context = client.context().await.ok();
-    let projects = store.in_transaction(|| {
-        let projects = compare(store)?;
+    let began = store.in_transaction(|| {
+        let began = compare(store)?;
         if let Some(context) = &context {
-            let ids = projects.iter().flat_map(|projects| projects.keys());
+            let ids = began.iter().flat_map(|(_, projects)| projects.keys());
             store.cursors_for_listed(client.account(), context.listed_kids(), ids)?;
         }
-        Ok(projects)
+        Ok(began)
     })?;
-    let still = |store: &Store| -> Result<bool> { Ok(compare(store)? == projects) };
+    let still = |store: &Store| -> Result<bool> { Ok(compare(store)? == began) };
     let mut ctx = ctx.clone();
-    if let Some(projects) = &projects {
+    if let Some((_, projects)) = &began {
         ctx.projects = projects.clone();
     }
     let ctx = Arc::new(ctx);
@@ -1657,8 +1669,8 @@ impl<R: Send + 'static> PagesInFlight<R> {
 /// one before it committed, from the committed cursor, and a page that
 /// fails to open or apply discards the page after it unapplied (the next
 /// sync starts from the committed cursor). `Ok(false)`: a request failed
-/// (noted); stop pulling. So does a page once `still` says that this host's
-/// projects aren't those the pull began with, or its cursor went back (it
+/// (noted); stop pulling. So does a page once `still` says that this host may
+/// not hold what it could when the pull began, or its cursor went back (it
 /// was started over): nothing of it is stored.
 /// `apply` applies a page's rows in its transaction and returns the highest
 /// seq (the next cursor) and the notes to give once it committed.
@@ -1725,7 +1737,7 @@ where
         })?;
         let Some((max, notes)) = applied else {
             out.relay_error = true;
-            out.note(PROJECTS_CHANGED_NOTE.into());
+            out.note(LIST_CHANGED_NOTE.into());
             return Ok(false);
         };
         // Only once the page committed.
