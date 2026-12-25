@@ -336,7 +336,7 @@ pub(super) fn read_bounded(mut r: impl Read, limit: usize) -> Vec<u8> {
     }
 }
 
-/// `dir`'s last component (`root` for `/`), as `memory::project` names a
+/// `dir`'s last component (`root` for `/`), as `memory::repo` names a
 /// folder.
 pub(super) fn folder_name(dir: &Path) -> String {
     dir.file_name()

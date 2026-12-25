@@ -139,6 +139,37 @@ struct Wanted {
     digest: Hash32,
 }
 
+/// The documents host `host_id`'s live projects in `list` name.
+fn wanted(list: &Membership, host_id: &str) -> Vec<Wanted> {
+    list.host_projects(host_id)
+        .into_iter()
+        .filter_map(|project| {
+            Some(Wanted {
+                project_id: project.id.clone(),
+                address: project.address.clone(),
+                digest: project.repos_hash?,
+            })
+        })
+        .collect()
+}
+
+/// Those of `wanted` kept in `dir`, each checked against its name.
+fn kept(dir: &Path, wanted: &[Wanted]) -> ProjectRepos {
+    wanted
+        .iter()
+        .filter_map(|w| {
+            let bytes = super::worker::read_private(&dir.join(w.digest.to_hex())).ok()?;
+            accept(&bytes, &w.digest, &w.project_id).ok()
+        })
+        .collect()
+}
+
+/// The documents of host `host_id`'s projects in `list` that are kept under
+/// the runtime's state directory `state`, for a command outside the runtime.
+pub fn kept_documents(state: &Path, list: &Membership, host_id: &str) -> ProjectRepos {
+    kept(&state.join(DIR), &wanted(list, host_id))
+}
+
 type Fetched = Vec<(Wanted, Result<ReposDocument, Missing>)>;
 
 /// The documents this host holds, and those it lacks (the module docs).
@@ -207,22 +238,12 @@ impl ProjectDocuments {
             self.head = None;
             return before != self.held;
         };
-        let wanted: Vec<Wanted> = list
-            .host_projects(host_id)
-            .into_iter()
-            .filter_map(|project| {
-                Some(Wanted {
-                    project_id: project.id.clone(),
-                    address: project.address.clone(),
-                    digest: project.repos_hash?,
-                })
-            })
-            .collect();
+        let wanted = wanted(list, host_id);
         let moved = self.head != Some(list.head().hash);
         if moved {
             self.head = Some(list.head().hash);
             self.missing.clear();
-            self.held = Arc::new(wanted.iter().filter_map(|w| self.kept(w)).collect());
+            self.held = Arc::new(kept(&self.dir, &wanted));
             self.tidy(list);
         }
         if let Some(job) = &self.job {
@@ -287,12 +308,6 @@ impl ProjectDocuments {
 
     fn file(&self, digest: &Hash32) -> PathBuf {
         self.dir.join(digest.to_hex())
-    }
-
-    /// The kept document `wanted` names, checked against its name.
-    fn kept(&self, wanted: &Wanted) -> Option<ReposDocument> {
-        let bytes = super::worker::read_private(&self.file(&wanted.digest)).ok()?;
-        accept(&bytes, &wanted.digest, &wanted.project_id).ok()
     }
 
     /// Removes the kept files no live project of `list` names.

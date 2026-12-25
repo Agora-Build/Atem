@@ -920,9 +920,11 @@ impl HostBridge {
             // it waits, by its expiry at the latest.
             let projects = self.projects();
             let repo_key = facts.project.as_deref().unwrap_or_default();
-            if projects.untold(repo_key, named.as_deref(), |id| {
-                sender.in_scope(projects.host_id, "", Some(id))
-            }) {
+            let in_scope = |id: &str| sender.in_scope(projects.host_id, "", Some(id));
+            if projects
+                .untold(repo_key, named.as_deref(), in_scope)
+                .is_some()
+            {
                 return;
             }
             let why = refused.detail.unwrap_or_else(|| OUT_OF_SCOPE.into());

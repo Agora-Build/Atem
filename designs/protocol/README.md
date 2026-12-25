@@ -138,12 +138,21 @@ without a prefix are the base (r7.x) scenarios, `r8-*` files carry
 vectors, and host, client and relay scenarios). `digest-vectors.json` holds
 the canonical-digest vectors. `credentials/credentials-v1.json` holds the
 account Credentials vectors (e2e-encryption.md, "Test vectors (build step
-5)"), written by `scripts/gen-cred-vectors.py`; no runner reads it yet.
+5)"), written by `scripts/gen-cred-vectors.py`; atem-client's
+`tests/credentials.rs` runs them, and the host's read runs its reads
+(`src/creds/tests.rs`).
 `credentials/host-lock-v1.json` holds the host lock statement's vectors
 (designs/credentials.md, "Lock by hand, and the off switch"), over the
 credentials vectors' device list, written by
 `scripts/gen-host-lock-vectors.py`; atem-client's `tests/host_lock.rs` runs
 them.
+`credentials/cred-requests-v1.json` holds the vectors of credential
+requests, an unlock's `ask` and machine proof, automatic unlock and lock
+states (designs/credentials.md, "Requests", "Lock states", "Unlock"), over
+the same device list, written by `scripts/gen-cred-request-vectors.py`;
+atem-client's and atem-client-ffi's `tests/cred_requests.rs` run them. The
+`cred_requested` hints (session-v1 R9.9) are `r9-vectors-push-hint.json`'s
+`cred_*`, run by atem-client's `tests/cred_request_hint.rs`.
 `custody/custody-v1.json` holds the unlock custody vectors
 (e2e-encryption.md, "Unlock custody (#234)"), written by
 `scripts/gen-custody-vectors.py`; atem-client's `tests/custody.rs` runs its

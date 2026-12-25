@@ -342,7 +342,7 @@ fn code_of(got: &Result<atem_client::custody::unlock::CheckedRequest, RequestRef
 fn every_request_check_gives_its_outcome() {
     let rig = Rig::load();
     let cases = rig.cases("request_checks");
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 11);
     for case in cases {
         let name = s(&case["name"]);
         let custodian = s(&case["custodian"]);
@@ -586,7 +586,7 @@ fn a_custodian_on_a_frozen_list_releases_nothing() {
             b"garbage",
             &[0; 64],
             CHECK_NOW,
-            Mode::Auto
+            Mode::Stale
         )
         .unwrap_err()
         .code,
@@ -669,14 +669,6 @@ fn the_request_window_and_w_at_their_bounds() {
         code_of(&at_clock(created + W_MS + 1, Mode::Prompt)),
         "copy_too_old"
     );
-    assert_eq!(
-        code_of(&at_clock(created + W_MS, Mode::Auto)),
-        "auto_release"
-    );
-    assert_eq!(
-        code_of(&at_clock(created + W_MS + 1, Mode::Auto)),
-        "copy_too_old"
-    );
     // The stale-key path asks a second confirmation only beyond W.
     let within = at_clock(created + W_MS, Mode::Stale).unwrap();
     assert_eq!(within.verdict(), &Verdict::Prompt);
@@ -694,10 +686,7 @@ fn the_request_window_and_w_at_their_bounds() {
         (7, "host-a", "2026-10-30")
     );
     // A copy dated ahead of the clock (a read allows 5 minutes) is no older.
-    assert_eq!(
-        code_of(&at_clock(created - 60_000, Mode::Auto)),
-        "auto_release"
-    );
+    assert_eq!(code_of(&at_clock(created - 60_000, Mode::Prompt)), "prompt");
 }
 
 /// Plan ruling O5's consequence: a request signed by an unlock-auth key no
@@ -754,9 +743,11 @@ fn every_denied_code_reads_back() {
     );
     assert_eq!(DeniedCode::of_str("granted"), None);
     assert_eq!(DeniedCode::of_str("expired"), None);
-    for mode in [Mode::Prompt, Mode::Stale, Mode::Auto] {
+    for mode in [Mode::Prompt, Mode::Stale] {
         assert_eq!(Mode::of_str(mode.as_str()), Some(mode));
     }
+    // An automatic unlock is no mode of the caller's (`tests/auto_unlock.rs`).
+    assert_eq!(Mode::of_str("auto"), None);
     let held = HeldKid {
         storage_kid: "5c6d7e8f".into(),
         epoch: 2,
@@ -1790,10 +1781,10 @@ fn the_builder_checks_the_host_and_the_clock_again() {
         )
         .unwrap()
     };
-    for mode in [Mode::Prompt, Mode::Auto, Mode::Stale] {
+    for mode in [Mode::Prompt, Mode::Stale] {
         let checked = at_w(mode);
         assert_eq!(build(list, &checked, created + W_MS), Ok(()), "{mode:?}");
-        // Prompt and auto: past W. Stale: within W it was one confirmation;
+        // Prompt: past W. Stale: within W it was one confirmation;
         // past W it needs the stale-key one, which the owner wasn't asked.
         assert_eq!(
             build(list, &checked, created + W_MS + 1),
@@ -2016,7 +2007,7 @@ fn a_grant_signed_during_a_change_is_never_released() {
     );
     // A copy crossing W during the prompt, in each mode.
     let created = held.rotation.created_at;
-    for mode in [Mode::Prompt, Mode::Auto, Mode::Stale] {
+    for mode in [Mode::Prompt, Mode::Stale] {
         let r = UnlockRequest {
             time: (created + W_MS) / 1000,
             ..UnlockRequest::parse(&statement).unwrap()

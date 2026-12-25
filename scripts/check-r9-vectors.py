@@ -132,7 +132,8 @@ or Co), each case's verdict derived
 here, and the r9 welcome's optional `display_name` read by that rule
 (`r9-vectors-delegated-wire`). And K rotation v2 (e2e-encryption.md "K
 rotation v2 (#234)"): r9-vectors-push-hint's `key_needed` entries, every
-verdict derived here as for the unlock hints, and keys/keys-v1.json's
+verdict derived here as for the unlock hints (as for its `cred_requested`
+entries, designs/credentials.md "Requests"), and keys/keys-v1.json's
 `host.keys` messages read by readers written here (not the generator's),
 and each statement and grant checked against what its own fields and the
 file's keys say (its signature, by its named signer or why not; a grant's
@@ -157,6 +158,7 @@ import re
 import sys
 import unicodedata
 from pathlib import Path
+from typing import NamedTuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -3499,7 +3501,8 @@ def check_push_hint(file, data, report, context):
         case.check(kinds.count(True) == 1, "the deferred blank-reason case: a delegated task's blank reason (Astation's review of PR 2)")
     check_unlock_requested(file, data, report, context)
     check_task_status(file, data, report, context)
-    check_key_needed(file, data, report, context)
+    check_episodes(file, data, report, context, KEY_NEEDED, "key", key_need_ok)
+    check_episodes(file, data, report, context, CRED_REQUESTED, "cred", cred_request_ok)
     check_astation_message(file, data, report, context)
 
 
@@ -3683,14 +3686,37 @@ def unlock_denied_ok(d):
     return True
 
 
+def unlock_ask_ok(ask):
+    """An unlock's ask {by, session_id?, why?, machine?}
+    (designs/credentials.md "Unlock"): session_id exactly with `session`,
+    why a service text, machine {kind, sig} of 64 bytes in standard base64 or
+    {kind: "fingerprint", value} of 64 lowercase hex."""
+    if not isinstance(ask, dict) or not set(ask) <= {"by", "session_id", "why", "machine"}:
+        return False
+    if ask.get("by") not in ("auto", "person", "session") or ("session_id" in ask) != (ask["by"] == "session"):
+        return False
+    if "session_id" in ask and not (isinstance(ask["session_id"], str) and re.fullmatch(ENTRY_SESSION, ask["session_id"])):
+        return False
+    if "why" in ask and not service_text_ok(ask["why"]):
+        return False
+    if "machine" in ask:
+        m = ask["machine"]
+        if not isinstance(m, dict):
+            return False
+        if m.get("kind") in ("secure_enclave", "tpm2"):
+            return set(m) == {"kind", "sig"} and len(std_b64(m["sig"], 64) or b"") == 64
+        return m.get("kind") == "fingerprint" and set(m) == {"kind", "value"} and isinstance(m["value"], str) and re.fullmatch(r"[0-9a-f]{64}", m["value"]) is not None
+    return True
+
+
 def unlock_op_ok(op, message):
     """Whether the reader of `op` takes `message`."""
     if op == "unlock_get":
         d = unlock_data(message, op, ["id", "unlock_id"])
         return d is not None and _uuid4(d["id"]) and _uuid4(d["unlock_id"])
     if op == "unlock_pending":
-        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature"])
-        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")):
+        d = unlock_data(message, op, ["id", "re", "unlock_id", "request", "signature", "ask"])
+        if d is None or not all(_uuid4(d[k]) for k in ("id", "re", "unlock_id")) or not unlock_ask_ok(d["ask"]):
             return False
         request, signature = std_b64(d["request"], 1024), std_b64(d["signature"], 64)
         return request is not None and len(request) >= 1 and signature is not None and len(signature) == 64
@@ -4246,41 +4272,54 @@ def check_unlock_requested(file, data, report, context):
 # by at most 900 s), each verifier's skew rule, staleness, the book (a
 # resolved dominates its need's opens; the same identity with other bytes a
 # duplicate), its sealed part and the sealed {kid, need}.
-KEY_KIND = "key_needed"
-KEY_WINDOW_MS = 900_000
-KEY_BASE_KEYS = {
+#
+# The cred_requested hints (designs/credentials.md "Requests") differ in
+# their kind, their id field, a resolved hint's reasons and the sealed
+# plaintext (the whole access request): the same rules read both.
+class EpisodeKind(NamedTuple):
+    """A hint of one 15-minute episode: its kind, its id's field and the
+    reasons a resolved hint gives."""
+
+    kind: str
+    id: str
+    reasons: tuple
+
+
+KEY_NEEDED = EpisodeKind("key_needed", "need_id", ("applied", "ended"))
+CRED_REQUESTED = EpisodeKind("cred_requested", "request_id", ("approved", "denied", "ended"))
+EPISODE_WINDOW_MS = 900_000
+EPISODE_BASE_KEYS = {
     "type", "v", "kind", "account_id", "genesis_hash", "host_id", "host_trust_gen",
-    "need_id", "created_at", "expires_at", "state",
+    "created_at", "expires_at", "state",
 }
-KEY_REASONS = ("applied", "ended")
 KEY_NEEDS = ("grant", "state", "on")
-KEY_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
+EPISODE_REFUSALS = ("malformed", "binding", "bad_signature", "invalid_times", "skew", "stale", "bad_sealed", "duplicate")
 
 
-def key_identity(body):
-    """(account, genesis, host, generation, need_id, state, device or None)."""
+def episode_identity(of, body):
+    """(account, genesis, host, generation, id, state, device or None)."""
     device = body["recipient"]["device_id"] if body["state"] == "open" else None
-    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body["need_id"], body["state"], device)
+    return (body["account_id"], body["genesis_hash"], body["host_id"], body["host_trust_gen"], body[of.id], body["state"], device)
 
 
-def key_hint_verdict(wire, now, verifier, log, book):
-    """What `verifier` ("client" or "relay") makes of a key hint at `now`,
+def episode_hint_verdict(of, wire, now, verifier, log, book):
+    """What `verifier` ("client" or "relay") makes of a hint `of` a kind at `now`,
     after the hints in `book` (an UnlockBook: the same rules): a refusal's
     code, or accepted, idempotent, ignored_after_resolved."""
     account, genesis, hosts = log
     body = wire.get("body")
-    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != KEY_KIND:
+    if not isinstance(body, dict) or body.get("type") != "atem-push-hint" or body.get("kind") != of.kind:
         return "malformed"
     state = body.get("state")
     own = {"open": {"recipient", "sealed_hash"}, "resolved": {"reason", "resolved_at"}}.get(state)
-    if own is None or set(body) != KEY_BASE_KEYS | own:
+    if own is None or set(body) != EPISODE_BASE_KEYS | {of.id} | own:
         return "malformed"
     if not (
         isinstance(body["account_id"], str) and body["account_id"]
         and isinstance(body["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["genesis_hash"])
         and isinstance(body["host_id"], str) and body["host_id"]
         and _unlock_nat(body["host_trust_gen"]) and body["host_trust_gen"] >= 1
-        and isinstance(body["need_id"], str) and re.fullmatch(UUID_V4, body["need_id"])
+        and isinstance(body[of.id], str) and re.fullmatch(UUID_V4, body[of.id])
         and _unlock_nat(body["created_at"]) and _unlock_nat(body["expires_at"])
     ):
         return "malformed"
@@ -4292,7 +4331,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
             and isinstance(body["sealed_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", body["sealed_hash"])
         ):
             return "malformed"
-    elif body["reason"] not in KEY_REASONS or not _unlock_nat(body["resolved_at"]):
+    elif body["reason"] not in of.reasons or not _unlock_nat(body["resolved_at"]):
         return "malformed"
     if body["host_id"] not in hosts:
         return "binding"
@@ -4302,7 +4341,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
     if body["account_id"] != account or body["genesis_hash"] != genesis or body["host_trust_gen"] != gen:
         return "binding"
     created, expires = body["created_at"], body["expires_at"]
-    if not (expires > created and expires - created <= KEY_WINDOW_MS):
+    if not (expires > created and expires - created <= EPISODE_WINDOW_MS):
         return "invalid_times"
     if verifier == "client" and created > now + 300_000:
         return "skew"
@@ -4310,7 +4349,7 @@ def key_hint_verdict(wire, now, verifier, log, book):
         return "skew"
     if expires + 300_000 <= now:
         return "stale"
-    identity = key_identity(body)
+    identity = episode_identity(of, body)
     if state == "open" and identity[:5] in book.resolved:
         return "ignored_after_resolved"
     if identity in book.held:
@@ -4327,23 +4366,23 @@ def key_hint_verdict(wire, now, verifier, log, book):
     return "accepted"
 
 
-def relay_receive_key(wire, now, log, book):
-    """The relay's verdict on a received key hint: bytes it holds are
+def relay_receive_episode(of, wire, now, log, book):
+    """The relay's verdict on a received hint `of` a kind: bytes it holds are
     idempotent whenever they come (or ignored, an open of a resolved need),
     before any check; else the relay's verification and its book."""
     for identity, held in book.held.items():
         if held == wire:
             return "ignored_after_resolved" if identity[5] == "open" and identity[:5] in book.resolved else "idempotent"
-    return key_hint_verdict(wire, now, "relay", log, book)
+    return episode_hint_verdict(of, wire, now, "relay", log, book)
 
 
-def key_ack_ok(a):
-    """A key hint's push_ack entry, exactly: `kind`, the five identity
+def episode_ack_ok(of, a):
+    """The push_ack entry of a hint `of` a kind, exactly: `kind`, the five identity
     fields read as a hint's, `state`, and `device_id` (a string) on an open
     only (8 and 7 keys)."""
-    if not isinstance(a, dict) or a.get("kind") != KEY_KIND:
+    if not isinstance(a, dict) or a.get("kind") != of.kind:
         return False
-    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", "need_id", "state"}
+    keys = {"kind", "account_id", "genesis_hash", "host_id", "host_trust_gen", of.id, "state"}
     if a.get("state") == "open":
         keys = keys | {"device_id"}
     elif a.get("state") != "resolved":
@@ -4355,16 +4394,43 @@ def key_ack_ok(a):
         and isinstance(a["genesis_hash"], str) and re.fullmatch(r"[0-9a-f]{64}", a["genesis_hash"]) is not None
         and isinstance(a["host_id"], str) and a["host_id"] != ""
         and _unlock_nat(a["host_trust_gen"]) and a["host_trust_gen"] >= 1
-        and _uuid4(a["need_id"])
+        and _uuid4(a[of.id])
         and (a["state"] != "open" or isinstance(a["device_id"], str))
     )
 
 
-def check_key_needed(file, data, report, context):
-    """r9-vectors-push-hint's key entries: every hint's signing input and
-    host signature, enc_kid, seal info from its fields, its sealed part
-    opened here and sealed again from ikmE, the plaintext exactly {kid,
-    need}; each hint's ack entry; every verdict of the refused cases and
+def key_need_ok(plain, body):
+    """A key_needed hint's sealed plaintext: exactly {kid, need}."""
+    return (
+        sorted(plain) == ["kid", "need"]
+        and re.fullmatch(r"[0-9a-f]{8}", plain["kid"]) is not None
+        and plain["need"] in KEY_NEEDS
+    )
+
+
+def cred_request_ok(plain, body):
+    """A cred_requested hint's sealed plaintext: the access request whose id
+    the hint names, by designs/credentials.md's field table. (The two here
+    name a reference and a service, and no project: cred-requests-v1.json
+    holds every form.)"""
+    optional = {"session_id", "project_id", "repo"} & set(plain)
+    return (
+        set(plain) - optional == {"request_id", "ref", "why", "created_at", "expires_at"}
+        and plain["request_id"] == body["request_id"]
+        and re.fullmatch(r"[A-Z][A-Z0-9_]*|[a-z0-9][a-z0-9.-]*", plain["ref"]) is not None
+        and service_text_ok(plain["why"])
+        and re.fullmatch(SESSION_ID, plain.get("session_id", "ses-" + "a" * 12)) is not None
+        and "project_id" not in plain
+        and ("repo" not in plain or repo_key_ok(plain["repo"]))
+        and plain["expires_at"] - plain["created_at"] == 86_400_000
+    )
+
+
+def check_episodes(file, data, report, context, of, prefix, plain_ok):
+    """r9-vectors-push-hint's entries `of` a kind: every hint's signing input
+    and host signature, enc_kid, seal info from its fields, its sealed part
+    opened here and sealed again from ikmE, the plaintext by `plain_ok`;
+    each hint's ack entry; every verdict of the refused cases and
     sequences derived here; each kind's verifier refusing the others."""
     keys = context["keys"]
     mlog = context["membership_log"]
@@ -4376,27 +4442,27 @@ def check_key_needed(file, data, report, context):
     secrets = data["recipient_secrets"]
     now = data["verifier_now"]
 
-    hints = data["key_needed"]
-    details = data["key_needed_details"]
-    acks = data["key_needed_acks"]
-    with report.case(file, "key_needed: shape") as case:
+    hints = data[of.kind]
+    details = data[f"{of.kind}_details"]
+    acks = data[f"{of.kind}_acks"]
+    with report.case(file, f"{of.kind}: shape") as case:
         case.equal((len(hints), len(details), len(acks)), (5, 5, 5), "five hints, each with its details and ack")
         case.equal([h["body"]["state"] for h in hints], ["open"] * 3 + ["resolved"] * 2, "three opens, then two resolved hints")
-        case.equal(len({h["body"]["need_id"] for h in hints}), 2, "two episodes")
+        case.equal(len({h["body"][of.id] for h in hints}), 2, "two episodes")
     for i, (wire, d, ack) in enumerate(zip(hints, details, acks)):
-        with report.case(file, f"key_needed[{i}]") as case:
+        with report.case(file, f"{of.kind}[{i}]") as case:
             body = wire["body"]
             signing_input = enc(["atem-push-hint-v1", jcs(body)])
             case.equal(signing_input.hex(), d["signing_input_hex"], "signing input")
             for verifier in ("client", "relay"):
-                case.equal(key_hint_verdict(wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
-            case.equal(body["expires_at"] - body["created_at"], KEY_WINDOW_MS, "a 15-minute episode")
-            want = {"kind": KEY_KIND, "state": body["state"]}
-            want.update({k: body[k] for k in PUSH_KEY_FIELDS + ("need_id",)})
+                case.equal(episode_hint_verdict(of, wire, now, verifier, log, UnlockBook()), "accepted", f"taken by a {verifier} at verifier_now")
+            case.equal(body["expires_at"] - body["created_at"], EPISODE_WINDOW_MS, "a 15-minute episode")
+            want = {"kind": of.kind, "state": body["state"]}
+            want.update({k: body[k] for k in PUSH_KEY_FIELDS + (of.id,)})
             if body["state"] == "open":
                 want["device_id"] = body["recipient"]["device_id"]
             case.equal(ack, want, "ack entry (device_id on opens only)")
-            case.check(key_ack_ok(ack), "the ack reads")
+            case.check(episode_ack_ok(of, ack), "the ack reads")
             if body["state"] == "resolved":
                 case.check("enc" not in wire and "ct" not in wire, "no sealed part")
                 continue
@@ -4404,7 +4470,7 @@ def check_key_needed(file, data, report, context):
             case.equal(enc_kid(keys.public(device, "enc")), body["recipient"]["enc_kid"], f"{device}'s enc_kid")
             info = enc([
                 "atem-push-seal-v1", body["account_id"], unhex(body["genesis_hash"]), body["host_id"],
-                u64(body["host_trust_gen"]), KEY_KIND, body["need_id"], u64(body["created_at"]),
+                u64(body["host_trust_gen"]), of.kind, body[of.id], u64(body["created_at"]),
                 u64(body["expires_at"]), device, body["recipient"]["enc_kid"],
             ])
             case.equal(info.hex(), d["info_hex"], "seal info from the body's fields (11 fields)")
@@ -4414,30 +4480,30 @@ def check_key_needed(file, data, report, context):
             plain = hpke_open(unhex(secrets[device]), enc_bytes, ct, info)
             case.equal(plain.decode(), d["plain_jcs"], f"opens for {device}")
             parsed = json.loads(plain, object_pairs_hook=_no_duplicates)
-            case.check(sorted(parsed) == ["kid", "need"] and re.fullmatch(r"[0-9a-f]{8}", parsed["kid"]) is not None and parsed["need"] in KEY_NEEDS, "exactly {kid, need}")
+            case.check(plain_ok(parsed, body), "the plaintext of its kind")
             case.equal(jcs(parsed), plain.decode(), "the plaintext is canonical")
             case.equal(sha256(enc(["atem-r9-test-ikm", d["ikm_label"]])).hex(), d["ikmE_hex"], "ikmE from its label")
             case.equal(hpke_seal(keys.public(device, "enc"), info, plain, unhex(d["ikmE_hex"])), (enc_bytes, ct), "sealed again from ikmE")
 
-    invalid = data["key_needed_invalid"]
+    invalid = data[f"{of.kind}_invalid"]
     seen = set()
     for c in invalid:
-        with report.case(file, f"key_needed_invalid {c['name']}") as case:
+        with report.case(file, f"{of.kind}_invalid {c['name']}") as case:
             for verifier in ("client", "relay"):
                 book = UnlockBook()
                 for i in c["book"]:
-                    case.equal(key_hint_verdict(hints[i], c["now"], verifier, log, book), "accepted", f"book: key_needed[{i}]")
-                got = key_hint_verdict(c["hint"], c["now"], verifier, log, book)
+                    case.equal(episode_hint_verdict(of, hints[i], c["now"], verifier, log, book), "accepted", f"book: {of.kind}[{i}]")
+                got = episode_hint_verdict(of, c["hint"], c["now"], verifier, log, book)
                 case.equal(got, c[verifier], f"{verifier}: {c['reason']}")
                 seen.add(got)
-    with report.case(file, "key_needed_invalid: coverage") as case:
-        case.check(set(KEY_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(KEY_REFUSALS) - seen)}")
+    with report.case(file, f"{of.kind}_invalid: coverage") as case:
+        case.check(set(EPISODE_REFUSALS) <= seen, "every refusal", f"missing {sorted(set(EPISODE_REFUSALS) - seen)}")
         case.check(any(c["client"] != c["relay"] for c in invalid), "a case the two verifiers judge apart")
 
-    for s in data["key_needed_sequences"]:
-        with report.case(file, f"key_needed_sequences {s['name']}") as case:
+    for s in data[f"{of.kind}_sequences"]:
+        with report.case(file, f"{of.kind}_sequences {s['name']}") as case:
             book = UnlockBook()
-            got = [relay_receive_key(hints[i], now, log, book) for i in s["hints"]]
+            got = [relay_receive_episode(of, hints[i], now, log, book) for i in s["hints"]]
             case.equal(got, s["verdicts"], "the relay's verdicts in order")
 
     verdicts = {
@@ -4445,19 +4511,21 @@ def check_key_needed(file, data, report, context):
         "alert": lambda w, v: "accepted" if alert_hint_shaped(w["body"]) else "malformed",
         "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
         "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
-        "key": lambda w, v: key_hint_verdict(w, now, v, log, UnlockBook()),
+        "key": lambda w, v: episode_hint_verdict(KEY_NEEDED, w, now, v, log, UnlockBook()),
+        "cred": lambda w, v: episode_hint_verdict(CRED_REQUESTED, w, now, v, log, UnlockBook()),
+        "astation_message": lambda w, v: astation_message_hint_verdict(w, now, v, log, {}),
     }
-    for c in data["key_cross_kind"]:
-        with report.case(file, f"key_cross_kind {c['name']}") as case:
+    for c in data[f"{prefix}_cross_kind"]:
+        with report.case(file, f"{prefix}_cross_kind {c['name']}") as case:
             source = data[c["from"]]
             wire = source[c["index"]] if "index" in c else source
             for verifier in ("client", "relay"):
                 case.equal(verdicts[c["verifier"]](wire, verifier), c["code"], f"{c['verifier']} verifier ({verifier})")
 
-    with report.case(file, "key_needed_invalid_acks") as case:
-        for c in data["key_needed_invalid_acks"]:
-            case.check(not key_ack_ok(c["ack"]), f"{c['name']}: refused")
-        case.check(len(data["key_needed_invalid_acks"]) >= 11, "eleven refused forms")
+    with report.case(file, f"{of.kind}_invalid_acks") as case:
+        for c in data[f"{of.kind}_invalid_acks"]:
+            case.check(not episode_ack_ok(of, c["ack"]), f"{c['name']}: refused")
+        case.check(len(data[f"{of.kind}_invalid_acks"]) >= 11, "eleven refused forms")
 
 
 # The astation_message hints (designs/messages-and-tasks.md §4.3): an
@@ -4734,7 +4802,7 @@ def check_astation_message(file, data, report, context):
         "alert": lambda w, v: "accepted" if alert_hint_shaped(w["body"]) else "malformed",
         "unlock": lambda w, v: unlock_hint_verdict(w, now, v, log, UnlockBook()),
         "task": lambda w, v: task_hint_verdict(w, now, v, log, TaskBook()),
-        "key": lambda w, v: key_hint_verdict(w, now, v, log, UnlockBook()),
+        "key": lambda w, v: episode_hint_verdict(KEY_NEEDED, w, now, v, log, UnlockBook()),
         "astation_message": lambda w, v: astation_message_hint_verdict(w, now, v, log, {}),
     }
     own = {

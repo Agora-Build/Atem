@@ -969,9 +969,7 @@ fn refused(api: Api, refusal: ProxyRefusal) -> Response<Body> {
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "no_key",
-            format!(
-                "no_key: No {provider} key in this workspace's Atem Credentials (project or global)"
-            ),
+            format!("no_key: No {provider} key in Atem Credentials for this session"),
         ),
         ProxyRefusal::NoGrant => (
             StatusCode::FORBIDDEN,

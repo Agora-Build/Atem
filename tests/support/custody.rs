@@ -725,11 +725,15 @@ impl Rig {
         status["reply"].clone()
     }
 
-    /// Serves until the agent's last complete rotation is `epoch`.
+    /// Serves until the agent's last complete rotation is `epoch` and the
+    /// runtime said so (its line comes once it read the agent's answer).
     #[track_caller]
     pub fn until_complete(&self, epoch: u64) {
+        let of_epoch = format!("custody epoch {epoch} (");
+        let said = |l: &String| l.starts_with(&of_epoch) && l.contains(") complete");
         self.serve_until(&format!("custody epoch {epoch} complete"), |rig| {
             rig.custody_status()["last_complete"]["epoch"] == epoch
+                && rig.custody_lines().iter().any(said)
         });
     }
 

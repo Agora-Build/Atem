@@ -13,13 +13,15 @@
 //! hasn't seen is opened afresh, never matched by kid or scope alone.
 //!
 //! No reply carries a key: an index grant gives `scope_hmac`s and
-//! `name_hmac`s, a scope grant a value (to the one command that asked, on
-//! the same-user socket) or display names. A refusal carries a code
+//! `name_hmac`s, a scope grant what a row of its kind may give the one
+//! command that asked, on the same-user socket: a named value's value, a
+//! connection's public fields (never its secret), the list of names
+//! ([`Opened`]). A refusal carries a code
 //! (`Coded`, the socket's `code`): `cred_locked`, `list_unavailable`, or
 //! the shared core's refusal class, so the caller's exit code is decided
 //! by the same class the core gives.
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -30,7 +32,7 @@ use atem_client::credentials::grant::{SealedGrant, open_grant_with_secret};
 use atem_client::credentials::names::Reference;
 use atem_client::credentials::sealed::{Content, open_value};
 use atem_client::credentials::statements::GrantType;
-use atem_client::credentials::value::{C1, TextBinding, ct_hash, open_name};
+use atem_client::credentials::value::TextBinding;
 use atem_client::credentials::verify::{Device, VerifiedGrant, verify_grant, verify_row};
 use atem_client::credentials::{IndexKeys, Refusal, RefusalClass, Scope};
 use atem_client::encoding::Hash32;
@@ -39,9 +41,9 @@ use atem_client::membership::Membership;
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 
-/// What the agent's `status` says it serves (`"creds": 1`): the ops of this
-/// module (#236 question 6: added to protocol v2, no bump).
-pub const CREDS_VERSION: u32 = 1;
+/// What the agent's `status` says it serves (`"creds": 2`): the ops of this
+/// module, with `cred_open`'s answers by kind.
+pub const CREDS_VERSION: u32 = 2;
 
 /// `Response.code` of a credential op refused because the keys are locked
 /// (or were never unlocked): `atem cred get` exit 4, the launch mode's
@@ -56,8 +58,6 @@ pub const LIST_UNAVAILABLE: &str = "list_unavailable";
 pub const MAX_SCOPES: usize = 1024;
 /// The most names one `cred_hmacs` computes in each scope.
 pub const MAX_NAMES: usize = 16;
-/// The most rows one `cred_names` opens (a manifest lists at most 1,024).
-pub const MAX_ROWS: usize = 1024;
 /// The most opened keys the agent keeps; past it the oldest go (they are
 /// opened again from their grant when asked).
 const MAX_OPENED: usize = 256;
@@ -133,12 +133,35 @@ pub struct CredHmacs {
     pub name_hmacs: Vec<String>,
 }
 
-/// A row whose display name `cred_names` opens: the signed row and its
-/// display name's `c1.` text (no value).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredNameRow {
-    pub row: SignedWire,
-    pub name: String,
+/// What `cred_open` hands over of a row, by its kind: never a connection's
+/// secret, which is wiped in the agent.
+#[derive(Clone, PartialEq, Eq)]
+pub enum OpenedContent {
+    /// A named value's value.
+    Value(Zeroizing<String>),
+    /// A connection's public fields, by name.
+    Connection(BTreeMap<String, String>),
+    /// The list of names, as its sealed JSON.
+    Names(String),
+}
+
+/// An opened row: its content, and the sessions a row in a host's scope is
+/// kept to (designs/credentials.md "For one session"; empty: any caller).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Opened {
+    pub content: OpenedContent,
+    pub sessions: Vec<String>,
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match &self.content {
+            OpenedContent::Value(_) => "value",
+            OpenedContent::Connection(_) => "connection",
+            OpenedContent::Names(_) => "names",
+        };
+        write!(f, "Opened({kind}, {:?}, ..)", self.sessions)
+    }
 }
 
 /// What an op runs with: this device (its id and the public half of the
@@ -328,19 +351,24 @@ impl CredKeyring {
             .collect()
     }
 
-    /// The scope key of `grant` and the binding of `row` (verified with
-    /// `value_c1` when given), the row in the grant's scope and kid.
-    fn row_under(
+    /// `cred_open`: what `row` gives its reader ([`Opened`]), the row of the
+    /// reference `name` in `scope` whose value's `c1.` text is `value_c1`,
+    /// under the scope grant `grant`. The row's sealed JSON is read by the
+    /// shared core's `open_value`, which refuses one of another kind than
+    /// its reference's (`mismatch`).
+    pub(crate) fn open(
         &mut self,
         holder: &Holder,
         grant: &GrantWire,
         row: &SignedWire,
-        value_c1: Option<&str>,
-    ) -> Result<(Zeroizing<[u8; 32]>, TextBinding, Hash32)> {
+        value_c1: &str,
+        name: &str,
+        scope: &CredScope,
+    ) -> Result<Opened> {
         let (verified, key) = self.scope_key(holder, grant)?;
         let (statement, signature) = signed_of(row)?;
-        let row =
-            verify_row(&holder.list, &statement, &signature, value_c1).map_err(Coded::refusal)?;
+        let row = verify_row(&holder.list, &statement, &signature, Some(value_c1))
+            .map_err(Coded::refusal)?;
         if verified.scope_hmac != Some(row.scope_hmac) || verified.kid != row.kid {
             return Err(Coded::error(
                 RefusalClass::Mismatch.code(),
@@ -354,64 +382,23 @@ impl CredKeyring {
             name_hmac: row.name_hmac,
             version: row.version,
         };
-        Ok((key, binding, row.name_ct_hash))
-    }
-
-    /// `cred_open`: the value of `row`, the named value `name` in `scope`
-    /// whose value's `c1.` text is `value_c1`, under the scope grant
-    /// `grant`. The row's sealed JSON is read by the shared core's
-    /// `open_value`; a row of another kind holds no value to hand over
-    /// (`mismatch` when the name is a named value's, else `malformed`).
-    pub(crate) fn open_value(
-        &mut self,
-        holder: &Holder,
-        grant: &GrantWire,
-        row: &SignedWire,
-        value_c1: &str,
-        name: &str,
-        scope: &CredScope,
-    ) -> Result<Zeroizing<String>> {
-        let (key, binding, _) = self.row_under(holder, grant, row, Some(value_c1))?;
         let reference = Reference::parse(name).map_err(Coded::refusal)?;
-        let scope = scope.scope()?;
-        match open_value(&key, &binding, &reference, &scope, value_c1).map_err(Coded::refusal)? {
-            Content::Value(named) => Ok(Zeroizing::new(named.value().expose().to_owned())),
-            Content::Connection(_) | Content::Names(_) => Err(Coded::error(
-                RefusalClass::Malformed.code(),
-                "only a named value's row holds a value to read",
-            )),
-        }
-    }
-
-    /// `cred_names`: the display name of each row, under the scope grant
-    /// `grant` (no value is read).
-    pub(crate) fn open_names(
-        &mut self,
-        holder: &Holder,
-        grant: &GrantWire,
-        rows: &[CredNameRow],
-    ) -> Result<Vec<String>> {
-        if rows.len() > MAX_ROWS {
-            return Err(Coded::error(
-                RefusalClass::Malformed.code(),
-                format!("at most {MAX_ROWS} rows a request"),
-            ));
-        }
-        rows.iter()
-            .map(|r| {
-                let (key, binding, name_ct_hash) = self.row_under(holder, grant, &r.row, None)?;
-                let c1 = C1::parse(&r.name).map_err(Coded::refusal)?;
-                if c1.kid() != binding.kid || ct_hash(&r.name) != name_ct_hash {
-                    return Err(Coded::error(
-                        RefusalClass::Mismatch.code(),
-                        "name_ct_hash isn't the SHA-256 of the display name's c1. text",
-                    ));
-                }
-                open_name(&key, &binding, &r.name)
-                    .map(|name| name.as_str().to_owned())
-                    .map_err(Coded::refusal)
-            })
-            .collect()
+        let content = open_value(&key, &binding, &reference, &scope.scope()?, value_c1)
+            .map_err(Coded::refusal)?;
+        let sessions = content.sessions().to_vec();
+        let content = match &content {
+            Content::Value(named) => {
+                OpenedContent::Value(Zeroizing::new(named.value().expose().to_owned()))
+            }
+            // Its secret goes with `content`, wiped.
+            Content::Connection(connection) => {
+                OpenedContent::Connection(connection.public().iter().cloned().collect())
+            }
+            Content::Names(_) => {
+                OpenedContent::Names(content.to_json().map_err(Coded::refusal)?.to_string())
+            }
+        };
+        Ok(Opened { content, sessions })
     }
 }
 

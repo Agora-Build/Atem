@@ -2,8 +2,9 @@
 //! (e2e-encryption.md "Reading" steps 2, 5 and 6, and "The Station's
 //! credentials read API", agreed with Astation, #236 7727695169):
 //! `GET /api/cred/v1/device` (the directory and this device's credential
-//! grants at current kids) and `POST /api/cred/v1/read` in its three forms
-//! (manifests only, one row with its value, display names only), with the
+//! grants at current kids) and `POST /api/cred/v1/read` (manifests only, or
+//! one row with its value; the wire's third form, display names only, no
+//! host asks for since the list of names is a row of its own), with the
 //! host's pairing session (`Authorization: session <id>`) and, as `?id=`,
 //! the host's `atem_device_id`, percent-encoded (the Station compares it
 //! with the session's bound host).
@@ -44,14 +45,6 @@ pub struct DeviceView {
 pub struct RowView {
     pub row: SignedWire,
     pub value: String,
-    pub name: String,
-}
-
-/// `POST read`, display names only: the signed row and its display name's
-/// `c1.` text (no value).
-#[derive(Debug, Clone)]
-pub struct NameView {
-    pub row: SignedWire,
     pub name: String,
 }
 
@@ -111,14 +104,6 @@ pub trait CredStation {
     /// `POST read`, the one row of `name` in `scope`, its value included
     /// (the Station logs this fetch); `None` when it doesn't come.
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError>;
-    /// `POST read`, display names only, of `names` in `scope` (at most
-    /// [`wire::MAX_NAMES`]): each served, keyed by the name it was served
-    /// for (no value; no fetch logged).
-    fn names(
-        &self,
-        scope: &Hash32,
-        names: &[Hash32],
-    ) -> Result<BTreeMap<[u8; 32], NameView>, StationError>;
 }
 
 /// The Station's credentials read API as agreed (e2e-encryption.md
@@ -165,8 +150,7 @@ pub mod wire {
     /// The URL of `path` (`DEVICE_PATH`, `READ_PATH`) on the relay `base`
     /// for the host `atem_device_id` (its `?id=`, percent-encoded: the
     /// Station compares it byte for byte with the session's bound host,
-    /// 403 otherwise). Not the `instance_id` `/api/vault` and `/api/memory`
-    /// take.
+    /// 403 otherwise).
     pub fn url(base: &str, path: &str, atem_device_id: &str) -> String {
         format!(
             "{}{path}?id={}",
@@ -527,14 +511,6 @@ fn value_form(scope: &Hash32, name: &Hash32) -> wire::ReadForm {
     }
 }
 
-/// `POST read`, display names only, of `names` in `scope`.
-fn names_form(scope: &Hash32, names: &[Hash32]) -> wire::ReadForm {
-    wire::ReadForm::Names {
-        scope: scope.to_hex(),
-        names: names.iter().map(Hash32::to_hex).collect(),
-    }
-}
-
 /// Each manifest `answer` serves of those asked (`scopes`), keyed by the
 /// scope asked: nothing it serves unasked is taken.
 fn manifests_of(scopes: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8; 32], SignedWire> {
@@ -558,24 +534,6 @@ fn row_of(name: &Hash32, answer: &wire::ReadResponse) -> Result<Option<RowView>,
         value,
         name: served.name.clone(),
     }))
-}
-
-/// Each row `answer` serves of the names asked (`names`), keyed by the
-/// name asked, without a value.
-fn names_of(names: &[Hash32], answer: &wire::ReadResponse) -> BTreeMap<[u8; 32], NameView> {
-    names
-        .iter()
-        .filter_map(|n| {
-            let served = answer.rows.get(&n.to_hex())?;
-            Some((
-                n.0,
-                NameView {
-                    row: served.row.clone(),
-                    name: served.name.clone(),
-                },
-            ))
-        })
-        .collect()
 }
 
 /// The Station's credentials API over HTTP: each call one request on the
@@ -753,14 +711,6 @@ impl CredStation for HttpStation {
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
         row_of(name, &self.read(value_form(scope, name))?)
-    }
-
-    fn names(
-        &self,
-        scope: &Hash32,
-        names: &[Hash32],
-    ) -> Result<BTreeMap<[u8; 32], NameView>, StationError> {
-        Ok(names_of(names, &self.read(names_form(scope, names))?))
     }
 }
 
@@ -1051,13 +1001,5 @@ impl CredStation for FileStation {
 
     fn row(&self, scope: &Hash32, name: &Hash32) -> Result<Option<RowView>, StationError> {
         row_of(name, &self.read(value_form(scope, name))?)
-    }
-
-    fn names(
-        &self,
-        scope: &Hash32,
-        names: &[Hash32],
-    ) -> Result<BTreeMap<[u8; 32], NameView>, StationError> {
-        Ok(names_of(names, &self.read(names_form(scope, names))?))
     }
 }

@@ -30,7 +30,7 @@ cargo test -p atem-core -p atem-core-ffi       # token library and C ABI
 cargo test                         # everything (slow)
 
 python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures    # independent check of the shared vectors
-python3 -I scripts/gen-<cred|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
+python3 -I scripts/gen-<cred|cred-request|custody|host-lock|key|repos|row>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
 ./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]   # binding conformance (KOTLINC, JNA_JAR, WASM_BINDGEN from env)
 ./scripts/check-atem-core-ffi.sh                # atem-core's C ABI from C (and Swift on macOS)
 ./scripts/ci-debug-hooks.sh <1|2> [--dry-run]   # CI's debug-only tests, in two shards
@@ -83,7 +83,7 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Messages between local agents (`atem message`) | `src/runtime/collab*.rs` | `messages-and-tasks.md` |
 | Atem Memory, skills, sync | `src/memory/` | `atem-memory.md`, `memory-and-vault-scopes.md` |
 | Keys: the cred agent, unlock custody, the account key | `src/memory/` (`cred_agent.rs`, `agent_socket.rs`, `custody*.rs`, `account_keys.rs`), `src/runtime/{custody,keys}/` | `e2e-encryption.md` |
-| Account Credentials (`atem cred get`, `atem cred list`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
+| Account Credentials (`atem cred get`, `list`, `default`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
 | Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |
 | Identity, config, the profile's layout | `src/identity.rs`, `config.rs`, `paths.rs`, `profile.rs`, `records.rs`, `machine_key.rs` | `atem-identity.md` |
 | Login, tier gates, Agora API, tokens | `src/sso_auth.rs`, `credentials.rs`, `auth.rs`, `agora_api.rs`, `token.rs` | |

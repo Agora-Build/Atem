@@ -118,8 +118,8 @@ and right after `atem cred unlock`. The runtime runs in your home directory, so
 those reports carry the remembered project names only; run `atem cred projects`
 inside a repository to add that repository.
 
-Open Settings > Credentials on the Mac, add a credential, select **Use project
-scope**, and choose the reported project. Refresh the list if needed. You can
+In Astation's Credentials editor, choose the reported repo as a credential's
+repo scope. Refresh the list if needed. You can
 also enter another Git remote manually; no connected Atem is needed for that.
 
 For `git@github.com:Agora-Build/Atem.git`, the displayed and saved scope is
@@ -166,37 +166,60 @@ migrates shared content to plaintext. The local `knowledge.db` remains
 plaintext with mode 0600, and Astation's local credential Keychain is unchanged
 by account-data encryption. See the [encryption design](../designs/e2e-encryption.md).
 
-## Current availability
+## Read credentials
 
-`atem status` and `atem cred unlock`, `lock` and `projects` are implemented.
-`atem cred get NAME` and `atem cred list` are implemented (design:
-[e2e-encryption.md](../designs/e2e-encryption.md), "Credentials", "Reading"
-and "Commands"). They read from the Station your host is paired through
-(`/api/cred/v1`, agreed with Astation), over HTTPS, with the pairing's
-session:
+Astation's Credentials editor adds, updates, copies and deletes credentials,
+approved on your Astation device. A host reads them (design:
+[credentials.md](../designs/credentials.md)):
 
 ```sh
-atem cred get OPENAI_API_KEY                 # the current project's value, else global
-atem cred get OPENAI_API_KEY --project dialf # another project (its key, remote or short name)
-atem cred get OPENAI_API_KEY --global        # global only
-atem cred list [--all]                       # names, scopes and versions, never values
+atem cred list                       # every credential: where it is, whether it works here
+atem cred list Agora                 # one name's, or one service's
+atem cred get OPENAI_API_KEY         # its value
+atem cred get Agora:prod             # an Agora connection's App ID
+atem cred default Agora:prod         # what "Agora" alone means here
+atem cred default Agora              # the choices, and the default in force
+atem cred default Agora --clear
 ```
 
+A credential is for one repo, one project, one host or every host.
+`atem cred get` looks for it in that order, from where it runs: a session's
+own repo and project, or the current folder's. The repo counts when this
+host is in a project that holds it. From a terminal outside any session,
+`--repo <remote>` and `--project <address>` look from another repo or
+project, and `--global` only among every host's credentials.
+
+A service alone means its default, the closest one: the session's, this
+project's on this host, the project's in Astation, this host's, then
+everyone's in Astation. With no default it means the service's only
+credential; with several, `atem cred get` names them and stops. `atem cred
+default` sets one for the session an agent runs in, for the folder's project
+on this host, or for this host in a folder with no project.
+
 `atem cred get` prints the value alone on stdout (exactly: a newline
-follows it only on a terminal, so `> file` gets its very bytes); its exit
-code says what happened: 0 found, 2 not found, 3 this device has no grant for a scope it
-reaches (it never falls back to global then), 4 the keys are locked (from a
-terminal outside an agent session it asks for the unlock first), 5 the host
-isn't paired, verified or has no usable device list, 6 an integrity failure,
-1 anything else (the Station unreachable or refusing, say). Until a manager
-has saved credentials in Astation's Credentials editor the Station holds
-none, and a read exits 3 ("no credentials grant yet"). A Station that
-refuses is exit 1 with its words: `403 forbidden (this session names no host
-yet)` until Astation binds the pairing's session to this host (when a
-manager's app next connects), a rate limit (`429`), or `503` (a read again
-clears it). **Not implemented:**
-`atem cred add` and the `credentials` launch mode. Use Astation's editor to
-add, update, copy or delete values, approving on your Astation device. Memory and skills must
+follows it only on a terminal, so `> file` gets its very bytes). Its exit
+code says what happened:
+
+| Exit | |
+|---|---|
+| 0 | Found |
+| 1 | Anything else: the Station can't be reached or refuses, a service has no default here, the repos of one of this host's projects aren't read yet, Atem's runtime can't be started |
+| 2 | `No such credential`: not in the account's list |
+| 3 | `No access here`: it is for other repos, projects or hosts (named), or a scope on the way to it has a key this host hasn't been given |
+| 4 | `Locked`: from a terminal outside an agent session it asks for the unlock first |
+| 5 | `Not paired`: or not verified, or no usable device list |
+| 6 | A check of what the Station sent failed |
+
+`atem cred list` and `atem cred default` still work while this host is locked
+or the Station can't be reached: they show the list as this host last read
+it, and say so. That copy (names, services and descriptions, no value) and
+the defaults set here are plain files under `~/.config/atem/cred/`, removed by
+`atem unpair`.
+
+A Station that refuses is exit 1 with its words: `403 forbidden (this session
+names no host yet)` until Astation binds the pairing's session to this host
+(when a manager's app next connects), a rate limit (`429`), or `503` (a read
+again clears it). **Not implemented:** `atem cred add`. Memory and skills must
 contain credential names only; the shared-notes vault is separate from this
 credential store.
 

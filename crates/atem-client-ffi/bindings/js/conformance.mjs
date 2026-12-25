@@ -7,7 +7,8 @@
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
 // (fixtures/credentials/credentials-v1.json), the host lock vectors
-// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
+// (fixtures/credentials/host-lock-v1.json), the credential request vectors
+// (fixtures/credentials/cred-requests-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json), the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) and the memory, skill and vault
@@ -4782,6 +4783,199 @@ check("key_needed hints: verify, open, acks, refusals and the other kinds", () =
   eq(book.offerKey(m.verifyKeyHint(str(hints[3]), logL(), nowK, "client")), "accepted");
   eq(book.isKeyResolved(open.need()), true);
   eq(book.offerKey(m.verifyKeyHint(str(hints[1]), logL(), nowK, "client")), "ignored_after_resolved");
+});
+
+// ---------- credential requests, lock states and automatic unlock
+// designs/protocol/fixtures/credentials/cred-requests-v1.json (designs/
+// credentials.md "Requests", "Lock states", "Unlock"), over the credentials
+// vectors' device list with the file's own hosts, and r9-vectors-push-hint's
+// cred part: the same checks as Kotlin and Swift.
+const cq = JSON.parse(readFileSync(join(fixturesDir, "credentials", "cred-requests-v1.json"), "utf8"));
+const cqLog = m.MembershipLog.verify(credList.account_id, credList.genesis_hash,
+  [...credList.entries, ...cq.inputs.entries].map(str),
+  { wallMs: credList.now.wall_ms, monoMs: credList.now.mono_ms, bootId: credList.now.boot_id });
+// What `read` makes of the case's JSON: its value, or undefined once the
+// refusal's reason is the case's.
+const cqRead = (c, read) => {
+  let got;
+  try {
+    got = read(c.json);
+  } catch (e) {
+    eq([e.code, e.detail], ["malformed", c.expect.refused], c.name);
+    return undefined;
+  }
+  eq(c.expect, { accepted: true }, c.name);
+  return got;
+};
+// The host's message is the case's but for its fresh id.
+const cqSame = (c, message) => {
+  const [got, want] = [JSON.parse(message), JSON.parse(c.json)];
+  eq(got.data.id !== want.data.id, true, c.name);
+  got.data.id = want.data.id;
+  same(got, want, c.name);
+};
+const cqProof = (p) =>
+  p.kind === "fingerprint" ? { type: p.kind, value: p.value } : { type: p.kind, sig: new Uint8Array(Buffer.from(p.sig, "base64")) };
+check("credential requests: the access requests, read and written", () => {
+  for (const c of cq.requests) {
+    const request = cqRead(c, m.credRequestRead);
+    if (request === undefined) continue;
+    eq(request.expiresAt - request.createdAt, 86400000, c.name);
+    eq(m.credRequestJson(request), c.json, c.name);
+  }
+});
+check("credential requests: the host.creds messages both ways", () => {
+  const fromHost = {
+    cred_requests_result: [m.credRequestsResultRead, (r) => m.credRequestsResultMessage(r.re, r.requests)],
+    cred_answer_result: [m.credAnswerResultRead, (r) => m.credAnswerResultMessage(r.re, r.requestId, r.outcome)],
+    host_lock_result: [m.hostLockResultRead, (r) => m.hostLockResultMessage(r.re, BigInt(r.counter))],
+  };
+  for (const c of cq.messages) {
+    if (c.to === "client") {
+      const [read, write] = fromHost[c.op];
+      const result = cqRead(c, read);
+      if (result !== undefined) cqSame(c, write(result));
+      continue;
+    }
+    const request = cqRead(c, m.credsRequestRead);
+    if (request === undefined) continue;
+    const { data } = JSON.parse(c.json);
+    eq([request.type, request.id], [data.op, data.id], c.name);
+    if (data.op === "cred_answer") eq([request.requestId, request.answer], [data.request_id, data.answer], c.name);
+    if (data.op === "host_lock") {
+      eq([request.lock.statement, request.lock.signature].map((b) => Buffer.from(b).toString("base64")),
+        [data.lock.statement, data.lock.signature], c.name);
+    }
+  }
+});
+check("unlock: what an unlock_pending says of itself", () => {
+  for (const c of cq.asks) {
+    const pending = cqRead(c, m.unlockPendingRead);
+    if (pending === undefined) continue;
+    const { ask } = JSON.parse(c.json).data;
+    eq([pending.ask.by.type, pending.ask.by.sessionId ?? null, pending.ask.why ?? null],
+      [ask.by, ask.session_id ?? null, ask.why ?? null], c.name);
+    eq(str(pending.ask.machine ?? null), str(ask.machine ? cqProof(ask.machine) : null), c.name);
+    cqSame(c, m.unlockPendingMessage(pending.re, pending.unlockId, pending.request, pending.signature, pending.ask));
+  }
+});
+check("unlock: the machine proofs", () => {
+  for (const c of cq.machine_proofs) {
+    const proof = cqProof(c.proof);
+    const verify = () => m.verifyMachineProof(cqLog, c.host_id, c.request_hash, proof);
+    if (c.expect.accepted) verify();
+    else eq(custody(verify).code, c.expect.refused, c.name);
+    if (c.key_signature === undefined) continue;
+    eq(hex(m.machineProofInput(cq.inputs.account, c.host_id, c.request_hash)), c.input, c.name);
+    // The hardware key's own signature has a high S; the proof's is low.
+    eq(m.machineProofSigned(c.proof.kind, unhex(c.key_signature)), proof, c.name);
+  }
+  throwsCode(() => m.verifyMachineProof(cqLog, "host-tpm", "ab".repeat(32), { type: "tpm2", sig: new Uint8Array(63) }), "malformed");
+});
+check("unlock: automatic unlock, and its grant that asks nobody", () => {
+  const manager = hl.inputs.signers.find((k) => k.device_id === "mgr-1");
+  const store = new m.SoftwareKeyStore();
+  store.insertP256("mgr-1/auth", unhex(manager.secret));
+  let released = 0;
+  for (const c of cq.auto.cases) {
+    const pending = m.unlockPendingRead(c.pending);
+    const { evidence } = c;
+    const given = {
+      ownChannel: evidence.own_channel,
+      lock: evidence.lock ? { type: "statement", signed: credSigned(evidence.lock) } : { type: "has_none" },
+      highestSeen: BigInt(evidence.highest_seen),
+      sameNetwork: evidence.same_network,
+      onlyLink: evidence.only_link,
+    };
+    const run = (sent = given) => m.unlockCheckRequestAuto(cqLog, c.custodian, c.held === null ? undefined : cq.auto.copies[c.held],
+      pending.request, pending.signature, c.now, pending.ask, sent);
+    if (c.name === "a_host_with_no_statement_and_none_seen") {
+      // Only the Station's answer says that it has none.
+      const { lock, ...unread } = given;
+      for (const wrong of [unread, { ...given, lock: undefined }, { ...given, lock: null }]) throwsCode(() => run(wrong), "malformed");
+    }
+    if (c.expect.refused !== undefined) {
+      const refusal = custody(() => run());
+      eq([refusal.code, refusal.denied.code], [c.expect.refused, c.expect.refused], c.name);
+      continue;
+    }
+    const decided = run();
+    if (c.expect.condition !== undefined) {
+      eq(decided, { type: "ask_person", condition: c.expect.condition, reason: c.expect.reason }, c.name);
+      continue;
+    }
+    eq([decided.type, c.expect.released], ["release", true], c.name);
+    eq(decided.checked.verdict().type, "auto_release", c.name);
+    eq(decided.checked.mode() ?? null, null, c.name);
+    const request = new m.UnlockGrantRequest(cqLog, decided.checked, unhex(cq.auto.storage_key), c.now, "mgr-1/auth");
+    const sr = request.signRequest();
+    eq([sr.purpose, sr.freshConfirmation, request.confirmations()], ["unlock_grant_routine", false, []], c.name);
+    const grant = m.signUnlockGrant(store, request, [], cqLog, c.now);
+    eq(m.unlockCheckGrant(cqLog, grant, pending.request, cq.inputs.account, "host-tpm").signer(), "mgr-1", c.name);
+    released += 1;
+  }
+  eq(released, 4);
+});
+check("lock states: read and written", () => {
+  for (const c of cq.states) {
+    const state = cqRead(c, m.credStateRead);
+    if (state === undefined) continue;
+    const wire = JSON.parse(c.json);
+    eq([state.state.type, state.cause, state.since, state.lock], [wire.state, wire.cause, wire.since, wire.lock], c.name);
+    eq([state.state.sessions ?? null, state.by ?? null], [wire.sessions ?? null, wire.by ?? null], c.name);
+    eq(state.defaults.map((d) => [d.service, d.reference, d.scope.projectId ?? null, d.scope.sessionId ?? null]),
+      wire.defaults.map((d) => [d.service, d.ref, d.project_id ?? null, d.session_id ?? null]), c.name);
+    eq(m.credStateJson(state), c.json, c.name);
+  }
+});
+check("cred_requested hints: verify, open, acks, refusals and the other kinds", () => {
+  const hints = push.cred_requested;
+  const at = push.verifier_now;
+  const store = new m.SoftwareKeyStore();
+  for (const device of ["dev-mac", "dev-phone"]) store.insertX25519(`${device}/enc`, unhex(push.recipient_secrets[device]));
+  const read = (h, now, verifier) => m.verifyCredRequestHint(str(h), logL(), now, verifier);
+  hints.forEach((h, i) => {
+    read(h, at, "relay");
+    const hint = read(h, at, "client");
+    hint.checkSealed();
+    eq(hint.ackJson(), kcanon(push.cred_requested_acks[i]));
+    eq(hint.expiresAt() - hint.createdAt(), 900000);
+    eq(hint.request().requestId, h.body.request_id);
+    const state = hint.state();
+    if (state.type === "open") {
+      const request = hint.open(store, `${state.deviceId}/enc`, state.deviceId);
+      eq(m.credRequestJson(request), push.cred_requested_details[i].plain_jcs);
+      const other = state.deviceId === "dev-mac" ? "dev-phone" : "dev-mac";
+      throwsCode(() => hint.open(store, `${other}/enc`, other), "malformed");
+    } else {
+      eq([state.reason, state.resolvedAt], [h.body.reason, h.body.resolved_at]);
+    }
+    for (const verify of [m.verifyPushHint, m.verifyUnlockHint, m.verifyKeyHint]) {
+      throwsCode(() => verify(str(h), logL(), at, "client"), "malformed");
+    }
+  });
+  for (const c of push.cred_requested_invalid) {
+    for (const field of ["client", "relay"]) {
+      const book = new m.PushHintBook();
+      for (const i of c.book) book.offerCredRequest(read(hints[i], c.now, field));
+      let got = "accepted";
+      try {
+        book.offerCredRequest(read(c.hint, c.now, field));
+      } catch (e) {
+        got = e.code;
+      }
+      eq(got, c[field], `${c.name} (${field})`);
+    }
+  }
+  for (const c of push.cred_cross_kind) {
+    if (c.verifier === "cred") throwsCode(() => read(push[c.from][c.index], at, "client"), c.code);
+  }
+  for (const c of push.cred_requested_invalid_acks) throwsCode(() => m.pushAckMessage([str(c.ack)]), "malformed");
+  const book = new m.PushHintBook();
+  const about = read(hints[0], at, "client").request();
+  const offer = (i) => book.offerCredRequest(read(hints[i], at, "client"));
+  eq([offer(0), offer(0), book.isCredRequestResolved(about)], ["accepted", "idempotent", false]);
+  eq([offer(3), book.isCredRequestResolved(about), offer(1)], ["accepted", true, "ignored_after_resolved"]);
 });
 
 // ------------------------------- the field seal and a project's repos document

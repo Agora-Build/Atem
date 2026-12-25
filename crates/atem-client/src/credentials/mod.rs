@@ -55,7 +55,11 @@
 //!   writer, a manager's builder and signer with the confirmation the
 //!   statement asks, and its three verifiers (a Station's, a custodian's
 //!   and the host's own). Vectors:
-//!   `designs/protocol/fixtures/credentials/host-lock-v1.json`.
+//!   `designs/protocol/fixtures/credentials/host-lock-v1.json`;
+//! - [`request`]: a request for access to a credential
+//!   (designs/credentials.md "Requests"), its strict reader and builder,
+//!   and the rule of a `why`. Vectors:
+//!   `designs/protocol/fixtures/credentials/cred-requests-v1.json`.
 //!
 //! Every refusal is a [`Refusal`]: its [`RefusalClass`] (what decides the
 //! outcome: `atem cred get`'s exit code, or a grant ignored) and the reason
@@ -74,6 +78,7 @@ mod json;
 pub mod list;
 pub mod names;
 pub mod read;
+pub mod request;
 pub mod sealed;
 pub mod sign;
 pub mod statements;
@@ -97,6 +102,7 @@ pub use names::{RefKind, Reference};
 pub use read::{
     ManifestPin, PinnedManifest, ReadGrants, ReadInput, ReadOutcome, VerifiedDirectory, check_read,
 };
+pub use request::{CredRequest, REQUEST_LIFETIME_MS, why_ok};
 pub use sealed::{Content, Secret, open_value, seal_value};
 pub use sign::{CredStatementRequest, cred_statement_request, sign_cred_statement};
 pub use statements::{

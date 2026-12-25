@@ -989,7 +989,7 @@ impl KeyRead {
     }
 }
 
-/// `at`'s project key, today's rule (`memory::project`) bounded by `at`'s
+/// `at`'s project key, today's rule (`memory::repo`) bounded by `at`'s
 /// root (ruling R10, [`KeyRead`]): its repository's `origin`, else
 /// `local:<the repository root's folder name>`, when a `.git` is on the
 /// way from it up to its root; `local:<its own folder name>` when none is;

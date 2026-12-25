@@ -132,6 +132,13 @@ pub struct CredPaths {
     /// (`creds::floors`), under `state.lock`; a file older builds never
     /// touch, so their rewrites of `state.json` can't drop it.
     pub cred_floors: PathBuf,
+    /// `cred_names.json`: the last verified list of credentials' names, in
+    /// the clear (`creds::names`), under `state.lock`; removed by `atem
+    /// unpair`.
+    pub cred_names: PathBuf,
+    /// `cred_defaults.json`: the defaults set with `atem cred default`
+    /// (`creds::names`), under `state.lock`; removed by `atem unpair`.
+    pub cred_defaults: PathBuf,
     /// The plain file (a fresh pairing's until its first custody rotation);
     /// the cred agent seals it into `device_keys_sealed` at each start, and
     /// it is deleted once a custodian holds the storage key.
@@ -182,6 +189,8 @@ impl CredPaths {
             repo_names: dir.join("repo_names.json"),
             trust: dir.join("state.json"),
             cred_floors: dir.join("cred_floors.json"),
+            cred_names: dir.join("cred_names.json"),
+            cred_defaults: dir.join("cred_defaults.json"),
             device_keys: dir.join("device_keys"),
             device_keys_sealed: dir.join("device_keys.sealed"),
             device_keys_next: dir.join("device_keys.sealed.next"),
@@ -271,6 +280,8 @@ mod tests {
         for (path, name) in [
             (&paths.trust, "state.json"),
             (&paths.cred_floors, "cred_floors.json"),
+            (&paths.cred_names, "cred_names.json"),
+            (&paths.cred_defaults, "cred_defaults.json"),
             (&paths.repo_names, "repo_names.json"),
             (&paths.device_keys, "device_keys"),
             (&paths.device_keys_sealed, "device_keys.sealed"),

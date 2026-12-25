@@ -122,8 +122,8 @@ pub fn sealed_hash(encapped: &[u8], ciphertext: &[u8]) -> [u8; 32] {
 // `atem-unlock-request-v1`, `SHA-256` of its exact bytes and the seal's
 // `atem-unlock-info-v1`: the shared core's one definition (plan ruling O29;
 // e2e-encryption.md "Unlock custody (#234)"), which every custodian reads.
-// Step 2a's bytes are unchanged (kat_tests.rs). The reader is strict: a
-// ticket must be empty until build step 7.
+// Step 2a's bytes are unchanged (kat_tests.rs). The reader is strict: the
+// ticket is always empty.
 pub use atem_client::custody::unlock::UnlockRequest;
 #[cfg(test)]
 pub use atem_client::custody::unlock::{request_hash as unlock_request_hash, unlock_info};

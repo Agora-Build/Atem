@@ -67,11 +67,10 @@
 //!   verification, in place of 60 s
 //!   (`op_client::CUSTODY_WAIT`; the custody plan's row 12), so the binary
 //!   test of its "custody pending" path is short.
-//! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred get|list`: the
-//!   Station's credentials API answered from `<file>` (`creds::station::
-//!   FileStation`, its requests appended to `<file>.fetches`), since that
-//!   API has no agreed HTTP wire yet (`creds::station::API_PENDING`); the
-//!   binary tests run the vectors' reads through it.
+//! - `ATEM_TEST_CRED_STATION=<file>`, read by `atem cred
+//!   get|list|default`: the Station's credentials API answered from `<file>`
+//!   (`creds::station::FileStation`, its requests appended to
+//!   `<file>.fetches`).
 //!
 //! For unlock custody's rotation driver (#234, the custody plan's row 9;
 //! `tests/custody_binary.rs`), with `<ATEM_TEST_PTY_FAULTS dir>` markers

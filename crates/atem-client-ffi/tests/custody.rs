@@ -912,7 +912,6 @@ fn mode(text: &str) -> UnlockMode {
     match text {
         "prompt" => UnlockMode::Prompt,
         "stale" => UnlockMode::Stale,
-        "auto" => UnlockMode::Auto,
         other => panic!("{other}"),
     }
 }
@@ -924,7 +923,7 @@ fn mode(text: &str) -> UnlockMode {
 fn every_request_check_gives_its_outcome() {
     let rig = Rig::load();
     let cases = rig.cases("request_checks");
-    assert_eq!(cases.len(), 13);
+    assert_eq!(cases.len(), 11);
     for case in cases {
         let name = s(&case["name"]);
         let custodian = s(&case["custodian"]);
@@ -966,7 +965,7 @@ fn every_request_check_gives_its_outcome() {
                     checked.held(),
                     custody_parse(rig.json(&s(&case["held"]))).unwrap().body
                 );
-                assert_eq!(checked.mode(), mode(&s(&case["mode"])));
+                assert_eq!(checked.mode(), Some(mode(&s(&case["mode"]))));
             }
             Err(e) => {
                 let (code, detail, denied) = custody(e);

@@ -125,7 +125,8 @@ pub enum AtemError {
     /// send as it is (its `held` for `storage_kid_not_current`); the host's
     /// check of a grant (`malformed`, `signer_unknown`, `signer_not_p256`,
     /// `signer_not_custodian`, `bad_signature`, `mismatch`, `open_failed`);
-    /// and a grant's signing (`cancelled`: the owner declined, answer
+    /// a machine proof's (`host_not_current`, `no_machine`, `other_kind`,
+    /// `bad_signature`, `other_fingerprint`); and a grant's signing (`cancelled`: the owner declined, answer
     /// nothing; `signing_failed`: the provider failed otherwise;
     /// `confirmations`: not the owner's confirmations the verdict asks;
     /// `bad_signature`). A new variant: an app that switches over
