@@ -58,8 +58,10 @@ const CREATE_ONLY_AT_LAUNCH: &str = "a workspace is created only by a launch";
 const REPO_NOT_LISTED: &str = "not a repo this host may clone";
 /// A `{create}` whose ref its repo's patterns don't allow.
 const REF_NOT_ALLOWED: &str = crate::runtime::workspaces::prepare::REF_NOT_ALLOWED;
-/// A launch waiting for its workspace when hosting is switched off.
-const CREATE_HOSTING_OFF: &str = "hosting was switched off before its workspace was ready";
+/// A launch waiting for its workspace when the device list stops being
+/// pinned.
+const CREATE_HOSTING_OFF: &str =
+    "the device list was no longer pinned before its workspace was ready";
 /// A launch waiting for its workspace at a receipt-database fault.
 const CREATE_FAULT: &str = "the host's records failed before its workspace was ready";
 /// A launch whose workspace got ready while its sender (not a delegated
@@ -102,8 +104,6 @@ const RECORD_UNCHECKED: &str = "the workspace's record can't be checked";
 /// A recorded workspace whose directory can't be checked on disk now
 /// (`Validity::Unusable`): asked again later, it may be.
 const WORKSPACE_UNCHECKED: &str = crate::runtime::workspaces::lifecycle::UNCHECKED;
-/// The configured roots don't check on disk now.
-pub(in crate::runtime) const ROOTS_UNAVAILABLE: &str = "workspace roots unavailable";
 /// A scoped caller's `projects` don't hold the workspace's project.
 const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
 /// A scoped caller's comparison with the workspace's project is pending.
@@ -229,14 +229,14 @@ impl HostBridge {
         self.work.workspaces.as_ref()
     }
 
-    /// The configured roots, checked on disk ([`Roots::new`]) as the
+    /// The folders in use, checked on disk ([`Roots::usable`]) as the
     /// configuration last loaded them (`work_config`, which checks them
-    /// each time it loads `runtime.toml`), else once for the roots
-    /// configured now: no check of the roots again at every lookup on the
-    /// pass. A use re-checks the root's chain anyway
+    /// each time it loads `runtime.toml`), else once for the folders
+    /// configured now: no check of the folders again at every lookup on
+    /// the pass. A use re-checks the folder's chain anyway
     /// ([`Roots::existing`], [`Roots::recorded`]).
-    pub(in crate::runtime) fn work_roots(&self) -> Result<Roots, ()> {
-        let configured = &self.work.config.workspaces.roots;
+    pub(in crate::runtime) fn work_roots(&self) -> Roots {
+        let configured = &self.work.config.folders;
         let mut cached = self
             .work
             .roots
@@ -245,11 +245,11 @@ impl HostBridge {
         if let Some((key, roots)) = cached.as_ref()
             && key == configured
         {
-            return Ok(roots.clone());
+            return roots.clone();
         }
-        let roots = self.work.config.roots().map_err(|_| ())?;
+        let roots = self.work.config.roots();
         *cached = Some((configured.clone(), roots.clone()));
-        Ok(roots)
+        roots
     }
 
     /// `at`'s facts (its project, the clones on its way down), read off the
@@ -318,7 +318,7 @@ impl HostBridge {
         &mut self,
         spec: &WorkspaceSpec,
     ) -> Result<(Roots, Resolved, Option<String>), HostWorkError> {
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let roots = self.work_roots();
         let (at, recorded) = match spec {
             // `host_launch` takes it apart (`launch_create`).
             WorkspaceSpec::Create { .. } => return Err(forbidden(CREATE_ONLY_AT_LAUNCH)),
@@ -459,7 +459,7 @@ impl HostBridge {
     /// may have moved it (`record_existing`, `validated`), and for each
     /// session added.
     pub(in crate::runtime) fn refresh_spot(&mut self, id: &str) {
-        let configured = &self.work.config.workspaces.roots;
+        let configured = &self.work.config.folders;
         let row = self.work.workspaces.as_ref().and_then(|db| {
             let store = db.store();
             let row = store.by_id(id).ok().flatten()?;
@@ -468,13 +468,10 @@ impl HostBridge {
             }
             // Only a record whose root isn't configured is checked, with
             // the roots as last loaded: where it is now, else as it was.
-            let moved =
-                self.work_roots()
-                    .ok()
-                    .and_then(|roots| match store.validated(&roots, &row) {
-                        Ok(Validity::Current { row, .. }) => Some(row),
-                        _ => None,
-                    });
+            let moved = match store.validated(&self.work_roots(), &row) {
+                Ok(Validity::Current { row, .. }) => Some(row),
+                _ => None,
+            };
             Some(moved.unwrap_or(row))
         });
         if let Some(row) = row {
@@ -552,7 +549,7 @@ impl HostBridge {
     fn route_covers(&self, route: &Route, id: &str) -> bool {
         self.work.spots.get(id).is_some_and(|spot| {
             !spot.path.is_empty()
-                && self.work.config.workspaces.roots.contains(&spot.root)
+                && self.work.config.folders.contains(&spot.root)
                 && route.covers_path(&spot.path)
         })
     }
@@ -699,7 +696,7 @@ impl HostBridge {
         create: &CreateSpec,
         id: &str,
     ) -> Result<CreatePlan, HostWorkError> {
-        let roots = self.work_roots().map_err(|_| busy(ROOTS_UNAVAILABLE))?;
+        let roots = self.work_roots();
         let kind = match (&create.repo, &create.git_ref) {
             (Some(repo), Some(r)) => {
                 let listed = self
@@ -779,13 +776,10 @@ impl HostBridge {
     /// reason), and the launches whose workspace is ready handed on
     /// ([`HostBridge::hand_create`]), those past their expiry failed.
     pub(in crate::runtime) fn prepare_pass(&mut self) {
-        // Hosting switched off (a file that loads with `enabled = false`)
-        // or a receipt-database fault fences what waits for a workspace,
-        // as the other launches' fences do: the preparations not started
-        // dropped, the launches failed (a file that doesn't load is waited
-        // out).
-        let fenced =
-            self.work.error || (!self.work.config.enabled && self.work.config_problem.is_none());
+        // A device list no longer pinned or a receipt-database fault
+        // fences what waits for a workspace, as the other launches' fences
+        // do: the preparations not started dropped, the launches failed.
+        let fenced = !self.hosting_enabled();
         if fenced && !self.work.creates.is_empty() {
             self.work.preparing.cancel_all();
             let why = if self.work.error {
@@ -802,10 +796,8 @@ impl HostBridge {
         // them (no check of the disk here); the sessions and launches in
         // flight as the holds have them (the adopted workers among them: no
         // pass runs before the start's adoptions ended).
-        if self.work.preparing.settle_due()
-            && self.hosting_enabled()
-            && let Ok(roots) = self.work_roots()
-        {
+        if self.work.preparing.settle_due() && self.hosting_enabled() {
+            let roots = self.work_roots();
             let state = self.workspace_state();
             let holds = self.work.lifecycle.holds();
             self.work

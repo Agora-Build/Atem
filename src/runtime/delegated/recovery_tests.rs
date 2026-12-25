@@ -366,7 +366,6 @@ fn absent_or_accepted_attempt_returns_to_queued() {
                 paths: vec![],
                 launch: Default::default(),
                 results: false,
-                auto_report: Default::default(),
             });
         let tablet = resolve(
             &log,

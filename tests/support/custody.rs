@@ -76,7 +76,8 @@ pub struct Setup {
     pub via: Via,
     /// The list is pinned at the start (else the test pins it).
     pub pinned: bool,
-    /// Agent hosting on (a profile and a route for the Mac, the fake Claude).
+    /// A `runtime.toml` with a profile and a route for the Mac (the fake
+    /// Claude).
     pub hosting: bool,
     /// The cred agent started and unlocked.
     pub agent: bool,

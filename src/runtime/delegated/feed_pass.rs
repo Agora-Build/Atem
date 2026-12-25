@@ -7,12 +7,11 @@
 //! `atem status` line.
 //!
 //! - **When the sync runs.** On every pass with the feeds loaded and the
-//!   receipt database healthy, a pause included (an invalid `runtime.toml`,
-//!   hosting switched off): a record's standing is published at its commit
-//!   whatever host-work's pass does (Decision 16), so a sender revoked during
-//!   a pause doesn't keep its standing. A runtime started paused loads the
-//!   feeds when hosting resumes; until then nothing syncs, services are `busy`
-//!   and no delegated task starts (fail closed).
+//!   receipt database healthy: a record's standing is published at its
+//!   commit whatever host-work's pass does (Decision 16). A runtime started
+//!   without a pinned device list loads the feeds once one is pinned; until
+//!   then nothing syncs, services are `busy` and no delegated task starts
+//!   (fail closed).
 //! - **Re-verification** (Task 32 review). The pending records are applied
 //!   again once at start after the load, and whenever the device list the
 //!   start view holds moved (its head, every commit path alike: carriages,
@@ -37,8 +36,8 @@
 //! - **Only this identity's store** (Task 35 re-review 2, notes for Task
 //!   36): the store takes pages and re-verifications, and acknowledges
 //!   them, only while it is bound to the host's current identity
-//!   ([`loaded`]); another identity's (kept while hosting is paused across
-//!   a re-verify) or one not bound yet takes nothing and sends nothing.
+//!   ([`loaded`]); another identity's (not yet moved aside after a
+//!   re-verify) or one not bound yet takes nothing and sends nothing.
 //! - **Acknowledgments** (Task 36, [`super::acks`]): each record's result
 //!   is written in its transaction (`apply_page`, `feeds_reverify`); the
 //!   bridge hands the acks due to the link at the end of its Station step,
@@ -68,9 +67,9 @@ pub(crate) const KEPT_REAPPLIED: usize = 64;
 /// start view's; feeds of another list, a re-pin the pass hasn't moved the
 /// store aside for yet, take nothing), its store bound to the host's
 /// current identity (`identity`; Task 35 re-review 2, notes for Task 36:
-/// another identity's store, kept while hosting is paused across a
-/// re-verify, or a store not bound yet, takes no page, no re-verification
-/// and sends no ack), the receipt database healthy.
+/// another identity's store, not yet moved aside after a re-verify, or a
+/// store not bound yet, takes no page, no re-verification and sends no
+/// ack), the receipt database healthy.
 pub(super) fn loaded<'a>(
     work: &'a State,
     list: Option<&ListState>,
@@ -393,8 +392,8 @@ impl HostBridge {
     /// The `control_records` calls the r9 engine took from native members'
     /// channels, each applied ([`HostBridge::apply_carried_records`]) and
     /// answered on its channel: its `control_records_result`, or `busy` when
-    /// it couldn't be applied now. A stop: served while hosting is paused
-    /// too.
+    /// it couldn't be applied now. A stop: answered on every pass, with no
+    /// device list pinned too (`busy` then).
     pub(crate) fn control_records_pass(&mut self) {
         for call in self.r9.take_control_records() {
             let reply = self.apply_carried_records(&call.carrier, &call.request.records);
@@ -1050,8 +1049,7 @@ impl HostBridge {
     /// `revocations not yet checked`), with the evidence and pending
     /// counts and the sync's alerts (how many in this run, the latest; their
     /// runtime.log lines are hourly). None with no Station link (no list
-    /// pinned), or while the host keeps no control state (hosting off since
-    /// its store was made).
+    /// pinned), or while the host keeps no control state.
     pub fn feeds_status(&self) -> Option<String> {
         let store = self
             .dir
@@ -1135,20 +1133,29 @@ impl HostBridge {
         // out.
         let services = if !self.controls_unchecked() {
             String::new()
-        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
-            // First: a store that can't be opened faults the receipt
-            // database too, and a restart alone fails the same way.
+        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable))
+            && self.work.store_retry.is_some()
+        {
+            // A store that can't be opened is tried again every minute
+            // (`work_config`): restoring it is the way out, no restart.
             format!(
-                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
+                "; services are refused (busy) until the control state loads: {} can't be opened (restore it from a backup; Atem tries again every minute; moving it aside loses its records and the evidence they hold)",
+                store.display()
+            )
+        } else if matches!(self.work.kept, Some(super::KeptControls::Unreadable)) {
+            // First: a store whose control state doesn't read fails the
+            // same way after a restart alone.
+            format!(
+                "; services are refused (busy) until the control state loads: {} can't be read (restore it from a backup, then run `atem runtime restart`; moving it aside loses its records and the evidence they hold)",
                 store.display()
             )
         } else if self.work.error {
             "; services are refused (busy) until `atem runtime restart` (the receipt database failed)"
                 .to_string()
         } else if self.kept_elsewhere() {
-            // Hosting makes it, and so does an owner's command that opens
-            // the store while hosting is paused (ruling T35f, m4).
-            "; services are refused (busy) until this host identity's own store is made (by hosting, `enabled = true` in runtime.toml, or by an owner command that opens the store, such as `atem task list --unknown` or `atem message status`) and has read its Station's control feed in full".to_string()
+            // The next pass with the list pinned makes it, and so does an
+            // owner's command that opens the store (ruling T35f, m4).
+            "; services are refused (busy) until this host identity's own store is made (by the runtime's next pass with its device list pinned, or by an owner command that opens the store, such as `atem task list --unknown` or `atem message status`) and has read its Station's control feed in full".to_string()
         } else if matches!(self.work.feeds, Feeds::Loaded(_)) {
             "; services are refused (busy) until this host's first complete read of its Station's control feed (it needs the Station's heads)".to_string()
         } else {

@@ -975,8 +975,8 @@ async fn with_no_runtime_a_lock_drops_the_key_within_a_refresh() {
     );
 }
 
-/// A session no longer allowed a key (its profile no longer lists
-/// `credentials`, hosting off, no pinned list: `refresh_pass`'s `allowed`)
+/// A session no longer allowed a key (its profile no longer in use or no
+/// longer listing `credentials`, no pinned list: `refresh_pass`'s `allowed`)
 /// is answered `cred_unavailable` with `drop`: its credential goes at once,
 /// nothing read.
 #[tokio::test]

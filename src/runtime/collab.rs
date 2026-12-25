@@ -3,7 +3,7 @@
 #[path = "collab_results.rs"]
 pub mod results;
 
-use super::host_work::{Collab, Store, WorkRecord};
+use super::host_work::{Store, WorkRecord};
 use anyhow::{Result, bail};
 use atem_client::session::{
     framing::{Closing, Header, Screenshot, Snapshots, TaskPrompt},
@@ -15,6 +15,20 @@ use atem_client::session::{
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+
+/// The limits on messages: those a session sends in an hour, and those of
+/// one workflow, each way.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub per_hour: u32,
+    pub per_workflow: u32,
+}
+
+/// The limits every host runs with (built in: no setting).
+pub const LIMITS: Limits = Limits {
+    per_hour: 30,
+    per_workflow: 8,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendRequest {
@@ -168,7 +182,7 @@ fn count_workflow(
 
 pub(super) fn count_send(
     tx: &Transaction<'_>,
-    config: &Collab,
+    config: &Limits,
     from: &str,
     workflow: &str,
     now: u64,
@@ -198,7 +212,7 @@ pub(super) fn count_send(
 /// agents it reaches. Results are not messages here and count against nothing.
 pub(super) fn count_received(
     tx: &Transaction<'_>,
-    config: &Collab,
+    config: &Limits,
     workflow: &str,
     now: u64,
 ) -> Result<()> {
@@ -233,7 +247,7 @@ pub(super) fn prune_counters(db: &rusqlite::Connection, now: u64) -> Result<()> 
 /// them is refused at send, not left to queue up and publish.
 pub(super) fn check_send(
     store: &Store,
-    config: &Collab,
+    config: &Limits,
     from: &str,
     workflow: &str,
     now: u64,
@@ -521,7 +535,7 @@ impl Publication {
 
 pub(super) fn reserve_context(
     store: &Store,
-    config: &Collab,
+    config: &Limits,
     message: &Message,
     publication: &Publication,
 ) -> Result<()> {
@@ -917,9 +931,9 @@ mod tests {
     #[test]
     fn limits_survive_a_reopen() {
         let dir = tempfile::tempdir().unwrap();
-        let config = super::super::host_work::Collab {
+        let config = Limits {
             per_hour: 2,
-            ..Default::default()
+            ..LIMITS
         };
         let store = Store::open(dir.path()).unwrap();
         for flow in ["one", "two"] {
@@ -951,7 +965,7 @@ mod tests {
 
     /// What accepting one message does to the counters, however many agents
     /// it reaches (`HostBridge::collab_accept`).
-    fn accept_one(store: &Store, config: &Collab, from: &str) -> Result<()> {
+    fn accept_one(store: &Store, config: &Limits, from: &str) -> Result<()> {
         let tx = store.db.unchecked_transaction()?;
         count_send(&tx, config, from, "flow", 1_000)?;
         count_received(&tx, config, "flow", 1_000)?;
@@ -962,7 +976,7 @@ mod tests {
     fn the_workflow_limit_counts_messages_once_each_way() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let config = Collab::default();
+        let config = LIMITS;
         assert_eq!(config.per_workflow, 8);
         for n in 0..8 {
             accept_one(&store, &config, &format!("session-{n}")).unwrap();
@@ -985,9 +999,9 @@ mod tests {
     fn the_receive_limit_also_speaks_of_messages() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let config = Collab {
+        let config = Limits {
             per_workflow: 2,
-            ..Default::default()
+            ..LIMITS
         };
         for _ in 0..2 {
             let tx = store.db.unchecked_transaction().unwrap();
@@ -1007,9 +1021,9 @@ mod tests {
     fn checking_a_send_records_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let config = Collab {
+        let config = Limits {
             per_workflow: 1,
-            ..Default::default()
+            ..LIMITS
         };
         for _ in 0..3 {
             check_send(&store, &config, "session", "flow", 1_000).unwrap();
@@ -1026,10 +1040,9 @@ mod tests {
     fn checking_a_send_counts_context_sends_still_publishing() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let config = Collab {
+        let config = Limits {
             per_hour: 3,
             per_workflow: 3,
-            ..Default::default()
         };
         let row = |id: &str, from: &str, workflow: &str, state: &str, kind: Option<&str>| {
             let mut envelope = serde_json::json!({"workflow_id": workflow, "from_session": from});
@@ -1311,9 +1324,9 @@ mod tests {
         const DAY: u64 = 24 * HOUR;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let config = Collab {
+        let config = Limits {
             per_workflow: 2,
-            ..Default::default()
+            ..LIMITS
         };
         let t = 10 * DAY;
         accept_at(&store, &config, "session", "flow", t);
@@ -1355,7 +1368,7 @@ mod tests {
         assert_eq!(counted(&store, "hour:session"), 1);
     }
 
-    fn accept_at(store: &Store, config: &Collab, from: &str, flow: &str, now: u64) {
+    fn accept_at(store: &Store, config: &Limits, from: &str, flow: &str, now: u64) {
         let tx = store.db.unchecked_transaction().unwrap();
         count_send(&tx, config, from, flow, now).unwrap();
         count_received(&tx, config, flow, now).unwrap();
@@ -1368,19 +1381,12 @@ mod tests {
         let store = Store::open(dir.path()).unwrap();
         for n in 0..8 {
             let tx = store.db.unchecked_transaction().unwrap();
-            count_send(
-                &tx,
-                &Default::default(),
-                &format!("session-{n}"),
-                "workflow",
-                1_000,
-            )
-            .unwrap();
+            count_send(&tx, &LIMITS, &format!("session-{n}"), "workflow", 1_000).unwrap();
             tx.commit().unwrap();
         }
         let tx = store.db.unchecked_transaction().unwrap();
         assert_eq!(
-            count_send(&tx, &Default::default(), "another", "workflow", 1_000)
+            count_send(&tx, &LIMITS, "another", "workflow", 1_000)
                 .unwrap_err()
                 .to_string(),
             "limit: 8 messages per workflow"

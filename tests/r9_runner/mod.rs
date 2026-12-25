@@ -60,6 +60,8 @@
 //! fails the run.
 
 use super::support::astation::{Event, FakeAstation, write_verified_pairing};
+use super::support::r9log::TestLog;
+use super::support::station::Online;
 use super::{Frontend, PASTE_END, PASTE_START, find, replace_strings};
 use atem_client::canonical::StrictValue;
 use atem_client::channel::wire::{self as chwire, Frame};
@@ -359,6 +361,11 @@ struct Rt {
     name: String,
     sandbox: super::Sandbox,
     astation: FakeAstation,
+    /// The host's own Station, online with the pinned list and an empty
+    /// control feed, its clock the fixture's: a paired host reads its
+    /// control feed and admits a service only once it has (the fixtures
+    /// name no Station; a real host always has one).
+    station: Online,
     frontend: Option<Frontend>,
     host_clock: PathBuf,
     mfaults: PathBuf,
@@ -477,6 +484,41 @@ impl Rt {
             ),
         );
         replace(&self.sandbox.clock, &self.session_clock.to_string());
+        // The Station's clock is the fixture's (the delegated clock never
+        // runs below its Station's time).
+        self.station
+            .station
+            .lock()
+            .unwrap()
+            .station_time(self.now.wall_ms);
+    }
+
+    /// Waits until the host read its Station's control feed, where it
+    /// reads one (its list names it and serves): a service's `hello` is
+    /// `busy`, `revocations not yet checked`, until then.
+    fn feed_read(&mut self) {
+        if !self.in_log {
+            return;
+        }
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let state = self.state();
+            let list = &state["membership"];
+            if list["held"] == true || list["frozen"] == true || list["faulted"] == true {
+                return;
+            }
+            if state["station"]["feed"]["open"] == true {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: the host never read its Station's control feed: {}\n{}",
+                self.name,
+                state["station"]["feed"],
+                self.logs()
+            );
+            self.pump(Duration::from_millis(50));
+        }
     }
 
     fn start_runtime(&mut self) {
@@ -1120,6 +1162,19 @@ impl Runner {
             let projects = sandbox.dir.path().join("projects.json");
             std::fs::write(&projects, Value::Object(table).to_string()).unwrap();
             let sandbox_dir = sandbox.dir.path().to_path_buf();
+            let astation = FakeAstation::start();
+            let station = Online::unproved(
+                &astation,
+                &TestLog {
+                    keys: SoftwareKeys::new(),
+                    account: account.clone(),
+                    entries: entries.clone(),
+                    log: m.clone(),
+                    now: now.clone(),
+                },
+                &host_id,
+                trust_gen,
+            );
             let mut rt = Rt {
                 name: format!("{} host {name}", self.name),
                 host_clock: sandbox.dir.path().join("host-clock"),
@@ -1127,7 +1182,8 @@ impl Runner {
                 mfaults,
                 projects,
                 env_limit,
-                astation: FakeAstation::start(),
+                astation,
+                station,
                 frontend: None,
                 sandbox,
                 spec: spec.clone(),
@@ -1200,6 +1256,7 @@ impl Runner {
             }
             wait_sessions_ready(&mut rt);
             rt.wait_link();
+            rt.feed_read();
             self.hosts.insert(name, rt);
         }
         // Wait for the project scopes' hashes (a service's first `list`).

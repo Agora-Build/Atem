@@ -860,13 +860,10 @@ fn a_send_to_other_hosts_only_counts_once_toward_the_limits() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.collab.per_hour = 1;
         let id = sp_send(&mut rig, &["atem:host-b"]).unwrap();
         assert_eq!(sp_record(&rig, &id).2, None);
-        assert_eq!(
-            sp_send(&mut rig, &["atem:host-b"]).unwrap_err().to_string(),
-            "limit: 1 messages per hour"
-        );
+        let session = rig.sid.to_string();
+        assert_eq!(counted(&rig, &format!("hour:{session}")), 1);
         assert_eq!(rows(&rig, "remote_deliveries"), 1);
     });
 }
@@ -885,10 +882,15 @@ fn a_remote_send_over_the_senders_limits_is_refused_at_send() {
         let mut rig = LocalRig::new(root).await;
         let os = ManualOs::at(host_now().wall_ms);
         let _host = sp_host(&mut rig, root, &os);
-        rig.bridge.work.config.collab.per_hour = 2;
+        // The hour's limit less two, each a workflow of its own.
+        let per_hour = i64::from(crate::runtime::collab::LIMITS.per_hour);
+        let limit = format!("limit: {per_hour} messages per hour");
+        for _ in 0..per_hour - 2 {
+            sp_send(&mut rig, &["atem:host-b"]).unwrap();
+        }
         let first = sp_send(&mut rig, &["atem:atem-host", "atem:host-b"]).unwrap();
         let session = rig.sid.to_string();
-        assert_eq!(counted(&rig, &format!("hour:{session}")), 1);
+        assert_eq!(counted(&rig, &format!("hour:{session}")), per_hour - 1);
         // A context send: publishing, counted at send toward the hour.
         let publishing = sp_context_send(&mut rig, root, &["atem:host-b"]);
         assert_eq!(sp_outbox(&rig, &publishing).0, "publishing");
@@ -900,15 +902,12 @@ fn a_remote_send_over_the_senders_limits_is_refused_at_send() {
                 .collab_send("atem-host", &rig.sid, request, &rig.sessions)
         };
         let reserved = rows(&rig, "remote_deliveries");
-        assert_eq!(
-            context_send(&mut rig).unwrap_err().to_string(),
-            "limit: 2 messages per hour"
-        );
+        assert_eq!(context_send(&mut rig).unwrap_err().to_string(), limit);
         assert_eq!(rows(&rig, "remote_deliveries"), reserved, "none reserved");
         // A send without context counts what was accepted: the second goes,
         // then every kind of send to other hosts is refused.
         sp_send(&mut rig, &["atem:host-b"]).unwrap();
-        assert_eq!(counted(&rig, &format!("hour:{session}")), 2);
+        assert_eq!(counted(&rig, &format!("hour:{session}")), per_hour);
         let (rows_before, sealed_before) = (
             rows(&rig, "remote_deliveries"),
             rows_where(&rig, "mail_outbox", "kind='atem-envelope'"),
@@ -920,14 +919,11 @@ fn a_remote_send_over_the_senders_limits_is_refused_at_send() {
         ] {
             assert_eq!(
                 sp_send(&mut rig, to).unwrap_err().to_string(),
-                "limit: 2 messages per hour",
+                limit,
                 "{to:?}"
             );
         }
-        assert_eq!(
-            context_send(&mut rig).unwrap_err().to_string(),
-            "limit: 2 messages per hour"
-        );
+        assert_eq!(context_send(&mut rig).unwrap_err().to_string(), limit);
         assert_eq!(rows(&rig, "remote_deliveries"), rows_before, "no row");
         assert_eq!(
             rows_where(&rig, "mail_outbox", "kind='atem-envelope'"),

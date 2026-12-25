@@ -2830,7 +2830,7 @@ impl HostBridge {
     /// authority; a plain session-journal halt fences `local` in memory
     /// only, a pause for its tasks (`local_halted`: they wait, and the
     /// restart that ends the halt brings back its durable control state).
-    /// The switches in `runtime.toml` are not part of it (`collab_paused`).
+    /// A failed receipt database is not part of it (`collab_paused`).
     pub(super) fn local_authorized(&self) -> bool {
         self.host.context().account_id != UNPAIRED
             && self.list_pinned()
@@ -2842,9 +2842,8 @@ impl HostBridge {
                 .is_none_or(|m| !m.is_frozen() && m.faulted().is_none() && m.held().is_none())
     }
 
-    /// Local work may dispatch now: authorized, and not paused by
-    /// `runtime.toml` (not loading, hosting off) or a failed receipt
-    /// database. `[collab] send` only governs new sends (`collab_ready`).
+    /// Local work may dispatch now: authorized, and not paused by a failed
+    /// receipt database.
     pub(super) fn local_healthy(&self) -> bool {
         self.hosting_enabled() && self.local_authorized()
     }

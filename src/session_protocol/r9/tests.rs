@@ -4489,57 +4489,6 @@ mod control_records {
         assert!(rig.engine.take_host_work().is_empty());
     }
 
-    /// A stop always wins (as `work_interrupt`'s ruling T27a): while hosting
-    /// is paused, `control_records` is still taken and handed to the
-    /// runtime, but only while the runtime says it can serve stops
-    /// (`enable_host_work_stops`), and only from a channel whose welcome
-    /// listed `host.senders` (one welcomed before the pause). A channel
-    /// welcomed during the pause lists no more and is refused as before;
-    /// so is everyone with the stops off.
-    #[test]
-    fn control_records_is_taken_while_hosting_is_paused() {
-        let mut rig = senders_rig();
-        let records = [record(1)];
-        let send = |rig: &mut Rig, handle: &str| {
-            let message = control_records_op(ID, &records).unwrap();
-            send_plain(rig, handle, &message)
-        };
-        let not_advertised = || {
-            Some((
-                "unsupported_version".to_string(),
-                Some("host.senders is not advertised".to_string()),
-            ))
-        };
-        rig.engine.enable_host_work(false);
-        // Paused, the runtime unable to serve a stop: refused as before.
-        assert_eq!(
-            Rig::last_error(&send(&mut rig, "ch-phone")),
-            not_advertised()
-        );
-        assert!(rig.engine.take_control_records().is_empty());
-        // It can serve it: handed to the runtime, unanswered until it
-        // answers.
-        rig.engine.enable_host_work_stops(true);
-        assert!(send(&mut rig, "ch-phone").is_empty(), "the runtime answers");
-        let calls = rig.engine.take_control_records();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].request.records, records);
-        // A service: a native's op, as ever.
-        assert_eq!(refusal(&mut rig, "ch-bot").0, "forbidden");
-        // A channel welcomed during the pause lists no `host.senders`, so
-        // its `control_records` is refused, the stops on or not.
-        rig.advance(1000);
-        rig.connect("ch-new", phone());
-        let features = welcome(&mut rig, "ch-new").features;
-        assert!(
-            !features.iter().any(|f| f == SENDERS_FEATURE),
-            "{features:?}"
-        );
-        assert_eq!(Rig::last_error(&send(&mut rig, "ch-new")), not_advertised());
-        assert!(rig.engine.take_control_records().is_empty());
-        assert!(rig.relay.is_empty());
-    }
-
     /// Host-work-v1 §11.1, "Carriage": a service's record travels only in
     /// its Station's feed, so a message holding one (alone or beside a host
     /// principal's) is refused whole, `invalid_request`; so is one holding a
@@ -4700,118 +4649,12 @@ mod delegated_work_ops {
         assert!(rig.relay.is_empty());
     }
 
-    /// Ruling T27a: `work_interrupt` is a stop, so while hosting is paused
-    /// (host work off) the engine still takes it and queues it for the
-    /// runtime, but only while the runtime says it can serve it
-    /// (`enable_host_work_stops`: its store recovered, no
-    /// receipt-database fault). So is `work_cancel` (the ruling of
-    /// 2026-12-18, Atem's reading for Astation's agreement). Nothing else
-    /// is taken (`work_resolve`, `alert_list`, `work_complete`,
-    /// `work_query` stay `busy`), and no welcome lists more.
-    #[test]
-    fn work_interrupt_is_taken_while_hosting_is_paused() {
-        let take = |rig: &mut Rig, handle: &str, op: &str| {
-            let plain = message(rig, handle, op);
-            let (att, authority) = match &rig.engine.chans[handle].phase {
-                Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-                _ => panic!("open"),
-            };
-            rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-            rig.pump();
-        };
-        let mut rig = Rig::new();
-        rig.engine.enable_host_work(true);
-        rig.link_up();
-        rig.connect("ch-phone", phone());
-        // Paused, the runtime unable to serve a stop: refused as before.
-        rig.engine.enable_host_work(false);
-        assert_eq!(
-            refusal(&mut rig, "ch-phone", "work_interrupt"),
-            not_advertised("work_interrupt")
-        );
-        // It can serve it: queued, unanswered until it answers.
-        rig.engine.enable_host_work_stops(true);
-        take(&mut rig, "ch-phone", "work_interrupt");
-        assert!(rig.events("ch-phone").is_empty(), "queued, not answered");
-        let queued: Vec<_> = rig
-            .engine
-            .take_host_work()
-            .into_iter()
-            .map(|q| {
-                matches!(
-                    q.request,
-                    atem_client::session::host_work::Request::WorkInterrupt { .. }
-                )
-            })
-            .collect();
-        assert_eq!(queued, [true], "work_interrupt, once");
-        // `work_cancel`, a stop that starts nothing (the ruling of
-        // 2026-12-18, Atem's reading for Astation's agreement): taken too.
-        take(&mut rig, "ch-phone", "work_cancel");
-        let queued: Vec<_> = rig
-            .engine
-            .take_host_work()
-            .into_iter()
-            .map(|q| {
-                matches!(
-                    q.request,
-                    atem_client::session::host_work::Request::Cancel { .. }
-                )
-            })
-            .collect();
-        assert_eq!(queued, [true], "work_cancel, once");
-        for op in ["work_resolve", "alert_list"] {
-            assert_eq!(
-                refusal(&mut rig, "ch-phone", op),
-                not_advertised(op),
-                "{op}"
-            );
-        }
-        // Every other host-work request `busy`, `work_complete` included.
-        let disabled = || {
-            (
-                "busy".to_string(),
-                Some("agent hosting is disabled or busy".to_string()),
-            )
-        };
-        for op in ["work_complete", "work_query"] {
-            assert_eq!(refusal(&mut rig, "ch-phone", op), disabled(), "{op}");
-        }
-        assert!(rig.engine.take_host_work().is_empty());
-        // A new channel's welcome lists no host-work feature meanwhile.
-        rig.advance(1000);
-        rig.connect("ch-new", phone());
-        let features = welcome(&mut rig, "ch-new").features;
-        for feature in ["host.work", DELEGATED_FEATURE, ALERTS_FEATURE] {
-            assert!(!features.iter().any(|f| f == feature), "{feature}");
-        }
-        // Task 27 review I1: that channel wasn't offered `host.delegated`,
-        // so its `work_interrupt` (sent raw, as a client ignoring its
-        // welcome would) is refused, the stops on or not; the channel
-        // welcomed before the pause still gets its own taken.
-        assert_eq!(
-            refusal(&mut rig, "ch-new", "work_interrupt"),
-            not_advertised("work_interrupt")
-        );
-        assert_eq!(
-            refusal(&mut rig, "ch-new", "work_cancel"),
-            (
-                "busy".to_string(),
-                Some("agent hosting is disabled or busy".to_string())
-            )
-        );
-        assert!(rig.engine.take_host_work().is_empty());
-        take(&mut rig, "ch-phone", "work_interrupt");
-        assert_eq!(rig.engine.take_host_work().len(), 1);
-        assert!(rig.relay.is_empty());
-    }
-
     /// Nobody completes a task from the sender's side
     /// (designs/messages-and-tasks.md §8): a well-formed `work_complete`
     /// (the shared core still reads it) on a channel gets what a host-work
-    /// request the core can't read gets: `invalid_request` with hosting on,
-    /// and `busy`, undecoded, as every host-work request, with hosting
-    /// paused (the stops served or not). Nothing is queued for the runtime.
+    /// request the core can't read gets: `invalid_request` while host work
+    /// runs, and `busy`, undecoded, as every host-work request, while it
+    /// doesn't. Nothing is queued for the runtime.
     #[test]
     fn work_complete_is_answered_as_a_request_the_core_cant_read() {
         let mut rig = Rig::new();
@@ -4848,13 +4691,8 @@ mod delegated_work_ops {
             atem_client::session::host_work::Request::decode(&unread).err(),
             Some("invalid_request")
         );
-        for (hosting, stops, code) in [
-            (true, false, "invalid_request"),
-            (false, true, "busy"),
-            (false, false, "busy"),
-        ] {
+        for (hosting, code) in [(true, "invalid_request"), (false, "busy")] {
             rig.engine.enable_host_work(hosting);
-            rig.engine.enable_host_work_stops(stops);
             let (att, authority) = match &rig.engine.chans["ch-phone"].phase {
                 Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
                 _ => panic!("open"),
@@ -4867,7 +4705,7 @@ mod delegated_work_ops {
                 let CEvent::Error(e) = &events[0] else {
                     panic!("an error: {events:?}");
                 };
-                assert_eq!(e.code, code, "hosting {hosting}, stops {stops}");
+                assert_eq!(e.code, code, "host work {hosting}");
                 assert!(
                     rig.engine.take_host_work().is_empty(),
                     "nothing queued for the runtime"
@@ -5469,7 +5307,7 @@ fn relay_messages_are_peeked_by_their_op() {
 /// under the `notify` op (a native holding `control`, a service with
 /// `notify`; one without it `forbidden`), read strictly and queued for the
 /// runtime, which judges the session it names (the channel checks none:
-/// the request names no binding); with hosting off `busy`, as
+/// the request names no binding); while host work doesn't run `busy`, as
 /// `host_profiles`.
 mod host_routes {
     use super::*;

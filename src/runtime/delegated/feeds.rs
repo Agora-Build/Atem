@@ -41,10 +41,10 @@
 //!   new pairing or verification, the only pairing change that permits a
 //!   fresh state: Astation on #120, 2026-11-13) makes it: the old one is
 //!   moved aside.
-//!   The `control_*` tables are made by a hosting host's first load (and by a
-//!   new identity's store replacing one that kept a control state); with
-//!   hosting off only a store that has them is loaded (its load adds a later
-//!   build's tables beside them).
+//!   The `control_*` tables are made by the first load on a host with a
+//!   pinned device list (and by a new identity's store replacing one that
+//!   kept a control state); without a pinned list only a store that has
+//!   them is loaded (its load adds a later build's tables beside them).
 //! - **Pending records** (I.5.4) wait, written with the record's
 //!   transaction (a stop past the cursor survives a crash), and are applied
 //!   again by [`FeedStore::reverify_pending`] after every device-list

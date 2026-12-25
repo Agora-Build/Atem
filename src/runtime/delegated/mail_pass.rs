@@ -22,8 +22,8 @@
 //! A mailbox reads and writes only while the store is this identity's (the
 //! control feeds loaded for the committed device list and the host's
 //! identity, the receipt database healthy, a pinned list): another
-//! identity's store, kept while hosting is paused across a re-verify, takes
-//! nothing and owes nothing on this link. With a mailbox's feature off
+//! identity's store, not yet moved aside after a re-verify, takes nothing
+//! and owes nothing on this link. With a mailbox's feature off
 //! nothing of it runs: no table is made, no call goes.
 use super::*;
 use crate::runtime::delegated::mailbox::{MAX_LIVE_DONES, MailboxClient, MailboxKind, PageCheck};
