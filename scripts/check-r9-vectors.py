@@ -10156,15 +10156,22 @@ def ref_pattern_ok(v):
 
 
 def repo_key_ok(v):
-    """A repo's project key: `<host>/<path>`, 1-1024 bytes of printable
-    ASCII but space and A-Z, the host non-empty without `:` or `@`, the path
-    non-empty and not ending in `/` (Atem's reading)."""
-    if not isinstance(v, str) or not 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES:
-        return False
-    if not all(0x21 <= ord(c) <= 0x7E and not "A" <= c <= "Z" for c in v) or "/" not in v:
+    """A repo key (designs/projects.md section 3), the one rule: exactly
+    what the shared core makes of some Git remote. So `<host>/<path>` with a
+    host and a path, no `A`-`Z`, the path with no outer `/` and no `.git`
+    ending, no control (Cc) or format (Cf) character, no White_Space and
+    none of `@`, `:`, `?` and `#`; on this wire at most 1024 bytes."""
+    if not isinstance(v, str) or len(v.encode()) > MAX_ROOT_PATH_BYTES or "/" not in v:
         return False
     host, path = v.split("/", 1)
-    return host != "" and ":" not in host and "@" not in host and path != "" and not path.endswith("/")
+    return (
+        host != ""
+        and path != ""
+        and not path.startswith("/")
+        and not path.endswith("/")
+        and not path.endswith(".git")
+        and not any("A" <= c <= "Z" or c in "@:?#" or c in WHITE_SPACE or is_control(c) or is_format(c) for c in v)
+    )
 
 
 def project_key_ok(v):
@@ -10492,6 +10499,33 @@ def check_host_work_workspaces(file, data, report):
                 and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
                 f"a launch path with {what} refused",
             )
+        # A repo is a repo key by the one rule (designs/projects.md section
+        # 3), within this wire's 1024 bytes: each shape here, read or
+        # refused as that rule says.
+        repos = {
+            c["message"]["data"]["workspace"]["create"]["repo"]: c["valid"]
+            for c in launches
+            if isinstance(c["message"]["data"].get("workspace"), dict)
+            and isinstance(c["message"]["data"]["workspace"].get("create"), dict)
+            and isinstance(c["message"]["data"]["workspace"]["create"].get("repo"), str)
+            and sorted(c["message"]["data"]["workspace"]["create"]) == ["ref", "repo"]
+            and c["message"]["data"]["workspace"]["create"]["ref"] == {"branch": "main"}
+        }
+        for what, shape, valid in (
+            ("with `@` after the host", lambda r: "@" in r.split("/", 1)[-1] and ":" not in r, False),
+            ("with `:` after the host", lambda r: ":" in r.split("/", 1)[-1] and "@" not in r, False),
+            ("with `?`", lambda r: "?" in r, False),
+            ("with `#`", lambda r: "#" in r, False),
+            ("ending in `.git`", lambda r: r.endswith(".git") and "@" not in r, False),
+            ("with an outer `/` in its path", lambda r: "//" in r, False),
+            ("with White_Space", lambda r: any(ch in WHITE_SPACE for ch in r), False),
+            ("with a format character", lambda r: any(is_format(ch) for ch in r), False),
+            ("of 1025 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES + 1, False),
+            ("of 1024 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES, True),
+            ("outside ASCII", lambda r: any(ord(ch) > 0x9F and ch not in WHITE_SPACE and not is_format(ch) for ch in r), True),
+        ):
+            found = [v for r, v in repos.items() if shape(r)]
+            case.check(found and all(v == valid for v in found), f"a repo {what} {'read' if valid else 'refused'}")
         for c in cases:
             case.equal(workspace_request_ok(text_of(c)), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace results") as case:

@@ -2846,7 +2846,7 @@ check("host work: routes results read as the core reads them (host_routes)", () 
 // a credentials launch past the key proxy).
 check("host work: workspace results read as the core reads them (host.workspaces)", () => {
   for (const [kind, name, count] of [
-    ["workspaces", "workspace_list", 73],
+    ["workspaces", "workspace_list", 76],
     ["browse", "workspace_browse_subdirectory", 44],
     ["workspace_deleted", "workspace_delete", 6],
     ["launch", "recover_launch", 22],

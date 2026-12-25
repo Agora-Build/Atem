@@ -3362,7 +3362,7 @@ fun main(args: Array<String>) {
     // take a credentials launch past the key proxy).
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
-            Triple("workspaces", "workspace_list", 73),
+            Triple("workspaces", "workspace_list", 76),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
             Triple("launch", "recover_launch", 22),

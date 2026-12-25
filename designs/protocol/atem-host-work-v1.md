@@ -606,9 +606,11 @@ vectors, `fixtures/host-work/requests-v1.json`):
   request only when every workspace listed matches each filter named.
 - Bounds of 64: roots, repos, ref patterns per repo, and sessions per
   workspace (a `runtime.toml` keeps within the first three).
-- A repo key is a project key's form: `<host>/<path>`, printable ASCII
-  other than space and uppercase, the host without `:` or `@`, the path
-  non-empty and not ending in `/`.
+- A repo key is the shared core's one repo key (designs/projects.md §3:
+  exactly what it makes of a Git remote, so `<host>/<path>` in ASCII
+  lowercase with no outer `/` and no `.git` ending, no control or format
+  character, no white space and none of `@`, `:`, `?` and `#`), of at
+  most 1024 bytes on this wire.
 - `create.name` is 1 to 64 bytes of `[A-Za-z0-9._-]`, not beginning with
   `.`, and goes only with the default spot (never beside `root` and
   `path`); `branch` only with a repo.
