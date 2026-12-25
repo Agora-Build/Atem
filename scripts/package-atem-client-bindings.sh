@@ -204,7 +204,7 @@ WORK_VECTOR="atem-client-${VERSION}-host-work-requests-v1.json"
 cp designs/protocol/fixtures/host-work/requests-v1.json "$OUT/$WORK_VECTOR"
 FILES+=("$WORK_VECTOR")
 # v0.20.0's items (designs/messages-and-tasks.md): statuses, reasons,
-# receipts, addresses, targets, the three requests and the activity list.
+# receipts, addresses, targets, the seven requests and the activity list.
 ITEMS_VECTOR="atem-client-${VERSION}-host-work-items-v1.json"
 cp designs/protocol/fixtures/host-work/items-v1.json "$OUT/$ITEMS_VECTOR"
 FILES+=("$ITEMS_VECTOR")
@@ -287,6 +287,11 @@ FILES+=("$CRED_VECTOR")
 CRED_LIST_VECTOR="atem-client-${VERSION}-credentials-device-list-v1.json"
 cp designs/protocol/fixtures/credentials/device-list-v1.json "$OUT/$CRED_LIST_VECTOR"
 FILES+=("$CRED_LIST_VECTOR")
+# The host lock statement (designs/credentials.md, "Lock by hand, and the off
+# switch"), over that device list.
+HOST_LOCK_VECTOR="atem-client-${VERSION}-credentials-host-lock-v1.json"
+cp designs/protocol/fixtures/credentials/host-lock-v1.json "$OUT/$HOST_LOCK_VECTOR"
+FILES+=("$HOST_LOCK_VECTOR")
 # Unlock custody's formats (e2e-encryption.md "Unlock custody (#234)"): the
 # custody object, the Station's rule, unlock requests and grants, with
 # their device list.

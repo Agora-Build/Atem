@@ -357,7 +357,10 @@ def remote_label(url):
         return None
     label = f"{host}/{path}"
     hidden = any(c in WHITE_SPACE or unicodedata.category(c) in ("Cc", "Cf") for c in label)
-    return None if hidden or ascii_lower(label[:6]) == "local:" else label
+    # A repo key holds none of `@`, `:`, `?`, `#` (projects.md section 3):
+    # a remote that would give one has no key.
+    excluded = any(c in "@:?#" for c in label)
+    return None if hidden or excluded or ascii_lower(label[:6]) == "local:" else label
 
 
 def repo_key_of_remote(url):
@@ -2249,6 +2252,7 @@ def build_scopes():
         ("repo", "github.com/agora-build/dialf/"),
         ("repo", "github.com:443/agora-build/dialf"),
         ("repo", "github.com/agora-build/dial f"),
+        ("repo", "github.com/agora-build/dialf@v1"),
         ("Global", None),
         ("account", "x"),
     ]

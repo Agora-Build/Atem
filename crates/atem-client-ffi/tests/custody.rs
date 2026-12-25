@@ -319,6 +319,8 @@ fn the_chains_custodians_and_standings() {
         CustodyStanding::Removed
     );
     assert_eq!(custody_read_label(), "astation-custody-read-v1");
+    assert_eq!(rows_request_label(), "astation-rows-request-v1");
+    assert_eq!(host_unlocked_label(), "astation-host-unlocked-v1");
 }
 
 // ----------------------------------------------------------------- objects

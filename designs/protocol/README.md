@@ -139,6 +139,11 @@ vectors, and host, client and relay scenarios). `digest-vectors.json` holds
 the canonical-digest vectors. `credentials/credentials-v1.json` holds the
 account Credentials vectors (e2e-encryption.md, "Test vectors (build step
 5)"), written by `scripts/gen-cred-vectors.py`; no runner reads it yet.
+`credentials/host-lock-v1.json` holds the host lock statement's vectors
+(designs/credentials.md, "Lock by hand, and the off switch"), over the
+credentials vectors' device list, written by
+`scripts/gen-host-lock-vectors.py`; atem-client's `tests/host_lock.rs` runs
+them.
 `custody/custody-v1.json` holds the unlock custody vectors
 (e2e-encryption.md, "Unlock custody (#234)"), written by
 `scripts/gen-custody-vectors.py`; atem-client's `tests/custody.rs` runs its

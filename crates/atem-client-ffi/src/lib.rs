@@ -62,6 +62,14 @@
 //!   the base-URL and key rules, and the immutable `CredStatementRequest`
 //!   with its synchronous signer (purpose `Credentials`, a fresh
 //!   confirmation every time);
+//! - [`host_lock`]: the host lock statement (designs/credentials.md
+//!   "Unlock", "Lock by hand, and the off switch"): a manager's
+//!   `HostLockRequest` (the counter set, the confirmation the statement
+//!   asks decided by the core: purpose `HostLockRoutine`, no confirmation,
+//!   or `HostLock`, a fresh one; the host's previous statement passed as
+//!   a Station gave it and checked by the core) with its synchronous
+//!   signer, the strict reader, and the three verifiers (a Station's, a
+//!   custodian's and the host's own);
 //! - [`custody`]: unlock custody (e2e-encryption.md "Unlock custody
 //!   (#234)"): the custody object for a custodian (the strict read, the
 //!   seal's `info`, `key_check`, a read in two phases around the app's own
@@ -90,9 +98,11 @@
 //!   serves them yet): a message's or a task's status and its reason, the
 //!   status shape a request is answered with, the activity list's entries
 //!   and pages, an address and a channel request's target, and the checks
-//!   the connection applies to `work_resume`, `work_done` and
-//!   `activity_list` (`ClientConnection::send_work_resume`,
-//!   `send_work_done` and `send_activity_list` send them); the
+//!   the connection applies to `work_resume`, `work_done`, `work_cancel`,
+//!   `work_query`, `message_query`, `work_interrupt` and `activity_list`
+//!   (`ClientConnection::send_work_resume`, `send_work_done`,
+//!   `send_work_cancel`, `send_work_query`, `send_message_query`,
+//!   `send_work_interrupt` and `send_activity_list` send them); the
 //!   `astation_message` hint is [`push`]'s;
 //! - [`encoding`]: canonical JSON, `enc`, signing inputs and hashes;
 //! - [`framing`]: the prompt framing's escaping and marker check, the
@@ -127,6 +137,7 @@ pub mod error;
 pub mod field_seal;
 pub mod framing;
 pub mod host_actions;
+pub mod host_lock;
 #[cfg(feature = "host")]
 pub mod host_mail;
 pub mod host_work;

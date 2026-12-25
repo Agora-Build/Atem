@@ -5693,6 +5693,325 @@
       }
     },
     {
+      "name": "launch_create_repo_at_in_the_path",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/atem@v1",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_colon_in_the_path",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/atem:v1",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_query",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/atem?x=1",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_fragment",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/atem#frag",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_git_ending",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/atem.git",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_outer_slash",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com//agora-build/atem",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_no_break_space",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/a\u00a0tem",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_format_character",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "github.com/agora-build/a\u200btem",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_1025_bytes",
+      "valid": false,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "h/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_1024_bytes",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "h/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "launch_create_repo_non_ascii",
+      "valid": true,
+      "message": {
+        "type": "session",
+        "data": {
+          "v": 1,
+          "id": "11111111-1111-4111-8111-111111111111",
+          "host": {
+            "account_id": "account",
+            "atem_device_id": "host",
+            "host_trust_gen": 1
+          },
+          "op": "host_launch",
+          "request_id": "22222222-2222-4222-8222-222222222222",
+          "profile_id": "backend",
+          "profile_revision": 1,
+          "expires_at": 1793620800000,
+          "workspace": {
+            "create": {
+              "repo": "gitea.example/\u00e9quipe/d\u00e9p\u00f4t",
+              "ref": {
+                "branch": "main"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
       "name": "launch_create_name_dot_dot",
       "valid": false,
       "message": {
@@ -30111,6 +30430,324 @@
           "repos": [
             {
               "repo": "github.com/Agora-Build/Atem",
+              "refs": [
+                "*"
+              ]
+            }
+          ],
+          "workspaces": [
+            {
+              "id": "ws-aaaaaaaaaaaa",
+              "root": "~/Dev",
+              "path": "atem",
+              "kind": "existing",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "sessions": [
+                "ses-aaaaaaaaaaaa"
+              ],
+              "last_used": 1793620800000,
+              "dirty": true,
+              "unpushed": false
+            },
+            {
+              "id": "ws-bbbbbbbbbbbb",
+              "root": "~/atem-workspaces",
+              "path": "atem-ws-bbbbbbbbbbbb",
+              "kind": "created",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "ref": {
+                "branch": "main"
+              },
+              "branch": "fix/login",
+              "sessions": [],
+              "last_used": 1793620700000,
+              "dirty": false,
+              "unpushed": true,
+              "reason": "1 commit not on any remote branch"
+            },
+            {
+              "id": "ws-cccccccccccc",
+              "root": "~/atem-workspaces",
+              "path": "chisel-ws-cccccccccccc",
+              "kind": "created",
+              "project": "github.com/agora-build/chisel",
+              "state": "failed",
+              "ref": {
+                "tag": "v1.0"
+              },
+              "sessions": [],
+              "last_used": 1793620600000,
+              "dirty": false,
+              "unpushed": false,
+              "reason": "clone failed: repository not found"
+            },
+            {
+              "id": "ws-dddddddddddd",
+              "root": "~/atem-workspaces",
+              "path": "notes",
+              "kind": "created",
+              "project": "local:notes",
+              "state": "preparing",
+              "sessions": [],
+              "last_used": 0,
+              "dirty": false,
+              "unpushed": false
+            },
+            {
+              "id": "ws-eeeeeeeeeeee",
+              "root": "~/Dev",
+              "path": "scratch",
+              "kind": "existing",
+              "project": "local:scratch",
+              "state": "deleted",
+              "sessions": [],
+              "last_used": 1793620500000,
+              "dirty": false,
+              "unpushed": false
+            }
+          ],
+          "more": false
+        }
+      }
+    },
+    {
+      "name": "workspace_repo_at_in_the_path",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "workspaces",
+          "roots": [
+            "~/Dev",
+            "~/atem-workspaces"
+          ],
+          "repos": [
+            {
+              "repo": "github.com/agora-build/atem@v1",
+              "refs": [
+                "*"
+              ]
+            }
+          ],
+          "workspaces": [
+            {
+              "id": "ws-aaaaaaaaaaaa",
+              "root": "~/Dev",
+              "path": "atem",
+              "kind": "existing",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "sessions": [
+                "ses-aaaaaaaaaaaa"
+              ],
+              "last_used": 1793620800000,
+              "dirty": true,
+              "unpushed": false
+            },
+            {
+              "id": "ws-bbbbbbbbbbbb",
+              "root": "~/atem-workspaces",
+              "path": "atem-ws-bbbbbbbbbbbb",
+              "kind": "created",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "ref": {
+                "branch": "main"
+              },
+              "branch": "fix/login",
+              "sessions": [],
+              "last_used": 1793620700000,
+              "dirty": false,
+              "unpushed": true,
+              "reason": "1 commit not on any remote branch"
+            },
+            {
+              "id": "ws-cccccccccccc",
+              "root": "~/atem-workspaces",
+              "path": "chisel-ws-cccccccccccc",
+              "kind": "created",
+              "project": "github.com/agora-build/chisel",
+              "state": "failed",
+              "ref": {
+                "tag": "v1.0"
+              },
+              "sessions": [],
+              "last_used": 1793620600000,
+              "dirty": false,
+              "unpushed": false,
+              "reason": "clone failed: repository not found"
+            },
+            {
+              "id": "ws-dddddddddddd",
+              "root": "~/atem-workspaces",
+              "path": "notes",
+              "kind": "created",
+              "project": "local:notes",
+              "state": "preparing",
+              "sessions": [],
+              "last_used": 0,
+              "dirty": false,
+              "unpushed": false
+            },
+            {
+              "id": "ws-eeeeeeeeeeee",
+              "root": "~/Dev",
+              "path": "scratch",
+              "kind": "existing",
+              "project": "local:scratch",
+              "state": "deleted",
+              "sessions": [],
+              "last_used": 1793620500000,
+              "dirty": false,
+              "unpushed": false
+            }
+          ],
+          "more": false
+        }
+      }
+    },
+    {
+      "name": "workspace_repo_git_ending",
+      "valid": false,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "workspaces",
+          "roots": [
+            "~/Dev",
+            "~/atem-workspaces"
+          ],
+          "repos": [
+            {
+              "repo": "github.com/agora-build/atem.git",
+              "refs": [
+                "*"
+              ]
+            }
+          ],
+          "workspaces": [
+            {
+              "id": "ws-aaaaaaaaaaaa",
+              "root": "~/Dev",
+              "path": "atem",
+              "kind": "existing",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "sessions": [
+                "ses-aaaaaaaaaaaa"
+              ],
+              "last_used": 1793620800000,
+              "dirty": true,
+              "unpushed": false
+            },
+            {
+              "id": "ws-bbbbbbbbbbbb",
+              "root": "~/atem-workspaces",
+              "path": "atem-ws-bbbbbbbbbbbb",
+              "kind": "created",
+              "project": "github.com/agora-build/atem",
+              "state": "ready",
+              "ref": {
+                "branch": "main"
+              },
+              "branch": "fix/login",
+              "sessions": [],
+              "last_used": 1793620700000,
+              "dirty": false,
+              "unpushed": true,
+              "reason": "1 commit not on any remote branch"
+            },
+            {
+              "id": "ws-cccccccccccc",
+              "root": "~/atem-workspaces",
+              "path": "chisel-ws-cccccccccccc",
+              "kind": "created",
+              "project": "github.com/agora-build/chisel",
+              "state": "failed",
+              "ref": {
+                "tag": "v1.0"
+              },
+              "sessions": [],
+              "last_used": 1793620600000,
+              "dirty": false,
+              "unpushed": false,
+              "reason": "clone failed: repository not found"
+            },
+            {
+              "id": "ws-dddddddddddd",
+              "root": "~/atem-workspaces",
+              "path": "notes",
+              "kind": "created",
+              "project": "local:notes",
+              "state": "preparing",
+              "sessions": [],
+              "last_used": 0,
+              "dirty": false,
+              "unpushed": false
+            },
+            {
+              "id": "ws-eeeeeeeeeeee",
+              "root": "~/Dev",
+              "path": "scratch",
+              "kind": "existing",
+              "project": "local:scratch",
+              "state": "deleted",
+              "sessions": [],
+              "last_used": 1793620500000,
+              "dirty": false,
+              "unpushed": false
+            }
+          ],
+          "more": false
+        }
+      }
+    },
+    {
+      "name": "workspace_repo_non_ascii",
+      "valid": true,
+      "result": {
+        "v": 1,
+        "op": "host_work_result",
+        "id": "33333333-3333-4333-8333-333333333333",
+        "re": "11111111-1111-4111-8111-111111111111",
+        "host": {
+          "account_id": "account",
+          "atem_device_id": "host",
+          "host_trust_gen": 1
+        },
+        "attachment_gen": "44444444-4444-4444-8444-444444444444",
+        "channel_id": "channel-1",
+        "result": {
+          "kind": "workspaces",
+          "roots": [
+            "~/Dev",
+            "~/atem-workspaces"
+          ],
+          "repos": [
+            {
+              "repo": "gitea.example/\u00e9quipe/d\u00e9p\u00f4t",
               "refs": [
                 "*"
               ]

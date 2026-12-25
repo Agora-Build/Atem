@@ -181,6 +181,7 @@ fn label(name: &str) -> JsResult<SignLabelKind> {
         "cred_manifest" => SignLabelKind::CredManifest,
         "scope_directory" => SignLabelKind::ScopeDirectory,
         "cred_grant" => SignLabelKind::CredGrant,
+        "host_lock" => SignLabelKind::HostLock,
         "custody" => SignLabelKind::Custody,
         "unlock_grant_v2" => SignLabelKind::UnlockGrantV2,
         "account_state_v2" => SignLabelKind::AccountStateV2,
@@ -1769,6 +1770,163 @@ pub fn sign_cred_commit(store: &SoftwareKeyStore, commit: &CredCommit) -> JsResu
     ok(commit.0.sign_through(&*store.0))
 }
 
+/// A host lock statement read strictly (`host_lock::host_lock_parse`):
+/// `{account, signer, hostId, counter, locked, auto, time}`, `counter` and
+/// `time` bigints. Throws `kind: "credential"`, `code: "malformed"`.
+#[wasm_bindgen(js_name = hostLockParse)]
+pub fn host_lock_parse(statement: Vec<u8>) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::host_lock_parse(statement))
+}
+
+/// A Station's check of a host lock statement against `log`
+/// (`host_lock::verify_host_lock`); `heldCounter` a bigint (0n when none
+/// is held): the statement's counter is exactly one above it. The
+/// statement's fields, or throws `kind: "credential"` with the class as
+/// `code`.
+#[wasm_bindgen(js_name = verifyHostLock)]
+pub fn verify_host_lock(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    held_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock(
+        log.0.clone(),
+        statement,
+        signature,
+        held_counter,
+    ))
+}
+
+/// A custodian's check of the host lock statement it read from a Station
+/// (`host_lock::verify_host_lock_for_custodian`); `highestSeen` a bigint,
+/// the highest counter this custodian has seen for the host (0n when
+/// none): the statement's counter isn't below it.
+#[wasm_bindgen(js_name = verifyHostLockForCustodian)]
+pub fn verify_host_lock_for_custodian(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    highest_seen: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_custodian(
+        log.0.clone(),
+        statement,
+        signature,
+        highest_seen,
+    ))
+}
+
+/// The host's own check of a host lock statement
+/// (`host_lock::verify_host_lock_for_host`), at the log's committed head
+/// whatever its state; `appliedCounter` a bigint (0n when it applied
+/// none).
+#[wasm_bindgen(js_name = verifyHostLockForHost)]
+pub fn verify_host_lock_for_host(
+    log: &MembershipLog,
+    statement: Vec<u8>,
+    signature: Vec<u8>,
+    host_id: String,
+    applied_counter: u64,
+) -> JsResult<JsValue> {
+    ok_big(crate::host_lock::verify_host_lock_for_host(
+        log.0.clone(),
+        statement,
+        signature,
+        host_id,
+        applied_counter,
+    ))
+}
+
+/// A host lock statement waiting for its signature
+/// (`host_lock::HostLockRequest`): an immutable handle on the next
+/// statement of a host, its counter set by the core. The core checks
+/// `previous` itself and says which confirmation the statement asks:
+/// `signRequest()` carries purpose `"host_lock_routine"` (no confirmation)
+/// when no flag moves toward access against `previous`, else `"host_lock"`
+/// (a fresh confirmation); after a `previous` that can't be checked (its
+/// signer isn't a current manager with a P-256 key), `"host_lock"` for
+/// every statement but `locked` set with `auto` clear.
+#[wasm_bindgen]
+pub struct HostLockRequest(crate::host_lock::HostLockRequest);
+
+#[wasm_bindgen]
+impl HostLockRequest {
+    /// `time` in ms (a number); `previous` the host's newest statement as
+    /// a Station gave it, `{statement, signature}` (two `Uint8Array`s,
+    /// passed through unverified and unparsed), or null when the host has
+    /// none.
+    #[wasm_bindgen(constructor)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        log: &MembershipLog,
+        signer: String,
+        host_id: String,
+        locked: bool,
+        auto: bool,
+        time: f64,
+        previous: JsValue,
+        key_id: String,
+    ) -> JsResult<HostLockRequest> {
+        let previous: Option<crate::credentials::CredSigned> =
+            if previous.is_null() || previous.is_undefined() {
+                None
+            } else {
+                Some(from_js(previous, "previous")?)
+            };
+        Ok(HostLockRequest(err(
+            crate::host_lock::HostLockRequest::build(
+                &log.0,
+                &signer,
+                &host_id,
+                locked,
+                auto,
+                ms(time)?,
+                previous.as_ref(),
+                key_id,
+            ),
+        )?))
+    }
+
+    /// `"routine"` or `"fresh"`.
+    pub fn confirmation(&self) -> JsResult<JsValue> {
+        to_js(&self.0.confirmation())
+    }
+
+    /// `{keyId, purpose: "host_lock_routine" | "host_lock",
+    /// freshConfirmation, label, input, bodyJson: null}`.
+    #[wasm_bindgen(js_name = signRequest)]
+    pub fn sign_request(&self) -> JsResult<JsValue> {
+        to_js(&self.0.sign_request())
+    }
+
+    /// The held statement's fields (`counter` and `time` bigints).
+    pub fn statement(&self) -> JsResult<JsValue> {
+        to_js_big(&self.0.statement())
+    }
+
+    /// The held statement's exact bytes.
+    #[wasm_bindgen(js_name = statementBytes)]
+    pub fn statement_bytes(&self) -> Vec<u8> {
+        self.0.statement_bytes()
+    }
+
+    /// The signature, normalized to low S, once it verifies over the held
+    /// statement under the signer's key.
+    pub fn finish(&self, signature: Vec<u8>) -> JsResult<Vec<u8>> {
+        err(self.0.finish(signature))
+    }
+}
+
+/// A host lock statement signed at once with a key of a software store
+/// (tests and tools: a manager's key is never a software key): the
+/// signature.
+#[cfg(feature = "software-keys")]
+#[wasm_bindgen(js_name = signHostLock)]
+pub fn sign_host_lock(store: &SoftwareKeyStore, request: &HostLockRequest) -> JsResult<Vec<u8>> {
+    err(request.0.sign_through(&*store.0))
+}
+
 /// The index key of a committed directory, as a key to grant
 /// (`credentials::cred_key_to_grant_index`).
 #[wasm_bindgen(js_name = credKeyToGrantIndex)]
@@ -2017,30 +2175,37 @@ pub fn item_replaces(n: f64, held_n: f64) -> JsResult<bool> {
     ))
 }
 
-/// Checks a whole `work_resume`, `work_done` or `activity_list` request
-/// by the shared core's reader: throws `malformed`, its `detail` why, for
-/// one the reader refuses.
+/// Checks a whole `work_resume`, `work_done`, `work_cancel`, `work_query`,
+/// `message_query`, `work_interrupt` or `activity_list` request by the
+/// shared core's reader: throws `malformed`, its `detail` why, for one the
+/// reader refuses.
 #[wasm_bindgen(js_name = itemRequestCheck)]
 pub fn item_request_check(message_json: String) -> JsResult<()> {
     err(crate::items::item_request_check(message_json))
 }
 
-/// Whether a host listing `features` is sent that request (`host.work`,
-/// `host.activity`).
+/// Whether a host listing `features` is sent that request, one of the
+/// seven: false when the reader refuses it, else whether its feature is
+/// listed: `host.work` for `work_resume`, `work_done`, `work_cancel`,
+/// `work_query` and `work_interrupt`, `host.messages` for `message_query`,
+/// `host.activity` for `activity_list`; a `work_interrupt` with `rollback`
+/// needs `host.interrupt_rollback` too.
 #[wasm_bindgen(js_name = itemRequestAvailable)]
 pub fn item_request_available(message_json: String, features: Vec<String>) -> bool {
     crate::items::item_request_available(message_json, features)
 }
 
-/// The answer to one of the three requests, from a `Family` event's
-/// message: `{id, re, result}`, `result` `{type: "item", item}` or `{type:
-/// "activity", page: {entries, next, more}}`.
+/// The answer to one of the seven requests, from a `Family` event's
+/// message: `{id, re, result}`, `result` `{type: "item", item}` (every
+/// request but `activity_list`: the status of the item it named, a
+/// `message_query`'s with the message's content when the host sends it) or
+/// `{type: "activity", page: {entries, next, more}}` (`activity_list`).
 #[wasm_bindgen(js_name = itemResultRead)]
 pub fn item_result_read(message_json: String) -> JsResult<JsValue> {
     ok(crate::items::item_result_read(message_json))
 }
 
-/// Whether a `host_work_result` message reads and answers one of the three
+/// Whether a `host_work_result` message reads and answers one of the seven
 /// requests (both whole messages): the connection's reader and request
 /// correlation, not its channel binding.
 #[wasm_bindgen(js_name = itemResultAnswers)]
@@ -3280,6 +3445,27 @@ pub fn relay_control_sync_refused(code: String) -> JsResult<String> {
 pub fn relay_membership_fetch_refused(code: String) -> JsResult<String> {
     err(crate::station::relay_membership_fetch_refused(
         refusal_code(&code)?,
+    ))
+}
+
+/// A route proof checked as a removed host's (`verify_removed_host_route`;
+/// `designs/projects.md` §10): `{hostId, hostTrustGen, removedAtSeq}`, or
+/// an `invalid` error with the route proof's code. `nonce` is the
+/// challenge's 32 bytes.
+#[wasm_bindgen(js_name = verifyRemovedHostRoute)]
+pub fn verify_removed_host_route(
+    log: &MembershipLog,
+    proof_json: String,
+    nonce: Vec<u8>,
+    room: String,
+    atem_id: String,
+) -> JsResult<JsValue> {
+    ok(crate::station::verify_removed_host_route(
+        log.0.clone(),
+        proof_json,
+        nonce,
+        room,
+        atem_id,
     ))
 }
 
@@ -4602,6 +4788,40 @@ impl ClientConnection {
     ) -> JsResult<JsValue> {
         ok(self.0.send_work_done(task_id, request_id, ms(now_ms)?))
     }
+    /// `work_cancel` of the task or the message `itemId`, answered with
+    /// its status: `{id, frame}`; only to a host listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkCancel)]
+    pub fn send_work_cancel(&self, item_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_cancel(item_id, ms(now_ms)?))
+    }
+    /// `work_query`, a task's status: `{id, frame}`; only to a host
+    /// listing `host.work`.
+    #[wasm_bindgen(js_name = sendWorkQuery)]
+    pub fn send_work_query(&self, task_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_work_query(task_id, ms(now_ms)?))
+    }
+    /// `message_query`, a message's status (with its content for a message
+    /// to `astation`): `{id, frame}`; only to a host listing
+    /// `host.messages`.
+    #[wasm_bindgen(js_name = sendMessageQuery)]
+    pub fn send_message_query(&self, message_id: String, now_ms: f64) -> JsResult<JsValue> {
+        ok(self.0.send_message_query(message_id, ms(now_ms)?))
+    }
+    /// `work_interrupt` of the task `taskId`'s running turn, with a
+    /// rollback task under `rollbackTaskId` (else `undefined`), answered
+    /// with the task's status: `{id, frame}`; only to a host listing
+    /// `host.work`, and with a rollback `host.interrupt_rollback` too.
+    #[wasm_bindgen(js_name = sendWorkInterrupt)]
+    pub fn send_work_interrupt(
+        &self,
+        task_id: String,
+        rollback_task_id: Option<String>,
+        now_ms: f64,
+    ) -> JsResult<JsValue> {
+        ok(self
+            .0
+            .send_work_interrupt(task_id, rollback_task_id, ms(now_ms)?))
+    }
     /// `activity_list` after the cursor `after` (0 for the start), of one
     /// project with `projectId` (else `undefined`): `{id, frame}`; only to
     /// a host listing `host.activity`.
@@ -5597,6 +5817,20 @@ pub fn custody_station_keeps(slot: JsValue, copy: Vec<u8>, log: &MembershipLog) 
 #[wasm_bindgen(js_name = custodyReadLabel)]
 pub fn custody_read_label() -> String {
     crate::custody::custody_read_label()
+}
+
+/// The label of an app's request to its Station for memory, skill and
+/// vault rows (reserved: the request is Astation's format).
+#[wasm_bindgen(js_name = rowsRequestLabel)]
+pub fn rows_request_label() -> String {
+    crate::custody::rows_request_label()
+}
+
+/// The label of a custodian's report to its Station that a host was
+/// unlocked (reserved: the report is Astation's format).
+#[wasm_bindgen(js_name = hostUnlockedLabel)]
+pub fn host_unlocked_label() -> String {
+    crate::custody::host_unlocked_label()
 }
 
 /// `atem-unlock-request-v1`'s one reader: its fields, `time` a `bigint`.

@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json), the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json) and the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) run through the Swift binding, the
@@ -2531,6 +2532,44 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("wrong_message") { _ = try relayDecodeToStation(message: "{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
             try throwsCode("not_strict") { _ = try relayDecodeToStation(message: "{") }
         }
+        // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+        // section (designs/projects.md §10): a route proof checked as a
+        // removed host's.
+        check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+            let route = try load("r9-vectors-host-route")
+            var own: [String: String] = [:]
+            for e in a(route["entries"]).map(o) { own[s(e["label"])] = js(e["entry"]!) }
+            func logOf(_ chain: Any?) throws -> MembershipLog {
+                try MembershipLog.verify(accountId: account, genesisHash: genesis, entries: l + a(chain).map { own[s($0)]! }, now: now)
+            }
+            let challenge = o(route["challenge"])
+            let nonce = unhex(s(challenge["nonce_hex"]))
+            let room = s(challenge["room"])
+            let atemId = s(challenge["atem_id"])
+            func run(_ c: [String: Any]) throws -> RemovedHostRoute {
+                try verifyRemovedHostRoute(log: logOf(c["chain"]), proofJson: js(o(c["message"])["proof"]!), nonce: nonce, room: room, atemId: atemId)
+            }
+            let removed = o(route["removed"])
+            let valid = a(removed["valid"]).map(o)
+            try eq(valid.count, 4, "valid cases")
+            for c in valid {
+                let e = o(c["expect"])
+                try eq(try run(c), RemovedHostRoute(hostId: s(e["host_id"]), hostTrustGen: u(e["host_trust_gen"]), removedAtSeq: u(e["removed_at_seq"])), s(c["label"]))
+            }
+            let invalid = a(removed["invalid"]).map(o)
+            try eq(invalid.count, 16, "invalid cases")
+            for c in invalid {
+                do {
+                    _ = try run(c)
+                    throw Failure(description: "\(s(c["label"])): nothing thrown")
+                } catch let AtemError.Invalid(code, _) {
+                    try eq(code, s(c["code"]), s(c["label"]))
+                }
+            }
+            try throwsCode("malformed") {
+                _ = try verifyRemovedHostRoute(log: logOf(valid[0]["chain"]), proofJson: js(o(valid[0]["message"])["proof"]!), nonce: Data(nonce.prefix(31)), room: room, atemId: atemId)
+            }
+        }
         check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
             let refusals: [((RelayRefusalCode) throws -> String, String, RelayToHost)] = [
                 ({ try relayControlSyncRefused(code: $0) }, "control_sync_refused", .controlSyncRefused(code: .forbidden)),
@@ -4194,7 +4233,7 @@ final class ConformanceTests: XCTestCase {
         // past the key proxy).
         check("host work: workspace results read as the core reads them (host.workspaces)") {
             for (kind, name, count) in [
-                ("workspaces", "workspace_list", 73),
+                ("workspaces", "workspace_list", 76),
                 ("browse", "workspace_browse_subdirectory", 44),
                 ("workspace_deleted", "workspace_delete", 6),
                 ("launch", "recover_launch", 22),
@@ -4346,8 +4385,9 @@ final class ConformanceTests: XCTestCase {
         // designs/protocol/fixtures/host-work/items-v1.json: a message or a
         // task, its eight statuses and their reasons, an item's status and
         // an activity entry as an app reads them, addresses, a channel
-        // request's target, and the requests work_resume, work_done and
-        // activity_list with their results and activity_changed. No host
+        // request's target, and the seven requests (work_resume, work_done,
+        // work_cancel, work_query, message_query, work_interrupt and
+        // activity_list) with their results and activity_changed. No host
         // serves them yet. A refused value is `malformed` with the core's
         // reason (the vectors' `why`) as its detail.
         let items = try loadWork("items-v1")
@@ -4474,13 +4514,19 @@ final class ConformanceTests: XCTestCase {
         }
         check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
             let read = a(items["items"]).map(o)
-            try eq(read.count, 19)
+            try eq(read.count, 26)
             for c in read {
                 let item = o(c["result"])["item"]!
                 try eq(canon(try itemObject(try itemRead(itemJson: js(item)))), canon(item), s(c["name"]))
             }
+            // A sending host's own status of an item it sent, before the
+            // target's first receipt: sent, relayed, or a cancelled it
+            // recorded, with n 0.
+            let own = try read.map { try itemRead(itemJson: js(o($0["result"])["item"]!)) }.filter { $0.n == 0 }
+            try eq(own.count, 7)
+            try eq(Set(own.map { itemStatusInfo(status: $0.status).name }).sorted(), ["cancelled", "relayed", "sent"])
             let refused = a(items["items_refused"]).map(o)
-            try eq(refused.count, 40)
+            try eq(refused.count, 47)
             for c in refused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemRead(itemJson: js(o(c["result"])["item"]!)) } }
             try throwsCode("not_strict_json") { _ = try itemRead(itemJson: "{\"n\":1,\"n\":2}") }
             // Of two statuses of one item on one host, the higher counter is
@@ -4533,28 +4579,34 @@ final class ConformanceTests: XCTestCase {
             }
             try eq(built.count, 10, "the refused targets a builder is asked for: \(built)")
         }
-        check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
+        // A `work_interrupt` that carries a `rollback`: it needs
+        // `host.interrupt_rollback` beside its feature, and a gate names it
+        // with `rollback: true`.
+        func asksRollback(_ c: [String: Any]) -> Bool { o(o(c["message"])["data"])["rollback"] != nil }
+        check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
             func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
             func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
             let asked = a(items["requests"]).map(o)
-            try eq(asked.count, 5)
+            try eq(asked.count, 11)
             for c in asked {
                 let message = js(c["message"]!)
                 try itemRequestCheck(messageJson: message)
-                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), true, "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"])]), !asksRollback(c), "\(s(c["name"])): its feature")
+                try eq(itemRequestAvailable(messageJson: message, features: [s(c["feature"]), "host.interrupt_rollback"]), true, "\(s(c["name"])): its feature and a rollback's")
                 try eq(itemRequestAvailable(messageJson: message, features: []), false, "\(s(c["name"])): no feature")
             }
             let askedRefused = a(items["requests_refused"]).map(o)
-            try eq(askedRefused.count, 18)
+            try eq(askedRefused.count, 34)
             for c in askedRefused {
                 let message = js(c["message"]!)
                 try refusedFor(s(c["why"]), s(c["name"])) { try itemRequestCheck(messageJson: message) }
                 try eq(itemRequestAvailable(messageJson: message, features: ["host.work", "host.activity"]), false, s(c["name"]))
             }
             let gates = a(items["gates"]).map(o)
-            try eq(gates.count, 7)
+            try eq(gates.count, 18)
             for g in gates {
-                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) }) else { throw Failure(description: "\(s(g["request"])): no request") }
+                let rollback = (g["rollback"] as? Bool) == true
+                guard let request = asked.first(where: { s(dataOf($0)["op"]) == s(g["request"]) && asksRollback($0) == rollback }) else { throw Failure(description: "\(s(g["request"])): no request") }
                 try eq(itemRequestAvailable(messageJson: js(request["message"]!), features: a(g["features"]).map(s)), g["available"] as! Bool, js(g))
             }
             try throwsCode("not_strict_json") { try itemRequestCheck(messageJson: "not json") }
@@ -4562,7 +4614,7 @@ final class ConformanceTests: XCTestCase {
             // A result as the Family event carries it: the whole session
             // message.
             let results = a(items["results"]).map(o)
-            try eq(results.count, 6)
+            try eq(results.count, 18)
             for c in results {
                 let result = o(c["result"])
                 let read = try itemResultRead(messageJson: session(result))
@@ -4580,10 +4632,10 @@ final class ConformanceTests: XCTestCase {
                 try refusedFor("not a session message", s(c["name"])) { _ = try itemResultRead(messageJson: js(result)) }
             }
             let resultsRefused = a(items["results_refused"]).map(o)
-            try eq(resultsRefused.count, 17)
+            try eq(resultsRefused.count, 19)
             for c in resultsRefused { try refusedFor(s(c["why"]), s(c["name"])) { _ = try itemResultRead(messageJson: session(c["result"]!)) } }
             let answers = a(items["answers"]).map(o)
-            try eq(answers.count, 21)
+            try eq(answers.count, 44)
             for c in answers { try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"])) }
             let changes = a(items["activity_changed"]).map(o)
             try eq(changes.count, 3)
@@ -4603,6 +4655,55 @@ final class ConformanceTests: XCTestCase {
             try throwsCode("request") { _ = try conn.sendWorkResume(taskId: task, requestId: decision, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendWorkDone(taskId: task, requestId: decision, nowMs: 1000) }
             try throwsCode("request") { _ = try conn.sendActivityList(projectId: nil, after: 0, nowMs: 1000) }
+        }
+        check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+            func session(_ data: Any) -> String { js(["type": "session", "data": data] as [String: Any]) }
+            func dataOf(_ c: [String: Any]) -> [String: Any] { o(o(c["message"])["data"]) }
+            func asks(_ c: [String: Any]) -> [String: Any] { o(o(c["request"])["data"]) }
+            func answered(_ c: [String: Any]) -> [String: Any] { (o(o(c["result"])["result"])["item"] as? [String: Any]) ?? [:] }
+            // Each of the four with the feature a host lists to serve it.
+            let features = ["work_cancel": "host.work", "work_query": "host.work", "message_query": "host.messages", "work_interrupt": "host.work"]
+            let four = a(items["requests"]).map(o).filter { features[s(dataOf($0)["op"])] != nil }
+            try eq(four.count, 6)
+            for c in four { try eq(s(c["feature"]), features[s(dataOf(c)["op"])]!, s(c["name"])) }
+            try eq(four.filter { s(dataOf($0)["op"]) == "work_cancel" }.count, 2, "a cancel of a task, and one of a message")
+            // An interrupt's rollback goes only to a host listing
+            // host.interrupt_rollback too.
+            let rollback = four.filter(asksRollback)
+            try eq(rollback.count, 1)
+            try eq(s(dataOf(rollback[0])["op"]), "work_interrupt")
+            let asked = js(rollback[0]["message"]!)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work", "host.interrupt_rollback"]), true)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.work"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.interrupt_rollback"]), false)
+            try eq(itemRequestAvailable(messageJson: asked, features: ["host.delegated", "host.interrupt_rollback"]), false)
+            // The answers: the status of the item the request names.
+            let answers = a(items["answers"]).map(o).filter { features[s(asks($0)["op"])] != nil }
+            try eq(answers.count, 22)
+            try eq(answers.filter { $0["answers"] as! Bool }.count, 12)
+            for c in answers {
+                try eq(itemResultAnswers(requestJson: js(c["request"]!), resultJson: session(c["result"]!)), c["answers"] as! Bool, s(c["name"]))
+                if !(c["answers"] as! Bool) { continue }
+                guard case let .item(item) = try itemResultRead(messageJson: session(c["result"]!)).result else { throw Failure(description: "\(s(c["name"])): no item") }
+                let d = asks(c)
+                try eq(item.id, s(d["op"]) == "message_query" ? s(d["message_id"]) : s(d["task_id"]), s(c["name"]))
+            }
+            // A cancel names a task or a message; only a message's query
+            // brings a message's content.
+            let content = answers.filter { answered($0)["text"] != nil }
+            try eq(content.map { "\(s(asks($0)["op"])) \($0["answers"] as! Bool)" }, ["message_query true", "work_cancel false"])
+            try eq(answers.contains { ($0["answers"] as! Bool) && s(asks($0)["op"]) == "work_cancel" && s(answered($0)["kind"]) == "message" }, true)
+            // The typed sends: a connection that isn't attached refuses each
+            // (`request`); the bindings' Rust tests send them to a host.
+            let conn = try ClientConnection(hostId: "host-a", identity: ClientIdentity(kind: .native, deviceId: "dev-phone", keyId: "dev-phone/auth", grantJson: nil), needBefore: nil)
+            let task = s(dataOf(rollback[0])["task_id"])
+            let message = s(dataOf(four.first { s(dataOf($0)["op"]) == "message_query" }!)["message_id"])
+            let rollbackTask = s(o(dataOf(rollback[0])["rollback"])["task_id"])
+            try throwsCode("request") { _ = try conn.sendWorkCancel(itemId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkQuery(taskId: task, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendMessageQuery(messageId: message, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: nil, nowMs: 1000) }
+            try throwsCode("request") { _ = try conn.sendWorkInterrupt(taskId: task, rollbackTaskId: rollbackTask, nowMs: 1000) }
         }
 
         // Session descriptors (session-v1 §4) over
@@ -4822,7 +4923,7 @@ final class ConformanceTests: XCTestCase {
             // can't write are no scope at all.
             let scopes = o(cred["scopes"])
             let invalid = a(scopes["invalid"]).map(o)
-            try eq(invalid.count, 20)
+            try eq(invalid.count, 21)
             var typed = 0
             for c in invalid {
                 guard let kind = credScopeKind(s(c["scope"])) else { continue }
@@ -4830,7 +4931,7 @@ final class ConformanceTests: XCTestCase {
                 let scope = CredScope(kind: kind, id: c["id"] as? String)
                 try eq(try credRefusal { _ = try credScopeHmac(indexKey: credIndex, scope: scope) }.0, "malformed", js(c))
             }
-            try eq(typed, 18)
+            try eq(typed, 19)
             let order = a(scopes["order"]).map(o)
             try eq(order.count, 6)
             for c in order {
@@ -5567,6 +5668,274 @@ final class ConformanceTests: XCTestCase {
             }
         }
 
+        // The host lock statement over designs/protocol/fixtures/credentials/
+        // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the
+        // off switch"), against the credentials vectors' device list: the
+        // statement read strictly, a manager's HostLockRequest (the host's
+        // previous statement passed as a Station gave it, a CredSigned or
+        // nil; its counter, the confirmation the core says it asks and the
+        // purpose its signRequest() carries), the synchronous signer, and
+        // the three verifiers (a Station's, a custodian's, the host's own),
+        // every refusal by class and reason. CryptoKit's signatures are
+        // randomized, so they are checked to verify (the RFC 6979 ones are
+        // the vectors').
+        let hl = o(try decodeVectors(Data(contentsOf: credDir.appendingPathComponent("host-lock-v1.json"))))
+        let hlInputs = o(hl["inputs"])
+        func hlFrozen() throws -> MembershipLog {
+            let frozen = try credLog()
+            let n = o(credList["now"])
+            _ = try frozen.extend(entries: [js(credList["fork"]!)], now: HostClock(wallMs: u(n["wall_ms"]), monoMs: u(n["mono_ms"]), bootId: s(n["boot_id"])))
+            try eq(frozen.frozen() != nil, true, "the fork freezes the list")
+            return frozen
+        }
+        // A counter or a time: a decimal string.
+        func hlNumber(_ v: Any?) throws -> UInt64 {
+            guard let n = UInt64(s(v)) else { throw Failure(description: "not a u64: \(s(v))") }
+            return n
+        }
+        func hlFlag(_ v: Any?) -> Bool { (v as? Bool) == true }
+        func hlRefused(_ expect: [String: Any], _ what: String, _ f: () throws -> Void) throws {
+            let got = try credRefusal(f)
+            try eq(got.0, s(expect["class"]), what)
+            try eq(got.1, s(expect["reason"]), what)
+        }
+        check("host lock: statements read strictly, and refused by every function that takes one") {
+            let log = try credLog()
+            let statements = a(hl["statements"]).map(o)
+            try eq(statements.count, 10)
+            for c in statements {
+                let counter = try hlNumber(c["counter"])
+                let time = try hlNumber(c["time"])
+                let expect = HostLock(account: s(c["account"]), signer: s(c["signer"]), hostId: s(c["host_id"]), counter: counter,
+                    locked: hlFlag(c["locked"]), auto: hlFlag(c["auto"]), time: time)
+                try eq(try hostLockParse(statement: unhex(s(c["statement"]))), expect, s(c["name"]))
+            }
+            let refused = a(hl["parse_refused"]).map(o)
+            try eq(refused.count, 28)
+            for c in refused {
+                let statement = unhex(s(c["statement"]))
+                let name = s(c["name"])
+                try hlRefused(c, name) { _ = try hostLockParse(statement: statement) }
+                try hlRefused(c, name) { _ = try verifyHostLock(log: log, statement: statement, signature: Data(count: 64), heldCounter: 0) }
+                try hlRefused(c, name) {
+                    _ = try verifyHostLockForCustodian(log: log, statement: statement, signature: Data(count: 64), highestSeen: 0)
+                }
+                try hlRefused(c, name) {
+                    _ = try verifyHostLockForHost(log: log, statement: statement, signature: Data(count: 64), hostId: "dev-1", appliedCounter: 0)
+                }
+                let previous = CredSigned(statement: statement, signature: Data(count: 64))
+                try hlRefused(c, name) {
+                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, auto: true, time: 1, previous: previous,
+                        keyId: "mgr-1")
+                }
+            }
+        }
+        check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let requests = a(hl["requests"]).map(o)
+            try eq(requests.count, 89)
+            #if canImport(CryptoKit)
+            // The vectors' signers as the app's provider.
+            let managers = CryptoKitKeys()
+            for mem in a(hlInputs["signers"]).map(o) {
+                if s(mem["alg"]) == "p256" { try managers.addP256(s(mem["device_id"]), secret: unhex(s(mem["secret"]))) }
+                else { try managers.addEd25519(s(mem["device_id"]), seed: unhex(s(mem["secret"]))) }
+            }
+            #endif
+            var routine = 0
+            var fresh = 0
+            var refused = 0
+            // After a previous statement that can't be checked (its signer
+            // isn't a current manager): how many asked the fresh
+            // confirmation, how many none.
+            var unchecked = [0, 0]
+            for c in requests {
+                let name = s(c["name"])
+                let list = hlFlag(c["frozen"]) ? frozen : log
+                let signer = s(c["signer"])
+                let hostId = s(c["host_id"])
+                let locked = hlFlag(c["locked"])
+                let auto = hlFlag(c["auto"])
+                let time = try hlNumber(c["time"])
+                // The previous statement, passed through as a Station gave it.
+                let previous: CredSigned? = (c["previous"] as? [String: Any]).map { credSigned($0) }
+                func build() throws -> HostLockRequest {
+                    try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, auto: auto, time: time, previous: previous,
+                        keyId: signer)
+                }
+                let e = o(c["expect"])
+                if e["class"] != nil {
+                    try hlRefused(e, name) { _ = try build() }
+                    refused += 1
+                    continue
+                }
+                let request = try build()
+                // The confirmation, and the purpose the key is asked with.
+                let isFresh = s(e["confirmation"]) == "fresh"
+                let confirmation: CredConfirmation = isFresh ? .fresh : .routine
+                let purpose: SigningPurpose = isFresh ? .hostLock : .hostLockRoutine
+                try eq(request.confirmation(), confirmation, name)
+                if isFresh { fresh += 1 } else { routine += 1 }
+                let sr = request.signRequest()
+                try eq(sr.purpose, purpose, name)
+                try eq(sr.freshConfirmation, isFresh, name)
+                try eq(sr.keyId, signer, name)
+                try eq(sr.label, "atem-host-lock-v1")
+                try eq(sr.bodyJson, nil as String?, "no body")
+                try eq(hex(sr.input), s(e["statement"]), "the statement is the input")
+                // The statement: the counter set, the fields as asked.
+                try eq(hex(request.statementBytes()), s(e["statement"]), name)
+                let lock = request.statement()
+                let counter = try hlNumber(e["counter"])
+                try eq(lock, HostLock(account: s(hlInputs["account"]), signer: signer, hostId: hostId, counter: counter, locked: locked, auto: auto,
+                    time: time), name)
+                try eq(try hostLockParse(statement: request.statementBytes()), lock, name)
+                // The vectors' signature, which a Station takes.
+                let signature = unhex(s(e["signature"]))
+                try eq(hex(try request.finish(signature: signature)), s(e["signature"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: signature, heldCounter: lock.counter - 1), lock,
+                    name)
+                // A custodian that saw the previous statement takes it, and
+                // again once seen.
+                for seen in [lock.counter - 1, lock.counter] {
+                    try eq(try verifyHostLockForCustodian(log: list, statement: request.statementBytes(), signature: signature, highestSeen: seen),
+                        lock, name)
+                }
+                if let before = previous {
+                    let beforeCounter = try hostLockParse(statement: before.statement).counter
+                    try eq(lock.counter, beforeCounter + 1, name)
+                    // One a custodian can't check leaves only `locked` set
+                    // with `auto` clear routine.
+                    var cantBeChecked: String? = nil
+                    do {
+                        _ = try verifyHostLockForCustodian(log: list, statement: before.statement, signature: before.signature,
+                            highestSeen: beforeCounter)
+                    } catch let err as AtemError {
+                        guard case let .Credential(code, _) = err else { throw err }
+                        cantBeChecked = code
+                    }
+                    if let code = cantBeChecked {
+                        try eq(code, "signer_not_manager", name)
+                        try eq(!isFresh, locked && !auto, name)
+                        unchecked[isFresh ? 0 : 1] += 1
+                    }
+                } else {
+                    try eq(lock.counter, 1, name)
+                    try eq(isFresh, false, name)
+                }
+                #if canImport(CryptoKit)
+                // Signed at once: the provider is asked exactly that request.
+                let asked = managers.requests.count
+                let synced = try signHostLock(provider: managers, request: request)
+                try eq(managers.requests.count, asked + 1, name)
+                try eq(managers.requests[asked].purpose, purpose, name)
+                try eq(managers.requests[asked].freshConfirmation, isFresh, name)
+                try eq(hex(managers.requests[asked].input), s(e["statement"]), name)
+                try eq(try verifyHostLock(log: list, statement: request.statementBytes(), signature: synced, heldCounter: lock.counter - 1), lock,
+                    name)
+                #endif
+            }
+            try eq([routine, fresh, refused], [25, 23, 41])
+            try eq(unchecked, [14, 7])
+            // finish takes only the signer's signature over the held statement.
+            let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+                keyId: "mgr-1")
+            let short = try credRefusal { _ = try request.finish(signature: Data(count: 63)) }
+            try eq(short.0, "bad_signature")
+            try eq(short.1, "a signature is 64 bytes")
+            #if canImport(CryptoKit)
+            let other = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+                keyId: "mgr-old")
+            try eq(try credRefusal { _ = try signHostLock(provider: managers, request: other) }.0, "bad_signature")
+            #endif
+        }
+        check("host lock: a Station verifies, each refusal by its class and reason") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify"]).map(o)
+            try eq(cases.count, 40)
+            var accepted = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let held = try hlNumber(c["held_counter"])
+                func verify() throws -> HostLock {
+                    try verifyHostLock(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        heldCounter: held)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            try eq(accepted, 8)
+        }
+        check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_custodian"]).map(o)
+            try eq(cases.count, 42)
+            var accepted = 0
+            var again = 0
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let seen = try hlNumber(c["highest_seen"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForCustodian(log: hlFlag(c["frozen"]) ? frozen : log, statement: statement,
+                        signature: unhex(s(c["signature"])), highestSeen: seen)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    let lock = try verify()
+                    try eq(lock, try hostLockParse(statement: statement), name)
+                    try eq(lock.counter >= seen, true, name)
+                    if lock.counter == seen { again += 1 }
+                    accepted += 1
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                }
+            }
+            // Two of them the statement the custodian saw already, read again.
+            try eq([accepted, again], [11, 2])
+        }
+        check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
+            let log = try credLog()
+            let frozen = try hlFrozen()
+            let cases = a(hl["verify_for_host"]).map(o)
+            try eq(cases.count, 48)
+            var accepted = 0
+            // On a frozen list: accepted, and refused by another code than
+            // list_frozen.
+            var onFrozen = [0, 0]
+            for c in cases {
+                let name = s(c["name"])
+                let statement = unhex(s(c["statement"]))
+                let applied = try hlNumber(c["applied_counter"])
+                let isFrozen = hlFlag(c["frozen"])
+                func verify() throws -> HostLock {
+                    try verifyHostLockForHost(log: isFrozen ? frozen : log, statement: statement, signature: unhex(s(c["signature"])),
+                        hostId: s(c["host_id"]), appliedCounter: applied)
+                }
+                let e = o(c["expect"])
+                if hlFlag(e["accepted"]) {
+                    try eq(try verify(), try hostLockParse(statement: statement), name)
+                    accepted += 1
+                    if isFrozen { onFrozen[0] += 1 }
+                } else {
+                    try hlRefused(e, name) { _ = try verify() }
+                    try eq(s(e["class"]) != "list_frozen", true, name)
+                    if isFrozen { onFrozen[1] += 1 }
+                }
+            }
+            try eq(accepted, 13)
+            try eq(onFrozen, [3, 8])
+        }
+
         // Unlock custody (#234) over designs/protocol/fixtures/custody/
         // custody-v1.json, r9-vectors-push-hint's unlock part and
         // r9-vectors-station-calls' custody section: the custodians at every
@@ -5645,6 +6014,8 @@ final class ConformanceTests: XCTestCase {
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-desk"), .notP256)
             try eq(custodyStanding(log: custLogs[13]!, deviceId: "dev-newmac"), .custodian)
             try eq(custodyReadLabel(), "astation-custody-read-v1")
+            try eq(rowsRequestLabel(), "astation-rows-request-v1")
+            try eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
         }
         check("custody: every object reads with its derived values") {
             var read = 0
@@ -6364,7 +6735,7 @@ final class ConformanceTests: XCTestCase {
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 230)
+        XCTAssertEqual(passed, 237)
     }
 }
 

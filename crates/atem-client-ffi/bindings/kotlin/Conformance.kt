@@ -6,7 +6,8 @@
 // (fixtures/host-work/items-v1.json) and the session descriptor vectors
 // (fixtures/session/descriptors-v1.json), the identity vectors
 // (fixtures/session/identity-v1.json), the account Credentials vectors
-// (fixtures/credentials/credentials-v1.json), the unlock custody vectors
+// (fixtures/credentials/credentials-v1.json), the host lock vectors
+// (fixtures/credentials/host-lock-v1.json), the unlock custody vectors
 // (fixtures/custody/custody-v1.json), the K rotation v2 vectors
 // (fixtures/keys/keys-v1.json) and the project repos document vectors
 // (fixtures/projects/project-repos-v1.json) run through the Kotlin binding
@@ -2134,6 +2135,38 @@ fun main(args: Array<String>) {
         throwsCode("wrong_message") { relayDecodeToStation("{\"type\":\"relay\",\"op\":\"push_hint\",\"hints\":[]}") }
         throwsCode("not_strict") { relayDecodeToStation("{") }
     }
+    // designs/protocol/fixtures/r9-vectors-host-route.json's `removed`
+    // section (designs/projects.md §10): a route proof checked as a removed
+    // host's.
+    check("host route: a removed host's proof names its host, the trust generation of its key and the entry that removed it (projects.md §10)") {
+        val route = load("r9-vectors-host-route")
+        val own = route["entries"].arr().associate { it["label"].s() to Json.write(it["entry"]) }
+        fun logOf(chain: Any?) = MembershipLog.verify(account, genesis, l + chain.arr().map { own.getValue(it.s()) }, now)
+        val challenge = route["challenge"]
+        val nonce = unhex(challenge["nonce_hex"].s())
+        val room = challenge["room"].s()
+        val atemId = challenge["atem_id"].s()
+        fun run(c: Any?) = verifyRemovedHostRoute(logOf(c["chain"]), Json.write(c["message"]["proof"]), nonce, room, atemId)
+        val valid = route["removed"]["valid"].arr()
+        eq(valid.size, 4, "valid cases")
+        for (c in valid) {
+            val e = c["expect"]
+            eq(run(c), RemovedHostRoute(e["host_id"].s(), e["host_trust_gen"].l().toULong(), e["removed_at_seq"].l().toULong()), c["label"].s())
+        }
+        val invalid = route["removed"]["invalid"].arr()
+        eq(invalid.size, 16, "invalid cases")
+        for (c in invalid) {
+            try {
+                run(c)
+                throw AssertionError("${c["label"].s()}: nothing thrown")
+            } catch (e: AtemException.Invalid) {
+                eq(e.code, c["code"].s(), c["label"].s())
+            }
+        }
+        throwsCode("malformed") {
+            verifyRemovedHostRoute(logOf(valid[0]["chain"]), Json.write(valid[0]["message"]["proof"]), nonce.copyOf(31), room, atemId)
+        }
+    }
     check("Station calls: the three refusals exactly and read strictly; a stale-association ack refused without disclosure or ledger advance") {
         val refusals: List<Triple<(RelayRefusalCode) -> String, String, RelayToHost>> = listOf(
             Triple({ c -> relayControlSyncRefused(c) }, "control_sync_refused", RelayToHost.ControlSyncRefused(RelayRefusalCode.FORBIDDEN)),
@@ -3571,7 +3604,7 @@ fun main(args: Array<String>) {
     // take a credentials launch past the key proxy).
     check("host work: workspace results read as the core reads them (host.workspaces)") {
         for ((kind, name, count) in listOf(
-            Triple("workspaces", "workspace_list", 73),
+            Triple("workspaces", "workspace_list", 76),
             Triple("browse", "workspace_browse_subdirectory", 44),
             Triple("workspace_deleted", "workspace_delete", 6),
             Triple("launch", "recover_launch", 22),
@@ -3698,9 +3731,10 @@ fun main(args: Array<String>) {
     // designs/protocol/fixtures/host-work/items-v1.json: a message or a
     // task, its eight statuses and their reasons, an item's status and an
     // activity entry as an app reads them, addresses, a channel request's
-    // target, and the requests work_resume, work_done and activity_list with
-    // their results and activity_changed. No host serves them yet. A refused
-    // value is `malformed` with the core's reason (the vectors' `why`) as its
+    // target, and the seven requests (work_resume, work_done, work_cancel,
+    // work_query, message_query, work_interrupt and activity_list) with their
+    // results and activity_changed. No host serves them yet. A refused value
+    // is `malformed` with the core's reason (the vectors' `why`) as its
     // detail.
     val items = loadWork("items-v1")
     fun refusedFor(why: String, what: String, f: () -> Unit) {
@@ -3825,10 +3859,16 @@ fun main(args: Array<String>) {
     }
     check("items: items, entries and addresses read as the vectors say; targets are built (§3, §4, §12)") {
         val read = items["items"].arr()
-        eq(read.size, 19)
+        eq(read.size, 26)
         for (c in read) eq(itemObject(itemRead(Json.write(c["result"]["item"]))), c["result"]["item"], c["name"].s())
+        // A sending host's own status of an item it sent, before the
+        // target's first receipt: sent, relayed, or a cancelled it
+        // recorded, with n 0.
+        val own = read.map { itemRead(Json.write(it["result"]["item"])) }.filter { it.n == 0uL }
+        eq(own.size, 7)
+        eq(own.map { itemStatusInfo(it.status).name }.toSortedSet().toList(), listOf("cancelled", "relayed", "sent"))
         val refused = items["items_refused"].arr()
-        eq(refused.size, 40)
+        eq(refused.size, 47)
         for (c in refused) refusedFor(c["why"].s(), c["name"].s()) { itemRead(Json.write(c["result"]["item"])) }
         throwsCode("not_strict_json") { itemRead("{\"n\":1,\"n\":2}") }
         // Of two statuses of one item on one host, the higher counter is kept.
@@ -3876,34 +3916,40 @@ fun main(args: Array<String>) {
         }
         eq(built.size, 10, "the refused targets a builder is asked for: $built")
     }
-    check("items: work_resume, work_done and activity_list, their results and activity_changed (§9, §12)") {
+    // A `work_interrupt` that carries a `rollback`: it needs
+    // `host.interrupt_rollback` beside its feature, and a gate names it
+    // with `rollback: true`.
+    fun asksRollback(c: Any?) = c["message"]["data"].obj().containsKey("rollback")
+    check("items: the seven requests, their results and activity_changed (§4.2, §9, §12)") {
         fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
         val asked = items["requests"].arr()
-        eq(asked.size, 5)
+        eq(asked.size, 11)
         for (c in asked) {
             val message = Json.write(c["message"])
             itemRequestCheck(message)
-            eq(itemRequestAvailable(message, listOf(c["feature"].s())), true, "${c["name"]}: its feature")
+            eq(itemRequestAvailable(message, listOf(c["feature"].s())), !asksRollback(c), "${c["name"]}: its feature")
+            eq(itemRequestAvailable(message, listOf(c["feature"].s(), "host.interrupt_rollback")), true, "${c["name"]}: its feature and a rollback's")
             eq(itemRequestAvailable(message, listOf()), false, "${c["name"]}: no feature")
         }
         val askedRefused = items["requests_refused"].arr()
-        eq(askedRefused.size, 18)
+        eq(askedRefused.size, 34)
         for (c in askedRefused) {
             val message = Json.write(c["message"])
             refusedFor(c["why"].s(), c["name"].s()) { itemRequestCheck(message) }
             eq(itemRequestAvailable(message, listOf("host.work", "host.activity")), false, c["name"].s())
         }
         val gates = items["gates"].arr()
-        eq(gates.size, 7)
+        eq(gates.size, 18)
         for (g in gates) {
-            val request = asked.first { it["message"]["data"]["op"] == g["request"] }
+            val rollback = g.obj()["rollback"] == true
+            val request = asked.first { it["message"]["data"]["op"] == g["request"] && asksRollback(it) == rollback }
             eq(itemRequestAvailable(Json.write(request["message"]), g["features"].arr().map { it.s() }), g["available"] as Boolean, Json.write(g))
         }
         throwsCode("not_strict_json") { itemRequestCheck("not json") }
         refusedFor("not a session message", "a request's data alone") { itemRequestCheck(Json.write(asked[0]["message"]["data"])) }
         // A result as the Family event carries it: the whole session message.
         val results = items["results"].arr()
-        eq(results.size, 6)
+        eq(results.size, 18)
         for (c in results) {
             val data = c["result"]
             val read = itemResultRead(session(data))
@@ -3926,10 +3972,10 @@ fun main(args: Array<String>) {
             refusedFor("not a session message", c["name"].s()) { itemResultRead(Json.write(data)) }
         }
         val resultsRefused = items["results_refused"].arr()
-        eq(resultsRefused.size, 17)
+        eq(resultsRefused.size, 19)
         for (c in resultsRefused) refusedFor(c["why"].s(), c["name"].s()) { itemResultRead(session(c["result"])) }
         val answers = items["answers"].arr()
-        eq(answers.size, 21)
+        eq(answers.size, 44)
         for (c in answers) eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
         val changes = items["activity_changed"].arr()
         eq(changes.size, 3)
@@ -3949,6 +3995,51 @@ fun main(args: Array<String>) {
         throwsCode("request") { conn.sendWorkResume(task, decision, 1000uL) }
         throwsCode("request") { conn.sendWorkDone(task, decision, 1000uL) }
         throwsCode("request") { conn.sendActivityList(null, 0uL, 1000uL) }
+    }
+    check("items: work_cancel, work_query, message_query and work_interrupt, answered with the one status shape (§4.2, §10)") {
+        fun session(data: Any?) = Json.write(mapOf("type" to "session", "data" to data))
+        // Each of the four with the feature a host lists to serve it.
+        val features = mapOf("work_cancel" to "host.work", "work_query" to "host.work", "message_query" to "host.messages", "work_interrupt" to "host.work")
+        val four = items["requests"].arr().filter { it["message"]["data"]["op"].s() in features }
+        eq(four.size, 6)
+        for (c in four) eq(c["feature"], features[c["message"]["data"]["op"].s()], c["name"].s())
+        eq(four.count { it["message"]["data"]["op"] == "work_cancel" }, 2, "a cancel of a task, and one of a message")
+        // An interrupt's rollback goes only to a host listing
+        // host.interrupt_rollback too.
+        val rollback = four.filter { asksRollback(it) }
+        eq(rollback.size, 1)
+        eq(rollback[0]["message"]["data"]["op"], "work_interrupt")
+        val asked = Json.write(rollback[0]["message"])
+        eq(itemRequestAvailable(asked, listOf("host.work", "host.interrupt_rollback")), true)
+        eq(itemRequestAvailable(asked, listOf("host.work")), false)
+        eq(itemRequestAvailable(asked, listOf("host.interrupt_rollback")), false)
+        eq(itemRequestAvailable(asked, listOf("host.delegated", "host.interrupt_rollback")), false)
+        // The answers: the status of the item the request names.
+        val answers = items["answers"].arr().filter { it["request"]["data"]["op"].s() in features }
+        eq(answers.size, 22)
+        eq(answers.count { it["answers"] == true }, 12)
+        for (c in answers) {
+            eq(itemResultAnswers(Json.write(c["request"]), session(c["result"])), c["answers"] as Boolean, c["name"].s())
+            if (c["answers"] != true) continue
+            val result = itemResultRead(session(c["result"])).result as ItemResult.Item
+            val d = c["request"]["data"]
+            eq(result.item.id, if (d["op"] == "message_query") d["message_id"] else d["task_id"], c["name"].s())
+        }
+        // A cancel names a task or a message; only a message's query brings
+        // a message's content.
+        val content = answers.filter { (it["result"]["result"]["item"] as? Map<*, *>)?.containsKey("text") == true }
+        eq(content.map { listOf(it["request"]["data"]["op"], it["answers"]) }, listOf(listOf("message_query", true), listOf("work_cancel", false)))
+        eq(answers.any { it["answers"] == true && it["request"]["data"]["op"] == "work_cancel" && it["result"]["result"]["item"]["kind"] == "message" }, true)
+        // The typed sends: a connection that isn't attached refuses each
+        // (`request`); the bindings' Rust tests send them to a host.
+        val conn = ClientConnection("host-a", ClientIdentity(PrincipalKind.NATIVE, "dev-phone", "dev-phone/auth", null), null)
+        val task = rollback[0]["message"]["data"]["task_id"].s()
+        val message = four.first { it["message"]["data"]["op"] == "message_query" }["message"]["data"]["message_id"].s()
+        throwsCode("request") { conn.sendWorkCancel(task, 1000uL) }
+        throwsCode("request") { conn.sendWorkQuery(task, 1000uL) }
+        throwsCode("request") { conn.sendMessageQuery(message, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, null, 1000uL) }
+        throwsCode("request") { conn.sendWorkInterrupt(task, rollback[0]["message"]["data"]["rollback"]["task_id"].s(), 1000uL) }
     }
 
     // --------------------------------------------------- session descriptors
@@ -4123,14 +4214,14 @@ fun main(args: Array<String>) {
         // A scope takes its own id. The two kinds this typed binding can't
         // write are no scope at all.
         val invalid = cred["scopes"]["invalid"].arr()
-        eq(invalid.size, 20)
+        eq(invalid.size, 21)
         var typed = 0
         for (c in invalid) {
             val kind = credScopeKind(c["scope"].s()) ?: continue
             typed++
             eq(credCode { credScopeHmac(credIndex, CredScope(kind, c["id"] as String?)) }.first, "malformed", Json.write(c))
         }
-        eq(typed, 18)
+        eq(typed, 19)
         val order = cred["scopes"]["order"].arr()
         eq(order.size, 6)
         for (c in order) {
@@ -4678,6 +4769,208 @@ fun main(args: Array<String>) {
         }
     }
 
+    // The host lock statement over designs/protocol/fixtures/credentials/
+    // host-lock-v1.json (designs/credentials.md, "Lock by hand, and the off
+    // switch"), against the credentials vectors' device list: the statement
+    // read strictly, a manager's HostLockRequest (the host's previous
+    // statement passed as a Station gave it, a CredSigned or null; its
+    // counter, the confirmation the core says it asks and the purpose its
+    // signRequest() carries), the synchronous signer, and the three
+    // verifiers (a Station's, a custodian's, the host's own), every refusal
+    // by class and reason. JDK ECDSA is randomized, so its signatures verify
+    // (the RFC 6979 ones are the vectors' own).
+    val hl = Json.parse(File(File(dir, "credentials"), "host-lock-v1.json").readText())
+    fun hlFrozen() = credLog().also { frozen ->
+        val n = credList["now"]
+        frozen.extend(listOf(Json.write(credList["fork"])), HostClock(n["wall_ms"].l().toULong(), n["mono_ms"].l().toULong(), n["boot_id"].s()))
+        eq(frozen.frozen() != null, true, "the fork freezes the list")
+    }
+    // The vectors' signers as the app's provider.
+    fun hlManagers() = JdkKeys().also { keys ->
+        for (m in hl["inputs"]["signers"].arr()) {
+            if (m["alg"] == "p256") keys.addP256(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+            else keys.addEd25519(m["device_id"].s(), unhex(m["secret"].s()), unhex(m["pub"].s()))
+        }
+    }
+    fun hlRefusal(c: Any?) = Pair(c["class"].s(), c["reason"].s())
+    check("host lock: statements read strictly, and refused by every function that takes one") {
+        val log = credLog()
+        eq(hl["statements"].arr().size, 10)
+        for (c in hl["statements"].arr()) {
+            eq(hostLockParse(unhex(c["statement"].s())),
+                HostLock(c["account"].s(), c["signer"].s(), c["host_id"].s(), c["counter"].s().toULong(),
+                    c["locked"] as Boolean, c["auto"] as Boolean, c["time"].s().toULong()),
+                c["name"].s())
+        }
+        eq(hl["parse_refused"].arr().size, 28)
+        for (c in hl["parse_refused"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val expect = hlRefusal(c)
+            eq(credCode { hostLockParse(statement) }, expect, c["name"].s())
+            eq(credCode { verifyHostLock(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
+            eq(credCode { verifyHostLockForCustodian(log, statement, ByteArray(64), 0uL) }, expect, c["name"].s())
+            eq(credCode { verifyHostLockForHost(log, statement, ByteArray(64), "dev-1", 0uL) }, expect, c["name"].s())
+            val previous = CredSigned(statement, ByteArray(64))
+            eq(credCode { HostLockRequest(log, "mgr-1", "dev-1", true, true, 1uL, previous, "mgr-1") }, expect, c["name"].s())
+        }
+    }
+    check("host lock: a manager's request sets the counter and says its confirmation (routine, or fresh toward access)") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        val managers = hlManagers()
+        eq(hl["requests"].arr().size, 89)
+        var routine = 0
+        var fresh = 0
+        var refused = 0
+        // After a previous statement that can't be checked (its signer isn't
+        // a current manager): how many asked the fresh confirmation, how
+        // many none.
+        val unchecked = intArrayOf(0, 0)
+        for (c in hl["requests"].arr()) {
+            val name = c["name"].s()
+            val list = if (c["frozen"] == true) frozen else log
+            val signer = c["signer"].s()
+            val locked = c["locked"] as Boolean
+            val auto = c["auto"] as Boolean
+            val time = c["time"].s().toULong()
+            // The previous statement, passed through as a Station gave it.
+            val previous = c["previous"]?.let { credSigned(it) }
+            fun build() = HostLockRequest(list, signer, c["host_id"].s(), locked, auto, time, previous, signer)
+            val e = c["expect"]
+            if (e.obj().containsKey("class")) {
+                eq(credCode { build() }, hlRefusal(e), name)
+                refused++
+                continue
+            }
+            val request = build()
+            // The confirmation, and the purpose the key is asked with.
+            val isFresh = e["confirmation"].s() == "fresh"
+            eq(request.confirmation(), if (isFresh) CredConfirmation.FRESH else CredConfirmation.ROUTINE, name)
+            if (isFresh) fresh++ else routine++
+            val sr = request.signRequest()
+            eq(sr.purpose, if (isFresh) SigningPurpose.HOST_LOCK else SigningPurpose.HOST_LOCK_ROUTINE, name)
+            eq(sr.freshConfirmation, isFresh, name)
+            eq(sr.keyId, signer, name)
+            eq(sr.label, "atem-host-lock-v1")
+            eq(sr.bodyJson, null, "no body")
+            eq(hex(sr.input), e["statement"].s(), "the statement is the input")
+            // The statement: the counter set, the fields as asked.
+            eq(hex(request.statementBytes()), e["statement"].s(), name)
+            val lock = request.statement()
+            eq(lock, HostLock(hl["inputs"]["account"].s(), signer, c["host_id"].s(), e["counter"].s().toULong(), locked, auto, time), name)
+            eq(hostLockParse(request.statementBytes()), lock, name)
+            // The vectors' signature, which a Station takes; and signed at
+            // once, the provider asked exactly that request.
+            val signature = unhex(e["signature"].s())
+            eq(hex(request.finish(signature)), e["signature"].s(), name)
+            eq(verifyHostLock(list, request.statementBytes(), signature, lock.counter - 1uL), lock, name)
+            val asked = managers.requests.size
+            val synced = signHostLock(managers, request)
+            eq(managers.requests.size, asked + 1, name)
+            eq(managers.requests[asked].purpose, sr.purpose, name)
+            eq(managers.requests[asked].freshConfirmation, isFresh, name)
+            eq(hex(managers.requests[asked].input), e["statement"].s(), name)
+            eq(verifyHostLock(list, request.statementBytes(), synced, lock.counter - 1uL), lock, name)
+            // A custodian that saw the previous statement takes it, and
+            // again once seen.
+            for (seen in listOf(lock.counter - 1uL, lock.counter)) {
+                eq(verifyHostLockForCustodian(list, request.statementBytes(), signature, seen), lock, name)
+            }
+            if (previous == null) {
+                eq(Pair(lock.counter, isFresh), Pair(1uL, false), name)
+                continue
+            }
+            val beforeCounter = hostLockParse(previous.statement).counter
+            eq(lock.counter, beforeCounter + 1uL, name)
+            // One a custodian can't check leaves only `locked` set with
+            // `auto` clear routine.
+            val cantBeChecked = try {
+                verifyHostLockForCustodian(list, previous.statement, previous.signature, beforeCounter)
+                null
+            } catch (e: AtemException.Credential) {
+                e.code
+            }
+            if (cantBeChecked != null) {
+                eq(cantBeChecked, "signer_not_manager", name)
+                eq(!isFresh, locked && !auto, name)
+                unchecked[if (isFresh) 0 else 1]++
+            }
+        }
+        eq(listOf(routine, fresh, refused), listOf(25, 23, 41))
+        eq(unchecked.toList(), listOf(14, 7))
+        // finish takes only the signer's signature over the held statement.
+        val request = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-1")
+        eq(credCode { request.finish(ByteArray(63)) }, Pair("bad_signature", "a signature is 64 bytes"))
+        val other = HostLockRequest(log, "mgr-1", "dev-1", false, true, 7uL, null, "mgr-old")
+        eq(credCode { signHostLock(managers, other) }.first, "bad_signature")
+    }
+    check("host lock: a Station verifies, each refusal by its class and reason") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify"].arr().size, 40)
+        var accepted = 0
+        for (c in hl["verify"].arr()) {
+            val statement = unhex(c["statement"].s())
+            fun verify() = verifyHostLock(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()), c["held_counter"].s().toULong())
+            if (c["expect"]["accepted"] == true) {
+                eq(verify(), hostLockParse(statement), c["name"].s())
+                accepted++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+            }
+        }
+        eq(accepted, 8)
+    }
+    check("host lock: a custodian verifies the statement it read, its counter not below the highest it has seen") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify_for_custodian"].arr().size, 42)
+        var accepted = 0
+        var again = 0
+        for (c in hl["verify_for_custodian"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val seen = c["highest_seen"].s().toULong()
+            fun verify() = verifyHostLockForCustodian(if (c["frozen"] == true) frozen else log, statement, unhex(c["signature"].s()), seen)
+            if (c["expect"]["accepted"] == true) {
+                val lock = verify()
+                eq(lock, hostLockParse(statement), c["name"].s())
+                eq(lock.counter >= seen, true, c["name"].s())
+                if (lock.counter == seen) again++
+                accepted++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+            }
+        }
+        // Two of them the statement the custodian saw already, read again.
+        eq(listOf(accepted, again), listOf(11, 2))
+    }
+    check("host lock: the host verifies its own, a past manager's only when it takes access away, on a frozen list too") {
+        val log = credLog()
+        val frozen = hlFrozen()
+        eq(hl["verify_for_host"].arr().size, 48)
+        var accepted = 0
+        // On a frozen list: accepted, and refused by another code than
+        // list_frozen.
+        val onFrozen = intArrayOf(0, 0)
+        for (c in hl["verify_for_host"].arr()) {
+            val statement = unhex(c["statement"].s())
+            val isFrozen = c["frozen"] == true
+            fun verify() = verifyHostLockForHost(if (isFrozen) frozen else log, statement, unhex(c["signature"].s()),
+                c["host_id"].s(), c["applied_counter"].s().toULong())
+            if (c["expect"]["accepted"] == true) {
+                eq(verify(), hostLockParse(statement), c["name"].s())
+                accepted++
+                if (isFrozen) onFrozen[0]++
+            } else {
+                eq(credCode { verify() }, hlRefusal(c["expect"]), c["name"].s())
+                eq(c["expect"]["class"].s() != "list_frozen", true, c["name"].s())
+                if (isFrozen) onFrozen[1]++
+            }
+        }
+        eq(accepted, 13)
+        eq(onFrozen.toList(), listOf(3, 8))
+    }
+
     // Unlock custody (#234) over designs/protocol/fixtures/custody/
     // custody-v1.json, r9-vectors-push-hint's unlock part and
     // r9-vectors-station-calls' custody section: the custodians at every
@@ -4730,6 +5023,8 @@ fun main(args: Array<String>) {
         eq(custodyStanding(custLogs.getValue(13), "dev-desk"), CustodyStanding.NOT_P256)
         eq(custodyStanding(custLogs.getValue(13), "dev-newmac"), CustodyStanding.CUSTODIAN)
         eq(custodyReadLabel(), "astation-custody-read-v1")
+        eq(rowsRequestLabel(), "astation-rows-request-v1")
+        eq(hostUnlockedLabel(), "astation-host-unlocked-v1")
     }
     check("custody: every object reads with its derived values") {
         var read = 0

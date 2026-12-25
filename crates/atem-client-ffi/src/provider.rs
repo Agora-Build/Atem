@@ -169,6 +169,7 @@ impl From<SignLabelKind> for SignLabel {
             SignLabelKind::CredManifest => SignLabel::CredManifest,
             SignLabelKind::ScopeDirectory => SignLabel::ScopeDirectory,
             SignLabelKind::CredGrant => SignLabel::CredGrant,
+            SignLabelKind::HostLock => SignLabel::HostLock,
             SignLabelKind::Custody => SignLabel::Custody,
             SignLabelKind::UnlockGrantV2 => SignLabel::UnlockGrantV2,
             SignLabelKind::AccountStateV2 => SignLabel::AccountStateV2,
@@ -219,6 +220,12 @@ pub fn describe(input: &SigningInput) -> (SigningPurpose, Option<String>) {
         | SignLabel::CredManifest
         | SignLabel::ScopeDirectory
         | SignLabel::CredGrant => (SigningPurpose::Credentials, None),
+        // A manager's host lock statement (designs/credentials.md "Lock by
+        // hand, and the off switch"): the statement alone doesn't say what
+        // it replaces, so the input asks a fresh confirmation. Only
+        // `HostLockRequest`, which holds the previous statement, asks the
+        // routine purpose. Over fields, so no body.
+        SignLabel::HostLock => (SigningPurpose::HostLock, None),
         // A custodian's unlock grant (e2e-encryption.md "Unlock custody
         // (#234)"): a fresh confirmation every time, over fields. The
         // statement alone doesn't say which confirmations the owner gives
@@ -812,6 +819,27 @@ mod tests {
             assert_eq!(request.body_json, None);
         }
         assert!(SigningPurpose::Credentials.needs_fresh_confirmation());
+    }
+
+    /// A manager's host lock statement (designs/credentials.md "Lock by
+    /// hand, and the off switch"): from its input alone, a fresh
+    /// confirmation and no body; the routine purpose is only the
+    /// request's, which knows the previous statement.
+    #[test]
+    fn a_host_lock_statement_asks_a_fresh_confirmation_by_itself() {
+        assert_eq!(
+            SignLabel::from(SignLabelKind::HostLock),
+            SignLabel::HostLock
+        );
+        let input = SigningInput::fields(SignLabel::HostLock, &[b"acct-1", b"mgr-1"]);
+        let request = sign_request(&KeyId::new("k"), &input);
+        assert_eq!(request.purpose, SigningPurpose::HostLock);
+        assert!(request.fresh_confirmation);
+        assert_eq!(request.label, "atem-host-lock-v1");
+        assert_eq!(request.input, input.as_bytes());
+        assert_eq!(request.body_json, None);
+        assert!(SigningPurpose::HostLock.needs_fresh_confirmation());
+        assert!(!SigningPurpose::HostLockRoutine.needs_fresh_confirmation());
     }
 
     /// Unlock custody's statements (e2e-encryption.md "Unlock custody

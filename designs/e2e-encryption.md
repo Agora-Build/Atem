@@ -6272,7 +6272,8 @@ for Astation's confirmation, #236):
   `name_ct_hash`; the generator's read model checks the value's only. No
   vector separates them.
 - A repo key that isn't one `is_repo_key` takes (a label, a remote as
-  typed, an empty one, a `local:` one) gets no `scope_hmac` (`malformed`):
+  typed, an empty one, a `local:` one, one holding `@`, `:`, `?` or `#`)
+  gets no `scope_hmac` (`malformed`):
   a manager can't make one and a reader computes none. The same holds for
   a host id outside the id rule and a project id that isn't a lowercase
   UUID v4.

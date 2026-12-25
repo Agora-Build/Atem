@@ -3500,6 +3500,74 @@ fn host_route() {
         assert_eq!(refusal.code(), s(case, "code"), "{label}");
         run.pass(format!("{label}: refused {}", s(case, "code")));
     }
+    // A removed host's proof (designs/projects.md §10): the same proof
+    // through `verify_removed_host_route`, which names the host, the trust
+    // generation of the key that signed and the entry that removed it, and
+    // gives no route.
+    let removed = run.get("removed");
+    for case in removed["valid"].as_array().unwrap() {
+        use atem_client::host_route::{RemovedHostRoute, verify_removed_host_route};
+        let label = s(case, "label");
+        let log = chain(&case["chain"]);
+        let proof = case["message"]["proof"].to_string();
+        let route = verify_removed_host_route(&log, proof.as_bytes(), &nonce, &room, &atem_id)
+            .unwrap_or_else(|e| panic!("removed {label}: {e}"));
+        assert_eq!(
+            route,
+            RemovedHostRoute {
+                host_id: s(&case["expect"], "host_id").to_owned(),
+                host_trust_gen: case["expect"]["host_trust_gen"].as_u64().unwrap(),
+                removed_at_seq: case["expect"]["removed_at_seq"].as_u64().unwrap(),
+            },
+            "removed {label}"
+        );
+        // The entry it names is the `remove_host` of that host, and the
+        // relay's verifier gives the same proof no route.
+        let entry = log.entry(route.removed_at_seq).unwrap();
+        assert_eq!(
+            entry.action,
+            Action::RemoveHost {
+                host_id: route.host_id.clone()
+            },
+            "removed {label}"
+        );
+        assert_eq!(
+            verify_host_route(&log, proof.as_bytes(), &nonce, &room, &atem_id)
+                .map_err(|e| e.code()),
+            Err("unknown_host"),
+            "removed {label}"
+        );
+        run.pass(format!(
+            "removed {label}: its host, trust generation and removing entry; no route"
+        ));
+    }
+    for case in removed["invalid"].as_array().unwrap() {
+        use atem_client::host_route::verify_removed_host_route;
+        let label = s(case, "label");
+        let log = chain(&case["chain"]);
+        let proof = case["message"]["proof"].to_string();
+        let refusal = verify_removed_host_route(&log, proof.as_bytes(), &nonce, &room, &atem_id)
+            .expect_err(label);
+        assert_eq!(
+            refusal.code(),
+            s(case, "code"),
+            "removed {label}: {refusal}"
+        );
+        run.pass(format!("removed {label}: refused {}", s(case, "code")));
+    }
+    // The section, and the entries it adds, are what the builder makes.
+    let (made_entries, made_section) = removed_host_route_vectors(&book, &run.file);
+    assert_eq!(removed, made_section, "the removed section");
+    for made in &made_entries {
+        let held = run.file["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["label"] == made["label"]);
+        assert_eq!(held, Some(made), "{}", made["label"]);
+    }
+    run.pass("removed: the section and its entries as the builder makes them");
+
     let replies = run.get("relay_replies");
     for case in replies["valid"].as_array().unwrap() {
         use atem_client::host_route::RelayReply;
@@ -3640,6 +3708,269 @@ fn host_route_file_is_its_own_form() {
     let text = std::fs::read_to_string(fixtures_dir().join("r9-vectors-host-route.json")).unwrap();
     let file: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(host_route_form(&file), text);
+}
+
+/// The entries `r9-vectors-host-route`'s removed-host cases add to the
+/// file's own: host-a removed after its rekey, and host-a added again
+/// after its removal.
+const REMOVED_ROUTE_ENTRIES: [&str; 2] = ["H8_remove_rekeyed_host_a", "H8_readd_host_a"];
+
+/// `r9-vectors-host-route`'s removed-host part (`designs/projects.md` §10;
+/// `verify_removed_host_route`): the two entries it adds (dev-mac's, on the
+/// file's `H7_*` entries) and its `removed` section, made from the file's
+/// own cases (their messages verbatim) and two proofs host-a signs here.
+/// `write_removed_host_route_vectors` writes them; `host_route` checks the
+/// file holds exactly these.
+fn removed_host_route_vectors(book: &Book, file: &Value) -> (Vec<Value>, Value) {
+    use atem_client::host_route::{
+        HostChallenge, HostRouteBody, host_route_message, sign_host_route,
+    };
+    use serde_json::json;
+    let mlog = load("r9-vectors-membership-log");
+    let own: Vec<Value> = file["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| !REMOVED_ROUTE_ENTRIES.contains(&s(e, "label")))
+        .cloned()
+        .collect();
+    let ctx = Context::new(&mlog["log"], &mlog["others"], genesis_hash())
+        .with_entries(&Value::Array(own));
+    let entry_vector = |label: &str, note: &str, on: &str, action: Action| -> (Value, Entry) {
+        let body = ctx
+            .chain(&[on])
+            .draft("dev-mac", 1_792_400_008_000, &action);
+        let entry = sign_entry(&book.provider, &book.signer("dev-mac"), body).unwrap();
+        let vector = json!({
+            "label": label,
+            "note": note,
+            "entry": entry.object().to_json(),
+            "entry_hash": entry.hash().to_hex(),
+        });
+        (vector, entry)
+    };
+    let (remove_rekeyed, remove_rekeyed_entry) = entry_vector(
+        REMOVED_ROUTE_ENTRIES[0],
+        "remove_host host-a on H7_rekey_host_a, by dev-mac: host-a removed at its host_trust_gen 2",
+        "H7_rekey_host_a",
+        Action::RemoveHost {
+            host_id: "host-a".into(),
+        },
+    );
+    let (readd, _) = entry_vector(
+        REMOVED_ROUTE_ENTRIES[1],
+        "add_host host-a again (host-evil's key), host_trust_gen 2, on H7_remove_host, by dev-mac: a current host again",
+        "H7_remove_host",
+        Action::AddHost {
+            host: HostRecord {
+                host_id: "host-a".into(),
+                host_trust_gen: 2,
+                host_key: book.signer_public("host-evil"),
+                machine: None,
+            },
+        },
+    );
+
+    let message = |section: &str, label: &str| -> Value {
+        file[section]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| s(c, "label") == label)
+            .unwrap_or_else(|| panic!("{section} {label}"))["message"]
+            .clone()
+    };
+    // host-a's own proofs on L + H7_remove_host, at a head it names.
+    let challenge = HostChallenge::parse(file["challenge"]["message"].to_string().as_bytes())
+        .expect("the file's challenge");
+    let removed = ctx.chain(&["H7_remove_host"]);
+    let signed_at = |head: Head| -> Value {
+        let body = HostRouteBody {
+            head,
+            ..HostRouteBody::at(
+                &removed,
+                "host-a",
+                s(&file["challenge"], "atem_id"),
+                &challenge,
+            )
+        };
+        let proof = sign_host_route(&book.provider, &book.signer("host-a"), &body).unwrap();
+        host_route_message(&proof)
+    };
+    let expect = |host_trust_gen: u64, removed_at_seq: u64| json!({"host_id": "host-a", "host_trust_gen": host_trust_gen, "removed_at_seq": removed_at_seq});
+    let rekeyed_removed = json!(["H7_rekey_host_a", REMOVED_ROUTE_ENTRIES[0]]);
+    let valid = json!([
+        {
+            "label": "at_head_before_the_removal",
+            "note": "the at_head proof (head E6) on L + H7_remove_host: host-a, removed at seq 7, signed with the key of its add_host (host_trust_gen 1)",
+            "chain": ["H7_remove_host"],
+            "message": message("valid", "at_head"),
+            "expect": expect(1, 7),
+        },
+        {
+            "label": "at_ancestor",
+            "note": "the at_ancestor proof (head E2) on L + H7_remove_host",
+            "chain": ["H7_remove_host"],
+            "message": message("valid", "at_ancestor"),
+            "expect": expect(1, 7),
+        },
+        {
+            "label": "at_the_removal",
+            "note": "host-a's proof at head H7_remove_host itself: the head rule is verify_host_route's (the verifier's head or an ancestor), whatever the host's standing at it",
+            "chain": ["H7_remove_host"],
+            "message": signed_at(removed.head()),
+            "expect": expect(1, 7),
+        },
+        {
+            "label": "rekeyed_then_removed",
+            "note": "the after_rekey proof (new key, head H7_rekey_host_a) on L + H7_rekey_host_a + H8_remove_rekeyed_host_a: removed at seq 8, at the host_trust_gen of its newest add_host",
+            "chain": rekeyed_removed,
+            "message": message("valid", "after_rekey"),
+            "expect": expect(2, 8),
+        },
+    ]);
+    let refused = |label: &str, reason: &str, chain: Value, message: Value, code: &str| json!({"label": label, "reason": reason, "chain": chain, "message": message, "code": code});
+    let on_removed = || json!(["H7_remove_host"]);
+    let invalid = Value::Array(vec![
+        refused(
+            "extra_body_field",
+            "a body field beyond the body's (signed), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "extra_body_field"),
+            "malformed",
+        ),
+        refused(
+            "short_nonce",
+            "nonce of 31 bytes (signed), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "short_nonce"),
+            "malformed",
+        ),
+        refused(
+            "wrong_account",
+            "account_id not the log's (signed by host-a), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "wrong_account"),
+            "wrong_account",
+        ),
+        refused(
+            "wrong_genesis",
+            "genesis_hash of the substitute chain SUB1 (signed by host-a), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "wrong_genesis"),
+            "wrong_account",
+        ),
+        refused(
+            "current_host",
+            "the at_head proof on L: host-a is a current host, no removed one",
+            json!([]),
+            message("valid", "at_head"),
+            "unknown_host",
+        ),
+        refused(
+            "current_host_after_rekey",
+            "the after_rekey proof on L + H7_rekey_host_a: host-a is current at host_trust_gen 2",
+            json!(["H7_rekey_host_a"]),
+            message("valid", "after_rekey"),
+            "unknown_host",
+        ),
+        refused(
+            "readded_host",
+            "the at_head proof (the key of the removed generation) on L + H7_remove_host + H8_readd_host_a: host-a is a current host again",
+            json!(["H7_remove_host", REMOVED_ROUTE_ENTRIES[1]]),
+            message("valid", "at_head"),
+            "unknown_host",
+        ),
+        refused(
+            "never_a_host",
+            "host-evil was never a host (signed by its own key), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "unknown_host"),
+            "unknown_host",
+        ),
+        refused(
+            "another_hosts_key",
+            "host-a's body signed by host-evil's key, on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "another_hosts_key"),
+            "bad_signature",
+        ),
+        refused(
+            "tampered",
+            "atem_id changed after signing, on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "tampered"),
+            "bad_signature",
+        ),
+        refused(
+            "old_key_of_a_rekeyed_host",
+            "the at_head proof (host_trust_gen 1's key) on L + H7_rekey_host_a + H8_remove_rekeyed_host_a: only the key of the newest add_host before the removal counts",
+            rekeyed_removed.clone(),
+            message("valid", "at_head"),
+            "bad_signature",
+        ),
+        refused(
+            "stale_log",
+            "host-a's proof at head H8_remove_rekeyed_host_a (seq 8), beyond the verifier's head (7)",
+            on_removed(),
+            signed_at(Head {
+                seq: 8,
+                hash: remove_rekeyed_entry.hash(),
+            }),
+            "stale_log",
+        ),
+        refused(
+            "fork",
+            "head C6_mac: seq 6 but not E6, on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "fork"),
+            "fork",
+        ),
+        refused(
+            "nonce_mismatch",
+            "another nonce than the challenge's (an old one), on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "nonce_mismatch"),
+            "nonce_mismatch",
+        ),
+        refused(
+            "room_mismatch",
+            "another room than the challenge's, on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "room_mismatch"),
+            "room_mismatch",
+        ),
+        refused(
+            "atem_id_mismatch",
+            "another atem_id than the relay's, on L + H7_remove_host",
+            on_removed(),
+            message("invalid", "atem_id_mismatch"),
+            "atem_id_mismatch",
+        ),
+    ]);
+    let section = json!({
+        "note": "A removed host's proof (designs/projects.md section 10; verify_removed_host_route): the same proof, challenge and atem_id, verified against log L followed by `chain`. Every check of the route proof in its order with its codes, except the host: host_id must be a host the list removed and hasn't added again (unknown_host for a current host and for one never added), and the signature must be by the key of its newest add_host before the removal (bad_signature). `expect`: the host, that add_host's host_trust_gen and the seq of the remove_host that removed it. It gives no route: the relay's verifier refuses every valid case unknown_host.",
+        "valid": valid,
+        "invalid": invalid,
+    });
+    (vec![remove_rekeyed, readd], section)
+}
+
+/// Writes the removed-host part into `r9-vectors-host-route` (run after a
+/// change to it): the two entries after the file's own, replacing earlier
+/// copies, and the `removed` section; everything else as it is, in the
+/// file's own form.
+#[test]
+#[ignore = "writes the removed-host route vectors"]
+fn write_removed_host_route_vectors() {
+    let path = fixtures_dir().join("r9-vectors-host-route.json");
+    let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let (made, section) = removed_host_route_vectors(&Book::load(), &file);
+    let entries = file["entries"].as_array_mut().unwrap();
+    entries.retain(|e| !REMOVED_ROUTE_ENTRIES.contains(&s(e, "label")));
+    entries.extend(made);
+    file["removed"] = section;
+    std::fs::write(path, host_route_form(&file)).unwrap();
 }
 
 // ------------------------------------- the device list of v0.20.0: chained vectors

@@ -145,6 +145,9 @@ by a `host_work_result` or an error (host-work-v1 §1, §7).
   an envelope's `project_id` and `target` are).
 - **Status** is one shape for both kinds, the fields of a receipt (section
   7): `{"kind":"item","item":{"id","kind","status","reason"?,"n","at"}}`.
+  A sending host that answers for an item it sent, before the target's
+  first receipt, answers the status it has (`sent`, `relayed`, or a
+  `cancelled` it recorded itself) with `n` 0.
 - The op, scope and order of checks are unchanged (host-work-v1 §2, §4
   "Enqueue", §5 "Publish"), less every route check. An accepted request
   answers Delivered with `n` 1; a refused one an error, and no item is made.

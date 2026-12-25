@@ -396,7 +396,7 @@ fn scopes_and_references() {
     // A scope takes its own id (the two kinds no binding can write are the
     // core's own vectors).
     let invalid = v["scopes"]["invalid"].as_array().unwrap();
-    assert_eq!(invalid.len(), 20);
+    assert_eq!(invalid.len(), 21);
     let mut typed = 0;
     for c in invalid {
         if scope_kind(c["scope"].as_str().unwrap()).is_none() {
@@ -406,7 +406,7 @@ fn scopes_and_references() {
         let e = cred_scope_hmac(index_key.clone(), scope_from(c)).unwrap_err();
         assert_eq!(cred_code(&e).0, "malformed", "{c}");
     }
-    assert_eq!(typed, 18);
+    assert_eq!(typed, 19);
     let orders = v["scopes"]["order"].as_array().unwrap();
     assert_eq!(orders.len(), 6);
     for c in orders {
