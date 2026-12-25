@@ -42,7 +42,8 @@
 //!   refuses forever); at most [`MAX_RELAY_OUT_BYTES`] waiting for the
 //!   link (the rest go at the next resend).
 //!
-//! **The episodes** (`unlock_requested`, `key_needed`): [`episodes`].
+//! **The episodes** (`unlock_requested`, `key_needed`, `cred_requested`):
+//! [`episodes`].
 //!
 //! **`task_status` hints** (§R9.9's fourth kind; designs/offline-tasks.md
 //! §4.4, feature `host.task_hints`, listed wherever `host.delegated` is): for
@@ -89,6 +90,7 @@
 //! task's next hint is then signed afresh).
 use super::HostKey;
 use atem_client::PublicKey;
+use atem_client::credentials::CredRequest;
 use atem_client::membership::Membership;
 use atem_client::push::{
     self, ApprovalKey, EndReason as _, Episode, EpisodeKey, GUARD_MARGIN_MS, Hint, HintPlain,
@@ -216,6 +218,7 @@ pub struct HostPush {
     unhinted: u64,
     unlocks: Episodes<UnlockPlain>,
     key_needs: Episodes<KeyPlain>,
+    cred_requests: Episodes<CredRequest>,
     /// The tasks' `task_status` hints, by `hint_id`.
     tasks: BTreeMap<String, TrackedTask>,
     task_order: VecDeque<String>,

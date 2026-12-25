@@ -1004,12 +1004,12 @@ impl HostBridge {
         // The lock state: the same agent, and the Station's newest lock
         // statement (neither in unit tests unless one gives its own).
         #[cfg(not(test))]
-        let lock_source = Arc::new(host_work_bridge::StationLock);
+        let cred_reads = Arc::new(host_work_bridge::StationReads);
         #[cfg(test)]
-        let lock_source = Arc::new(host_work_bridge::NoLock);
+        let cred_reads = Arc::new(host_work_bridge::NoReads);
         let locks = host_work_bridge::Locks::new(
             custody_agent.clone(),
-            lock_source,
+            cred_reads,
             profile.map(|p| p.paths.cred.clone()),
         );
         // The projects' repos documents: the Station's, opened by the same

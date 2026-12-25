@@ -45,6 +45,8 @@
 //! [`R9Host::deliver`] and [`R9Host::deliver_family`] (the runtime passes
 //! it) and the session host's own `session_changed` decisions.
 #[cfg(test)]
+mod cred_request_tests;
+#[cfg(test)]
 mod creds_tests;
 #[cfg(test)]
 mod deny_text_tests;
@@ -92,6 +94,7 @@ use atem_client::canonical::StrictValue;
 use atem_client::channel::responder::{AwaitFinish, HostContext, InitLimiter, Responder};
 use atem_client::channel::wire::{self as chwire, Frame};
 use atem_client::channel::{Channel, ChannelError, ClearCode, Principal};
+use atem_client::credentials::CredRequest;
 use atem_client::membership::{Admission, HostNow, MemberStatus};
 use atem_client::principal::{
     Authority, BrowserGrant, ClientKind, Denied, GRANT_ISSUED_AHEAD_MS, GRANT_MAX_LIFETIME_MS,
@@ -3445,17 +3448,19 @@ impl R9Host {
         );
     }
 
-    /// An episode `id` opened at `created_at` (§R9.9's `unlock_requested` and
-    /// `key_needed`): its open hints, one per custodian at the committed head,
-    /// `plain` sealed to each. `created_at` is on the host clock; the runtime
-    /// hands an episode over only while the link can carry its hints, within
-    /// 120 s of it. Gives the custodians hinted, or why no hint goes
-    /// (suppressed, no list, ...).
+    /// An episode `id` opened at `created_at` (§R9.9's `unlock_requested`,
+    /// `key_needed` and `cred_requested`): its open hints, one per custodian
+    /// at the committed head but those in `had`, who had theirs, `plain`
+    /// sealed to each. `created_at` is on the host clock; the runtime hands an
+    /// episode over only while the link can carry its hints
+    /// ([`HostPush::episode_opened`]). Gives the custodians hinted, or why no
+    /// hint goes (suppressed, no list, ...).
     pub fn episode_opened<P: push::HostKind, J: Journal>(
         &mut self,
         id: &str,
         created_at: u64,
         plain: P,
+        had: &[String],
         parts: &mut Parts<'_, J>,
     ) -> Result<Vec<String>, String> {
         self.push.suppress(push_suppressed(parts));
@@ -3464,7 +3469,7 @@ impl R9Host {
             return Err(push::NO_LIST.to_string());
         };
         self.push
-            .episode_opened(key, created_at, plain, signer_of(&parts.list), wall)
+            .episode_opened(key, created_at, plain, had, signer_of(&parts.list), wall)
     }
 
     /// These episodes ended (`reason`): each one's resolved hint, once.
@@ -3480,15 +3485,17 @@ impl R9Host {
             .episodes_closed::<P>(ids, reason, signer_of(&parts.list), wall);
     }
 
-    /// The episodes one of whose open hints the relay acknowledged.
-    pub fn episodes_delivered<P: push::HostKind>(&mut self) -> Vec<String> {
+    /// The episodes tracked, each with the custodians whose open hint the
+    /// relay acknowledged.
+    pub fn episodes_delivered<P: push::HostKind>(&mut self) -> Vec<(String, Vec<String>)> {
         self.push.episodes_delivered::<P>()
     }
 
-    /// Why no `key_needed` hint may be signed now (push's own reasons: a
-    /// halted journal, a frozen, faulted or held list, the recovery wait),
-    /// so the runtime opens no episode meanwhile (review 2 of PR B, M2).
-    pub fn key_hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
+    /// Why no hint may be signed now (push's own reasons: a halted journal, a
+    /// frozen, faulted or held list, the recovery wait), so the runtime opens
+    /// no episode of a key need or an access request meanwhile (review 2 of
+    /// PR B, M2).
+    pub fn hints_suppressed<J: Journal>(&self, parts: &Parts<'_, J>) -> Option<&'static str> {
         push_suppressed(parts)
     }
 
@@ -3903,6 +3910,9 @@ impl R9Host {
             .push
             .episode_custodians::<KeyPlain>(signer_of(&parts.list), wall);
         self.key_hinted.extend(hinted);
+        // And one promoted while an access request is open.
+        self.push
+            .episode_custodians::<CredRequest>(signer_of(&parts.list), wall);
         effects
     }
 

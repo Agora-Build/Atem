@@ -143,7 +143,7 @@ impl HostBridge {
         };
         // Push's own suppression (a halted journal, the recovery wait)
         // opens no episode either (review 2 of PR B, M2).
-        let suppressed = self.r9_call(|r9, parts| r9.key_hints_suppressed(parts));
+        let suppressed = self.r9_call(|r9, parts| r9.hints_suppressed(parts));
         let facts = NeedFacts {
             status,
             link_up: self.r9_link.is_some() && self.r9.relay_up(),
@@ -156,8 +156,9 @@ impl HostBridge {
                     plain,
                     created_at,
                 } => {
-                    let opened = self
-                        .r9_call(|r9, parts| r9.episode_opened(&need_id, created_at, plain, parts));
+                    let opened = self.r9_call(|r9, parts| {
+                        r9.episode_opened(&need_id, created_at, plain, &[], parts)
+                    });
                     match opened {
                         Ok(custodians) => self.keys.asked = custodians,
                         Err(why) => {

@@ -4,9 +4,10 @@
 //! [`Holder`] or to the runtime's unlock; the Station's newest lock
 //! statement asked for when Atem's link to it came up, and again until it
 //! answered (after the pause of the other reads there); the projects the
-//! host left; the holder's turn; and what that changed: the unlocks that
-//! end, the key proxies that drop what they hold, the state the r9 host
-//! gives its native members.
+//! host left and the sessions that ended; the holder's turn; and what that
+//! changed: the unlocks that end, the key proxies that drop what they hold,
+//! the state the r9 host gives its native members. The access requests'
+//! pass goes with it (`cred_requests.rs`).
 use super::*;
 use crate::runtime::cred_launch;
 use crate::runtime::custody::carrier::pending_bytes;
@@ -15,49 +16,60 @@ use crate::runtime::delegated::fetch::REFUSAL_BACKOFF_MS;
 use crate::runtime::lock_state::{Answer, Caller, Facts, Holder};
 use crate::runtime::protocol::LockedStatus;
 use atem_client::account_key::SignedStatement;
+use atem_client::credentials::CredRequest;
 use atem_client::membership::{Head, Membership};
 use atem_client::session::agent_options::Refusal;
-use atem_client::session::creds::{
-    CredAnswerOutcome, CredAnswerResult, CredRequestsResult, CredsError, CredsRequest,
-    HostLockResult, LockState,
-};
+use atem_client::session::creds::{CredsError, CredsRequest, HostLockResult, LockState};
 use std::sync::mpsc;
 
 /// Why an unlock ended without a grant, as its command says it.
 const HOST_LOCKED: &str = "this host was locked";
 const SESSION_ENDED: &str = "the session it was for ended";
 
-/// Where the Station's newest lock statement for this host is read.
+/// What the bridge reads of this host's credentials at the Station.
 /// Blocking.
-pub trait LockSource: Send + Sync {
-    fn newest(&self) -> Result<Option<SignedStatement>, String>;
+pub trait CredReads: Send + Sync {
+    /// The newest lock statement for this host.
+    fn newest_lock(&self) -> Result<Option<SignedStatement>, String>;
+
+    /// The list of names and the credential of `request`, approved just now,
+    /// read again; a failure's code.
+    fn read_again(&self, request: &CredRequest) -> Result<(), String>;
 }
 
-/// The host's Station: `GET device`'s `lock`.
+/// The host's Station.
 #[cfg_attr(test, allow(dead_code))]
-pub struct StationLock;
+pub struct StationReads;
 
-impl LockSource for StationLock {
-    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+impl CredReads for StationReads {
+    fn newest_lock(&self) -> Result<Option<SignedStatement>, String> {
         crate::creds::cmd::newest_lock().map_err(|failure| crate::creds::cmd::message(&failure))
+    }
+
+    fn read_again(&self, request: &CredRequest) -> Result<(), String> {
+        crate::creds::cmd::read_again(request).map_err(|failure| failure.code)
     }
 }
 
 /// No Station (unit tests that give none).
 #[cfg(test)]
-pub struct NoLock;
+pub struct NoReads;
 
 #[cfg(test)]
-impl LockSource for NoLock {
-    fn newest(&self) -> Result<Option<SignedStatement>, String> {
+impl CredReads for NoReads {
+    fn newest_lock(&self) -> Result<Option<SignedStatement>, String> {
         Ok(None)
+    }
+
+    fn read_again(&self, _: &CredRequest) -> Result<(), String> {
+        Ok(())
     }
 }
 
 /// What the bridge keeps for the lock state (see the module docs).
 pub struct Locks {
     pub(super) holder: Holder,
-    pub(super) station: Arc<dyn LockSource>,
+    pub(super) station: Arc<dyn CredReads>,
     /// The Station link the statement was last asked on.
     link: Option<(u64, u64)>,
     /// When it is to be asked: at once, or again after it failed.
@@ -70,6 +82,8 @@ pub struct Locks {
     /// This host's projects at the head they were last read at; none since
     /// the runtime started.
     projects: Option<(Head, BTreeSet<String>)>,
+    /// The sessions that ran at the last pass.
+    ran: BTreeSet<SessionId>,
     /// `unlock_begin`s waiting for the unlock's request: the attachment and
     /// the `id` of each.
     begins: Vec<(String, String)>,
@@ -82,7 +96,7 @@ pub struct Locks {
 impl Locks {
     pub fn new(
         agent: Arc<dyn AgentSource>,
-        station: Arc<dyn LockSource>,
+        station: Arc<dyn CredReads>,
         paths: Option<crate::paths::CredPaths>,
     ) -> Locks {
         Locks {
@@ -94,6 +108,7 @@ impl Locks {
             asking: None,
             refused: false,
             projects: None,
+            ran: BTreeSet::new(),
             begins: Vec::new(),
             wanted: false,
             heeded: Vec::new(),
@@ -148,7 +163,7 @@ impl Locks {
             let station = self.station.clone();
             self.asking = Some(rx);
             std::thread::spawn(move || {
-                let _ = tx.send(station.newest());
+                let _ = tx.send(station.newest_lock());
             });
         }
         None
@@ -177,8 +192,17 @@ impl HostBridge {
         self.locks.refused = refused;
 
         let left = self.locks.left_project(list, &host_id);
-        if left != Some(false) {
-            self.locks.holder.left_project();
+        let running: BTreeSet<SessionId> = cx
+            .sessions
+            .iter()
+            .filter(|(_, session)| session.is_live())
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        // What a session opened, a row kept to it among that, goes with it.
+        let ended = !self.locks.ran.is_subset(&running);
+        self.locks.ran = running;
+        if left != Some(false) || ended {
+            self.locks.holder.forget();
         }
 
         let link = self.station.as_ref().and_then(|station| {
@@ -199,15 +223,11 @@ impl HostBridge {
         }
 
         let mut replies = Vec::new();
+        let mut of_requests = Vec::new();
         for call in self.r9.take_creds_calls() {
-            let answer = match call.request {
-                // No request is kept yet: `atem cred request` makes them.
-                CredsRequest::Requests { id } => {
-                    CredRequestsResult::new(&id, Vec::new()).map(|r| r.to_json())
-                }
-                CredsRequest::Answer { id, request_id, .. } => {
-                    CredAnswerResult::new(&id, &request_id, CredAnswerOutcome::Ended)
-                        .map(|r| r.to_json())
+            match call.request {
+                CredsRequest::Requests { .. } | CredsRequest::Answer { .. } => {
+                    of_requests.push((call.attachment, call.request));
                 }
                 CredsRequest::HostLock { id, lock } => {
                     let from = Caller::Channel {
@@ -215,22 +235,15 @@ impl HostBridge {
                         re: id,
                     };
                     self.locks.holder.statement(lock, Some(from));
-                    continue;
                 }
                 CredsRequest::UnlockBegin { id } if self.locks.holder.unlocked() => {
                     let refused = CredsError::StaleTarget("this host is unlocked");
                     replies.push((call.attachment, refused.to_error(Some(&id)).to_bytes()));
-                    continue;
                 }
                 CredsRequest::UnlockBegin { id } => {
                     self.locks.begins.push((call.attachment, id));
                     self.locks.wanted = true;
-                    continue;
                 }
-            };
-            // Their ids were read as UUIDs, which the builders ask for.
-            if let Ok(answer) = answer {
-                replies.push((call.attachment, answer.to_string().into_bytes()));
             }
         }
 
@@ -276,6 +289,7 @@ impl HostBridge {
         // The state before the answers: who locked the host reads that it is
         // locked no later than that the statement was applied.
         self.give_cred(cx);
+        replies.extend(self.cred_requests_pass(of_requests, cx));
         for (attachment, bytes) in replies {
             self.r9.creds_reply(&attachment, &bytes, host.mono_ms);
         }
@@ -354,7 +368,7 @@ impl HostBridge {
 }
 
 /// Whether session `sid` runs.
-fn runs(sessions: &BTreeMap<SessionId, BrokerSession>, sid: &str) -> bool {
+pub(super) fn runs(sessions: &BTreeMap<SessionId, BrokerSession>, sid: &str) -> bool {
     SessionId::parse(sid)
         .and_then(|id| sessions.get(&id))
         .is_some_and(BrokerSession::is_live)

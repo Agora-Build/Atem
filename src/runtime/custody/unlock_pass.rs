@@ -38,7 +38,7 @@ impl HostBridge {
                 } => {
                     let plain = UnlockPlain { request_hash };
                     let opened = self.r9_call(|r9, parts| {
-                        r9.episode_opened(&unlock_id, created_at, plain, parts)
+                        r9.episode_opened(&unlock_id, created_at, plain, &[], parts)
                     });
                     self.unlock.opened(&unlock_id, opened);
                 }
@@ -52,7 +52,9 @@ impl HostBridge {
         for (unlock_id, custodians) in self.r9.take_unlock_hinted() {
             self.unlock.unlocks.hinted_for(&unlock_id, custodians);
         }
-        let delivered = self.r9.episodes_delivered::<UnlockPlain>();
+        let mut delivered = self.r9.episodes_delivered::<UnlockPlain>();
+        delivered.retain(|(_, custodians)| !custodians.is_empty());
+        let delivered: Vec<String> = delivered.into_iter().map(|(id, _)| id).collect();
         if !delivered.is_empty() {
             self.unlock.unlocks.delivered_for(&delivered);
         }

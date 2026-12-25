@@ -1,5 +1,6 @@
-//! `atem cred get`, `atem cred list` and `atem cred default`
-//! (designs/credentials.md "Lookup", "What an agent may do"), the reads of
+//! `atem cred get`, `atem cred list`, `atem cred default` and `atem cred
+//! request` (designs/credentials.md "Lookup", "What an agent may do",
+//! "Requests"), the reads of
 //! `atem token` and `atem serv` ([`Lookups`]), and the `credentials` launch
 //! mode's entry ([`refresh_key_at`], for a launch and its session's
 //! refreshes: Claude Code's Anthropic credential or Codex's OpenAI key).
@@ -17,8 +18,8 @@
 //! a terminal outside any (stdin and stdout terminals) for the whole host
 //! (the runtime tells which, by the caller's process ancestry); anywhere
 //! else it exits 4 at once, asking nothing. The tokens' reads ask from a
-//! terminal only; `list`, `default` and the launch mode never: the first two
-//! show the list of names as this host last read it.
+//! terminal only; `list`, `default`, `request` and the launch mode never: the
+//! first three use the list of names as this host last read it.
 //!
 //! The value goes to stdout only (a newline after it only when stdout is a
 //! terminal); every message to stderr. Nothing here logs a value or keeps
@@ -31,18 +32,21 @@ use std::sync::Arc;
 
 use atem_client::account_key::SignedStatement;
 use atem_client::credentials::list::Entry;
+use atem_client::credentials::request::why_ok;
 use atem_client::credentials::verify::Device;
-use atem_client::credentials::{NamesList, Reference, Scope};
+use atem_client::credentials::{CredRequest, NamesList, Reference, Scope};
 use atem_client::membership::Membership;
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Lookup, Told, UNTOLD, Words};
-use super::read::{Failure, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Take};
+use super::read::{
+    DENIED, Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Take, Usable,
+};
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
-use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
+use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent, is_agora};
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
 use crate::runtime::client::{Look, RuntimeClient};
@@ -72,6 +76,7 @@ impl Local {
             station,
             agent,
             place,
+            denied: &[],
         }
     }
 
@@ -258,6 +263,51 @@ pub fn newest_lock() -> Result<Option<SignedStatement>, Failure> {
         .transpose()
 }
 
+/// The list of names, which this host keeps, and the credential of
+/// `request`, which was just approved, read again: what the runtime does then.
+/// Nothing comes of the value. Blocking.
+#[cfg_attr(test, allow(dead_code))]
+pub fn read_again(request: &CredRequest) -> Result<(), Failure> {
+    let src = crate::profile::Sources::current()
+        .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
+    let local = local(&src)?;
+    let place = Place {
+        session: request.session_id.clone(),
+        repo: request.repo.clone(),
+        project: request.project_id.clone(),
+    };
+    let lookup = Lookup::from(place, &local)?;
+    let agent = ready(running_agent(), lookup.place.session.as_deref())?;
+    let station = station(&src, &local)?;
+    let reader = local.reader(station.as_ref(), agent.as_ref(), &lookup.place);
+    asked_for(
+        &reader,
+        &lookup.order,
+        &request.reference,
+        &held_defaults(&local)?,
+    )
+    .map(drop)
+}
+
+/// The credential a request names by `word`: a reference, a service or an App
+/// ID.
+pub fn asked_for(
+    reader: &Reader<'_>,
+    order: &[Scope],
+    word: &str,
+    defaults: &[HostDefault],
+) -> Result<Found, Failure> {
+    match reader.find(order, word, defaults, &Take::Content) {
+        Err(failure) if failure.exit == 2 && is_app_id(word) => reader.of_app_id(order, word),
+        found => found,
+    }
+}
+
+/// An App ID's form.
+fn is_app_id(word: &str) -> bool {
+    word.len() == 32 && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// The selected Station's origin and the pairing's session.
 fn http_target(
     src: &crate::profile::Sources,
@@ -368,6 +418,7 @@ pub fn message(failure: &Failure) -> String {
     let detail = &failure.detail;
     match failure.exit {
         2 => format!("No such credential: {detail}"),
+        3 if failure.code == DENIED => format!("Denied: {detail}"),
         3 => format!("No access here: {detail}"),
         4 => format!("Locked: {detail}"),
         5 => format!("Not paired: {detail}"),
@@ -513,7 +564,10 @@ impl Lookups {
         };
         off_runtime(move || {
             let defaults = held_defaults(&local)?;
-            let reader = local.reader(&station, agent.as_ref(), &lookup.place);
+            let reader = Reader {
+                denied: &caller.denied,
+                ..local.reader(&station, agent.as_ref(), &lookup.place)
+            };
             step(&reader, &lookup.order, &defaults)
         })
         .await
@@ -590,15 +644,15 @@ fn held_defaults(local: &Local) -> Result<Vec<HostDefault>, Failure> {
         .map_err(|e| Failure::unavailable(format!("this host's defaults: {e:#}")))
 }
 
-/// The list of names for a lookup in `order`, and the scopes of it a lookup
-/// can use: read fresh, or the copy this host last read, with a line on
-/// stderr, when the keys are locked or the Station can't be reached (which
-/// scopes are granted isn't known then).
+/// The list of names for `lookup`, and what of it that lookup can use: read
+/// fresh, or the copy this host last read, with a line on stderr, when the
+/// keys are locked or the Station can't be reached (which scopes are granted,
+/// and what is kept to a session, isn't known then).
 fn names_from(
     src: &crate::profile::Sources,
     local: &Local,
     lookup: &Lookup,
-) -> Result<(NamesList, Option<Vec<Scope>>), Failure> {
+) -> Result<(NamesList, Option<Usable>), Failure> {
     let fresh = ready(running_agent(), lookup.place.session.as_deref()).and_then(|agent| {
         let station = station(src, local)?;
         local
@@ -631,7 +685,7 @@ pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
                 "atem cred: {}; only this host's and every host's credentials are shown as usable",
                 message(&untold)
             );
-            Lookup::from(caller.place.unwrap_or_default(), &local)
+            Lookup::from(caller.place.clone().unwrap_or_default(), &local)
         }
         lookup => lookup,
     }
@@ -646,7 +700,8 @@ pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
             &Here {
                 words: local.words(&lookup.place),
                 order: &lookup.order,
-                usable: usable.as_deref(),
+                usable: usable.as_ref(),
+                denied: &caller.denied,
             },
         )
     })
@@ -666,9 +721,14 @@ pub async fn usable_here() -> Result<Vec<Entry>, Failure> {
     let lookup = looked(&local, &caller, &Told::default()).await?;
     off_runtime(move || {
         let (list, usable) = names_from(&src, &local, &lookup)?;
-        let here = usable.unwrap_or(lookup.order);
-        let among = |entry: &&Entry| entry.scopes().iter().any(|s| here.contains(s));
-        Ok(list.entries().iter().filter(among).cloned().collect())
+        let here = Here {
+            words: local.words(&lookup.place),
+            order: &lookup.order,
+            usable: usable.as_ref(),
+            denied: &caller.denied,
+        };
+        let entries = list.entries().iter();
+        Ok(entries.filter(|e| here.has(e)).cloned().collect())
     })
     .await
 }
@@ -731,18 +791,35 @@ pub struct Here<'a> {
     pub words: Words<'a>,
     /// The caller's scopes.
     pub order: &'a [Scope],
-    /// Those a lookup can use, when that is known (`Listing::usable`).
-    pub usable: Option<&'a [Scope]>,
+    /// What a lookup finds, when that is known (`Listing::usable`).
+    pub usable: Option<&'a Usable>,
+    /// What the owner denied the caller's session.
+    pub denied: &'a [String],
 }
 
 impl Here<'_> {
-    /// Whether the credential of `entry` can be used from here.
+    /// Whether one of the caller's scopes has `entry`.
+    fn named(&self, entry: &Entry) -> bool {
+        entry.scopes().iter().any(|s| self.order.contains(s))
+    }
+
+    /// Whether the credential of `entry` can be used from here, as far as
+    /// that is known.
+    fn has(&self, entry: &Entry) -> bool {
+        let reference = entry.reference().as_str();
+        let denied = |d: &String| d.eq_ignore_ascii_case(reference);
+        !self.denied.iter().any(denied)
+            && match self.usable {
+                Some(usable) => usable.has(entry),
+                None => self.named(entry),
+            }
+    }
+
     fn use_of(&self, entry: &Entry) -> &'static str {
-        let among = |scopes: &[Scope]| entry.scopes().iter().any(|s| scopes.contains(s));
-        match (among(self.order), self.usable) {
-            (false, _) => "no",
-            (true, Some(usable)) if !among(usable) => "no key yet",
-            (true, _) => "yes",
+        match self.usable {
+            _ if self.has(entry) => "yes",
+            Some(usable) if self.named(entry) && !usable.has(entry) => "no key yet",
+            _ => "no",
         }
     }
 }
@@ -842,7 +919,7 @@ fn table(entries: &[&Entry], here: &Here<'_>) -> String {
 pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
     let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
     let lookup = looked(&local, &caller, &Told::default()).await;
-    let at = match caller.place {
+    let at = match caller.place.clone() {
         Some(session) => Lookup::from(session, &local),
         None => lookup.clone(),
     }
@@ -859,7 +936,8 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
         let here = Here {
             words: local.words(&lookup.place),
             order: &lookup.order,
-            usable: usable.as_deref(),
+            usable: usable.as_ref(),
+            denied: &caller.denied,
         };
         choices(&list, &held_defaults(&local)?, &word, &here)
     })
@@ -867,6 +945,55 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
     .map_err(exit)?;
     print!("{out}");
     Ok(())
+}
+
+/// `atem cred request NAME --why "…"`: asks the managers for access to what
+/// `word` names, and prints the id of the open request. In a session the
+/// answer comes as a line of Atem's into it.
+pub async fn request(word: String, why: String) -> anyhow::Result<()> {
+    if !why_ok(&why) {
+        return Err(Exit {
+            code: 1,
+            message:
+                "atem cred: --why is 1 to 256 bytes, not blank, with no control or format character"
+                    .into(),
+        }
+        .into());
+    }
+    let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
+    let reference = off_runtime(move || {
+        let lookup = Lookup::from(caller.place.unwrap_or_default(), &local)?;
+        let (list, _) = names_from(&src, &local, &lookup)?;
+        named_by(&list, &word)
+    })
+    .await
+    .map_err(exit)?;
+    let asked = async {
+        let mut runtime = RuntimeClient::reconnect().await?;
+        crate::runtime::commands::cred_request(&mut runtime, reference.clone(), why).await
+    };
+    let asked = asked.await.map_err(|e| {
+        exit(Failure::unavailable(format!(
+            "the request wasn't made: {e:#}"
+        )))
+    })?;
+    let request_id = asked.ok_or_else(|| exit(Failure::denied(&reference)))?;
+    println!("{request_id}");
+    Ok(())
+}
+
+/// What a request for `word` names, as `list` has it: a reference, a service,
+/// or an App ID, which a connection to Agora has and no list says.
+pub fn named_by(list: &NamesList, word: &str) -> Result<String, Failure> {
+    let is = |name: &&str| name.eq_ignore_ascii_case(word);
+    let references = || list.entries().iter().map(|e| e.reference());
+    let services = || list.entries().iter().filter_map(Entry::service);
+    let named = references().map(Reference::as_str).find(is);
+    named
+        .or_else(|| services().find(is))
+        .or_else(|| (is_app_id(word) && references().any(is_agora)).then_some(word))
+        .map(str::to_owned)
+        .ok_or_else(|| Failure::not_listed(word))
 }
 
 /// Sets the default of the service of `word`, an entry of `list`, at

@@ -1128,6 +1128,11 @@ pub struct WorkRecord {
     /// is as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_of: Option<RollbackOf>,
+    /// Its prompt is one line of Atem's own, the owner's answer to its
+    /// session's access request (designs/credentials.md "Requests"): the
+    /// agent reads it as Atem's line, and it takes no reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub atem_line: bool,
 }
 
 /// The session `target` names directly; none of an address.
@@ -1205,6 +1210,7 @@ impl WorkRecord {
             cancel_id: None,
             list_stop: None,
             rollback_of: None,
+            atem_line: false,
         }
     }
 
@@ -1657,6 +1663,7 @@ fn make_tables(db: &Connection) -> Result<()> {
         d::results_back::TABLES,
         d::host_senders::TABLES,
         d::retired_dones::TABLES,
+        super::cred_requests::TABLES,
     ] {
         tx.execute_batch(tables)?;
     }

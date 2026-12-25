@@ -51,7 +51,7 @@ fn plain(need: KeyNeed) -> KeyPlain {
 fn open(rig: &mut Rig, need_id: &str, need: KeyNeed) -> Result<Vec<String>, String> {
     let created_at = rig.now.host.wall_ms;
     let need_id = need_id.to_owned();
-    rig.with_parts(|e, p| e.episode_opened(&need_id, created_at, plain(need), p))
+    rig.with_parts(|e, p| e.episode_opened(&need_id, created_at, plain(need), &[], p))
 }
 
 fn close(rig: &mut Rig, need_ids: &[&str], reason: KeyReason) {

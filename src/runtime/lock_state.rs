@@ -141,7 +141,7 @@ impl Standing {
 struct Wants {
     /// Station refused this host.
     refused: bool,
-    /// This host left a project: the credential keys it opened go.
+    /// The credential keys opened here go.
     forget: bool,
 }
 
@@ -205,8 +205,9 @@ impl Holder {
         self.look_now();
     }
 
-    /// This host left a project.
-    pub fn left_project(&mut self) {
+    /// The credential keys opened here go: this host left a project, or a
+    /// session ended.
+    pub fn forget(&mut self) {
         self.wants.forget = true;
         self.look_now();
     }

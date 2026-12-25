@@ -7,12 +7,12 @@
 //! manager), the cred agent the real one in process.
 use std::path::Path;
 
-use atem_client::credentials::{Change, Scope};
+use atem_client::credentials::{Change, NamesList, Scope};
 
 use super::cmd::{self, Here, Local};
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Told};
-use super::read::{Failure, Found, KeyFamily, Listing, Take};
+use super::read::{Failure, Found, KeyFamily, Listing, Reader, Take};
 use super::scenario::{
     self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
 };
@@ -66,6 +66,8 @@ struct Rig {
     host: Host,
     local: Local,
     books: Books,
+    /// What the owner denied the session that looks.
+    denied: Vec<String>,
 }
 
 impl Rig {
@@ -75,11 +77,19 @@ impl Rig {
             local: host.local(),
             host,
             books: Books::new(Account::new()),
+            denied: Vec::new(),
         }
     }
 
     fn station(&self) -> FileStation {
         FileStation::new(self.books.doc())
+    }
+
+    fn reader<'a>(&'a self, station: &'a FileStation, place: &'a Place) -> Reader<'a> {
+        Reader {
+            denied: &self.denied,
+            ..self.local.reader(station, &self.host.agent, place)
+        }
     }
 
     fn find(&self, place: &Place, word: &str) -> Result<Found, Failure> {
@@ -92,7 +102,7 @@ impl Rig {
         place: &Place,
         word: &str,
     ) -> Result<Found, Failure> {
-        self.local.reader(station, &self.host.agent, place).find(
+        self.reader(station, place).find(
             &place.order(HOST).unwrap(),
             word,
             &self.defaults(),
@@ -103,16 +113,14 @@ impl Rig {
     /// What `take` gives of the credential `word` at `place`, or the exit
     /// and the message.
     fn take(&self, place: &Place, word: &str, take: &Take) -> Result<Found, (u8, String)> {
-        self.local
-            .reader(&self.station(), &self.host.agent, place)
+        self.reader(&self.station(), place)
             .find(&place.order(HOST).unwrap(), word, &self.defaults(), take)
             .map_err(|failure| (failure.exit, cmd::message(&failure)))
     }
 
     /// The Agora connection with the App ID `app_id` at `place`.
     fn of_app_id(&self, place: &Place, app_id: &str) -> Result<String, (u8, String)> {
-        self.local
-            .reader(&self.station(), &self.host.agent, place)
+        self.reader(&self.station(), place)
             .of_app_id(&place.order(HOST).unwrap(), app_id)
             .map(|found| found.reference.as_str().to_string())
             .map_err(|failure| (failure.exit, cmd::message(&failure)))
@@ -127,17 +135,13 @@ impl Rig {
 
     fn names(&self, place: &Place) -> Listing {
         let order = place.order(HOST).unwrap();
-        self.local
-            .reader(&self.station(), &self.host.agent, place)
-            .names(&order)
-            .unwrap()
+        self.reader(&self.station(), place).names(&order).unwrap()
     }
 
     /// The upstream key of a launch from `place`.
     fn launch(&self, place: &Place) -> Result<String, (&'static str, Option<&'static str>)> {
         let order = place.order(HOST).unwrap();
-        self.local
-            .reader(&self.station(), &self.host.agent, place)
+        self.reader(&self.station(), place)
             .resolve_key(KeyFamily::Anthropic, &order)
             .map(|resolved| resolved.credential.to_string())
             .map_err(|refused| (refused.code, refused.detail))
@@ -154,6 +158,7 @@ impl Rig {
             words: self.local.words(place),
             order: &order,
             usable: Some(&listing.usable),
+            denied: &self.denied,
         };
         cmd::listed(&listing.list, &self.defaults(), word, &here)
     }
@@ -168,6 +173,7 @@ impl Rig {
             words: self.local.words(place),
             order: &order,
             usable: Some(&listing.usable),
+            denied: &self.denied,
         };
         cmd::choices(&listing.list, &self.defaults(), word, &here)
     }
@@ -281,7 +287,7 @@ fn a_scope_without_its_key_ends_the_lookup() {
     assert_eq!(rig.get(&Place::default(), "LATER").unwrap(), "sk-later");
     // `list` says so too: only the repo's is usable here.
     let listing = rig.names(&in_repo());
-    assert_eq!(listing.usable, [repo()]);
+    assert_eq!(listing.usable.scopes, [repo()]);
     let out = rig.listed(&in_repo(), None).unwrap();
     let there = format!("project {PROJECT}");
     assert_eq!(
@@ -321,6 +327,138 @@ fn a_row_kept_to_a_session_is_there_for_it_only() {
         );
         assert_eq!(rig.launch(place).unwrap(), "sk-ant-global");
     }
+}
+
+/// `atem cred list` shows a credential kept to the session it runs in as
+/// usable, though the list names it for another host only; to any other it
+/// isn't, and from outside a session no such row is looked at.
+#[test]
+fn a_row_kept_to_a_session_is_listed_as_usable_in_it() {
+    let mut rig = Rig::new();
+    let there = Scope::host("dev-2").unwrap();
+    rig.books.commit(vec![
+        put_value(&there, "ONCE", "sk-elsewhere"),
+        for_sessions(put_value(&host(), "ONCE", "sk-once"), &[SESSION]),
+        put_names(vec![entry("ONCE", None, "", &[&there])], &[]),
+    ]);
+    for (place, usable) in [
+        (in_session(SESSION), "yes"),
+        (in_session(OTHER_SESSION), "no"),
+        (in_repo(), "no"),
+    ] {
+        let out = rig.listed(&place, None).unwrap();
+        assert_eq!(cells(&out)[1..], [["ONCE", "-", "host dev-2", usable]]);
+    }
+    let rows = |place: &Place| {
+        let station = rig.station();
+        let order = place.order(HOST).unwrap();
+        rig.reader(&station, place).names(&order).unwrap();
+        let fetches = station.fetches();
+        fetches.iter().filter(|f| f.starts_with("row ")).count()
+    };
+    assert_eq!((rows(&in_session(SESSION)), rows(&in_repo())), (2, 1));
+}
+
+/// What the owner denied the session isn't given in it, whatever the scopes
+/// hold: neither the word that was asked for (nothing is read then) nor the
+/// credential another word means. `atem cred list` says so too.
+#[test]
+fn what_was_denied_isnt_given() {
+    let mut rig = Rig::new();
+    rig.books.commit(vec![
+        put_value(&Scope::Global, "KEY", "sk-key"),
+        put_value(&Scope::Global, "OPENAI_API_KEY", "sk-openai"),
+        put_connection(&project(), "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_names(
+            vec![
+                entry("KEY", None, "", &[&Scope::Global]),
+                entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&Scope::Global]),
+                entry("Agora:prod", None, "", &[&project()]),
+            ],
+            &[],
+        ),
+    ]);
+    let at = in_session(SESSION);
+    let denied = |word: &str| {
+        let detail = format!("Denied: the owner denied this session's request for {word}");
+        (3, detail)
+    };
+    let usable = |rig: &Rig| -> Vec<String> {
+        let out = rig.listed(&at, None).unwrap();
+        let rows = cells(&out);
+        rows[1..].iter().map(|row| row[3].to_string()).collect()
+    };
+    assert_eq!(rig.get(&at, "KEY").unwrap(), "sk-key");
+    assert_eq!(usable(&rig), ["yes", "yes", "yes"]);
+
+    rig.denied = vec!["key".into()];
+    assert_eq!(rig.get(&at, "KEY"), Err(denied("KEY")));
+    assert_eq!(usable(&rig), ["no", "yes", "yes"]);
+    let station = rig.station();
+    rig.find_from(&station, &at, "KEY").unwrap_err();
+    assert!(station.fetches().is_empty(), "nothing was read");
+    assert_eq!(rig.get(&at, "OpenAI").unwrap(), "sk-openai");
+
+    rig.denied = vec!["OPENAI_API_KEY".into(), "Agora:prod".into()];
+    assert_eq!(rig.get(&at, "openai"), Err(denied("OPENAI_API_KEY")));
+    assert_eq!(rig.get(&at, "Agora"), Err(denied("Agora:prod")));
+    assert_eq!(rig.of_app_id(&at, APP_ID), Err(denied("Agora:prod")));
+    assert_eq!(usable(&rig), ["yes", "no", "no"]);
+    rig.denied = vec![APP_ID.into()];
+    assert_eq!(rig.of_app_id(&at, APP_ID), Err(denied(APP_ID)));
+    assert_eq!(rig.of_app_id(&at, OTHER_APP_ID).unwrap_err().0, 3);
+}
+
+/// A request names a reference, a service or an App ID, as the list has it;
+/// anything else is exit 2. Once approved, the same word is what is read.
+#[test]
+fn what_a_request_can_name() {
+    let mut rig = Rig::new();
+    rig.books.commit(vec![
+        put_value(&Scope::Global, "OPENAI_API_KEY", "sk-openai"),
+        put_connection(&project(), "Agora:prod", &[("app_id", APP_ID)], &[]),
+        put_names(
+            vec![
+                entry("OPENAI_API_KEY", Some("OpenAI"), "", &[&Scope::Global]),
+                entry("Agora:prod", None, "", &[&project()]),
+            ],
+            &[],
+        ),
+    ]);
+    let list = rig.names(&in_repo()).list;
+    for (word, named) in [
+        ("openai_api_key", "OPENAI_API_KEY"),
+        ("openai", "OpenAI"),
+        ("AGORA:prod", "Agora:prod"),
+        ("agora", "Agora"),
+        (APP_ID, APP_ID),
+    ] {
+        assert_eq!(cmd::named_by(&list, word).unwrap(), named);
+        let (station, place) = (rig.station(), in_repo());
+        let reader = rig.reader(&station, &place);
+        let order = place.order(HOST).unwrap();
+        let found = cmd::asked_for(&reader, &order, named, &[]).unwrap();
+        assert!(["OPENAI_API_KEY", "Agora:prod"].contains(&found.reference.as_str()));
+    }
+    let refused = |list: &NamesList, word: &str| {
+        let failure = cmd::named_by(list, word).unwrap_err();
+        assert_eq!(
+            (failure.exit, cmd::message(&failure)),
+            (2, format!("No such credential: {word}"))
+        );
+    };
+    for word in [
+        "STRIPE_KEY",
+        "Stripe",
+        "Agora:dev",
+        "has space",
+        "",
+        &APP_ID[1..],
+    ] {
+        refused(&list, word);
+    }
+    let no_agora = NamesList::new(vec![entry("KEY", None, "", &[&Scope::Global])], vec![]).unwrap();
+    refused(&no_agora, APP_ID);
 }
 
 /// The launch mode's key by the session's own scopes in the same order: the
@@ -826,6 +964,7 @@ fn a_listing_says_where_each_can_be_used() {
         words: rig.local.words(&place),
         order: &order,
         usable: None,
+        denied: &[],
     };
     let out = cmd::listed(&listing.list, &[], Some("Agora"), &here).unwrap();
     assert!(out.contains("  yes   Live"), "{out}");

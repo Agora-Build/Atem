@@ -558,11 +558,11 @@ fn a_removed_hosts_keys_go_once_the_agent_let_go_of_them_and_the_disk_lets_them(
 #[test]
 fn leaving_a_project_drops_the_opened_credential_keys() {
     let mut rig = Rig::new();
-    rig.holder.left_project();
+    rig.holder.forget();
     rig.turn();
     assert_eq!(rig.asked(), Vec::<String>::new(), "locked: none is open");
     rig.grant(150, None);
-    rig.holder.left_project();
+    rig.holder.forget();
     // An agent that doesn't answer is asked again.
     rig.agent.0.lock().unwrap().unreachable = true;
     rig.turn();

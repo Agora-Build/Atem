@@ -105,13 +105,16 @@ impl TaskTurns {
 }
 
 /// `task_id` delivers a result to the session that sent its task (a local
-/// reply's, `Frame::Result`, or another host's, `Frame::HostResult`): its
-/// prompt is a reply as data, never a task turn. A store that can't be
-/// read says so too: no mark.
+/// reply's, `Frame::Result`, or another host's, `Frame::HostResult`), or a
+/// line of Atem's own: its prompt is data, never a task turn. A store that
+/// can't be read says so too: no mark.
 fn delivers_a_result(store: &Store, task_id: &str) -> bool {
     let local = crate::runtime::collab::results::delivered_by(&store.db, task_id);
     let remote = crate::runtime::delegated::results_back::delivery_of(&store.db, task_id);
-    !matches!((local, remote), (Ok(None), Ok(None)))
+    let line = store
+        .work(task_id)
+        .map(|record| record.is_some_and(|r| r.atem_line));
+    !matches!((local, remote, line), (Ok(None), Ok(None), Ok(false)))
 }
 
 impl HostBridge {

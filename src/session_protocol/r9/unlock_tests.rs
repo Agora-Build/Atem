@@ -73,7 +73,7 @@ fn open(rig: &mut Rig, unlock_id: &str) -> Result<Vec<String>, String> {
 
 fn open_at(rig: &mut Rig, unlock_id: &str, created_at: u64) -> Result<Vec<String>, String> {
     let unlock_id = unlock_id.to_owned();
-    rig.with_parts(|e, p| e.episode_opened(&unlock_id, created_at, plain(), p))
+    rig.with_parts(|e, p| e.episode_opened(&unlock_id, created_at, plain(), &[], p))
 }
 
 fn close(rig: &mut Rig, unlock_ids: &[&str], reason: UnlockReason) {
@@ -320,9 +320,13 @@ fn an_unlock_hints_each_custodian_once() {
     rig.advance(10_000);
     let again = rig.relay_out();
     assert_eq!(hints(&rig, &again[0]).len(), 2);
-    assert!(rig.engine.episodes_delivered::<UnlockPlain>().is_empty());
+    let delivered = |rig: &mut Rig| rig.engine.episodes_delivered::<UnlockPlain>();
+    assert_eq!(delivered(&mut rig), [(U1.to_string(), vec![])]);
     rig.relay_in(&cpush::push_ack(&[hs[0].identity()]));
-    assert_eq!(rig.engine.episodes_delivered::<UnlockPlain>(), [U1]);
+    assert_eq!(
+        delivered(&mut rig),
+        [(U1.to_string(), vec![KEEPER.to_string()])]
+    );
     rig.advance(10_000);
     let again = rig.relay_out();
     let left: Vec<String> = hints(&rig, &again[0]).iter().map(recipient).collect();
