@@ -608,7 +608,7 @@ fn the_runtime_refuses_an_unlock_asked_inside_an_agent_session() {
     // stdout), its stderr and exit code kept.
     let agent = sandbox.script(
         "agent",
-        "\"$CRED_ATEM\" cred get OPENAI_API_KEY --global 2> \"$CRED_OUT/stderr\"\necho $? > \"$CRED_OUT/code.partial\"\nmv \"$CRED_OUT/code.partial\" \"$CRED_OUT/code\"\necho AGENT_READY\nwhile IFS= read -r line; do :; done",
+        "\"$CRED_ATEM\" cred get OPENAI_API_KEY 2> \"$CRED_OUT/stderr\"\necho $? > \"$CRED_OUT/code.partial\"\nmv \"$CRED_OUT/code.partial\" \"$CRED_OUT/code\"\necho AGENT_READY\nwhile IFS= read -r line; do :; done",
     );
     let atem = support::atem_bin();
     let mut frontend = sandbox.spawn(
