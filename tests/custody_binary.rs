@@ -389,10 +389,14 @@ fn a_demotion_and_a_removal_rotate_at_once_and_delete_the_previous_file() {
     assert_eq!(rig.slot(MAC).unwrap().body().rotation.epoch, 2);
     assert_eq!(rig.slot(PHONE).unwrap().body().rotation.epoch, 2);
     assert_eq!(rig.kid_of("device_keys.sealed.prev"), None, "deleted");
-    // The runtime writes its line once it has the agent's answer; the agent's
-    // status, which `until_complete` reads, can come first.
-    let line = "custody epoch 2 (generation 1) complete; the previous sealed file deleted";
-    rig.serve_until(line, |rig| rig.custody_lines().iter().any(|l| l == line));
+    assert!(
+        rig.custody_lines()
+            .iter()
+            .any(|l| l
+                == "custody epoch 2 (generation 1) complete; the previous sealed file deleted"),
+        "{:?}",
+        rig.custody_lines()
+    );
     rig.log.remove(PHONE);
     rig.announce_and_fetch();
     rig.until_complete(3);
