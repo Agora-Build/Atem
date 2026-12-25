@@ -3533,11 +3533,11 @@ substitute chain `SUB1`–`SUB3`) and the kits in `r9-vectors-keys`
 | `native` | member of kind `native` at Atem's head; `sig_c` by its `auth_key` | `member:<device_id>` | `view`; `control` if in its roles (`manage` gives the host nothing but the `host_senders_status` read, host-work-v1 §11.5, and `host_enc_key_get`, R9.14, served only by a host that lists `host.senders` or `host.native_mail`; and, to a manager in effect whose `auth_key` is P-256, an unlock custodian at the host's committed head, `unlock_get` and `unlock_answer`, R9.15, and, the same custodian, `key_get` and `key_put`, R9.16, and the four requests of `host.creds`, R9.17) |
 | `service` | member of kind `service`, not expired, host in `scope.hosts`; `sig_c` by its `auth_key` | `service:<device_id>` | `view`; `control` if `scope.ops` has any of `prompt`, `interrupt`, `stop`, `terminal`, `approval`, `rule_revoke`; each op checked separately |
 | `browser` | grant (below) whose issuer is a native member with `control` at Atem's head; `sig_c` by the grant's `browser_key` | `browser:<grant_id>` (issuer recorded) | `view`; `control` if the grant's `ops` have a control op; never more than the issuer |
-| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes and route principals only | — |
+| `host` | newest `add_host` of `host_id`; `sig_h` | — (never a client). Delegated host work: `host:<host_id>`, a sender in envelopes only | — |
 
 **The `host:<host_id>` principal** (delegated host work II.2.1; defined in
-the shared core). It names a host as the signer of an envelope and in
-a route's principals, never as a client: it isn't an `atem-ch1` principal
+the shared core). It names a host as the signer of an envelope,
+never as a client: it isn't an `atem-ch1` principal
 kind and no admission reads it. `host_id` is the `atem_device_id` of the
 host's `add_host`, with the device list's id grammar (1–128 bytes of
 `[A-Za-z0-9._:-]`); anything else after `host:`, another case or spacing
@@ -4811,8 +4811,7 @@ an unlock's ids:
     task from its native mailbox, a closed record) and at each settling
     (a change into `completed`, `failed`, `expired` or `cancelled`, an
     unknown outcome resolved included). Every delegated native task,
-    channel-sent ones too; a message's task (`message_publish`) gets none
-    (the phone reads it with `message_query`).
+    channel-sent ones too.
   - Only while the sender is a recipient at the host's head: a native
     member holding `control` (the alerts' and approvals' rule). A sender
     demoted or removed gets none, and its unacknowledged hints are not
@@ -5646,7 +5645,7 @@ task's `task_status` push hint to its sender (R9.9) comes with
 
    | Field | Value |
    |---|---|
-   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4, or for a `host:` sender the UUID v5 of a selector's fixed resolution (host-work-v1 §11.5; Atem's reading, agreed with Astation (2026-11-20, #120 comment 7028723996, "Admission" item 1) for `host:` senders only: this row named a UUID v4 before host senders' `select` existed, and every other sender's task id stays one) |
+   | `task_id` | the task this attempt runs (host-work-v1 §11.6): a UUID v4 |
    | `sender` | the principal that sent the task: `member:<device_id>`, `service:<device_id>`, `browser:<grant_id>` or `host:<host_id>`, the id 1–128 bytes of `[A-Za-z0-9._:-]`. A task of the host's own (its agents, its terminal) is from `host:<its own host_id>` |
 
    - **Both or neither, and only on a `prompt` receipt**, the one kind the

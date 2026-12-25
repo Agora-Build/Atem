@@ -5354,8 +5354,8 @@ constant time.
 **As built** (Atem's readings where the text above leaves a case open,
 for Astation's confirmation):
 - **Which launches.** Every launch of a profile listing `credentials`:
-  `host_launch` (naming it or defaulting to it), a local route's or a host
-  sender's launch on message, a delegated sender's launch. A Claude profile
+  `host_launch` (naming it or defaulting to it), a delegated sender's
+  launch. A Claude profile
   whose `args` pass `--settings` is skipped when `runtime.toml` loads (and
   so is a Codex `credentials` profile whose `args` pass `codex_args`'s,
   "Codex" below); a launch whose

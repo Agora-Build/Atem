@@ -286,7 +286,7 @@ pub fn free_gb(dir: &Path) -> std::io::Result<u64> {
 
 /// `plan` prepared ([`Prepared`]): every step in the module's order, and
 /// one `runtime.log` line naming the workspace, its place, repo, ref and the
-/// principal that asked (designs/agent-workspaces.md §7, "Who did what").
+/// principal that asked (designs/agent-workspaces.md §6, "Who did what").
 /// Blocking (the disk, Git and the records).
 pub fn run(plan: &CreatePlan) -> Prepared {
     match prepare(plan) {

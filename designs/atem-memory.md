@@ -31,8 +31,7 @@ relay-server, and each keeps a local copy so it works offline.
 request, which the receiving runtime queues for an authorized agent. Ordinary memory
 adds, sync and managed-block updates do not start agent turns. Local offline
 memory must be published before another machine is notified to act on it.
-The receiving side (durable messages and directed work, `runtime.toml` routes)
-was released in Atem v0.8.2. **Not implemented:** an Atem-side sender and
+The receiving side (directed work) was released in Atem v0.8.2. **Not implemented:** an Atem-side sender and
 Station's publication and replay, so nothing in Atem Memory notifies another
 machine yet.
 

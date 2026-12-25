@@ -14,7 +14,7 @@ Status: proposal, 2026-12-13; agreed with Astation, #120 7689758065 (notes taken
 
 | Item | Choice |
 |---|---|
-| Which tasks complete at the turn's end | Every task with an agent turn: `work_enqueue` tasks of every channel sender (natives, services, browser grants), a message's agent recipients, local tasks and host senders' tasks. A result delivery is no task with an answer: its turn's end settles it |
+| Which tasks complete at the turn's end | Every task with an agent turn: `work_enqueue` tasks of every channel sender (natives, services, browser grants), local tasks and host senders' tasks. A result delivery is no task with an answer: its turn's end settles it |
 | The answer | The turn's last assistant text in the retained chat history, redacted, control characters dropped, cut to 16 KiB at a character boundary, stored as the task's one reply (a `results` row) |
 | `work.result` | The snapshot that names the task's own reply, `ContextSnapshot::naming_reply` (§11.5's form, already in the core). No new field anywhere |
 | The answer's reader | `reply_query`, unchanged |
@@ -34,8 +34,7 @@ released before this change refuses it and drops the channel. With no opt-in
 | Task | Rule | Why |
 |---|---|---|
 | `work_enqueue`, any channel sender (`member:`, `service:`, `browser:`) | Completes at the turn's end; its answer read with `reply_query` | The owner's decision |
-| A message's agent recipient (`message_publish`) | Completes at the turn's end; its answer read with `reply_query` | The owner's decision of 2026-12-24 |
-| Local collaboration (`local`) | Completes at the turn's end; its answer delivered once, as data, into the sending session under the reply delivery's conditions (its return grant, the route's `results`), else kept and shown by `atem message status` | Same |
+| Local collaboration (`local`) | Completes at the turn's end; its answer delivered once, as data, into the sending session under the reply delivery's conditions (its return grant), else kept and shown by `atem message status` | Same |
 | Host senders' tasks (`host:`) | Completes at the turn's end; its answer the task's one result, sent back to the sending host (§11.5), which delivers it into the sending session | Same |
 | A result delivery (a reply carried into the session that sent its task) | No task with an answer: its turn's end settles it, nothing captured, nothing sent back | It carries an answer, it asks for none |
 
@@ -45,8 +44,8 @@ reply's (`results_back::delivery_of`).
 
 The prompt needs no change. A remote task's rendering has no closing line
 (the `collab.rs:1320-1336` test: no `Answer with`), so the agent is never
-asked to reply; a message's and a local task's keep `Answer with`, and the
-reply the agent makes is the task's answer.
+asked to reply; a local task's keeps its closing line (`atem message reply
+<id> <text>`), and the reply the agent makes is the task's answer.
 
 ### 1.2 The wire
 
@@ -70,12 +69,8 @@ names a task's own reply (`naming_reply`, `host_work.rs:122-144`; §11.5;
   already defines this as "completed without one".
 - **The reader change.** `WorkStatus::valid` takes, on a `completed` status,
   `result.valid() || result.names_reply_of(&task_id)`. Nothing else in the
-  status changes. `message_query`'s progress already takes a `result`
-  reference named `result:<result_id(task_id)>` (`messages.rs:396-407`), and
-  the independent checker has `names_reply` (`check-r9-vectors.py:2714`).
-- **Requests.** No request completes a task: the host answers
-  `work_complete` `invalid_request`, as a request the core can't read,
-  nothing recorded (the shared core keeps the request's type for now).
+  status changes, and the independent checker has `names_reply` (`check-r9-vectors.py:2714`).
+- **Requests.** No request completes a task.
 - **Feature `host.turn_results`.** Listed with the other host-work features
   (hosting on and healthy, host-work-v1 §1). It names no op. It tells a
   client that this host completes tasks at their turn's end:
@@ -213,9 +208,6 @@ texts: clients may match them, and the vectors pin them, §1.12):
   expires at the deadline (`expired awaiting a result`). Publication
   retries with backoff while the relay is unreachable
   (`collab_bridge.rs:555-565`).
-- **`work_complete`** is answered `invalid_request` in every state, nothing
-  recorded: nobody completes a task from the sender's side
-  (designs/messages-and-tasks.md §8).
 - `work_cancel` and `work_interrupt` don't change. A completed task no longer
   counts toward the 256 unfinished tasks.
 
@@ -270,9 +262,8 @@ A client can check that the reply is the result: the naming snapshot's
   and a host sender's task's automatic answer is owed back as its one
   result, as its agent's reply is.
 - **A local task's automatic answer** is delivered as its agent's reply is:
-  once, as data, into the sending session while its return grant is live and
-  its origin route takes results; else it is kept, and `atem message status`
-  shows it. Completing the task doesn't end its return grant.
+  once, as data, into the sending session while its return grant is live;
+  else it is kept, and `atem message status` shows it. Completing the task doesn't end its return grant.
 
 **Explicit replies.** The agent may still run `atem message reply` during
 the turn (`collab_reply`, `collab_bridge.rs:277`).
@@ -304,7 +295,6 @@ the turn (`collab_reply`, `collab_bridge.rs:277`).
 | host-work-v1 §1 | `host.turn_results` in the features table |
 | host-work-v1 §4 "Status" (`:1031-1058`) | `awaiting_result`: a task only in the publishing window; `completed`: a task at its turn's end, with the naming snapshot; `failed`: an interrupted task's turn; `expired`: `interrupted at deadline`; `result` is a memory or vault snapshot, or the naming snapshot of the task's own reply |
 | host-work-v1 §4 "Dispatch" (`:1077-1085`) | Every task follows §1.4 |
-| host-work-v1 §4 "Query, cancel, complete" (`:1087-1102`) | `work_complete`: `invalid_request` |
 | host-work-v1 §4 "Reply" (`:1104-1167`) | A task's reply in its turn becomes its result at the turn's end; else the turn's final answer is stored as its reply |
 | host-work-v1 §4 "Observable behaviour" (`:1169-1272`) | The bullets on `turn interrupted`, an unknown outcome's reply and the turn-end details |
 | host-work-v1 §11.2 (`work_interrupt`) | The turn's end makes a task `failed`, `turn interrupted` |
@@ -360,9 +350,8 @@ Mac and phone builds carry task 1's pin. Tasks 1 to 3, 5 and 6 aren't gated.
   turn; an interrupted turn fails; a task `submitted` after its turn ended
   reads `turn ended; reading its answer` and `work_interrupt` answers `not
   running`; an explicit reply wins; the publishing
-  window, then published and then refused; `work_complete` answered
-  `invalid_request`; a message's task and a local task complete the same way,
-  a local one's answer delivered once or kept; a result delivery settles with
+  window, then published and then refused; a local task completes the same
+  way, its answer delivered once or kept; a result delivery settles with
   nothing captured; a crash between the receipt and the capture.
 - **Bridge, delegated** (`delegated/lifecycle_tests.rs`, `recovery_tests.rs`,
   `intents_tests.rs`, `work_interrupt_tests.rs`, `alerts_tests.rs`): the
@@ -398,11 +387,10 @@ user message gains one object:
  "task":{"task_id":"b7e20b49-…","prompt":"Tell me time"}}}
 ```
 
-- `task_id`: the task's id: a `work_enqueue` task's `task_id`, a message's
-  agent recipient's `recipient_id`, a delegated or host sender's task id, a
-  local task's.
-- `prompt`: the sender's own text as stored (`WorkRecord.task.prompt`; a
-  message task's text), redacted with chat-v1's redactor
+- `task_id`: the task's id: a `work_enqueue` task's `task_id`, a delegated or
+  host sender's task id, a local task's.
+- `prompt`: the sender's own text as stored (`WorkRecord.task.prompt`),
+  redacted with chat-v1's redactor
   (`session.rs:410-412`). Omitted when blank or no longer kept. Its context,
   mark and screenshots aren't repeated; the framed text still carries them.
 - snake_case, as r8's additions are (`page_id`, `after_message_id`). One
@@ -544,9 +532,7 @@ aren't gated. Task 1 starts now.
 
 ## 5. Open questions and readings
 
-**Settled for the owner** (Atem's readings of standing decisions; the owner can revisit either):
-1. **The result's form: no opt-in.** The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in would keep old SDKs safe, but it would make the rule not the default on the wire.
-2. **Messages from natives keep routes.** A native's `message_publish` to an agent still needs a route's consent. The owner's decision of 2026-12-13 named tasks, and messages are the collaboration path, where routes still mean something.
+**Settled for the owner** (Atem's reading of a standing decision; the owner can revisit it): the result's form has no opt-in. The SDK pin with the reader change ships before a host of this build (§1.10, §4 task 1), and an older SDK drops its channel on the first such status. This follows the owner's standing rule that Atem and Astation update together, with no compatibility knobs. A per-request opt-in would keep old SDKs safe, but it would make the rule not the default on the wire.
 
 **Answered by Astation, #120 7689758065:** every reading marked above is
 agreed: the naming snapshot as the result, read with `reply_query`; an
