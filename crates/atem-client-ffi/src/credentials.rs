@@ -2085,7 +2085,8 @@ pub fn sign_cred_statement(
 /// or without a scope or a stored row of the account (`mismatch`); a
 /// change that breaks a rule (`malformed`; `not_listed` for a row to
 /// delete or take sessions from that its manifest doesn't list); a counter
-/// out of its rule (`counter_refused`); a commit over 15 MiB
+/// out of its rule (`counter_refused`); for a new index key, a stored row
+/// whose display name isn't its name (`mismatch`); a commit over 15 MiB
 /// (`too_large`).
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct CredCommit {
@@ -2277,7 +2278,10 @@ impl CredCommit {
             .collect()
     }
 
-    /// The `scope_hmac`s of the scopes deleted with their rows.
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
     pub fn deleted_scopes(&self) -> Vec<String> {
         self.commit
             .deleted_scopes

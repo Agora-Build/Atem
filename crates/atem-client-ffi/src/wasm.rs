@@ -1724,7 +1724,10 @@ impl CredCommit {
         js_byte_arrays(self.0.manifests())
     }
 
-    /// The `scope_hmac`s of the scopes deleted with their rows.
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
     #[wasm_bindgen(js_name = deletedScopes)]
     pub fn deleted_scopes(&self) -> Vec<String> {
         self.0.deleted_scopes()

@@ -2979,10 +2979,12 @@ flowchart LR
    writes from a revoked device from then on. It can't unlock after its
    next reboot.
 3. `K` is rotated (see "Rotation"). In one commit for the whole account, the
-   index key is rotated, the device's own credential scope is deleted and
-   every other scope the device held gets a new scope key ("Credentials
-   formats", "Versions and counters"): every value is encrypted and signed
-   again, and every key is sealed to the remaining devices again.
+   index key is rotated, the device's own credential scope is deleted
+   (in a commit before it when the list of names still names that scope:
+   `credentials.md`, "Scopes and keys") and every other scope the device
+   held gets a new scope key ("Credentials formats", "Versions and
+   counters"): every value is encrypted and signed again, and every key is
+   sealed to the remaining devices again.
 4. Astation lists every credential value in the device's scopes, the ones
    the fetch log says it fetched first, so you can rotate them at the
    provider. The fetch log is kept by the relay and is best effort.

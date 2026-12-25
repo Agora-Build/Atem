@@ -356,8 +356,9 @@ impl Commit {
 /// before, or without a scope or a stored row of the account (`mismatch`);
 /// a change that breaks a rule (`malformed`; `not_listed` for a row to
 /// delete that its manifest doesn't list); a counter out of its rule
-/// (`counter_refused`); a commit over its size ([`MAX_COMMIT_SIZE`]:
-/// `too_large`).
+/// (`counter_refused`); for a new index key, a stored row whose display
+/// name isn't its name (`mismatch`); a commit over its size
+/// ([`MAX_COMMIT_SIZE`]: `too_large`).
 pub fn build_commit(input: &CommitInput<'_>, changes: &[Change]) -> CredResult<Commit> {
     let mut fresh = value::fresh_nonce;
     build(input, changes, &mut fresh)
