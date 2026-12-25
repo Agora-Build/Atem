@@ -31,7 +31,8 @@
 //! - **A write, whole**: `CredCommit` (an immutable handle) builds one
 //!   commit from the directory and manifests the app holds and a list of
 //!   `CredChange`s: the sealed rows, every statement with its counters,
-//!   the keys to grant, and **which confirmation it asks**, decided by the
+//!   the keys to grant, its `size()` in the Station's request (at most 15
+//!   MiB), and **which confirmation it asks**, decided by the
 //!   core from the changes: `sign_requests()` carry purpose
 //!   `CredentialsRoutine` (no confirmation) only for a commit that gives a
 //!   connection a new secret (its public fields and its sessions as
@@ -55,7 +56,7 @@
 //! class (`malformed`, `signer_unknown`, `signer_not_manager`,
 //! `signer_not_p256`, `bad_signature`, `mismatch`, `no_grant`,
 //! `not_listed`, and the builder's `signer_mismatch`, `counter_refused`,
-//! `signing_failed`), `detail` the reason in the vectors' words
+//! `too_large`, `signing_failed`), `detail` the reason in the vectors' words
 //! (`cred_refusal_exit` maps a code to `atem cred get`'s exit code). Hashes
 //! and hmacs are 64 lowercase hex characters; keys and statements are raw
 //! bytes. In JS every counter, version and `dirCounter` is a `bigint` (a
@@ -406,6 +407,12 @@ cred_data_enum! {
         /// A scope's new key, at a new kid: each row sealed again at its
         /// version.
         NewKey { scope: CredScope, key: CredKey },
+        /// The account's new index key, at a new kid: every scope and row
+        /// written again under its new name, each row at its version. The
+        /// commit is given every scope the directory holds with every
+        /// stored row, and changes nothing else but `DeleteScope` and
+        /// `NewKey`.
+        NewIndexKey { key: CredKey },
         /// The list of names, put or changed.
         Names { list: CredNamesList },
         /// Session ids taken from a `sessions` row; the row deleted when
@@ -764,7 +771,9 @@ impl Zeroize for CredChange {
     fn zeroize(&mut self) {
         match self {
             CredChange::Put { content, .. } => content.zeroize(),
-            CredChange::AddScope { key, .. } | CredChange::NewKey { key, .. } => key.zeroize(),
+            CredChange::AddScope { key, .. }
+            | CredChange::NewKey { key, .. }
+            | CredChange::NewIndexKey { key } => key.zeroize(),
             CredChange::Delete { .. }
             | CredChange::DeleteScope { .. }
             | CredChange::Names { .. }
@@ -1207,6 +1216,9 @@ fn change_of(change: &CredChange) -> Result<Change> {
         CredChange::NewKey { scope, key } => Change::NewKey {
             scope: scope_of(scope)?,
             key: key_of(key, "a scope key")?,
+        },
+        CredChange::NewIndexKey { key } => Change::NewIndexKey {
+            key: key_of(key, "an index key")?,
         },
         CredChange::Names { list } => Change::Names(list_of(list)?),
         CredChange::RemoveSessions {
@@ -2069,9 +2081,13 @@ pub fn sign_cred_statement(
 /// (`Credential{counter_refused}` otherwise). Refused then, in this order:
 /// a signer that may not sign (`signer_unknown`, `signer_not_manager`,
 /// `signer_not_p256`); a state that isn't the directory's (`mismatch`); a
+/// new index key beside another change (`malformed`), at a kid used before,
+/// or without a scope or a stored row of the account (`mismatch`); a
 /// change that breaks a rule (`malformed`; `not_listed` for a row to
 /// delete or take sessions from that its manifest doesn't list); a counter
-/// out of its rule (`counter_refused`).
+/// out of its rule (`counter_refused`); for a new index key, a stored row
+/// whose display name isn't its name (`mismatch`); a commit over 15 MiB
+/// (`too_large`).
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct CredCommit {
     commit: Commit,
@@ -2262,7 +2278,10 @@ impl CredCommit {
             .collect()
     }
 
-    /// The `scope_hmac`s of the scopes deleted with their rows.
+    /// The `scope_hmac`s the new directory no longer holds, their rows gone
+    /// with them: the scopes deleted, and with a new index key every one of
+    /// the directory before (the scopes that stay are written under their
+    /// new `scope_hmac`).
     pub fn deleted_scopes(&self) -> Vec<String> {
         self.commit
             .deleted_scopes
@@ -2277,10 +2296,19 @@ impl CredCommit {
     }
 
     /// The keys this commit made (the index key with the account's first
-    /// directory, an added scope's key, a scope's new key), each to grant
-    /// to the hosts its scope covers (`cred_grant_request`).
+    /// directory, an added scope's key, a scope's new key; with a new index
+    /// key, every key again), each to grant to the hosts its scope covers
+    /// (`cred_grant_request`).
     pub fn grants(&self) -> Vec<CredKeyToGrant> {
         self.commit.grants.iter().map(key_to_grant_info).collect()
+    }
+
+    /// What the commit puts into the Station's request, in bytes: each
+    /// statement as base64 with its signature, each `c1.` text, and each
+    /// key's grant to every host it may go to, at its size once sealed. At
+    /// most 15 MiB.
+    pub fn size(&self) -> u32 {
+        self.commit.size() as u32
     }
 
     /// Every statement to sign, in the commit's order: the rows, the

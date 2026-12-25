@@ -1471,6 +1471,39 @@ def only_ticks(old, names):
     return added and not held and names["defaults"] == old["defaults"]
 
 
+MAX_COMMIT_SIZE = 15 * 1024 * 1024
+
+
+def granted_to(scope):
+    """The current hosts a key may go to by the vectors' device list, which
+    names no project (None: the index key)."""
+    current = [h for h, state in HOSTS.items() if state == "current"]
+    if scope is not None and scope[0] == "host":
+        return [h for h in current if h == scope[1]]
+    if scope is not None and scope[0] == "project":
+        return []
+    return current
+
+
+def commit_size(account, signer, out):
+    """What a commit puts into the Station's request (credentials.md "Scopes
+    and keys"): each statement as base64 with its signature's 88
+    characters, each c1. text, and each key's grant to every host it may go
+    to, with its two sealed parts as base64."""
+
+    def signed(statement):
+        return len(b64(statement)) + len(b64(bytes(64)))
+
+    size = sum(signed(r["statement"]) + len(r["value_c1"]) + len(r["name_c1"]) for r in out["rows"])
+    size += sum(signed(m["statement"]) for m in out["manifests"]) + signed(out["directory"])
+    for g in out["grants"]:
+        for host in granted_to(g["scope"]):
+            statement = grant_statement(account, signer, g["type"], host, bytes(32), g["kid"],
+                                        g["scope_hmac"] or b"", g["dir_counter"], bytes(32))
+            size += signed(statement) + len(b64(bytes(32))) + len(b64(bytes(48)))
+    return size
+
+
 def commit_model(members, account, signer, index, directory, states, changes, nonces):
     """One commit, as the core's builder makes it (credentials.md "The two
     kinds", "The list of names"; e2e-encryption.md "Writing", "Versions and
@@ -1481,9 +1514,10 @@ def commit_model(members, account, signer, index, directory, states, changes, no
     "signature"}, "rows": [{"statement", "signature", "value_c1",
     "name_c1"}]}]. `changes`: ("put", scope, ref, content), ("delete", scope,
     ref), ("add_scope", scope, key, kid), ("delete_scope", scope),
-    ("new_key", scope, key, kid), ("names", list), ("remove_sessions",
-    scope, ref, ids). `nonces`: two per sealed row, the value's then the
-    display name's, rows by scope_hmac then name_hmac."""
+    ("new_key", scope, key, kid), ("new_index_key", key, kid), ("names",
+    list), ("remove_sessions", scope, ref, ids). `nonces`: two per sealed
+    row, the value's then the display name's, rows by scope_hmac then
+    name_hmac (under a new index key, the new ones)."""
     index_key, index_kid = index
     context = {"account": account}
     nonces = iter(nonces)
@@ -1554,6 +1588,24 @@ def commit_model(members, account, signer, index, directory, states, changes, no
         except Refused as r:
             raise Refused("mismatch", r.reason)
         return ref, content
+
+    # A new index key: a commit for the whole account.
+    new_index = next(((ch[1], ch[2]) for ch in changes if ch[0] == "new_index_key"), None)
+    if new_index is not None:
+        if sum(ch[0] not in ("delete_scope", "new_key") for ch in changes) != 1:
+            refuse("beside a new index key a commit only deletes scopes and gives scopes new keys")
+        if d is None:
+            refuse("a new index key replaces a directory's: the account has no directory", "mismatch")
+        if new_index[1] in {index_kid} | {pin[2] for pin in d["entries"].values()}:
+            refuse("the new index key's kid was used before", "mismatch")
+        for sh in sorted(d["entries"]):
+            if sh not in work:
+                refuse(f"a new index key renames every scope: the commit lacks {sh.hex()}", "mismatch")
+        for sh in sorted(work):
+            for nh in sorted(entries_of(work[sh])):
+                if nh not in work[sh]["rows"]:
+                    refuse(f"a new index key renames every row: the commit lacks {nh.hex()} of the scope {sh.hex()}",
+                           "mismatch")
 
     # The scopes added, deleted and given a new key.
     once = "a scope is added, deleted or given a new key once"
@@ -1743,41 +1795,57 @@ def commit_model(members, account, signer, index, directory, states, changes, no
     check_counter(current, dir_counter)
     pins = dict(d["entries"]) if d else {}
     out = {"confirmation": "routine" if routine else "fresh", "rows": [], "deleted_rows": [],
-           "manifests": [], "deleted_scopes": [], "grants": []}
-    if d is None:
-        out["grants"].append({"type": "index", "scope": None, "scope_hmac": None, "kid": index_kid,
+           "manifests": [], "deleted_scopes": [], "grants": [], "index": new_index or index}
+    if d is None or new_index:
+        out["grants"].append({"type": "index", "scope": None, "scope_hmac": None, "kid": out["index"][1],
                               "dir_counter": dir_counter})
+    # The scopes written, by their scope_hmac in this commit; a new index
+    # key drops every scope_hmac the directory holds.
+    written = {}
     for sh in sorted(work):
         w = work[sh]
-        if w["deleted"]:
+        if new_index or w["deleted"]:
             del pins[sh]
             out["deleted_scopes"].append(sh)
-            continue
-        if not w["changes"] and w["key"] is None:
-            continue
+        if not w["deleted"] and (new_index or w["changes"] or w["key"] is not None):
+            written[scope_hmac(out["index"][0], *w["scope"])] = (sh, w)
+    for sh in sorted(written):
+        committed_sh, w = written[sh]
         key, kid = w["key"] or (w["state"]["key"], w["state"]["kid"])
-        if w["state"]:
+        if w["state"] and not new_index:
             counter = w["manifest"]["counter"] + 1
             check_counter(w["manifest"]["counter"], counter)
         else:
             counter = dir_counter
-        entries = dict(entries_of(w))
-        names_changed = set(w["changes"]) | (set(entries) if w["key"] is not None else set())
+        committed = entries_of(w)
+        if new_index:
+            # Each row's name under the new index key, with the committed one.
+            names_changed = {}
+            for nh in sorted(committed):
+                ref, _ = open_row(w, committed_sh, nh)
+                if name_hmac(index_key, committed_sh, ref) != nh:
+                    refuse("a row's display name isn't its name", "mismatch")
+                names_changed[name_hmac(new_index[0], sh, ref)] = nh
+        else:
+            every = set(committed) if w["key"] is not None else set()
+            names_changed = {nh: nh for nh in set(w["changes"]) | every}
+        entries = {} if new_index else dict(committed)
         for nh in sorted(names_changed):
-            ch = w["changes"].get(nh)
+            old = names_changed[nh]
+            ch = w["changes"].get(old)
             if ch is not None and ch[0] == "delete":
                 del entries[nh]
                 out["deleted_rows"].append((sh, nh))
                 continue
             if ch is not None:
                 _, ref, content = ch
-                version = entries[nh][0] + 1 if nh in entries else 1
+                version = committed[old][0] + 1 if old in committed else 1
             else:
-                opened = open_row(w, sh, nh)
+                opened = open_row(w, committed_sh, old)
                 if opened is None:
                     refuse("a new key seals every row of its scope again: the commit lacks one")
                 ref, content = opened
-                version = entries[nh][0]
+                version = committed[old][0]
             sealed_check(content, ref, w["scope"][0])
             text = sealed_json(content)
             v_c1 = c1(kid, key, next(nonces), text.encode("utf-8"), value_aad(account, sh, kid, nh, version))
@@ -1794,11 +1862,14 @@ def commit_model(members, account, signer, index, directory, states, changes, no
         pins[sh] = (counter, sha256(statement), kid)
         out["manifests"].append({"scope": w["scope"], "scope_hmac": sh, "kid": kid, "key": key,
                                  "statement": statement})
-        if w["key"] is not None:
+        if w["key"] is not None or new_index:
             out["grants"].append({"type": "scope", "scope": w["scope"], "scope_hmac": sh, "kid": kid,
                                   "dir_counter": dir_counter})
-    out["directory"] = directory_statement(account, signer, dir_counter, index_kid,
+    out["directory"] = directory_statement(account, signer, dir_counter, out["index"][1],
                                            [(sh, *pin) for sh, pin in pins.items()])
+    out["size"] = commit_size(account, signer, out)
+    if out["size"] > MAX_COMMIT_SIZE:
+        refuse(f"a commit puts at most 15 MiB into its request, not {out['size']} bytes", "too_large")
     return out
 
 
@@ -2074,22 +2145,34 @@ def build():
         "signature": sign(directory).hex(),
     }
 
+    rotations, commits = build_commits(members)
     grants, grant_bytes = [], {}
     grants_in = [
-        ("index", INDEX_KID, b"", INDEX_KEY, b"\xe1" * 32),
-        ("scope", SCOPE_KEYS["global"][1], scopes["global"], SCOPE_KEYS["global"][0], b"\xe2" * 32),
-        ("scope", SCOPE_KEYS["repo"][1], scopes["repo"], SCOPE_KEYS["repo"][0], b"\xe3" * 32),
-        ("scope", NEXT_REPO_KEY[1], scopes["repo"], NEXT_REPO_KEY[0], b"\xe4" * 32),
+        ("index", INDEX_KID, b"", INDEX_KEY, b"\xe1" * 32, DIR_COUNTER),
+        ("scope", SCOPE_KEYS["global"][1], scopes["global"], SCOPE_KEYS["global"][0], b"\xe2" * 32, DIR_COUNTER),
+        ("scope", SCOPE_KEYS["repo"][1], scopes["repo"], SCOPE_KEYS["repo"][0], b"\xe3" * 32, DIR_COUNTER),
+        ("scope", NEXT_REPO_KEY[1], scopes["repo"], NEXT_REPO_KEY[0], b"\xe4" * 32, DIR_COUNTER),
     ]
-    for kind, kid, scope, key, ikm_e in grants_in:
+    # The grants a host reads with after each new index key.
+    for rotation in rotations:
+        world, scope = rotation["after"], rotation["scope"]
+        (index_key, index_kid), state = world["index"], world["scopes"][scope]
+        counter = parse_directory(world["directory"]["statement"])["counter"]
+        rotation["grant_refs"] = [len(grants_in), len(grants_in) + 1]
+        grants_in += [
+            ("index", index_kid, b"", index_key, bytes([0xE1 + len(grants_in)]) * 32, counter),
+            ("scope", state["kid"], scope_hmac(index_key, *scope), state["key"],
+             bytes([0xE2 + len(grants_in)]) * 32, counter),
+        ]
+    for kind, kid, scope, key, ikm_e, dir_counter in grants_in:
         info = grant_info(ACCOUNT, kind, DEVICE_ID, device_pub, kid, scope)
         encapped, ciphertext = hpke_seal(device_pub, info, key, ikm_e)
         assert hpke_open(DEVICE_SECRET, encapped, ciphertext, info) == key
         sealed = sealed_hash(encapped, ciphertext)
         statement = grant_statement(
-            ACCOUNT, SIGNER, kind, DEVICE_ID, device_pub, kid, scope, DIR_COUNTER, sealed
+            ACCOUNT, SIGNER, kind, DEVICE_ID, device_pub, kid, scope, dir_counter, sealed
         )
-        grant_bytes[kid] = (statement, sealed)
+        grant_bytes.setdefault(kid, (statement, sealed))
         grants.append(
             {
                 "type": kind,
@@ -2101,7 +2184,7 @@ def build():
                 "encapped_key": encapped.hex(),
                 "ciphertext": ciphertext.hex(),
                 "sealed_hash": sealed.hex(),
-                "dir_counter": DIR_COUNTER,
+                "dir_counter": dir_counter,
                 "statement": statement.hex(),
                 "signature": sign(statement).hex(),
             }
@@ -2119,7 +2202,7 @@ def build():
 
     refusals, at_cap = build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir_entries, grant_bytes,
                               device_pub)
-    reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants)
+    reads = build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants, rotations)
     floor = build_floor(scopes, pins, directory)
 
     remotes = [
@@ -2200,7 +2283,7 @@ def build():
         "references": build_references(scopes),
         "sealed_values": build_sealed(scopes),
         "names_list": build_names_list(),
-        "commits": build_commits(members),
+        "commits": commits,
         "holders": build_holders(),
         "names": {
             "valid": ["A", "OPENAI_API_KEY", "a.b-c_d", "9lives", "x" * 64],
@@ -2761,7 +2844,7 @@ def build_commits(members):
 
     # The world: what the Station holds after each commit.
     def empty_world():
-        return {"directory": None, "scopes": {}}
+        return {"index": index, "directory": None, "scopes": {}}
 
     def signed(statement, signer=SIGNER):
         return {"statement": statement, "signature": sign_as(signer, statement)}
@@ -2779,16 +2862,17 @@ def build_commits(members):
 
     def apply(world, changes, out, signer=SIGNER):
         """The world after a commit."""
-        world = {"directory": signed(out["directory"], signer),
+        before = world["index"][0]
+        world = {"index": out["index"], "directory": signed(out["directory"], signer),
                  "scopes": {sc: dict(s, rows=dict(s["rows"])) for sc, s in world["scopes"].items()}}
         for sh in out["deleted_scopes"]:
-            scope = next(sc for sc in world["scopes"] if scope_hmac(INDEX_KEY, *sc) == sh)
+            scope = next(sc for sc in world["scopes"] if scope_hmac(before, *sc) == sh)
             del world["scopes"][scope]
         for m in out["manifests"]:
             s = world["scopes"].setdefault(m["scope"], {"rows": {}})
             s.update(key=m["key"], kid=m["kid"], manifest=signed(m["statement"], signer))
         for sh, nh in out["deleted_rows"]:
-            scope = next(sc for sc in world["scopes"] if scope_hmac(INDEX_KEY, *sc) == sh)
+            scope = next(sc for sc in world["scopes"] if scope_hmac(before, *sc) == sh)
             del world["scopes"][scope]["rows"][nh]
         for r in out["rows"]:
             world["scopes"][r["scope"]]["rows"][r["name_hmac"]] = dict(
@@ -2798,7 +2882,8 @@ def build_commits(members):
         context = {"account": ACCOUNT}
         d = verify_statement(members, "directory", world["directory"]["statement"],
                              world["directory"]["signature"], context)
-        assert set(d["entries"]) == {scope_hmac(INDEX_KEY, *sc) for sc in world["scopes"]}
+        assert d["index_kid"] == world["index"][1]
+        assert set(d["entries"]) == {scope_hmac(world["index"][0], *sc) for sc in world["scopes"]}
         for sc, s in world["scopes"].items():
             m = verify_statement(members, "manifest", s["manifest"]["statement"], s["manifest"]["signature"], context)
             assert d["entries"][m["scope_hmac"]] == (m["counter"], sha256(s["manifest"]["statement"]), m["kid"])
@@ -2811,6 +2896,8 @@ def build_commits(members):
         op = ch[0]
         if op == "names":
             return {"change": op, "content": content_vector(dict(ch[1], kind="names"))}
+        if op == "new_index_key":
+            return {"change": op, "key": ch[1].hex(), "kid": ch[2]}
         out = {"change": op, "scope": scope_json(ch[1])}
         if op in ("put", "delete", "remove_sessions"):
             out["ref"] = ch[2]
@@ -2878,7 +2965,7 @@ def build_commits(members):
         directory = directory_statement(ACCOUNT, SIGNER, d["counter"] + 1, INDEX_KID,
                                         [(x, *pin) for x, pin in pins.items()])
         return apply(world, [], {
-            "directory": directory, "deleted_scopes": [], "deleted_rows": [],
+            "index": index, "directory": directory, "deleted_scopes": [], "deleted_rows": [],
             "manifests": [{"scope": G, "scope_hmac": sh, "kid": kid, "key": key, "statement": manifest}],
             "rows": [{"scope": G, "name_hmac": nh, "ref": NAMES_LIST, "value_c1": v_c1, "name_c1": n_c1,
                       "statement": row_statement(ACCOUNT, SIGNER, sh, kid, nh, version, ct_hash(v_c1),
@@ -2916,6 +3003,7 @@ def build_commits(members):
                  "kid": g["kid"], "dir_counter": g["dir_counter"]}
                 for g in out["grants"]
             ],
+            "size": out["size"],
         }
         cases.append(vector)
         worlds[name] = apply(world, changes, out)
@@ -3131,6 +3219,70 @@ def build_commits(members):
         "the_last_session_ended", "a_connection_ticked_as_a_whole", "another_connection_ticked",
         "only_the_secret_changed",
     ]
+
+    # A new index key, on the account of `a_session_ended`: three scopes.
+    new_index_keys = [(b"\x2a" * 32, "0a1b2c3d"), (b"\x2b" * 32, "1b2c3d4e")]
+    three = worlds["a_session_ended"]
+    assert {sc: sorted(r["ref"] for r in s["rows"].values()) for sc, s in three["scopes"].items()} == {
+        G: [fish, NAMES_LIST], P: [conn], H: [conn]}
+
+    def versions(world):
+        return {(sc, r["ref"]): parse_row(r["statement"])["version"]
+                for sc, s in world["scopes"].items() for r in s["rows"].values()}
+
+    rotated = commit(
+        "a_new_index_key",
+        "Not on the history's state: on the state after `a_session_ended`, the index key is replaced, and "
+        "nothing else. The commit is given the whole account, every scope with every stored row, and "
+        "writes it again under the new names: each value and display name sealed again at its version "
+        "under its scope's own key, every manifest at the new directory's counter (its scope_hmac never "
+        "appeared before), and a directory at the new kid that lists only the new scope_hmacs. The old "
+        "ones are deleted with their rows, and every key is to grant again, as a scope grant names its "
+        "scope_hmac.",
+        three, [(G, "all"), (P, "all"), (H, "all")],
+        [("new_index_key", *new_index_keys[0])],
+        "fresh", 4,
+    )
+    after = worlds["a_new_index_key"]
+    assert counters(three)[0] == 4 and counters(after) == (5, {G: 5, P: 5, H: 5})
+    assert versions(after) == versions(three)
+    assert [(g["type"], g["kid"]) for g in rotated["grants"]][0] == ("index", new_index_keys[0][1])
+    assert {(g["scope"], g["kid"]) for g in rotated["grants"][1:]} == {(sc, keys[sc][1]) for sc in (G, P, H)}
+    assert len(rotated["deleted_scopes"]) == 3 and not rotated["deleted_rows"]
+    # A removed host: its own scope goes, and the scopes it held a key of
+    # get new keys, which change_calls_for names.
+    old_host = ("host", "host-old")
+    old_host_key = (b"\x19" * 32, "8192a3b4")
+    next_global_key = (b"\x1a" * 32, "92a3b4c5")
+    four = unrecorded(
+        three, [(G, [NAMES_LIST])],
+        [("add_scope", old_host, *old_host_key),
+         ("put", old_host, conn, dict(agora("0f1e2d3c4b5a69788796a5b4c3d2e1f0"), sessions=[SESSION_A]))],
+        0x7D,
+    )
+    assert change_calls_for(list_view(["dev-1", "host-old"], []), list_view(["dev-1"], []), set(four["scopes"])) == {
+        "index_key": True, "new_keys": [G], "deleted": [old_host]}
+    removal = commit(
+        "a_host_was_removed",
+        "Not on the history's state: on the state after `a_session_ended` with the scope of a second host, "
+        "host-old, and its one sessions row. That host was removed from the account, so in one commit its "
+        "scope is deleted, `global`, whose key it held, gets a new key, and the index key is replaced: "
+        "each row of `global` is sealed once, under its new key and its new name. The deleted scope is "
+        "given with its row, as every scope is.",
+        four, [(G, "all"), (P, "all"), (H, "all"), (old_host, "all")],
+        [("new_index_key", *new_index_keys[1]), ("delete_scope", old_host), ("new_key", G, *next_global_key)],
+        "fresh", 4,
+    )
+    after = worlds["a_host_was_removed"]
+    assert counters(four)[0] == 5 and counters(after) == (6, {G: 6, P: 6, H: 6})
+    assert {k: v for k, v in versions(four).items() if k[0] != old_host} == versions(after)
+    assert {(g["scope"], g["kid"]) for g in removal["grants"]} == {
+        (None, new_index_keys[1][1]), (G, next_global_key[1]), (P, keys[P][1]), (H, keys[H][1])}
+    assert len(removal["deleted_scopes"]) == 4 and not removal["deleted_rows"]
+    # What a host reads after each: the committed directory before it, and
+    # the account after it.
+    rotations = [{"name": name, "before": before, "after": worlds[name], "scope": G, "ref": fish, "value": "fa-key-1"}
+                 for name, before in (("a_new_index_key", three), ("a_host_was_removed", four))]
 
     # ------------------------------------------------------- the refusals
     refused = []
@@ -3428,6 +3580,74 @@ def build_commits(members):
         {"directory": signed(at_cap), "scopes": {}}, [], [("add_scope", G, *keys[G])],
         "counter_refused", "counter is above 2^62",
     )
+    whole = [(G, "all"), (P, "all"), (H, "all")]
+    refuse(
+        "a_new_index_key_beside_another_change",
+        "A new index key and a row put in one commit: beside it only scopes are deleted or given new keys.",
+        w4, whole, [("new_index_key", *new_index_keys[0]), ("put", P, conn, agora(CERTIFICATE))],
+        "malformed", "beside a new index key a commit only deletes scopes and gives scopes new keys",
+    )
+    refuse(
+        "a_new_index_key_at_a_used_kid",
+        "A new index key at the kid of the one it replaces.",
+        w4, whole, [("new_index_key", new_index_keys[0][0], INDEX_KID)],
+        "mismatch", "the new index key's kid was used before",
+    )
+    refuse(
+        "a_new_index_key_without_a_scope",
+        "A new index key, the commit not given the project's scope: its rows would be lost.",
+        w4, [(G, "all"), (H, "all")], [("new_index_key", *new_index_keys[0])],
+        "mismatch",
+        f"a new index key renames every scope: the commit lacks {scope_hmac(INDEX_KEY, *P).hex()}",
+    )
+    refuse(
+        "a_new_index_key_without_a_row",
+        "A new index key, the commit given the project's scope without its one row.",
+        w4, [(G, "all"), (P, []), (H, "all")], [("new_index_key", *new_index_keys[0])],
+        "mismatch",
+        f"a new index key renames every row: the commit lacks "
+        f"{name_hmac(INDEX_KEY, scope_hmac(INDEX_KEY, *P), conn).hex()} of the scope {scope_hmac(INDEX_KEY, *P).hex()}",
+    )
+
+    # ------------------------------------------------------------ the size
+    # The account's first commit: a host's scope with rows of the largest
+    # value, the last one's length bringing the commit to the bound.
+    largest = 1 + MAX_SEALED - len(sealed_json(dict(named_value("x"), sessions=[SESSION_A])))
+
+    def size_commit(rows, last):
+        """The commit's size, and the refusal's reason or None."""
+        changes = [("add_scope", H, *keys[H])]
+        for i in range(rows):
+            value = "x" * (last if i == rows - 1 else largest)
+            changes.append(("put", H, f"LARGE_{i:03}", dict(named_value(value), sessions=[SESSION_A])))
+        nonces = [bytes([0x3F]) * 22 + i.to_bytes(2, "big") for i in range(2 * rows)]
+        try:
+            return commit_model(members, ACCOUNT, SIGNER, index, None, [], changes, nonces)["size"], None
+        except Refused as r:
+            assert r.cls == "too_large"
+            return int(r.reason.split()[-2]), r.reason
+
+    (one, _), (two, _) = size_commit(1, largest), size_commit(2, largest)
+    rows = (MAX_COMMIT_SIZE - one) // (two - one) + 2
+    # Each 3 bytes of a value are 4 characters of its c1. text.
+    last = largest - (size_commit(rows, largest)[0] - MAX_COMMIT_SIZE) // 4 * 3
+    under, over = size_commit(rows, last), size_commit(rows, last + 3)
+    assert (under, over[0]) == ((MAX_COMMIT_SIZE, None), MAX_COMMIT_SIZE + 4)
+    size = {
+        "about": (
+            "The most a commit puts into the Station's request, `max` bytes: an account's first commit adds "
+            "`scope` with `key` and puts `rows` named values for `session` in it, LARGE_000, LARGE_001 and so "
+            "on, each `largest` letters x long (its sealed value is 65,536 bytes) but the last, which is "
+            "`last` long. `size` is the count of the commit taken; the other is refused."
+        ),
+        "max": MAX_COMMIT_SIZE,
+        "scope": scope_json(H), "key": keys[H][0].hex(), "kid": keys[H][1], "session": SESSION_A,
+        "rows": rows, "largest": largest,
+        "cases": [
+            {"last": last, "size": under[0]},
+            {"last": last + 3, "class": "too_large", "reason": over[1]},
+        ],
+    }
 
     # --------------------------------------------------------- the grants
     device_pub = x25519_public(DEVICE_SECRET)
@@ -3500,19 +3720,22 @@ def build_commits(members):
     held["keys"].append({"scope": scope_json(R), "class": "mismatch",
                          "reason": "the directory doesn't hold the scope"})
 
-    return {
+    return rotations, {
         "about": (
             "A manager's commits, built by the core's commit builder: `cases` is one history from an account "
-            "with no directory, each case on the state the one before left, but the last, whose `about` says "
-            "which state it is on. A case gives the builder the "
+            "with no directory, each case on the state the one before left, but the last three, whose `about` "
+            "says which state each is on. A case gives the builder the "
             "current `directory`, the `scopes` it touches (each with its key, its manifest as that directory "
-            "pins it and the stored rows the commit needs: every row of a scope that gets a new key, the row "
+            "pins it and the stored rows the commit needs: every row of a scope that gets a new key, "
+            "every scope with every row for a new index key, the row "
             "of the list of names for a commit that puts or deletes a row, deletes a scope or changes the "
             "list, a row whose sessions it changes, a connection's committed row for its new version to be "
             "routine) and the `changes`; `nonces` are taken two per sealed row, "
-            "the value's then the display name's, rows by scope_hmac then name_hmac. `expect` is the whole "
+            "the value's then the display name's, rows by scope_hmac then name_hmac (those the commit "
+            "writes). `expect` is the whole "
             "commit: the confirmation to ask (routine: none), the rows, each touched manifest once and the "
-            "directory with their statements and signatures, what is deleted, and the keys to grant. "
+            "directory with their statements and signatures, what is deleted, the keys to grant, and `size`, "
+            "what the commit puts into the Station's request, in bytes (its bound is the section `size`). "
             "`refused` cases give a class and a reason; a scope there whose manifest another directory pins "
             "carries it as `pinned_by`, and one given under another scope's name says whose manifest it is "
             "as `manifest_of`. `grants` seal the first commit's keys and the host scope's key of "
@@ -3522,6 +3745,7 @@ def build_commits(members):
         "index": {"key": INDEX_KEY.hex(), "kid": INDEX_KID},
         "cases": cases,
         "refused": refused,
+        "size": size,
         "grants": grants,
         "grants_refused": grants_refused,
         "held": held,
@@ -3829,12 +4053,15 @@ def build_refusals(members, context, scopes, rows, by_scope, manifest_bytes, dir
     return out, at_cap
 
 
-def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants):
-    """Whole reads of the repo's ANTHROPIC_API_KEY: this read's grants
-    (indexes into `grants`), the floor, the directory (and, once, the
-    directory fetched again), the repo's manifest and the row; each case
-    breaks one rule or shows one path. The outcome is derived by
-    `read_model`."""
+def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, directory, grants, rotations):
+    """Whole reads of one name in one scope: this read's grants (indexes
+    into `grants`), the floor, the directory (and, once, the directory
+    fetched again), the scope's manifest and the row; each case breaks one
+    rule or shows one path. All but the last are of the repo's
+    ANTHROPIC_API_KEY; the last are of an account after a new index key
+    (`rotations`), by a host whose floor is the directory before it. The
+    outcome is derived by `read_model`; `value` is what a read that passes
+    opens."""
     row = rows[2]
     p_scope = scopes["repo"]
     p_kid = SCOPE_KEYS["repo"][1]
@@ -3846,6 +4073,8 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
         return {"statement": statement.hex(), "signature": p256_sign(SIGNER_SECRET, statement).hex()}
 
     base = {
+        "scope": scope_json(("repo", REPO_KEY)),
+        "name": row["name"],
         "scope_hmac": p_scope.hex(),
         "name_hmac": row["name_hmac"],
         "floor": {"counter": 0, "hash": None},
@@ -3894,6 +4123,26 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
         ("a row older than its manifest entry", {"row": signed(old), "value_c1": old_v, "name_c1": old_n}, 6),
         ("a row whose scope_hmac isn't its manifest's", {"row": signed(wrong_scope_row)}, 6),
     ]
+    for rotation in rotations:
+        before, after, scope, ref = (rotation[k] for k in ("before", "after", "scope", "ref"))
+        state = after["scopes"][scope]
+        stored = next(r for r in state["rows"].values() if r["ref"] == ref)
+        committed = before["directory"]["statement"]
+        cases.append((
+            f"after a new index key (the commit `{rotation['name']}`): the directory above the floor, at the "
+            "new index kid, and the name under the new index key",
+            {"scope": scope_json(scope), "name": ref,
+             "scope_hmac": scope_hmac(after["index"][0], *scope).hex(),
+             "name_hmac": parse_row(stored["statement"])["name_hmac"].hex(),
+             "floor": {"counter": parse_directory(committed)["counter"], "hash": sha256(committed).hex()},
+             "grant_refs": rotation["grant_refs"],
+             "directory": signed(after["directory"]["statement"]),
+             "manifest": signed(state["manifest"]["statement"]),
+             "row": signed(stored["statement"]),
+             "value_c1": stored["value_c1"], "name_c1": stored["name_c1"]},
+            0,
+        ))
+    values = {row["name"]: row["value"], **{rotation["ref"]: rotation["value"] for rotation in rotations}}
     out = []
     for name, over, want in cases:
         c = dict(base, **over)
@@ -3913,6 +4162,8 @@ def build_reads(members, context, scopes, rows, by_scope, manifest_bytes, pins, 
                 model[part] = {k: bytes.fromhex(v) for k, v in c[part].items()}
         expect = read_model(members, context, model)
         assert expect["exit"] == want, (name, expect)
+        if want == 0:
+            expect["value"] = values[c["name"]]
         out.append(dict({"case": name}, **c, expect=expect))
     return out
 
