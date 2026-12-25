@@ -135,11 +135,12 @@ impl Project {
         let asked = named.to_string();
         let found = lookups
             .read(
+                vec![reference(named).unwrap_or(named).to_string()],
                 &Told::default(),
                 ask,
                 move |reader, order, defaults| match reference(&asked) {
                     Some(word) => reader.find(order, word, defaults, &Take::Content),
-                    None => reader.of_app_id(order, &asked),
+                    None => reader.of_app_id(Some(order), &asked),
                 },
             )
             .await?;
@@ -180,6 +181,7 @@ impl Project {
         };
         let found = lookups
             .read(
+                vec![word.clone()],
                 &Told::default(),
                 AskUnlock::Never,
                 move |reader, order, defaults| {
@@ -221,6 +223,7 @@ impl Values {
         }
         lookups
             .read(
+                words.iter().cloned().collect(),
                 &Told::default(),
                 AskUnlock::Never,
                 move |reader, order, defaults| {

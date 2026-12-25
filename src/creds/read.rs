@@ -988,10 +988,10 @@ impl Reader<'_> {
     }
 
     /// The commands that show or name credentials: the list of names, read
-    /// as any row is, and what of it a lookup in `order` can use. In a
-    /// session, the rows of this host the list doesn't name are looked at:
-    /// one may be kept to it.
-    pub fn names(&self, order: &[Scope]) -> Result<Listing, Failure> {
+    /// as any row is, and what of it a lookup in `order` can use. With
+    /// `kept`, in a session, the rows of this host the list doesn't name are
+    /// looked at too: one may be kept to it.
+    pub fn names(&self, order: &[Scope], kept: bool) -> Result<Listing, Failure> {
         let read = self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             let list = reader.names_list(&mut walk)?;
             let mut usable = Usable::default();
@@ -1008,7 +1008,7 @@ impl Reader<'_> {
                     Err(_) => break,
                 }
             }
-            if let Some(host) = host.filter(|_| reader.place.session.is_some()) {
+            if let Some(host) = host.filter(|_| kept && reader.place.session.is_some()) {
                 usable.session = reader.kept_to_session(&mut walk, host, &list, &usable)?;
             }
             Ok(Listing { list, usable })
@@ -1060,11 +1060,6 @@ impl Reader<'_> {
         Ok(kept)
     }
 
-    /// Whether the owner denied the caller's session `word`.
-    fn denies(&self, word: &str) -> bool {
-        self.denied.iter().any(|d| d.eq_ignore_ascii_case(word))
-    }
-
     /// The credential `word` means (a reference, or a service alone by its
     /// default, `defaults` being this host's), `take`n in the first scope
     /// of `order` that has it (designs/credentials.md "Lookup").
@@ -1075,15 +1070,12 @@ impl Reader<'_> {
         defaults: &[HostDefault],
         take: &Take,
     ) -> Result<Found, Failure> {
-        if self.denies(word) {
-            return Err(Failure::denied(word));
-        }
         let words = self.words();
         self.walk(order, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
             let reference = meant(&list, defaults, word, self.place)?;
-            if reader.denies(reference.as_str()) {
+            if is_denied(reader.denied, reference.as_str()) {
                 return Err(Failure::denied(reference.as_str()).into());
             }
             let mut listed = Vec::new();
@@ -1117,13 +1109,13 @@ impl Reader<'_> {
     }
 
     /// The Agora connection whose App ID is `app_id`, among those a lookup
-    /// in `order` finds; exit 3 when it is none of them.
-    pub fn of_app_id(&self, order: &[Scope], app_id: &str) -> Result<Found, Failure> {
-        if self.denies(app_id) {
-            return Err(Failure::denied(app_id));
-        }
+    /// in `order` finds, or with none, among those in any scope this host
+    /// has the key of; exit 3 when it is none of them.
+    pub fn of_app_id(&self, order: Option<&[Scope]>, app_id: &str) -> Result<Found, Failure> {
         let none = || Failure::no_access(format!("no Agora connection has the App ID {app_id}"));
-        self.walk(order, &[NAMES_LIST], |reader, mut walk| {
+        let this_host = Scope::Host(self.device.device_id.clone());
+        let scopes = order.unwrap_or(&[Scope::Global]);
+        self.walk(scopes, &[NAMES_LIST], |reader, mut walk| {
             reader.prefetch(&mut walk)?;
             let list = reader.names_list(&mut walk)?;
             for entry in list.entries() {
@@ -1133,18 +1125,27 @@ impl Reader<'_> {
                 if !is_agora(reference) {
                     continue;
                 }
+                let lookups: Vec<&[Scope]> = match order {
+                    Some(order) => vec![order],
+                    None => (entry.scopes().iter())
+                        .chain([&this_host])
+                        .map(std::slice::from_ref)
+                        .collect(),
+                };
                 let index = reader.index(walk.opened)?;
-                let hmacs = reader.hmacs(&index, order, &[reference.as_str()])?;
-                match reader.lookup(&mut walk, order, &hmacs, reference, &Take::Content) {
-                    Ok(Some(found)) if found.app_id() == Some(app_id) => {
-                        if reader.denies(reference.as_str()) {
-                            return Err(Failure::denied(reference.as_str()).into());
+                for scopes in lookups {
+                    let hmacs = reader.hmacs(&index, scopes, &[reference.as_str()])?;
+                    match reader.lookup(&mut walk, scopes, &hmacs, reference, &Take::Content) {
+                        Ok(Some(found)) if found.app_id() == Some(app_id) => {
+                            if is_denied(reader.denied, reference.as_str()) {
+                                return Err(Failure::denied(reference.as_str()).into());
+                            }
+                            return Ok(found);
                         }
-                        return Ok(found);
+                        // Another project's, or one this host can't use.
+                        Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
+                        Err(stop) => return Err(stop),
                     }
-                    // Another project's, or one this host can't use.
-                    Ok(_) | Err(Stop::Fail(Failure { exit: 3, .. })) => {}
-                    Err(stop) => return Err(stop),
                 }
             }
             Err(none().into())
@@ -1356,11 +1357,16 @@ impl Reader<'_> {
     }
 }
 
+/// Whether `word` is one of `denied`, what the owner denied a session.
+pub fn is_denied(denied: &[String], word: &str) -> bool {
+    denied.iter().any(|d| d.eq_ignore_ascii_case(word))
+}
+
 /// What `word` means (designs/credentials.md "Lookup"): the credential of
 /// that name or reference in `list`, else what the service `word` alone
 /// means at `place`. Exit 2 when the list has neither; exit 1 with the
 /// choices when the service has several credentials and no default.
-fn meant(
+pub(super) fn meant(
     list: &NamesList,
     defaults: &[HostDefault],
     word: &str,

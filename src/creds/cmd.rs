@@ -43,6 +43,7 @@ use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Lookup, Told, UNTOLD, Words};
 use super::read::{
     DENIED, Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Take, Usable,
+    is_denied, meant,
 };
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
@@ -276,31 +277,32 @@ pub fn read_again(request: &CredRequest) -> Result<(), Failure> {
         repo: request.repo.clone(),
         project: request.project_id.clone(),
     };
-    let lookup = Lookup::from(place, &local)?;
-    let agent = ready(running_agent(), lookup.place.session.as_deref())?;
-    let station = station(&src, &local)?;
-    let reader = local.reader(station.as_ref(), agent.as_ref(), &lookup.place);
-    asked_for(
-        &reader,
-        &lookup.order,
-        &request.reference,
-        &held_defaults(&local)?,
-    )
-    .map(drop)
+    let Lookup { place, order } = Lookup::from(place, &local)?;
+    read_now(&src, &local, &place, |reader| {
+        asked_for(reader, &order, &request.reference).map(drop)
+    })
 }
 
-/// The credential a request names by `word`: a reference, a service or an App
-/// ID.
-pub fn asked_for(
-    reader: &Reader<'_>,
-    order: &[Scope],
-    word: &str,
-    defaults: &[HostDefault],
-) -> Result<Found, Failure> {
-    match reader.find(order, word, defaults, &Take::Content) {
-        Err(failure) if failure.exit == 2 && is_app_id(word) => reader.of_app_id(order, word),
+/// The credential a request asked for as `word`: a reference, or an App ID
+/// ([`asked_as`]).
+pub fn asked_for(reader: &Reader<'_>, order: &[Scope], word: &str) -> Result<Found, Failure> {
+    match reader.find(order, word, &[], &Take::Content) {
+        Err(failure) if failure.exit == 2 && is_app_id(word) => reader.of_app_id(Some(order), word),
         found => found,
     }
+}
+
+/// One read by `step` from `place`, with the keys as they are now: no unlock
+/// is asked for. Blocking.
+fn read_now<T>(
+    src: &crate::profile::Sources,
+    local: &Local,
+    place: &Place,
+    step: impl FnOnce(&Reader<'_>) -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let agent = ready(running_agent(), place.session.as_deref())?;
+    let station = station(src, local)?;
+    step(&local.reader(station.as_ref(), agent.as_ref(), place))
 }
 
 /// An App ID's form.
@@ -509,15 +511,20 @@ impl Lookups {
         Ok((src, local, caller))
     }
 
-    /// One read by `step`, given the scopes to look in, in order, and this
-    /// host's defaults. `ask`: when locked keys are asked for.
+    /// One read of `words` by `step`, given the scopes to look in, in order,
+    /// and this host's defaults. `ask`: when locked keys are asked for. For a
+    /// word the owner denied the session nothing is asked for or read.
     pub async fn read<T: Send + 'static>(
         &self,
+        words: Vec<String>,
         told: &Told,
         ask: AskUnlock,
         step: impl FnOnce(&Reader<'_>, &[Scope], &[HostDefault]) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         let (src, local, caller) = self.started().await?;
+        if let Some(word) = words.iter().find(|word| is_denied(&caller.denied, word)) {
+            return Err(Failure::denied(word));
+        }
         let session = caller.place.as_ref().and_then(|p| p.session.clone());
         let lookup = match looked(&local, &caller, told).await {
             // Judged again once the keys are unlocked: a locked host may
@@ -596,9 +603,12 @@ async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Look
 /// contract's exit code with the reason on stderr.
 pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
     let found = Lookups::default()
-        .read(&told, AskUnlock::Session, move |reader, order, defaults| {
-            reader.find(order, &word, defaults, &Take::Content)
-        })
+        .read(
+            vec![word.clone()],
+            &told,
+            AskUnlock::Session,
+            move |reader, order, defaults| reader.find(order, &word, defaults, &Take::Content),
+        )
         .await
         .map_err(exit)?;
     let reference = found.reference.as_str();
@@ -647,19 +657,17 @@ fn held_defaults(local: &Local) -> Result<Vec<HostDefault>, Failure> {
 /// The list of names for `lookup`, and what of it that lookup can use: read
 /// fresh, or the copy this host last read, with a line on stderr, when the
 /// keys are locked or the Station can't be reached (which scopes are granted,
-/// and what is kept to a session, isn't known then).
+/// and what is kept to a session, isn't known then). `kept`: with what is
+/// kept to the session ([`Reader::names`]).
 fn names_from(
     src: &crate::profile::Sources,
     local: &Local,
     lookup: &Lookup,
+    kept: bool,
 ) -> Result<(NamesList, Option<Usable>), Failure> {
-    let fresh = ready(running_agent(), lookup.place.session.as_deref()).and_then(|agent| {
-        let station = station(src, local)?;
-        local
-            .reader(station.as_ref(), agent.as_ref(), &lookup.place)
-            .names(&lookup.order)
-    });
-    let failure = match fresh {
+    let failure = match read_now(src, local, &lookup.place, |reader| {
+        reader.names(&lookup.order, kept)
+    }) {
         Ok(listing) => return Ok((listing.list, Some(listing.usable))),
         Err(failure) => failure,
     };
@@ -691,7 +699,7 @@ pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
     }
     .map_err(exit)?;
     let out = off_runtime(move || {
-        let (list, usable) = names_from(&src, &local, &lookup)?;
+        let (list, usable) = names_from(&src, &local, &lookup, true)?;
         let defaults = held_defaults(&local)?;
         listed(
             &list,
@@ -720,7 +728,7 @@ pub async fn usable_here() -> Result<Vec<Entry>, Failure> {
     let (src, local, caller) = Lookups::default().started().await?;
     let lookup = looked(&local, &caller, &Told::default()).await?;
     off_runtime(move || {
-        let (list, usable) = names_from(&src, &local, &lookup)?;
+        let (list, usable) = names_from(&src, &local, &lookup, true)?;
         let here = Here {
             words: local.words(&lookup.place),
             order: &lookup.order,
@@ -807,8 +815,7 @@ impl Here<'_> {
     /// that is known.
     fn has(&self, entry: &Entry) -> bool {
         let reference = entry.reference().as_str();
-        let denied = |d: &String| d.eq_ignore_ascii_case(reference);
-        !self.denied.iter().any(denied)
+        !is_denied(self.denied, reference)
             && match self.usable {
                 Some(usable) => usable.has(entry),
                 None => self.named(entry),
@@ -928,7 +935,7 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
         if clear {
             return cleared(&local, &at.place, &word);
         }
-        let (list, usable) = names_from(&src, &local, &at)?;
+        let (list, usable) = names_from(&src, &local, &at, false)?;
         if word.contains(':') || list.has_name(&word) {
             return set(&local, &at.place, &list, &word);
         }
@@ -947,9 +954,9 @@ pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `atem cred request NAME --why "…"`: asks the managers for access to what
-/// `word` names, and prints the id of the open request. In a session the
-/// answer comes as a line of Atem's into it.
+/// `atem cred request NAME --why "…"`: asks the managers for access to the
+/// credential `word` means here ([`asked_as`]), and prints the id of the open
+/// request. In a session the answer comes as a line of Atem's into it.
 pub async fn request(word: String, why: String) -> anyhow::Result<()> {
     if !why_ok(&why) {
         return Err(Exit {
@@ -961,10 +968,16 @@ pub async fn request(word: String, why: String) -> anyhow::Result<()> {
         .into());
     }
     let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
+    let lookup = looked(&local, &caller, &Told::default()).await;
+    let lookup = lookup.map_err(exit)?;
     let reference = off_runtime(move || {
-        let lookup = Lookup::from(caller.place.unwrap_or_default(), &local)?;
-        let (list, _) = names_from(&src, &local, &lookup)?;
-        named_by(&list, &word)
+        let (list, _) = names_from(&src, &local, &lookup, false)?;
+        let place = &lookup.place;
+        asked_as(&list, &held_defaults(&local)?, &word, place, || {
+            let of_app_id = |reader: &Reader<'_>| reader.of_app_id(None, &word);
+            let found = read_now(&src, &local, place, of_app_id);
+            found.ok().map(|found| found.reference)
+        })
     })
     .await
     .map_err(exit)?;
@@ -982,17 +995,33 @@ pub async fn request(word: String, why: String) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What a request for `word` names, as `list` has it: a reference, a service,
-/// or an App ID, which a connection to Agora has and no list says.
-pub fn named_by(list: &NamesList, word: &str) -> Result<String, Failure> {
-    let is = |name: &&str| name.eq_ignore_ascii_case(word);
-    let references = || list.entries().iter().map(|e| e.reference());
-    let services = || list.entries().iter().filter_map(Entry::service);
-    let named = references().map(Reference::as_str).find(is);
-    named
-        .or_else(|| services().find(is))
-        .or_else(|| (is_app_id(word) && references().any(is_agora)).then_some(word))
-        .map(str::to_owned)
+/// What a request for `word` asks for: the credential `atem cred get` looks
+/// for by it at `place` ([`meant`]), so that the open request, the owner's
+/// answer and the lookups have one name for it. An App ID, which the list
+/// doesn't say, is its connection's reference when this host can tell which
+/// has it (`connection`: one whose key it holds, read now). When it can't, it
+/// is asked for as the App ID: the one case in which a session can ask for a
+/// credential under two names, and again by one after the other was denied.
+pub fn asked_as(
+    list: &NamesList,
+    defaults: &[HostDefault],
+    word: &str,
+    place: &Place,
+    connection: impl FnOnce() -> Option<Reference>,
+) -> Result<String, Failure> {
+    let listed = || list.entries().iter().map(Entry::reference);
+    let reference = match meant(list, defaults, word, place) {
+        Err(failure) if failure.exit == 2 && is_app_id(word) && listed().any(is_agora) => {
+            match connection() {
+                Some(reference) => reference,
+                None => return Ok(word.to_owned()),
+            }
+        }
+        meant => meant?,
+    };
+    listed()
+        .find(|r| r.same(&reference))
+        .map(|r| r.as_str().to_owned())
         .ok_or_else(|| Failure::not_listed(word))
 }
 
