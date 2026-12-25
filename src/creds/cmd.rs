@@ -36,7 +36,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use super::Exit;
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Caller, Lookup, Place, Told, UNTOLD, Words};
-use super::read::{Failure, Found, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved};
+use super::read::{Failure, KeptRows, KeyFamily, LaunchRefusal, Reader, Resolved, Take};
 use super::station::{CredStation, DeviceView, HttpStation, RowView, StationError};
 use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
@@ -83,6 +83,11 @@ impl Local {
     fn runtime_state(&self) -> PathBuf {
         crate::runtime::state_dir(self.cred.profile_dir())
     }
+
+    /// Whether session `sid` runs: it is gone once its worker's record is.
+    fn runs(&self, sid: &str) -> bool {
+        crate::runtime::worker::record_path(&self.runtime_state(), sid).exists()
+    }
 }
 
 fn not_ready(detail: impl Into<String>) -> Failure {
@@ -93,7 +98,7 @@ fn not_ready(detail: impl Into<String>) -> Failure {
 fn paired(src: &crate::profile::Sources) -> Result<crate::auth::PairedSession, Failure> {
     crate::auth::pairing_session_in(src).map_err(|_| {
         not_ready(crate::auth::pairing_gate_message_for(
-            "atem cred",
+            "A credential",
             crate::records::PairingRecord::load(&src.paths.pairing)
                 .ok()
                 .flatten()
@@ -333,24 +338,113 @@ pub fn message(failure: &Failure) -> String {
 }
 
 fn exit(failure: Failure) -> anyhow::Error {
-    Exit {
-        code: failure.exit,
-        message: format!("atem cred: {}", message(&failure)),
-    }
-    .into()
+    Exit::of("atem cred", &failure).into()
 }
 
-/// Step 1, then which session the command is in, as the runtime says: the
-/// running one, else one started here (`place::of_session`).
-async fn started() -> Result<(crate::profile::Sources, Arc<Local>, Caller), Failure> {
-    let src = crate::profile::Sources::current()
-        .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
-    let local = {
-        let src = src.clone();
-        Arc::new(off_runtime(move || local(&src)).await?)
-    };
-    let caller = place::of_session(RuntimeClient::reconnect().await).await?;
-    Ok((src, local, caller))
+/// How one command looks credentials up: from the session it is in, asked of
+/// the runtime once (the running one, else one started here), else from the
+/// current folder.
+#[derive(Default)]
+pub struct Lookups {
+    caller: tokio::sync::OnceCell<Caller>,
+}
+
+/// The environment variable a server's command hands its background process
+/// where it looks from ([`Caller`]): that process has left the session's
+/// process tree, so the runtime can't tell.
+pub const CALLER_ENV: &str = "ATEM_SERV_CALLER";
+
+impl Lookups {
+    /// A background server's: its command's ([`CALLER_ENV`]).
+    pub fn handed() -> Self {
+        let caller = std::env::var(CALLER_ENV)
+            .ok()
+            .and_then(|json| serde_json::from_str(&json).ok());
+        Self {
+            caller: tokio::sync::OnceCell::new_with(caller),
+        }
+    }
+
+    /// Hands them to `server`, a background process that takes them with
+    /// [`Lookups::handed`].
+    pub fn hand_to(&self, server: &mut std::process::Command) {
+        if let Some(json) = self
+            .caller
+            .get()
+            .and_then(|caller| serde_json::to_string(caller).ok())
+        {
+            server.env(CALLER_ENV, json);
+        }
+    }
+
+    /// Step 1, then where from. A session that ended (a server may outlive
+    /// it) no longer counts: what is kept to a session is for it while it
+    /// runs.
+    async fn started(&self) -> Result<(crate::profile::Sources, Arc<Local>, Caller), Failure> {
+        let src = crate::profile::Sources::current()
+            .map_err(|e| not_ready(format!("the atem config can't be read: {e:#}")))?;
+        let local = {
+            let src = src.clone();
+            Arc::new(off_runtime(move || local(&src)).await?)
+        };
+        let ask = || async { place::of_session(RuntimeClient::reconnect().await).await };
+        let mut caller = self.caller.get_or_try_init(ask).await?.clone();
+        if let Some(place) = &mut caller.place
+            && !place.session.as_ref().is_some_and(|sid| local.runs(sid))
+        {
+            place.session = None;
+        }
+        Ok((src, local, caller))
+    }
+
+    /// One read by `step`, given the scopes to look in, in order, and this
+    /// host's defaults. `ask`: locked keys are asked for from a terminal.
+    pub async fn read<T: Send + 'static>(
+        &self,
+        told: &Told,
+        ask: bool,
+        step: impl FnOnce(&Reader<'_>, &[Scope], &[HostDefault]) -> Result<T, Failure> + Send + 'static,
+    ) -> Result<T, Failure> {
+        let (src, local, caller) = self.started().await?;
+        let lookup = match looked(&local, &caller, told).await {
+            // Judged again once the keys are unlocked: a locked host may
+            // not be able to read what tells it.
+            Err(untold) if untold.code == UNTOLD => None,
+            lookup => Some(lookup?),
+        };
+        let station = {
+            let (src, local) = (src.clone(), local.clone());
+            // The Station before the agent: its `GET device` now, so a read
+            // that can't fetch (no answer, a refusal) never asks for an
+            // unlock (exit 1, nothing asked).
+            off_runtime(move || {
+                let station = station(&src, &local)?;
+                let first = station.device().map_err(Failure::station)?;
+                Ok(Probed {
+                    station,
+                    first: std::sync::Mutex::new(Some(first)),
+                })
+            })
+            .await?
+        };
+        let agent = match off_runtime(|| ready(running_agent())).await {
+            Err(failure) if failure.exit == 4 && ask && may_ask_unlock() => {
+                unlock(&src).await?;
+                off_runtime(|| ready(running_agent())).await?
+            }
+            other => other?,
+        };
+        let lookup = match lookup {
+            Some(lookup) => lookup,
+            None => looked(&local, &caller, told).await?,
+        };
+        off_runtime(move || {
+            let defaults = held_defaults(&local)?;
+            let reader = local.reader(&station, agent.as_ref(), &lookup.place);
+            step(&reader, &lookup.order, &defaults)
+        })
+        .await
+    }
 }
 
 /// Where a command told `told` looks from (`place::of_command`), in the
@@ -374,31 +468,25 @@ async fn looked(local: &Arc<Local>, caller: &Caller, told: &Told) -> Result<Look
 /// value's value, or an Agora connection's App ID, on stdout; or the
 /// contract's exit code with the reason on stderr.
 pub async fn get(word: String, told: Told) -> anyhow::Result<()> {
-    let found = find(word, told).await.map_err(exit)?;
-    let out = match &found.content {
-        OpenedContent::Value(value) => value.as_str(),
-        OpenedContent::Connection(public) => {
-            let agora = found
-                .reference
-                .service()
-                .is_some_and(|service| service.eq_ignore_ascii_case("Agora"));
-            match public.get("app_id").filter(|_| agora) {
-                Some(app_id) => app_id.as_str(),
-                None => {
-                    return Err(Exit {
-                        code: 1,
-                        message: format!(
-                            "atem cred: {} is a connection and has no value to print; `atem cred run` uses it",
-                            found.reference.as_str()
-                        ),
-                    }
-                    .into());
-                }
-            }
+    let found = Lookups::default()
+        .read(&told, true, move |reader, order, defaults| {
+            reader.find(order, &word, defaults, &Take::Content)
+        })
+        .await
+        .map_err(exit)?;
+    let reference = found.reference.as_str();
+    match (&found.content, found.app_id()) {
+        (OpenedContent::Value(value), _) => print_value(value),
+        (_, Some(app_id)) => print_value(app_id),
+        (OpenedContent::Connection(_), None) => Err(Exit {
+            code: 1,
+            message: format!(
+                "atem cred: {reference} is a connection and has no value to print; `atem cred run` uses it"
+            ),
         }
-        OpenedContent::Names(_) => return Err(exit(Failure::not_listed(found.reference.as_str()))),
-    };
-    print_value(out)
+        .into()),
+        _ => Err(exit(Failure::not_listed(reference))),
+    }
 }
 
 /// The value exactly; a newline after it only on a terminal, so `> file`
@@ -421,50 +509,6 @@ fn print_value(value: &str) -> anyhow::Result<()> {
                 message: format!("atem cred: the value couldn't be written to stdout: {e}"),
             })
         })
-}
-
-/// `get`'s read (`Reader::find`).
-async fn find(word: String, told: Told) -> Result<Found, Failure> {
-    let (src, local, caller) = started().await?;
-    let lookup = match looked(&local, &caller, &told).await {
-        // Judged again once the keys are unlocked: a locked host may not be
-        // able to read what tells it.
-        Err(untold) if untold.code == UNTOLD => None,
-        lookup => Some(lookup?),
-    };
-    let station = {
-        let (src, local) = (src.clone(), local.clone());
-        // The Station before the agent: its `GET device` now, so a read
-        // that can't fetch (no answer, a refusal) never asks for an unlock
-        // (exit 1, nothing asked).
-        off_runtime(move || {
-            let station = station(&src, &local)?;
-            let first = station.device().map_err(Failure::station)?;
-            Ok(Probed {
-                station,
-                first: std::sync::Mutex::new(Some(first)),
-            })
-        })
-        .await?
-    };
-    let agent = match off_runtime(|| ready(running_agent())).await {
-        Err(failure) if failure.exit == 4 && may_ask_unlock() => {
-            unlock(&src).await?;
-            off_runtime(|| ready(running_agent())).await?
-        }
-        other => other?,
-    };
-    let lookup = match lookup {
-        Some(lookup) => lookup,
-        None => looked(&local, &caller, &told).await?,
-    };
-    off_runtime(move || {
-        let defaults = held_defaults(&local)?;
-        local
-            .reader(&station, agent.as_ref(), &lookup.place)
-            .find(&lookup.order, &word, &defaults)
-    })
-    .await
 }
 
 /// The defaults set on this host.
@@ -507,7 +551,7 @@ fn names_from(
 /// `atem cred list [NAME or Service]`: what the list of names says, whether
 /// each can be used from here, and the defaults; never a value.
 pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
-    let (src, local, caller) = started().await.map_err(exit)?;
+    let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
     let lookup = match looked(&local, &caller, &told).await {
         Err(untold) if untold.code == UNTOLD => {
             eprintln!(
@@ -540,6 +584,20 @@ pub async fn list(word: Option<String>, told: Told) -> anyhow::Result<()> {
     }
     print!("{out}");
     Ok(())
+}
+
+/// The credentials a command here can use, by the list of names as
+/// [`names_from`] gives it (`atem serv convo --setup` offers them).
+pub async fn usable_here() -> Result<Vec<Entry>, Failure> {
+    let (src, local, caller) = Lookups::default().started().await?;
+    let lookup = looked(&local, &caller, &Told::default()).await?;
+    off_runtime(move || {
+        let (list, usable) = names_from(&src, &local, &lookup)?;
+        let here = usable.unwrap_or(lookup.order);
+        let among = |entry: &&Entry| entry.scopes().iter().any(|s| here.contains(s));
+        Ok(list.entries().iter().filter(among).cloned().collect())
+    })
+    .await
 }
 
 /// Where a listing is made from.
@@ -656,7 +714,7 @@ fn table(entries: &[&Entry], here: &Here<'_>) -> String {
 /// project, else this host; with the service alone, its credentials and the
 /// default in force.
 pub async fn default(word: String, clear: bool) -> anyhow::Result<()> {
-    let (src, local, caller) = started().await.map_err(exit)?;
+    let (src, local, caller) = Lookups::default().started().await.map_err(exit)?;
     let lookup = looked(&local, &caller, &Told::default()).await;
     let at = match caller.place {
         Some(session) => Lookup::from(session, &local),
@@ -737,15 +795,14 @@ pub fn cleared(local: &Local, place: &Place, word: &str) -> Result<String, Failu
     })
 }
 
-/// `names::set_default`, a session being gone once its worker's record is.
+/// `names::set_default`.
 fn write_default(
     local: &Local,
     service: &str,
     target: &Target,
     reference: Option<&Reference>,
 ) -> Result<Option<HostDefault>, Failure> {
-    let state = local.runtime_state();
-    let running = |sid: &str| crate::runtime::worker::record_path(&state, sid).exists();
+    let running = |sid: &str| local.runs(sid);
     let account = local.list.account_id();
     names::set_default(&local.cred, account, (service, target), reference, running)
         .map_err(|e| Failure::unavailable(format!("this host's defaults: {e:#}")))

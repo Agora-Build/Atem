@@ -12,7 +12,7 @@ use atem_client::credentials::{Change, Scope};
 use super::cmd::{self, Here, Local};
 use super::names::{self, HostDefault, Level, Target};
 use super::place::{self, Caller, Place, Told};
-use super::read::{Failure, Found, KeyFamily, Listing};
+use super::read::{Failure, Found, KeyFamily, Listing, Take};
 use super::scenario::{
     self, Account, Books, entry, for_sessions, put_connection, put_names, put_value, reference,
 };
@@ -20,6 +20,7 @@ use super::station::FileStation;
 use super::tests::{Host, private, value};
 use crate::memory::cred_keys::OpenedContent;
 use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+use crate::token::TokenSpec;
 
 const HOST: &str = "dev-1";
 const PROJECT: &str = "3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3";
@@ -28,6 +29,7 @@ const SESSION: &str = "ses-abcdefghij23";
 const OTHER_SESSION: &str = "ses-zyxwvutsrq76";
 /// The apps' app ids are 32 hex.
 const APP_ID: &str = "0123456789abcdef0123456789abcdef";
+const OTHER_APP_ID: &str = "00112233445566778899aabbccddeeff";
 
 fn repo() -> Scope {
     Scope::repo(REPO).unwrap()
@@ -93,7 +95,26 @@ impl Rig {
             &place.order(HOST).unwrap(),
             word,
             &self.defaults(),
+            &Take::Content,
         )
+    }
+
+    /// What `take` gives of the credential `word` at `place`, or the exit
+    /// and the message.
+    fn take(&self, place: &Place, word: &str, take: &Take) -> Result<Found, (u8, String)> {
+        self.local
+            .reader(&self.station(), &self.host.agent, place)
+            .find(&place.order(HOST).unwrap(), word, &self.defaults(), take)
+            .map_err(|failure| (failure.exit, cmd::message(&failure)))
+    }
+
+    /// The Agora connection with the App ID `app_id` at `place`.
+    fn of_app_id(&self, place: &Place, app_id: &str) -> Result<String, (u8, String)> {
+        self.local
+            .reader(&self.station(), &self.host.agent, place)
+            .of_app_id(&place.order(HOST).unwrap(), app_id)
+            .map(|found| found.reference.as_str().to_string())
+            .map_err(|failure| (failure.exit, cmd::message(&failure)))
     }
 
     /// The value `word` gives, or the exit and the message.
@@ -388,7 +409,9 @@ fn the_list_of_names_and_the_copy_kept() {
     let reader = local.reader(&station, &host.agent, &at);
     let refused = [
         reader.names(&order).unwrap_err(),
-        reader.find(&order, "KEY", &[]).unwrap_err(),
+        reader
+            .find(&order, "KEY", &[], &Take::Content)
+            .unwrap_err(),
     ];
     for failure in refused {
         assert_eq!((failure.exit, &failure.scope), (6, &Some(Scope::Global)));
@@ -520,6 +543,99 @@ fn a_connection_gives_its_public_fields_only() {
         assert_eq!(public, [("app_id", APP_ID)]);
         assert_eq!(found.reference.as_str().to_lowercase(), "agora:dev");
     }
+}
+
+/// What Atem's own code takes of a credential: a token its Agora connection
+/// signed, with the App ID and never the certificate; and what a start
+/// request carries in place of a reference. A row kept to another session
+/// gives neither.
+#[test]
+fn a_token_and_a_start_requests_values() {
+    let mut rig = Rig::new();
+    let global = Scope::Global;
+    let certificate = "fedcba9876543210fedcba9876543210";
+    let app_id = [("app_id", APP_ID)];
+    let secret = [("certificate", certificate)];
+    let openai = put_connection(&global, "OpenAI:work", &[], &[("api_key", "sk-1")]);
+    rig.books.commit(vec![
+        put_connection(&project(), "Agora:dev", &app_id, &secret),
+        put_connection(&global, "Agora:bare", &[("app_id", OTHER_APP_ID)], &[]),
+        for_sessions(
+            put_connection(&host(), "Agora:mine", &app_id, &secret),
+            &[SESSION],
+        ),
+        openai,
+        put_connection(&global, "Slack:bot", &[], &[("token", "xoxb-1")]),
+        put_value(&global, "KEY", "line 1\nline 2"),
+        put_names(
+            vec![
+                entry("Agora:dev", None, "", &[&project()]),
+                entry("Agora:bare", None, "", &[&global]),
+                entry("Agora:mine", None, "", &[]),
+                entry("OpenAI:work", None, "", &[&global]),
+                entry("Slack:bot", None, "", &[&global]),
+                entry("KEY", None, "", &[&global]),
+            ],
+            &[],
+        ),
+    ]);
+    let token = Take::Token(TokenSpec::Rtm {
+        user: "alice".into(),
+        expire_secs: 600,
+        issued_at: 0,
+    });
+    let signed = |place: &Place, word: &str| {
+        rig.take(place, word, &token).map(|found| {
+            assert!(!format!("{found:?}").contains(certificate));
+            let OpenedContent::Token { token, app_id } = found.content else {
+                panic!("not a token")
+            };
+            assert!(atem_core::token::verify_token_signature(&token, certificate).unwrap());
+            app_id
+        })
+    };
+    assert_eq!(signed(&in_repo(), "Agora:dev").unwrap(), APP_ID);
+    assert_eq!(signed(&in_session(SESSION), "Agora:mine").unwrap(), APP_ID);
+    let kept = signed(&in_session(OTHER_SESSION), "Agora:mine").unwrap_err();
+    assert_eq!(kept.0, 3, "{kept:?}");
+    for word in ["Agora:bare", "OpenAI:work", "KEY"] {
+        let (exit, text) = signed(&in_repo(), word).unwrap_err();
+        assert_eq!(exit, 1);
+        assert!(
+            text.ends_with(&format!("{word} has no certificate")),
+            "{text}"
+        );
+    }
+
+    let key = |word: &str| {
+        let found = rig.take(&in_repo(), word, &Take::Key)?;
+        Ok::<_, (u8, String)>(value(&found).to_string())
+    };
+    assert_eq!(key("KEY").unwrap(), "line 1\nline 2");
+    assert_eq!(key("OpenAI").unwrap(), "sk-1");
+    assert_eq!(key("Agora:dev").unwrap(), APP_ID);
+    let (exit, text) = key("Slack:bot").unwrap_err();
+    assert!(
+        exit == 1 && text.ends_with("Slack:bot has no api_key"),
+        "{text}"
+    );
+
+    // By the App ID: among those of the place, a session's own included.
+    assert_eq!(rig.of_app_id(&in_repo(), APP_ID).unwrap(), "Agora:dev");
+    let nowhere = Place::default();
+    assert_eq!(rig.of_app_id(&nowhere, OTHER_APP_ID).unwrap(), "Agora:bare");
+    assert_eq!(
+        rig.of_app_id(&nowhere, APP_ID).unwrap_err(),
+        (
+            3,
+            format!("No access here: no Agora connection has the App ID {APP_ID}")
+        )
+    );
+    let session = Place {
+        session: Some(SESSION.into()),
+        ..nowhere
+    };
+    assert_eq!(rig.of_app_id(&session, APP_ID).unwrap(), "Agora:mine");
 }
 
 /// `atem cred default`: set for the session, the project or this host, by

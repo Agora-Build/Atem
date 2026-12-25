@@ -6,7 +6,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Deserialize a user-id field that's either a TOML string or a TOML
@@ -81,6 +81,12 @@ pub struct ConvoConfig {
     /// `[atem]` block — atem-local control surface (HIPAA routing,
     /// geofence, avatar opt-in, encryption). See `AtemSection`.
     pub atem: Option<AtemSection>,
+
+    /// The file's `credential:` references (designs/credentials.md
+    /// "Connections on the host"). Everything else here keeps them as the
+    /// file writes them; a start request gets their values.
+    #[serde(skip)]
+    pub references: BTreeSet<String>,
 }
 
 /// One ConvoAI REST environment. The `/join` (etc.) URL is built as
@@ -140,6 +146,9 @@ pub fn default_environments() -> Vec<EnvDef> {
 #[derive(Debug, Deserialize, Default, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct AtemSection {
+    /// The Agora project the agents run in ([`ConvoConfig::app_id`]).
+    pub app_id: Option<String>,
+
     /// RTC channel name. Auto-generated when omitted as
     /// `atem-convo-<app_id[..12]>-<ts>-<rand4>`. Overridable via
     /// `--channel`. Forwarded to ConvoAI's /join as `properties.channel`.
@@ -220,18 +229,50 @@ pub struct EncryptionConfig {
 }
 
 impl ConvoConfig {
-    /// If `[agent.avatar.params]` carries both `agora_appid` and
-    /// `agora_app_cert`, return them. These are used by the caller to
-    /// mint a fresh avatar RTC token (akool and similar vendors run
-    /// their video in their OWN Agora project, not the user's, so we
-    /// need a token scoped to that appid). Returns None when the user
-    /// has pre-minted a token and put it in `agora_token` directly.
-    pub fn avatar_mint_credentials(&self) -> Option<(String, String)> {
-        let av = self.agent.as_ref()?.avatar.as_ref()?;
-        let appid = av.params.get("agora_appid")?.as_str()?.to_string();
-        let cert  = av.params.get("agora_app_cert")?.as_str()?.to_string();
-        if appid.is_empty() || cert.is_empty() { return None; }
-        Some((appid, cert))
+    /// The Agora project of `[atem].app_id`: an App ID, or a reference to an
+    /// Agora connection. Required: Atem never picks one the file doesn't
+    /// name.
+    pub fn app_id(&self) -> Result<&str> {
+        self.atem
+            .as_ref()
+            .and_then(|atem| atem.app_id.as_deref())
+            .filter(|app_id| !app_id.is_empty())
+            .context(
+                "convo.toml doesn't say which Agora project to use: set `app_id` under [atem] to an App ID, \
+                 to \"credential:Agora:<name>\" (`atem cred list Agora` shows yours) \
+                 or to \"credential:Agora\" for the default one",
+            )
+    }
+
+    /// Refuses a reference where its value would be shown: the channel and
+    /// the users are on the page, in the log and in `atem serv list`; and
+    /// `page`, the page needs the encryption key itself to join.
+    pub fn check_references(&self, page: bool) -> Result<()> {
+        let atem = self.atem.as_ref();
+        let encryption = atem.and_then(|a| a.encryption.as_ref()).filter(|_| page);
+        let shown = [
+            ("[atem].channel", atem.and_then(|a| a.channel.as_deref())),
+            ("[atem].rtc_user_id", atem.and_then(|a| a.rtc_user_id.as_deref())),
+            ("[agent].user_id", self.agent.as_ref().and_then(|a| a.user_id.as_deref())),
+            ("[atem.encryption].key", encryption.map(|e| e.key.as_str())),
+            ("[atem.encryption].salt", encryption.map(|e| e.salt.as_str())),
+        ];
+        for (name, value) in shown {
+            if value.and_then(crate::creds::agora::reference).is_some() {
+                anyhow::bail!("{name} in convo.toml is shown on the page, so it can't be a credential");
+            }
+        }
+        Ok(())
+    }
+
+    /// The Agora project `[agent.avatar.params]` names for the avatar's
+    /// token (akool and similar vendors run their video in their OWN Agora
+    /// project, not the user's): `agora_appid`, and `agora_app_cert` when
+    /// the file has it.
+    pub fn avatar_project(&self) -> Option<(&str, Option<&str>)> {
+        let params = &self.agent.as_ref()?.avatar.as_ref()?.params;
+        let param = |name| params.get(name).and_then(|v| v.as_str()).filter(|v| !v.is_empty());
+        Some((param("agora_appid")?, param("agora_app_cert")))
     }
 
     /// True iff `[agent.avatar.params]` already has an agora_token.
@@ -424,9 +465,25 @@ impl ConvoConfig {
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
-        let cfg: ConvoConfig = toml::from_str(&content)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
+        Self::parse(&content).with_context(|| format!("Failed to parse {}", path.display()))
+    }
+
+    fn parse(content: &str) -> Result<Self> {
+        let mut cfg: ConvoConfig = toml::from_str(content)?;
+        collect_references(&toml::from_str(content)?, &mut cfg.references);
         Ok(cfg)
+    }
+}
+
+/// Every string value under `value` that is a `credential:` reference.
+fn collect_references(value: &toml::Value, into: &mut BTreeSet<String>) {
+    match value {
+        toml::Value::String(text) if crate::creds::agora::reference(text).is_some() => {
+            into.insert(text.clone());
+        }
+        toml::Value::Array(all) => all.iter().for_each(|v| collect_references(v, into)),
+        toml::Value::Table(all) => all.values().for_each(|v| collect_references(v, into)),
+        _ => {}
     }
 }
 
@@ -1910,7 +1967,7 @@ agora_app_cert = "<SECRET>"
     }
 
     #[test]
-    fn avatar_mint_credentials_reads_appid_and_cert() {
+    fn avatar_project_reads_appid_and_cert() {
         let toml_str = r#"
 [agent.avatar]
 vendor = "akool"
@@ -1919,19 +1976,91 @@ agora_appid    = "54fa"
 agora_app_cert = "cert-bytes"
 "#;
         let cfg: ConvoConfig = toml::from_str(toml_str).unwrap();
-        let (appid, cert) = cfg.avatar_mint_credentials().unwrap();
-        assert_eq!(appid, "54fa");
-        assert_eq!(cert,  "cert-bytes");
+        assert_eq!(cfg.avatar_project(), Some(("54fa", Some("cert-bytes"))));
+    }
+
+    /// With no certificate the App ID or reference is a connection's.
+    #[test]
+    fn avatar_project_needs_only_the_appid() {
+        let project = |params: &str| {
+            let text = format!("[agent.avatar.params]\n{params}");
+            let cfg = ConvoConfig::parse(&text).unwrap();
+            cfg.avatar_project()
+                .map(|(app_id, cert)| (app_id.to_string(), cert.is_some()))
+        };
+        assert_eq!(
+            project(r#"agora_appid = "credential:Agora:avatar""#),
+            Some(("credential:Agora:avatar".into(), false))
+        );
+        assert_eq!(project(r#"agora_app_cert = "c""#), None);
+    }
+
+    /// Every string value may be a reference, wherever it is; they are kept
+    /// as the file writes them.
+    #[test]
+    fn references_are_collected_from_every_value() {
+        let cfg = ConvoConfig::parse(
+            r#"
+[atem]
+app_id = "credential:Agora:dev"
+[[atem.environments]]
+name = "mine"
+headers = { x-key = "credential:HEADER" }
+[agent.llm]
+api_key = "credential:OpenAI"
+[[agent.llm.system_messages]]
+role = "system"
+content = "the word credential: alone names nothing here"
+[[agent.llm.mcp_servers]]
+headers = { Authorization = "credential:MCP" }
+[agent.tts.params.voice_setting]
+keys = ["credential:TTS:one", "credential:TTS:one"]
+"#,
+        )
+        .unwrap();
+        let found: Vec<&str> = cfg.references.iter().map(String::as_str).collect();
+        assert_eq!(
+            found,
+            [
+                "credential:Agora:dev",
+                "credential:HEADER",
+                "credential:MCP",
+                "credential:OpenAI",
+                "credential:TTS:one",
+            ]
+        );
+        assert_eq!(cfg.app_id().unwrap(), "credential:Agora:dev");
+        let llm = cfg.agent.unwrap().llm.unwrap();
+        assert_eq!(llm.api_key.as_deref(), Some("credential:OpenAI"));
     }
 
     #[test]
-    fn avatar_mint_credentials_none_without_both() {
-        let toml_str = r#"
-[agent.avatar.params]
-agora_appid = "54fa"
-"#;
-        let cfg: ConvoConfig = toml::from_str(toml_str).unwrap();
-        assert!(cfg.avatar_mint_credentials().is_none());
+    fn the_agora_project_is_required() {
+        for text in ["", "[atem]", "[atem]\napp_id = \"\""] {
+            let error = ConvoConfig::parse(text).unwrap().app_id().unwrap_err();
+            assert!(error.to_string().contains("credential:Agora:<name>"), "{error}");
+        }
+    }
+
+    /// The channel and the users are shown, and the page needs the
+    /// encryption key itself.
+    #[test]
+    fn a_shown_value_is_no_reference() {
+        let refused = |text: &str, page| {
+            let refused = ConvoConfig::parse(text).unwrap().check_references(page);
+            refused.map_err(|e| e.to_string()).err()
+        };
+        for (text, name) in [
+            ("[atem]\nchannel = \"credential:A\"", "[atem].channel"),
+            ("[atem]\nrtc_user_id = \"credential:A\"", "[atem].rtc_user_id"),
+            ("[agent]\nuser_id = \"credential:A\"", "[agent].user_id"),
+        ] {
+            assert!(refused(text, false).unwrap().starts_with(name));
+        }
+        let key = "[atem.encryption]\nkey = \"credential:A\"";
+        assert_eq!(refused(key, false), None);
+        assert!(refused(key, true).unwrap().starts_with("[atem.encryption].key"));
+        assert_eq!(refused("[agent.llm]\napi_key = \"credential:A\"", true), None);
     }
 
     #[test]
