@@ -3693,6 +3693,13 @@ impl HostBridge {
         payload: &Value,
         cx: &mut Cx,
     ) -> Option<DispatchReport> {
+        // The worker's input epoch first, as before every other write
+        // (`drain_remote`, a local write, a host interrupt). A request
+        // dispatched in the pass that moved the host's epoch (a lease
+        // released, then taken by the next queued task) would else go out
+        // under the old epoch, which the next pass raises: a paste the
+        // worker hadn't written by then was dropped as stale.
+        self.sync_epoch(sid, cx);
         let not_after = self.not_after(sid);
         let Some(session) = session_of(cx, sid).filter(|s| s.is_live()) else {
             return Some(DispatchReport::FailedNoEffect);

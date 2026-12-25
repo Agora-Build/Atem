@@ -2183,6 +2183,52 @@ fn five_agents_reply_in_their_turns_and_every_reply_is_delivered() {
     });
 }
 
+/// A task queued behind another on the same agent is dispatched in the pass
+/// that sees the first one's turn end, right after `local` gave up its
+/// lease: its prompt is written however late the worker's write comes. (The
+/// worker's input epoch was raised only after the paste went out, so a
+/// paste its writer hadn't written yet was dropped as stale, and the task
+/// failed with "could not write to the terminal".)
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the debug ATEM_TEST_PTY_FAULTS hook"
+)]
+fn a_task_dispatched_as_the_one_before_it_ends_is_written_however_late() {
+    let mut rig = Rig::unstarted();
+    let faults = rig.sandbox.dir.path().join("faults");
+    std::fs::create_dir_all(&faults).unwrap();
+    rig.faults = Some(faults.clone());
+    rig.start();
+    let (_, a) = rig.launch("a", "sender");
+    let (b_id, b) = rig.launch("b", "agent");
+    let first = rig.send(&a, 1, "tag:b", "first task");
+    await_turn(&rig, &first, &b_id, &b, "first task");
+    let second = rig.send(&a, 2, "tag:b", "second task");
+    within("the second task queued behind the first", || {
+        !task_of(&rig, &second, &b_id).is_null()
+    });
+    // The worker's writes wait at the write boundary from here on.
+    private(&faults.join("hold"), "");
+    // The first turn ends: the same pass releases `local`'s lease and
+    // dispatches the second task.
+    private(&b.join("complete"), "");
+    within("the second task's prompt handed to the worker", || {
+        let task = task_of(&rig, &second, &b_id);
+        task["state"] != "queued" && task["state"] != "blocked"
+    });
+    // The runtime's next passes, with the paste still unwritten.
+    std::thread::sleep(Duration::from_millis(500));
+    std::fs::remove_file(faults.join("hold")).unwrap();
+    within("the second task's prompt", || {
+        let task = task_of(&rig, &second, &b_id);
+        assert_ne!(task["state"], "failed", "{task}");
+        std::fs::read_to_string(b.join("input"))
+            .unwrap_or_default()
+            .contains("second task")
+    });
+}
+
 /// A reply with context stays bound to its task's turn: its publication may
 /// finish after the agent's next turn began.
 #[test]
