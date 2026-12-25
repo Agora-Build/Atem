@@ -1,8 +1,9 @@
 //! `atem cred get`, `atem cred list` and `atem cred default`
-//! (designs/credentials.md "Lookup", "What an agent may do"; needs a pairing), and
-//! the `credentials` launch mode's entry ([`refresh_key_at`], for a launch
-//! and its session's refreshes: Claude Code's Anthropic credential or
-//! Codex's OpenAI key).
+//! (designs/credentials.md "Lookup", "What an agent may do"), the reads of
+//! `atem token` and `atem serv` ([`Lookups`]), and the `credentials` launch
+//! mode's entry ([`refresh_key_at`], for a launch and its session's
+//! refreshes: Claude Code's Anthropic credential or Codex's OpenAI key).
+//! All need a pairing.
 //!
 //! Step 1 of "Reading" (e2e-encryption.md) is local ([`local`]): a pairing,
 //! this device verified with the paired Astation (`cred/state.json`), and
@@ -306,10 +307,7 @@ async fn unlock(src: &crate::profile::Sources) -> Result<(), Failure> {
     crate::memory::unlock::unlock_home(src).map_err(failed)?;
     crate::runtime::op_client::run_on_stderr(
         crate::runtime::protocol::OpKind::CredUnlock,
-        crate::runtime::protocol::OpOptions {
-            owner_only: true,
-            ..Default::default()
-        },
+        crate::runtime::protocol::OpOptions { owner_only: true },
     )
     .await
     .map_err(failed)

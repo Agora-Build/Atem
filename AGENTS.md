@@ -8,7 +8,7 @@ Keep this file short: it is loaded into every agent session. It says where thing
 
 Atem is a terminal that connects builders, the Agora platform and AI coding agents:
 
-- a CLI and TUI for Agora projects, tokens and local test servers (`atem serv …`);
+- a CLI and TUI for Agora tokens and local test servers (`atem serv …`);
 - a runtime (`atem runtime`) that hosts Claude Code and Codex sessions on this machine, so that Astation (the Mac, iOS and Android apps) can view and drive them remotely over end-to-end encrypted channels;
 - Atem Memory, skills and the vault: context shared across agents and machines, end-to-end encrypted.
 

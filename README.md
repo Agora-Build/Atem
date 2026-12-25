@@ -69,9 +69,9 @@ atem unpair [--yes]                     # Remove the Astation pairing (asks firs
 Pairing with Astation unlocks the vault, sync, memory, skills, `atem cred`,
 and Astation-driven terminal viewing, chat and mark tasks. `serv files`,
 `serv webhooks`, `config`, and tokens and test servers with `AGORA_APP_ID` and
-`AGORA_APP_CERTIFICATE` set work without it. There is no Agora login on this machine: the Agora projects you
-keep in Astation as connections (`Agora:<name>`) sign your tokens here (see
-"Agora projects" below).
+`AGORA_APP_CERTIFICATE` set work without it. There is no Agora login on this
+machine: the Agora projects you keep in Astation as connections
+(`Agora:<name>`) sign your tokens here (see "Agora projects" below).
 
 `atem pair` pairs this machine with Astation, then verifies the device:
 atem and your Astation device (a Mac, an iPhone or an Android phone: the

@@ -1107,10 +1107,10 @@ fn pairing_reply(
 
 /// The token-free pairing bootstrap v1 on the pairing connection: sends
 /// `pairing hello{id}` (again every few seconds, same `id`) until
-/// Astation's `introduction{id, astation_id}`, answering a credential
-/// project list request on the way; returns Astation's routing id and the
-/// hello's id (the attempt the identity link continues). The relay buffers
-/// nothing, so the same hello is resent until Astation is in the room.
+/// Astation's `introduction{id, astation_id}`; returns Astation's routing
+/// id and the hello's id (the attempt the identity link continues). The
+/// relay buffers nothing, so the same hello is resent until Astation is in
+/// the room.
 async fn introduction_from(client: &mut AstationClient) -> Result<(String, String)> {
     let hello_id = uuid::Uuid::new_v4().to_string();
     let hello = || AstationMessage::Pairing {
