@@ -15,9 +15,9 @@ and [account-trust.md](account-trust.md).
 Hosting is described separately in [agent-hosting.md](agent-hosting.md):
 remote session creation from a profile and directed-work notifications; see
 [the host-work extension](protocol/atem-host-work-v1.md). A host with a
-pinned device list hosts, and keeps its runtime online with zero sessions;
-the private `runtime.toml` only says where agents may start (`folders`) and
-changes the built-in profiles. A route without `principals` is open to the
+pinned device list hosts, and a paired host's runtime never exits when idle;
+the private `runtime.toml` only says where agents may start (`folders`, which
+`atem pair` asks for once) and changes the built-in profiles. A route without `principals` is open to the
 paired Astation only. On a machine that isn't paired the on-demand lifetime
 below is unchanged.
 
@@ -456,5 +456,5 @@ and controllable in Astation throughout, verification approved with Touch ID.
 
 Sessions surviving a reboot; a GPUI desktop frontend; attaching to agent
 processes Atem did not start; several runtimes per profile; session names.
-**Not implemented:** a system service (OS service installation and boot
-startup, now planned in [agent-hosting.md](agent-hosting.md)).
+A paired host's runtime starts with the machine through a per-user service
+([agent-hosting.md](agent-hosting.md), section 3, "The boot service").

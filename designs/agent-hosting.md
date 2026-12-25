@@ -11,9 +11,9 @@ workspaces under the owner's folders, routes that cover any workspace,
 in `host_launch`, `workspace_delete`, idle expiry, the pruning of bare
 clones, `atem status`'s `Workspaces:`). Not built: launch on message with a
 created workspace.
-**Not implemented:** OS service installation and boot startup, automatic
-remote launch when work arrives, and durable delivery through the Station (outbox,
-replay, offline senders); section 12 lists the rest.
+**Not implemented:** automatic remote launch when work arrives, and durable
+delivery through the Station (outbox, replay, offline senders); section 12
+lists the rest.
 
 Agent hosting lets an authorized device or service start a new Claude Code or
 Codex session on this machine, send it messages and queue work for it. Every
@@ -339,6 +339,39 @@ record exists there is no idle exit. On a profile that isn't paired the usual
 idle exit applies (10 minutes with no sessions and no clients), and after
 `atem unpair` it applies again. Frontends in tmux, Herdr or any terminal
 are clients; the runtime and its workers own the sessions.
+
+### The boot service
+
+A paired host's runtime starts with the machine through a per-user service of
+the default profile (`src/service.rs`). There is no `atem service` command:
+`atem pair` installs it after every run that succeeds (a paired and verified
+host's `atem pair` installs a missing one), `atem unpair` removes it, and
+`atem status` shows it on its `Service:` line. Never as root.
+
+- Linux: the systemd user unit `atem-runtime.service` with lingering, so it
+  starts at boot without a login; `KillMode=process`, so workers and the cred
+  agent outlive the runtime. Without lingering no unit is left (the user's
+  systemd manager would end the agents at logout) and `atem pair` says what
+  to run; lingering turned off after the install leaves the enabled unit,
+  shown as `installed (starts only at login: lingering is off; run atem pair
+  again)`. systemd runs no program whose path holds a quote or a backslash:
+  no unit is written for one.
+- macOS: the LaunchAgent `build.agora.atem.runtime` (it starts at login),
+  with `AbandonProcessGroup` for the same reason as `KillMode=process`.
+- The service's runtime gets only `HOME` and `PATH`, as they were at the
+  install; its output goes to `runtime.log`.
+- While it is installed, a command that finds no runtime starts it through
+  the service, and `atem runtime restart` or a replacement by another build
+  restarts it there, each first moving the unit to that build. A frontend
+  that reconnects after a restart starts the service as installed: it never
+  rewrites the unit or restarts a running runtime, so an older build's
+  frontend can't stop a newer runtime. An install that fails over a working
+  service keeps the old file.
+- Boot starts only the runtime: no agent restarts, no replayed prompts, no
+  credential unlock, no new access.
+- `ATEM_SERVICE=off` installs, removes and calls nothing. Tests set it, and
+  the module's commands run through a recorder in its unit tests: no test
+  registers a real service or reboots the machine.
 
 ## 4. Who may launch and send work
 
@@ -918,27 +951,6 @@ Cross-instance sending, as host senders through the Station mailbox, runs on
 every paired host (section 2; section 14, "Host senders on a dev
 host"). **Not implemented:** the
 shared directory.
-
-### OS service and boot startup (not implemented)
-
-There is no `atem service` command; nothing starts Atem at boot. The approved
-design:
-
-- Optional and explicit. Installing or upgrading Atem creates no service.
-  `atem service install|status|start|stop|restart|update|uninstall` would
-  manage it for the current user and profile, never as root.
-- Linux: a `systemd --user` unit with lingering enabled (checked at install),
-  the broker in the foreground, `KillMode=process` so workers and the cred agent
-  survive broker restarts. macOS: a system LaunchDaemon with `UserName` for boot
-  start (a LaunchAgent only starts at login), detached workers preserved.
-- Install hands an existing runtime to the service without a duplicate broker:
-  the old broker exits, the managed one adopts the workers.
-- A manager-owned runtime is replaced only through the manager; clients of
-  other builds must not replace or downgrade it. An explicit stop stays stopped.
-- Boot starts only the runtime: no agent restarts, no replayed prompts, no
-  credential unlock, no new access.
-- Tests use isolated profiles and unit names and never register a real service
-  or reboot the machine.
 
 ## 13. Tests
 

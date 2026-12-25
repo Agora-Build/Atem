@@ -758,8 +758,9 @@ Ops: the channel's `hello` (`revision: 9`), `list`, chat `open`/`submit` or sess
   built in, and `runtime.toml`'s), in a folder `runtime.toml` lists (contract
   [protocol/atem-host-work-v1.md](protocol/atem-host-work-v1.md)); otherwise
   sessions start locally with `atem agent launch` (or the bare `atem` menu)
-  and clients attach to what is already running. **Not implemented:**
-  installing Atem as an OS service ([agent-hosting.md](agent-hosting.md)).
+  and clients attach to what is already running. A paired host's runtime
+  starts with the machine through its per-user service
+  ([agent-hosting.md](agent-hosting.md), section 3).
 - Sizes: prompt 32 768 bytes; message 131 072 bytes (≤ 2048 parts); a history
   page 50 messages / 256 KiB of content / 1 MiB serialized (older pages and
   lookups with `history`, 8 a second); `receipt.result` 32 reply ids; 8
