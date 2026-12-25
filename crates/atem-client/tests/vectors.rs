@@ -9259,7 +9259,7 @@ fn write_control_vectors() {
 
 // ------------------------------------------------- the delegated wire shapes
 //
-// `r9-vectors-delegated-wire` (session-v1 R9.14; a host that opted in lists
+// `r9-vectors-delegated-wire` (session-v1 R9.14; every paired host lists
 // it): the shapes of `host_enc_key_get` and its `host_enc_key` answer, of
 // receipts with and without provenance (`task_id`, `sender`) and of
 // `host_senders_status` and its result, valid and refused; and the r9

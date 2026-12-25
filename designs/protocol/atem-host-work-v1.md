@@ -4756,11 +4756,9 @@ account as signed, sealed objects
 through the receiving host's mailbox on the Station (design II.4.2 to
 II.4.4, III.1): an **`atem-envelope`** from the sending host (a request or
 a cancel) and an **`atem-result`** back from the host that ran
-the work (a status, a refusal or a result). The ordinary host opts in with
-`[host_senders].enabled = true` at runtime startup. The host advertises
+the work (a status, a refusal or a result). Every paired host advertises
 `host.senders` in its welcome while hosting is available, and announces it
-on the Station link after a verified route proof. See the
-[operator configuration](../agent-hosting.md#2-configuration-runtimetoml).
+on the Station link after a verified route proof.
 A third object, a native member's **`atem-native-envelope`** (a phone's
 task or stop for a host that is offline), is specified in "Native
 envelopes" below.
