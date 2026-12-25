@@ -376,9 +376,10 @@ impl Lookups {
         }
     }
 
-    /// Whether the command is in a session, once a read was made.
+    /// Whether the command is in a session, or that isn't known: no read was
+    /// made yet.
     pub fn in_session(&self) -> bool {
-        self.caller.get().is_some_and(|c| c.place.is_some())
+        self.caller.get().is_none_or(|c| c.place.is_some())
     }
 
     /// The caller, from `ask` until it could tell: one whose repo or project
