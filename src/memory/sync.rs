@@ -1495,6 +1495,10 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
     Ok(())
 }
 
+/// What the pages of a pull may be stored by: this host's last removal and
+/// its projects.
+type Standing = (Option<u64>, BTreeMap<String, String>);
+
 /// Pull cursors are per account (the paired Astation id); see
 /// `memory_cursor_key`. A kid, or a project of this host, the committed list
 /// names for the first time starts them over (`Store::cursors_for_listed`);
@@ -1507,8 +1511,7 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 /// unopened (`Ctx::sent`).
 async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
     let pairing = client.pairing();
-    // What a page may be stored by: this host's last removal and its projects.
-    let compare = |store: &Store| -> Result<Option<(Option<u64>, BTreeMap<String, String>)>> {
+    let compare = |store: &Store| -> Result<Option<Standing>> {
         Ok(may_hold::compare(store, &pairing)?.map(|Compared { host, .. }| (host.removal(), host.projects())))
     };
     let context = client.context().await.ok();
