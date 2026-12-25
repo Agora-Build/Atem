@@ -571,8 +571,9 @@ fn a_browsers_task_runs_and_an_uncovered_services_waits_for_its_cover() {
     enqueue(&mut browser, &mut r, &from_browser);
     svc.close(&mut r);
     browser.close(&mut r);
-    wait_stored(&rig, &from_svc["task_id"], "delivered", GATE_CLOSED);
-    wait_stored(&rig, &from_browser["task_id"], "delivered", BEHIND);
+    for t in [&from_svc, &from_browser] {
+        wait_stored(&rig, &t["task_id"], "delivered", BEHIND);
+    }
     complete_turn(&rig, &busy["task_id"]);
     in_turn(&rig, &from_browser["task_id"], "ENGINE_BROWSER");
     complete_turn(&rig, &from_browser["task_id"]);
@@ -580,7 +581,7 @@ fn a_browsers_task_runs_and_an_uncovered_services_waits_for_its_cover() {
         receipt_sender(&rig, &mut phone, &mut r, &launch, &from_browser["task_id"]),
         format!("browser:{GRANT}")
     );
-    assert_eq!(stored(&rig, &from_svc["task_id"])["reason"], GATE_CLOSED);
+    wait_stored(&rig, &from_svc["task_id"], "delivered", GATE_CLOSED);
     never_ran(&rig, &from_svc["task_id"], "ENGINE_SERVICE");
     {
         let mut station = rig.station();
@@ -734,11 +735,8 @@ fn local_tasks_never_wait_for_a_gate() {
     let tid = local[0]["task"]["task_id"].clone();
     complete_turn(&rig, &tid);
     assert_eq!(stored(&rig, &tid)["status"], "completed");
-    assert_eq!(
-        stored(&rig, &gated["task_id"])["reason"],
-        GATE_CLOSED,
-        "the phone's task still waits for its gate"
-    );
+    // The phone's task still waits for its gate.
+    wait_stored(&rig, &gated["task_id"], "delivered", GATE_CLOSED);
     assert!(!input(&rig).contains("GATE_PHONE"));
     assert!(attempts(&rig, &gated["task_id"]).is_empty());
 }

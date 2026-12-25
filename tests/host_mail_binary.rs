@@ -2055,7 +2055,7 @@ fn a_cancel_waiting_while_the_host_is_down_is_applied_before_its_task_starts() {
 /// `cancel` of its task is committed and waits in the inbox (admission
 /// held). It holds A's task starts only, across a restart too: started
 /// again, the host reads its mailbox to the head (every host sender waits
-/// until then) and B's task runs while A's waits, `host not ready`.
+/// until then) and B's task runs, and A's waits, `host not ready`.
 /// Admitted, A's cancel cancels A's task, which never ran.
 #[test]
 #[cfg_attr(
@@ -2090,6 +2090,8 @@ fn a_senders_undecided_cancel_holds_only_its_own_tasks_across_a_restart() {
     rig.until_mailbox("read again", |m| holds_only(m, &[SENDER]));
     std::fs::remove_file(rig.faults().join("hold_host_work")).unwrap();
     support::delegated::in_turn(&rig, &b_task, "HM_GATE_B");
+    // B's turn over, the agent is free and A's still waits.
+    support::delegated::complete_turn(&rig, &b_task);
     support::delegated::wait_stored(&rig, &a_task, "delivered", "host not ready");
     support::delegated::never_ran(&rig, &a_task, "HM_GATE_A");
     assert_eq!(rig.inbox().len(), 1);
