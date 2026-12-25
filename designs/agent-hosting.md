@@ -337,9 +337,10 @@ runtime, never reads `runtime.toml` first: a mistake in the file keeps no
 runtime. `atem status` is the report of what the file gives (`Folders:`,
 `runtime.toml:`).
 
-**Lifetime.** On a host with a pinned device list (and no host-work database
-error) the runtime stays up with zero sessions. Otherwise the usual idle exit
-applies (10 minutes with no sessions and no clients). Frontends in tmux, Herdr or any terminal
+**Lifetime.** A paired host's runtime never exits when idle: while a pairing
+record exists there is no idle exit. On a profile that isn't paired the usual
+idle exit applies (10 minutes with no sessions and no clients), and after
+`atem unpair` it applies again. Frontends in tmux, Herdr or any terminal
 are clients; the runtime and its workers own the sessions.
 
 ## 4. Who may launch and send work
@@ -444,7 +445,7 @@ use any profile.
   v0.9.0 (#128) a host without a pinned device list serves no remote client
   (earlier builds served r8 sessions to the paired Astation over a link that
   is neither end to end nor authenticated at Atem's end), and agent
-  collaboration refuses to run there until `atem pair verify` pins a list.
+  collaboration refuses to run there until `atem pair` pins a list.
   Atem's own lines in a rendered prompt are
   framed (a tag per prompt, counted blocks, look-alikes of its marker escaped;
   the delegated host-work design, III.2, and host-work v1 §4 "Rendering"), so
@@ -758,7 +759,8 @@ are never stored.
 The database is bound to one account, host device id and host trust
 generation, at the first pass after the host is verified (an unverified host
 binds nothing; hosting waits for verification). When that identity changes (a
-new pairing, or `atem pair verify`, which moves to the next trust generation),
+new pairing, or `atem pair` verifying an existing one again, which moves to
+the next trust generation),
 the runtime moves the database aside as `host-work.sqlite.retired-<ms>` (kept,
 never read again; `runtime.log` names it), fences launches that haven't
 started, and starts an empty one. Nothing it held could be honored again:
@@ -994,8 +996,8 @@ VII.A, its V.2 step 7). Every paired host runs delegated work, in every
 build: nothing turns it on.
 
 1. **What it needs.**
-   - A verified pairing with a pinned device list (`atem pair`, then `atem
-     pair verify` if it isn't verified).
+   - A verified pairing with a pinned device list (`atem pair`; run it
+     again if the verification didn't finish).
    - `runtime.toml` with the folders, and any profiles and routes, the
      check uses (sections 2 and 4).
    - The selected Station ([astation-connection.md](astation-connection.md)).
@@ -1010,7 +1012,8 @@ build: nothing turns it on.
      unresolved outcomes) and, while the delegated clock holds deadlines
      back, `Clock:`.
 3. **Known limits for the check.**
-   - **A re-verify during the check** (`atem pair verify` on the dev host)
+   - **A re-verify during the check** (`atem pair` on a dev host that is
+     paired and whose verification isn't recorded)
      moves the host's records aside and starts a fresh store for the new
      identity. The live link is never carried over to the new identity
      (host-work-v1 §11.4, "An identity change", Atem's reading of
@@ -1027,7 +1030,7 @@ build: nothing turns it on.
      acknowledged there. A stop applied before is applied again in the new
      store and acknowledged under the new identity.
      - Covered against the fake Station (`control_feed_binary`): the real
-       `atem pair verify` on a live relay link up to its `verifyCommit`
+       `atem pair`, verifying the existing pairing, on a live relay link up to its `verifyCommit`
        (its rebind to the next trust generation on that link), the list
        `deviceVerified` would pin written by the test, a held
        `control_sync` and ack answered late (the page dropped; the ack

@@ -2158,7 +2158,7 @@ What it does now:
   `unsupported_version`, `revision: 9`, with the `detail` `this host has a
   device list: connect with atem-session revision 9` when a list is pinned
   and `no device list pinned: Atem serves remote sessions only over r9 (run
-  atem pair verify)` when none is. Every other session-family message on the
+  atem pair)` when none is. Every other session-family message on the
   Astation-authenticated link gets `unsupported_version` too (with `re` when
   it has an id); on a routed link, which no Astation authenticated, they are
   dropped unanswered (R9.7b). The link
@@ -2172,33 +2172,29 @@ What it does now:
   is refused `invalid_request` before it (R9.8).
 - **A host without a pinned list serves no remote client** until one is
   pinned: r9 channels need the list, and r8 is gone. Local agents, the
-  terminal and the Astation operations (`atem pair`, `atem pair verify`,
+  terminal and the Astation operations (`atem pair`,
   `atem cred …`) are unaffected.
-- **`atem pair verify` pins one.** On a verified pairing with no
-  device-list file at all it says why and what starting does, then asks
-  `Continue? [y/N]` before anything moves: starting moves the host to its
-  next trust generation even if cancelled, so the paired Astation's earlier
+- **`atem pair` pins one.** On a verified pairing with no
+  device-list file at all it verifies again, a verification like any
+  other: the host moves to its
+  next trust generation, so the paired Astation's earlier
   sessions on it end (leases revoked, queued work not started rejected,
   session rules dropped) when the list is pinned or, after a cancelled or
-  failed rerun, at the link's next connection. Then the ceremony:
-  commit-then-reveal, the same
-  Astation's pin updated over the device's sealed keys (the cred agent
-  unlocked, checked before anything moves; never fresh keys), and the list
-  the certificate carries pinned (R9.2 "Pairing"). A list in any state
+  failed verification, at the link's next connection; the ceremony is
+  commit-then-reveal with fresh device keys, and the list
+  the certificate carries is pinned (R9.2 "Pairing"). A list in any state
   (frozen, held, damaged) is never verified over, a host that froze on a list
-  before is refused offline, a `verifyCommit` unanswered within 15 s fails,
-  and a failed rerun keeps the earlier verification with no list. `atem
-  status` says what such a pairing needs first (`atem pair verify`, or `atem
-  cred unlock` then `atem pair verify`, or the reset). `atem unpair`, then
+  before is refused offline, and a `verifyCommit` unanswered within 15 s
+  fails. `atem unpair`, then
   `atem pair`, also works.
 - **Atem says why.** `atem status` shows `Authorization: not authorized (no
-  device list pinned; Atem serves remote sessions only over r9: run atem pair
-  verify)`, `r9 only (each client's channel is authorized by the device
+  device list pinned; Atem serves remote sessions only over r9: run atem
+  pair)`, `r9 only (each client's channel is authorized by the device
   list)` with a list, or `not authorized (the device list failed to open;
   see Device list)` with one that failed to open. On a paired host
   runtime.log gets one line at start and again when a list goes away
   (`atem runtime: no device list pinned; remote sessions are served only
-  over r9 (run atem pair verify)`; an unpaired host says nothing: `atem
+  over r9 (run atem pair)`; an unpaired host says nothing: `atem
   pair` comes first), and one per refused `hello`.
 - **The clear relay push** (`push_approval`, `push_resolved`, sent by r8 hosts
   only) is gone; the sealed `push_hint` and `seen` of R9.9 stay.
@@ -2701,7 +2697,7 @@ does to what a verifier derives:
 | entry | H current | sending state | project memberships | encryption keys | membership epoch |
 |---|---|---|---|---|---|
 | H's first `add_host` | yes | `authorized(seq)` | none | none | `seq` |
-| a newer `add_host`, no removal (`atem pair verify`) | yes, new `host_key` | unchanged (a revoked H stays revoked) | unchanged | voided | unchanged |
+| a newer `add_host`, no removal (a new verification) | yes, new `host_key` | unchanged (a revoked H stays revoked) | unchanged | voided | unchanged |
 | `remove_host` | no | unchanged | all end | voided | none |
 | `add_host` after `remove_host` | yes, new `host_key` | unchanged (`authorized` if it was, `revoked` if it was) | none until a `project_set` lists H | none | this `seq` |
 | `host_sender_revoke` | unchanged | `revoked(seq)` | unchanged | unchanged | unchanged |
@@ -2746,8 +2742,8 @@ order:
    replay is already refused by rule 2: `enc_sig` names
    `host_trust_gen`, so a key of an earlier generation comes back only if
    the host vouches for it again with the new `host_key`, as a new key
-   (the set is empty after each `add_host`). Every pairing and `atem pair
-   verify` makes a new key, so nothing legitimate sets one again.
+   (the set is empty after each `add_host`). Every verification (a first
+   pairing's or an existing pairing's) makes a new key, so nothing legitimate sets one again.
 
 `retire_previous` has one form: absent (false) or `true`. Present as
 `false`, or as anything but `true`, it is `malformed`, so each meaning
@@ -4311,7 +4307,7 @@ routed link carries channel envelopes (R9.7a; every channel admitted by
 `atem-ch1` and R9.6/R9.8 as always, identity never inferred from the
 route) and push relay messages (`push_hint`, `push_seen`, `push_ack`,
 R9.9), nothing else: r8 session-family messages are dropped unanswered, no Astation
-operation (pair, pair verify, cred unlock/projects)
+operation (pair, cred unlock/projects)
 runs on it, no encryption message is applied, no mark
 task is taken or reported. **Delegated host work, built on the host
 with the control feeds on (an opted-in host, or one in host-work-v1 §11's
@@ -4577,7 +4573,7 @@ reconnects at once:
 the new link gets the relay's challenge, proves its route and is routed
 over (B), and the Mac, if still in the room, authenticates it as usual
 (the ordering rules above). This waits until no Astation operation runs
-(`atem pair`, `atem pair verify` and `atem cred unlock` are never cut
+(`atem pair` and `atem cred unlock` are never cut
 off), no connect or re-authentication is under way, no session-family
 request is waiting, no r9 channel is mid-admission (at most 30 s, then
 it reconnects anyway, logged), and the link's channel envelopes went out
@@ -5623,7 +5619,7 @@ sets versus sequences (R9.2). Still open:
    wait.
 8. **A new host encryption key on request** (delegated host work; R9.14
    item 8). `host_enc_key_get` returns the key a host holds, and a host
-   makes one only at pairing, at `atem pair verify` and at the first start
+   makes one only at a verification (a first pairing's or an existing pairing's) and at the first start
    of a build that knows it. The agreed design's rotation within a trust
    generation (II.4.1), its answer to `enc_key_reused`, and its compromise
    remedy (`retire_previous`) needed a way to ask the host for a new key.

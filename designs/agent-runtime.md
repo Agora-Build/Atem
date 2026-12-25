@@ -34,7 +34,8 @@ decided later: [account-trust.md](account-trust.md) and the contract's r9 append
   displacing it. Pairing, verification and unlock never disturb a session.
 - **Sessions outlive frontends.** Closing a launch window detaches; the
   session keeps running and stays visible in Astation. The runtime starts on
-  demand and exits when idle (no system service). Several sessions run at
+  demand (on a paired host also with the machine, through its service) and
+  exits when idle only on a profile that isn't paired. Several sessions run at
   once, several of one provider included (at most 16). Launching is local
   and needs no pairing; a remote client the device list lets launch can
   also launch from a profile of the host, in a folder `runtime.toml` lists.
@@ -68,9 +69,10 @@ decided later: [account-trust.md](account-trust.md) and the contract's r9 append
   stops; with `control` alone it answers approvals and revokes session rules;
   it publishes Chisel/mark through the shared authenticated task queue.
 - **CLI.** `atem status` is the one read-only, offline status command (no
-  `atem cred status`). `atem pair` on a paired profile only reports;
-  replacing a pairing is `atem unpair`, then `atem pair`. `atem pair verify`
-  verifies the existing pairing and keeps it on failure. `atem cred
+  `atem cred status`). `atem pair` on a paired, verified profile only
+  reports; replacing a pairing is `atem unpair`, then `atem pair`. On a
+  paired profile that isn't verified with its device list pinned, `atem
+  pair` verifies the existing pairing and keeps it on failure. `atem cred
   unlock|lock` never start pairing or verification (lock works offline).
   `atem unpair` commits a new host trust generation and ends remote access,
   keeping account data, keys and running agents.
@@ -101,9 +103,10 @@ differ:
   (bindings and leases); `agentInput`, `agentPrompt`, voice, `userCommand`,
   terminal-v1 `control`/`list`, provider-name terminal ids and the agent list
   are removed with no compatibility. A host without a pinned device list
-  serves no remote client until `atem pair verify` pins one; `atem status` and
+  serves no remote client until `atem pair` pins one; `atem status` and
   runtime.log say why (since v0.9.0, #128: no r8 admission).
-- **Operations.** `atem pair`, `atem pair verify` and `atem cred
+- **Operations.** `atem pair` (a first pairing, or the verification of an
+  existing one) and `atem cred
   unlock|projects` run in the broker on its link, as described below (the
   paired-token refresh went with `credentialSync`: owner decision
   2026-12-12, #234 item 3); `atem unpair` and `atem logout` tell a running runtime, which drops the link of a changed pairing.
@@ -113,8 +116,9 @@ differ:
 Deviations from the text below:
 
 - Lifetime: the runtime exits after 10 minutes with no live sessions, no
-  launch in progress and no non-passive client, and never on a host with a
-  pinned device list (it hosts); there is no separate
+  launch in progress and no non-passive client, and never while a pairing
+  record exists (a paired host's runtime never exits when idle; after `atem
+  unpair` the idle exit applies again); there is no separate
   30-second rule for a runtime started only for an operation (the operation's
   CLI stays connected while it runs).
 - `atem pair` on an already paired profile only prints the status (Product

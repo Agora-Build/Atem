@@ -770,7 +770,7 @@ atem status                         # its Memory: lines: pending ops, last sync,
      renames the local row, never queues it again). Otherwise for now: the
      Station's key or mode moved.
    - **Plain, from a device that isn't verified:** for now; the note says to
-     run `atem pair verify` (it goes sealed once the device is verified).
+     run `atem pair` (it goes sealed once the device is verified).
    - **Plain, under a signed `off` or `disabling`:** for good when a value
      starts like a sealed one, which the Station refuses while off: a fact's
      text, a skill file's name or text starting with `e1.`, or a project kept
@@ -938,7 +938,7 @@ planned on 2026-11-08 are dropped.
   are read again.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
-  verified. Run `atem pair verify` first." Local commands (`memory add`,
+  verified. Run `atem pair` first." Local commands (`memory add`,
   `list`, `search`, `skill add`, `list`) still work on what the
   store holds, `atem sync` still applies it before it refuses, and changes stay queued until the device is verified.
 - **What earlier builds pulled is dropped once.** At its first open by this
@@ -1100,7 +1100,7 @@ lives.
   own skill or memory (other skills go on; a later edit of it, its
   invalidation, a replacement naming it, on the one-op path after a 413
   too), and the edit lands at its version at the next; an unverified device
-  syncs nothing and is told to run `atem pair verify`, its queue kept; a
+  syncs nothing and is told to run `atem pair`, its queue kept; a
   refusal for good is acked with its note; what lands after a refusal for now in the same batch (a delete or
   purge withdraws it, an invalidation of its memory follows it); refusals
   the op causes (an earlier key's project hash after a rotation) are

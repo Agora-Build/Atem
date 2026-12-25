@@ -106,7 +106,7 @@ so.
 encryption of memory, skills and vault notes is the only mode. A verified
 host never reads, applies or seals plain text from the relay, and a device
 that isn't verified syncs nothing ("This device isn't verified. Run `atem
-pair verify` first."); see "Injection into agents". Astation's and the
+pair` first."); see "Injection into agents". Astation's and the
 relay's part (new accounts on, plain writes refused) stays planned
 ([below](#encryption-becomes-the-only-mode-planned)).
 
@@ -465,7 +465,7 @@ account has no key yet, or no counting state, queues its sealed writes and
 never sends plain text (K rotation v2 has no `off` state), so a hostile
 relay can't make a device upload plain text by claiming the account is off.
 An unverified device syncs nothing ("This device isn't verified. Run `atem
-pair verify` first.").
+pair` first.").
 
 If a device key changes (reinstall, deleted files), Astation refuses grants
 until you verify again. Devices that received `K` under the earlier
@@ -1291,8 +1291,8 @@ which it sees from the puts anyway.
 - The cost: a pairing that fails after Astation appended the newer
   `add_host` deletes the old generation's copies too. That host must
   finish pairing, and its first rotation, before it locks, or it needs the
-  reset. (`atem pair verify --again`, a re-verification keeping the
-  pairing, is dropped: owner decision 2026-12-16.)
+  reset. (No re-verification keeps the earlier generation's copies:
+  owner decision 2026-12-16.)
 
 **Order** (**agreed with Astation, #120 7727695614**). One
 host's copies are ordered by `(host_trust_gen, epoch)`, compared in that
@@ -1541,9 +1541,8 @@ move nothing unless they carry a copy the host can check.
   (the copy's `key_check` matches the current file's key), and a
   `custody_conflict` naming another kid of its own at this epoch.
 - **Alarm.** The host raises an alarm (runtime.log, `atem status`) and
-  requires pairing again in three cases (owner decision 2026-12-16, which
-  drops `atem pair verify --again`: let running work finish, then `atem
-  unpair`, then `atem pair`):
+  requires pairing again in three cases (owner decision 2026-12-16: let
+  running work finish, then `atem unpair`, then `atem pair`):
   - a verified copy it never wrote, which means its `host_channel_key`
     leaked;
   - a copy naming a kid it holds with any other `key_check`: a forgery,
@@ -1679,7 +1678,7 @@ once; the first valid grant wins.
     `owner_denied`, and is kept with the custodian that sent it (plan
     ruling O16: from an r9 custodian the host records a hint naming that
     device, shown in `atem status`; only the Astation-link path keeps
-    today's `revoked` recording, which blocks `atem pair verify`); a
+    today's `revoked` recording, after which `atem pair` refuses); a
     `denied.code` the core doesn't know is no answer, so never ends one;
     the record keeps one refusal per request and custodian, its latest, so
     no custodian can grow it; a grant ends the unlock only once its step 5
@@ -1943,7 +1942,7 @@ atem-unlock-grant-v2 = enc(label, account, signer, device_id, storage_kid,
     `cred/state.json`'s `escrowed_storage_kid`, `abandoned_kids` and
     `escrow_unanswered` are no fields any more (a store that has them
     keeps them as unknown fields; `home_astation` stays: the paired
-    Astation's key still answers `pair verify` and revocations). A
+    Astation's key still answers a verification and revocations). A
     verification always draws fresh device keys and starts the pairing's
     custody state (an empty `custody` object in `cred/state.json`, written
     with the pins). The cred agent's `status` names `custodian_held` (a
@@ -2160,7 +2159,7 @@ reports too):
   (the epoch kept durably as the highest order, the rotation abandoned),
   `alarm` (recorded durably, the rotation abandoned; no copies in that
   generation until the host is paired again, `atem unpair` then `atem
-  pair`: `atem pair verify --again` is dropped, owner decision 2026-12-16)
+  pair`: owner decision 2026-12-16)
   or `retry`. An answer
   that names another rotation than the running one is refused
   `not_this_rotation` and moves nothing: the agent's side of retiring an
@@ -2337,9 +2336,8 @@ owner's decisions of 2026-12-12):
   operation's link never proves a route, so the runtime's driver writes
   it once the operation ended, and `atem pair` waits up to a minute for it
   (ruling O7; "Built in `atem pair`" below).
-- **After an alarm** (owner decision 2026-12-16, which drops `atem pair
-  verify --again`, the re-verification this design had planned as the
-  remedy): let running work finish, then `atem unpair`, then `atem pair`.
+- **After an alarm** (owner decision 2026-12-16): let running work
+  finish, then `atem unpair`, then `atem pair`.
   The new pairing's ceremony draws a new `host_channel_key`, so a forger
   holding the old one can't sign the new generation's copies and the
   alarm doesn't fire again; its first rotation seals the host's key to the
@@ -2595,10 +2593,9 @@ is never taken up: the next begin abandons it.
   device list: custody stopped; pair again (atem unpair, then atem pair)`,
   with no rotation begun and no copy sent; Atem's follow-up to the
   cutover, Astation's 6a).
-- **The idle exit**: with the agent unlocked and a rotation running or
-  due, an idle runtime stays up to 30 minutes (`CUSTODY_IDLE_HOLD`) instead
-  of 10, so the first rotation after `atem pair` or a keep-alive isn't cut
-  short; bounded, so a Station that can't be reached never keeps it up.
+- **The idle exit**: a paired host's runtime never exits when idle
+  (agent-runtime.md, "Lifetime"), so the first rotation after `atem pair`
+  and a keep-alive aren't cut short.
 - **Atem's readings** (Atem-only, no wire change): a rotation never begins
   without the Station link's association, so no `.next` is written while
   no put can go; refused begins and completions are tried again at a head
@@ -2609,8 +2606,8 @@ is never taken up: the next begin abandons it.
 **Built in `atem pair`** (plan row 12; in every build since the cutover,
 row 13; the plan owner's ruling of 2026-12-17 on fresh device keys, ruling
 O7 on the wait).
-- **Fresh device keys.** Every verification (`atem pair`, and every `atem
-  pair verify`, a rerun included: a rerun is only ever the retry of a
+- **Fresh device keys.** Every verification (`atem pair`'s, a first
+  pairing's or an existing pairing's, a rerun included: a rerun is only ever the retry of a
   re-pair whose ceremony failed or was cancelled, since `atem unpair` keeps
   cred/state.json, or of a host verified before device lists were pinned;
   row 12's review, C1) draws fresh device
@@ -2651,7 +2648,7 @@ O7 on the wait).
   A crash after step 1 leaves no pin of the old keys anywhere, so
   `custody_begin` finds the device unverified (nothing is sealed in the
   new generation) and an agent restarted from an old plain file finds no
-  pin to take it under; `atem pair verify` verifies again with fresh keys.
+  pin to take it under; `atem pair` verifies again with fresh keys.
   A failure in step 3 renames the old files back and leaves the agent as
   step 1 left it (locked). `K` is asked for again (K rotation v2: the runtime's `key_needed` hint; v1 sent `keyRequest`).
 - **Storage key ids.** The new sealed file's kid, and the one the agent
@@ -2914,7 +2911,7 @@ kept stale, with the owner's approval.
 cred agent reading the list, and the host's head were agreed as written.
 Items 6, 8, 10, 12, 13 and 15 were agreed with the changes Astation asked
 for, which this text carries. The owner's decision of 2026-12-16 (no
-legacy migration, no `atem pair verify --again`) has since withdrawn item
+legacy migration, no re-verification after an alarm) has since withdrawn item
 10, item 11's coexistence and item 15, as marked:
 1. **The object.** An r9 signed object of `type` `atem-custody`, with the
    fields and bounds of its table, `key_check` among them, signed by the
@@ -2983,7 +2980,7 @@ legacy migration, no `atem pair verify --again`) has since withdrawn item
       it.
 14. **The bridge.** What a later manager handoff carries per host, and the
     `key_check` check.
-15. **`atem pair verify --again`** (changed). Withdrawn (owner decision
+15. **A re-verification after an alarm** (changed). Withdrawn (owner decision
     2026-12-16), with Astation's change to it: after an alarm the host
     pairs again ("After an alarm").
 
@@ -3484,9 +3481,8 @@ rest (built):
   is due as for a first one); and a whole pass an hour after the last one
   anyway (`MIGRATION_BACKSTOP_MS`), since each reads the whole account. A
   pass skips what is already under the current kid, as always, and its
-  report replaces the earlier one. A report that left rows doesn't hold
-  the runtime's idle exit, so these later passes run while a runtime
-  runs (hosting, or any command that starts it).
+  report replaces the earlier one. These later passes run in the host's
+  runtime, which never exits when idle while the host is paired.
 
 #### The project-name directory
 
@@ -3619,12 +3615,10 @@ Also Atem's, from building the host's side (PR B):
   rewrite, which would give it a fresh `seq` every host pulls again; the
   read-back still opens and checks it), so a pass tried again rewrites
   only what it hasn't moved yet;
-- an open key need (no current `K`, no state, `on` asked for, a migration
-  not reported yet) holds the runtime's idle exit as unlock custody's
-  rotation does (at most 30 minutes: hints go and managers reach the host
-  only while it runs); a status the agent can't give (no agent, a damaged
-  book, a failed read) holds nothing (`Memory key:` says why); with no
-  runtime `atem status` says the runtime migrates
+- hints go and managers reach the host only while its runtime runs (a
+  paired host's never exits when idle); a status the agent can't give (no
+  agent, a damaged book, a failed read) is said with why on `Memory key:`;
+  with no runtime `atem status` says the runtime migrates
   and asks the managers (`atem agent list` starts it), never that either
   is under way; at most 16 custodian calls wait for the agent, then `busy`;
 - an incoming v1 key message on the link (`encryptionMode`, `keyGrant`,
@@ -3784,7 +3778,7 @@ from its own facts. Plain text is never applied:
 | Device | Plain text from the relay | A row under a retired kid, or a kid the committed list doesn't name | Uploads | Injected |
 |---|---|---|---|---|
 | verified | dropped unread, never applied or sealed; one rate-limited runtime.log line; a pull's cursor and a migration pass it ([R-18]) | dropped the same way (a migration fails on any other listed kid it can't open; "What counts on the host") | sealed (queued while no state counts or the key is missing) | what it opened, and its own facts |
-| not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair verify` first.") | not pulled | none | its own facts |
+| not verified | not pulled: it syncs nothing ("This device isn't verified. Run `atem pair` first.") | not pulled | none | its own facts |
 
 Rows an earlier build pulled, in plain text or not, are dropped from the
 local store once, at its first open by this build: every memory row and
@@ -4659,7 +4653,7 @@ Hosts verified before the Station carries `host_channel_pub`, `nonce_a`
 and `nonce_s` (#236 re-review N-M3): the manager that verified the host
 uploads them from its own record of that ceremony (it computed the safety
 code from them). A host whose verifying manager can't (it is gone, or kept
-no record) runs `atem pair verify` again, and the new ceremony's values are
+no record) is paired again (`atem unpair`, then `atem pair`), and the new ceremony's values are
 carried from then on. Until one or the other, no custodian seals a grant to
 that host, which reads exit 3.
 
@@ -5198,7 +5192,7 @@ the same case ("The `credentials` launch mode"):
 | 2 | Not found in this project or global | `no_key` |
 | 3 | A scope the order reaches is in the directory, and this read's grants hold no grant for it at the kid the directory pins (an older kid's grant included); or no index grant for the directory's `index_kid` | `cred_no_grant` |
 | 4 | The cred agent is locked or not running, and the unlock was denied, timed out, or not asked (outside a terminal) | `cred_locked` (refused at once, no unlock asked: question 5). Kept apart from exit 1: a locked or absent agent is 4, a running agent that fails to answer is 1 |
-| 5 | Not paired, the device isn't verified, no device list is pinned (`atem pair verify` pins one), or the pinned list is held, frozen or faulted (named in the detail) | `cred_unavailable` |
+| 5 | Not paired, the device isn't verified, no device list is pinned (`atem pair` pins one), or the pinned list is held, frozen or faulted (named in the detail) | `cred_unavailable` |
 | 6 | Integrity failure, no value printed: a malformed statement, a bad signature, a signer removed, demoted, a service or not P-256, a directory below the floor or other bytes at it, a manifest that isn't its pin (counter, hash, kid), a row that isn't its manifest entry, a `ct_hash` that isn't the text's, a value that doesn't open | `cred_integrity` |
 
 Astation:
@@ -5997,7 +5991,7 @@ base URL is refused as `no_key`, `base_url_only`.
 Station stores `host_channel_pub`, `nonce_a` and `nonce_s` with each host's
 certificate; the sealing manager recomputes the transcript and binds it to
 the host's newest current `add_host`; hosts verified earlier are backfilled
-from the verifying manager's own records, or run a fresh `atem pair verify`
+from the verifying manager's own records, or are paired again
 ("Before a manager seals a grant to a host"); (2) reads: manifests are
 served only for scopes granted at their current kid, with manifest-only and
 display-name-only reads; (3) base URL: it must be an `https` DNS name, and
@@ -6652,7 +6646,7 @@ and invisible format characters from `reason` and shows at most 200
 characters.
 An `unlockDenied` with `revoked: true` (the flag only, the owner's decision
 of 2026-12-19) is recorded in `cred/state.json`; `atem status` shows it
-("revoked by <id>" for the paired Astation) and `atem pair verify`
+("revoked by <id>" for the paired Astation) and `atem pair`
 refuses; `atem unpair` with the agent locked renames the old key files to
 `<name>.revoked-<stamp>` and forgets every pin of them, and the next `atem
 pair` verifies with new keys. Verification itself never sets keys aside. The signal is unsigned too, but acting on it only renames old files

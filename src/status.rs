@@ -2505,7 +2505,7 @@ pub(crate) mod tests {
 
     /// A device list that exists in any state is never verified over: a
     /// frozen, held or damaged list, or list files without the list (one in
-    /// the journal's directory too), keep `Already verified`.
+    /// the journal's directory too), stay already verified.
     #[test]
     fn a_device_list_in_any_state_is_not_verified_over() {
         // Each case's profile change.
