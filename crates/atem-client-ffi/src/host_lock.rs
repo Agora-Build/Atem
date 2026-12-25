@@ -256,6 +256,8 @@ impl HostLockRequest {
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 impl HostLockRequest {
+    /// `auto_unlock` is the statement's `auto`: the generated C header
+    /// names each parameter, and `auto` is a C keyword.
     #[cfg_attr(feature = "uniffi", uniffi::constructor)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -263,7 +265,7 @@ impl HostLockRequest {
         signer: String,
         host_id: String,
         locked: bool,
-        auto: bool,
+        auto_unlock: bool,
         time: u64,
         previous: Option<CredSigned>,
         key_id: String,
@@ -273,7 +275,7 @@ impl HostLockRequest {
             &signer,
             &host_id,
             locked,
-            auto,
+            auto_unlock,
             time,
             previous.as_ref(),
             key_id,
