@@ -1563,13 +1563,12 @@ once; the first valid grant wins.
     host_id, host_trust_gen, unlock_id, state, device_id?}`, `device_id`
     on opens only; notifications collapse on `unlock_id` (**agreed with
     Astation, #234 7777373284**).
-  - Built in the shared core (row 4): `atem_client::push`'s
-    `unlock_hints`, `unlock_resolved_hint`, `UnlockHint` (its verifier and
-    opener, in an open approval hint's order), `UnlockPlain`,
-    `Identity::UnlockOpen`/`UnlockResolved`, the book, the outbox and the
-    relay ledger, `HostUnlock` (each custodian hinted once, its resolved
-    hint once) and `close_unlocks` (a run's end resolves each of its
-    unlocks); session-v1 R9.9. **Atem's reading, for Astation's
+  - Built in the shared core (row 4) as one of `atem_client::push`'s three
+    episode hints (`push/episode.rs`; the others are `key_needed` and
+    `cred_requested`): `UnlockHint` (its signer, verifier and opener, in an
+    open approval hint's order), `UnlockPlain`, the book, the outbox and the
+    relay ledger, and `HostUnlock` (each custodian hinted once, its resolved
+    hint once); session-v1 R9.9. **Atem's reading, for Astation's
     agreement:** a hint signed later for a custodian promoted while the
     unlock is open carries its own `created_at` and the unlock's
     `expires_at`, so a verifier takes any window after `created_at` of at
@@ -2366,7 +2365,7 @@ owner's decisions of 2026-12-12):
       links the two; a custodian runs check 5 before any prompt and holds
       one kid per host, so on any one device only one of the two requests
       reaches a prompt; the host signs a resolved hint for both
-      `unlock_id`s when either ends (row 4: `push::close_unlocks`).
+      `unlock_id`s when either ends (`HostUnlock::close`).
 
   The file states, and what an unlock does:
 

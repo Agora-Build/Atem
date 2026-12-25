@@ -51,10 +51,10 @@ use atem_client::principal::{BrowserGrant, Op};
 use atem_client::provider::{KeyId, KeyProvider};
 use atem_client::push::{
     self, Accepted, AlertHint, AlertKey, ApprovalKey,
-    AstationMessageHint as CoreAstationMessageHint, DeviceClass, Hint, HintBook, HintState,
-    Identity, KeyHint as CoreKeyHint, KeyHintState, KeyNeedKey, KeyReason as CoreKeyReason,
+    AstationMessageHint as CoreAstationMessageHint, DeviceClass, EpisodeKey, Hint, HintBook,
+    HintState, Identity, KeyHint as CoreKeyHint, KeyHintState, KeyReason as CoreKeyReason,
     RecipientInfo, Seen, Stage, TASK_KIND, TaskHint, TaskHintKey, UnlockHint as CoreUnlockHint,
-    UnlockHintState, UnlockKey, UnlockReason as CoreUnlockReason, Verifier,
+    UnlockHintState, UnlockReason as CoreUnlockReason, Verifier,
 };
 
 use crate::custody::{UnlockPlain, plain_info};
@@ -417,13 +417,13 @@ impl PushHintBook {
     /// refused `duplicate` (the first stays); a new open must carry its
     /// sealed part and a resolved none (`bad_sealed`).
     pub fn offer_unlock(&self, hint: Arc<UnlockHint>) -> Result<HintOffer> {
-        Ok(offer_of(self.lock().offer_unlock(hint.hint.clone())?))
+        Ok(offer_of(self.lock().unlocks.offer(hint.hint.clone())?))
     }
 
     /// Whether the book holds the resolved hint of `unlock`: close its
     /// prompt.
     pub fn is_unlock_resolved(&self, unlock: UnlockRef) -> Result<bool> {
-        Ok(self.lock().is_unlock_resolved(&unlock.to_key()?))
+        Ok(self.lock().unlocks.is_resolved(&unlock.to_key()?))
     }
 
     /// Offers a verified `key_needed` hint: a resolved hint dominates its
@@ -432,12 +432,12 @@ impl PushHintBook {
     /// stays); a new open must carry its sealed part and a resolved none
     /// (`bad_sealed`).
     pub fn offer_key(&self, hint: Arc<KeyHint>) -> Result<HintOffer> {
-        Ok(offer_of(self.lock().offer_key(hint.hint.clone())?))
+        Ok(offer_of(self.lock().key_needs.offer(hint.hint.clone())?))
     }
 
     /// Whether the book holds the resolved hint of `need`: close its prompt.
     pub fn is_key_resolved(&self, need: KeyNeedRef) -> Result<bool> {
-        Ok(self.lock().is_key_resolved(&need.to_key()?))
+        Ok(self.lock().key_needs.is_resolved(&need.to_key()?))
     }
 
     /// Offers a verified `cred_requested` hint: a resolved hint dominates
@@ -449,7 +449,9 @@ impl PushHintBook {
         &self,
         hint: Arc<crate::cred_requests::CredRequestHint>,
     ) -> Result<HintOffer> {
-        Ok(offer_of(self.lock().offer_cred_request(hint.hint.clone())?))
+        Ok(offer_of(
+            self.lock().cred_requests.offer(hint.hint.clone())?,
+        ))
     }
 
     /// Whether the book holds the resolved hint of `request`: close its
@@ -458,7 +460,7 @@ impl PushHintBook {
         &self,
         request: crate::cred_requests::CredRequestRef,
     ) -> Result<bool> {
-        Ok(self.lock().is_cred_request_resolved(&request.to_key()?))
+        Ok(self.lock().cred_requests.is_resolved(&request.to_key()?))
     }
 
     /// Offers a verified `astation_message` hint: the same bytes again are
@@ -524,26 +526,26 @@ data_enum! {
     }
 }
 
-impl From<&UnlockKey> for UnlockRef {
-    fn from(k: &UnlockKey) -> Self {
+impl From<&EpisodeKey> for UnlockRef {
+    fn from(k: &EpisodeKey) -> Self {
         UnlockRef {
             account_id: k.account_id.clone(),
             genesis_hash: k.genesis_hash.clone(),
             host_id: k.host_id.clone(),
             host_trust_gen: k.host_trust_gen,
-            unlock_id: k.unlock_id.clone(),
+            unlock_id: k.id.clone(),
         }
     }
 }
 
 impl UnlockRef {
-    pub(crate) fn to_key(&self) -> Result<UnlockKey> {
-        Ok(UnlockKey {
+    pub(crate) fn to_key(&self) -> Result<EpisodeKey> {
+        Ok(EpisodeKey {
             account_id: self.account_id.clone(),
             genesis_hash: hash_of(&self.genesis_hash)?.to_hex(),
             host_id: self.host_id.clone(),
             host_trust_gen: self.host_trust_gen,
-            unlock_id: self.unlock_id.clone(),
+            id: self.unlock_id.clone(),
         })
     }
 }
@@ -707,7 +709,7 @@ pub(crate) fn sign_unlock_hint_with(
     let enc_key = enc_key.to_key()?;
     let plain = crate::custody::plain_of(plain)?;
     let object = match ikm_e {
-        None => push::unlock_hint(
+        None => CoreUnlockHint::sign_open(
             provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain,
         )?,
         #[cfg(feature = "test-vectors")]
@@ -716,7 +718,7 @@ pub(crate) fn sign_unlock_hint_with(
                 .as_slice()
                 .try_into()
                 .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
-            push::unlock_hint_with_ikm(
+            CoreUnlockHint::sign_open_with_ikm(
                 provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain, &ikm,
             )?
         }
@@ -794,7 +796,7 @@ pub(crate) fn sign_unlock_resolved_hint_with(
     reason: UnlockReason,
     resolved_at: u64,
 ) -> Result<String> {
-    let object = push::unlock_resolved_hint(
+    let object = CoreUnlockHint::sign_resolved(
         provider,
         &KeyId::new(host_key_id),
         &unlock.to_key()?,
@@ -873,26 +875,26 @@ io_record! {
     }
 }
 
-impl From<&KeyNeedKey> for KeyNeedRef {
-    fn from(k: &KeyNeedKey) -> Self {
+impl From<&EpisodeKey> for KeyNeedRef {
+    fn from(k: &EpisodeKey) -> Self {
         KeyNeedRef {
             account_id: k.account_id.clone(),
             genesis_hash: k.genesis_hash.clone(),
             host_id: k.host_id.clone(),
             host_trust_gen: k.host_trust_gen,
-            need_id: k.need_id.clone(),
+            need_id: k.id.clone(),
         }
     }
 }
 
 impl KeyNeedRef {
-    pub(crate) fn to_key(&self) -> Result<KeyNeedKey> {
-        Ok(KeyNeedKey {
+    pub(crate) fn to_key(&self) -> Result<EpisodeKey> {
+        Ok(EpisodeKey {
             account_id: self.account_id.clone(),
             genesis_hash: hash_of(&self.genesis_hash)?.to_hex(),
             host_id: self.host_id.clone(),
             host_trust_gen: self.host_trust_gen,
-            need_id: self.need_id.clone(),
+            id: self.need_id.clone(),
         })
     }
 }
@@ -1055,7 +1057,7 @@ pub(crate) fn sign_key_hint_with(
         need: crate::account_key::need_of(plain.need),
     };
     let object = match ikm_e {
-        None => push::key_hint(
+        None => CoreKeyHint::sign_open(
             provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain,
         )?,
         #[cfg(feature = "test-vectors")]
@@ -1064,7 +1066,7 @@ pub(crate) fn sign_key_hint_with(
                 .as_slice()
                 .try_into()
                 .map_err(|_| AtemError::malformed("ikm_e is 32 bytes"))?;
-            push::key_hint_with_ikm(
+            CoreKeyHint::sign_open_with_ikm(
                 provider, &host, &key, created_at, expires_at, device_id, &enc_key, &plain, &ikm,
             )?
         }
@@ -1145,7 +1147,7 @@ pub fn sign_key_resolved_hint(
     reason: KeyReason,
     resolved_at: u64,
 ) -> Result<String> {
-    let object = push::key_resolved_hint(
+    let object = CoreKeyHint::sign_resolved(
         &crate::provider::Platform(provider),
         &KeyId::new(&host_key_id),
         &need.to_key()?,

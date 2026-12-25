@@ -136,13 +136,13 @@ impl Hints {
                 .iter()
                 .rev()
                 .find(|h| {
-                    !skip.contains(&h.key().need_id.as_str())
+                    !skip.contains(&h.key().id.as_str())
                         && matches!(h.state(), KeyHintState::Open { device_id, .. } if device_id == device)
                 })
                 .cloned()
         });
         let plain = hint.open(&rig.log.keys, &enc(device), device).unwrap();
-        (hint.key().need_id.clone(), plain)
+        (hint.key().id.clone(), plain)
     }
 
     /// The resolved hint of episode `need_id`: its reason.
@@ -150,9 +150,7 @@ impl Hints {
     fn resolved(&mut self, router: &mut Router, rig: &Rig, need_id: &str) -> KeyReason {
         self.until(router, rig, &format!("{need_id} resolved"), |hints| {
             hints.0.iter().find_map(|h| match h.state() {
-                KeyHintState::Resolved { reason, .. } if h.key().need_id == need_id => {
-                    Some(*reason)
-                }
+                KeyHintState::Resolved { reason, .. } if h.key().id == need_id => Some(*reason),
                 _ => None,
             })
         })
