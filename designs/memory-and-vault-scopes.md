@@ -166,7 +166,7 @@ A host seals every row it is sent again under the new key, with the calls that e
 - A memory `rewrite` names the new `repo`. A skill `rewrite` names its skill by the scope fields, with `old_repo` for the stored hash and `repo` for the new one.
 - `POST /api/vault/<id>/encryption` takes `repo`, the new hash, when the vault's scope is `repo`. A host that can't name the repo leaves the vault and counts it as one row in its report's `remaining`.
 
-A host's report covers only the rows it is sent. Rows of other hosts and other projects may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, given a read and a write, so the apps don't each write it. Station refuses `on` while any row is under an older key.
+A host's report covers only the rows it is sent. Rows of other hosts and other projects may still be under the old key, for example when their hosts are offline. **Before a manager signs `on`, it seals those again itself** with the same calls, since it is sent every row. The shared core carries this reseal, so the apps don't each write it: the app reads the rows, hands in each one with the old and the new account key and the directory's repo names, and sends the body it gets back ([atem-client-bindings.md](protocol/atem-client-bindings.md), "Memory, skill and vault rows"). A row whose repo the directory doesn't name can't be hashed again, and the app counts it. Station refuses `on` while any row is under an older key.
 
 ## The directory of repo names
 

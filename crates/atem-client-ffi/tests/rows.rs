@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use atem_client_ffi::AtemError;
 use atem_client_ffi::field_seal::field_open;
 use atem_client_ffi::rows::*;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 fn file() -> Value {
     serde_json::from_str(include_str!(
@@ -241,5 +241,114 @@ fn vaults_and_the_directory_are_sealed_and_opened() {
         let key = k(&file, &kid);
         let got = open(kid, key, s(&c["id"]), s(&c["text"]));
         assert_refused(got, &s(&c["code"]), &c["name"]);
+    }
+}
+
+/// `body`'s sealed texts, opened under the current key, in place of them.
+fn opened(current: &Key, kind: &str, row: &Value, body: &Value) -> Value {
+    let ((kid, key), mut plain) = (current.get(), body.clone());
+    match kind {
+        "facts" => {
+            let text = fact_open(kid, key, s(&row["id"]), s(&body["content"]));
+            plain["content"] = text.unwrap().into();
+        }
+        "skills" => {
+            let (name, version) = (s(&body["name"]), body["version"].as_u64().unwrap());
+            let files = sealed_files(&body["files"]);
+            let files = skill_open(kid, key, scope(body), name, version, files).unwrap();
+            plain["files"] = files.iter().map(|f| json!([f.path, f.bytes])).collect();
+        }
+        _ => {
+            let id = s(&row["id"]);
+            let text = vault_summary_open(kid, key, id.clone(), s(&body["summary"]));
+            plain["summary"] = text.unwrap().into();
+            for entry in plain["entries"].as_array_mut().unwrap() {
+                let (kid, key) = current.get();
+                let text = vault_entry_open(kid, key, id.clone(), s(&entry["content"]));
+                entry["content"] = text.unwrap().into();
+            }
+        }
+    }
+    plain
+}
+
+#[test]
+fn stored_rows_are_sealed_again_under_a_new_key() {
+    let file = file();
+    let current = Key::of(&file);
+    let cases = &file["reseal"];
+    let old_kid = s(&cases["old_kid"]);
+    let old_key = k(&file, &old_kid);
+    let repo_keys: Vec<String> = list(&cases["repo_keys"]).iter().map(s).collect();
+    let reseal = |kind: &str, row: &Value, old_key: Vec<u8>, key: Vec<u8>| {
+        let (old_kid, kid, repo_keys) = (old_kid.clone(), current.kid.clone(), repo_keys.clone());
+        let scope = scope(&row["scope"]);
+        match kind {
+            "facts" => {
+                let row = StoredFactData {
+                    id: s(&row["id"]),
+                    scope,
+                    content: s(&row["content"]),
+                    content_hash: s(&row["content_hash"]),
+                };
+                fact_reseal(old_kid, old_key, kid, key, repo_keys, row)
+            }
+            "skills" => {
+                let row = StoredSkillData {
+                    scope,
+                    name: s(&row["skill"]),
+                    version: row["version"].as_u64().unwrap(),
+                    files: sealed_files(&row["files"]),
+                    content_hash: s(&row["content_hash"]),
+                };
+                skill_reseal(old_kid, old_key, kid, key, repo_keys, row)
+            }
+            _ => {
+                let number = |v: &Value| v.as_u64().unwrap() as u32;
+                let entries = list(&row["entries"]).iter();
+                let row = StoredVaultData {
+                    id: s(&row["id"]),
+                    scope,
+                    summary: s(&row["summary"]),
+                    entries: entries
+                        .map(|entry| StoredVaultEntryData {
+                            entry_no: number(&entry["entry_no"]),
+                            version: number(&entry["version"]),
+                            content: s(&entry["content"]),
+                        })
+                        .collect(),
+                };
+                vault_reseal(old_kid, old_key, kid, key, repo_keys, row)
+            }
+        }
+    };
+    for kind in ["facts", "skills", "vaults"] {
+        for c in list(&cases[kind]) {
+            let (row, name) = (&c["row"], &c["name"]);
+            let got = reseal(kind, row, old_key.clone(), current.key.clone());
+            match &*s(&c["gives"]) {
+                "refused" => assert_refused(got, &s(&c["code"]), name),
+                "unchanged" => assert_eq!(got.unwrap(), ResealedRowData::Unchanged, "{name}"),
+                "unnamed_repo" => assert_eq!(got.unwrap(), ResealedRowData::UnnamedRepo, "{name}"),
+                _ => {
+                    let Ok(ResealedRowData::Rewrite { body }) = got else {
+                        panic!("{name}: {got:?}")
+                    };
+                    let body = serde_json::from_str(&body).unwrap();
+                    let (got, want) = (
+                        opened(&current, kind, row, &body),
+                        opened(&current, kind, row, &c["body"]),
+                    );
+                    assert_eq!(got, want, "{name}");
+                }
+            }
+        }
+        let row = &list(&cases[kind])[0]["row"];
+        for (old_key, key) in [
+            (vec![7; 31], current.key.clone()),
+            (old_key.clone(), vec![7; 33]),
+        ] {
+            assert_refused(reseal(kind, row, old_key, key), "bad_key", &kind.into());
+        }
     }
 }

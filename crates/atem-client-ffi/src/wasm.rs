@@ -7489,3 +7489,70 @@ pub fn repo_directory_read(
         entries,
     ))
 }
+
+/// Seals the stored fact `row` (`{id, scope, content, contentHash}`) again
+/// under a new account key: `{type: "unchanged"}`, `{type: "rewrite", body}`
+/// or `{type: "unnamed_repo"}`.
+#[wasm_bindgen(js_name = factReseal)]
+pub fn fact_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "content", "contentHash"];
+    ok(crate::rows::fact_reseal(
+        old_kid,
+        old_account_key,
+        kid,
+        account_key,
+        repo_keys,
+        io_js(row, &fields, "a stored fact")?,
+    ))
+}
+
+/// Seals the stored skill version `row` (`{scope, name, version, files,
+/// contentHash}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = skillReseal)]
+pub fn skill_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["scope", "name", "version", "files", "contentHash"];
+    ok(crate::rows::skill_reseal(
+        old_kid,
+        old_account_key,
+        kid,
+        account_key,
+        repo_keys,
+        io_js(row, &fields, "a stored skill version")?,
+    ))
+}
+
+/// Seals the stored vault `row` (`{id, scope, summary, entries: [{entryNo,
+/// version, content}]}`) again, as `factReseal`.
+#[wasm_bindgen(js_name = vaultReseal)]
+pub fn vault_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: JsValue,
+) -> JsResult<JsValue> {
+    let fields = ["id", "scope", "summary", "entries"];
+    ok(crate::rows::vault_reseal(
+        old_kid,
+        old_account_key,
+        kid,
+        account_key,
+        repo_keys,
+        io_js(row, &fields, "a stored vault")?,
+    ))
+}

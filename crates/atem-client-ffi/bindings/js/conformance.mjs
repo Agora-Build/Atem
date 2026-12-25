@@ -5169,6 +5169,44 @@ check("rows: a vault and the directory of repo names", () => {
   const open = { fact: m.factOpen, summary: m.vaultSummaryOpen, entry: m.vaultEntryOpen };
   for (const c of rw.texts_refused) rowRefused(() => open[c.row](c.kid, rwK(c.kid), c.id, c.text), c.code, c.name);
 });
+check("rows: a stored row, sealed again under a new account key", () => {
+  const { old_kid: oldKid, repo_keys: repoKeys } = rw.reseal;
+  const reseal = {
+    facts: (keys, { content_hash: contentHash, ...row }) => m.factReseal(...keys, repoKeys, { ...row, contentHash }),
+    skills: (keys, { content_hash: contentHash, skill: name, ...row }) =>
+      m.skillReseal(...keys, repoKeys, { ...row, name, contentHash }),
+    vaults: (keys, { entries, ...row }) =>
+      m.vaultReseal(...keys, repoKeys, { ...row, entries: entries.map(({ entry_no: entryNo, ...e }) => ({ entryNo, ...e })) }),
+  };
+  // A body's sealed texts, opened, in place of them.
+  const opened = {
+    facts: (row, b) => ({ ...b, content: m.factOpen(rwKid, rwK(), row.id, b.content) }),
+    skills: (row, b) => {
+      const scope = { scope: b.scope, host: b.host, project: b.project, repo: b.repo };
+      const files = m.skillOpen(rwKid, rwK(), scope, b.name, b.version, b.files);
+      return { ...b, files: files.map((f) => [f.path, hex(f.bytes)]) };
+    },
+    vaults: (row, b) => ({
+      ...b,
+      summary: m.vaultSummaryOpen(rwKid, rwK(), row.id, b.summary),
+      entries: b.entries.map((e) => ({ ...e, content: m.vaultEntryOpen(rwKid, rwK(), row.id, e.content) })),
+    }),
+  };
+  for (const kind of ["facts", "skills", "vaults"]) {
+    for (const c of rw.reseal[kind]) {
+      const run = () => reseal[kind]([oldKid, rwK(oldKid), rwKid, rwK()], c.row);
+      if (c.gives === "refused") {
+        rowRefused(run, c.code, c.name);
+        continue;
+      }
+      const got = run();
+      eq(got.type, c.gives, c.name);
+      if (c.body) same(opened[kind](c.row, JSON.parse(got.body)), opened[kind](c.row, c.body), c.name);
+    }
+    const short = [oldKid, new Uint8Array(31), rwKid, rwK()];
+    rowRefused(() => reseal[kind](short, rw.reseal[kind][0].row), "bad_key", kind);
+  }
+});
 
 console.log(`wasm conformance: ${passed} passed, ${failures.length} failed`);
 for (const f of failures) console.log(`FAIL ${f}`);

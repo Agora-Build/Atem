@@ -7056,11 +7056,75 @@ final class ConformanceTests: XCTestCase {
                 try eq(code, s(c["code"]), s(c["name"]))
             }
         }
+        check("rows: a stored row, sealed again under a new account key") {
+            let cases = o(rw["reseal"])
+            let oldKid = s(cases["old_kid"])
+            let repoKeys = a(cases["repo_keys"]).map { s($0) }
+            func reseal(_ kind: String, _ row: [String: Any], _ oldKey: Data) throws -> ResealedRowData {
+                let scope = rowScope(row["scope"])
+                switch kind {
+                case "facts":
+                    let fact = StoredFactData(id: s(row["id"]), scope: scope, content: s(row["content"]), contentHash: s(row["content_hash"]))
+                    return try factReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: fact)
+                case "skills":
+                    let files = row["files"] as! [String: String]
+                    let skill = StoredSkillData(scope: scope, name: s(row["skill"]), version: u(row["version"]), files: files, contentHash: s(row["content_hash"]))
+                    return try skillReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: skill)
+                default:
+                    let entries = a(row["entries"]).map(o).map {
+                        StoredVaultEntryData(entryNo: UInt32(u($0["entry_no"])), version: UInt32(u($0["version"])), content: s($0["content"]))
+                    }
+                    let vault = StoredVaultData(id: s(row["id"]), scope: scope, summary: s(row["summary"]), entries: entries)
+                    return try vaultReseal(oldKid: oldKid, oldAccountKey: oldKey, kid: rwKid, accountKey: rwKey, repoKeys: repoKeys, row: vault)
+                }
+            }
+            // A body with its sealed texts opened in place of them.
+            func opened(_ kind: String, _ row: [String: Any], _ body: [String: Any]) throws -> String {
+                var plain = body
+                switch kind {
+                case "facts":
+                    plain["content"] = try factOpen(kid: rwKid, accountKey: rwKey, id: s(row["id"]), content: s(body["content"]))
+                case "skills":
+                    let files = body["files"] as! [String: String]
+                    let version = u(body["version"])
+                    let list = try skillOpen(kid: rwKid, accountKey: rwKey, scope: rowScope(body), name: s(body["name"]), version: version, files: files)
+                    plain["files"] = list.map { [$0.path, hex($0.bytes)] }
+                default:
+                    let id = s(row["id"])
+                    plain["summary"] = try vaultSummaryOpen(kid: rwKid, accountKey: rwKey, id: id, text: s(body["summary"]))
+                    plain["entries"] = try a(body["entries"]).map(o).map { entry -> [String: Any] in
+                        var entry = entry
+                        entry["content"] = try vaultEntryOpen(kid: rwKid, accountKey: rwKey, id: id, text: s(entry["content"]))
+                        return entry
+                    }
+                }
+                return canon(plain)
+            }
+            for kind in ["facts", "skills", "vaults"] {
+                let list = a(cases[kind]).map(o)
+                for c in list {
+                    let (row, name, gives) = (o(c["row"]), s(c["name"]), s(c["gives"]))
+                    if gives == "refused" {
+                        try eq(try fieldCode { _ = try reseal(kind, row, rwK(oldKid)) }, s(c["code"]), name)
+                        continue
+                    }
+                    switch try reseal(kind, row, rwK(oldKid)) {
+                    case .unchanged: try eq("unchanged", gives, name)
+                    case .unnamedRepo: try eq("unnamed_repo", gives, name)
+                    case .rewrite(let body):
+                        try eq("rewrite", gives, name)
+                        let got = o(try JSONSerialization.jsonObject(with: utf8(body)))
+                        try eq(try opened(kind, row, got), try opened(kind, row, o(c["body"])), name)
+                    }
+                }
+                try eq(try fieldCode { _ = try reseal(kind, o(list[0]["row"]), Data(count: 31)) }, "bad_key", kind)
+            }
+        }
 
         print("swift conformance: \(passed) passed, \(failures.count) failed")
         for f in failures { print("FAIL \(f)") }
         XCTAssertEqual(failures, [], "conformance failures")
-        XCTAssertEqual(passed, 248)
+        XCTAssertEqual(passed, 249)
     }
 }
 

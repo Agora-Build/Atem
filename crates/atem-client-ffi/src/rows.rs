@@ -14,6 +14,8 @@
 //! - `repo_directory_summary`, `repo_directory_entry_seal`,
 //!   `repo_directory_read`: the reserved global vault that names the hashes
 //!   `repo` scopes carry.
+//! - `fact_reseal`, `skill_reseal`, `vault_reseal`: a stored row sealed again
+//!   when the account key changes: the body of the call that replaces it.
 //!
 //! The `Vec` a key arrives in and every plain argument are wiped before the
 //! call returns; an opened text is the app's to wipe. Every refusal is
@@ -21,6 +23,7 @@
 //! ([`crate::field_seal`]), or `bad_row` for a row that is malformed.
 use std::collections::HashMap;
 
+use atem_client::rows::reseal::{self, EntryRow, FactRow, Resealed, SkillRow, VaultRow};
 use atem_client::rows::scope::RowScope;
 use atem_client::rows::skill::{SealedFiles, SkillFile};
 use atem_client::rows::{RowRefusal, directory, fact, skill, vault};
@@ -326,4 +329,190 @@ pub fn repo_directory_read(
             .collect(),
         skipped: read.skipped as u32,
     })
+}
+
+io_record! {
+    /// A stored fact: these members of its row.
+    pub struct StoredFactData {
+        pub id: String,
+        pub scope: RowScopeData,
+        /// The `e1.` text, `""` for a deleted fact.
+        pub content: String,
+        pub content_hash: String,
+    }
+}
+
+io_record! {
+    /// A stored skill version: these members of its row (an `e1-text` one).
+    pub struct StoredSkillData {
+        pub scope: RowScopeData,
+        pub name: String,
+        pub version: u64,
+        /// Each sealed path with its sealed file; none for a deleted
+        /// version.
+        pub files: HashMap<String, String>,
+        pub content_hash: String,
+    }
+}
+
+io_record! {
+    /// One version of an entry of a stored vault, as its history lists it.
+    pub struct StoredVaultEntryData {
+        pub entry_no: u32,
+        pub version: u32,
+        pub content: String,
+    }
+}
+
+io_record! {
+    /// A stored vault with versions of its entries: its whole history, or a
+    /// part of it when all would make a call too large.
+    pub struct StoredVaultData {
+        pub id: String,
+        pub scope: RowScopeData,
+        pub summary: String,
+        pub entries: Vec<StoredVaultEntryData>,
+    }
+}
+
+data_enum! {
+    /// What sealing a stored row again comes to.
+    pub enum ResealedRowData {
+        /// The row is under the new key: nothing to send.
+        Unchanged,
+        /// `body`, JSON, replaces the row.
+        Rewrite { body: String },
+        /// None of the repo keys has the row's repo hash, so it can't be
+        /// hashed again: the row stays under the older key. Count it.
+        UnnamedRepo,
+    }
+}
+
+impl From<Resealed> for ResealedRowData {
+    fn from(resealed: Resealed) -> Self {
+        match resealed {
+            Resealed::Unchanged => ResealedRowData::Unchanged,
+            Resealed::Rewrite(body) => ResealedRowData::Rewrite {
+                body: body.to_string(),
+            },
+            Resealed::UnnamedRepo => ResealedRowData::UnnamedRepo,
+        }
+    }
+}
+
+/// The two account keys of a reseal, each with its kid.
+struct KeyChange {
+    old_kid: String,
+    old: Zeroizing<[u8; 32]>,
+    kid: String,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl KeyChange {
+    fn read(
+        old_kid: String,
+        old_account_key: Vec<u8>,
+        kid: String,
+        account_key: Vec<u8>,
+    ) -> Result<Self> {
+        // Both are taken, and so wiped, before either is refused.
+        let old = self::account_key(old_account_key);
+        let key = self::account_key(account_key);
+        Ok(KeyChange {
+            old_kid,
+            old: old?,
+            kid,
+            key: key?,
+        })
+    }
+
+    fn key_of(&self, kid: &str) -> Option<&[u8; 32]> {
+        if kid == self.kid {
+            return Some(&self.key);
+        }
+        (kid == self.old_kid).then_some(&*self.old)
+    }
+}
+
+/// Seals the stored fact `row` again: from the account key `old_kid` names to
+/// the one `kid` names. `body` is an op of `POST /api/memory/batch`
+/// (`{"ops": […]}`). `repo_keys` are the names of the directory of repo names
+/// (`repo_directory_read` under each of the two keys).
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn fact_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: StoredFactData,
+) -> Result<ResealedRowData> {
+    let repo_keys = Zeroizing::new(repo_keys);
+    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let row = FactRow {
+        id: &row.id,
+        scope: &row.scope.read()?,
+        content: &row.content,
+        content_hash: &row.content_hash,
+    };
+    let key_of = |kid: &str| keys.key_of(kid);
+    Ok(reseal::fact(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
+}
+
+/// Seals the stored skill version `row` again, as `fact_reseal`. `body` is an
+/// op of `POST /api/skills/batch`.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn skill_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: StoredSkillData,
+) -> Result<ResealedRowData> {
+    let repo_keys = Zeroizing::new(repo_keys);
+    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let row = SkillRow {
+        scope: &row.scope.read()?,
+        name: &row.name,
+        version: row.version,
+        files: &SealedFiles::read(row.files.into_iter().collect())?,
+        content_hash: &row.content_hash,
+    };
+    let key_of = |kid: &str| keys.key_of(kid);
+    Ok(reseal::skill(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
+}
+
+/// Seals the stored vault `row` again, as `fact_reseal`: its summary, and
+/// those of the entry versions given that aren't under `kid`. `body` is the
+/// whole body of `POST /api/vault/<id>/encryption`. The directory of repo
+/// names is a vault as any other.
+#[cfg_attr(feature = "uniffi", uniffi::export)]
+pub fn vault_reseal(
+    old_kid: String,
+    old_account_key: Vec<u8>,
+    kid: String,
+    account_key: Vec<u8>,
+    repo_keys: Vec<String>,
+    row: StoredVaultData,
+) -> Result<ResealedRowData> {
+    let repo_keys = Zeroizing::new(repo_keys);
+    let keys = KeyChange::read(old_kid, old_account_key, kid, account_key)?;
+    let entries: Vec<EntryRow> = row
+        .entries
+        .iter()
+        .map(|entry| EntryRow {
+            entry_no: entry.entry_no,
+            version: entry.version,
+            content: &entry.content,
+        })
+        .collect();
+    let row = VaultRow {
+        id: &row.id,
+        scope: &row.scope.read()?,
+        summary: &row.summary,
+        entries: &entries,
+    };
+    let key_of = |kid: &str| keys.key_of(kid);
+    Ok(reseal::vault(key_of, &keys.kid, &keys.key, &repo_keys, &row)?.into())
 }

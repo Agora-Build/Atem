@@ -5976,6 +5976,64 @@ fun main(args: Array<String>) {
             eq(code, c["code"], c["name"].s())
         }
     }
+    check("rows: a stored row, sealed again under a new account key") {
+        val cases = rw["reseal"]
+        val oldKid = cases["old_kid"].s()
+        val repoKeys = cases["repo_keys"].arr().map { it.s() }
+        fun reseal(kind: String, row: Any?, oldKey: ByteArray): ResealedRowData {
+            val scope = rowScope(row["scope"])
+            return when (kind) {
+                "facts" -> {
+                    val fact = StoredFactData(row["id"].s(), scope, row["content"].s(), row["content_hash"].s())
+                    factReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, fact)
+                }
+                "skills" -> {
+                    val version = row["version"].l().toULong()
+                    val skill = StoredSkillData(scope, row["skill"].s(), version, textMap(row["files"]), row["content_hash"].s())
+                    skillReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, skill)
+                }
+                else -> {
+                    val entries = row["entries"].arr().map {
+                        StoredVaultEntryData(it["entry_no"].l().toUInt(), it["version"].l().toUInt(), it["content"].s())
+                    }
+                    vaultReseal(oldKid, oldKey, rwKid, rwK(), repoKeys, StoredVaultData(row["id"].s(), scope, row["summary"].s(), entries))
+                }
+            }
+        }
+        // A body's sealed texts, opened, in place of them.
+        fun opened(kind: String, row: Any?, body: Any?): Map<String, Any?> = body.obj() + when (kind) {
+            "facts" -> mapOf("content" to factOpen(rwKid, rwK(), row["id"].s(), body["content"].s()))
+            "skills" -> {
+                val version = body["version"].l().toULong()
+                val files = skillOpen(rwKid, rwK(), rowScope(body), body["name"].s(), version, textMap(body["files"]))
+                mapOf("files" to files.map { it.path to hex(it.bytes) })
+            }
+            else -> mapOf(
+                "summary" to vaultSummaryOpen(rwKid, rwK(), row["id"].s(), body["summary"].s()),
+                "entries" to body["entries"].arr().map {
+                    it.obj() + ("content" to vaultEntryOpen(rwKid, rwK(), row["id"].s(), it["content"].s()))
+                },
+            )
+        }
+        for (kind in listOf("facts", "skills", "vaults")) {
+            for (c in cases[kind].arr()) {
+                val name = c["name"].s()
+                if (c["gives"] == "refused") {
+                    eq(fieldCode { reseal(kind, c["row"], rwK(oldKid)) }, c["code"], name)
+                    continue
+                }
+                when (val got = reseal(kind, c["row"], rwK(oldKid))) {
+                    is ResealedRowData.Unchanged -> eq("unchanged", c["gives"], name)
+                    is ResealedRowData.UnnamedRepo -> eq("unnamed_repo", c["gives"], name)
+                    is ResealedRowData.Rewrite -> {
+                        eq("rewrite", c["gives"], name)
+                        eq(opened(kind, c["row"], Json.parse(got.body)), opened(kind, c["row"], c["body"]), name)
+                    }
+                }
+            }
+            eq(fieldCode { reseal(kind, cases[kind].arr()[0]["row"], ByteArray(31)) }, "bad_key", kind)
+        }
+    }
 
     println("kotlin conformance: $passed passed, ${failures.size} failed")
     failures.forEach { println("FAIL $it") }

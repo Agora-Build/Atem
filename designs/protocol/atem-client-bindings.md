@@ -2032,10 +2032,36 @@ carries them.
 A refusal is `Field{code, detail}` (§4), `bad_row` for a malformed row. Keys
 and plain text cross as in the section above. JS has the same functions in
 camelCase (`factSeal`, `repoDirectoryRead`, …), a version as a number, and
-both maps (`files`, `names`) as plain objects.
+both maps (`files`, `names`) as plain objects; a `ResealedRowData` is
+`{type: "unchanged"}`, `{type: "rewrite", body}` or `{type: "unnamed_repo"}`.
+
+When the account key changes, a manager's app seals the rows no host will
+([memory-and-vault-scopes.md](../memory-and-vault-scopes.md), "Changing the
+account key"). It hands in each stored row and sends what it gets back:
+
+| Call | A `Rewrite`'s `body` |
+|---|---|
+| `fact_reseal(old_kid, old_account_key, kid, account_key, repo_keys, row)`, `row` a `StoredFactData{id, scope, content, content_hash}` | one op for `POST /api/memory/batch`'s `{"ops": […]}` |
+| `skill_reseal(…, row)`, `row` a `StoredSkillData{scope, name, version, files, content_hash}` (a deleted version has no files) | one op for `POST /api/skills/batch` |
+| `vault_reseal(…, row)`, `row` a `StoredVaultData{id, scope, summary, entries}`, `entries` of `StoredVaultEntryData{entry_no, version, content}` from the vault's history | the whole body of `POST /api/vault/<id>/encryption` |
+
+- Each gives a `ResealedRowData`: `Unchanged` (the row is under the new key:
+  nothing to send), `Rewrite{body}` (`body` is JSON text) or `UnnamedRepo`:
+  no repo key has the row's repo hash, so it can't be hashed again. The app
+  counts it.
+- `repo_keys` are the directory's names: the values of `names` from
+  `repo_directory_read` under each of the two keys, since a host may have
+  sealed some of its entries again already. The directory itself goes through
+  `vault_reseal`.
+- `vault_reseal` seals the summary and only the entry versions that aren't
+  under the new key. The Station keeps the versions a body doesn't list, so a
+  vault too large for one call is handed in with some of its `entries` at a
+  time. A text sealed again is as long as before.
+- A row that doesn't open is refused as `fact_open`, `skill_open` and
+  `vault_entry_open` refuse it: `unavailable_kid` when it names neither key.
 
 Tests: `rows/rows-v1.json` (written by `scripts/gen-row-vectors.py`) runs in
-the core's and the FFI's `tests/rows.rs` and in four checks of each
+the core's and the FFI's `tests/rows.rs` and in five checks of each
 conformance suite. The core's test also passes the skill transport's vectors
 (`skills-wire/`) through the same reader and writer.
 
@@ -2650,7 +2676,7 @@ jar); it can be run on a download the same way.
 `WASM_BINDGEN`); CI: `.github/workflows/atem-client-bindings.yml` (Linux:
 Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 
-- **Conformance** (246 checks in JS, 248 in Kotlin and in Swift: the same 246
+- **Conformance** (247 checks in JS, 249 in Kotlin and in Swift: the same 247
   in each language, plus two in Kotlin and Swift, whose provider sees the
   signing request and so the purposes of the three device-list actions and
   of control records; five of each language's are the verifier reports',
@@ -2674,7 +2700,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Unlock custody** (`tests/custody.rs` and `tests/unlock_hints.rs` in
   the FFI, `tests/custody.rs`, `tests/custody_unlock.rs` and
   `tests/unlock_carrier.rs` in the core; thirteen conformance checks per
-  language, of the 246 and 248 above): `custody/custody-v1.json`'s
+  language, of the 247 and 249 above): `custody/custody-v1.json`'s
   custodians at every head, objects (each derived value; the malformed
   ones refused), reads in the two phases (the JDK's and CryptoKit's HPKE
   open between them; JS hands the vector's key) and through the provider,
@@ -2689,7 +2715,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   read or refused, the resend digests).
 - **K rotation v2** (`tests/account_key.rs` in the FFI,
   `tests/account_key.rs` and `tests/key_carrier.rs` in the core; eight
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 247 and 249 above):
   `keys/keys-v1.json`'s order at each head; a manager's states (purpose
   `KeyState`, routine, the vectors' bytes) and grants (purpose `KeyGrant`, routine: a fresh
   one names this host and kid, the vectors' ephemeral gives the vectors'
@@ -2702,19 +2728,21 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   `r9-vectors-push-hint`'s `key_needed` hints (both verifiers, open, acks,
   the 31 refusals with the book, sequences, other kinds).
 - **The field seal and repos documents** (`tests/project_repos.rs` in the
-  core and the FFI; five conformance checks per language, of the 246 and 248
+  core and the FFI; five conformance checks per language, of the 247 and 249
   above): `projects/project-repos-v1.json`'s field seals both ways, the
   fields that don't open, the remotes' keys, the documents built, read, hashed, sealed and
   opened, the ones the builder and the reader refuse, and the acceptance in
   its order.
 - **Memory, skill and vault rows** (`tests/rows.rs` in the core and the FFI;
-  four conformance checks per language, of the 246 and 248 above):
+  five conformance checks per language, of the 247 and 249 above):
   `rows/rows-v1.json`'s scopes built, read and refused; a fact, a skill
   version (one file empty), a vault and the directory of repo names, each
   listed text opened, and each freshly sealed one opened as the listed record
-  and field; the keyed hashes; and every refusal with its code.
+  and field; the keyed hashes; every refusal with its code; and 26 stored
+  facts, skill versions and vaults sealed again under a new account key, each
+  body compared member by member with its texts opened.
 - **Account Credentials** (`tests/credentials.rs` in the core and the FFI;
-  fifteen conformance checks per language, of the 246 and 248 above):
+  fifteen conformance checks per language, of the 247 and 249 above):
   `credentials/credentials-v1.json` with `credentials/device-list-v1.json`
   as the device list: the derivations, remotes and names; the four scopes
   (the 21 a scope refuses, 19 of them in Kotlin and Swift, whose scope kind
@@ -2738,7 +2766,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   grant without its device (`mismatch`) and through
   `verify_cred_grant_any_device`.
 - **The host lock statement** (`tests/host_lock.rs` in the core and the
-  FFI; five conformance checks per language, of the 246 and 248 above):
+  FFI; five conformance checks per language, of the 247 and 249 above):
   `credentials/host-lock-v1.json` over `credentials/device-list-v1.json`:
   the 10 statements read strictly and the 28 the reader refuses, by
   `host_lock_parse`, the three verifiers and the builder; a manager's
@@ -2758,7 +2786,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
 - **Credential requests, lock states and automatic unlock**
   (`tests/cred_requests.rs` in the core and the FFI, `tests/session_creds.rs`,
   `tests/auto_unlock.rs` and `tests/cred_request_hint.rs` in the core; seven
-  conformance checks per language, of the 246 and 248 above):
+  conformance checks per language, of the 247 and 249 above):
   `credentials/cred-requests-v1.json` over `credentials/device-list-v1.json`:
   the 48 access requests read, written again or refused; the 42 messages of
   `host.creds` and `unlock_pending`, each read or refused by its reader and
@@ -2784,7 +2812,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   platform providers (`JdkKeys`, `CryptoKitKeys`), whose failed open is
   `ProviderError.OpenFailed` (§3): the same verdicts.
 - **Device-list actions** (`tests/host_actions.rs`, Rust; eight conformance
-  checks in JS, nine in Kotlin and Swift, of the 246 and 248 above): every
+  checks in JS, nine in Kotlin and Swift, of the 247 and 249 above): every
   chained vector of `r9-vectors-membership-log` (its `P*`, `F*`,
   `H7_machine_*`, `SV7_*`, `U*` and `EK*` labels) through the queries
   (`expect`: the live projects, the removed ones, who may message whom, a
@@ -2865,7 +2893,7 @@ Rust, Kotlin, WASM, end to end; macOS: Swift, the package dry run).
   (`host_features_vectors_through_the_bindings`), and its `removed`
   section through `verify_removed_host_route`
   (`removed_host_route_vectors_through_the_bindings`; one conformance
-  check per language, of the 246 and 248 above).
+  check per language, of the 247 and 249 above).
 - **Task hints** (`tests/task_hint.rs` in the core, `tests/task_hints.rs`
   in the FFI; two conformance checks per language, of the 196 and 198
   above): `r9-vectors-push-hint`'s `task_status` hints through
