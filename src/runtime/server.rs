@@ -1918,7 +1918,7 @@ impl Server {
                 };
                 match asked {
                     Ok(request_id) => self.send(id, &RuntimeMsg::CredRequested { request_id }),
-                    Err(error) => self.error(id, &format!("{error:#}"), "cred_request"),
+                    Err(error) => self.error(id, format!("{error:#}"), "cred_request"),
                 }
             }
             ClientMsg::Status => {

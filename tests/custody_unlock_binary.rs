@@ -999,7 +999,8 @@ fn a_custodian_answers_an_agents_request() {
         .open(&rig.log.keys, &enc(KEEPER), KEEPER)
         .expect("the keeper's own");
     assert_eq!((&hint.key().id, &sealed.request_id), (&id, &id));
-    assert_eq!(keeper.cred_requests(&mut router), [sealed.clone()]);
+    let open = keeper.cred_requests(&mut router);
+    assert_eq!(open, std::slice::from_ref(&sealed));
     assert_eq!(
         (sealed.reference.as_str(), sealed.why.as_str()),
         ("FISH_KEY", WHY)
