@@ -128,7 +128,11 @@
 //! - [`project_repos`]: a project's repos document (designs/projects.md
 //!   §3), its `repos_hash`, seal and a host's acceptance;
 //! - [`session_project`]: which project a session belongs to (§4), from the
-//!   list's projects and the accepted documents.
+//!   list's projects and the accepted documents;
+//! - [`rows`]: the memory, skill and vault rows
+//!   (designs/memory-and-vault-scopes.md): a row's scope fields, and a fact,
+//!   a skill version, a vault and the directory of repo names built and
+//!   opened.
 //!
 //! Delegated host work:
 //!
@@ -175,6 +179,7 @@ pub mod provider;
 pub mod push;
 pub mod repo;
 pub mod restore;
+pub mod rows;
 pub mod session;
 pub mod session_project;
 pub mod signed;

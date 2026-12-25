@@ -303,7 +303,7 @@ CREATE TABLE memories (
     project        TEXT NOT NULL DEFAULT '', -- '' unless scope = project
     machine        TEXT NOT NULL DEFAULT '', -- '' unless scope = machine (atem_id)
     content        TEXT NOT NULL,
-    content_hash   TEXT NOT NULL,            -- sha256 of normalized content
+    content_hash   TEXT NOT NULL,            -- h1. keyed hash of the exact content
     confidence     TEXT NOT NULL DEFAULT 'medium',  -- high | medium | low
     source_agent   TEXT NOT NULL,            -- claude | codex | cli
     source_machine TEXT NOT NULL,            -- atem_id
@@ -345,8 +345,8 @@ CREATE INDEX skill_versions_account_seq ON skill_versions (account_id, seq);
   blanks `content` and `content_hash`, and takes a new `seq`, so the text
   doesn't stay on the server. Deleted memories keep no history; invalidated
   ones do (see "Fact validity").
-- **Memory `content_hash`:** trim, collapse runs of whitespace, lowercase.
-  The original `content` is stored unchanged.
+- **Memory `content_hash`:** on the wire, the keyed hash of the fact's exact
+  text ([memory-and-vault-scopes.md](memory-and-vault-scopes.md)).
 - **Skills** are edited, unlike memories. Each push adds a version, and older
   versions are kept so nothing is lost, unless they're purged (see "Removing
   a credential that slipped through"). If two machines push the same skill

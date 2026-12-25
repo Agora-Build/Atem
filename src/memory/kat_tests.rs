@@ -457,3 +457,119 @@ fn the_key_vectors_through_the_agents_key_put() {
     assert_eq!(done.grants[0].code.unwrap().as_str(), "open_failed");
     assert!(done.report.status.held.is_empty());
 }
+
+/// What the shared core's row helpers (`atem_client::rows`) seal, this host
+/// opens through its cred agent, and they open what it seals: a fact, a
+/// skill version (one file empty), a vault's summary and entry and an entry
+/// of the directory of names; the keyed hashes are the same texts.
+#[test]
+fn the_shared_cores_rows_open_here_and_these_open_there() {
+    use atem_client::rows::scope::RowScope;
+    use atem_client::rows::skill::{SealedFiles, SkillFile};
+    use atem_client::rows::{directory, fact, skill, vault};
+
+    use crate::memory::crypto::{EncryptionContext, EncryptionMode};
+    use crate::memory::fake_astation::{ASTATION_ID, UnlockedDevice};
+    use crate::memory::model::{Memory, Scope, Skill, skill_hash};
+
+    let (kid, key) = ("0123abcd", [7u8; 32]);
+    let key_of = |k: &str| (k == kid).then_some(&key);
+    let dir = tempfile::tempdir().unwrap();
+    let mut device = UnlockedDevice::new(dir.path());
+    device.set_key(EncryptionMode::On, kid, key);
+    let host =
+        EncryptionContext::for_astation_with(ASTATION_ID, &device.paths, device.agent.clone())
+            .unwrap();
+    // `global` is a scope name both today's host and the contract
+    // (designs/memory-and-vault-scopes.md) have, so a skill's record id is
+    // the same on both sides; the host's other names change in a later step.
+    let (scope, host_scope) = (RowScope::global(), Scope::Global);
+
+    let plain = Memory {
+        id: "mem-1".into(),
+        scope: host_scope,
+        content: "Use port 27183, déployé.".into(),
+        ..Memory::default()
+    };
+    let theirs = fact::seal(kid, &key, &plain.id, &scope, &plain.content).unwrap();
+    let ours = host.encrypt_memory(plain.clone()).unwrap();
+    assert_eq!(ours.content_hash, theirs.content_hash);
+    let opened = fact::open(key_of, &ours.id, &ours.content).unwrap();
+    assert_eq!(*opened, plain.content);
+    let row = Memory {
+        content: theirs.content,
+        content_hash: theirs.content_hash,
+        ..plain.clone()
+    };
+    assert_eq!(host.decrypt_memory(row).unwrap().content, plain.content);
+
+    let files = std::collections::BTreeMap::from([
+        ("SKILL.md".to_owned(), b"# demo\n".to_vec()),
+        ("reference/.gitkeep".to_owned(), Vec::new()),
+    ]);
+    let plain = Skill {
+        scope: host_scope,
+        project: String::new(),
+        name: "demo".into(),
+        version: 3,
+        content_hash: skill_hash(&files),
+        files,
+        source_agent: "test".into(),
+        source_machine: "mac".into(),
+        created_at: 1,
+        deleted: false,
+        seq: 1,
+    };
+    let skill_files: Vec<SkillFile> = plain
+        .files
+        .iter()
+        .map(|(path, bytes)| SkillFile {
+            path: path.clone().into(),
+            bytes: bytes.clone().into(),
+        })
+        .collect();
+    let theirs = skill::seal(kid, &key, &scope, "demo", 3, &skill_files).unwrap();
+    let ours = host.encrypt_skill(plain.clone()).unwrap();
+    assert_eq!(ours.content_hash, theirs.content_hash);
+    let text = |bytes: &Vec<u8>| String::from_utf8(bytes.clone()).unwrap();
+    let row = ours.files.iter().map(|(path, f)| (path.clone(), text(f)));
+    let row = SealedFiles::read(row.collect()).unwrap();
+    let opened = skill::open(key_of, &scope, "demo", 3, &row).unwrap();
+    assert_eq!(opened, skill_files);
+    let row = Skill {
+        files: theirs
+            .files
+            .iter()
+            .map(|(path, file)| (path.to_owned(), file.as_bytes().to_vec()))
+            .collect(),
+        content_hash: theirs.content_hash,
+        ..plain.clone()
+    };
+    assert_eq!(host.decrypt_skill(row).unwrap(), plain);
+
+    // The records and fields `vault_client` seals and opens with.
+    let repo_key = "github.com/agora-build/atem";
+    let entry = vault::seal_entry(kid, &key, "v-1", "First.").unwrap();
+    let name = directory::seal_name(kid, &key, "v-1", repo_key).unwrap();
+    let summary = vault::seal_summary(kid, &key, "v-1", "Notes").unwrap();
+    for (field, text, plain) in [
+        ("summary", summary, "Notes"),
+        ("content", entry, "First."),
+        ("content", name, repo_key),
+    ] {
+        assert_eq!(host.open("v-1", field, &text).unwrap(), plain.as_bytes());
+        let ours = host.seal("v-1", field, plain.as_bytes()).unwrap();
+        let opened = match field {
+            "summary" => vault::open_summary(key_of, "v-1", &ours),
+            _ => vault::open_entry(key_of, "v-1", &ours),
+        };
+        assert_eq!(*opened.unwrap(), plain);
+    }
+    assert!(crate::memory::project_directory::valid_name(repo_key));
+    let ours = host.seal("v-1", "content", repo_key.as_bytes()).unwrap();
+    let read = directory::read(key_of, kid, &key, "v-1", &[ours]).unwrap();
+    let hash = host.wire_project(repo_key).unwrap();
+    assert_eq!(*read.names[&hash], repo_key);
+    let by_key = RowScope::for_repo(kid, &key, repo_key).unwrap();
+    assert_eq!(by_key.repo(), hash);
+}
