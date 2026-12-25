@@ -96,6 +96,13 @@ pub enum SignLabel {
     /// unlock-auth key. The cred agent signs it with its own key; a
     /// custodian checks it with the `unlock_auth_pub` its copy names.
     UnlockRequest,
+    /// `atem-machine-proof-v1` (`custody::unlock::ask`;
+    /// designs/credentials.md "The machine proof"): a host's proof that it
+    /// runs on the machine it registered, for one unlock request, over
+    /// fields (`enc([label, account, host_id, request_hash])`), P-256 by the
+    /// key its newest `add_host` names in `machine`, in the machine's Secure
+    /// Enclave or TPM. Not a key of the device list.
+    MachineProof,
     /// `atem-unlock-grant-v2` (`custody::unlock`; e2e-encryption.md "The
     /// grant back: `atem-unlock-grant-v2`", agreed with Astation, #120
     /// 7727695614): a custodian's answer to one unlock request, over
@@ -140,6 +147,7 @@ impl SignLabel {
             SignLabel::HostLock => "atem-host-lock-v1",
             SignLabel::Custody => "atem-custody-v1",
             SignLabel::UnlockRequest => "atem-unlock-request-v1",
+            SignLabel::MachineProof => "atem-machine-proof-v1",
             SignLabel::UnlockGrantV2 => "atem-unlock-grant-v2",
             SignLabel::AccountStateV2 => "atem-account-state-v2",
             SignLabel::GrantV2 => "atem-grant-v2",
@@ -321,7 +329,7 @@ mod tests {
 
     /// Every label, in one list. The match fails to compile until a new
     /// label is listed here too, so the distinctness test covers it.
-    const LABELS: [SignLabel; 26] = [
+    const LABELS: [SignLabel; 27] = [
         SignLabel::MembershipEntry,
         SignLabel::RecoveryCosign,
         SignLabel::BrowserGrant,
@@ -348,6 +356,7 @@ mod tests {
         SignLabel::AccountStateV2,
         SignLabel::GrantV2,
         SignLabel::HostLock,
+        SignLabel::MachineProof,
     ];
 
     const fn listed(label: SignLabel) -> usize {
@@ -378,6 +387,7 @@ mod tests {
             SignLabel::AccountStateV2 => 23,
             SignLabel::GrantV2 => 24,
             SignLabel::HostLock => 25,
+            SignLabel::MachineProof => 26,
         }
     }
 

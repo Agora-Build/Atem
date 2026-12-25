@@ -4,11 +4,12 @@
 //! shared core (their hints opened with their own `enc_key`, their ops sent
 //! by `connect::Attached`). The runtime's side (what answers the calls) is
 //! played by the test here; `runtime/custody/unlock_pass.rs` is the real one.
-use super::tests::{Rig, phone};
+use super::tests::{ACCOUNT, HOST, Rig, phone};
 use super::*;
 use crate::session_protocol::membership::r9log::{self, MAC, enc};
 use atem_client::SignedObject;
 use atem_client::connect::{Event as CEvent, Identity};
+use atem_client::custody::unlock::{Ask, AskedBy, UnlockRequest};
 use atem_client::encoding::Hash32;
 use atem_client::push::{
     self as cpush, Identity as PushIdentity, UnlockHint, UnlockHintState, UnlockPlain,
@@ -23,8 +24,22 @@ const U1: &str = "11111111-1111-4111-8111-111111111111";
 const U2: &str = "22222222-2222-4222-8222-222222222222";
 /// A second custodian (a P-256 manager besides the Mac).
 const KEEPER: &str = "dev-keeper";
-/// The request the rig's unlock asks for (its bytes are opaque here).
-const STATEMENT: &[u8] = b"an atem-unlock-request-v1 statement";
+
+/// The request the rig's unlock asks for: the rig's own host's, as the client
+/// core takes no other. Nothing here checks its signature.
+fn statement() -> Vec<u8> {
+    UnlockRequest {
+        account: ACCOUNT.into(),
+        device_id: HOST.into(),
+        boot_id: String::new(),
+        ticket: String::new(),
+        e_pub: [7; 32],
+        nonce: [8; 32],
+        time: 1_796_000_000,
+        storage_kid: "0a1b2c3d".into(),
+    }
+    .encode()
+}
 
 /// The rig with a second custodian, `host.unlock` served, the link up.
 fn rig() -> Rig {
@@ -46,7 +61,7 @@ fn keeper() -> Identity {
 
 fn plain() -> UnlockPlain {
     UnlockPlain {
-        request_hash: Hash32::of(STATEMENT),
+        request_hash: Hash32::of(&statement()),
     }
 }
 
@@ -58,7 +73,7 @@ fn open(rig: &mut Rig, unlock_id: &str) -> Result<Vec<String>, String> {
 
 fn open_at(rig: &mut Rig, unlock_id: &str, created_at: u64) -> Result<Vec<String>, String> {
     let unlock_id = unlock_id.to_owned();
-    rig.with_parts(|e, p| e.unlock_opened(&unlock_id, created_at, Hash32::of(STATEMENT), p))
+    rig.with_parts(|e, p| e.unlock_opened(&unlock_id, created_at, Hash32::of(&statement()), p))
 }
 
 fn close(rig: &mut Rig, unlock_ids: &[&str], reason: UnlockReason) {
@@ -210,7 +225,12 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
         (get.id.as_str(), get.unlock_id.as_str()),
         (get_id.as_str(), U1)
     );
-    let pending = UnlockPending::new(&get.id, U1, STATEMENT, &[9; 64]).unwrap();
+    let ask = Ask {
+        by: AskedBy::Person,
+        why: None,
+        machine: None,
+    };
+    let pending = UnlockPending::new(&get.id, U1, &statement(), &[9; 64], ask).unwrap();
     rig.engine.unlock_reply(
         &calls[0].attachment,
         pending.to_json().to_string().as_bytes(),
@@ -218,7 +238,7 @@ fn a_custodians_ops_reach_the_runtime_and_its_answers_reach_the_custodian() {
     );
     let got = replies(&mut rig, "ch-keeper");
     let read = UnlockPending::from_data(&got[0]).unwrap();
-    assert_eq!(read.request, STATEMENT);
+    assert_eq!(read.request, statement());
     assert!(read.matches(&plain()));
     // An answer, judged by the runtime.
     let (answer_id, frame) = rig

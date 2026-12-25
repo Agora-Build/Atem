@@ -40,6 +40,10 @@
 //! `AstationMessageHint`: `open` gives the message's id, the session that
 //! sent it and the start of its text (`AstationMessageInfo`).
 //! `PushHintBook::offer_astation_message` keeps it.
+//!
+//! The seventh kind, `cred_requested` (designs/credentials.md "Requests"),
+//! is `cred_requests.rs`'s, `verify_cred_request_hint` and
+//! `CredRequestHint`; `PushHintBook::offer_cred_request` keeps it.
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -143,7 +147,7 @@ fn stage_info(s: Stage) -> PushStage {
     }
 }
 
-fn ack_json(identity: &Identity) -> String {
+pub(crate) fn ack_json(identity: &Identity) -> String {
     canonical_lossy(&identity.to_ack())
 }
 
@@ -434,6 +438,27 @@ impl PushHintBook {
     /// Whether the book holds the resolved hint of `need`: close its prompt.
     pub fn is_key_resolved(&self, need: KeyNeedRef) -> Result<bool> {
         Ok(self.lock().is_key_resolved(&need.to_key()?))
+    }
+
+    /// Offers a verified `cred_requested` hint: a resolved hint dominates
+    /// its request's opens whatever order they arrive in
+    /// (`IgnoredAfterResolved`); the same identity with other bytes is
+    /// refused `duplicate` (the first stays); a new open must carry its
+    /// sealed part and a resolved none (`bad_sealed`).
+    pub fn offer_cred_request(
+        &self,
+        hint: Arc<crate::cred_requests::CredRequestHint>,
+    ) -> Result<HintOffer> {
+        Ok(offer_of(self.lock().offer_cred_request(hint.hint.clone())?))
+    }
+
+    /// Whether the book holds the resolved hint of `request`: close its
+    /// card.
+    pub fn is_cred_request_resolved(
+        &self,
+        request: crate::cred_requests::CredRequestRef,
+    ) -> Result<bool> {
+        Ok(self.lock().is_cred_request_resolved(&request.to_key()?))
     }
 
     /// Offers a verified `astation_message` hint: the same bytes again are

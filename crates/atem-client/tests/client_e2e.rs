@@ -2108,7 +2108,7 @@ mod unlock_ops {
     use atem_client::session::unlock::{
         AnswerBody, Denied, UNLOCK_FEATURE, UnlockPending, UnlockResult, unlock_answer, unlock_get,
     };
-    use support::host::StandInUnlock;
+    use support::host::{StandInUnlock, unlock_asked};
 
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
@@ -2124,23 +2124,21 @@ mod unlock_ops {
     }
 
     fn request() -> Vec<u8> {
-        b"an atem-unlock-request-v1 statement".to_vec()
+        unlock_asked("for-epoch-2").request
     }
 
     /// The host lists `host.unlock` and asks about `UNLOCK`.
     fn serve_unlock(world: &World) {
+        serve_this(world, unlock_asked("for-epoch-2"));
+    }
+
+    /// [`serve_unlock`], with the request `unlock`.
+    fn serve_this(world: &World, unlock: StandInUnlock) {
         let mut core = world.core.lock().unwrap();
         core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
         core.unlock_listed = true;
         core.unlock_memo.asked(UNLOCK, EXPIRES);
-        core.unlocks.insert(
-            UNLOCK.into(),
-            StandInUnlock {
-                request: request(),
-                signature: [9; 64],
-                open: true,
-            },
-        );
+        core.unlocks.insert(UNLOCK.into(), unlock);
     }
 
     fn denied(code: DeniedCode) -> AnswerBody {
@@ -2474,6 +2472,45 @@ mod unlock_ops {
         );
     }
 
+    /// The request must be of the host the channel is to, whatever the hint
+    /// announced: a host that hands out another host's is never answered.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            let hinted = UnlockPlain {
+                request_hash: atem_client::Hash32::of(&request),
+            };
+            serve_this(
+                &world,
+                StandInUnlock {
+                    request,
+                    ..unlock_asked("for-epoch-2")
+                },
+            );
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted, now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
+    }
+
     /// I1 (row 4's review): after a grant ended the unlock and the host
     /// dropped its run, the unlock stays known until its expiry + 300 s: a
     /// resend of the grant gets `accepted`, another custodian's answer
@@ -2547,6 +2584,435 @@ mod unlock_ops {
             attached.on_frame(&reply, now()).unwrap();
         }
         assert!(attached.send_unlock_get(UNLOCK, &hinted(), now()).is_ok());
+    }
+}
+
+/// The `host.creds` ops on the client (designs/credentials.md "Requests",
+/// "Unlock"): a custodian reads the open access requests, answers one,
+/// sends a lock statement and begins an unlock. Sent only to a host that
+/// advertised `host.creds`; each answer taken only for its own request.
+mod creds_ops {
+    use super::*;
+    use atem_client::KeyProvider;
+    use atem_client::account_key::SignedStatement;
+    use atem_client::credentials::{CredRequest, HostLock, REQUEST_LIFETIME_MS};
+    use atem_client::session::creds::{
+        CREDS_FEATURE, CredAnswer, CredAnswerOutcome, CredAnswerResult, CredCause, CredChanged,
+        CredRequestsResult, CredState, CredsRequest, HostLockResult, LockState,
+    };
+    use atem_client::session::unlock::UnlockPending;
+    use support::host::{StandInCreds, StandInUnlock, unlock_asked};
+
+    const ASKED: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+    const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
+    const MINE: &str = "aaaaaaaa-0000-4000-8000-0000000000fa";
+
+    fn asked(request_id: &str, created_at: u64) -> CredRequest {
+        CredRequest {
+            request_id: request_id.into(),
+            reference: "FISH_AUDIO_DEMO_KEY".into(),
+            why: "Run the audio test".into(),
+            session_id: None,
+            project_id: None,
+            repo: None,
+            created_at,
+            expires_at: created_at + REQUEST_LIFETIME_MS,
+        }
+    }
+
+    /// The host lists `host.creds`, with two requests open.
+    fn serve(world: &World) {
+        let mut core = world.core.lock().unwrap();
+        core.welcome_override = Some(|w| w.features.push(CREDS_FEATURE.into()));
+        core.creds = Some(StandInCreds {
+            open: vec![asked(ASKED, WALL - 2_000), asked(OTHER, WALL - 1_000)],
+            ..StandInCreds::default()
+        });
+    }
+
+    /// A lock statement of the host's, signed by the member `signer`.
+    fn lock(world: &World, signer: &str, counter: u64) -> SignedStatement {
+        let lock = HostLock::new(HostLock {
+            account: world.core.lock().unwrap().log.account_id().into(),
+            signer: signer.into(),
+            host_id: "host-a".into(),
+            counter,
+            locked: true,
+            auto: true,
+            time: WALL,
+        })
+        .unwrap();
+        let signature = world
+            .book
+            .provider
+            .sign(&KeyId::new(format!("{signer}/auth")), &lock.signing_input())
+            .unwrap();
+        SignedStatement {
+            statement: lock.encode(),
+            signature,
+        }
+    }
+
+    /// The `data` of the host's answer, once one came.
+    fn answer(events: &[Event]) -> Option<&Value> {
+        events.iter().find_map(|e| match e {
+            Event::Family(f) if f.family == "session" => f.data.as_ref(),
+            _ => None,
+        })
+    }
+
+    /// Sends a frame; the answer's `data`, or the error's code.
+    fn ask(
+        attached: &mut Attached,
+        wire: &mut Wire,
+        frame: &[u8],
+        now: u64,
+    ) -> Result<Value, String> {
+        let events = exchange(attached, wire, frame, now, |e| {
+            answer(e).is_some() || error_code(e).is_some()
+        });
+        match answer(&events) {
+            Some(data) => Ok(data.clone()),
+            None => Err(error_code(&events).unwrap()),
+        }
+    }
+
+    /// A host that doesn't advertise `host.creds` is never sent the ops, by
+    /// the methods or by the generic `send`: nothing is sealed. Sent anyway
+    /// (an unchecked seal), the host refuses them `unsupported_version`.
+    #[test]
+    fn client_refuses_without_feature() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let none = Some(ConnectError::Request("host feature not available"));
+        assert_eq!(attached.send_cred_requests(now()).err(), none);
+        assert_eq!(
+            attached
+                .send_cred_answer(ASKED, CredAnswer::Denied, now())
+                .err(),
+            none
+        );
+        let statement = lock(&world, "dev-mac", 1);
+        assert_eq!(attached.send_host_lock(&statement, now()).err(), none);
+        assert_eq!(attached.send_unlock_begin(now()).err(), none);
+        let message = CredsRequest::Requests { id: MINE.into() }.to_json();
+        assert_eq!(attached.send(&message, now()).err(), none);
+        let frame = attached.seal_unchecked(&message, now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("unsupported_version".to_owned())
+        );
+    }
+
+    /// The requests, an answer to one, a second answer (`ended`), a lock
+    /// statement and the same one again, and the unlock begun.
+    #[test]
+    fn a_custodian_reads_answers_locks_and_begins() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let phone = Device::native(&world, "dev-phone", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = phone.connect(&mut wire).unwrap();
+
+        let (id, frame) = attached.send_cred_requests(now()).unwrap();
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        let read = CredRequestsResult::from_data(&data).unwrap();
+        assert_eq!(read.re, id);
+        assert_eq!(
+            read.requests,
+            vec![asked(ASKED, WALL - 2_000), asked(OTHER, WALL - 1_000)]
+        );
+
+        for (answer, outcome) in [
+            (CredAnswer::Session, CredAnswerOutcome::Recorded),
+            (CredAnswer::Denied, CredAnswerOutcome::Ended),
+        ] {
+            let (id, frame) = attached.send_cred_answer(ASKED, answer, now()).unwrap();
+            let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+            let read = CredAnswerResult::from_data(&data).unwrap();
+            assert_eq!(
+                (read.re.as_str(), read.request_id.as_str(), read.outcome),
+                (id.as_str(), ASKED, outcome)
+            );
+        }
+        assert_eq!(
+            world.core.lock().unwrap().creds.as_ref().unwrap().answered,
+            vec![(ASKED.to_owned(), CredAnswer::Session)]
+        );
+
+        for (counter, newest) in [(4, 4), (3, 4)] {
+            let statement = lock(&world, "dev-phone", counter);
+            let (id, frame) = attached.send_host_lock(&statement, now()).unwrap();
+            let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+            let read = HostLockResult::from_data(&data).unwrap();
+            assert_eq!((read.re, read.counter), (id, newest));
+        }
+        // Another host's signature: refused by the host.
+        let mut forged = lock(&world, "dev-phone", 5);
+        forged.signature = lock(&world, "dev-mac", 5).signature;
+        let (_, frame) = attached.send_host_lock(&forged, now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("invalid_request".to_owned())
+        );
+
+        // Unlocked: nothing to begin. Locked: the host's open unlock.
+        let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("stale_target".to_owned())
+        );
+        world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+            Some((OTHER.into(), unlock_asked("for-epoch-2")));
+        let (id, frame) = attached.send_unlock_begin(now()).unwrap();
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        let read = UnlockPending::from_data(&data).unwrap();
+        assert_eq!(
+            (read.re.as_str(), read.unlock_id.as_str()),
+            (id.as_str(), OTHER)
+        );
+    }
+
+    /// An `unlock_begin`'s request must be of the host the channel is to: no
+    /// hint names it, and a host that hands out another host's would have
+    /// that one's key released on its own channel.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            serve(&world);
+            let unlock = StandInUnlock {
+                request,
+                ..unlock_asked("for-epoch-2")
+            };
+            world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+                Some((OTHER.into(), unlock));
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
+    }
+
+    /// The host's lock state: in the welcome, then in a `cred_changed` that
+    /// comes before the answer the client waits for, which stays awaited. One
+    /// that isn't a `cred` state is a malformed host message.
+    #[test]
+    fn the_hosts_lock_state_is_welcomed_and_changes() {
+        const LATER: u64 = WALL + 1_000;
+        fn changed(d: &mut Value) {
+            let cred = CredState {
+                since: LATER,
+                cause: CredCause::Command,
+                ..locked()
+            };
+            *d = CredChanged::new(cred).unwrap().to_json()["data"].clone();
+        }
+        fn locked() -> CredState {
+            CredState {
+                state: LockState::Locked,
+                since: WALL,
+                cause: CredCause::Start,
+                by: None,
+                lock: 0,
+                defaults: vec![],
+            }
+        }
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        {
+            let mut core = world.core.lock().unwrap();
+            core.welcome_override = Some(|w| {
+                w.features.push(CREDS_FEATURE.into());
+                w.cred = Some(locked());
+            });
+            core.creds_answer_override = Some(changed);
+        }
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        assert_eq!(attached.welcome().cred, Some(locked()));
+        let state = |events: &[Event]| {
+            events.iter().find_map(|e| match e {
+                Event::CredChanged(cred) => Some(cred.clone()),
+                _ => None,
+            })
+        };
+        let (id, frame) = attached.send_cred_requests(now()).unwrap();
+        let events = exchange(&mut attached, &mut wire, &frame, now(), |e| {
+            state(e).is_some()
+        });
+        let cred = state(&events).unwrap();
+        assert_eq!((cred.since, cred.cause), (LATER, CredCause::Command));
+        // The request still waits for its answer.
+        let again = CredsRequest::Requests { id }.to_json();
+        assert_eq!(
+            attached.send(&again, now()).err(),
+            Some(ConnectError::Request("duplicate host.creds request id"))
+        );
+
+        world.core.lock().unwrap().creds_answer_override = Some(|d| {
+            changed(d);
+            d["cred"]["state"] = json!("unlocked");
+        });
+        let (_, frame) = attached.send_cred_requests(now()).unwrap();
+        wire.send(&frame);
+        let reply = wire.recv().expect("a reply");
+        assert!(matches!(
+            attached.on_frame(&reply, now()).err(),
+            Some(ConnectError::Malformed(_))
+        ));
+    }
+
+    /// Only a custodian at the host's head, as for `unlock_get`: a service
+    /// is refused by the channel's check.
+    #[test]
+    fn only_a_custodian_is_answered() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let bot = Device::service(&world, "svc-discord", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = bot.connect(&mut wire).unwrap();
+        let (_, frame) = attached.send_cred_requests(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("forbidden".to_owned())
+        );
+        let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+        assert_eq!(
+            ask(&mut attached, &mut wire, &frame, now()),
+            Err("forbidden".to_owned())
+        );
+    }
+
+    /// The generic `send` is checked like the methods: a hand-built request
+    /// goes and its answer is taken; its id is busy until then; a message
+    /// the host would refuse is never sealed. At most 64 wait at once.
+    #[test]
+    fn hand_built_requests_are_read_as_the_host_reads_them() {
+        let world = World::new(&L);
+        let now = || world.mono();
+        serve(&world);
+        let mac = Device::native(&world, "dev-mac", world.log(&L));
+        let mut wire = world.tcp();
+        let mut attached = mac.connect(&mut wire).unwrap();
+        let message = CredsRequest::Requests { id: MINE.into() }.to_json();
+        let mut bad = message.clone();
+        bad["data"]["project_id"] = json!(ASKED);
+        assert_eq!(
+            attached.send(&bad, now()).err(),
+            Some(ConnectError::Request("not a cred_requests message"))
+        );
+        let frame = attached.send(&message, now()).unwrap();
+        assert_eq!(
+            attached.send(&message, now()).err(),
+            Some(ConnectError::Request("duplicate host.creds request id"))
+        );
+        let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
+        assert_eq!(data["re"], MINE);
+        let mut frames = Vec::new();
+        for _ in 0..64 {
+            frames.push(attached.send_cred_requests(now()).unwrap().1);
+        }
+        assert_eq!(
+            attached.send_cred_requests(now()).err(),
+            Some(ConnectError::Request("too many host.creds requests"))
+        );
+        ask(&mut attached, &mut wire, &frames[0], now()).unwrap();
+        assert!(attached.send_cred_requests(now()).is_ok());
+    }
+
+    /// An answer to nothing the client asked (another request, another
+    /// access request, another op's answer) is a malformed host message.
+    #[test]
+    fn an_answer_that_answers_nothing_asked_is_refused() {
+        type Rewrite = fn(&mut Value);
+        let another: Rewrite = |d| d["re"] = json!(MINE);
+        let cases: [(&str, Rewrite, &str, &str); 7] = [
+            ("cred_requests", another, "another request", "host.creds"),
+            ("cred_answer", another, "another request", "host.creds"),
+            (
+                "cred_answer",
+                |d| d["request_id"] = json!(OTHER),
+                "another access request",
+                "host.creds",
+            ),
+            ("host_lock", another, "another request", "host.creds"),
+            (
+                "host_lock",
+                |d| {
+                    *d = json!({"v": 1, "op": "cred_requests_result", "id": d["id"], "re": d["re"],
+                        "requests": []})
+                },
+                "another op",
+                "host.creds",
+            ),
+            ("unlock_begin", another, "another request", "unlock"),
+            (
+                "unlock_begin",
+                |d| {
+                    *d = json!({"v": 1, "op": "host_lock_result", "id": d["id"], "re": d["re"],
+                        "counter": 1})
+                },
+                "another op",
+                "host.creds",
+            ),
+        ];
+        for (op, rewrite, why, family) in cases {
+            let world = World::new(&L);
+            let now = || world.mono();
+            serve(&world);
+            {
+                let mut core = world.core.lock().unwrap();
+                core.creds_answer_override = Some(rewrite);
+                core.creds.as_mut().unwrap().unlock =
+                    Some((OTHER.into(), unlock_asked("for-epoch-2")));
+            }
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let statement = lock(&world, "dev-mac", 1);
+            let (_, frame) = match op {
+                "cred_requests" => attached.send_cred_requests(now()),
+                "cred_answer" => attached.send_cred_answer(ASKED, CredAnswer::Host, now()),
+                "host_lock" => attached.send_host_lock(&statement, now()),
+                _ => attached.send_unlock_begin(now()),
+            }
+            .unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            let expected = match family {
+                "unlock" => "unbound unlock answer",
+                _ => "unbound host.creds answer",
+            };
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(expected)),
+                "{op}: {why}"
+            );
+        }
     }
 }
 

@@ -23,13 +23,13 @@ credential-project reports (`atem cred projects`)
 and migration with its signed
 completion ("Migration completion lifecycle"). Everything here is in Atem
 v0.8.0. Device-signed writes (3), the recovery
-secret (4), credentials (5–6, 8) and auto-unlock (7): design approved for
+secret (4) and credentials (5–6, 8): design approved for
 planning (2026-10-09), hardened after an independent security review the
 same day (see "Review findings"). The recovery secret (4) was built as r9's
 Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
 **Not implemented:** build steps 3, 5, 7 and 8 on the atem side: device-signed
 memory writes and bound associated data, the revocation list, `atem cred
-add`, auto-unlock and ticket rolling (`atem cred unlock|lock|projects` are
+add` and the host's part of automatic unlock (`atem cred unlock|lock|projects` are
 built, and so is the host's credentials read path with its Station calls
 over HTTP: the cred agent's credential ops, the floor, `atem cred
 get|list|default`, `resolve_anthropic` and `resolve_openai`; "Reading"; and the `credentials`
@@ -138,7 +138,7 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Relay serves an older ciphertext of a record again, or changes its unsigned metadata (scope, project hash, validity), while encryption is on | exposed until signed writes (build step 3) and the anti-rollback check | The associated data binds a ciphertext to its record id and field only (`account_keys::field_aad`); nothing signs the metadata or the version, and pulled memory rows overwrite local ones without a version check (`sync::apply_pulled_memories`; see "Anti-rollback check on pulled rows"). **Planned (owner decision 2026-11-08), not implemented:** both are required, since agents read injected memory and skills. |
 | Valid pairing session on an unverified device | protected | Astation seals keys only to verified device keys. **Not implemented:** other devices dropping writes without a certified device signature (step 3). Today an unverified device can't read and syncs nothing (no push, no pull, no vault). |
 | Another non-root user on the box | protected | Files are 0600. The cred agent socket is 0600 and checks the caller's UID (`SO_PEERCRED`). |
-| Copied disk, VM snapshot or backup of a box | protected with Touch ID unlock; mostly protected with auto-unlock | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
+| Copied disk, VM snapshot or backup of a box | protected but for the residual within W | The device keys are sealed (`device_keys.sealed`) by a storage key only Astation holds, and the storage key changes at every unlock, so copies older than the last unlock can't be opened. See "Unlock policy". **Superseded by unlock custody, built (the cutover, plan row 13)** ("Unlock custody (#234)", agreed with Astation, #120 7727695614): the storage key is held by every custodian through the Station, and a copy of the disk no older than the window W opens through a custodian the Station kept stale, with the owner's approval. Old copies can't be opened only beyond W. W = 7 days (owner decision, 2026-12-14). The owner accepts the residual: within 7 days of a disk image, through a custodian the Station kept stale, with the owner's approval. |
 | Revoked device | partial | Its pairing session is killed and `K` is rotated by Astation (the index key and scope keys belong to credentials, step 5, not implemented). **Not implemented:** its writes being rejected by every device (signed writes and the revocation list, step 3). It keeps what it already read. Every value in its scopes is listed for rotation at the provider. |
 | Root or malware on a granted device | exposed | Out of scope. Limited to what that device was granted. |
 | A compromised current manager (credentials; not implemented) | exposed until it is removed | Any current P-256 manager signs credential statements (owner decision 2026-12-13), so hosts accept what it signs: it can replace a scope's entries with values of its choosing and set a scope's `ANTHROPIC_BASE_URL` to its own server, which then receives the provider credential of every `credentials`-mode session that resolves to that scope. A host refuses its statements once the host's committed device-list head includes its removal or demotion. Then rotate every credential it could reach. This is the trust a manager already holds: it can add devices (account-trust.md §3.5). |
@@ -163,7 +163,7 @@ relay's part (new accounts on, plain writes refused) stays planned
 | Device verification | Required once per device, before any sync: commit-then-reveal safety code, confirmed on **both** sides (`atem pair` asks `codes match? [y/N]`, Astation asks for Touch ID). |
 | One rule for every key | No key of any kind (`K`, scope keys, index key, storage key) goes to an unverified device. Every grant is signed. |
 | Keys on disk (atem) | The device keys are sealed (`device_keys.sealed`) by a storage key held only by Astation, rotated at every unlock. No passphrase. (Superseded since the cutover, plan row 13: the storage key is held by the device list's custodians, "Unlock custody (#234)".) |
-| Unlock after reboot | Touch ID by default. Auto-unlock is a per-device opt-in, guarded by checks. Unlock requests are signed by a per-device unlock-auth key. |
+| Unlock after reboot | Touch ID ("Unlock policy"). Unlock requests are signed by a per-device unlock-auth key. |
 | Device key | atem's own X25519 key, generated fresh at verification, never the system SSH keys. |
 | Credential names | `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. Spelling kept for display; unique and looked up case-insensitively. |
 | Forked repos | A fork is a separate repo, with a repo scope of its own. |
@@ -173,7 +173,7 @@ relay's part (new accounts on, plain writes refused) stays planned
 
 **Not implemented:** the decisions on device-signed memory writes, on
 credentials (their encryption, offline reads, grants, writers, names, fetch
-log and `atem cred add`) and on auto-unlock; see the status line.
+log and `atem cred add`); see the status line.
 
 ## Keys
 
@@ -192,7 +192,7 @@ holding `K` never opens a credential.
 | Signing key | P-256, Secure Enclave, generation `sign_gen` | Signs every grant, mode change, device certificate, revocation list, credential row and manifest. Credential statements name their `signer` instead of a `sign_gen` and are verified with that manager's device-list `auth_key`, which must hold `manage` at the host's committed head (owner decision 2026-12-13, #236 question 2) | Astation only; atems pin the public half |
 | Astation encryption key | X25519 | Receives keys sealed *to* Astation (storage keys) | Astation Keychain, sealed by the Secure Enclave; public half certified by the signing key and covered by the safety code |
 | Device key | X25519, generated on the device | Opens keys sealed to this device | The device only, inside `device_keys.sealed` |
-| Device signing key | Ed25519, generated on the device | Signs this device's memory, skill and vault writes, ticket rolls and storage-key rotations | The device only, inside `device_keys.sealed`; public half certified by Astation |
+| Device signing key | Ed25519, generated on the device | Signs this device's memory, skill and vault writes and its storage-key rotations | The device only, inside `device_keys.sealed`; public half certified by Astation |
 | Unlock-auth key | Ed25519, generated on the device | Signs unlock requests while the device key is still locked | The device, **unsealed** on disk (0600); public half pinned by Astation |
 | Storage key | 256-bit random, one per device, replaced at every unlock | Seals `device_keys.sealed` on disk | Every custodian (a current P-256 manager), sealed to it through the Station ("Unlock custody (#234)"; the home Astation's Keychain only, until the cutover, plan row 13); agent memory while unlocked |
 | Recovery secret `R` | 256-bit random | Root of recovery. See "Recovery kit" | The recovery kit only |
@@ -322,7 +322,7 @@ exact fields are in "Credentials formats (build step 5)".
 | `atem-cred-manifest-v1` | a current manager's `auth_key` | account, signer, scope_hmac, kid, counter, [(name_hmac, version, ct_hash)] | Every credential in a scope; the counter never restarts for a `scope_hmac` (across `kid` rotations, and after the scope is removed and made again), and the directory pins the manifest by counter, hash and kid. |
 | `atem-revoked-v1` | signing key | account, sign_gen, epoch, [device_id] | Devices whose writes are rejected and whose grants are void. |
 | `atem-mem-write-v1` | device signing key | account, device_id, record id, kind, scope, project_hmac, version or entry number, validity (valid_at, invalid_at, superseded_by), SHA-256(each encrypted field) | One memory, skill or vault write, including invalidations. |
-| `atem-unlock-request-v1` | unlock-auth key | account, device_id, boot_id, ticket (empty until auto-unlock), e_pub, nonce, time (Unix seconds), storage_kid | Asks the host's unlock custodians to release this device's storage key, sealed to the single-use `e_pub` (the home Astation until unlock custody's cutover). |
+| `atem-unlock-request-v1` | unlock-auth key | account, device_id, boot_id, ticket (always empty), e_pub, nonce, time (Unix seconds), storage_kid | Asks the host's unlock custodians to release this device's storage key, sealed to the single-use `e_pub` (the home Astation until unlock custody's cutover). |
 | `atem-unlock-grant-v1` | signing key | account, sign_gen, device_id, storage_kid, SHA-256(request statement bytes), SHA-256(sealed storage key) | **Retired at unlock custody's cutover** (plan row 13): the home Astation's answer to one unlock request. A grant under this label is refused `malformed`. |
 | `atem-storage-rotate-v1` | device signing key | account, device_id, old_storage_kid (empty at first sealing), new_storage_kid, SHA-256(sealed new storage key) | **Retired at the cutover:** handed the home Astation the next storage key (sealed to `astation_enc_pub`) while it kept the old one. |
 | `atem-storage-ack-v1` | signing key | account, sign_gen, device_id, new_storage_kid | **Retired at the cutover:** Astation stored the new storage key as pending. |
@@ -1005,9 +1005,6 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   unsigned `revoked: true` stays a hint the host records as today.
   Revoking the host is a `remove_host` entry, which every custodian and the
   Station act on.
-- Auto-unlock (build step 7) needs one ticket state per host across N
-  custodians. That design is step 7's; until it exists, a host has no
-  auto-unlock, and auto-unlock never releases from a copy older than W.
 
 The unlock request is signed by the unlock-auth key and bound to its reply:
 
@@ -1015,7 +1012,7 @@ The unlock request is signed by the unlock-auth key and bound to its reply:
    `unlockRequest` with the statement `atem-unlock-request-v1` (account,
    device_id, boot_id, ticket, E_pub, nonce, time, storage_kid), signed by
    the unlock-auth key. `storage_kid` names the key that opens the sealed
-   file on disk; `ticket` is empty until auto-unlock (build step 7);
+   file on disk; `ticket` is always empty;
    `time` is Unix seconds. `boot_id` is Linux's
    `/proc/sys/kernel/random/boot_id`; on macOS it is empty, so Astation
    can't tell a Mac's reboots apart by it. **Not implemented:** sending
@@ -1037,72 +1034,25 @@ The unlock request is signed by the unlock-auth key and bound to its reply:
 
 Policy:
 
-- **Touch ID by default.** Every unlock request shows a prompt on the Mac
+- **Touch ID.** Every unlock request shows a prompt on the Mac
   with the device name, what changed, the network and boot time the relay
   saw, and when it last unlocked. An unexpected prompt is the alarm. The
   choices are Approve, Deny, and Deny and revoke.
-- **Auto-unlock is a per-device opt-in** for unattended servers. Astation
-  releases the storage key without a prompt only while every check below
-  matches the approved baseline. Any change falls back to Touch ID.
-- **Not implemented:** auto-unlock, the checks below and ticket rolling
-  (build step 7). atem sends an empty `ticket`; every unlock is Touch ID.
+- **Automatic unlock** is [credentials.md](credentials.md)'s, "Unlock".
+  **Not implemented** on the host: it doesn't ask by itself yet, so a person
+  answers every unlock.
 
 ```mermaid
 flowchart TD
-  REQ["Agent after reboot:<br/>signed unlockRequest + E_pub + ticket + boot_id"] --> SIG{"Unlock-auth signature valid?"}
+  REQ["Agent after reboot:<br/>signed unlockRequest + E_pub + boot_id"] --> SIG{"Unlock-auth signature valid?"}
   SIG -->|no| DENY["Deny"]
-  SIG -->|yes| REV{"Revoked or frozen?"}
+  SIG -->|yes| REV{"Revoked?"}
   REV -->|yes| DENY
-  REV -->|no| CLONE{"Clone signal?<br/>stale ticket or live twin"}
-  CLONE -->|yes| FREEZE["Freeze device + alarm<br/>re-verify safety code"]
-  CLONE -->|no| AUTO{"Auto-unlock opted in?"}
-  AUTO -->|no| TID["Touch ID prompt<br/>device, network, boot, last unlock"]
-  AUTO -->|yes| CHK{"All checks match baseline?"}
-  CHK -->|no| TID
-  CHK -->|yes| REL["Release storage key<br/>HPKE to E_pub, bound to request, signed"]
-  TID -->|approve| REL2["Release + update baseline"]
+  REV -->|no| TID["Touch ID prompt<br/>device, network, boot, last unlock"]
+  TID -->|approve| REL["Release storage key<br/>HPKE to E_pub, bound to request, signed"]
   TID -->|deny| DENY
-  REL --> NOTE["Non-blocking notice on Mac, Revoke button"]
-  REL --> ROT["Agent rotates storage key + ticket"]
-  REL2 --> ROT
+  REL --> ROT["Agent rotates storage key"]
 ```
-
-| Check | Observed by | Catches |
-|---|---|---|
-| Live twin: the device connected twice, or an unlock while its session is live | relay | a clone running next to the real box |
-| Rolling ticket: a new one at every unlock **and every 15 minutes while the agent runs** | Astation | a clone with an older ticket, within minutes while the real box is online |
-| Network: subnet, ASN or country changed (not the exact IP) | relay | the disk running somewhere else |
-| TPM attestation, when present | device, signed by the TPM | different hardware |
-| Cloud instance identity (AWS / GCP / Azure signed document) | device, signed by the provider | a different VM or snapshot |
-| Boot ID unchanged since the last unlock, or more than 3 unlocks a day | device / Astation | restart loops, scripted attempts |
-| atem version went down; hostname, machine-id or OS changed | device | careless clones (hints only; a copy can fake these) |
-| Device revoked or frozen | Astation | always denied |
-
-**Ticket rolling.** While unlocked, the agent sends the current ticket,
-signed by the device signing key, every 15 minutes and receives the next
-one. It writes the new ticket to disk (temp file, fsync, rename) before
-acknowledging; Astation accepts the previous ticket until the
-acknowledgement arrives, so a crash between the two never freezes a device
-by mistake. A request with any older ticket is a clone signal.
-
-Rules:
-1. Astation decides. The relay only reports what it observes.
-2. Checks can only add friction (auto-unlock → Touch ID → deny), never
-   remove it.
-3. The baseline updates only after a Touch ID approval.
-4. A clone signal (stale ticket or live twin) freezes the device until you
-   verify it again in person.
-5. Every auto-unlock sends a non-blocking notice to the Mac with a Revoke
-   button.
-
-Astation's grant dialog shows each device's unlock mode, so you can choose
-not to grant sensitive projects to auto-unlock devices.
-
-**What remains with auto-unlock:** a disk copy taken after the latest
-unlock and ticket roll, run inside your own network on a box with no TPM or
-cloud identity check, while the real box is offline. The real box's next
-ticket roll or unlock detects it and freezes the device. A malicious relay
-could also hide a network change. Neither applies with Touch ID.
 
 **Everything shares the unlock.** After a reboot, memory sync waits for
 the same unlock as credentials, because `K` and the device signing key sit
@@ -1633,10 +1583,12 @@ once; the first valid grant wins.
   `re` on each answer, errors session-v1 §7's `error{re, code, detail?}`,
   no `request_id`: the `unlock_id` is the idempotency key). The custodian
   opens a channel to the host and sends `unlock_get{id, unlock_id}`.
-  - The answer is `unlock_pending{re, unlock_id, request, signature}`: the
-    `atem-unlock-request-v1` bytes and the unlock-auth signature, standard
-    base64. The custodian checks that the request bytes' SHA-256 is the
-    hint's `request_hash`.
+  - The answer is `unlock_pending{re, unlock_id, request, signature, ask}`:
+    the `atem-unlock-request-v1` bytes and the unlock-auth signature,
+    standard base64, and who asks ([credentials.md](credentials.md),
+    "Unlock"). The custodian checks that the request bytes' SHA-256 is the
+    hint's `request_hash`, and that the request names the host the channel
+    is to.
   - It answers with `unlock_answer{id, unlock_id, grant | denied}`,
     exactly one of the two: today's `unlockGrant` shape (`grant`,
     `encapped_key`, `ciphertext`) or today's `unlockDenied` shape with a
@@ -1805,7 +1757,7 @@ key signed. Before any prompt it checks, in this order:
 6. `time`: `time` is more than 300 s from its clock (today's window).
 7. `copy_too_old`: the copy's `created_at` is more than W before its
    clock ("Old disk images: the time bound"). Past this point it releases
-   only through the stale-key confirmation, and auto-unlock never does.
+   only through the stale-key confirmation, and an automatic unlock never does.
 
 Each refusal above is a `denied.code`, recorded by the host and never
 ending the unlock. Then it asks the owner (Touch ID, Face ID or the
@@ -1815,7 +1767,8 @@ denial is `owner_denied` ("Deny and revoke" too, with `revoked`), and ends
 the unlock. Every grant needs a fresh confirmation: §R9.6's
 5-minute reuse (rule 3) never applies, and the shared core signs grants
 under a `SigningPurpose` that asks every time, as for credentials. The only
-exception is a policy auto-unlock inside W (build step 7). The stale-key
+exception is an automatic unlock inside W, under the five conditions of
+[credentials.md](credentials.md), "Unlock". The stale-key
 path needs a second, distinct confirmation, after the first. It shows the
 key's age and is never remembered, batched or reused.
 
@@ -1823,8 +1776,11 @@ Built in the shared core (row 3): `custody::unlock::check_request` runs
 the seven checks in this order (every adjacent pair pinned by a test) and
 gives the `Verdict` with the confirmations it takes (`prompt`: fresh;
 `stale_key_prompt`: fresh, then the stale-key confirmation with its facts,
-only through the stale-key path beyond W; `auto_release`: none, never
-beyond W), or the `DeniedCode` (with `held` for `storage_kid_not_current`).
+only through the stale-key path beyond W), or the `DeniedCode` (with `held` for `storage_kid_not_current`).
+The verdict `auto_release` (no confirmation, never beyond W) is
+`custody::unlock::check_request_auto`'s alone: checks 1 to 6, then the five
+conditions, the last of them W; the first that fails sends the custodian to
+its owner.
 The request is `custody::unlock::UnlockRequest`, the one definition the
 host's `src/memory/` re-exports (plan ruling O29). A request's `time` is
 compared at the millisecond: exactly 300 s and exactly W still pass.
@@ -1843,12 +1799,12 @@ compared at the millisecond: exactly 300 s and exactly W still pass.
   the id rule (a custodian serves only hosts its list holds), `boot_id` at
   most 128 bytes with no control, format (bidi, zero-width), line or
   paragraph separator character (a custodian shows it; the display rule of
-  the Station's service texts, blank allowed), `ticket` empty (step 2a's
-  rule until build step 7), `e_pub` 32 bytes and no low-order point (no
-  seal can be made to one: refused at step 2, before any prompt), `nonce`
-  32 bytes, `time` 8, `storage_kid` 8 lowercase hex; at most 1 KiB, checked
-  before decoding. There is one reader (`UnlockRequest::parse`): the host
-  reads its own request in flight with it too, since its device id, its
+  the Station's service texts, blank allowed), `ticket` empty, `e_pub`
+  32 bytes and no low-order point (no seal can be made to one: refused
+  at step 2, before any prompt), `nonce` 32 bytes, `time` 8,
+  `storage_kid` 8 lowercase hex; at most 1 KiB, checked before decoding.
+  There is one reader (`UnlockRequest::parse`): the host reads its own
+  request in flight with it too, since its device id, its
   `atem_id`, is ASCII only (owner decision 2026-12-16,
   atem-identity.md).
 - **The copy held** is the body of the copy the custodian's read accepted
@@ -2278,8 +2234,8 @@ sealed file.
        is an example, not byte-normative.
      - It is a second, distinct confirmation after the grant's own, and
        is never remembered, batched or reused. Every grant needs a fresh
-       confirmation anyway; only a policy auto-unlock inside W needs none.
-     - Auto-unlock never releases beyond W.
+       confirmation anyway; only an automatic unlock inside W needs none.
+     - An automatic unlock never releases beyond W.
      - The clocks close three gaps:
        - The host dates a copy on its delegated clock `D`, which never
          goes back.
@@ -2868,15 +2824,15 @@ is derived by the script's replay, reader and rules, not typed.
     refusal carrying a forged copy, the host's own copy below the put
     with the log pruned (else a false alarm), and an older generation's
     put answered with the newer generation's copy.
-- **10 unlock requests and 13 custodian checks of them**:
+- **10 unlock requests and 11 custodian checks of them**:
   - `prompt` (one fresh confirmation), and `storage_kid_not_current` with
     the held kid and epoch;
   - `bad_request` twice, `time`, `no_custody` and `not_a_custodian`;
   - the window: `prompt` at exactly W, `copy_too_old` 1 s past it, the
     `stale_key_prompt` at 10 days (its days, host and date, `created_at` +
     24 hours, and two confirmations; its `text` is an example, not
-    byte-normative), auto-unlock within W (`auto_release`, none) and past
-    it (`copy_too_old`);
+    byte-normative); the automatic unlocks are
+    `credentials/cred-requests-v1.json`'s;
   - a custodian clock set back below its high-water mark (`copy_too_old`).
 - **5 release logs**: an alarm an hour past the newer copy; none for a
   release before it; none for a late second custodian 3 minutes after it;
@@ -2960,7 +2916,7 @@ legacy migration, no re-verification after an alarm) has since withdrawn item
      custodian is active.
 9. **A custodian's checks of a request.** It releases only its copy's kid,
    and `held` lets the host retry once. Every grant takes a fresh owner
-   confirmation (no 5-minute reuse); only a policy auto-unlock inside W
+   confirmation (no 5-minute reuse); only an automatic unlock inside W
    takes none.
 10. **The home's branch** (changed). Withdrawn (owner decision
     2026-12-16): no host migrates; every existing host pairs again ("No
@@ -5220,8 +5176,7 @@ the same case ("The `credentials` launch mode"):
 Astation:
 - **Credentials tab:** add, update and delete per scope, each
   behind Touch ID.
-- **Devices tab:** verify by safety code, tick projects, Touch ID or
-  auto-unlock, revoke.
+- **Devices tab:** verify by safety code, tick projects, revoke.
 - **Fetch log** for each credential: which device fetched which version.
 
 Memory names a credential like this: "DialF's OpenAI key is cred `openai`
@@ -5850,7 +5805,7 @@ A plain credential value is never written to disk anywhere.
   iCloud), each sealed by a Secure Enclave key so a copied Keychain is
   useless on another Mac.
 - Pinned device keys (device, device signing, unlock-auth), revocation list,
-  unlock baselines, epochs and counters: Keychain.
+  epochs and counters: Keychain.
 - Credential values: only in memory while writing or rotating.
 
 **The custodian manager (any current P-256 manager: Mac, iPhone or
@@ -5893,7 +5848,7 @@ Android; owner decision 2026-12-13):**
   second copy that must never decide anything. Each cred-agent op carries
   the grant it uses.
 - `cred/state.json`: pinned Astation keys and generation (and a pending
-  replacement, if any), the account epoch floor, highest `blob_version` seen, the current unlock ticket, the
+  replacement, if any), the account epoch floor, highest `blob_version` seen, the
   latest signed account state, scope directory and revocation list, the
   home Astation (the one the current keys were verified with), and unlock
   custody's state (its write log, rotation, who holds which file's key,
@@ -5924,8 +5879,8 @@ Android; owner decision 2026-12-13):**
   released before that drop them); index subkeys and scope keys in the
   agent (`src/memory/cred_keys.rs`, each boxed, its maps allocated for
   their bound up front). **Not implemented:** in
-  `cred/state.json`, `blob_version`, unlock ticket and revocation list
-  (build steps 3 and 7).
+  `cred/state.json`, `blob_version` and the revocation list
+  (build step 3).
   Granted `K`s go into `device_keys.sealed`.
 
 **Relay (Postgres):**
@@ -6476,8 +6431,8 @@ and in the shipped #36 code; the design above includes every fix.
 | 7 | high | Relay could swap the unlock request's key and steal the storage key forever | Unlock-auth key, reply bound to the request, storage key rotated at every unlock ("Unlock policy") |
 | 8 | high | Migration sealed a device key already in old backups and kept a possibly relay-supplied `K` | Fresh device keys at verification, `K` rotation ("Migration") |
 | 9 | medium-high | Recovery rotation unbound and replayable; old kit valid forever | Labelled statement with chain checks, 72-hour delay with veto, new `R` per recovery; superseded by r9: a 24-hour host-clock wait with manager approve/veto and a replaceable kit ("Recovery kit") |
-| 10 | medium | Backup blob lacked pins and revocations and could be rolled back | Versioned blob with pins, revocations, baselines; atems report the highest version |
-| 11 | medium | Clone detected only at the real box's next reboot | Ticket rolls every 15 minutes, crash-safe ("Unlock policy") |
+| 10 | medium | Backup blob lacked pins and revocations and could be rolled back | Versioned blob with pins and revocations; atems report the highest version |
+| 11 | medium | Clone detected only at the real box's next reboot | An automatic unlock's conditions (credentials.md, "Unlock"); otherwise a person confirms the unlock ("Unlock policy") |
 | 12 | medium | Revocation left `K`, index key and pairing session | Revocation kills the session and rotates all three ("Revoking a device") |
 | 13 | low | Ambiguous concatenation, `K` reused for AEAD and HMAC, unauthenticated display names, unspecified signature encoding | Length-prefixed encoding, bound display name, low-S `r ‖ s` ("Formats"); HKDF subkeys for the index key and the migration proof only: `K` itself still keys both `e1.` and `h1.` (not changed: it would re-key every stored value) |
 | 14 | low | Pre-encryption plain text survives in old database backups | Stated in the threat model and "Moving existing data over" |
@@ -6488,7 +6443,7 @@ manager wasn't built; they had to be fixed before it shipped (build step 0),
 and were, except finding 5's metadata binding and device-signed writes.
 **Not implemented:** the fixes that belong to later build steps: finding 5's
 metadata binding and device-signed writes (step 3), 6 (credentials, step 5)
-and 11 (ticket rolling, step 7).
+and 11 (automatic unlock, step 7).
 
 ## Wire messages (build steps 0–1)
 
@@ -6704,8 +6659,8 @@ one: each escrow attempt waited the full 60 s.
    (`Curve25519.Signing.PublicKey(rawRepresentation:)`) and the device's
    pinned unlock-auth key; parse `atem-unlock-request-v1`; check the
    account, that `device_id` is a verified, unrevoked device, and that
-   `storage_kid` is 8 lowercase hex characters. Require `ticket` to be empty
-   until build step 7. Require `time` (Unix seconds) to be within a window of
+   `storage_kid` is 8 lowercase hex characters. Require `ticket` to be empty.
+   Require `time` (Unix seconds) to be within a window of
    your clock, checked on arrival before any prompt (suggested: 5 minutes
    either way). Anything failing → `unlockDenied { reason }`, no prompt.
    Otherwise show the Touch ID prompt (device name, boot ID, request time,
@@ -6923,9 +6878,9 @@ encryption key (32 × `66`) and verifies the device signature.
 
 | Component | Work |
 |---|---|
-| atem | Signed account state and plain-text rejection (fixes to #36); cred agent (socket, `SO_PEERCRED`, `mlock`, `zeroize`); fresh device, device signing and unlock-auth keys; `device_keys.sealed` with storage-key rotation (built, step 2a); commit-then-reveal safety code and `[y/N]` in `atem pair`; HPKE grants with signature checks; device-signed memory writes and verification; `atem cred` commands; the shared core `atem_client::credentials` with UniFFI exports (encode, parse and verify the credential statements, `I_name`, `I_scope` and the hmacs, `c1.` seal and open; #236); scope directory, manifest and floor checks; the `credentials` launch mode's `resolve_anthropic`; `cred/state.json`; ticket rolling; rotation delay and veto handling; device-reported checks (boot ID, TPM, cloud identity) |
-| Astation | Secure Enclave signing key and encryption key; signed account state, device certificates, grants, directory, revocations; key manager for `K`; scope, index and storage keys; Credentials and Devices tabs; verification dialog; unlock prompts, auto-unlock checks, tickets; recovery secret `R` in the kit, `atem-k-backup-v2` sealed to the kit's public key, recovery with a 24-hour host-clock wait and manager approve/veto, kit replacement |
-| Relay | Store and serve signed statements; per-account plain-text refusal; `credentials`, `cred_manifests`, `cred_directory`, `cred_grants`, `cred_devices`, `cred_fetch_log`; credential writes from a current P-256 manager only; grant-scoped reads (manifests only for scopes granted at their current kid; manifest-only and display-name-only reads, logged as no value fetch); device signatures on memory rows; live-twin and network observations forwarded to Astation |
+| atem | Signed account state and plain-text rejection (fixes to #36); cred agent (socket, `SO_PEERCRED`, `mlock`, `zeroize`); fresh device, device signing and unlock-auth keys; `device_keys.sealed` with storage-key rotation (built, step 2a); commit-then-reveal safety code and `[y/N]` in `atem pair`; HPKE grants with signature checks; device-signed memory writes and verification; `atem cred` commands; the shared core `atem_client::credentials` with UniFFI exports (encode, parse and verify the credential statements, `I_name`, `I_scope` and the hmacs, `c1.` seal and open; #236); scope directory, manifest and floor checks; the `credentials` launch mode's `resolve_anthropic`; `cred/state.json`; rotation delay and veto handling |
+| Astation | Secure Enclave signing key and encryption key; signed account state, device certificates, grants, directory, revocations; key manager for `K`; scope, index and storage keys; Credentials and Devices tabs; verification dialog; unlock prompts; recovery secret `R` in the kit, `atem-k-backup-v2` sealed to the kit's public key, recovery with a 24-hour host-clock wait and manager approve/veto, kit replacement |
+| Relay | Store and serve signed statements; per-account plain-text refusal; `credentials`, `cred_manifests`, `cred_directory`, `cred_grants`, `cred_devices`, `cred_fetch_log`; credential writes from a current P-256 manager only; grant-scoped reads (manifests only for scopes granted at their current kid; manifest-only and display-name-only reads, logged as no value fetch); device signatures on memory rows |
 
 At the time (2026-10-09) the Astation `feat/recovery-kit` branch had no e2e
 key handling (`keyGrant`, `encryptionMode`); it has since been built.
@@ -6961,7 +6916,7 @@ Suggested build order:
    tables (Astation's).
 6. Astation Credentials and Devices tabs (Astation's; its Credentials editor
    today is a local Keychain store, see `docs/credentials.md`).
-7. **Not implemented:** Auto-unlock, its checks and ticket rolling.
+7. Automatic unlock ("Unlock policy"): the custodian's part is built in the shared core; **not implemented** on the host.
 8. **Not implemented:** `atem cred add` (optional).
 9. **Planned (owner decision 2026-11-08), not implemented:** encryption as the only mode (forced migration of
    accounts still off, plain text refused by the relay, `off` and `disabling`

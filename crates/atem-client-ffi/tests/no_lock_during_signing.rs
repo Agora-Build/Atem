@@ -119,6 +119,7 @@ impl AppKeyProvider for Prompting {
             atem_client::SignLabel::NativeEnvelope,
             atem_client::SignLabel::AccountStateV2,
             atem_client::SignLabel::GrantV2,
+            atem_client::SignLabel::HostLock,
         ]
         .into_iter()
         .find(|l| l.as_str().as_bytes() == fields[0])
@@ -846,9 +847,10 @@ fn send_unlock_ops_through_the_binding() {
         unlock_denied, unlock_pending_matches, unlock_pending_read, unlock_result_read,
     };
     use atem_client_ffi::types::ClientEvent;
-    use support::host::StandInUnlock;
+    use support::host::unlock_asked;
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
-    let request = b"an atem-unlock-request-v1 statement".to_vec();
+    let unlock = unlock_asked("for-epoch-2");
+    let request = unlock.request.clone();
     let hinted = UnlockPlain {
         request_hash: atem_client::Hash32::of(&request).to_hex(),
     };
@@ -859,14 +861,7 @@ fn send_unlock_ops_through_the_binding() {
             core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
             core.unlock_listed = true;
             core.unlock_memo.asked(UNLOCK, WALL + 300_000);
-            core.unlocks.insert(
-                UNLOCK.into(),
-                StandInUnlock {
-                    request: request.clone(),
-                    signature: [9; 64],
-                    open: true,
-                },
-            );
+            core.unlocks.insert(UNLOCK.into(), unlock.clone());
         }
         let mut host = HostConn::new(&mut core);
         let conn = phone();
@@ -936,7 +931,7 @@ fn send_unlock_ops_through_the_binding() {
         (out.id.as_str(), UNLOCK)
     );
     assert_eq!(pending.request, request);
-    assert_eq!(pending.signature, vec![9; 64]);
+    assert_eq!(pending.signature, unlock.signature);
     assert!(unlock_pending_matches(pending, hinted.clone()).unwrap());
     for (body, want) in [
         (denial(), UnlockOutcome::Recorded),
@@ -1126,6 +1121,160 @@ fn send_key_ops_through_the_binding() {
         refused.to_string(),
         "malformed: a key_info of another device"
     );
+}
+
+/// The four `host.creds` sends (designs/credentials.md "Requests", "Lock by
+/// hand", "Unlock") and the host's lock state through the binding, over the
+/// test host's stand-in: refused without the feature, nothing sealed; each
+/// answer read from its family event; the welcome's `cred` in `WelcomeInfo`
+/// and a `cred_changed` as `ClientEvent::CredChanged`; an answer to nothing
+/// asked refused by `on_frame` (`malformed`). It shares this file's native
+/// handshake (dev-phone, a custodian at log L).
+#[test]
+fn send_creds_ops_through_the_binding() {
+    use atem_client::credentials::{CredRequest, REQUEST_LIFETIME_MS};
+    use atem_client::session::creds::{
+        CREDS_FEATURE, CredCause, CredChanged, CredState, LockState,
+    };
+    use atem_client_ffi::cred_requests::{
+        CredAnswer, CredAnswerOutcome, CredCause as Cause, LockState as State,
+        cred_answer_result_read, cred_requests_result_read, host_lock_result_read,
+    };
+    use atem_client_ffi::credentials::CredSigned;
+    use atem_client_ffi::custody::unlock_pending_read;
+    use atem_client_ffi::host_lock::{HostLockRequest, sign_host_lock};
+    use atem_client_ffi::types::ClientEvent;
+    use support::host::{StandInCreds, unlock_asked};
+    const REQUEST: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
+    const UNLOCK: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
+    fn locked(since: u64) -> CredState {
+        CredState {
+            state: LockState::Locked,
+            since,
+            cause: CredCause::Start,
+            by: None,
+            lock: 0,
+            defaults: vec![],
+        }
+    }
+    let attach = |listed: bool| {
+        let log = log_l();
+        let mut core = host_core();
+        if listed {
+            core.welcome_override = Some(|w| {
+                w.features.push(CREDS_FEATURE.into());
+                w.cred = Some(locked(WALL));
+            });
+            core.creds = Some(StandInCreds {
+                open: vec![CredRequest {
+                    request_id: REQUEST.into(),
+                    reference: "FISH_AUDIO_DEMO_KEY".into(),
+                    why: "Run the audio test".into(),
+                    session_id: None,
+                    project_id: None,
+                    repo: None,
+                    created_at: WALL,
+                    expires_at: WALL + REQUEST_LIFETIME_MS,
+                }],
+                unlock: Some((UNLOCK.into(), unlock_asked("for-epoch-2"))),
+                ..StandInCreds::default()
+            });
+        }
+        let mut host = HostConn::new(&mut core);
+        let conn = phone();
+        let init = conn.start(log.clone(), 1_000).unwrap();
+        let accept = host.on_frame(&mut core, &init).frames.remove(0);
+        let finish = conn
+            .on_accept(accept, log.clone(), Prompting::new(), 1_000)
+            .unwrap();
+        let first = host.on_frame(&mut core, &finish).frames.remove(0);
+        let welcome = conn.on_welcome(first, log, 1_000).unwrap();
+        (core, host, conn, welcome)
+    };
+    // Lock Host, as an app makes it: the first statement for the host.
+    let request = HostLockRequest::new(
+        log_l(),
+        "dev-phone".into(),
+        "host-a".into(),
+        true,
+        false,
+        WALL,
+        None,
+        "dev-phone/auth".into(),
+    )
+    .unwrap();
+    let lock = CredSigned {
+        statement: request.statement_bytes(),
+        signature: sign_host_lock(Prompting::new(), request).unwrap(),
+    };
+
+    let (_, _, conn, welcome) = attach(false);
+    assert!(welcome.cred.is_none());
+    for refused in [
+        conn.send_cred_requests(1_000),
+        conn.send_cred_answer(REQUEST.into(), CredAnswer::Denied, 1_000),
+        conn.send_host_lock(lock.clone(), 1_000),
+        conn.send_unlock_begin(1_000),
+    ] {
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.to_string(), "request: host feature not available");
+    }
+
+    let (mut core, mut host, conn, welcome) = attach(true);
+    let cred = welcome.cred.unwrap();
+    assert!(matches!(cred.state, State::Locked) && cred.since == WALL);
+    let mut exchange = |frame: Vec<u8>| {
+        let reply = host.on_frame(&mut core, &frame).frames.remove(0);
+        conn.on_frame(reply, 1_000)
+    };
+    let mut answer = |frame: Vec<u8>, want: &str| {
+        let events = exchange(frame).unwrap();
+        let [ClientEvent::Family { family, op, json }] = events.as_slice() else {
+            panic!("one family event: {events:?}");
+        };
+        assert_eq!((family.as_str(), op.as_deref()), ("session", Some(want)));
+        json.clone()
+    };
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let read = cred_requests_result_read(answer(out.frame, "cred_requests_result")).unwrap();
+    assert_eq!((read.re, read.requests.len()), (out.id, 1));
+    assert_eq!(read.requests[0].reference, "FISH_AUDIO_DEMO_KEY");
+    for (choice, outcome) in [
+        (CredAnswer::Global, CredAnswerOutcome::Recorded),
+        (CredAnswer::Denied, CredAnswerOutcome::Ended),
+    ] {
+        let out = conn
+            .send_cred_answer(REQUEST.into(), choice, 1_000)
+            .unwrap();
+        let read = cred_answer_result_read(answer(out.frame, "cred_answer_result")).unwrap();
+        assert_eq!((read.re, read.outcome), (out.id, outcome));
+    }
+    let out = conn.send_host_lock(lock.clone(), 1_000).unwrap();
+    let read = host_lock_result_read(answer(out.frame, "host_lock_result")).unwrap();
+    assert_eq!((read.re, read.counter), (out.id, 1));
+    let out = conn.send_unlock_begin(1_000).unwrap();
+    let read = unlock_pending_read(answer(out.frame, "unlock_pending")).unwrap();
+    assert_eq!((read.re, read.unlock_id), (out.id, UNLOCK.into()));
+
+    // The host's state changes: its own event.
+    let (mut core, mut host, conn, _) = attach(true);
+    core.creds_answer_override =
+        Some(|d| *d = CredChanged::new(locked(WALL + 1)).unwrap().to_json()["data"].clone());
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let events = conn.on_frame(reply, 1_000).unwrap();
+    let [ClientEvent::CredChanged { cred }] = events.as_slice() else {
+        panic!("one cred_changed: {events:?}");
+    };
+    assert!(cred.since == WALL + 1 && matches!(cred.cause, Cause::Start));
+
+    // An answer to nothing asked: never handed to the app.
+    core.creds_answer_override = Some(|d| d["re"] = UNLOCK.into());
+    let out = conn.send_cred_requests(1_000).unwrap();
+    let reply = host.on_frame(&mut core, &out.frame).frames.remove(0);
+    let refused = conn.on_frame(reply, 1_000).unwrap_err();
+    assert_eq!(refused.code(), "malformed");
+    assert_eq!(refused.to_string(), "malformed: unbound host.creds answer");
 }
 
 /// `ClientConnection::send_work_resume`, `send_work_done` and

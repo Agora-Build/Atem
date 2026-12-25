@@ -1104,9 +1104,11 @@ def stale_text(host, created_at, now_ms):
 def check_request(state, custodian, held, request, signature, wall_ms, mode="prompt", high_water=0):
     """A custodian's check of an unlock request, before any prompt. `held`
     is the copy it read for the host (its reader's result) or None. `mode`:
-    `prompt` (the owner's prompt), `stale` (the owner chose the stale-key
-    confirmation), `auto` (auto-unlock). Its clock is the larger of its
-    wall clock and its durable high-water mark (N3 (b))."""
+    `prompt` (the owner's prompt) or `stale` (the owner chose the stale-key
+    confirmation); an automatic unlock is no mode of the caller's
+    (designs/credentials.md "Unlock"; gen-cred-request-vectors.py). Its
+    clock is the larger of its wall clock and its durable high-water mark
+    (N3 (b))."""
     now_ms = max(wall_ms, high_water)
     if state.standing(custodian) != "custodian":
         raise Refused("not_a_custodian", state.standing(custodian))
@@ -1139,8 +1141,6 @@ def check_request(state, custodian, held, request, signature, wall_ms, mode="pro
             return {"outcome": "stale_key_prompt", **stale_text(body["host_id"], body["created_at"], now_ms),
                     "confirmations": ["fresh", "stale_key"]}
         raise Refused("copy_too_old")
-    if mode == "auto":
-        return {"outcome": "auto_release", "confirmations": []}
     return {"outcome": "prompt", "confirmations": ["fresh"]}
 
 
@@ -1678,8 +1678,6 @@ def build():
         ("past-the-window", "dev-mac", 7, "e2-dev-mac", "past-window", at_w + 1000, "prompt", "copy_too_old", "C1: more than W before"),
         ("stale-key-confirmation", "dev-mac", 7, "e2-dev-mac", "ten-days", CREATED[2] + 10 * DAY_MS, "stale", "stale_key_prompt",
          "C1: beyond W only through the stale-key confirmation, which states the age in days and the date"),
-        ("auto-within-window", "dev-mac", 7, "e2-dev-mac", "for-epoch-2", now_ms, "auto", "auto_release", ""),
-        ("auto-past-the-window", "dev-mac", 7, "e2-dev-mac", "past-window", at_w + 1000, "auto", "copy_too_old", "C1: auto-unlock never releases beyond W"),
         ("clock-set-back", "dev-mac", 7, "e2-dev-mac", "eight-days", CREATED[2] + DAY_MS, "prompt", "copy_too_old",
          "N3 (b): the custodian's wall clock was set back to a day after the copy, but its high-water mark is W and a day after it: its clock is the larger",
          CREATED[2] + W_MS + DAY_MS),

@@ -207,6 +207,15 @@ unit_enum! {
         /// signature only once every listed confirmation was given, else
         /// `ProviderError.Cancelled`.
         UnlockGrant,
+        /// A custodian's unlock grant the core found automatic
+        /// (designs/credentials.md "Unlock", "Automatic unlock"): every
+        /// condition of `unlock_check_request_auto` held. **Routine**: no
+        /// confirmation, as `KeyState`; the Mac signs it in the background,
+        /// a phone while Astation is in the foreground. Asked only by
+        /// `UnlockGrantRequest.sign_request()` (and `sign_unlock_grant`) of
+        /// an `AutoRelease` verdict; `body_json` as `UnlockGrant`'s, its
+        /// `confirmations` empty.
+        UnlockGrantRoutine,
         /// A manager's signed state of one account key `K`
         /// (`atem-account-state-v2`; e2e-encryption.md "K rotation v2
         /// (#234)"): `enabling` starts the kid's migration on every host,
@@ -235,8 +244,8 @@ impl SigningPurpose {
     /// channel signature and a native's mail, rule 3's routine class, host
     /// signing, a service key's own control records, a verifier report,
     /// which never prompts, a manager's `K` state and grant, routine:
-    /// owner decision 2026-12-20, a routine credentials commit and a
-    /// routine host lock statement).
+    /// owner decision 2026-12-20, a routine credentials commit, a routine
+    /// host lock statement and an automatic unlock's grant).
     pub fn needs_fresh_confirmation(self) -> bool {
         !matches!(
             self,
@@ -249,6 +258,7 @@ impl SigningPurpose {
                 | SigningPurpose::KeyGrant
                 | SigningPurpose::CredentialsRoutine
                 | SigningPurpose::HostLockRoutine
+                | SigningPurpose::UnlockGrantRoutine
         )
     }
 }
@@ -1414,6 +1424,10 @@ record! {
         /// Astation's agreement: designs/atem-identity.md "Showing a
         /// name").
         pub display_name: Option<String>,
+        /// The host's lock state (designs/credentials.md "Lock states"),
+        /// absent when the host sent none (a host sends it to native
+        /// members only). `ClientEvent::CredChanged` replaces it.
+        pub cred: Option<crate::cred_requests::CredState>,
         /// The whole welcome (canonical JSON).
         pub json: String,
     }
@@ -1539,6 +1553,8 @@ data_enum! {
         Seen { re: String },
         /// The effective host-sender state: disabled, paused, or enabled.
         HostSendersStatus { re: String, state: String },
+        /// The host's lock state changed: it replaces the welcome's `cred`.
+        CredChanged { cred: crate::cred_requests::CredState },
         /// A session error.
         Error { code: String, re: Option<String>, detail: Option<String>, json: String },
         /// The attachment is over (`unauthorized`/`account_frozen` without
