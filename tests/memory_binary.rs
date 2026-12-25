@@ -1,17 +1,21 @@
-//! Atem Memory's commands through the real CLI on a paired, unverified temp
-//! profile (no network): `memory rm --purge` and `skill rm --purge` ask
+//! Atem Memory's commands through the real CLI (no network). On a paired,
+//! unverified temp profile: `memory rm --purge` and `skill rm --purge` ask
 //! first, naming the id and scope only; `atem sync` applies the local store
 //! even when it refuses to sync, and reports credentials in the agents'
-//! files; `atem status` shows the store and writes
-//! nothing.
+//! files; `atem status` shows the store and writes nothing. On a host in a
+//! project: the scope of what is added, in a terminal and in an agent's
+//! session, and what applies where.
 #![cfg(target_os = "linux")]
 
 mod support;
 
+use std::path::Path;
 use support::Sandbox;
+use support::cred_station::{CHECKOUT, project_host, run};
 
 const FACT: &str = "the relay tests need port 56379";
-const NO_PROJECT: &str = "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
+const NO_PROJECT: &str =
+    "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
 
 #[test]
 fn purge_asks_first_and_status_shows_the_store() {
@@ -21,7 +25,11 @@ fn purge_asks_first_and_status_shows_the_store() {
     // In no project, and the home is no checkout.
     for (flag, value, why) in [
         ("--scope", "project", NO_PROJECT),
-        ("--scope", "repo", "This folder has no Git remote, so it has no repo scope."),
+        (
+            "--scope",
+            "repo",
+            "This folder has no Git remote, so it has no repo scope.",
+        ),
         ("--project", "demo", "This host is in no project demo."),
     ] {
         let (out, err, ok) = sandbox.atem(&["memory", "add", FACT, flag, value]);
@@ -96,6 +104,116 @@ fn purge_asks_first_and_status_shows_the_store() {
 
     // With no scope named, it is this host's.
     let (out, err, ok) = sandbox.atem(&["memory", "add", FACT]);
-    assert!(ok && out.lines().next().unwrap().ends_with(" (host)"), "{out}{err}");
-    assert!(std::fs::read_to_string(&block).unwrap().contains(&format!("(host) {FACT}")));
+    assert!(
+        ok && out.lines().next().unwrap().ends_with(" (host)"),
+        "{out}{err}"
+    );
+    assert!(
+        std::fs::read_to_string(&block)
+            .unwrap()
+            .contains(&format!("(host) {FACT}"))
+    );
+}
+
+/// What is added with no scope named goes to the project of the checkout it
+/// is added in, else to this host; in an agent's session, to the session's
+/// project, whatever folder it is in. `--scope project` where no project
+/// matches names those to pick from. A list and the agents' files have what
+/// applies where it runs, each with its scope.
+#[test]
+fn what_is_added_in_a_project_goes_to_it() {
+    let sandbox = Sandbox::new();
+    let config = sandbox.config();
+    let folders = support::folders_toml(&sandbox.home);
+    support::delegated::private(&config.join("runtime.toml"), &folders);
+    // The host the list knows.
+    let toml = std::fs::read_to_string(config.join("config.toml")).unwrap();
+    let toml = format!("atem_id = \"dev-1\"\n{toml}");
+    std::fs::write(config.join("config.toml"), toml).unwrap();
+    let (_host, _books) = project_host(&sandbox, true);
+    std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+    let checkout = sandbox.home.join(CHECKOUT);
+    let add = |cwd: &Path, args: &[&str]| {
+        let ran = run(&sandbox, &[&["memory", "add"], args].concat(), cwd, None).0;
+        assert_eq!(ran.code, 0, "{args:?}: {ran:?}");
+        let (_, scope) = ran.stdout.lines().next().unwrap().split_once(" (").unwrap();
+        scope.trim_end_matches(')').to_owned()
+    };
+    assert_eq!(add(&checkout, &["Release on Tuesdays"]), "project dialf");
+    let repo = add(&checkout, &["The tests need Valkey", "--scope", "repo"]);
+    assert_eq!(repo, "repo dialf");
+    assert_eq!(add(&sandbox.home, &["The fan is loud"]), "host");
+    let elsewhere = ["Ask before a release", "--project", "dialf"];
+    assert_eq!(add(&sandbox.home, &elsewhere), "project dialf");
+    let args = ["memory", "add", "x", "--scope", "project"];
+    let ran = run(&sandbox, &args, &sandbox.home, None).0;
+    let why = "Error: No single project matches here. Pick one with --project: dialf.\n";
+    assert_eq!((ran.code, ran.stderr.as_str()), (1, why), "{ran:?}");
+
+    // An agent of the checkout's session, in another folder.
+    let done = sandbox.dir.path().join("done");
+    let script = sandbox.script(
+        "agent",
+        "cd /
+\"$MEMORY_ATEM\" memory add 'Page the ops channel' > \"$MEMORY_DONE.out\" 2>&1 < /dev/null
+touch \"$MEMORY_DONE\"
+while IFS= read -r line; do :; done",
+    );
+    let mut frontend = sandbox.spawn(
+        &["agent", "launch", "claude"],
+        &checkout,
+        &[
+            ("CLAUDE_CLI_BIN", script.to_str().unwrap()),
+            ("MEMORY_ATEM", support::atem_bin().to_str().unwrap()),
+            ("MEMORY_DONE", done.to_str().unwrap()),
+        ],
+    );
+    support::within("the agent's `atem memory add`", || done.exists());
+    let said = std::fs::read_to_string(sandbox.dir.path().join("done.out")).unwrap();
+    assert!(
+        said.lines().next().unwrap().ends_with(" (project dialf)"),
+        "{said}"
+    );
+    frontend.send(b"\x1dx");
+    sandbox.track();
+
+    let (here, everywhere) = (
+        [
+            "(project dialf) Release on Tuesdays",
+            "(project dialf) Ask before a release",
+            "(project dialf) Page the ops channel",
+            "(repo dialf) The tests need Valkey",
+        ],
+        ["(host) The fan is loud"],
+    );
+    let sync = run(&sandbox, &["sync"], &checkout, None).0;
+    let read = |path: std::path::PathBuf| std::fs::read_to_string(path).unwrap();
+    let project = read(checkout.join("CLAUDE.local.md"));
+    let user = read(sandbox.home.join(".claude/CLAUDE.md"));
+    for fact in here {
+        assert!(
+            project.contains(fact) && !user.contains(fact),
+            "{fact}: {sync:?} {project}"
+        );
+    }
+    for fact in everywhere {
+        assert!(
+            user.contains(fact) && !project.contains(fact),
+            "{fact}: {sync:?} {user}"
+        );
+    }
+    let list = |cwd: &Path, args: &[&str]| {
+        run(&sandbox, &[&["memory", "list"], args].concat(), cwd, None)
+            .0
+            .stdout
+    };
+    let facts = |list: &str| {
+        let all = here.iter().chain(&everywhere);
+        all.filter(|fact| list.contains(fact.split_once(") ").unwrap().1))
+            .count()
+    };
+    assert_eq!(facts(&list(&checkout, &[])), 5);
+    assert_eq!(facts(&list(&sandbox.home, &[])), 1);
+    assert_eq!(facts(&list(&sandbox.home, &["--all"])), 5);
+    assert_eq!(facts(&list(&checkout, &["--scope", "repo"])), 1);
 }

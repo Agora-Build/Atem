@@ -13,9 +13,11 @@ use crate::cli::ScopeArgs;
 use crate::memory::adapters::Ctx;
 use crate::memory::harvest::NoteScopes;
 use crate::memory::model::Scope;
-use crate::memory::repo::detect_repo;
+use crate::memory::repo::{detect_repo, repo_key_of};
 use crate::profile::Sources;
-use crate::runtime::session_project::Projects;
+use crate::runtime::client::RuntimeClient;
+use crate::runtime::project_documents::kept_documents;
+use crate::runtime::session_project::{Caller, Projects};
 
 /// `--scope project` on a host in no project.
 pub const NO_PROJECT: &str =
@@ -50,7 +52,7 @@ impl Here {
         let profile = src.paths.cred.profile_dir();
         let documents = list
             .as_ref()
-            .map(|_| ProjectRepos::default()) // C3-SHIM
+            .map(|list| kept_documents(&crate::runtime::state_dir(profile), list, &atem_id))
             .unwrap_or_default();
         let mut here = Here {
             ctx: Ctx {
@@ -119,13 +121,27 @@ impl Here {
         applied
     }
 
-    /// The project this command is in: its session's, else its folder's.
-    /// An error while that can't be told.
+    /// The project this command is in ([`Here::project_of`] its session, as
+    /// the runtime says). A runtime that can't be asked is an error, never
+    /// "in no session".
     async fn project(&self) -> Result<Option<String>> {
         if self.ctx.projects.is_empty() {
             return Ok(None);
         }
-        Ok(self.projects().of(self.repo_key(), None)) // C3-SHIM
+        // An agent's command never replaces the runtime it runs in.
+        let mut runtime = RuntimeClient::reconnect().await?;
+        self.project_of(crate::runtime::commands::caller(&mut runtime).await?)
+    }
+
+    /// The project of the session `caller` is in, else this folder's; or why
+    /// it can't be told yet.
+    fn project_of(&self, caller: Caller) -> Result<Option<String>> {
+        let place = match (caller.untold, caller.place) {
+            (Some(why), _) => Err(why),
+            (None, Some(place)) => Ok(place),
+            (None, None) => self.projects().place(self.repo_key(), None),
+        };
+        Ok(place.map_err(|why| anyhow!(why))?.project)
     }
 
     /// Where what is added goes when no scope is named: the project, else
@@ -138,15 +154,14 @@ impl Here {
     /// The scope `told` names, else [`Here::default_scope`].
     pub async fn scope(&self, told: &ScopeArgs) -> Result<Scope> {
         if let Some(remote) = &told.repo {
-            return atem_client::repo::repo_key_of_remote(remote)
+            return repo_key_of(remote)
                 .map(Scope::Repo)
                 .ok_or_else(|| anyhow!("--repo {remote:?} isn't a Git remote"));
         }
         if let Some(address) = &told.project {
-            let list = self.list.as_ref();
-            return list
-                .and_then(|list| list.project_by_address(address))
-                .filter(|project| self.ctx.projects.contains_key(&project.id))
+            return self
+                .projects()
+                .named(address)
                 .map(|project| Scope::Project(project.id.clone()))
                 .ok_or_else(|| anyhow!("This host is in no project {address}."));
         }
@@ -184,5 +199,213 @@ impl Here {
         };
         let repo = repo.map(|key| Scope::Repo(key.into()));
         (NoteScopes { repo, default }, unknown)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::crypto::write_private;
+    use crate::memory::fake_astation::commit_list;
+    use crate::runtime::session_project::Place;
+    use crate::session_protocol::membership::r9log::{TestLog, project_id, secret};
+    use atem_client::project_repos::ReposDocument;
+
+    const ATEM: &str = "github.com/agora-build/atem";
+    const STATION: &str = "github.com/agora-build/station";
+
+    /// A temp profile whose host is in its account's device list, and a
+    /// folder in its `folders`.
+    struct Host {
+        dir: tempfile::TempDir,
+        _scope: crate::test_profile::Scope,
+        id: String,
+        log: TestLog,
+    }
+
+    impl Host {
+        fn new() -> Self {
+            let (dir, scope) = crate::test_profile::temp();
+            let id = crate::identity::atem_id(&crate::auth::get_hostname());
+            let mut log = TestLog::genesis("acct", &secret("place astation"));
+            log.add_host(&id, 1, &secret("place host"));
+            log.add_host("dev-2", 1, &secret("place other"));
+            let host = Self {
+                dir,
+                _scope: scope,
+                id,
+                log,
+            };
+            let folder = std::fs::canonicalize(host.dir.path()).unwrap().join("work");
+            std::fs::create_dir(&folder).unwrap();
+            let toml = format!("folders = [{:?}]\n", folder.to_str().unwrap());
+            write_private(&host.dir.path().join("runtime.toml"), toml.as_bytes()).unwrap();
+            host.commit();
+            host
+        }
+
+        fn sources(&self) -> Sources {
+            Sources::in_dir(self.dir.path())
+        }
+
+        fn commit(&self) {
+            commit_list(&self.sources().paths.cred, &self.log.log, &self.id);
+        }
+
+        /// A project at `address` on `host` that holds `repos`, its document
+        /// kept here when `read`. Its id.
+        fn project(&mut self, address: &str, host: &str, repos: &[&str], read: bool) -> String {
+            let document = ReposDocument::build(&project_id(address), repos).unwrap();
+            let hash = document.repos_hash();
+            let id = (self.log).set_project_repos(address, &[host], false, Some(hash));
+            if read {
+                let kept = crate::runtime::state_dir(self.dir.path())
+                    .join(crate::runtime::project_documents::DIR)
+                    .join(hash.to_hex());
+                write_private(&kept, document.bytes()).unwrap();
+            }
+            self.commit();
+            id
+        }
+
+        /// A checkout of `repo` (`""`: with no remote) at `path` in the
+        /// profile's directory.
+        fn checkout(&self, path: &str, repo: &str) -> std::path::PathBuf {
+            let dir = self.dir.path().join(path);
+            std::fs::create_dir_all(&dir).unwrap();
+            let url = format!("https://{repo}.git");
+            let origin = ["remote", "add", "origin", &url];
+            let steps = [&["init", "-q"][..], &origin];
+            for args in &steps[..if repo.is_empty() { 1 } else { 2 }] {
+                let git = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(*args)
+                    .status();
+                assert!(git.unwrap().success(), "git {args:?}");
+            }
+            dir
+        }
+
+        fn at(&self, cwd: &Path) -> Here {
+            Here::at(&self.sources(), cwd, false).unwrap()
+        }
+
+        fn own(&self) -> Scope {
+            Scope::Host(self.id.clone())
+        }
+    }
+
+    fn told(scope: Option<&str>, repo: Option<&str>, project: Option<&str>) -> ScopeArgs {
+        ScopeArgs {
+            scope: scope.map(str::to_string),
+            repo: repo.map(str::to_string),
+            project: project.map(str::to_string),
+        }
+    }
+
+    /// The repo's scope and every project of this host that holds it apply
+    /// in its checkout inside the host's `folders`; elsewhere only this
+    /// host's and `global`.
+    #[test]
+    fn what_applies_where_it_runs() {
+        let mut host = Host::new();
+        let inside = host.checkout("work/atem", ATEM);
+        let last = [host.own(), Scope::Global];
+        let repo = Scope::Repo(ATEM.into());
+        let in_repo = [&[repo.clone()][..], &last].concat();
+        assert_eq!(host.at(&inside).ctx.applied, in_repo);
+        let mine = host.id.clone();
+        let a = host.project("atem", &mine, &[ATEM, STATION], true);
+        let b = host.project("ops", &mine, &[ATEM], true);
+        host.project("web", &mine, &[STATION], true);
+        host.project("there", "dev-2", &[ATEM], true);
+        host.project("unread", &mine, &[ATEM], false);
+        let applied = host.at(&inside).ctx.applied;
+        assert_eq!((&applied[0], &applied[3..]), (&repo, &last[..]));
+        let mut projects = [a, b].map(Scope::Project);
+        projects.sort();
+        let mut found = applied[1..3].to_vec();
+        found.sort();
+        assert_eq!(found, projects);
+
+        let outside = host.checkout("elsewhere/atem", ATEM);
+        assert_eq!(host.at(&outside).ctx.applied, last);
+        let bare = host.checkout("work/bare", "");
+        assert_eq!(host.at(&bare).ctx.applied, last);
+        assert_eq!(host.at(host.dir.path()).ctx.applied, last);
+    }
+
+    /// In a session it is the session's project, else the one project that
+    /// holds the folder's repo; an error while that can't be told.
+    #[test]
+    fn the_project_it_runs_in() {
+        let mut host = Host::new();
+        let mine = host.id.clone();
+        let atem = host.project("atem", &mine, &[ATEM], true);
+        let station = host.project("station", &mine, &[STATION], true);
+        let checkout = host.checkout("work/atem", ATEM);
+        let here = host.at(&checkout);
+        let folder = |here: &Here| here.project_of(Caller::default());
+        assert_eq!(folder(&here).unwrap(), Some(atem));
+        assert_eq!(folder(&host.at(host.dir.path())).unwrap(), None);
+
+        let session = |project: Option<&String>| Place {
+            project: project.cloned(),
+            ..Place::default()
+        };
+        let of = |place| here.project_of(Caller::in_session("s1", place));
+        assert_eq!(of(Ok(session(Some(&station)))).unwrap(), Some(station));
+        assert_eq!(of(Ok(session(None))).unwrap(), None);
+        let error = of(Err("why".into())).unwrap_err();
+        assert_eq!(error.to_string(), "why");
+
+        // Two projects hold it: no single one. A third can't be read yet.
+        host.project("ops", &mine, &[ATEM], true);
+        assert_eq!(folder(&host.at(&checkout)).unwrap(), None);
+        let other = host.checkout("work/other", "github.com/agora-build/other");
+        host.project("unread", &mine, &["github.com/agora-build/other"], false);
+        let error = folder(&host.at(&other)).unwrap_err().to_string();
+        assert!(error.contains("project unread aren't read"), "{error}");
+    }
+
+    /// The scopes the options name, and the three refusals
+    /// (memory-and-vault-scopes.md "Adding"); with none named on a host in
+    /// no project, this host's.
+    #[tokio::test]
+    async fn the_scope_an_option_names() {
+        let mut host = Host::new();
+        let checkout = host.checkout("work/atem", ATEM);
+        let (here, home) = (host.at(&checkout), host.at(host.dir.path()));
+        let refused = async |here: &Here, told| here.scope(&told).await.unwrap_err().to_string();
+        let project = || told(Some("project"), None, None);
+        assert_eq!(refused(&here, project()).await, NO_PROJECT);
+        let repo = || told(Some("repo"), None, None);
+        assert_eq!(refused(&home, repo()).await, NO_REMOTE);
+        assert_eq!(here.default_scope().await.unwrap(), host.own());
+
+        let mine = host.id.clone();
+        let atem = host.project("atem", &mine, &[ATEM], true);
+        host.project("there", "dev-2", &[STATION], true);
+        let here = host.at(&checkout);
+        for (told, want) in [
+            (repo(), Scope::Repo(ATEM.into())),
+            (told(Some("host"), None, None), host.own()),
+            (told(Some("global"), None, None), Scope::Global),
+            (
+                told(None, Some("git@github.com:Agora-Build/Station.git"), None),
+                Scope::Repo(STATION.into()),
+            ),
+            (told(None, Some(STATION), None), Scope::Repo(STATION.into())),
+            (told(None, None, Some("atem")), Scope::Project(atem)),
+        ] {
+            assert_eq!(here.scope(&told).await.unwrap(), want, "{told:?}");
+        }
+        for address in ["there", "nowhere"] {
+            let error = refused(&here, told(None, None, Some(address))).await;
+            assert_eq!(error, format!("This host is in no project {address}."));
+        }
+        let error = refused(&here, told(None, Some("not a remote"), None)).await;
+        assert_eq!(error, "--repo \"not a remote\" isn't a Git remote");
     }
 }

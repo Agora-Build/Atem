@@ -600,7 +600,10 @@ atem status                         # its Memory: lines: pending ops, last sync,
 
 - `<scope>` is one of `--scope repo|project|host|global`, `--repo <remote>` and
   `--project <address>`; with none, the default scope
-  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Adding").
+  ([memory-and-vault-scopes.md](memory-and-vault-scopes.md), "Adding"). On a
+  host in a project that is the project of the session the command runs in, as
+  the runtime says (`caller`), else the one project that holds the checkout's
+  repo; while either can't be told, the command fails and says why.
   `memory list` with none shows the facts that apply where it runs, and with
   one exactly that scope. `memory search` with none searches every fact this
   host holds. `skill add` of a directory Atem wrote keeps that skill's scope and
