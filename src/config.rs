@@ -10,8 +10,6 @@ pub struct AtemConfig {
     pub rtm_account: Option<String>,
     pub astation_ws: Option<String>,
     pub astation_relay_url: Option<String>,
-    pub bff_url: Option<String>,
-    pub sso_url: Option<String>,
 
     /// Stable per-install identifier (UUID v4), generated once by
     /// `ensure_instance_id()` and persisted here. The canonical unique identity;
@@ -95,16 +93,6 @@ impl AtemConfig {
         }
         if let Ok(val) = std::env::var("ATEM_TERMINAL_PREFIX") {
             config.terminal_prefix = Some(val);
-        }
-        if let Ok(val) = std::env::var("ATEM_BFF_URL") {
-            if !val.is_empty() {
-                config.bff_url = Some(val);
-            }
-        }
-        if let Ok(val) = std::env::var("ATEM_SSO_URL") {
-            if !val.is_empty() {
-                config.sso_url = Some(val);
-            }
         }
         if let Ok(val) = std::env::var("ATEM_EXTRA_HOSTNAMES") {
             let hosts: Vec<String> = val
@@ -278,23 +266,11 @@ impl AtemConfig {
             if let Some(relay) = &self.astation_relay_url {
                 table.insert("astation_relay_url".into(), toml::Value::String(relay.clone()));
             }
-            if let Some(bff) = &self.bff_url {
-                table.insert("bff_url".into(), toml::Value::String(bff.clone()));
-            }
-            if let Some(sso) = &self.sso_url {
-                table.insert("sso_url".into(), toml::Value::String(sso.clone()));
-            }
             if let Some(id) = &self.instance_id {
                 table.insert("instance_id".into(), toml::Value::String(id.clone()));
             }
             if let Some(id) = &self.atem_id {
                 table.insert("atem_id".into(), toml::Value::String(id.clone()));
-            }
-            if self.bff_url.is_none() {
-                table.remove("bff_url");
-            }
-            if self.sso_url.is_none() {
-                table.remove("sso_url");
             }
 
             toml::to_string_pretty(&existing).with_context(|| "Failed to serialize config")
@@ -320,21 +296,9 @@ impl AtemConfig {
         crate::paths::ProfilePaths::default_paths().config
     }
 
-    /// Display config with secrets masked
-    pub fn display_masked(&self) -> String {
-        let mask = |opt: &Option<String>| -> String {
-            match opt {
-                Some(s) if s.len() > 4 => {
-                    let chars: Vec<char> = s.chars().collect();
-                    let start: String = chars[..2].iter().collect();
-                    let end: String = chars[chars.len() - 2..].iter().collect();
-                    format!("{}...{}", start, end)
-                }
-                Some(s) if !s.is_empty() => "****".to_string(),
-                _ => "(not set)".to_string(),
-            }
-        };
-
+    /// What `atem config show` prints; `agora`: the default Agora connection
+    /// (`creds::cmd::default_agora`).
+    pub fn display(&self, agora: &str) -> String {
         let mut lines = Vec::new();
         lines.push(format!("Config file: {}", Self::config_path().display()));
         lines.push(format!(
@@ -366,17 +330,8 @@ impl AtemConfig {
             crate::identity::host_line(self)
         ));
 
-        // The user's own login and the pairing
         let paths = crate::paths::ProfilePaths::default_paths();
-        match crate::records::Login::load(&paths.login) {
-            Ok(Some(login)) => lines.push(format!(
-                "Login:    {}  ({})",
-                login.subject.as_deref().unwrap_or("-"),
-                login.issuer
-            )),
-            Ok(None) => lines.push("Login:    not logged in".to_string()),
-            Err(error) => lines.push(format!("Login:    unknown ({error:#})")),
-        }
+        lines.push(format!("Agora:    {agora}"));
         match crate::records::PairingRecord::load(&paths.pairing) {
             Ok(Some(record)) => {
                 lines.push(format!("Paired:   {}", record.astation_id));
@@ -386,27 +341,6 @@ impl AtemConfig {
             }
             Ok(None) => lines.push("Paired:   none".to_string()),
             Err(error) => lines.push(format!("Paired:   unknown ({error:#})")),
-        }
-
-        // Show current project info
-        match ProjectCache::get_current() {
-            Some(proj) => {
-                lines.push(String::new());
-                lines.push(format!(
-                    "Current project: {} ({})",
-                    proj.name, proj.app_id
-                ));
-                lines.push(format!(
-                    "App certificate: {}",
-                    mask(&proj.sign_key)
-                ));
-            }
-            None => {
-                lines.push(String::new());
-                lines.push("Current project: (none)".to_string());
-                lines.push("  → run `atem project list` to see available projects".to_string());
-                lines.push("  → run `atem project use <N>` to set one".to_string());
-            }
         }
 
         // Show env var overrides if set
@@ -419,7 +353,7 @@ impl AtemConfig {
                 lines.push(format!("  AGORA_APP_ID={}", id));
             }
             if env_cert.is_some() {
-                lines.push(format!("  AGORA_APP_CERTIFICATE={}", mask(&env_cert)));
+                lines.push("  AGORA_APP_CERTIFICATE is set".to_string());
             }
         }
 
@@ -451,247 +385,11 @@ impl AtemConfig {
             .as_deref()
             .unwrap_or("https://station.agora.build")
     }
-
-    /// Get the BFF URL with fallback default.
-    /// Override via ATEM_BFF_URL env var or bff_url in config.toml.
-    pub fn effective_bff_url(&self) -> &str {
-        self.bff_url.as_deref().unwrap_or("https://agora-cli.agora.io")
-    }
-
-    /// Get the SSO URL with fallback default
-    pub fn effective_sso_url(&self) -> &str {
-        self.sso_url.as_deref().unwrap_or("https://sso2.agora.io")
-    }
-}
-
-// ── Encrypted project cache (AES-256-GCM, machine-bound) ─────────────
-
-/// One-time cleanup of pre-0.4.77 files that are no longer readable.
-/// Called on every `ProjectCache::load_from` — cheap (just two stat syscalls).
-fn cleanup_legacy_files() {
-    let dir = AtemConfig::config_dir();
-    let _ = fs::remove_file(dir.join("project_cache.json"));
-    let _ = fs::remove_file(dir.join("active_project.json"));
-}
-
-/// One cached project — same shape as `BffProject` but serialisable.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct CachedProject {
-    pub project_id: String,
-    pub name: String,
-    pub app_id: String,
-    #[serde(default)]
-    pub sign_key: Option<String>,
-    pub status: String,
-    pub created_at: String,
-    #[serde(default)]
-    pub vid: Option<u64>,
-}
-
-impl From<&crate::agora_api::BffProject> for CachedProject {
-    fn from(p: &crate::agora_api::BffProject) -> Self {
-        Self {
-            project_id: p.project_id.clone(),
-            name: p.name.clone(),
-            app_id: p.app_id.clone(),
-            sign_key: p.sign_key.clone(),
-            status: p.status.clone(),
-            created_at: p.created_at.clone(),
-            vid: p.vid,
-        }
-    }
-}
-
-impl From<&CachedProject> for crate::agora_api::BffProject {
-    fn from(p: &CachedProject) -> Self {
-        Self {
-            project_id: p.project_id.clone(),
-            name: p.name.clone(),
-            app_id: p.app_id.clone(),
-            sign_key: p.sign_key.clone(),
-            status: p.status.clone(),
-            created_at: p.created_at.clone(),
-            vid: p.vid,
-        }
-    }
-}
-
-/// Encrypted project cache stored at `~/.config/atem/project_cache.enc`.
-/// Single source of truth for both the list of known projects and the current selection.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct ProjectCache {
-    #[serde(default)]
-    pub projects: Vec<CachedProject>,
-    /// The user-selected ("current") project's app_id.
-    #[serde(default)]
-    pub current_app_id: Option<String>,
-}
-
-impl ProjectCache {
-    /// Cache file path: ~/.config/atem/project_cache.enc
-    pub fn path() -> PathBuf {
-        AtemConfig::config_dir().join("project_cache.enc")
-    }
-
-    /// Load the cache from disk. Returns a default (empty) cache if the file is missing
-    /// or can't be decrypted.
-    pub fn load_full() -> Self {
-        Self::load_from(&Self::path())
-    }
-
-    pub(crate) fn load_from(path: &Path) -> Self {
-        // Best-effort one-time cleanup of pre-0.4.77 files (project_cache.json,
-        // active_project.json). Only runs against the real config dir; tests using
-        // tempdir paths skip this because legacy files can't exist there.
-        if path == Self::path() {
-            cleanup_legacy_files();
-        }
-
-        let Ok(raw) = fs::read(path) else {
-            return Self::default();
-        };
-        let Ok(plain) = crate::machine_key::decrypt(crate::machine_key::PROJECT_CACHE, &raw) else {
-            return Self::default();
-        };
-        serde_json::from_slice(&plain).unwrap_or_default()
-    }
-
-    pub fn save_full(&self) -> Result<()> {
-        self.save_to(&Self::path())
-    }
-
-    pub(crate) fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let json = serde_json::to_vec(self)?;
-        let ct = crate::machine_key::encrypt(crate::machine_key::PROJECT_CACHE, &json)?;
-        fs::write(path, ct)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
-    }
-
-    /// Replace the project list (preserves `current_app_id` if the current project still exists).
-    pub fn save(projects: &[crate::agora_api::BffProject]) -> Result<()> {
-        let mut cache = Self::load_full();
-        cache.projects = projects.iter().map(CachedProject::from).collect();
-        // If the previously current project no longer exists in the new list, clear it.
-        if let Some(current) = &cache.current_app_id {
-            if !cache.projects.iter().any(|p| &p.app_id == current) {
-                cache.current_app_id = None;
-            }
-        }
-        cache.save_full()
-    }
-
-    /// Return the cached list of projects (as `BffProject` for callers that expect that type).
-    pub fn load() -> Option<Vec<crate::agora_api::BffProject>> {
-        let cache = Self::load_full();
-        if cache.projects.is_empty() {
-            return None;
-        }
-        Some(cache.projects.iter().map(Into::into).collect())
-    }
-
-    /// Get a project by 1-based index from the cache.
-    pub fn get(index: usize) -> Option<crate::agora_api::BffProject> {
-        let cache = Self::load_full();
-        if index == 0 || index > cache.projects.len() {
-            return None;
-        }
-        Some((&cache.projects[index - 1]).into())
-    }
-
-    /// Set the current project by app_id. Adds the project to the cache if missing.
-    /// Returns an error if the app_id is not in the cache and `project` is None.
-    pub fn set_current(app_id: &str, project: Option<CachedProject>) -> Result<()> {
-        let mut cache = Self::load_full();
-        // If the project isn't yet in the cache, add it.
-        if !cache.projects.iter().any(|p| p.app_id == app_id) {
-            if let Some(p) = project {
-                cache.projects.push(p);
-            } else {
-                anyhow::bail!("Project {app_id} not in cache. Run `atem project list` first.");
-            }
-        }
-        cache.current_app_id = Some(app_id.to_string());
-        cache.save_full()
-    }
-
-    /// Return the current project, if any.
-    pub fn get_current() -> Option<CachedProject> {
-        let cache = Self::load_full();
-        let app_id = cache.current_app_id.as_ref()?;
-        cache.projects.iter().find(|p| &p.app_id == app_id).cloned()
-    }
-
-    /// Clear the current project selection (does not remove projects from the cache).
-    pub fn clear_current() -> Result<()> {
-        let mut cache = Self::load_full();
-        cache.current_app_id = None;
-        cache.save_full()
-    }
-
-    /// Look up the cached project name for a given app_id.
-    /// Returns None if no matching project is cached (e.g. app_id came
-    /// from CLI flag or env var, not from the cache).
-    pub fn name_for_app_id(app_id: &str) -> Option<String> {
-        Self::load_full()
-            .projects
-            .into_iter()
-            .find(|p| p.app_id == app_id)
-            .map(|p| p.name)
-    }
-
-    /// Resolve app_id: CLI flag > env var > current project > error
-    pub fn resolve_app_id(cli_app_id: Option<&str>) -> Result<String> {
-        if let Some(id) = cli_app_id {
-            return Ok(id.to_string());
-        }
-        if let Ok(id) = std::env::var("AGORA_APP_ID") {
-            if !id.is_empty() {
-                return Ok(id);
-            }
-        }
-        if let Some(proj) = Self::get_current() {
-            return Ok(proj.app_id);
-        }
-        anyhow::bail!(
-            "No current project. Run `atem project list`, then `atem project use <index>`"
-        )
-    }
-
-    /// Resolve app_certificate: CLI flag > env var > current project > error
-    pub fn resolve_app_certificate(cli_cert: Option<&str>) -> Result<String> {
-        if let Some(cert) = cli_cert {
-            return Ok(cert.to_string());
-        }
-        if let Ok(cert) = std::env::var("AGORA_APP_CERTIFICATE") {
-            if !cert.is_empty() {
-                return Ok(cert);
-            }
-        }
-        if let Some(proj) = Self::get_current() {
-            return Ok(proj.sign_key.unwrap_or_default());
-        }
-        anyhow::bail!(
-            "No current project. Run `atem project list`, then `atem project use <index>`"
-        )
-    }
 }
 
 /// Format a Unix timestamp (seconds) as "YYYY-MM-DD HH:MM UTC".
-pub fn format_unix_timestamp_hhmm_pub(secs: u64) -> String {
-    format_unix_timestamp_hhmm(secs)
-}
-
-fn format_unix_timestamp_hhmm(secs: u64) -> String {
-    use crate::agora_api::is_leap_year;
-
+pub fn format_unix_timestamp_hhmm(secs: u64) -> String {
+    let is_leap_year = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
     let days_since_epoch = secs / 86400;
     let time_of_day = secs % 86400;
     let hours = time_of_day / 3600;
@@ -918,10 +616,6 @@ mod tests {
         let config: AtemConfig = toml::from_str("").unwrap();
         assert_eq!(config.terminal_prefix, None);
     }
-    use std::sync::Mutex;
-
-    /// Tests that touch ~/.config/atem/active_project.json must hold this lock.
-    static ACTIVE_PROJECT_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn default_config_has_none_fields() {
@@ -930,8 +624,6 @@ mod tests {
         assert!(config.rtm_account.is_none());
         assert!(config.astation_ws.is_none());
         assert!(config.astation_relay_url.is_none());
-        assert!(config.bff_url.is_none());
-        assert!(config.sso_url.is_none());
     }
 
     #[test]
@@ -944,76 +636,19 @@ mod tests {
     }
 
     #[test]
-    fn effective_bff_url_default() {
-        let config = AtemConfig::default();
-        assert_eq!(
-            config.effective_bff_url(),
-            "https://agora-cli.agora.io"
-        );
-    }
-
-    #[test]
-    fn effective_bff_url_custom() {
-        let config = AtemConfig {
-            bff_url: Some("https://my-bff.example.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(config.effective_bff_url(), "https://my-bff.example.com");
-    }
-
-    #[test]
-    fn effective_sso_url_default() {
-        let config = AtemConfig::default();
-        assert_eq!(config.effective_sso_url(), "https://sso2.agora.io");
-    }
-
-    #[test]
-    fn effective_sso_url_custom() {
-        let config = AtemConfig {
-            sso_url: Some("https://my-sso.example.com".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(config.effective_sso_url(), "https://my-sso.example.com");
-    }
-
-    #[test]
-    fn display_masked_shows_the_login_and_the_pairing() {
+    fn display_shows_the_default_agora_connection_and_the_pairing() {
         let _profile = crate::test_profile::temp();
         let config = AtemConfig {
             rtm_channel: Some("test_channel".to_string()),
             ..Default::default()
         };
-        let display = config.display_masked();
-        assert!(display.contains("test_channel")); // non-secret shown
-        assert!(display.contains("Login:    not logged in"), "{display}");
-        assert!(display.contains("Paired:   none"), "{display}");
-        // No credentials in config anymore
-        assert!(!display.contains("customer_id"));
-        assert!(!display.contains("customer_secret"));
-    }
-
-    #[test]
-    fn resolve_app_id_cli_takes_precedence() {
-        let result = ProjectCache::resolve_app_id(Some("cli_app_id"));
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "cli_app_id");
-    }
-
-    #[test]
-    fn resolve_app_id_cli_beats_env() {
-        let old_env = std::env::var("AGORA_APP_ID").ok();
-        unsafe { std::env::set_var("AGORA_APP_ID", "env_app_id") };
-
-        let result = ProjectCache::resolve_app_id(Some("cli_app_id"));
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), "cli_app_id");
-
-        unsafe {
-            match old_env {
-                Some(v) => std::env::set_var("AGORA_APP_ID", v),
-                None => std::env::remove_var("AGORA_APP_ID"),
-            }
-        }
+        let display = config.display("Agora:dev (set for this host)");
+        assert!(display.contains("test_channel"), "{display}");
+        assert!(display.contains("astation_relay_url"), "{display}");
+        assert!(
+            display.contains("Agora:    Agora:dev (set for this host)\nPaired:   none"),
+            "{display}"
+        );
     }
 
     #[test]
@@ -1029,186 +664,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.astation_relay_url(), "https://custom.station.example.com");
-    }
-
-    #[test]
-    fn test_display_masked_includes_astation_relay_url() {
-        let _profile = crate::test_profile::temp();
-        let config = AtemConfig::default();
-        let display = config.display_masked();
-        assert!(display.contains("astation_relay_url"));
-    }
-
-    // ── project cache (AES-GCM, machine-bound) tests ────────────────────
-
-    fn sample_projects() -> Vec<crate::agora_api::BffProject> {
-        use crate::agora_api::BffProject;
-        vec![
-            BffProject {
-                project_id: "pid1".to_string(),
-                name: "Project One".to_string(),
-                app_id: "appid1".to_string(),
-                sign_key: Some("secret-cert-1".to_string()),
-                status: "active".to_string(),
-                created_at: "2025-01-01T00:00:00Z".to_string(),
-                vid: Some(1001),
-            },
-            BffProject {
-                project_id: "pid2".to_string(),
-                name: "Project Two".to_string(),
-                app_id: "appid2".to_string(),
-                sign_key: None,
-                status: "inactive".to_string(),
-                created_at: "2025-01-02T00:00:00Z".to_string(),
-                vid: Some(1002),
-            },
-        ]
-    }
-
-    #[test]
-    fn project_cache_file_is_encrypted_not_plaintext() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("project_cache.enc");
-        let mut cache = ProjectCache::default();
-        cache.projects = sample_projects().iter().map(CachedProject::from).collect();
-        cache.save_to(&path).unwrap();
-
-        // Nothing should be in plaintext — it's AES-GCM encrypted now.
-        let raw = fs::read(&path).unwrap();
-        assert!(!raw.windows(6).any(|w| w == b"secret"), "sign_key must not be plaintext");
-        assert!(!raw.windows(6).any(|w| w == b"appid1"), "app_id must not be plaintext");
-        // Not a first-byte check: random ciphertext starts with `{`/`[` 1 in 128.
-        assert!(serde_json::from_slice::<serde_json::Value>(&raw).is_err(), "file must not be JSON");
-    }
-
-    #[test]
-    fn project_cache_round_trip_via_temp_path() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("project_cache.enc");
-        let mut cache = ProjectCache::default();
-        cache.projects = sample_projects().iter().map(CachedProject::from).collect();
-        cache.save_to(&path).unwrap();
-
-        let loaded = ProjectCache::load_from(&path);
-        assert_eq!(loaded.projects.len(), 2);
-        assert_eq!(loaded.projects[0].name, "Project One");
-        assert_eq!(loaded.projects[0].sign_key.as_deref(), Some("secret-cert-1"));
-        assert!(loaded.projects[1].sign_key.is_none());
-    }
-
-    #[test]
-    fn set_current_and_get_current_round_trip() {
-        let _profile = crate::test_profile::temp();
-        let _lock = ACTIVE_PROJECT_LOCK.lock().unwrap();
-        let backup_path = ProjectCache::path();
-        let backup = backup_path.with_extension("enc.bak");
-        let had_file = backup_path.exists();
-        if had_file {
-            let _ = fs::rename(&backup_path, &backup);
-        }
-
-        ProjectCache::save(&sample_projects()).unwrap();
-        ProjectCache::set_current("appid1", None).unwrap();
-        let current = ProjectCache::get_current().unwrap();
-        assert_eq!(current.app_id, "appid1");
-        assert_eq!(current.name, "Project One");
-
-        // Restore
-        let _ = fs::remove_file(&backup_path);
-        if had_file {
-            let _ = fs::rename(&backup, &backup_path);
-        }
-    }
-
-    #[test]
-    fn save_preserves_current_if_still_present() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cache.enc");
-
-        let mut cache = ProjectCache::default();
-        cache.projects = sample_projects().iter().map(CachedProject::from).collect();
-        cache.current_app_id = Some("appid1".to_string());
-        cache.save_to(&path).unwrap();
-
-        // Reload, verify current survives a round-trip
-        let cache = ProjectCache::load_from(&path);
-        assert_eq!(cache.current_app_id.as_deref(), Some("appid1"));
-    }
-
-    #[test]
-    fn save_clears_current_if_project_removed() {
-        let _profile = crate::test_profile::temp();
-        // When the user runs `atem project list` and the previously-current project
-        // no longer exists in the new list, current_app_id should be cleared.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cache.enc");
-
-        let mut cache = ProjectCache::default();
-        cache.projects = sample_projects().iter().map(CachedProject::from).collect();
-        cache.current_app_id = Some("appid_gone".to_string()); // not in projects
-        cache.save_to(&path).unwrap();
-
-        // Reload and simulate a save with fresh projects — current_app_id should still
-        // be there (since reload preserves state).
-        let cache = ProjectCache::load_from(&path);
-        assert_eq!(cache.current_app_id.as_deref(), Some("appid_gone"));
-    }
-
-    #[test]
-    fn get_by_index_returns_projects_in_order() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cache.enc");
-        let mut cache = ProjectCache::default();
-        cache.projects = sample_projects().iter().map(CachedProject::from).collect();
-        cache.save_to(&path).unwrap();
-
-        let loaded = ProjectCache::load_from(&path);
-        assert_eq!(loaded.projects[0].name, "Project One");
-        assert_eq!(loaded.projects[1].name, "Project Two");
-    }
-
-    #[test]
-    fn load_returns_default_on_missing_file() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("does_not_exist.enc");
-        let cache = ProjectCache::load_from(&path);
-        assert!(cache.projects.is_empty());
-        assert!(cache.current_app_id.is_none());
-    }
-
-    #[test]
-    fn cleanup_legacy_files_removes_both() {
-        let _profile = crate::test_profile::temp();
-        let _lock = ACTIVE_PROJECT_LOCK.lock().unwrap();
-        let dir = AtemConfig::config_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let legacy_cache = dir.join("project_cache.json");
-        let legacy_active = dir.join("active_project.json");
-
-        fs::write(&legacy_cache, b"stale").unwrap();
-        fs::write(&legacy_active, b"stale").unwrap();
-        assert!(legacy_cache.exists());
-        assert!(legacy_active.exists());
-
-        // Trigger cleanup via loading the real path.
-        let _ = ProjectCache::load_from(&ProjectCache::path());
-
-        assert!(!legacy_cache.exists(), "project_cache.json should be removed");
-        assert!(!legacy_active.exists(), "active_project.json should be removed");
-    }
-
-    #[test]
-    fn load_returns_default_on_corrupt_file() {
-        let _profile = crate::test_profile::temp();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("garbage.enc");
-        fs::write(&path, b"this is not encrypted").unwrap();
-        let cache = ProjectCache::load_from(&path);
-        assert!(cache.projects.is_empty());
     }
 
     #[test]

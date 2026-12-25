@@ -1,8 +1,6 @@
-mod agora_api;
 mod ai_client;
 mod app;
 mod auth;
-mod sso_auth;
 mod claude_client;
 mod cli;
 mod codex_client;
@@ -16,7 +14,6 @@ mod config;
 mod convo_config;
 mod convo_test_server;
 mod convo_wizard;
-mod credentials;
 mod identity;
 mod creds;
 mod repl;

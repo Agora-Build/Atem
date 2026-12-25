@@ -122,10 +122,6 @@ pub const RESET: &str = "To set this device up again: run `atem unpair`, then `a
 pub enum Request {
     Status,
     PublicKeys,
-    CredentialProjects {
-        astation_id: String,
-        current_project: Option<String>,
-    },
     /// Keys handed over at a verification (same-user socket): the agent
     /// holds them unlocked until the first custody rotation seals their
     /// storage key to the custodians.
@@ -277,9 +273,6 @@ pub enum Request {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reply {
-    CredentialProjects {
-        report: super::credential_projects::ProjectReportWire,
-    },
     Status {
         unlocked: bool,
         storage_kid: Option<String>,
@@ -1544,45 +1537,6 @@ impl CredAgent {
     fn handle_request(&mut self, request: Request) -> Result<Reply> {
         match request {
             Request::Status => Ok(self.status()),
-            Request::CredentialProjects {
-                astation_id,
-                current_project,
-            } => {
-                let _lock = TrustStore::lock(&self.paths.trust)?;
-                let trust = TrustStore::load_from(&self.paths.trust)?;
-                if trust.revoked().is_some() {
-                    bail!("device verification was revoked");
-                }
-                let entry = trust
-                    .verified(&astation_id)
-                    .ok_or_else(|| anyhow!("Astation is not verified"))?;
-                let unlocked = self.unlocked()?;
-                if entry.device_id != unlocked.device_id
-                    || entry.sign_gen != 1
-                    || entry.device_pub != STANDARD.encode(unlocked.keys.device_pub())
-                    || entry.device_sign_pub != STANDARD.encode(unlocked.keys.device_sign_pub())
-                {
-                    bail!("project report identity changed");
-                }
-                if let Some(label) = current_project.as_deref() {
-                    super::project_names::remember_label(
-                        &self.paths.project_names,
-                        &entry.data_account,
-                        label,
-                    )?;
-                }
-                let names =
-                    super::project_names::ProjectNames::load_from(&self.paths.project_names)?;
-                let report = super::credential_projects::seal_report(
-                    &unlocked.keys,
-                    &entry.data_account,
-                    &entry.device_id,
-                    &*decode32(&entry.astation_enc_pub, "Astation encryption key")?,
-                    names.project_labels(&entry.data_account),
-                    current_project.as_deref(),
-                )?;
-                Ok(Reply::CredentialProjects { report })
-            }
             Request::PublicKeys => {
                 let unlocked = self.unlocked()?;
                 Ok(Reply::PublicKeys {
@@ -2147,20 +2101,6 @@ impl From<Opened> for Reply {
 /// in process (`Mutex<CredAgent>`, used by tests and by the socket server).
 pub trait CredAgentApi: Send + Sync {
     fn call(&self, request: Request) -> Result<Reply>;
-
-    fn credential_projects(
-        &self,
-        astation_id: &str,
-        current_project: Option<String>,
-    ) -> Result<super::credential_projects::ProjectReportWire> {
-        match self.call(Request::CredentialProjects {
-            astation_id: astation_id.into(),
-            current_project,
-        })? {
-            Reply::CredentialProjects { report } => Ok(report),
-            _ => unexpected(),
-        }
-    }
 
     /// K rotation v2: a manager's state and grants (`key_put`'s items),
     /// judged at the committed head; each item's result and what counts

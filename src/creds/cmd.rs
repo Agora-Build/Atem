@@ -1,5 +1,5 @@
 //! `atem cred get`, `atem cred list` and `atem cred default`
-//! (designs/credentials.md "Lookup", "What an agent may do"; tier 2), and
+//! (designs/credentials.md "Lookup", "What an agent may do"; needs a pairing), and
 //! the `credentials` launch mode's entry ([`refresh_key_at`], for a launch
 //! and its session's refreshes: Claude Code's Anthropic credential or
 //! Codex's OpenAI key).
@@ -42,7 +42,7 @@ use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::cred_keys::{CRED_LOCKED, OpenedContent};
 use crate::memory::statements::SignedWire;
 use crate::memory::trust::TrustStore;
-use crate::runtime::client::RuntimeClient;
+use crate::runtime::client::{Look, RuntimeClient};
 
 /// What a read needs from this host, all local (step 1 of "Reading").
 pub struct Local {
@@ -600,6 +600,59 @@ pub async fn usable_here() -> Result<Vec<Entry>, Failure> {
     .await
 }
 
+/// The default Agora connection from here, for `atem status` and `atem
+/// config show`: by the list of names as this host last read it and what
+/// `runtime` says; nothing is started, unlocked or fetched.
+pub fn default_agora(src: &crate::profile::Sources, runtime: &Look) -> String {
+    let found = || {
+        let local = local(src)?;
+        let Look::Running {
+            caller: Some(caller),
+            ..
+        } = runtime
+        else {
+            return Err(Failure::unavailable(
+                "Atem's runtime didn't say which session this is",
+            ));
+        };
+        let lookup = place::of_command(
+            caller.clone(),
+            &Told::default(),
+            &local,
+            &local.runtime_state(),
+            std::env::current_dir().ok().as_deref(),
+        )?;
+        let list = names::kept(&local.cred, local.list.account_id()).ok_or_else(|| {
+            Failure::unavailable("`atem cred list` hasn't read the list of credentials here yet")
+        })?;
+        let defaults = held_defaults(&local)?;
+        Ok(names::service_alone(
+            &list,
+            &defaults,
+            "Agora",
+            &lookup.place,
+        ))
+    };
+    match found() {
+        Ok(Some((reference, level))) => format!("{} ({})", reference.as_str(), whose(level)),
+        Ok(None) => "none (`atem cred default Agora` shows the choices)".into(),
+        Err(failure) if failure.exit == 5 => "none (not paired and verified)".into(),
+        Err(failure) => format!("unknown ({})", message(&failure)),
+    }
+}
+
+/// Which default is in force, said after it.
+fn whose(level: Level) -> &'static str {
+    match level {
+        Level::Session => "set for this session",
+        Level::ProjectHere => "set for this project on this host",
+        Level::Project => "set for this project in Astation",
+        Level::Host => "set for this host",
+        Level::Everywhere => "set for every host in Astation",
+        Level::Only => "none is set, and it is the only one",
+    }
+}
+
 /// Where a listing is made from.
 pub struct Here<'a> {
     pub words: Words<'a>,
@@ -836,15 +889,7 @@ pub fn choices(
     out += &match names::service_alone(list, defaults, service, here.words.place) {
         None => "Default: none\n".to_string(),
         Some((reference, level)) => {
-            let whose = match level {
-                Level::Session => "set for this session",
-                Level::ProjectHere => "set for this project on this host",
-                Level::Project => "set for this project in Astation",
-                Level::Host => "set for this host",
-                Level::Everywhere => "set for every host in Astation",
-                Level::Only => "none is set, and it is the only one",
-            };
-            format!("Default: {} ({whose})\n", reference.as_str())
+            format!("Default: {} ({})\n", reference.as_str(), whose(level))
         }
     };
     Ok(out)

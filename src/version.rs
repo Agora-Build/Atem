@@ -155,6 +155,7 @@ mod tests {
                 sessions,
                 ..Default::default()
             }),
+            caller: None,
         }
     }
 

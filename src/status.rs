@@ -1,7 +1,8 @@
-//! `atem status`: one read-only report of the account, the pairing, this
-//! device's verification and its credentials, and — from an `atem runtime`
-//! that is already running, asked as a passive client within 500 ms — the
-//! Astation link, its session authorization and the local agents. It never
+//! `atem status`: one read-only report of the pairing, this device's
+//! verification and its credentials, and — from an `atem runtime` that is
+//! already running, asked as a passive client within 500 ms — the Astation
+//! link, its session authorization, the local agents and the default Agora
+//! connection. It never
 //! connects to the network, never starts the cred agent or the runtime (it
 //! asks only ones already running) and never writes a file.
 //!
@@ -18,7 +19,6 @@ use crate::memory::cred_agent::CredAgentApi;
 use crate::memory::trust::TrustStore;
 use crate::paths::CredPaths;
 use crate::profile::Sources;
-use crate::records::Login;
 use crate::records::PairingRecord;
 use crate::runtime::client::Look;
 
@@ -78,7 +78,8 @@ pub struct StatusReport {
     /// This host (`Host:`, designs/atem-identity.md): its display name,
     /// where that came from, and its `atem_id` (read only: none is made).
     pub host: Line,
-    pub account: Line,
+    /// The default Agora connection from here (`Agora:`).
+    pub agora: Line,
     pub pairing: Line,
     pub verification: Line,
     pub credentials: Line,
@@ -234,17 +235,6 @@ pub fn verification(keys: &CredPaths, astation_id: &str) -> Verification {
         },
         None => Verification::NotVerified,
     }
-}
-
-/// The Account line: the user's own login (`login.enc`) only; a pairing
-/// shares none (`credentialSync` retired, #234 item 3).
-fn account_line(src: &Sources, now: u64) -> Line {
-    Line::new(match Login::load(&src.paths.login) {
-        Ok(Some(login)) if login.tokens.expires_at > now => "signed in".into(),
-        Ok(Some(_)) => "signed in (expired)".into(),
-        Ok(None) => "signed out".into(),
-        Err(error) => format!("unknown ({error:#})"),
-    })
 }
 
 /// The credentials line, and the notes printed after the block;
@@ -562,7 +552,7 @@ fn gather_report(
     let (folders, config_problems) = host_config_lines(src, runtime);
     StatusReport {
         host: Line::new(crate::identity::host_line(&src.config)),
-        account: account_line(src, crate::credentials::now_secs()),
+        agora: Line::new(crate::creds::cmd::default_agora(src, runtime)),
         pairing: pairing_line,
         verification: verification_line,
         credentials,
@@ -808,6 +798,13 @@ pub fn device_list_line(look: &Look, hhmm: impl Fn(u64) -> String) -> Option<Lin
     Some(Line::new(text))
 }
 
+/// A passive look at the runtime of `src`, when one runs.
+pub fn look(src: &Sources) -> Look {
+    src.runtime.as_ref().map_or(Look::NotRunning, |locator| {
+        crate::runtime::client::look(locator, crate::runtime::client::LOOK_TIMEOUT)
+    })
+}
+
 /// The status from `src`, asking an already running cred agent when
 /// `src.query_agent` and an already running runtime when `src.runtime`
 /// (blocking: socket I/O).
@@ -818,12 +815,7 @@ pub fn gather(src: &Sources) -> StatusReport {
     } else {
         None
     };
-    let runtime = match &src.runtime {
-        Some(locator) => {
-            crate::runtime::client::look(locator, crate::runtime::client::LOOK_TIMEOUT)
-        }
-        None => Look::NotRunning,
-    };
+    let runtime = look(src);
     // The running agent's own custody status, when the runtime gives no
     // Custody line (`passive_custody_line`).
     let runtime_line = matches!(&runtime, Look::Running { status: Some(status), .. }
@@ -993,6 +985,7 @@ pub fn runtime_lines(look: &Look) -> (Line, Line, Line) {
         Look::Running {
             status: None,
             welcome,
+            ..
         } => {
             let line = format!(
                 "unknown (Atem's runtime is build {}, which doesn't report it; run atem runtime restart)",
@@ -1154,7 +1147,7 @@ fn local_agents(sessions: &[crate::runtime::protocol::SessionSummary], adopting:
 pub fn render(report: &StatusReport) -> String {
     let rows = [
         ("Host:", &report.host),
-        ("Account:", &report.account),
+        ("Agora:", &report.agora),
         ("Pairing:", &report.pairing),
         ("Verification:", &report.verification),
         ("Credentials:", &report.credentials),
@@ -1377,10 +1370,6 @@ pub(crate) mod tests {
         crate::paths::write_test_file(&crate::paths::CredPaths::in_dir(dir).device_keys, b"{}");
     }
 
-    fn later() -> u64 {
-        crate::credentials::now_secs() + 3600
-    }
-
     fn report(dir: &Path) -> StatusReport {
         gather_with(&Sources::in_dir(dir), None)
     }
@@ -1391,6 +1380,7 @@ pub(crate) mod tests {
     fn the_device_list_line_says_what_to_do() {
         use crate::runtime::protocol::{DeviceListStatus, PendingRecoveryStatus, RuntimeStatus};
         let look = |list: Option<DeviceListStatus>| Look::Running {
+            caller: None,
             status: Some(RuntimeStatus {
                 device_list: list,
                 ..Default::default()
@@ -1423,7 +1413,7 @@ pub(crate) mod tests {
         );
         let mut report = StatusReport {
             host: Line::new("h"),
-            account: Line::new("a"),
+            agora: Line::new("a"),
             pairing: Line::new("p"),
             verification: Line::new("v"),
             credentials: Line::new("c"),
@@ -1471,6 +1461,7 @@ pub(crate) mod tests {
     fn status_shows_the_verifier_version() {
         use crate::runtime::protocol::{DeviceListStatus, PendingRecoveryStatus, RuntimeStatus};
         let look = |list: DeviceListStatus| Look::Running {
+            caller: None,
             status: Some(RuntimeStatus {
                 device_list: Some(list),
                 ..Default::default()
@@ -1583,7 +1574,7 @@ pub(crate) mod tests {
     fn render_aligns_every_label() {
         let report = StatusReport {
             host: Line::new("Genie (the hostname; atem_id Genie-dc1649f-956631ec)"),
-            account: Line::new("signed in"),
+            agora: Line::new("Agora:dev (set for this host)"),
             pairing: Line::new("paired (astation-1)"),
             verification: Line::new("verified (safety code MN3H-A74N-FJE4)"),
             credentials: Line::new("locked"),
@@ -1610,7 +1601,7 @@ pub(crate) mod tests {
         assert_eq!(
             render(&report),
             "Host:           Genie (the hostname; atem_id Genie-dc1649f-956631ec)\n\
-             Account:        signed in\n\
+             Agora:          Agora:dev (set for this host)\n\
              Pairing:        paired (astation-1)\n\
              Verification:   verified (safety code MN3H-A74N-FJE4)\n\
              Credentials:    locked\n\
@@ -1623,10 +1614,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_empty_profile_is_signed_out_unpaired_and_not_set_up() {
+    fn an_empty_profile_is_unpaired_and_not_set_up() {
         let dir = tempfile::tempdir().unwrap();
         let report = report(dir.path());
-        assert_eq!(report.account.value, "signed out");
+        assert_eq!(report.agora.value, "none (not paired and verified)");
         assert_eq!(report.pairing.value, "not paired");
         assert!(
             report
@@ -1683,8 +1674,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         write_paired(dir.path(), ASTATION);
         let report = report(dir.path());
-        // A pairing is no login (`credentialSync` retired, #234 item 3).
-        assert_eq!(report.account.value, "signed out");
+        assert_eq!(report.agora.value, "none (not paired and verified)");
         assert_eq!(report.pairing.value, "paired (astation-1, trust gen 1)");
         assert_eq!(report.verification.value, "not verified");
         assert_eq!(report.credentials.value, "not set up");
@@ -2142,33 +2132,6 @@ pub(crate) mod tests {
             report(dir.path()).verification.value,
             "revoked by astation-1"
         );
-    }
-
-    /// The Account line reads `login.enc` only: a record an earlier build
-    /// saved with the login Astation shared (#234 item 3) signs nobody in.
-    #[test]
-    fn the_account_is_the_own_login_only() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::pairing::tests::write_with_retired_shared_login(dir.path(), ASTATION);
-        assert_eq!(report(dir.path()).account.value, "signed out");
-        let own = |expires_at| {
-            Login::from_sso(
-                "https://sso2.agora.io",
-                Some("me".into()),
-                crate::records::Tokens {
-                    access_token: "a".into(),
-                    refresh_token: "r".into(),
-                    expires_at,
-                },
-            )
-            .save(&ProfilePaths::in_dir(dir.path()).login)
-            .unwrap()
-        };
-        // Expired credentials still count as signed in.
-        own(1);
-        assert_eq!(report(dir.path()).account.value, "signed in (expired)");
-        own(later());
-        assert_eq!(report(dir.path()).account.value, "signed in");
     }
 
     #[test]
@@ -2816,6 +2779,7 @@ pub(crate) mod tests {
         Look::Running {
             welcome: welcome(crate::memory::cred_agent::build_id()),
             status: Some(status),
+            caller: None,
         }
     }
 
@@ -3287,6 +3251,7 @@ pub(crate) mod tests {
         let old = Look::Running {
             welcome: welcome("0.7.1+1"),
             status: None,
+            caller: None,
         };
         assert!(
             lines(&old)[0].contains("run atem runtime restart"),
@@ -3363,7 +3328,7 @@ pub(crate) mod tests {
         fake_runtime(&locator.socket, "0.7.1+1", None);
         let found = look(&locator, crate::runtime::client::LOOK_TIMEOUT);
         assert!(
-            matches!(&found, Look::Running { welcome, status: None } if welcome.build == "0.7.1+1"),
+            matches!(&found, Look::Running { welcome, status: None, .. } if welcome.build == "0.7.1+1"),
             "{found:?}"
         );
         assert!(lines(&found)[0].contains("Atem's runtime is build 0.7.1+1"));
@@ -3413,6 +3378,7 @@ pub(crate) mod tests {
         let runtime = Look::Running {
             welcome: welcome("other"),
             status: Some(RuntimeStatus::default()),
+            caller: None,
         };
         assert_eq!(
             gather_full(&src, Some(&agent), &runtime).credentials.value,

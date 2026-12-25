@@ -1,8 +1,9 @@
 # Atem Configuration
 # Copy to ~/.config/atem/config.toml
 #
-# Credentials: run `atem login` (SSO via browser) or set env vars:
-#   AGORA_APP_ID, AGORA_APP_CERTIFICATE — for token generation
+# It holds no credential: Agora tokens are signed with the Agora connection
+# you keep in Astation (`atem cred list Agora`), or with AGORA_APP_ID and
+# AGORA_APP_CERTIFICATE from the environment.
 
 # ── Astation ─────────────────────────────────────────────────────────
 # astation_ws         = "ws://127.0.0.1:8080/ws"
@@ -10,10 +11,6 @@
 #
 # For an offline LAN connection, point astation_ws at the Mac running Astation:
 # astation_ws = "ws://192.168.1.20:8080/ws"
-
-# ── SSO / BFF overrides (defaults usually fine) ─────────────────────
-# bff_url = "https://agora-cli.agora.io"
-# sso_url = "https://sso2.agora.io"
 
 # ── Identity (auto-generated — do not edit) ──────────────────────────
 # Written when Atem's runtime first starts (or a command first needs it,

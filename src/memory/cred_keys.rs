@@ -406,8 +406,8 @@ impl CredKeyring {
         };
         let reference = Reference::parse(&asked.name).map_err(Coded::refusal)?;
         let scope = asked.scope.scope()?;
-        let content = open_value(&key, &binding, &reference, &scope, &asked.value)
-            .map_err(Coded::refusal)?;
+        let content =
+            open_value(&key, &binding, &reference, &scope, &asked.value).map_err(Coded::refusal)?;
         Ok((reference, content))
     }
 
@@ -445,8 +445,7 @@ impl CredKeyring {
                 .zip(connection.secret_field("certificate")),
             _ => None,
         };
-        let (app_id, certificate) =
-            fields.ok_or_else(|| no_secret(&reference, "certificate"))?;
+        let (app_id, certificate) = fields.ok_or_else(|| no_secret(&reference, "certificate"))?;
         Ok(Opened {
             content: OpenedContent::Token {
                 token: spec.build(app_id, certificate.expose())?,

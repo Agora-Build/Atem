@@ -1614,8 +1614,7 @@ impl EncryptionContext {
     /// directory (`known`) hashed under each kid an unnamed hash names that
     /// the agent holds (`learn_names`), and, when one under the current kid
     /// still has no name, it hashes under that kid, and records in
-    /// project_names.json (which also feeds the credential-project reports),
-    /// `current` (the checkout a sync runs in) and every project key it
+    /// project_names.json, `current` (the checkout a sync runs in) and every project key it
     /// knows only under another kid (after a rotation). Best effort: a
     /// locked agent leaves them for a later sync. While not encrypting
     /// nothing is hashed.

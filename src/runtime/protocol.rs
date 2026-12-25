@@ -221,7 +221,6 @@ pub enum OpKind {
     /// existing pairing.
     Pair,
     CredUnlock,
-    CredProjects,
 }
 
 impl OpKind {
@@ -229,7 +228,6 @@ impl OpKind {
         match self {
             OpKind::Pair => "pair",
             OpKind::CredUnlock => "cred_unlock",
-            OpKind::CredProjects => "cred_projects",
         }
     }
 }
@@ -237,9 +235,6 @@ impl OpKind {
 /// An operation's options.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpOptions {
-    /// `cred_projects`: the client's working directory (its Git project).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<PathBuf>,
     /// Run only for the owner at a terminal outside any agent session (the
     /// check `atem task` gets: `owner_only`): `atem cred get`'s unlock
     /// (e2e-encryption.md "Commands", #236 review M10). Same-user: a
@@ -981,11 +976,8 @@ mod tests {
             },
             ClientMsg::AstationOp {
                 request_id: "r".into(),
-                kind: OpKind::CredProjects,
-                options: OpOptions {
-                    cwd: Some("/w".into()),
-                    owner_only: true,
-                },
+                kind: OpKind::CredUnlock,
+                options: OpOptions { owner_only: true },
             },
             ClientMsg::Answer {
                 request_id: "r".into(),

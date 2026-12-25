@@ -1789,7 +1789,6 @@ pub(crate) fn resendable(request: &Request) -> bool {
         | Request::CustodySealFor { .. }
         | Request::CustodyAnswer { .. }
         | Request::CustodyComplete { .. }
-        | Request::CredentialProjects { .. }
         | Request::LoadUnlocked { .. }
         // K rotation v2: a put applies or installs; a report is kept.
         | Request::KeyPut { .. }
@@ -4376,16 +4375,10 @@ mod tests {
         let socket = start_scripted_agent(
             dir.path(),
             OTHER_LOCKED,
-            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `credential_projects`, expected one of `status`, `lock`"}"#,
+            r#"{"v":2,"ok":false,"error":"cred agent request is malformed: unknown variant `public_keys`, expected one of `status`, `lock`"}"#,
         );
         let client = CredAgentClient::at(socket);
-        let error = format!(
-            "{:#}",
-            client
-                .credential_projects("astation-1", None)
-                .err()
-                .unwrap()
-        );
+        let error = format!("{:#}", client.call(Request::PublicKeys).err().unwrap());
         assert!(error.contains("another atem build"), "{error}");
         assert!(
             error.contains("`atem cred lock`, then `atem cred unlock`"),

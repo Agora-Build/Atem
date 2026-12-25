@@ -4,9 +4,7 @@
 //! A profile is paired with at most one Astation. Its record holds the
 //! Astation id, the pairing binding once `atem pair` created it, and the
 //! session Astation granted (its id and token prove this device at each
-//! connect). It holds no Agora login: the Agora tools use the user's own
-//! `atem login` (`credentialSync` retired, owner decision 2026-12-12, #234
-//! item 3).
+//! connect).
 //!
 //! Every pairing gets a binding: a random id, made in the next host trust
 //! generation. `atem unpair` commits the next generation *before* it removes
@@ -32,9 +30,9 @@ use crate::records::{BindingRecord, PairingRecord, SavedSession};
 use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 
-use crate::credentials::now_secs;
 use crate::memory::cred_agent::{CredAgentApi, Reply, Request};
 use crate::memory::trust::{TrustLock, TrustStore};
+use crate::memory::unlock::now_secs;
 use crate::paths::PairingPaths;
 use crate::profile::Sources;
 
@@ -1388,7 +1386,7 @@ pub(crate) mod tests {
     /// pairing with `astation_id` (bound, with a session) that Astation
     /// shared a fresh login with (`credentialSync`, retired: #234 item 3):
     /// the retired `shared`, `save_credentials` and `disconnected_at`.
-    pub(crate) fn write_with_retired_shared_login(dir: &std::path::Path, astation_id: &str) {
+    fn write_with_retired_shared_login(dir: &std::path::Path, astation_id: &str) {
         let paths = crate::paths::ProfilePaths::in_dir(dir).pairing;
         let old = serde_json::json!({
             "astation_id": astation_id,

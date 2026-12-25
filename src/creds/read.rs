@@ -893,8 +893,7 @@ impl Reader<'_> {
             },
             Take::Key => Request::CredKey(asked),
         };
-        let Opened { content, sessions } =
-            self.agent.cred_row(request).map_err(Failure::agent)?;
+        let Opened { content, sessions } = self.agent.cred_row(request).map_err(Failure::agent)?;
         if let Some(kept) = kept.as_mut() {
             kept.keep(&manifest.scope_hmac, name_hmac, served, &checked);
         }

@@ -282,9 +282,9 @@ impl App {
         stale
     }
 
-    /// The runtime's `reload` (`atem unpair`, `atem logout`): a link whose
-    /// pairing changed is dropped; with no link at all, a connect is tried
-    /// now (credentials or the pairing may have changed). A live link, the
+    /// The runtime's `reload` (`atem unpair`): a link whose pairing changed
+    /// is dropped; with no link at all, a connect is tried now (the pairing
+    /// may have changed). A live link, the
     /// one Astation authenticates again included, is kept: no parallel
     /// connect replaces it.
     pub fn reload_link(&mut self) {

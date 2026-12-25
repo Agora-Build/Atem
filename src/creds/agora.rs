@@ -113,12 +113,14 @@ impl Project {
     async fn connected(lookups: &Arc<Lookups>, named: &str, ask: bool) -> Result<Self, Failure> {
         let asked = named.to_string();
         let found = lookups
-            .read(&Told::default(), ask, move |reader, order, defaults| {
-                match reference(&asked) {
+            .read(
+                &Told::default(),
+                ask,
+                move |reader, order, defaults| match reference(&asked) {
                     Some(word) => reader.find(order, word, defaults, &Take::Content),
                     None => reader.of_app_id(order, &asked),
-                }
-            })
+                },
+            )
             .await?;
         let reference = found.reference.as_str();
         let app_id = found.app_id().ok_or_else(|| {
@@ -195,19 +197,21 @@ impl Values {
             .read(&Told::default(), false, move |reader, order, defaults| {
                 words
                     .into_iter()
-                    .map(|word| match reader.find(order, &word, defaults, &Take::Key) {
-                        Ok(Found {
-                            content: OpenedContent::Value(value),
-                            ..
-                        }) => Ok((reference_to(&word), value)),
-                        Ok(_) => Err(another_answer()),
-                        Err(mut failure) => {
-                            if !failure.detail.contains(&word) {
-                                failure.detail = format!("{word}: {}", failure.detail);
+                    .map(
+                        |word| match reader.find(order, &word, defaults, &Take::Key) {
+                            Ok(Found {
+                                content: OpenedContent::Value(value),
+                                ..
+                            }) => Ok((reference_to(&word), value)),
+                            Ok(_) => Err(another_answer()),
+                            Err(mut failure) => {
+                                if !failure.detail.contains(&word) {
+                                    failure.detail = format!("{word}: {}", failure.detail);
+                                }
+                                Err(failure)
                             }
-                            Err(failure)
-                        }
-                    })
+                        },
+                    )
                     .collect::<Result<_, _>>()
                     .map(Self)
             })

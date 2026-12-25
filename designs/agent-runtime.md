@@ -106,10 +106,9 @@ differ:
   serves no remote client until `atem pair` pins one; `atem status` and
   runtime.log say why (since v0.9.0, #128: no r8 admission).
 - **Operations.** `atem pair` (a first pairing, or the verification of an
-  existing one) and `atem cred
-  unlock|projects` run in the broker on its link, as described below (the
-  paired-token refresh went with `credentialSync`: owner decision
-  2026-12-12, #234 item 3); `atem unpair` and `atem logout` tell a running runtime, which drops the link of a changed pairing.
+  existing one) and `atem cred unlock` run in the broker on its link, as
+  described below; `atem unpair` tells a running runtime, which drops the
+  link of a changed pairing.
 - **Session logs** are written by the worker when an agent that printed
   something ends (`<config>/logs/<session_id>/session.ansi`, `summary.md`).
 
@@ -297,11 +296,11 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `session` | runtime | the attached session's changed summary (status, remote control, state) |
 | `astation` | runtime | `connected`, on every change of the Astation link |
 | `reclaim` | client | `session_id`: take control back from a remote lease holder (prefix `g`) |
-| `reload` | client | sent by `atem unpair` and `atem logout`: re-read the login and pairing; a link whose pairing is gone is dropped with its channels |
+| `reload` | client | sent by `atem unpair`: re-read the pairing; a link whose pairing is gone is dropped with its channels |
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `transport` local/relay, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
 | `caller` | client / runtime | which session the client runs in, by its verified process ancestry → `caller {place?: {session, repo?, project?}, untold?}`: where its credentials are looked up from, or `untold`, why its repo and project can't be told yet; nothing in no session |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
-| `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`, `cred_projects`), `options` (`cwd` for `cred_projects`; `owner_only`) |
+| `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`), `options` (`owner_only`) |
 | `print` | runtime | `request_id`, `level` (info/warn/error), `text` |
 | `ask` / `answer` | runtime / client | `request_id`, `question_id`, `kind` (yes_no, text), `text` → `answer` `{request_id, question_id, value}`; `value` is `{"kind":"yes"}`, `{"kind":"no"}`, `{"kind":"text","text":…}`, or why there is none: `{"kind":"no_terminal","text":…}`, `{"kind":"unanswered","text":…}` |
 | `done` | runtime | `request_id`, `ok`, `error?`; a second `astation_op` while one runs gets `done` with `ok: false` ("another pairing or unlock is in progress") |
@@ -314,7 +313,7 @@ it drains (input is never dropped silently).
 ### Astation operations through the runtime
 
 Only the runtime opens Astation WebSockets. `atem pair` and `atem cred
-unlock|projects` become runtime clients (starting it if needed). If the runtime can't be started or reached, or speaks another
+unlock` become runtime clients (starting it if needed). If the runtime can't be started or reached, or speaks another
 protocol version with live sessions, these commands fail with a clear message;
 they never fall back to their own socket.
 
@@ -324,8 +323,7 @@ and writes through a UI trait (`print`, `ask`) instead of `println!` and
 `/dev/tty`; the CLI renders `print`, reads `ask` answers from `/dev/tty`, and
 exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
 
-- **One operation at a time.** `pair`, `cred_unlock` and `cred_projects` are
-  serialized; a second request while one runs is refused ("another pairing or
+- **One operation at a time.** `pair` and `cred_unlock` are serialized; a second request while one runs is refused ("another pairing or
   unlock is in progress").
 - **Reply routing.** While an operation is active, the handshake and key
   messages (`verifyKeys`, `deviceVerified`, `verifyAbort`, `unlockGrant`,

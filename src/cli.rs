@@ -518,8 +518,6 @@ pub enum CredCommands {
         #[arg(long)]
         clear: bool,
     },
-    /// Send known Git projects to Astation's credential picker (keys must be unlocked)
-    Projects,
     /// Unlock this device's keys (approve on your Astation device)
     Unlock,
     /// Wipe the unlocked keys from memory and stop the cred agent
@@ -871,8 +869,13 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         },
         Commands::Config { config_command } => match config_command {
             ConfigCommands::Show => {
-                let config = crate::config::AtemConfig::load()?;
-                println!("{}", config.display_masked());
+                let text = crate::memory::cred_agent::blocking(|| {
+                    let src = crate::profile::Sources::current()?;
+                    let agora = crate::creds::cmd::default_agora(&src, &crate::status::look(&src));
+                    Ok(src.config.display(&agora))
+                })
+                .await?;
+                println!("{text}");
                 Ok(())
             }
             ConfigCommands::Set { key, value } => {
@@ -1165,7 +1168,7 @@ fn gives_reserved_summary(command: &VaultCommands) -> bool {
 async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     use crate::vault_client::{self, VaultClient};
 
-    // Tier-2 gate: Astation is the control plane, so vault needs an active
+    // Pairing gate: Astation is the control plane, so vault needs an active
     // pairing session. Also resolves relay base + client id + session.
     let paired = crate::auth::require_pairing("Atem Vault")?;
     // An unverified device syncs nothing, the vault included.
@@ -1309,8 +1312,8 @@ fn revocation_recorded(src: &crate::profile::Sources) -> bool {
 /// `atem unpair` after the confirmation: first durably commits the next host
 /// trust generation (so work started under the old pairing can't apply
 /// anything, even if what follows is interrupted), then removes the pairing
-/// record and the r9 device list (the user's own login, memory, vault data,
-/// trust pins and keys stay: `pairing::unpair_with_notices`), and, when an
+/// record and the r9 device list (memory, vault data, trust pins and keys
+/// stay: `pairing::unpair_with_notices`), and, when an
 /// Astation revoked this device and `agent` (the running cred agent, if any)
 /// doesn't hold its keys unlocked, sets the revoked keys aside so the next
 /// `atem pair` verifies with new ones. Returns the notices to print: keys set
@@ -1429,7 +1432,7 @@ where
     Ok(())
 }
 
-/// `atem unpair`, `atem logout` and `atem pair` (once its folders are
+/// `atem unpair` and `atem pair` (once its folders are
 /// written) tell a running runtime to re-read the profile (dropping the link
 /// and attachments of a removed pairing); they never start one.
 async fn reload_runtime() {
@@ -2584,25 +2587,14 @@ mod tests {
     }
 
     #[test]
-    fn unpair_removes_the_pairing_but_keeps_the_login() {
+    fn unpair_removes_the_pairing() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         let src = crate::profile::Sources::in_dir(dir.path());
-        let login = crate::records::Login::from_sso(
-            "https://sso2.agora.io",
-            Some("me".into()),
-            crate::records::Tokens {
-                access_token: "a".into(),
-                refresh_token: "r".into(),
-                expires_at: crate::credentials::now_secs() + 3600,
-            },
-        );
-        login.save(&src.paths.login).unwrap();
         assert!(crate::status::profile_paired(&src));
         assert!(unpair_profile(&src, None).unwrap().is_empty());
         assert_eq!(crate::status::pairing(&src), None);
         assert!(!crate::status::profile_paired(&src));
-        assert_eq!(crate::records::Login::load(&src.paths.login).unwrap(), Some(login));
     }
 
     #[test]

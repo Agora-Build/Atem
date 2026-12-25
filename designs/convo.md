@@ -1,7 +1,6 @@
 # ConvoAI: `atem serv convo` and its `--setup` wizard
 
-Status: implemented; current as of Atem v0.8.3 (2026-11-04). Access codes
-for every `atem serv` page since v0.8.1.
+Status: implemented.
 
 Code: `src/convo_config.rs` (schema, `/join` body), `src/convo_test_server.rs` (server, page, daemon),
 `src/convo_wizard.rs`, `src/web_server/`, `assets/convo/`. Sample: `configs/convo.example.toml`.
@@ -16,23 +15,42 @@ Code: `src/convo_config.rs` (schema, `/join` body), `src/convo_test_server.rs` (
 | `atem serv list / kill` | Manage background servers (shared with `serv rtc`, `files`, `webhooks`). |
 
 Atem is the only caller of the ConvoAI REST API; the browser talks to Atem's local server. It needs
-an app id and certificate (`AGORA_APP_ID` / `AGORA_APP_CERTIFICATE`, else the current project from
-`atem project use`) to mint the agent's RTC+RTM token.
+an Agora project to sign the agent's RTC+RTM token for: `AGORA_APP_ID` with `AGORA_APP_CERTIFICATE`
+from the environment, used as they are; `AGORA_APP_ID` alone, the Agora connection with that App ID; else
+what `[atem].app_id` names. A connection's certificate stays in the cred agent, which signs every token
+([credentials.md](credentials.md) "Connections on the host"). One line on stderr says which was used.
 
 ## Configuration
 
 Default path `~/.config/atem/convo.toml`, override with `--config`. A missing file is an error that
-points to `atem serv convo --setup` and `configs/convo.example.toml`. The file holds API keys: the wizard
-writes it `0600`. Precedence: CLI flag, then TOML, then default (or an error).
+points to `atem serv convo --setup` and `configs/convo.example.toml`. The file may hold API keys: the
+wizard writes it `0600`. Precedence: CLI flag, then TOML, then default (or an error).
 
 Unknown keys are a parse error at the top level, in `[atem]`, `[agent]`, `[atem.encryption]`,
 `[[atem.environments]]` and each MCP server. Provider blocks (`[agent.llm]`, `asr`, `tts`, `mllm`,
 `avatar`) ignore unknown keys. A user id may be a bare TOML integer or a string.
 
+### Credentials in the file
+
+A string value may be `credential:NAME`, `credential:Service:name` or `credential:Service` (the
+default). It stands for a named value's value, an Agora connection's App ID, or another connection's
+`api_key` (one without a key is refused: `<ref> has no api_key`). The whole string is the reference: no
+text around it.
+
+- Atem reads those the start request sends when a voice agent starts, just before the request, in one
+  lookup of the caller of `serv convo`. A value is only in the request: the log, the page and the history
+  show the reference, and a response that repeats a value shows the reference in its place.
+- One that can't be used stops the start and is named. `--background` exits with `atem cred get`'s code;
+  the page shows the message, and the server goes on.
+- Refused where the value would be shown: `[atem].channel`, `[atem].rtc_user_id` and `[agent].user_id`;
+  and, except in the background, `[atem.encryption]`'s `key` and `salt`, which the page needs itself.
+- Text typed on the page names no credential.
+
 ### `[atem]` (read by Atem, not forwarded as is)
 
 | Key | Meaning |
 |---|---|
+| `app_id` | The Agora project the agents run in: an App ID (the connection with that App ID signs), `credential:Agora:<name>` or `credential:Agora`. **Required**, also when the environment names the project: without it `serv convo` stops and says how to choose one. |
 | `channel` | RTC channel. Omitted: `atem-convo-<app_id[..12]>-<unix_ts>-<4 hex>`. `--channel` wins. `{appid}` (first 12 chars of the app id) and `{ts}` expand, so one template works in a shell loop. Sent as `properties.channel`. |
 | `rtc_user_id` | The human's RTC uid; `"0"` or omitted means server-assigned. Sent as `properties.remote_rtc_uids[0]`. All digits is an int uid, anything else a string account, `s/` forces a string. |
 | `pipeline` | `"cascaded"` or `"mllm"`: which provider blocks go to `/join` (see Pipelines). |
@@ -107,7 +125,8 @@ The avatar block is sent only when avatar is enabled (page box, or `enable_avata
 background). It carries `enable`, `vendor`, `params.avatar_id` and the rest of
 `[agent.avatar.params]`. Atem adds `agora_uid` (random 5 digits), `agora_channel` (the voice channel)
 and `agora_token` unless the file sets them; a pre-minted `agora_token` is used as is, otherwise Atem
-mints one from `agora_appid` / `agora_app_cert` in the params or from the current project.
+signs one for `agora_appid` in the params (with `agora_app_cert` when the file has it, else with the
+connection of that App ID), or for the main project. A token that can't be made stops the start.
 `agora_app_cert` is never sent. Avatar and encryption do not work together (the avatar vendor joins
 unencrypted).
 
@@ -141,23 +160,24 @@ The server binds `0.0.0.0` with a self-signed certificate for loopback, the LAN 
 starts a Cloudflared quick tunnel and an Ngrok tunnel when their executables are on `PATH`
 (`src/web_server/tunnels.rs`), prints Local, LAN, Cloudflared, Ngrok and Custom URLs (a missing tool
 is left out, a failed tunnel shows `(unavailable)`), each with this start's access code (`?t=…`),
-and opens the browser. Every route below needs the code (see Credentials). It does not register in `serv list`.
+and opens the browser. Every route below needs the code (see Access and masking). It does not register in `serv list`.
 
 | Route | Purpose |
 |---|---|
 | `GET /`, `/vendor/agora-rtm-sdk.js`, `/vendor/conversational-ai-api.js` | The page, the RTM SDK, the ConvoAI toolkit. |
 | `POST /api/token` | RTC+RTM token, 1 h. The page sends its own `rtm_user_id`. |
 | `POST /api/convo/start` | Mint token, build body, `POST .../join`. Returns `{agent_id, name, started_at}`. |
-| `POST /api/convo/stop` | `POST .../agents/<id>/leave` with a fresh 1 h token. Always clears local state. |
+| `POST /api/convo/stop` | `POST .../agents/<id>/leave` with a fresh 1 h token, then clears local state. 500, with the agent still shown, when no token can be made (the host is locked). |
 | `GET /api/convo/status`, `/api/convo/history` | `{running, agent_id, name, started_at, avatar_configured}`; the last 200 REST requests and responses (in memory), credentials masked; `?full=1` keeps them. |
 
 Start body (all optional): `avatar`, `preset`, `env`, `geofence_area`, `encryption_mode`,
 `encryption_key`, `encryption_salt`, `enable_dump` (sets `parameters.enable_dump`, a server-side
 audio capture retrieved through Agora Support). The page fills them from `convo.toml`. Errors: 409
-`agent already running` (one agent per process); an upstream non-2xx status is passed on with its
+`agent already running` (one agent per process); 500 when a token or a credential can't be had, with the
+reason; an upstream non-2xx status is passed on with its
 body in `error`; a transport failure is 502. There is no request timeout.
 
-The page has three blocks: General (app id and project, channel, token, encryption, geofence), RTC
+The page has three blocks: General (app id and connection, channel, token, encryption, geofence), RTC
 (join, mute, camera, stats) and ConvoAI (environment radios and endpoint, active models, presets,
 avatar and audio-dump boxes, Start and Stop, API History, live transcription, events). It loads
 AgoraRTC 4.23.4 from Agora's CDN and sets `ENABLE_AUDIO_PTS_METADATA`, which the toolkit needs.
@@ -174,8 +194,9 @@ AgoraRTC 4.23.4 from Agora's CDN and sets `ENABLE_AUDIO_PTS_METADATA`, which the
 
 ### Background mode
 
-`--background` starts no server and no browser. The parent resolves the config, re-executes itself
-as a detached daemon, registers it, prints a summary (channel, uids, ID, PID, log path) and exits
+`--background` starts no server and no browser. The parent resolves the config, makes the start request
+once without sending it (so a token or credential that can't be had is said here, with its exit code),
+re-executes itself as a detached daemon, registers it, prints a summary (channel, uids, ID, PID, log path) and exits
 without waiting for `/join`. The daemon:
 
 1. Mints the token and posts `/join` (avatar only if `enable_avatar` and `[agent.avatar]`; encryption
@@ -185,8 +206,8 @@ without waiting for `/join`. The daemon:
 3. Polls `GET .../agents/<id>` every `poll_interval_secs` with the join token and writes
    `last_status` (the response's `status`, `HTTP_<code>` or `ERR`) and `last_checked_at` to its
    registry file.
-4. On SIGTERM or SIGINT posts `/leave` with a fresh token (failure ignored), removes its registry
-   file and exits. If `/join` fails the daemon exits and the error is in its log.
+4. On SIGTERM or SIGINT posts `/leave` with a fresh token (failure ignored; with no token, on a locked
+   host, it logs that the agent ends at its idle timeout), removes its registry file and exits. If `/join` fails the daemon exits and the error is in its log.
 
 An environment that forces encryption (HIPAA) is refused in the background unless
 `[atem.encryption]` is set, because a headless run cannot generate a key. The use case is an
@@ -213,7 +234,7 @@ interactive server on the daemon's channel, with uids from the default `convo.to
 locks the settings fixed at `/join` (environment, presets, avatar, encryption, geofence, audio
 dump). You join with your own RTC uid and talk to the agent. End it with `atem serv kill`.
 
-### Credentials
+### Access and masking
 
 - Every page and API needs the server's access code, new at each start and printed in its URLs
   (`?t=…`). Opening such a URL sets an HttpOnly cookie for this port and redirects to the URL without
@@ -221,7 +242,7 @@ dump). You join with your own RTC uid and talk to the agent. End it with `atem s
   (`src/web_server/access.rs`, shared by all `atem serv` servers).
 - API History shows the requests with credentials masked (the same masking as the log), so a screen
   share shows no keys. Its **Copy with full credentials** button fetches `?full=1` and copies them
-  unmasked.
+  unmasked, except what the file names by reference.
 - The page embeds the `[atem.encryption]` key and salt (the local RTC client needs them).
 
 ### Browser toolkit
@@ -249,6 +270,7 @@ pre-fill; text that is not valid TOML aborts at save.
 
 | Step | Asks |
 |---|---|
+| Agora project | `app_id`: one of the Agora connections usable here, the default one, or typed. |
 | Channel, user, agent | Channel (empty: generate on each run), RTC user, agent user, idle timeout (default 120). |
 | Preset and custom | Comma-separated preset names (free text, empty skips). Then "Add Custom override?" (with a preset) or "Configure Custom?"; no leaves provider blocks untouched. |
 | Pipeline | Cascaded (ASR, LLM, TTS) or Multimodal LLM, one per run. The other stays parked in the file. |
@@ -265,6 +287,9 @@ pre-fill; text that is not valid TOML aborts at save.
 | MLLM | 4 | OpenAI Realtime (default `gpt-realtime`), Gemini Live, Gemini Live (Vertex AI), xAI Grok Realtime |
 | Avatar | 3 | Akool, LiveAvatar, Anam |
 
+Where the list of names has credentials usable here whose service is part of the provider's name (an
+`OpenAI` one for "OpenAI Whisper"), a secret prompt offers them, and writes the reference; a value can still be typed.
+
 Each provider is static data in `convo_wizard.rs` (param keys with a default, hint and `secret`
 flag); adding a vendor is one entry. Dotted keys (`voice_setting.voice_id`) become nested tables.
 `true`, `false` and integers up to 2^53 are written as such, anything else as a string. A vendor not
@@ -272,7 +297,7 @@ in the menu (for example `openai_gpt_live`) can be written by hand.
 
 The wizard edits the file through `toml_edit`, so comments, key order and parked blocks survive:
 
-- Always written: `[atem]` `channel` (removed when empty), `rtc_user_id`, `pipeline`; `[agent]`
+- Always written: `[atem]` `app_id` (when answered), `channel` (removed when empty), `rtc_user_id`, `pipeline`; `[agent]`
   `user_id`, `idle_timeout_secs`, `preset` (removed when empty); `[advanced_features]`, `[vad]`,
   `[sal]`, `[parameters]` (with `transcript` and `turn_detector`).
 - Written only when collected this run: `[agent.llm]`, `asr`, `tts`, `mllm`, `avatar`. A provider's
@@ -295,7 +320,7 @@ Warnings do not fail it. It never writes and does not require a channel.
 
 | Errors | Warnings |
 |---|---|
-| `[agent].user_id` missing | `enable_avatar` with encryption on, or without `[agent.avatar]` |
+| `[agent].user_id` or `[atem].app_id` missing; a credential where the value would be shown | `enable_avatar` with encryption on, or without `[agent.avatar]` |
 | `geofence` not in the list above | `[agent.llm]` with neither `api_key` nor `url` |
 | encryption `mode` over 8; `mode > 0` without `key` | `advanced_features.enable_rtm` not true |
 | mode 7 or 8 without `salt`, or a salt that is not 32 bytes of base64 | `parameters.data_channel` not `rtm` |

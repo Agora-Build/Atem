@@ -399,7 +399,7 @@ impl TrustStore {
             return format!(
                 "Verified: revoked by Astation {} ({}); run 'atem unpair', then 'atem pair', to set this device up again",
                 revoked.astation_id,
-                crate::config::format_unix_timestamp_hhmm_pub(revoked.at)
+                crate::config::format_unix_timestamp_hhmm(revoked.at)
             );
         }
         match self.verified(astation_id) {

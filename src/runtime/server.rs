@@ -2064,7 +2064,6 @@ impl Server {
         super::ops::start(
             request_id,
             kind,
-            options,
             ui,
             self.op_calls.clone(),
             self.options.ops.clone(),

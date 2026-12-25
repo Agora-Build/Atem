@@ -409,9 +409,7 @@ fn the_list_of_names_and_the_copy_kept() {
     let reader = local.reader(&station, &host.agent, &at);
     let refused = [
         reader.names(&order).unwrap_err(),
-        reader
-            .find(&order, "KEY", &[], &Take::Content)
-            .unwrap_err(),
+        reader.find(&order, "KEY", &[], &Take::Content).unwrap_err(),
     ];
     for failure in refused {
         assert_eq!((failure.exit, &failure.scope), (6, &Some(Scope::Global)));

@@ -2386,7 +2386,7 @@ fn a_re_pin_or_an_unpair_in_the_window_ends_the_links_channels() {
     }
 }
 
-/// A `reload` (`atem logout`, say) while Astation authenticates the link
+/// A `reload` while Astation authenticates the link
 /// again: the link is still the live one, so it is kept with its channel
 /// (no parallel connect replaces it), and served after Astation answers.
 #[test]
