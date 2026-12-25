@@ -84,7 +84,7 @@ The saved session:
 
 ## Pairing
 
-`atem pair` is the one command that sets a host up. It decides offline, from the profile, what to do (`status::pair_start`):
+`atem pair` is the one command that sets a host up. The runtime decides, from the profile as the operation starts, what to do (`status::pair_start`); the command reads it the same way first, for the rows that connect to nothing:
 
 | Profile | `atem pair` |
 |---|---|

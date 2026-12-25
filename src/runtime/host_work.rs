@@ -723,22 +723,9 @@ fn read_repo(entry: &toml::Table) -> Result<RepoConfig, String> {
     Ok(repo)
 }
 
-/// A folder that is no path at all.
-const FOLDER_NO_PATH: &str = "must be a path of 1 to 1024 bytes with no control character";
-/// A folder of the wrong form.
-const FOLDER_FORM: &str = "must be an absolute path or `~/…`, with no `.` or `..` component";
-/// A folder another entry names too.
-const FOLDER_TWICE: &str = "listed twice";
-
-/// Whether a path is of a folder's form.
-fn folder_form(folder: &str) -> bool {
-    (folder.starts_with('/') || folder == "~" || folder.starts_with("~/"))
-        && !folder.split('/').any(|c| c == "." || c == "..")
-}
-
 /// `folders`: the paths of the right form, each once, in the file's order
-/// (their checks on disk are [`Config::load`]'s).
-fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> {
+/// (their checks on disk: [`usable_folders`]).
+pub fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> {
     use atem_client::session::workspace::root_ok;
     let Some(items) = value.as_array() else {
         problems.push("`folders` skipped: must be a list of paths".into());
@@ -749,17 +736,21 @@ fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> 
         let position = i + 1;
         let Some(folder) = item.as_str().filter(|folder| root_ok(folder)) else {
             problems.push(format!(
-                "folders: entry {position} skipped: {FOLDER_NO_PATH}"
+                "folders: entry {position} skipped: must be a path of 1 to 1024 bytes with no \
+                 control character"
             ));
             continue;
         };
-        if !folder_form(folder) {
+        let form = (folder.starts_with('/') || folder == "~" || folder.starts_with("~/"))
+            && !folder.split('/').any(|c| c == "." || c == "..");
+        if !form {
             problems.push(format!(
-                "folders: entry {position} ({folder:?}) skipped: {FOLDER_FORM}"
+                "folders: entry {position} ({folder:?}) skipped: must be an absolute path or \
+                 `~/…`, with no `.` or `..` component"
             ));
         } else if folders.iter().any(|f| f == folder) {
             problems.push(format!(
-                "folders: entry {position} ({folder:?}) skipped: {FOLDER_TWICE}"
+                "folders: entry {position} ({folder:?}) skipped: listed twice"
             ));
         } else {
             folders.push(folder.to_owned());
@@ -768,34 +759,17 @@ fn read_folders(value: &toml::Value, problems: &mut Vec<String>) -> Vec<String> 
     folders
 }
 
-/// What is wrong with the folders a person named (`atem pair`'s question),
-/// by the checks a load makes: each one's form and that it is listed once
-/// ([`read_folders`]), then the checks on disk
-/// ([`Roots::usable`](super::workspaces::Roots::usable)). One line per
-/// folder a load would skip, naming it and why; none when a load takes them
-/// all.
-pub fn folder_problems(folders: &[String]) -> Vec<String> {
-    use atem_client::session::workspace::root_ok;
-    let mut problems = Vec::new();
-    let mut formed: Vec<String> = Vec::new();
-    for folder in folders {
-        if !root_ok(folder) {
-            problems.push(format!("{}: {FOLDER_NO_PATH}", shown(folder)));
-        } else if !folder_form(folder) {
-            problems.push(format!("{folder:?}: {FOLDER_FORM}"));
-        } else if formed.contains(folder) {
-            problems.push(format!("{folder:?}: {FOLDER_TWICE}"));
-        } else {
-            formed.push(folder.clone());
-        }
-    }
-    let (_, skipped) = super::workspaces::Roots::usable(&formed);
+/// The folders checked on disk (each must exist, be this user's, have no
+/// symlinked component and overlap no other); a skipped one is said in
+/// `problems`.
+pub fn usable_folders(folders: &[String], problems: &mut Vec<String>) -> super::workspaces::Roots {
+    let (roots, skipped) = super::workspaces::Roots::usable(folders);
     problems.extend(
         skipped
             .into_iter()
-            .map(|(i, why)| format!("{:?}: {why}", formed[i])),
+            .map(|(i, why)| format!("folders: {:?} skipped: {why}", folders[i])),
     );
-    problems
+    roots
 }
 
 /// `[workspaces]`: the limits; a bad value keeps its default.
@@ -897,6 +871,21 @@ fn private_read(path: &Path, limit: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// `dir`'s `runtime.toml`: `None` when there is none, an error when a load
+/// takes nothing from it (not private, not a regular file).
+pub fn config_bytes(dir: &Path) -> Result<Option<Vec<u8>>> {
+    match private_read(&dir.join(CONFIG_FILE), 256 * 1024) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 impl Config {
     /// The private configuration at `dir`, read tolerantly: one mistake
     /// never turns the host off.
@@ -930,16 +919,13 @@ impl Config {
                 )],
             ),
         };
-        let (mut config, mut problems) = match private_read(&dir.join(CONFIG_FILE), 256 * 1024) {
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-            {
+        let (mut config, mut problems) = match config_bytes(dir) {
+            Ok(None) => {
                 kept().remove(dir);
                 (Self::default(), Vec::new())
             }
             Err(e) => unread(format!("can't be read: {e:#}")),
-            Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
                 Err(_) => unread("not UTF-8".into()),
                 Ok(text) => match text.parse::<toml::Table>() {
                     Err(error) => unread(syntax_problem(text, &error)),
@@ -951,14 +937,7 @@ impl Config {
                 },
             },
         };
-        // The folders are checked on disk (each must exist, be this
-        // user's, have no symlinked component and overlap no other).
-        let (roots, skipped) = super::workspaces::Roots::usable(&config.folders);
-        problems.extend(
-            skipped
-                .into_iter()
-                .map(|(i, why)| format!("folders: {:?} skipped: {why}", config.folders[i])),
-        );
+        let roots = usable_folders(&config.folders, &mut problems);
         config.folders = roots.configured();
         Loaded {
             config,

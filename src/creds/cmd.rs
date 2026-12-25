@@ -97,7 +97,7 @@ pub fn local(src: &crate::profile::Sources) -> Result<Local, Failure> {
         .map_err(|refused| not_ready(refused.text))?;
     if list.account_id() != entry.data_account {
         return Err(not_ready(
-            "the pinned device list is another account's than this device's verification; run `atem pair`",
+            "the pinned device list is another account's than this device's verification; run `atem unpair`, then `atem pair`",
         ));
     }
     let device_pub: [u8; 32] = STANDARD

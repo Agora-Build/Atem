@@ -24,12 +24,10 @@ use crate::runtime::client::Look;
 
 /// `atem pair` on a profile that is paired and verified (after the status).
 pub const ALREADY_PAIRED: &str = "Already paired. Replace the pairing: atem unpair, then atem pair";
-/// The verification of an existing pairing, on a profile without one.
-pub const NOT_PAIRED: &str = "Not paired. Run atem pair first.";
 /// `atem cred unlock` on a device no Astation verified.
 pub const UNVERIFIED_UNLOCK: &str = "This device isn't verified. Run atem pair first.";
 /// What to do when a paired profile can't authenticate: `atem pair` alone
-/// would only print the status.
+/// keeps the pairing, and with it the session that was refused.
 pub const SESSION_GONE: &str =
     "The saved Astation session expired or was refused. Run `atem unpair`, then `atem pair`.";
 /// Credentials note: the running cred agent was started by another build.
@@ -189,7 +187,7 @@ pub fn current_profile_paired() -> bool {
 }
 
 /// The advice for a profile that can't authenticate: `SESSION_GONE` when
-/// it is paired (`atem pair` would only print the status), else `fallback`.
+/// it is paired (`atem pair` alone keeps the pairing), else `fallback`.
 pub fn pairing_advice(paired: bool, fallback: &str) -> String {
     if paired {
         SESSION_GONE.to_string()
@@ -1203,15 +1201,10 @@ pub fn text(src: &Sources) -> String {
     render(&gather(src))
 }
 
-/// A paired profile's status, then `ALREADY_PAIRED`: what `atem pair`
-/// prints on a paired and verified profile, connecting to nothing. None
-/// without a pairing (a record with no current binding is none).
-pub fn already_paired(src: &Sources) -> Option<String> {
-    let pairing = pairing(src)?;
-    if !bound(src, &pairing.astation_id) {
-        return None;
-    }
-    Some(format!("{}{ALREADY_PAIRED}\n", text(src)))
+/// What `atem pair` prints on a paired and verified profile, connecting to
+/// nothing: the status, then `ALREADY_PAIRED`.
+pub fn already_paired(src: &Sources) -> String {
+    format!("{}{ALREADY_PAIRED}\n", text(src))
 }
 
 /// What `atem pair` does, by the profile's state ([`pair_start`]).
@@ -1220,61 +1213,38 @@ pub enum PairStart {
     /// No pairing (or a record without a current binding): pair and
     /// verify.
     Pair,
-    /// Paired, and this pairing isn't verified with its device list
-    /// pinned: verify, in the next host trust generation.
-    Verify,
+    /// Paired with this Astation, and the pairing isn't verified with its
+    /// device list pinned: verify, in the next host trust generation (with
+    /// fresh keys, as every verification: a device verified before device
+    /// lists were pinned too).
+    Verify { astation_id: String },
     /// Paired and verified: print this and connect to nothing.
     AlreadyPaired(String),
 }
 
-/// `atem pair`'s offline decision. A revoked device, a host that froze on
-/// a device list before and a trust state that doesn't read are refused
-/// here, before anything connects ([`verify_start`]).
+/// `atem pair`'s offline decision, made by the runtime's operation (and by
+/// the CLI before it, for the answers that need no runtime). A pairing its
+/// Astation verified is verified again only when that verification pinned
+/// no device list (it was made before lists were pinned; owner decision
+/// 2026-11-08, #128): a list that exists in any state is never verified
+/// over. Refused here, before anything connects: a revoked device, a host
+/// that froze on a list before (`FROZEN_RERUN`) and a trust state that
+/// doesn't read.
 pub fn pair_start(src: &Sources) -> Result<PairStart> {
-    if !pairing(src).is_some_and(|pairing| bound(src, &pairing.astation_id)) {
+    let Some(pairing) = pairing(src).filter(|pairing| bound(src, &pairing.astation_id)) else {
         return Ok(PairStart::Pair);
-    }
-    Ok(match verify_start(src)? {
-        VerifyStart::Verify { .. } => PairStart::Verify,
-        VerifyStart::AlreadyVerified => {
-            PairStart::AlreadyPaired(format!("{}{ALREADY_PAIRED}\n", text(src)))
-        }
-    })
-}
-
-/// What the verification of an existing pairing does before connecting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerifyStart {
-    /// Nothing to do: the paired Astation verified this device.
-    AlreadyVerified,
-    /// Run the verification with this Astation (with fresh keys, as every
-    /// verification: a device verified before device lists were pinned
-    /// too).
-    Verify { astation_id: String },
-}
-
-/// A paired profile's offline checks: an existing pairing, not revoked,
-/// not already verified with the paired Astation, unless that verification
-/// pinned no device list (it was made before lists were pinned): then it
-/// verifies again, and the ceremony pins one (owner decision 2026-11-08,
-/// #128), except on a host that froze on a list before (`FROZEN_RERUN`).
-/// A list that exists in any state is never verified over.
-pub fn verify_start(src: &Sources) -> Result<VerifyStart> {
-    let pairing = pairing(src)
-        .filter(|pairing| bound(src, &pairing.astation_id))
-        .ok_or_else(|| anyhow!(NOT_PAIRED))?;
+    };
     let astation_id = pairing.astation_id;
     match verification(&src.paths.cred, &astation_id) {
-        Verification::Verified { .. } if !has_device_list(src) => {
-            if frozen_genesis_present(src) {
-                return Err(anyhow!(FROZEN_RERUN));
-            }
-            Ok(VerifyStart::Verify { astation_id })
+        Verification::Verified { .. } if has_device_list(src) => {
+            Ok(PairStart::AlreadyPaired(already_paired(src)))
         }
-        Verification::Verified { .. } => Ok(VerifyStart::AlreadyVerified),
+        Verification::Verified { .. } if frozen_genesis_present(src) => Err(anyhow!(FROZEN_RERUN)),
+        Verification::Verified { .. } | Verification::NotVerified => {
+            Ok(PairStart::Verify { astation_id })
+        }
         Verification::Revoked { by } => Err(anyhow!(revoked_message(&by))),
         Verification::Unknown(error) => Err(anyhow!(error)),
-        Verification::NotVerified => Ok(VerifyStart::Verify { astation_id }),
     }
 }
 
@@ -2104,20 +2074,14 @@ pub(crate) mod tests {
         assert_eq!(unverified.verification.value, verified);
         let list = unverified.device_list.expect("a Device list line").value;
         assert!(list.starts_with("failed ("), "{list}");
-        assert!(matches!(
-            verify_start(&src),
-            Ok(VerifyStart::AlreadyVerified)
-        ));
+        assert!(matches!(pair_start(&src), Ok(PairStart::AlreadyPaired(_))));
         // A damaged list.
         crate::paths::write_test_file(&pairing.membership, b"{damaged");
         let damaged = report(dir.path());
         assert_eq!(damaged.verification.value, verified);
         let list = damaged.device_list.expect("a Device list line").value;
         assert!(list.starts_with("failed ("), "{list}");
-        assert!(matches!(
-            verify_start(&src),
-            Ok(VerifyStart::AlreadyVerified)
-        ));
+        assert!(matches!(pair_start(&src), Ok(PairStart::AlreadyPaired(_))));
         // List files without the list: the same.
         std::fs::remove_file(&pairing.membership).unwrap();
         assert!(crate::session_protocol::membership::has_device_list_files(
@@ -2130,10 +2094,7 @@ pub(crate) mod tests {
             list.starts_with("failed (device-list files without the list)"),
             "{list}"
         );
-        assert!(matches!(
-            verify_start(&src),
-            Ok(VerifyStart::AlreadyVerified)
-        ));
+        assert!(matches!(pair_start(&src), Ok(PairStart::AlreadyPaired(_))));
     }
 
     #[test]
@@ -2193,9 +2154,7 @@ pub(crate) mod tests {
             "not paired (unfinished pairing with astation-0; run `atem pair`)"
         );
         assert_eq!(report.verification.value, "—");
-        assert_eq!(already_paired(&src), None);
         assert_eq!(pair_start(&src).unwrap(), PairStart::Pair);
-        assert_eq!(verify_start(&src).unwrap_err().to_string(), NOT_PAIRED);
     }
 
     #[test]
@@ -2277,7 +2236,7 @@ pub(crate) mod tests {
             report(dir.path()).pairing.value,
             "not paired (unfinished pairing with astation-1; run `atem pair`)"
         );
-        assert_eq!(already_paired(&src), None);
+        assert_eq!(pair_start(&src).unwrap(), PairStart::Pair);
     }
 
     #[test]
@@ -2298,32 +2257,13 @@ pub(crate) mod tests {
             "not paired (unfinished pairing with astation-1; run `atem pair`)"
         );
         assert_eq!(snapshot(dir.path()), before, "status writes nothing");
-        assert_eq!(already_paired(&src), None, "`atem pair` proceeds");
+        assert_eq!(pair_start(&src).unwrap(), PairStart::Pair);
         let before = crate::pairing::capture(&src).unwrap();
         crate::pairing::bind_new(&src, &before, ASTATION).unwrap();
         assert_eq!(
             report(dir.path()).pairing.value,
             "paired (astation-1, trust gen 7)"
         );
-    }
-
-    #[test]
-    fn already_paired_prints_the_status_and_the_next_steps() {
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(already_paired(&Sources::in_dir(dir.path())), None);
-        write_paired(dir.path(), ASTATION);
-        let src = Sources::in_dir(dir.path());
-        assert_eq!(
-            already_paired(&src).unwrap(),
-            format!("{}{ALREADY_PAIRED}\n", text(&src))
-        );
-    }
-
-    #[test]
-    fn a_verification_needs_a_pairing() {
-        let dir = tempfile::tempdir().unwrap();
-        let error = verify_start(&Sources::in_dir(dir.path())).unwrap_err();
-        assert_eq!(error.to_string(), "Not paired. Run atem pair first.");
     }
 
     /// `atem pair`'s one decision, by the profile's state: no pairing (or a
@@ -2342,10 +2282,13 @@ pub(crate) mod tests {
         // Paired, not verified.
         write_paired(dir.path(), ASTATION);
         let src = Sources::in_dir(dir.path());
-        assert_eq!(pair_start(&src).unwrap(), PairStart::Verify);
+        let verify = PairStart::Verify {
+            astation_id: ASTATION.into(),
+        };
+        assert_eq!(pair_start(&src).unwrap(), verify);
         // Verified, with no device list: verified again.
         write_trust(dir.path(), Some(ASTATION), None);
-        assert_eq!(pair_start(&src).unwrap(), PairStart::Verify);
+        assert_eq!(pair_start(&src).unwrap(), verify);
         // Verified with its device list pinned: nothing to do. Read only.
         pin_list_for(dir.path(), "account", "device");
         let before = snapshot(dir.path());
@@ -2364,24 +2307,6 @@ pub(crate) mod tests {
             pair_start(&src).unwrap_err().to_string(),
             "This device was revoked by Astation astation-1. Run atem unpair, then atem pair, to set it up again."
         );
-    }
-
-    /// A host that froze on a device list before is refused offline, as
-    /// the verification it would run is.
-    #[test]
-    fn pair_start_refuses_a_frozen_list_offline() {
-        let dir = tempfile::tempdir().unwrap();
-        write_paired(dir.path(), ASTATION);
-        write_trust(dir.path(), Some(ASTATION), None);
-        let pairing = ProfilePaths::in_dir(dir.path()).pairing;
-        std::fs::create_dir_all(pairing.frozen_genesis.parent().unwrap()).unwrap();
-        std::fs::write(
-            &pairing.frozen_genesis,
-            format!(r#"{{"genesis":["{}"]}}"#, "ab".repeat(32)),
-        )
-        .unwrap();
-        let error = pair_start(&Sources::in_dir(dir.path())).unwrap_err();
-        assert_eq!(error.to_string(), FROZEN_RERUN);
     }
 
     /// A device list pinned for this host (`membership.json`, the host
@@ -2433,10 +2358,10 @@ pub(crate) mod tests {
         write_paired(dir.path(), ASTATION);
         write_trust(dir.path(), Some(ASTATION), None);
         pin_list(dir.path());
-        assert_eq!(
-            verify_start(&Sources::in_dir(dir.path())).unwrap(),
-            VerifyStart::AlreadyVerified
-        );
+        assert!(matches!(
+            pair_start(&Sources::in_dir(dir.path())).unwrap(),
+            PairStart::AlreadyPaired(_)
+        ));
     }
 
     /// Owner decision 2026-11-08 (#128): a pairing verified before device
@@ -2449,14 +2374,14 @@ pub(crate) mod tests {
         write_trust(dir.path(), Some(ASTATION), None);
         let src = Sources::in_dir(dir.path());
         assert_eq!(
-            verify_start(&src).unwrap(),
-            VerifyStart::Verify {
+            pair_start(&src).unwrap(),
+            PairStart::Verify {
                 astation_id: ASTATION.into(),
             }
         );
         // Read only: nothing is written to decide.
         let before = snapshot(dir.path());
-        verify_start(&src).unwrap();
+        pair_start(&src).unwrap();
         assert_eq!(snapshot(dir.path()), before);
     }
 
@@ -2480,7 +2405,7 @@ pub(crate) mod tests {
             std::fs::create_dir_all(frozen.parent().unwrap()).unwrap();
             std::fs::write(&frozen, format!(r#"{{"genesis":["{}"]}}"#, "ab".repeat(32))).unwrap();
             let src = Sources::in_dir(dir.path());
-            let error = verify_start(&src).unwrap_err();
+            let error = pair_start(&src).unwrap_err();
             assert_eq!(error.to_string(), FROZEN_RERUN, "mirror {mirror}");
             assert!(
                 FROZEN_RERUN.contains("pair from a new device list")
@@ -2499,8 +2424,8 @@ pub(crate) mod tests {
             // checks the account's genesis against the list).
             write_trust(dir.path(), Some("astation-9"), None);
             assert!(matches!(
-                verify_start(&src).unwrap(),
-                VerifyStart::Verify { .. }
+                pair_start(&src).unwrap(),
+                PairStart::Verify { .. }
             ));
         }
     }
@@ -2549,9 +2474,8 @@ pub(crate) mod tests {
                 crate::session_protocol::membership::passive_status(&src.paths.pairing).is_some(),
                 "{case}: a device list as `atem status` reads it"
             );
-            assert_eq!(
-                verify_start(&src).unwrap(),
-                VerifyStart::AlreadyVerified,
+            assert!(
+                matches!(pair_start(&src).unwrap(), PairStart::AlreadyPaired(_)),
                 "{case}"
             );
             assert!(
@@ -2570,7 +2494,7 @@ pub(crate) mod tests {
         write_paired(dir.path(), ASTATION);
         // Revoked wins over its pin, device list or none.
         write_trust(dir.path(), Some(ASTATION), Some(ASTATION));
-        let error = verify_start(&Sources::in_dir(dir.path())).unwrap_err();
+        let error = pair_start(&Sources::in_dir(dir.path())).unwrap_err();
         assert_eq!(
             error.to_string(),
             "This device was revoked by Astation astation-1. Run atem unpair, then atem pair, to set it up again."
@@ -2584,12 +2508,12 @@ pub(crate) mod tests {
         // Verified with another Astation only: a first verification (no
         // note), with or without a device list.
         write_trust(dir.path(), Some("astation-9"), None);
-        let first = VerifyStart::Verify {
+        let first = PairStart::Verify {
             astation_id: ASTATION.into(),
         };
-        assert_eq!(verify_start(&Sources::in_dir(dir.path())).unwrap(), first);
+        assert_eq!(pair_start(&Sources::in_dir(dir.path())).unwrap(), first);
         pin_list(dir.path());
-        assert_eq!(verify_start(&Sources::in_dir(dir.path())).unwrap(), first);
+        assert_eq!(pair_start(&Sources::in_dir(dir.path())).unwrap(), first);
     }
 
     #[test]
@@ -2635,8 +2559,8 @@ pub(crate) mod tests {
             "verified (safety code MN3H-A74N-FJE4)"
         );
         assert!(matches!(
-            verify_start(&src).unwrap(),
-            VerifyStart::AlreadyVerified
+            pair_start(&src).unwrap(),
+            PairStart::AlreadyPaired(_)
         ));
     }
 

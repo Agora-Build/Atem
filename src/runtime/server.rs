@@ -2090,11 +2090,7 @@ impl Server {
                     // ok, the next pass reads the list it pinned first, so
                     // the reconnect proves its route with the new
                     // host_channel_key at the new head.
-                    let verified = ok
-                        && matches!(
-                            kind,
-                            super::protocol::OpKind::Pair | super::protocol::OpKind::PairVerify
-                        );
+                    let verified = ok && kind == super::protocol::OpKind::Pair;
                     if self.app.verification_ended(verified)
                         && let Some(bridge) = self.bridge.as_mut()
                     {

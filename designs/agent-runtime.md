@@ -115,15 +115,6 @@ differ:
 
 Deviations from the text below:
 
-- Lifetime: the runtime exits after 10 minutes with no live sessions, no
-  launch in progress and no non-passive client, and never while a pairing
-  record exists (a paired host's runtime never exits when idle; after `atem
-  unpair` the idle exit applies again); there is no separate
-  30-second rule for a runtime started only for an operation (the operation's
-  CLI stays connected while it runs).
-- `atem pair` on an already paired profile only prints the status (Product
-  decisions); re-pairing over a live connection ("`atem pair` cases" 1–3) does
-  not exist: `atem unpair`, then `atem pair`.
 - Remote viewers and controllers are not limited to "one viewer per session"
   by the runtime: r9 has one attachment per channel, several devices at
   once.
@@ -241,12 +232,11 @@ atem pair / cred / list  ─┘  (same user)    └─ one authenticated Astatio
 
 ### Lifetime
 
-The runtime is idle when it has no live or exited sessions, no connected
-client and no Astation operation in progress. It exits after 10 idle minutes,
-or 30 seconds after the last operation when it never had a session (a runtime
-started only for `atem pair` or `atem cred …`). While it runs and is paired it
-is online for Astation; when it has exited, Astation sees this device offline,
-as it does today when no Atem is running.
+A paired host's runtime never exits when idle: while a pairing record exists
+there is no idle exit, and Astation finds this device online. On a profile
+that isn't paired the runtime exits after 10 minutes with no live session, no
+launch in progress and no non-passive client (an Astation operation's CLI
+stays connected while it runs); after `atem unpair` that applies again.
 
 SIGTERM and SIGINT are taken before the runtime takes `runtime.lock`, so a stop
 while it starts is never the default action: a wait for the session journal's
@@ -303,7 +293,7 @@ JSON lines, `{"v":1,"op":…,"request_id"?:…}`. Terminal bytes are base64.
 | `reload` | client | sent by `atem unpair` and `atem logout`: re-read the login and pairing; a link whose pairing is gone is dropped with its channels |
 | `status` | client / runtime | read-only → `status {status}`: the link (`astation`, `transport` local/relay, `relay` label `<host> as <atem_id>`, `retrying`, `reauthenticating`), `list_pinned` (a device list is pinned and opened), `journal_halted`, `host_error`, `adopting`, `sessions` (each with its worker's `worker_build`); never a secret |
 | `restart` / `restarting` | client / runtime | the runtime exits after this pass so the client can start its own build, which adopts the workers; refused (`error`, "An Astation operation is running…") while an operation runs |
-| `astation_op` | client | `request_id`, `kind` (`pair`, `pair_verify`, `cred_unlock`, `cred_projects`, `token`), `options` (`save` for `pair`; `astation_id` for `token`; `cwd` for `cred_projects`) |
+| `astation_op` | client | `request_id`, `kind` (`pair`, `cred_unlock`, `cred_projects`), `options` (`cwd` for `cred_projects`; `owner_only`) |
 | `print` | runtime | `request_id`, `level` (info/warn/error), `text` |
 | `ask` / `answer` | runtime / client | `request_id`, `question_id`, `kind` (yes_no, text), `text` → `answer` `{request_id, question_id, value}`; `value` is `{"kind":"yes"}`, `{"kind":"no"}`, `{"kind":"text","text":…}`, or why there is none: `{"kind":"no_terminal","text":…}`, `{"kind":"unanswered","text":…}` |
 | `done` | runtime | `request_id`, `ok`, `error?`; a second `astation_op` while one runs gets `done` with `ok: false` ("another pairing or unlock is in progress") |
@@ -353,15 +343,16 @@ exits with `done`. `unlock.rs`'s `AstationLink` abstraction is the model.
   next connect attempt (its local step too) waits until the operation ended
   and the next pass read the list it pinned, at most 10 s, and that 1013
   close skips the 30 s short-link backoff.
-- **`atem pair` cases.**
-  1. Already paired and connected to the same Astation: the runtime runs
-     device verification on its current authenticated connection; sessions,
-     terminal viewers and chats stay connected.
-  2. First pairing, or pairing with a different Astation: the runtime pairs
-     (pairing code, relay identity) and then replaces its own
-     connection with the new one. Terminal viewers and chats on the old
-     connection close (they would anyway: it's another Astation); sessions
-     keep running and appear in the new Astation's list.
+- **`atem pair` cases**, by the profile's state when the operation runs
+  (`status::pair_start`). A paired and verified profile only gets its status.
+  1. Paired, and this pairing isn't verified with its device list pinned: the
+     runtime verifies the device on its current authenticated connection;
+     sessions, terminal viewers and chats stay connected.
+  2. Not paired: the runtime pairs (pairing code, relay identity), makes the
+     new connection its own and verifies the device on it; running sessions
+     appear in that Astation's list. Another Astation takes this path after
+     `atem unpair`, which closed the old connection with its viewers and
+     chats.
   3. Local Astation (loopback): same as 1/2 over the local connection.
   To confirm with Astation: (a) `verifyCommit` is accepted on a connection
   that authenticated before the re-pair; (b) re-pairing does not send

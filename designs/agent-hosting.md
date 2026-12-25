@@ -72,14 +72,16 @@ says that every manager device of the account can start agents on this
 machine as this user, that the folders limit where agents start, not what
 they can read, and which file changes them later. Then it asks for them on
 one line, separated by commas (empty for none), read from the terminal, never
-from stdin. Each path goes through the loader's own folder checks
-(`host_work::folder_problems`); a bad one is said with what is wrong with it,
-and the question is asked again. The answer is written as `folders = [...]`
+from stdin. The list goes through the loader's own folder checks
+(`host_work::read_folders`, `usable_folders`); what a load would skip is said
+in its words, and the question is asked again. The answer is written as `folders = [...]`
 at the top of the file (a new file is 0600; an existing one keeps every other
 line and its mode; replaced atomically), an empty answer as `folders = []`,
-so the question comes once, and a running runtime is told to reload. With the
-key already there, or with no terminal, nothing is asked. A terminal that
-closes before the answer fails the command before it connects.
+so the question comes once, and a running runtime is told to reload. Nothing
+is asked with the key already there, with no terminal, or about a file the
+loader refuses (not private, a link, not TOML): a key in it would have no
+effect. A terminal that closes before the answer fails the command before it
+connects.
 
 The file must be a regular file owned by this user, mode 0600 (no group or
 other bits), at most 256 KiB, UTF-8, and not a symlink.
@@ -358,11 +360,11 @@ are clients; the runtime and its workers own the sessions.
 
 ### The boot service
 
-A paired host's runtime starts with the machine through a per-user service of
-the default profile (`src/service.rs`). There is no `atem service` command:
+A paired host's runtime starts with the machine through a service of this
+user, never a system one, for the default profile (`src/service.rs`). There is no `atem service` command:
 `atem pair` installs it after every run that succeeds (a paired and verified
 host's `atem pair` installs a missing one), `atem unpair` removes it, and
-`atem status` shows it on its `Service:` line. Never as root.
+`atem status` shows it on its `Service:` line.
 
 - Linux: the systemd user unit `atem-runtime.service` with lingering, so it
   starts at boot without a login; `KillMode=process`, so workers and the cred

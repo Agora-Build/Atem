@@ -1441,19 +1441,20 @@ fn unpair_profile(
     Ok(notices)
 }
 
-/// `atem pair` — the whole setup, by the profile's state
-/// (`status::pair_start`). Not paired: the runtime pairs (pairing code or
-/// local), stores the session and the binding, makes the new connection its
-/// link and verifies this device on it. Paired, and this pairing isn't
-/// verified with its device list pinned (a ceremony that stopped, failed or
-/// was cancelled; a verification with no device list): the runtime verifies
-/// this device with the paired Astation on its authenticated link, in the
-/// next host trust generation; a cancelled or failed verification keeps the
-/// pairing. Paired and verified: prints the status and changes nothing (no
-/// runtime, no connection). A revoked device and a host that froze on a
-/// device list before are refused offline. Before it connects it asks once
-/// where agents may start (`pair_folders`); after every successful run the
-/// runtime's service is installed.
+/// `atem pair` — the whole setup, by the profile's state, which the
+/// runtime's operation decides (`status::pair_start`). Not paired: the
+/// runtime pairs (pairing code or local), stores the session and the
+/// binding, makes the new connection its link and verifies this device on
+/// it. Paired, and this pairing isn't verified with its device list pinned
+/// (a ceremony that stopped, failed or was cancelled; a verification with no
+/// device list): the runtime verifies this device with the paired Astation
+/// on its authenticated link, in the next host trust generation; a cancelled
+/// or failed verification keeps the pairing. Paired and verified: prints the
+/// status and changes nothing. A revoked device and a host that froze on a
+/// device list before are refused offline. The command reads the state the
+/// same way first, for the answers that need no runtime. Before it connects
+/// it asks once where agents may start (`pair_folders`); after every
+/// successful run the runtime's service is installed.
 async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
     run_pair_with(
         src,
@@ -1468,60 +1469,52 @@ async fn run_pair(src: &crate::profile::Sources) -> Result<()> {
             }
             Ok(())
         },
-        |kind| crate::runtime::op_client::run(kind, Default::default()),
+        || crate::runtime::op_client::run(crate::runtime::protocol::OpKind::Pair, Default::default()),
     )
     .await
 }
 
 /// `run_pair` with its effects given: `service` runs the service manager's
 /// commands, `folders` asks where agents may start (the config directory
-/// its `runtime.toml` is in), `op` runs the Astation operation in the
+/// its `runtime.toml` is in), `op` runs the pairing operation in the
 /// runtime.
 async fn run_pair_with<A, F>(
     src: &crate::profile::Sources,
     service: &impl crate::service::Runner,
     folders: impl FnOnce(std::path::PathBuf) -> A,
-    op: impl FnOnce(crate::runtime::protocol::OpKind) -> F,
+    op: impl FnOnce() -> F,
 ) -> Result<()>
 where
     A: std::future::Future<Output = Result<()>>,
     F: std::future::Future<Output = Result<()>>,
 {
-    use crate::runtime::protocol::OpKind;
     use crate::status::PairStart;
     let start = {
         let src = src.clone();
         crate::memory::cred_agent::blocking(move || crate::status::pair_start(&src)).await?
     };
-    let kind = match start {
-        PairStart::Pair => OpKind::Pair,
-        PairStart::Verify => OpKind::PairVerify,
-        PairStart::AlreadyPaired(mut text) => {
-            // A host paired before the service, or whose install failed.
-            let line = crate::service::install_if_missing(src.service.as_ref(), service);
-            if line.is_some() {
-                let src = src.clone();
-                if let Some(now) = crate::memory::cred_agent::blocking(move || {
-                    Ok(crate::status::already_paired(&src))
-                })
-                .await?
-                {
-                    text = now;
-                }
-            }
-            print!("{text}");
-            if let Some(line) = line {
-                println!("{line}");
-            }
-            return Ok(());
+    if let PairStart::AlreadyPaired(mut text) = start {
+        // A host paired before the service, or whose install failed.
+        let line = crate::service::install_if_missing(src.service.as_ref(), service);
+        if line.is_some() {
+            let src = src.clone();
+            text = crate::memory::cred_agent::blocking(move || {
+                Ok(crate::status::already_paired(&src))
+            })
+            .await?;
         }
-    };
+        print!("{text}");
+        if let Some(line) = line {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     // Pairing is the consent to run agents on this machine: said, and the
     // folders asked for once, before anything connects.
     if let Some(dir) = src.paths.config.parent() {
         folders(dir.to_path_buf()).await?;
     }
-    op(kind).await?;
+    op().await?;
     if let Some(line) = crate::service::after_pair(src.service.as_ref(), service) {
         println!("{line}");
     }
@@ -2582,8 +2575,8 @@ mod tests {
     use crate::status::tests::snapshot as files;
 
     /// `atem pair` on `src` with its two effects recorded in order:
-    /// `folders` when it asked where agents may start, and the operation
-    /// it asked the runtime for.
+    /// `folders` when it asked where agents may start, `pair` when it asked
+    /// the runtime for the operation.
     async fn pair_on(src: &crate::profile::Sources) -> (Result<()>, Vec<&'static str>) {
         let steps = std::sync::Mutex::new(Vec::new());
         let seen = &steps;
@@ -2594,8 +2587,8 @@ mod tests {
                 seen.lock().unwrap().push("folders");
                 Ok(())
             },
-            |kind| async move {
-                seen.lock().unwrap().push(kind.as_str());
+            || async move {
+                seen.lock().unwrap().push("pair");
                 Ok(())
             },
         )
@@ -2603,8 +2596,8 @@ mod tests {
         (result, steps.into_inner().unwrap())
     }
 
-    /// Not paired: the folders question, then the runtime pairs (the CLI
-    /// itself dials nothing).
+    /// Not paired: the folders question, then the runtime's operation (the
+    /// CLI itself dials nothing).
     #[tokio::test]
     async fn pair_on_an_unpaired_profile_asks_the_folders_then_pairs() {
         let dir = tempfile::tempdir().unwrap();
@@ -2617,24 +2610,24 @@ mod tests {
     }
 
     /// Paired, and the paired Astation didn't verify this device (a
-    /// ceremony that stopped, failed or was cancelled): the runtime
-    /// verifies it.
+    /// ceremony that stopped, failed or was cancelled): the same, and the
+    /// runtime verifies it.
     #[tokio::test]
-    async fn pair_on_a_paired_unverified_profile_verifies() {
+    async fn pair_on_a_paired_unverified_profile_asks_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         let mut src = crate::profile::Sources::in_dir(dir.path());
         let listener = trap(&mut src);
         let (result, steps) = pair_on(&src).await;
         result.unwrap();
-        assert_eq!(steps, ["folders", "pair_verify"]);
+        assert_eq!(steps, ["folders", "pair"]);
         assert_never_dialed(&listener);
     }
 
-    /// Verified before device lists were pinned: the runtime runs the
-    /// ceremony again.
+    /// Verified before device lists were pinned: the same, and the runtime
+    /// runs the ceremony again.
     #[tokio::test]
-    async fn pair_on_a_verification_with_no_device_list_verifies_again() {
+    async fn pair_on_a_verification_with_no_device_list_asks_the_runtime() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         trust_file(dir.path(), false);
@@ -2642,7 +2635,7 @@ mod tests {
         let listener = trap(&mut src);
         let (result, steps) = pair_on(&src).await;
         result.unwrap();
-        assert_eq!(steps, ["folders", "pair_verify"]);
+        assert_eq!(steps, ["folders", "pair"]);
         assert_never_dialed(&listener);
     }
 
@@ -2710,7 +2703,7 @@ mod tests {
             &src,
             &crate::service::System,
             |_| async { Err(anyhow::anyhow!("the terminal closed before you answered")) },
-            |_| async { panic!("asked the runtime to pair") },
+            || async { panic!("asked the runtime to pair") },
         )
         .await
         .unwrap_err();
@@ -2723,7 +2716,7 @@ mod tests {
     #[tokio::test]
     async fn the_service_is_installed_after_every_successful_run() {
         use crate::service::tests::{Recorder, service};
-        for (paired, kind) in [(false, "pair"), (true, "pair_verify")] {
+        for paired in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             if paired {
                 paired_profile(dir.path());
@@ -2738,27 +2731,17 @@ mod tests {
                 &src,
                 &runner,
                 |_| async { Ok(()) },
-                |_| async { Err(anyhow::anyhow!("the verification was cancelled")) },
+                || async { Err(anyhow::anyhow!("the verification was cancelled")) },
             )
             .await
             .unwrap_err();
             assert_eq!(error.to_string(), "the verification was cancelled");
-            assert_eq!(runner.take(), [] as [String; 0], "{kind}");
-            assert_eq!(status(), "not installed: run atem pair again", "{kind}");
+            assert_eq!(runner.take(), [] as [String; 0], "paired {paired}");
+            assert_eq!(status(), "not installed: run atem pair again", "paired {paired}");
 
-            let asked = std::cell::Cell::new("");
-            run_pair_with(
-                &src,
-                &runner,
-                |_| async { Ok(()) },
-                |op| {
-                    asked.set(op.as_str());
-                    async { Ok(()) }
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(asked.get(), kind);
+            run_pair_with(&src, &runner, |_| async { Ok(()) }, || async { Ok(()) })
+                .await
+                .unwrap();
             assert_eq!(
                 runner.take(),
                 [
@@ -2766,9 +2749,9 @@ mod tests {
                     "systemctl --user enable atem-runtime.service",
                     "loginctl --no-ask-password enable-linger ada",
                 ],
-                "{kind}"
+                "paired {paired}"
             );
-            assert_eq!(status(), "installed (starts at boot)", "{kind}");
+            assert_eq!(status(), "installed (starts at boot)", "paired {paired}");
         }
     }
 

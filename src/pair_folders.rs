@@ -6,20 +6,14 @@
 //! from stdin, as the safety-code question is.
 
 use anyhow::{Result, bail};
-use atem_client::session::workspace::{MAX_ROOT_PATH_BYTES, MAX_ROOTS};
 use std::io;
 use std::path::Path;
 
 use crate::pair_verify::{Terminal, read_line};
-use crate::runtime::host_work::{CONFIG_FILE, folder_problems};
+use crate::runtime::host_work::{CONFIG_FILE, config_bytes, read_folders, usable_folders};
 
 /// The question, asked again after an answer that doesn't hold.
 const QUESTION: &str = "Folders where agents may start (separated by commas; empty for none): ";
-/// An answer no load could take: longer than every folder a `runtime.toml`
-/// may hold, each at its longest, with its comma and a space.
-const MAX_ANSWER: usize = MAX_ROOTS * (MAX_ROOT_PATH_BYTES + 2);
-/// What is said of such an answer.
-const TOO_LONG: &str = "That answer is too long.\n";
 
 /// What the command says before the question; `file`: the `runtime.toml`.
 fn notice(file: &Path) -> String {
@@ -38,12 +32,14 @@ fn lacks_folders(text: &str) -> bool {
 }
 
 /// Whether the question is due in `dir`: no `runtime.toml`, or one with no
-/// `folders` key. A file that can't be read or isn't TOML is left as it is
-/// (`atem status` says what is wrong with it).
+/// `folders` key. A file the runtime's loader refuses (not private, not
+/// TOML) is left as it is: a key in it would have no effect (`atem status`
+/// says what is wrong with it).
 fn due(dir: &Path) -> bool {
-    match std::fs::read_to_string(dir.join(CONFIG_FILE)) {
-        Ok(text) => lacks_folders(&text),
-        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    match config_bytes(dir) {
+        Ok(None) => true,
+        Ok(Some(bytes)) => std::str::from_utf8(&bytes).is_ok_and(lacks_folders),
+        Err(_) => false,
     }
 }
 
@@ -57,15 +53,16 @@ fn say<T: Terminal>(terminal: &mut T, text: &str) -> Result<()> {
     Ok(())
 }
 
-/// The folders a person names on `terminal`: asked until every one holds
-/// by the loader's own checks (`folder_problems`), each bad one said with
-/// what is wrong with it. Keys typed before the question are discarded.
-fn answer<T: Terminal>(terminal: &mut T, file: &Path) -> Result<Vec<String>> {
+/// The folders a person names on `terminal`, as `runtime.toml` lists them:
+/// asked until the loader would take every one (`read_folders`,
+/// `usable_folders`), each it would skip said in the loader's words. Keys
+/// typed before the question are discarded.
+fn answer<T: Terminal>(terminal: &mut T, file: &Path) -> Result<toml::Value> {
     terminal.discard_pending();
     say(terminal, &notice(file))?;
     loop {
         say(terminal, QUESTION)?;
-        let line = match read_line(terminal, MAX_ANSWER + 1) {
+        let line = match read_line(terminal, usize::MAX) {
             Ok(Some(line)) => line,
             Ok(None) => bail!(
                 "atem pair asks where agents may start, and the terminal closed before you \
@@ -76,17 +73,15 @@ fn answer<T: Terminal>(terminal: &mut T, file: &Path) -> Result<Vec<String>> {
                  the terminal ({error}). Nothing was changed."
             ),
         };
-        if line.len() > MAX_ANSWER {
-            say(terminal, TOO_LONG)?;
-            continue;
-        }
-        let folders: Vec<String> = line
-            .split(',')
-            .map(str::trim)
-            .filter(|folder| !folder.is_empty())
-            .map(str::to_owned)
-            .collect();
-        let problems = folder_problems(&folders);
+        let folders = toml::Value::Array(
+            line.split(',')
+                .map(str::trim)
+                .filter(|folder| !folder.is_empty())
+                .map(toml::Value::from)
+                .collect(),
+        );
+        let mut problems = Vec::new();
+        usable_folders(&read_folders(&folders, &mut problems), &mut problems);
         if problems.is_empty() {
             return Ok(folders);
         }
@@ -100,15 +95,14 @@ fn answer<T: Terminal>(terminal: &mut T, file: &Path) -> Result<Vec<String>> {
 /// file is 0600; an existing one keeps every other line and its mode;
 /// replaced atomically, `config::edit_config_file`). Whether it wrote: not
 /// when the file got the key meanwhile.
-fn write(dir: &Path, folders: &[String]) -> Result<bool> {
-    let list = toml::Value::Array(folders.iter().cloned().map(toml::Value::String).collect());
+fn write(dir: &Path, folders: &toml::Value) -> Result<bool> {
     let mut wrote = false;
     crate::config::edit_config_file(&dir.join(CONFIG_FILE), |text| {
         if !lacks_folders(text) {
             return Ok(text.to_owned());
         }
         wrote = true;
-        Ok(format!("folders = {list}\n{text}"))
+        Ok(format!("folders = {folders}\n{text}"))
     })?;
     Ok(wrote)
 }
@@ -206,6 +200,12 @@ mod tests {
         config.join(CONFIG_FILE)
     }
 
+    /// Writes `text` as the `runtime.toml`, with `mode`.
+    fn existing(config: &Path, text: &str, mode: u32) {
+        std::fs::write(file(config), text).unwrap();
+        std::fs::set_permissions(file(config), std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
     impl Terminal for &mut Fake {
         fn discard_pending(&mut self) {
             self.discarded = true;
@@ -298,16 +298,20 @@ mod tests {
         assert_eq!(said.len(), 5, "{shown}");
         assert_eq!(
             said[0],
-            "\"relative/dir\": must be an absolute path or `~/…`, with no `.` or `..` component"
+            "folders: entry 1 (\"relative/dir\") skipped: must be an absolute path or `~/…`, with \
+             no `.` or `..` component"
         );
-        assert_eq!(said[1], format!("{a:?}: listed twice"));
+        assert_eq!(
+            said[1],
+            format!("folders: entry 2 ({a:?}) skipped: listed twice")
+        );
         assert!(
-            said[2].starts_with(&format!("{missing:?}: no such directory")),
+            said[2].starts_with(&format!("folders: {missing:?} skipped: no such directory")),
             "{}",
             said[2]
         );
         assert!(
-            said[3].starts_with(&format!("{inner:?}: it and {a:?} overlap")),
+            said[3].starts_with(&format!("folders: {inner:?} skipped: it and {a:?} overlap")),
             "{}",
             said[3]
         );
@@ -319,13 +323,13 @@ mod tests {
     }
 
     /// An existing file with no `folders` key keeps every other line and
-    /// its mode; the key goes at the top, before any table.
+    /// its mode; the key goes at the top, before any table, and the loader
+    /// takes both.
     #[test]
     fn an_existing_file_keeps_its_lines_and_its_mode() {
         let (_dir, config, a, _) = rig();
         let before = "# mine\n[workspaces]\nmax = 3\n";
-        std::fs::write(file(&config), before).unwrap();
-        std::fs::set_permissions(file(&config), std::fs::Permissions::from_mode(0o640)).unwrap();
+        existing(&config, before, 0o600);
         let (result, _) = asked(&config, &format!("{a}\n"));
         assert!(result.unwrap());
         assert_eq!(
@@ -337,13 +341,30 @@ mod tests {
             .permissions()
             .mode()
             & 0o7777;
-        assert_eq!(mode, 0o640);
-        let table: toml::Table = std::fs::read_to_string(file(&config))
-            .unwrap()
-            .parse()
-            .unwrap();
-        assert_eq!(table["workspaces"]["max"].as_integer(), Some(3));
-        assert_eq!(table["folders"].as_array().unwrap().len(), 1);
+        assert_eq!(mode, 0o600);
+        let loaded = crate::runtime::host_work::Config::load(&config);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.config.workspaces.max, 3);
+        assert_eq!(loaded.config.folders, [a]);
+    }
+
+    /// A file the loader refuses (others may read it, or it is a link):
+    /// folders written there would have no effect, so nothing is asked and
+    /// the file stays as it is.
+    #[test]
+    fn nothing_is_asked_about_a_file_the_loader_refuses() {
+        let text = "[workspaces]\nmax = 3\n";
+        let (_dir, config, ..) = rig();
+        existing(&config, text, 0o644);
+        assert!(!asked_never(&config).0.unwrap());
+        assert_eq!(std::fs::read_to_string(file(&config)).unwrap(), text);
+        // A link, to a file that is private itself.
+        existing(&config, text, 0o600);
+        let target = config.join("elsewhere.toml");
+        std::fs::rename(file(&config), &target).unwrap();
+        std::os::unix::fs::symlink(&target, file(&config)).unwrap();
+        assert!(!asked_never(&config).0.unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
     }
 
     /// The key already there (even empty, or of the wrong type), or a file
@@ -357,7 +378,7 @@ mod tests {
             "not toml [\n",
         ] {
             let (_dir, config, ..) = rig();
-            std::fs::write(file(&config), text).unwrap();
+            existing(&config, text, 0o600);
             assert!(!asked_never(&config).0.unwrap(), "{text}");
             assert_eq!(std::fs::read_to_string(file(&config)).unwrap(), text);
         }
@@ -392,22 +413,6 @@ mod tests {
         assert!(!file(&config).exists());
     }
 
-    /// An answer longer than any a load could take is never cut into
-    /// another folder: it is refused whole and the question asked again.
-    #[test]
-    fn an_answer_too_long_is_refused_whole() {
-        let (_dir, config, a, _) = rig();
-        // Cut at any length, this answer would name `a` or a path in it.
-        let long = format!("{a}{}", "/x".repeat(MAX_ANSWER));
-        let (result, shown) = asked(&config, &format!("{long}\n{a}\n"));
-        assert!(result.unwrap());
-        assert!(shown.contains(TOO_LONG), "{shown}");
-        assert_eq!(
-            std::fs::read_to_string(file(&config)).unwrap(),
-            format!("folders = [{a:?}]\n")
-        );
-    }
-
     /// A folder whose name needs escaping is written as TOML reads it back.
     #[test]
     fn a_folder_is_written_as_toml_reads_it() {
@@ -428,7 +433,8 @@ mod tests {
     fn a_key_written_meanwhile_stands() {
         let (_dir, config, a, _) = rig();
         std::fs::write(file(&config), "folders = []\n").unwrap();
-        assert!(!write(&config, &[a]).unwrap());
+        let folders = toml::Value::Array(vec![a.into()]);
+        assert!(!write(&config, &folders).unwrap());
         assert_eq!(
             std::fs::read_to_string(file(&config)).unwrap(),
             "folders = []\n"
