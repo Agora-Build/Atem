@@ -32,24 +32,13 @@
 //! body of the same `type`, told apart by a `kind` field no approval hint
 //! has; no host sends it while `host.alerts` is unadvertised.
 //!
-//! A third kind, **`unlock_requested`** (e2e-encryption.md "Unlock custody
-//! (#234)", "Unlock requests: the carrier"; agreed with Astation, #120
-//! 7727695614, its ack and resolutions #234 7777373284), asks every unlock
-//! custodian at the host's committed head to answer one unlock request: an
-//! open hint per custodian ([`unlock_hints`], the request's hash sealed to
-//! its `enc_key`) and one resolved hint when the unlock ends
-//! ([`unlock_resolved_hint`]). [`UnlockHint::verify`] reads both as strictly
-//! as an approval's, [`UnlockHint::open`] gives the custodian the request's
-//! hash ([`UnlockPlain`]) to check the bytes `unlock_get` returns;
-//! [`HintBook`], [`Outbox`] and [`RelayLedger`] carry it under its own
-//! identity ([`UnlockKey`], [`Identity::UnlockOpen`],
-//! [`Identity::UnlockResolved`]), a resolved hint dominating its opens as an
-//! approval's does. [`HostUnlock`] is the host's record of one unlock (its
-//! hints to each custodian once, a custodian promoted while it is open
-//! included, and its resolved hint once), and [`close_unlocks`] resolves
-//! every unlock of a run when it ends. The approval and alert verifiers
-//! refuse it `malformed`; no host sends it while `host.unlock` is
-//! unadvertised.
+//! A third form, the **episode**, is that of three kinds:
+//! **`unlock_requested`**, **`key_needed`** and **`cred_requested`** ask every
+//! custodian at the host's committed head for something until one answers or
+//! it ends, with an open hint per custodian and one resolved hint
+//! ([`Episode`], [`EpisodeHint`], [`HostEpisode`]). [`HintBook`] keeps an
+//! [`EpisodeBook`] of each kind; [`Identity`], [`Outbox`] and [`RelayLedger`]
+//! carry them by their [`EpisodeKind`].
 //!
 //! A fourth kind, **`task_status`** (designs/offline-tasks.md §4.4, feature
 //! `host.task_hints`; agreed in principle with Astation, #120 7689760742
@@ -66,27 +55,7 @@
 //! `malformed`, and its verifier theirs; no host sends it while
 //! `host.task_hints` is unadvertised.
 //!
-//! A fifth kind, **`key_needed`** (e2e-encryption.md "K rotation v2
-//! (#234)", "The `key_needed` push hint"; feature `host.keys`), tells every
-//! custodian at the host's committed head that the host lacks its current
-//! key, a counting state, or `on` after its migration: an open hint per
-//! custodian ([`key_hints`], the kid and the need sealed to its `enc_key`,
-//! [`KeyPlain`]) and one resolved hint when the need ends
-//! ([`key_resolved_hint`]: `applied` or `ended`). Its identity is the
-//! need's episode, `need_id` ([`KeyNeedKey`], [`Identity::KeyOpen`],
-//! [`Identity::KeyResolved`]); [`HintBook`] and [`Outbox`] carry it as an
-//! unlock's, a resolved hint dominating its opens. It is **silent**
-//! (Astation, #234 7927553143): the Mac answers at once in the background,
-//! a phone while Astation is in the foreground, with no notification and no
-//! provider push, so [`RelayLedger`] schedules none for it (it acknowledges
-//! and forwards it, and forgets an episode once its hints are stale).
-//! [`HostKeyNeed`] is the host's record of one episode (15 minutes; a need
-//! that lasts starts the next as the window ends). The other verifiers
-//! refuse it `malformed`, and its verifier theirs. A custodian that opens
-//! one answers over the host's channel (`key_get`, `key_put`,
-//! [`crate::session::keys`]): there is no Station grant store.
-//!
-//! A sixth kind, **`astation_message`** (designs/messages-and-tasks.md
+//! A fifth kind, **`astation_message`** (designs/messages-and-tasks.md
 //! §4.3), tells every native member holding `manage` at the host's
 //! committed head that an agent sent a message to the people in Astation:
 //! [`astation_message_hint`] builds one per recipient
@@ -103,21 +72,6 @@
 //! duplicate. The other verifiers refuse it `malformed`, and its verifier
 //! theirs.
 //!
-//! A seventh kind, **`cred_requested`** (designs/credentials.md "Requests",
-//! feature `host.creds`), tells every custodian at the host's committed head
-//! that an agent asks for access to a credential: an open hint per custodian
-//! ([`cred_request_hint`], the request itself sealed to its `enc_key`) and
-//! one resolved hint when the request ends ([`cred_request_resolved_hint`]:
-//! `approved`, `denied` or `ended`). It is built and carried as an
-//! `unlock_requested` hint is, under its own identity ([`CredRequestKey`],
-//! [`Identity::CredRequestOpen`], [`Identity::CredRequestResolved`]), but for
-//! its window: the request stays open for 24 hours and a hint for 15
-//! minutes, so every hint's window, the resolved one's too, starts when the
-//! host signs it. A custodian gets one open hint per request; the request
-//! stays readable over the host's channel ([`crate::session::creds`]) after
-//! that. [`HostCredRequest`] is the host's record of one request. The other
-//! verifiers refuse it `malformed`, and its verifier theirs.
-//!
 //! Identity of a hint or seen: `(account_id, genesis_hash, host_id,
 //! host_trust_gen, session_id, process_gen, approval_id)`, plus `state` and
 //! `recipient.device_id` for a hint and `device_id` for a seen; every match,
@@ -128,11 +82,8 @@ use serde_json::{Map, Value, json};
 use zeroize::Zeroizing;
 
 use crate::SignedObject;
-use crate::account_key::KeyNeed;
 use crate::canonical::jcs;
 use crate::credentials::CredRequest;
-use crate::custody::custodians;
-use crate::custody::unlock::{Ended, UNLOCK_TTL_MS};
 use crate::domain;
 use crate::encoding::{Hash32, enc, u64_field};
 use crate::error::{Error, Result};
@@ -172,19 +123,10 @@ pub const MAX_TOOL_BYTES: usize = 128;
 pub const MAX_SUMMARY_BYTES: usize = 512;
 /// The `kind` of the `outcome_unknown` hint (and of its ack entry).
 pub const ALERT_KIND: &str = "outcome_unknown";
-/// The `kind` of the `unlock_requested` hint, open and resolved (and of
-/// their ack entries).
-pub const UNLOCK_KIND: &str = "unlock_requested";
 /// The `kind` of the `task_status` hint (and of its ack entry).
 pub const TASK_KIND: &str = "task_status";
-/// The `kind` of the `key_needed` hint, open and resolved (and of their ack
-/// entries).
-pub const KEY_KIND: &str = "key_needed";
 /// The `kind` of the `astation_message` hint (and of its ack entry).
 pub const ASTATION_MESSAGE_KIND: &str = "astation_message";
-/// The `kind` of the `cred_requested` hint, open and resolved (and of their
-/// ack entries).
-pub const CRED_REQUEST_KIND: &str = "cred_requested";
 /// A `task_status` hint's sealed `detail` is at most this long: an alert's
 /// reason's bound, so the hint stays a small push payload. The host cuts a
 /// longer detail back ([`task_hint_detail`]); `work_query` reads it whole.
@@ -411,14 +353,16 @@ pub enum Identity {
         key: AlertKey,
         device_id: String,
     },
-    /// An `unlock_requested` hint for one custodian.
-    UnlockOpen {
-        key: UnlockKey,
+    /// An open hint of an episode, for one custodian.
+    EpisodeOpen {
+        kind: EpisodeKind,
+        key: EpisodeKey,
         device_id: String,
     },
-    /// An unlock's resolved hint.
-    UnlockResolved {
-        key: UnlockKey,
+    /// An episode's resolved hint.
+    EpisodeResolved {
+        kind: EpisodeKind,
+        key: EpisodeKey,
     },
     /// A `task_status` hint: its task's `hint_id`, its own `created_at` (a
     /// task has one at admission and one at its settling) and its device.
@@ -427,30 +371,12 @@ pub enum Identity {
         created_at: u64,
         device_id: String,
     },
-    /// A `key_needed` hint for one custodian.
-    KeyOpen {
-        key: KeyNeedKey,
-        device_id: String,
-    },
-    /// A need's resolved hint.
-    KeyResolved {
-        key: KeyNeedKey,
-    },
     /// An `astation_message` hint: its message's `hint_id` (the body a
     /// task hint has, so the same key), its `created_at` and its device.
     AstationMessage {
         key: TaskHintKey,
         created_at: u64,
         device_id: String,
-    },
-    /// A `cred_requested` hint for one custodian.
-    CredRequestOpen {
-        key: CredRequestKey,
-        device_id: String,
-    },
-    /// An access request's resolved hint.
-    CredRequestResolved {
-        key: CredRequestKey,
     },
 }
 
@@ -462,31 +388,19 @@ impl Identity {
             | Identity::Resolved { key }
             | Identity::Seen { key, .. } => Some(key),
             Identity::Alert { .. }
-            | Identity::UnlockOpen { .. }
-            | Identity::UnlockResolved { .. }
+            | Identity::EpisodeOpen { .. }
+            | Identity::EpisodeResolved { .. }
             | Identity::Task { .. }
-            | Identity::KeyOpen { .. }
-            | Identity::KeyResolved { .. }
-            | Identity::AstationMessage { .. }
-            | Identity::CredRequestOpen { .. }
-            | Identity::CredRequestResolved { .. } => None,
+            | Identity::AstationMessage { .. } => None,
         }
     }
 
-    /// The access request a `cred_requested` hint's identity is about.
-    pub fn cred_request_key(&self) -> Option<&CredRequestKey> {
+    /// The episode an episode hint's identity is about.
+    pub fn episode(&self) -> Option<(EpisodeKind, &EpisodeKey)> {
         match self {
-            Identity::CredRequestOpen { key, .. } | Identity::CredRequestResolved { key } => {
-                Some(key)
+            Identity::EpisodeOpen { kind, key, .. } | Identity::EpisodeResolved { kind, key } => {
+                Some((*kind, key))
             }
-            _ => None,
-        }
-    }
-
-    /// The need a `key_needed` hint's identity is about.
-    pub fn key_need(&self) -> Option<&KeyNeedKey> {
-        match self {
-            Identity::KeyOpen { key, .. } | Identity::KeyResolved { key } => Some(key),
             _ => None,
         }
     }
@@ -495,14 +409,6 @@ impl Identity {
     pub fn task_key(&self) -> Option<&TaskHintKey> {
         match self {
             Identity::Task { key, .. } => Some(key),
-            _ => None,
-        }
-    }
-
-    /// The unlock an `unlock_requested` hint's identity is about.
-    pub fn unlock_key(&self) -> Option<&UnlockKey> {
-        match self {
-            Identity::UnlockOpen { key, .. } | Identity::UnlockResolved { key } => Some(key),
             _ => None,
         }
     }
@@ -532,15 +438,19 @@ impl Identity {
                 key.fields(&mut o);
                 o.insert("device_id".into(), json!(device_id));
             }
-            Identity::UnlockOpen { key, device_id } => {
-                o.insert("kind".into(), json!(UNLOCK_KIND));
-                key.fields(&mut o);
+            Identity::EpisodeOpen {
+                kind,
+                key,
+                device_id,
+            } => {
+                o.insert("kind".into(), json!(kind.as_str()));
+                key.fields(*kind, &mut o);
                 o.insert("state".into(), json!("open"));
                 o.insert("device_id".into(), json!(device_id));
             }
-            Identity::UnlockResolved { key } => {
-                o.insert("kind".into(), json!(UNLOCK_KIND));
-                key.fields(&mut o);
+            Identity::EpisodeResolved { kind, key } => {
+                o.insert("kind".into(), json!(kind.as_str()));
+                key.fields(*kind, &mut o);
                 o.insert("state".into(), json!("resolved"));
             }
             Identity::Task {
@@ -553,17 +463,6 @@ impl Identity {
                 o.insert("created_at".into(), json!(created_at));
                 o.insert("device_id".into(), json!(device_id));
             }
-            Identity::KeyOpen { key, device_id } => {
-                o.insert("kind".into(), json!(KEY_KIND));
-                key.fields(&mut o);
-                o.insert("state".into(), json!("open"));
-                o.insert("device_id".into(), json!(device_id));
-            }
-            Identity::KeyResolved { key } => {
-                o.insert("kind".into(), json!(KEY_KIND));
-                key.fields(&mut o);
-                o.insert("state".into(), json!("resolved"));
-            }
             Identity::AstationMessage {
                 key,
                 created_at,
@@ -573,17 +472,6 @@ impl Identity {
                 key.fields(&mut o);
                 o.insert("created_at".into(), json!(created_at));
                 o.insert("device_id".into(), json!(device_id));
-            }
-            Identity::CredRequestOpen { key, device_id } => {
-                o.insert("kind".into(), json!(CRED_REQUEST_KIND));
-                key.fields(&mut o);
-                o.insert("state".into(), json!("open"));
-                o.insert("device_id".into(), json!(device_id));
-            }
-            Identity::CredRequestResolved { key } => {
-                o.insert("kind".into(), json!(CRED_REQUEST_KIND));
-                key.fields(&mut o);
-                o.insert("state".into(), json!("resolved"));
             }
         }
         Value::Object(o)
@@ -608,61 +496,24 @@ impl Identity {
                 device_id: device()?,
             });
         }
-        // An unlock's ack (agreed with Astation, #234 7777373284): `kind`,
+        // An episode's ack (agreed with Astation, #234 7777373284): `kind`,
         // its five identity fields and `state`, and `device_id` on an open
         // only.
-        if o.get("kind").and_then(Value::as_str) == Some(UNLOCK_KIND) {
-            let key = UnlockKey::read(o)?;
+        if let Some(kind) = EpisodeKind::of(o.get("kind")) {
+            let key = EpisodeKey::read(kind, o)?;
             let (identity, n) = match o.get("state").and_then(Value::as_str) {
-                Some("open") => (
-                    Identity::UnlockOpen {
-                        key,
-                        device_id: device()?,
-                    },
-                    8,
-                ),
-                Some("resolved") => (Identity::UnlockResolved { key }, 7),
-                _ => return Err(Error::Malformed("ack state")),
-            };
-            if o.len() != n {
-                return Err(Error::Malformed("unknown field in an ack"));
-            }
-            return Ok(identity);
-        }
-        // A key hint's ack (Atem's reading, for Astation's agreement, as an
-        // unlock's): `kind`, its five identity fields and `state`, and
-        // `device_id` on an open only.
-        if o.get("kind").and_then(Value::as_str) == Some(KEY_KIND) {
-            let key = KeyNeedKey::read(o)?;
-            let (identity, n) = match o.get("state").and_then(Value::as_str) {
-                Some("open") => (
-                    Identity::KeyOpen {
-                        key,
-                        device_id: device()?,
-                    },
-                    8,
-                ),
-                Some("resolved") => (Identity::KeyResolved { key }, 7),
-                _ => return Err(Error::Malformed("ack state")),
-            };
-            if o.len() != n {
-                return Err(Error::Malformed("unknown field in an ack"));
-            }
-            return Ok(identity);
-        }
-        // A `cred_requested` hint's ack: an unlock's, with `request_id`
-        // (designs/credentials.md "Requests").
-        if o.get("kind").and_then(Value::as_str) == Some(CRED_REQUEST_KIND) {
-            let key = CredRequestKey::read(o)?;
-            let (identity, n) = match o.get("state").and_then(Value::as_str) {
-                Some("open") => (
-                    Identity::CredRequestOpen {
-                        key,
-                        device_id: device()?,
-                    },
-                    8,
-                ),
-                Some("resolved") => (Identity::CredRequestResolved { key }, 7),
+                Some("open") => {
+                    let device_id = device()?;
+                    (
+                        Identity::EpisodeOpen {
+                            kind,
+                            key,
+                            device_id,
+                        },
+                        8,
+                    )
+                }
+                Some("resolved") => (Identity::EpisodeResolved { kind, key }, 7),
                 _ => return Err(Error::Malformed("ack state")),
             };
             if o.len() != n {
@@ -2654,22 +2505,17 @@ pub struct HintBook {
     /// The accepted `outcome_unknown` hints (an alert has no resolved hint
     /// and no seen: it ends with its task).
     alerts: BTreeMap<Identity, AlertHint>,
-    /// The accepted `unlock_requested` hints, open and resolved.
-    unlocks: BTreeMap<Identity, UnlockHint>,
-    unlocks_resolved: BTreeSet<UnlockKey>,
+    /// The accepted hints of each kind of episode.
+    pub unlocks: EpisodeBook<UnlockPlain>,
+    pub key_needs: EpisodeBook<KeyPlain>,
+    pub cred_requests: EpisodeBook<CredRequest>,
     /// The accepted `task_status` hints, and the latest `created_at`
     /// accepted per task and device (a later hint dominates an earlier one).
     tasks: BTreeMap<Identity, TaskHint>,
     task_latest: BTreeMap<(TaskHintKey, String), u64>,
-    /// The accepted `key_needed` hints, open and resolved.
-    keys: BTreeMap<Identity, KeyHint>,
-    keys_resolved: BTreeSet<KeyNeedKey>,
     /// The accepted `astation_message` hints, one per `hint_id` and device:
     /// nothing resolves or replaces one.
     astation_messages: BTreeMap<(TaskHintKey, String), AstationMessageHint>,
-    /// The accepted `cred_requested` hints, open and resolved.
-    cred_requests: BTreeMap<Identity, CredRequestHint>,
-    cred_requests_resolved: BTreeSet<CredRequestKey>,
 }
 
 impl HintBook {
@@ -2729,93 +2575,6 @@ impl HintBook {
     /// The accepted `outcome_unknown` hint with exactly these bytes, if any.
     pub fn stored_alert(&self, object: &SignedObject) -> Option<&AlertHint> {
         self.alerts.values().find(|h| h.object == *object)
-    }
-
-    /// Offers a verified `unlock_requested` hint: a resolved hint dominates
-    /// its unlock's opens whatever order they arrive in; the same identity
-    /// with other bytes is [`Refusal::Duplicate`] (the first stays); a new
-    /// one must carry its sealed part if open, none if resolved
-    /// ([`UnlockHint::check_sealed`]).
-    pub fn offer_unlock(&mut self, hint: UnlockHint) -> std::result::Result<Accepted, Refusal> {
-        let identity = hint.identity();
-        if matches!(hint.state, UnlockHintState::Open { .. })
-            && self.unlocks_resolved.contains(&hint.key)
-        {
-            return Ok(Accepted::IgnoredAfterResolved);
-        }
-        if let Some(stored) = self.unlocks.get(&identity) {
-            return if stored.object == hint.object {
-                Ok(Accepted::Idempotent)
-            } else {
-                Err(Refusal::Duplicate)
-            };
-        }
-        hint.check_sealed()?;
-        if matches!(hint.state, UnlockHintState::Resolved { .. }) {
-            self.unlocks_resolved.insert(hint.key.clone());
-        }
-        self.unlocks.insert(identity, hint);
-        Ok(Accepted::Accepted)
-    }
-
-    /// The accepted `unlock_requested` hint with exactly these bytes, if any.
-    pub fn stored_unlock(&self, object: &SignedObject) -> Option<&UnlockHint> {
-        self.unlocks.values().find(|h| h.object == *object)
-    }
-
-    pub fn is_unlock_resolved(&self, key: &UnlockKey) -> bool {
-        self.unlocks_resolved.contains(key)
-    }
-
-    /// The accepted open hints of an unlock.
-    pub fn unlock_opens(&self, key: &UnlockKey) -> Vec<&UnlockHint> {
-        self.unlocks
-            .values()
-            .filter(|h| h.key == *key && matches!(h.state, UnlockHintState::Open { .. }))
-            .collect()
-    }
-
-    /// Offers a verified `key_needed` hint: a resolved hint dominates its
-    /// need's opens whatever order they arrive in; the same identity with
-    /// other bytes is [`Refusal::Duplicate`] (the first stays); a new one
-    /// must carry its sealed part if open, none if resolved
-    /// ([`KeyHint::check_sealed`]).
-    pub fn offer_key(&mut self, hint: KeyHint) -> std::result::Result<Accepted, Refusal> {
-        let identity = hint.identity();
-        if matches!(hint.state, KeyHintState::Open { .. }) && self.keys_resolved.contains(&hint.key)
-        {
-            return Ok(Accepted::IgnoredAfterResolved);
-        }
-        if let Some(stored) = self.keys.get(&identity) {
-            return if stored.object == hint.object {
-                Ok(Accepted::Idempotent)
-            } else {
-                Err(Refusal::Duplicate)
-            };
-        }
-        hint.check_sealed()?;
-        if matches!(hint.state, KeyHintState::Resolved { .. }) {
-            self.keys_resolved.insert(hint.key.clone());
-        }
-        self.keys.insert(identity, hint);
-        Ok(Accepted::Accepted)
-    }
-
-    /// The accepted `key_needed` hint with exactly these bytes, if any.
-    pub fn stored_key(&self, object: &SignedObject) -> Option<&KeyHint> {
-        self.keys.values().find(|h| h.object == *object)
-    }
-
-    pub fn is_key_resolved(&self, key: &KeyNeedKey) -> bool {
-        self.keys_resolved.contains(key)
-    }
-
-    /// The accepted open hints of a need.
-    pub fn key_opens(&self, key: &KeyNeedKey) -> Vec<&KeyHint> {
-        self.keys
-            .values()
-            .filter(|h| h.key == *key && matches!(h.state, KeyHintState::Open { .. }))
-            .collect()
     }
 
     /// Offers a verified `task_status` hint: a later hint of the same task
@@ -2902,45 +2661,6 @@ impl HintBook {
             .find(|h| h.object == *object)
     }
 
-    /// Offers a verified `cred_requested` hint: a resolved hint dominates
-    /// its request's opens whatever order they arrive in; the same identity
-    /// with other bytes is [`Refusal::Duplicate`] (the first stays); a new
-    /// one must carry its sealed part if open, none if resolved
-    /// ([`CredRequestHint::check_sealed`]).
-    pub fn offer_cred_request(
-        &mut self,
-        hint: CredRequestHint,
-    ) -> std::result::Result<Accepted, Refusal> {
-        let identity = hint.identity();
-        if matches!(hint.state, CredRequestHintState::Open { .. })
-            && self.cred_requests_resolved.contains(&hint.key)
-        {
-            return Ok(Accepted::IgnoredAfterResolved);
-        }
-        if let Some(stored) = self.cred_requests.get(&identity) {
-            return if stored.object == hint.object {
-                Ok(Accepted::Idempotent)
-            } else {
-                Err(Refusal::Duplicate)
-            };
-        }
-        hint.check_sealed()?;
-        if matches!(hint.state, CredRequestHintState::Resolved { .. }) {
-            self.cred_requests_resolved.insert(hint.key.clone());
-        }
-        self.cred_requests.insert(identity, hint);
-        Ok(Accepted::Accepted)
-    }
-
-    /// The accepted `cred_requested` hint with exactly these bytes, if any.
-    pub fn stored_cred_request(&self, object: &SignedObject) -> Option<&CredRequestHint> {
-        self.cred_requests.values().find(|h| h.object == *object)
-    }
-
-    pub fn is_cred_request_resolved(&self, key: &CredRequestKey) -> bool {
-        self.cred_requests_resolved.contains(key)
-    }
-
     pub fn is_resolved(&self, key: &ApprovalKey) -> bool {
         self.resolved.contains(key)
     }
@@ -2966,25 +2686,9 @@ impl HintBook {
         self.resolved.retain(|k| !expired.contains(k));
         self.alerts
             .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
-        // An unlock goes with its last hint (a late custodian's may end with
-        // it, never after).
-        let live: BTreeSet<UnlockKey> = self
-            .unlocks
-            .values()
-            .filter(|h| h.expires_at + CLIENT_SKEW_MS > now_ms)
-            .map(|h| h.key.clone())
-            .collect();
-        self.unlocks.retain(|_, h| live.contains(&h.key));
-        self.unlocks_resolved.retain(|k| live.contains(k));
-        // A need goes with its last hint, as an unlock does.
-        let live: BTreeSet<KeyNeedKey> = self
-            .keys
-            .values()
-            .filter(|h| h.expires_at + CLIENT_SKEW_MS > now_ms)
-            .map(|h| h.key.clone())
-            .collect();
-        self.keys.retain(|_, h| live.contains(&h.key));
-        self.keys_resolved.retain(|k| live.contains(k));
+        self.unlocks.prune(now_ms);
+        self.key_needs.prune(now_ms);
+        self.cred_requests.prune(now_ms);
         // A task's latest goes with its last hint (an earlier one is stale
         // by then too).
         self.tasks
@@ -2999,15 +2703,6 @@ impl HintBook {
         });
         self.astation_messages
             .retain(|_, h| h.expires_at + CLIENT_SKEW_MS > now_ms);
-        // An access request goes with its last hint, as an unlock does.
-        let live: BTreeSet<CredRequestKey> = self
-            .cred_requests
-            .values()
-            .filter(|h| h.expires_at + CLIENT_SKEW_MS > now_ms)
-            .map(|h| h.key.clone())
-            .collect();
-        self.cred_requests.retain(|_, h| live.contains(&h.key));
-        self.cred_requests_resolved.retain(|k| live.contains(k));
     }
 }
 
@@ -3191,13 +2886,13 @@ struct AlertState {
     sent: BTreeSet<(String, Stage)>,
 }
 
-/// One unlock's push state at the relay, or one access request's: each
-/// custodian's hint on the schedule of an open hint ([`stages`], [`send_now`]) from its own signed
+/// One episode's push state at the relay: each custodian's hint on the
+/// schedule of an open hint ([`stages`], [`send_now`]) from its own signed
 /// `created_at`, guarded by its `expires_at` (a custodian promoted while it
-/// is open gets a hint signed later); a resolved hint cancels what is left and replaces what went, as an
-/// approval's does. There is no seen.
+/// is open gets a hint signed later); a resolved hint cancels what is left and
+/// replaces what went, as an approval's does. There is no seen.
 #[derive(Debug, Clone, Default)]
-struct UnlockRelayState {
+struct EpisodePushes {
     /// Custodian → its hint's `created_at` and `expires_at`, and when it was
     /// accepted (relay clock).
     recipients: BTreeMap<String, (u64, u64, u64)>,
@@ -3205,15 +2900,6 @@ struct UnlockRelayState {
     /// (device, stage) sent once, across replicas.
     sent: BTreeSet<(String, Stage)>,
     replaced: bool,
-}
-
-/// One `key_needed` episode at the relay: silent (no notification and no
-/// provider push, Astation's decision), kept only for its latest
-/// `expires_at` (the episode is forgotten 300 s after it, when every hint of
-/// it is stale).
-#[derive(Debug, Clone, Default)]
-struct KeyRelayState {
-    expires_at: u64,
 }
 
 /// One task's push state for one device at the relay: its latest hint on the
@@ -3242,20 +2928,14 @@ pub struct RelayLedger {
     approvals: BTreeMap<ApprovalKey, ApprovalState>,
     /// The `outcome_unknown` hints' alerts.
     alerts: BTreeMap<AlertKey, AlertState>,
-    /// The `unlock_requested` hints' unlocks (collapse id: `unlock_id`).
-    unlocks: BTreeMap<UnlockKey, UnlockRelayState>,
+    /// The episodes it pushes for (collapse id: the episode's id).
+    episodes: BTreeMap<(EpisodeKind, EpisodeKey), EpisodePushes>,
     /// The `task_status` hints, by task and device (collapse id:
     /// `hint_id`).
     tasks: BTreeMap<(TaskHintKey, String), TaskRelayState>,
-    /// The `key_needed` hints' episodes, silent (no push of any kind),
-    /// each forgotten 300 s after its latest `expires_at`.
-    key_needs: BTreeMap<KeyNeedKey, KeyRelayState>,
     /// The `astation_message` hints, by message and device, on a task
     /// hint's schedule (collapse id: `hint_id`).
     astation_messages: BTreeMap<(TaskHintKey, String), TaskRelayState>,
-    /// The `cred_requested` hints' requests, on an unlock's schedule
-    /// (collapse id: `request_id`).
-    cred_requests: BTreeMap<CredRequestKey, UnlockRelayState>,
     /// Seens with no open yet, by identity, with their arrival order.
     pending: BTreeMap<Identity, (u64, Seen)>,
     applied_seens: BTreeSet<Identity>,
@@ -3275,40 +2955,24 @@ impl RelayLedger {
         log: &Membership,
         now: u64,
     ) -> (Verdict, Option<Identity>) {
+        let (book, episodes) = (&mut self.book, &mut self.episodes);
+        match EpisodeKind::of(object.body().get("kind")) {
+            Some(EpisodeKind::Unlock) => {
+                return book.unlocks.receive(episodes, object, log, now);
+            }
+            Some(EpisodeKind::KeyNeed) => {
+                return book.key_needs.receive(episodes, object, log, now);
+            }
+            Some(EpisodeKind::CredRequest) => {
+                return book.cred_requests.receive(episodes, object, log, now);
+            }
+            None => {}
+        }
         // A resend of bytes already accepted (a lost ack, a reconnect) is
         // idempotent whenever it arrives: the skew bound applies at first
         // receipt only. The bytes are the verified ones.
         if let Some(stored) = self.book.stored_alert(object) {
             return (Verdict::Idempotent, Some(stored.identity()));
-        }
-        if let Some(stored) = self.book.stored_unlock(object) {
-            let verdict = match stored.state {
-                UnlockHintState::Open { .. } if self.book.is_unlock_resolved(&stored.key) => {
-                    Verdict::IgnoredAfterResolved
-                }
-                _ => Verdict::Idempotent,
-            };
-            return (verdict, Some(stored.identity()));
-        }
-        if let Some(stored) = self.book.stored_key(object) {
-            let verdict = match stored.state {
-                KeyHintState::Open { .. } if self.book.is_key_resolved(&stored.key) => {
-                    Verdict::IgnoredAfterResolved
-                }
-                _ => Verdict::Idempotent,
-            };
-            return (verdict, Some(stored.identity()));
-        }
-        if let Some(stored) = self.book.stored_cred_request(object) {
-            let verdict = match stored.state {
-                CredRequestHintState::Open { .. }
-                    if self.book.is_cred_request_resolved(&stored.key) =>
-                {
-                    Verdict::IgnoredAfterResolved
-                }
-                _ => Verdict::Idempotent,
-            };
-            return (verdict, Some(stored.identity()));
         }
         if let Some(stored) = self.book.stored_task(object) {
             let verdict = if self.book.is_task_superseded(stored) {
@@ -3321,24 +2985,15 @@ impl RelayLedger {
         if let Some(stored) = self.book.stored_astation_message(object) {
             return (Verdict::Idempotent, Some(stored.identity()));
         }
-        // An `unlock_requested`, `task_status` or `outcome_unknown` hint
+        // A `task_status`, `astation_message` or `outcome_unknown` hint
         // carries a `kind`, which no approval hint has: each is verified as
         // its own kind, strictly (a kind none knows is the alert verifier's
         // `malformed`).
-        if object.body().get("kind").and_then(Value::as_str) == Some(UNLOCK_KIND) {
-            return self.receive_unlock(object, log, now);
-        }
         if object.body().get("kind").and_then(Value::as_str) == Some(TASK_KIND) {
             return self.receive_task(object, log, now);
         }
-        if object.body().get("kind").and_then(Value::as_str) == Some(KEY_KIND) {
-            return self.receive_key(object, log, now);
-        }
         if object.body().get("kind").and_then(Value::as_str) == Some(ASTATION_MESSAGE_KIND) {
             return self.receive_astation_message(object, log, now);
-        }
-        if object.body().get("kind").and_then(Value::as_str) == Some(CRED_REQUEST_KIND) {
-            return self.receive_cred_request(object, log, now);
         }
         if object.body().get("kind").is_some() {
             return self.receive_alert(object, log, now);
@@ -3432,115 +3087,6 @@ impl RelayLedger {
             }
             Ok(_) => (Verdict::Idempotent, Some(identity)),
         }
-    }
-
-    /// An `unlock_requested` hint arrives: verified as the relay does
-    /// ([`Verifier::Relay`]: the skew bound for an open), offered to the
-    /// book (a resolved dominating its opens, identical bytes idempotent,
-    /// other bytes under its identity refused, a missing or mismatched
-    /// sealed part refused) and scheduled for its custodian.
-    fn receive_unlock(
-        &mut self,
-        object: &SignedObject,
-        log: &Membership,
-        now: u64,
-    ) -> (Verdict, Option<Identity>) {
-        let hint = match UnlockHint::verify_reporting(object, log, now, Verifier::Relay) {
-            Ok(h) => h,
-            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
-        };
-        let identity = hint.identity();
-        let key = hint.key.clone();
-        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
-        let state = hint.state.clone();
-        let verdict = match self.book.offer_unlock(hint) {
-            Err(r) => return (Verdict::Refused(r), Some(identity)),
-            Ok(Accepted::Idempotent) => Verdict::Idempotent,
-            Ok(Accepted::IgnoredAfterResolved) => Verdict::IgnoredAfterResolved,
-            Ok(Accepted::Accepted) => Verdict::Accepted,
-        };
-        if verdict == Verdict::Accepted {
-            let unlock = self.unlocks.entry(key).or_default();
-            match state {
-                UnlockHintState::Open { device_id, .. } => {
-                    unlock
-                        .recipients
-                        .insert(device_id, (created_at, expires_at, now));
-                }
-                UnlockHintState::Resolved { .. } => unlock.resolved = true,
-            }
-        }
-        (verdict, Some(identity))
-    }
-
-    /// A `cred_requested` hint arrives: verified as the relay does
-    /// ([`Verifier::Relay`]: the skew bound for an open), offered to the
-    /// book (a resolved dominating its opens, identical bytes idempotent,
-    /// other bytes under its identity refused, a missing or mismatched
-    /// sealed part refused) and scheduled for its custodian.
-    fn receive_cred_request(
-        &mut self,
-        object: &SignedObject,
-        log: &Membership,
-        now: u64,
-    ) -> (Verdict, Option<Identity>) {
-        let hint = match CredRequestHint::verify_reporting(object, log, now, Verifier::Relay) {
-            Ok(h) => h,
-            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
-        };
-        let identity = hint.identity();
-        let key = hint.key.clone();
-        let (created_at, expires_at) = (hint.created_at, hint.expires_at);
-        let state = hint.state.clone();
-        let verdict = match self.book.offer_cred_request(hint) {
-            Err(r) => return (Verdict::Refused(r), Some(identity)),
-            Ok(Accepted::Idempotent) => Verdict::Idempotent,
-            Ok(Accepted::IgnoredAfterResolved) => Verdict::IgnoredAfterResolved,
-            Ok(Accepted::Accepted) => Verdict::Accepted,
-        };
-        if verdict == Verdict::Accepted {
-            let request = self.cred_requests.entry(key).or_default();
-            match state {
-                CredRequestHintState::Open { device_id, .. } => {
-                    request
-                        .recipients
-                        .insert(device_id, (created_at, expires_at, now));
-                }
-                CredRequestHintState::Resolved { .. } => request.resolved = true,
-            }
-        }
-        (verdict, Some(identity))
-    }
-
-    /// A `key_needed` hint arrives: verified as the relay does
-    /// ([`Verifier::Relay`]: the skew bound for an open), offered to the
-    /// book (a resolved dominating its opens, identical bytes idempotent,
-    /// other bytes under its identity refused, a missing or mismatched
-    /// sealed part refused) and scheduled for its custodian as an unlock's.
-    fn receive_key(
-        &mut self,
-        object: &SignedObject,
-        log: &Membership,
-        now: u64,
-    ) -> (Verdict, Option<Identity>) {
-        let hint = match KeyHint::verify_reporting(object, log, now, Verifier::Relay) {
-            Ok(h) => h,
-            Err((r, identity)) => return (Verdict::Refused(r), identity.map(|i| *i)),
-        };
-        let identity = hint.identity();
-        let key = hint.key.clone();
-        let expires_at = hint.expires_at;
-        let verdict = match self.book.offer_key(hint) {
-            Err(r) => return (Verdict::Refused(r), Some(identity)),
-            Ok(Accepted::Idempotent) => Verdict::Idempotent,
-            Ok(Accepted::IgnoredAfterResolved) => Verdict::IgnoredAfterResolved,
-            Ok(Accepted::Accepted) => Verdict::Accepted,
-        };
-        if verdict == Verdict::Accepted {
-            let entry = self.key_needs.entry(key).or_default();
-            entry.expires_at = entry.expires_at.max(expires_at);
-        }
-        (verdict, Some(identity))
     }
 
     /// A `task_status` hint arrives: verified as the relay does
@@ -3680,10 +3226,6 @@ impl RelayLedger {
     fn expire(&mut self, now: u64) {
         self.pending
             .retain(|_, (_, s)| now < s.created_at + PENDING_SEEN_MS);
-        // A need's episodes come back to back while it lasts: each is
-        // forgotten once all its hints are stale.
-        self.key_needs
-            .retain(|_, k| now < k.expires_at.saturating_add(CLIENT_SKEW_MS));
     }
 
     /// The pushes due at `now`, each sent once (recorded in the store, so a
@@ -3744,9 +3286,7 @@ impl RelayLedger {
                 }
             }
         }
-        let unlocks = self.unlocks.iter_mut().map(|(k, u)| (&k.unlock_id, u));
-        let requests = self.cred_requests.iter_mut();
-        for (id, u) in unlocks.chain(requests.map(|(k, u)| (&k.request_id, u))) {
+        for ((_, key), u) in &mut self.episodes {
             if u.resolved {
                 if !u.replaced {
                     u.replaced = true;
@@ -3755,7 +3295,7 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: "replace",
                             due_at: now,
-                            collapse_id: id.clone(),
+                            collapse_id: key.id.clone(),
                         });
                     }
                 }
@@ -3772,14 +3312,13 @@ impl RelayLedger {
                             device_id: d.clone(),
                             kind: stage.kind(),
                             due_at: due.max(*accepted_at),
-                            collapse_id: id.clone(),
+                            collapse_id: key.id.clone(),
                         });
                     }
                 }
             }
         }
-        // `key_needed` is silent: nothing is pushed for it. An
-        // `astation_message` hint is pushed as a task's.
+        // An `astation_message` hint is pushed as a task's.
         for ((key, d), t) in self
             .tasks
             .iter_mut()
@@ -3818,22 +3357,25 @@ impl RelayLedger {
                     .min()
             })
         });
-        let unlocks = self.unlocks.values().chain(self.cred_requests.values());
-        let unlocks = unlocks.filter(|u| !u.resolved).flat_map(|u| {
-            u.recipients
-                .iter()
-                .filter_map(move |(d, (created_at, expires_at, _))| {
-                    stages(*created_at, device(d))
-                        .into_iter()
-                        .filter(|(s, due)| {
-                            s.is_provider_push()
-                                && !u.sent.contains(&(d.clone(), *s))
-                                && *due < guard(*expires_at)
-                        })
-                        .map(|(_, due)| due.max(now))
-                        .min()
-                })
-        });
+        let episodes = self
+            .episodes
+            .values()
+            .filter(|u| !u.resolved)
+            .flat_map(|u| {
+                u.recipients
+                    .iter()
+                    .filter_map(move |(d, (created_at, expires_at, _))| {
+                        stages(*created_at, device(d))
+                            .into_iter()
+                            .filter(|(s, due)| {
+                                s.is_provider_push()
+                                    && !u.sent.contains(&(d.clone(), *s))
+                                    && *due < guard(*expires_at)
+                            })
+                            .map(|(_, due)| due.max(now))
+                            .min()
+                    })
+            });
         let tasks = self.tasks.iter().chain(&self.astation_messages);
         let tasks = tasks.filter_map(|((_, d), t)| {
             stages(t.created_at, device(d))
@@ -3868,7 +3410,7 @@ impl RelayLedger {
                 })
             })
             .chain(alerts)
-            .chain(unlocks)
+            .chain(episodes)
             .chain(tasks)
             .min()
     }
@@ -4060,24 +3602,24 @@ impl Outbox {
         push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
     }
 
-    /// Queues `unlock_requested` hints, open or resolved, resent like any
-    /// hint until their identity is acknowledged, their unlock's resolved
-    /// hint is, or `expires_at + 300 s` passes; returns the `push_hint`
-    /// message to send now.
-    pub fn send_unlock_hints(&mut self, hints: &[UnlockHint], now: u64) -> Value {
+    /// Queues an episode's hints, open or resolved, resent like any hint
+    /// until their identity is acknowledged, their episode's resolved hint
+    /// is, or `expires_at + 300 s` passes; returns the `push_hint` message to
+    /// send now.
+    pub fn send_episode_hints<P: Episode>(&mut self, hints: &[EpisodeHint<P>], now: u64) -> Value {
         for h in hints {
             self.order += 1;
             self.pending.insert(
                 h.identity(),
                 Pending {
-                    object: h.object.clone(),
+                    object: h.object().clone(),
                     next_at: now + RESEND_MS,
-                    live_until: h.expires_at + CLIENT_SKEW_MS,
+                    live_until: h.expires_at() + CLIENT_SKEW_MS,
                     order: self.order,
                 },
             );
         }
-        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
+        push_hint_message(&hints.iter().map(|h| h.object().clone()).collect::<Vec<_>>())
     }
 
     /// Queues `task_status` hints, resent like any hint until their
@@ -4124,46 +3666,6 @@ impl Outbox {
         push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
     }
 
-    /// Queues `key_needed` hints, open or resolved, resent like any hint
-    /// until their identity is acknowledged, their need's resolved hint is,
-    /// or `expires_at + 300 s` passes; returns the `push_hint` message to
-    /// send now.
-    pub fn send_key_hints(&mut self, hints: &[KeyHint], now: u64) -> Value {
-        for h in hints {
-            self.order += 1;
-            self.pending.insert(
-                h.identity(),
-                Pending {
-                    object: h.object.clone(),
-                    next_at: now + RESEND_MS,
-                    live_until: h.expires_at + CLIENT_SKEW_MS,
-                    order: self.order,
-                },
-            );
-        }
-        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
-    }
-
-    /// Queues `cred_requested` hints, open or resolved, resent like any hint
-    /// until their identity is acknowledged, their request's resolved hint
-    /// is, or `expires_at + 300 s` passes; returns the `push_hint` message
-    /// to send now.
-    pub fn send_cred_request_hints(&mut self, hints: &[CredRequestHint], now: u64) -> Value {
-        for h in hints {
-            self.order += 1;
-            self.pending.insert(
-                h.identity(),
-                Pending {
-                    object: h.object.clone(),
-                    next_at: now + RESEND_MS,
-                    live_until: h.expires_at + CLIENT_SKEW_MS,
-                    order: self.order,
-                },
-            );
-        }
-        push_hint_message(&hints.iter().map(|h| h.object.clone()).collect::<Vec<_>>())
-    }
-
     /// Queues a seen; returns the `push_seen` message to send now.
     pub fn send_seen(&mut self, seen: &Seen, expires_at: u64, now: u64) -> Value {
         self.order += 1;
@@ -4180,7 +3682,7 @@ impl Outbox {
     }
 
     /// A `push_ack`: each named identity is done; an acknowledged resolved
-    /// hint ends everything of its approval, unlock, need or request.
+    /// hint ends everything of its approval or episode.
     pub fn on_ack(&mut self, acks: &[Identity]) {
         for ack in acks {
             self.pending.remove(ack);
@@ -4188,15 +3690,9 @@ impl Outbox {
                 Identity::Resolved { key } => {
                     self.pending.retain(|id, _| id.key() != Some(key));
                 }
-                Identity::UnlockResolved { key } => {
-                    self.pending.retain(|id, _| id.unlock_key() != Some(key));
-                }
-                Identity::KeyResolved { key } => {
-                    self.pending.retain(|id, _| id.key_need() != Some(key));
-                }
-                Identity::CredRequestResolved { key } => {
+                Identity::EpisodeResolved { kind, key } => {
                     self.pending
-                        .retain(|id, _| id.cred_request_key() != Some(key));
+                        .retain(|id, _| id.episode() != Some((*kind, key)));
                 }
                 _ => {}
             }

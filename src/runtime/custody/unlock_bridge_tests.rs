@@ -105,7 +105,7 @@ fn an_unlock_is_hinted_on_the_link_while_custody_runs() {
         // The first run's resolution (cancelled by the new run, never
         // hinted: nothing) and the new run's hint.
         assert_eq!(hints.len(), 1, "{hints:?}");
-        assert_eq!(hints[0].key().unlock_id, unlock_id);
+        assert_eq!(hints[0].key().id, unlock_id);
         assert!(
             matches!(hints[0].state(), UnlockHintState::Open { device_id, .. } if device_id == MAC)
         );

@@ -397,8 +397,7 @@ struct State {
 }
 
 impl State {
-    /// Resolves every unlock of the run not resolved yet (`close_unlocks`),
-    /// once it ended.
+    /// Resolves every unlock of the run not resolved yet, once it ended.
     fn close_ended(&mut self) {
         let Some(run) = self.run.as_mut() else {
             return;

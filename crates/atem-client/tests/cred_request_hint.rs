@@ -11,9 +11,9 @@ use atem_client::credentials::CredRequest;
 use atem_client::encoding::{Hash32, dec, hex};
 use atem_client::membership::{Entry, HostNow, Membership};
 use atem_client::push::{
-    self, Accepted, CredRequestHint, CredRequestHintState, CredRequestKey, CredRequestReason,
-    DeviceClass, HintBook, HostCredRequest, Identity, KeyHint, Outbox, RecipientInfo,
-    Refusal as PushRefusal, RelayLedger, UnlockHint, Verdict, Verifier,
+    self, Accepted, CredRequestHint, CredRequestHintState, CredRequestReason, DeviceClass,
+    EndReason, EpisodeKey, EpisodeKind, HintBook, HostCredRequest, Identity, KeyHint, Outbox,
+    RecipientInfo, Refusal as PushRefusal, RelayLedger, UnlockHint, Verdict, Verifier,
 };
 use atem_client::signed::SealedPart;
 use atem_client::{KeyId, KeyProvider, SignedObject};
@@ -63,8 +63,8 @@ fn host() -> KeyId {
     KeyId::new(HOST)
 }
 
-fn key(log: &Membership) -> CredRequestKey {
-    CredRequestKey::new(log, "host-a", 1, REQUEST_ID)
+fn key(log: &Membership) -> EpisodeKey {
+    EpisodeKey::new(log, "host-a", 1, REQUEST_ID)
 }
 
 fn request() -> CredRequest {
@@ -82,11 +82,12 @@ fn request() -> CredRequest {
 }
 
 fn hint_to(book: &Book, log: &Membership, device: &str) -> SignedObject {
-    push::cred_request_hint(
+    CredRequestHint::sign_open(
         &book.provider,
         &host(),
         &key(log),
         NOW,
+        NOW + WINDOW,
         device,
         &book.public(&format!("{device}/enc")),
         &request(),
@@ -95,7 +96,16 @@ fn hint_to(book: &Book, log: &Membership, device: &str) -> SignedObject {
 }
 
 fn resolved(book: &Book, log: &Membership, reason: CredRequestReason, at: u64) -> SignedObject {
-    push::cred_request_resolved_hint(&book.provider, &host(), &key(log), reason, at).unwrap()
+    CredRequestHint::sign_resolved(
+        &book.provider,
+        &host(),
+        &key(log),
+        at,
+        at + WINDOW,
+        reason,
+        at,
+    )
+    .unwrap()
 }
 
 /// `object`'s body edited and signed again by `signer` (the sealed part
@@ -164,7 +174,7 @@ fn a_hint_seals_the_request_to_its_custodian() {
     let sealed = object.sealed().unwrap();
     let kid = atem_client::keys::enc_kid(&book.public("dev-phone/enc")).unwrap();
     let info =
-        push::cred_request_seal_info(&key(&log), NOW, NOW + WINDOW, "dev-phone", &kid).unwrap();
+        CredRequestHint::seal_info(&key(&log), NOW, NOW + WINDOW, "dev-phone", &kid).unwrap();
     let opened = book
         .provider
         .hpke_open(&phone, &sealed.enc, &sealed.ct, &info, b"")
@@ -204,7 +214,7 @@ fn the_sealed_plaintext_is_exactly_the_request() {
     let object = hint_to(&book, &log, "dev-phone");
     let kid = atem_client::keys::enc_kid(&book.public("dev-phone/enc")).unwrap();
     let info =
-        push::cred_request_seal_info(&key(&log), NOW, NOW + WINDOW, "dev-phone", &kid).unwrap();
+        CredRequestHint::seal_info(&key(&log), NOW, NOW + WINDOW, "dev-phone", &kid).unwrap();
     let open = |text: &str| {
         let sealed = atem_client::hpke::seal(
             book.public("dev-phone/enc").as_32().unwrap(),
@@ -249,12 +259,13 @@ fn the_sealed_plaintext_is_exactly_the_request() {
         assert!(open(&text).is_err(), "{what}");
     }
 
-    let build = |key: &CredRequestKey, request: &CredRequest, at: u64| {
-        push::cred_request_hint(
+    let build = |key: &EpisodeKey, request: &CredRequest, at: u64| {
+        CredRequestHint::sign_open(
             &book.provider,
             &host(),
             key,
             at,
+            at.saturating_add(WINDOW),
             "dev-phone",
             &book.public("dev-phone/enc"),
             request,
@@ -265,14 +276,16 @@ fn the_sealed_plaintext_is_exactly_the_request() {
         ..request()
     };
     assert!(build(&key(&log), &blank, NOW).is_err());
-    let another = CredRequestKey::new(&log, "host-a", 1, OTHER_ID);
+    let another = EpisodeKey::new(&log, "host-a", 1, OTHER_ID);
     assert!(build(&another, &request(), NOW).is_err());
-    let v5 = CredRequestKey::new(&log, "host-a", 1, V5);
+    let v5 = EpisodeKey::new(&log, "host-a", 1, V5);
     assert!(
-        push::cred_request_resolved_hint(
+        CredRequestHint::sign_resolved(
             &book.provider,
             &host(),
             &v5,
+            NOW,
+            NOW + WINDOW,
             CredRequestReason::Ended,
             NOW
         )
@@ -291,10 +304,13 @@ fn the_resolved_hint() {
     let log = log_l(&v);
     let at = NOW + 7 * 3_600_000;
     assert_eq!(
-        CredRequestReason::ALL.map(CredRequestReason::as_str),
+        CredRequestReason::ALL
+            .iter()
+            .map(|r| r.as_str())
+            .collect::<Vec<_>>(),
         ["approved", "denied", "ended"]
     );
-    for reason in CredRequestReason::ALL {
+    for reason in CredRequestReason::ALL.iter().copied() {
         let object = resolved(&book, &log, reason, at);
         let body = object.body();
         assert_eq!(body["state"], "resolved");
@@ -429,7 +445,9 @@ fn a_hint_is_refused_by_the_first_rule_it_breaks() {
             o.insert("ct".into(), from["ct"].clone());
         }
         let object = SignedObject::parse(wire.to_string().as_bytes()).unwrap();
-        HintBook::new().offer_cred_request(verify(&object, &log, NOW, Verifier::Client))
+        HintBook::new()
+            .cred_requests
+            .offer(verify(&object, &log, NOW, Verifier::Client))
     };
     let mac = hint_to(&book, &log, "dev-mac");
     for refused in [
@@ -444,7 +462,10 @@ fn a_hint_is_refused_by_the_first_rule_it_breaks() {
     let reported = CredRequestHint::verify_reporting(&res, &log, stale_at, Verifier::Client);
     assert_eq!(
         reported.err().map(|(_, id)| id.map(|i| *i)),
-        Some(Some(Identity::CredRequestResolved { key: key(&log) }))
+        Some(Some(Identity::EpisodeResolved {
+            kind: EpisodeKind::CredRequest,
+            key: key(&log)
+        }))
     );
     let reported = CredRequestHint::verify_reporting(&by_another, &log, NOW, Verifier::Client);
     assert!(reported.err().unwrap().1.is_none());
@@ -518,8 +539,10 @@ fn the_ack_entries() {
         let identity = Identity::from_ack(ack).unwrap();
         assert_eq!(&identity.to_ack(), ack);
         assert_eq!(identity.key(), None);
-        assert_eq!(identity.unlock_key(), None);
-        assert_eq!(identity.cred_request_key(), Some(&key(&log)));
+        assert_eq!(
+            identity.episode(),
+            Some((EpisodeKind::CredRequest, &key(&log)))
+        );
     }
     type Edit<'a> = &'a dyn Fn(&mut Value);
     let edits: [(&str, &Value, Edit); 5] = [
@@ -554,24 +577,30 @@ fn the_book() {
     let res = client(&res, ended);
 
     let mut b = HintBook::new();
-    assert_eq!(b.offer_cred_request(open.clone()), Ok(Accepted::Accepted));
-    assert_eq!(b.offer_cred_request(open.clone()), Ok(Accepted::Idempotent));
-    assert_eq!(b.offer_cred_request(again), Err(PushRefusal::Duplicate));
-    assert_eq!(b.stored_cred_request(open.object()), Some(&open));
-    assert!(!b.is_cred_request_resolved(&key(&log)));
+    assert_eq!(b.cred_requests.offer(open.clone()), Ok(Accepted::Accepted));
+    assert_eq!(
+        b.cred_requests.offer(open.clone()),
+        Ok(Accepted::Idempotent)
+    );
+    assert_eq!(b.cred_requests.offer(again), Err(PushRefusal::Duplicate));
+    assert_eq!(b.cred_requests.stored(open.object()), Some(&open));
+    assert!(!b.cred_requests.is_resolved(&key(&log)));
     // The open hint's window ends; the request's resolved hint, hours
     // later, still reads and resolves it.
     b.prune(NOW + WINDOW + 300_000);
-    assert_eq!(b.stored_cred_request(open.object()), None);
-    assert_eq!(b.offer_cred_request(res.clone()), Ok(Accepted::Accepted));
-    assert!(b.is_cred_request_resolved(&key(&log)));
+    assert_eq!(b.cred_requests.stored(open.object()), None);
+    assert_eq!(b.cred_requests.offer(res.clone()), Ok(Accepted::Accepted));
+    assert!(b.cred_requests.is_resolved(&key(&log)));
     assert_eq!(
-        b.offer_cred_request(open),
+        b.cred_requests.offer(open),
         Ok(Accepted::IgnoredAfterResolved)
     );
-    assert!(!b.is_cred_request_resolved(&CredRequestKey::new(&log, "host-a", 1, OTHER_ID)));
+    assert!(
+        !b.cred_requests
+            .is_resolved(&EpisodeKey::new(&log, "host-a", 1, OTHER_ID))
+    );
     b.prune(ended + WINDOW + 300_000);
-    assert!(!b.is_cred_request_resolved(&key(&log)));
+    assert!(!b.cred_requests.is_resolved(&key(&log)));
 }
 
 /// The relay pushes it as it does an unlock's: the desktop at once, a phone
@@ -620,7 +649,10 @@ fn the_relay_ledger() {
     assert_eq!(verdict, Verdict::Accepted);
     assert_eq!(
         identity,
-        Some(Identity::CredRequestResolved { key: key(&log) })
+        Some(Identity::EpisodeResolved {
+            kind: EpisodeKind::CredRequest,
+            key: key(&log)
+        })
     );
     let mut both = one("dev-mac", "replace");
     both.extend(one("dev-phone", "replace"));
@@ -648,7 +680,7 @@ fn the_outbox() {
     let hints = ["dev-mac", "dev-phone"]
         .map(|d| verify(&hint_to(&book, &log, d), &log, NOW, Verifier::Client));
     let mut outbox = Outbox::new();
-    let message = outbox.send_cred_request_hints(&hints, NOW);
+    let message = outbox.send_episode_hints(&hints, NOW);
     assert_eq!(message["op"], "push_hint");
     assert_eq!(message["hints"].as_array().unwrap().len(), 2);
     let resent = outbox.tick(NOW + push::RESEND_MS);
@@ -657,10 +689,10 @@ fn the_outbox() {
     assert_eq!(outbox.len(), 1);
     let res = resolved(&book, &log, CredRequestReason::Ended, NOW);
     let res = verify(&res, &log, NOW, Verifier::Client);
-    outbox.send_cred_request_hints(std::slice::from_ref(&res), NOW);
+    outbox.send_episode_hints(std::slice::from_ref(&res), NOW);
     outbox.on_ack(&[res.identity()]);
     assert!(outbox.is_empty());
-    outbox.send_cred_request_hints(&hints, NOW);
+    outbox.send_episode_hints(&hints, NOW);
     assert!(outbox.tick(NOW + WINDOW + 300_000).is_empty());
     assert!(outbox.is_empty());
 }
@@ -674,8 +706,8 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
     // dev-newmac becomes a custodian at head 13.
     let (at12, at13) = (custody_chain_at(12), custody_chain_at(13));
     let hb = KeyId::new("host-b/host_key");
-    let key_b = CredRequestKey::new(&at12, "host-b", 1, REQUEST_ID);
-    let mut host = HostCredRequest::new(key_b.clone(), request()).unwrap();
+    let key_b = EpisodeKey::new(&at12, "host-b", 1, REQUEST_ID);
+    let mut host = HostCredRequest::new(key_b.clone(), request(), NOW).unwrap();
     let devices = |host: &mut HostCredRequest, log: &Membership, now: u64| -> Vec<String> {
         host.open_hints(&book.provider, &hb, log, now)
             .unwrap()
@@ -712,14 +744,14 @@ fn the_host_signs_each_custodian_one_hint_and_one_resolved() {
     assert!(host.is_closed());
     assert_eq!(close(&mut host, later + 2), None, "once");
 
-    let mut host = HostCredRequest::new(key_b.clone(), request()).unwrap();
+    let mut host = HostCredRequest::new(key_b.clone(), request(), NOW).unwrap();
     close(&mut host, NOW);
     assert!(devices(&mut host, &at12, NOW).is_empty(), "closed");
-    let mut host = HostCredRequest::new(key_b, request()).unwrap();
+    let mut host = HostCredRequest::new(key_b, request(), NOW).unwrap();
     assert!(devices(&mut host, &at12, NOW + DAY).is_empty(), "24 hours");
 
-    let another = CredRequestKey::new(&at12, "host-b", 1, OTHER_ID);
-    assert!(HostCredRequest::new(another, request()).is_err());
+    let another = EpisodeKey::new(&at12, "host-b", 1, OTHER_ID);
+    assert!(HostCredRequest::new(another, request(), NOW).is_err());
 }
 
 // ============================== r9-vectors-push-hint's cred_* entries
@@ -770,18 +802,19 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
     let log = log_l(&Vectors::load());
     let now = push_now();
     let [r1, r2] = vec_requests(now);
-    let key_of = |r: &CredRequest| CredRequestKey::new(&log, "host-a", 1, &r.request_id);
+    let key_of = |r: &CredRequest| EpisodeKey::new(&log, "host-a", 1, &r.request_id);
     let mut hints = Vec::new();
     let mut details = Vec::new();
     let mut acks = Vec::new();
     let mut open = |name: &str, r: &CredRequest, created_at: u64, device: &str| {
         let label = format!("cred-{name}-{device}");
         let enc_key = book.public(&format!("{device}/enc"));
-        let object = push::cred_request_hint_with_ikm(
+        let object = CredRequestHint::sign_open_with_ikm(
             &book.provider,
             &host(),
             &key_of(r),
             created_at,
+            created_at + WINDOW,
             device,
             &enc_key,
             r,
@@ -791,7 +824,7 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
         let kid = atem_client::keys::enc_kid(&enc_key).unwrap();
         let sealed = object.sealed().unwrap();
         let info =
-            push::cred_request_seal_info(&key_of(r), created_at, created_at + WINDOW, device, &kid)
+            CredRequestHint::seal_info(&key_of(r), created_at, created_at + WINDOW, device, &kid)
                 .unwrap();
         details.push(json!({
             "request": name,
@@ -807,7 +840,8 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
         acks.push(
-            Identity::CredRequestOpen {
+            Identity::EpisodeOpen {
+                kind: EpisodeKind::CredRequest,
                 key: key_of(r),
                 device_id: device.into(),
             }
@@ -822,10 +856,12 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
         ("R1", &r1, CredRequestReason::Approved),
         ("R2", &r2, CredRequestReason::Ended),
     ] {
-        let object = push::cred_request_resolved_hint(
+        let object = CredRequestHint::sign_resolved(
             &book.provider,
             &host(),
             &key_of(r),
+            now + 22_000,
+            now + 22_000 + WINDOW,
             reason,
             now + 22_000,
         )
@@ -834,7 +870,13 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
             "request": name,
             "signing_input_hex": hex(object.signing_input().as_bytes()),
         }));
-        acks.push(Identity::CredRequestResolved { key: key_of(r) }.to_ack());
+        acks.push(
+            Identity::EpisodeResolved {
+                kind: EpisodeKind::CredRequest,
+                key: key_of(r),
+            }
+            .to_ack(),
+        );
         hints.push(object.to_json());
     }
     let wire = |i: usize| SignedObject::from_strict(&strict(&hints[i])).unwrap();
@@ -1071,11 +1113,12 @@ fn cred_push_vectors(book: &Book) -> std::collections::BTreeMap<&'static str, Va
     ] {
         case(name, hint, now, ["bad_sealed"; 2], &[], reason);
     }
-    let again = push::cred_request_hint_with_ikm(
+    let again = CredRequestHint::sign_open_with_ikm(
         &book.provider,
         &host(),
         &key_of(&r1),
         r1.created_at,
+        r1.created_at + WINDOW,
         "dev-phone",
         &book.public("dev-phone/enc"),
         &r1,
@@ -1263,11 +1306,12 @@ fn the_push_hint_files_cred_vectors() {
         let mut b = HintBook::new();
         for i in before.as_array().unwrap() {
             let o = &hints[i.as_u64().unwrap() as usize];
-            b.offer_cred_request(verify(o, &log, now, verifier))
+            b.cred_requests
+                .offer(verify(o, &log, now, verifier))
                 .unwrap();
         }
         CredRequestHint::verify(o, &log, now, verifier)
-            .and_then(|hint| b.offer_cred_request(hint))
+            .and_then(|hint| b.cred_requests.offer(hint))
             .map_or_else(|r| r.code().to_owned(), |_| "accepted".to_owned())
     };
     for c in list("cred_requested_invalid") {

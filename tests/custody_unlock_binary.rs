@@ -48,7 +48,7 @@ fn a_custodians_grant_over_r9_ends_the_unlock() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let unlock_id = hint.key().unlock_id.clone();
+    let unlock_id = hint.key().id.clone();
     link.open_for(&mut router, &rig, MAC, &[]);
     assert_eq!(link.recipients(&unlock_id), [KEEPER, MAC]);
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
@@ -109,7 +109,7 @@ fn no_custody_then_a_grant_and_resends_get_their_first_outcome() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let mac_hint = link.open_for(&mut router, &rig, MAC, &[]);
-    let unlock_id = mac_hint.key().unlock_id.clone();
+    let unlock_id = mac_hint.key().id.clone();
     let mut mac = Channel::open(&mut router, &rig, MAC);
     mac.get(&mut router, &rig, &mac_hint);
     let refusal = Custodian::refuse(DeniedCode::NoCustody);
@@ -165,7 +165,7 @@ fn the_owners_denial_ends_the_unlock() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let hint = link.open_for(&mut router, &rig, MAC, &[]);
-    let unlock_id = hint.key().unlock_id.clone();
+    let unlock_id = hint.key().id.clone();
     let mut mac = Channel::open(&mut router, &rig, MAC);
     mac.get(&mut router, &rig, &hint);
     assert_eq!(
@@ -201,7 +201,7 @@ fn automatic_refusals_only_until_it_expires() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let unlock_id = hint.key().unlock_id.clone();
+    let unlock_id = hint.key().id.clone();
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
     keeper.get(&mut router, &rig, &hint);
     assert_eq!(
@@ -255,14 +255,14 @@ fn a_custodian_promoted_mid_unlock_is_hinted_and_asked() {
         let mut link = Link::default();
         link.open_for(&mut router, &rig, MAC, &[])
     };
-    let unlock_id = first.key().unlock_id.clone();
+    let unlock_id = first.key().id.clone();
     let entry = rig.log.add_native(PHONE, &["control", "manage", "view"]);
     let carried = rig.carry(vec![entry]);
     assert!(carried.starts_with("Committed"), "{carried}");
     let mut router = Router::on(&rig.astation, rig.link);
     let mut link = Link::default();
     let hint = link.open_for(&mut router, &rig, PHONE, &[]);
-    assert_eq!(hint.key().unlock_id, unlock_id);
+    assert_eq!(hint.key().id, unlock_id);
     assert!(hint.created_at() > first.created_at());
     assert_eq!(hint.expires_at(), first.expires_at());
     let mut phone = Channel::open(&mut router, &rig, PHONE);
@@ -294,7 +294,7 @@ fn forbidden_and_stale_target() {
     let mut router = Router::on(&rig.astation, rig.link);
     let mut link = Link::default();
     let hint = link.open_for(&mut router, &rig, MAC, &[]);
-    let unlock_id = hint.key().unlock_id.clone();
+    let unlock_id = hint.key().id.clone();
     assert_eq!(
         link.recipients(&unlock_id),
         [MAC],
@@ -341,7 +341,7 @@ fn both_paths_at_once_the_first_grant_wins() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let hint = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let unlock_id = hint.key().unlock_id.clone();
+    let unlock_id = hint.key().id.clone();
     let request = link.until(&mut router, &rig, "the link's unlockRequest", |l| {
         l.requests.first().cloned()
     });
@@ -449,7 +449,7 @@ fn the_retrys_two_unlock_ids_are_both_resolved() {
     let mut link = Link::default();
     let cli = Cli::start(&rig);
     let first = link.open_for(&mut router, &rig, KEEPER, &[]);
-    let first_id = first.key().unlock_id.clone();
+    let first_id = first.key().id.clone();
     let mut keeper = Channel::open(&mut router, &rig, KEEPER);
     let first_pending = UnlockPending::from_data(&keeper.get(&mut router, &rig, &first)).unwrap();
     let held = Denied::new(
@@ -466,7 +466,7 @@ fn the_retrys_two_unlock_ids_are_both_resolved() {
         "recorded"
     );
     let retry = link.open_for(&mut router, &rig, KEEPER, &[&first_id]);
-    let retry_id = retry.key().unlock_id.clone();
+    let retry_id = retry.key().id.clone();
     assert_ne!(retry_id, first_id);
     assert_eq!(link.recipients(&retry_id), [KEEPER, MAC]);
     let pending = UnlockPending::from_data(&keeper.get(&mut router, &rig, &retry)).unwrap();

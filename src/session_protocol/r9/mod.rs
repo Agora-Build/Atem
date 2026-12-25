@@ -3336,7 +3336,7 @@ impl R9Host {
         };
         let plain = atem_client::push::UnlockPlain { request_hash };
         self.push
-            .unlock_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+            .unlock_opened(key, created_at, plain, signer_of(&parts.list), wall)
     }
 
     /// These unlocks ended (`reason`): each one's resolved hint, once.
@@ -3381,14 +3381,14 @@ impl R9Host {
             return Err(push::NO_LIST.to_string());
         };
         let pin = m.pin_of();
-        let key = atem_client::push::KeyNeedKey::new(
+        let key = atem_client::push::EpisodeKey::new(
             m.membership(),
             &pin.host_id,
             pin.host_trust_gen,
             need_id,
         );
         self.push
-            .key_need_opened(key, created_at, &plain, signer_of(&parts.list), wall)
+            .key_need_opened(key, created_at, plain, signer_of(&parts.list), wall)
     }
 
     /// These key needs ended (`reason`): each one's resolved hint, once.
@@ -4197,12 +4197,15 @@ pub(crate) fn keys_manager(
 /// An unlock's push identity on this host (R9.9, `unlock_requested`): the
 /// pinned list's account and genesis, this host and its trust generation,
 /// the `unlock_id`.
-fn unlock_push_key(list: &DeviceList<'_>, unlock_id: &str) -> Option<atem_client::push::UnlockKey> {
+fn unlock_push_key(
+    list: &DeviceList<'_>,
+    unlock_id: &str,
+) -> Option<atem_client::push::EpisodeKey> {
     let DeviceList::Open { m, .. } = list else {
         return None;
     };
     let pin = m.pin_of();
-    Some(atem_client::push::UnlockKey::new(
+    Some(atem_client::push::EpisodeKey::new(
         m.membership(),
         &pin.host_id,
         pin.host_trust_gen,

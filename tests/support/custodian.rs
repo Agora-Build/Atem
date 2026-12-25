@@ -320,7 +320,7 @@ impl Link {
         self.until(router, rig, &format!("{device}'s hint"), |link| {
             link.hints
                 .iter()
-                .find(|h| custodian.is_mine(h) && !skip.contains(&h.key().unlock_id.as_str()))
+                .find(|h| custodian.is_mine(h) && !skip.contains(&h.key().id.as_str()))
                 .cloned()
         })
     }
@@ -330,7 +330,7 @@ impl Link {
     pub fn resolved(&mut self, router: &mut Router, rig: &Rig, unlock_id: &str) -> UnlockReason {
         self.until(router, rig, &format!("{unlock_id} resolved"), |link| {
             link.hints.iter().find_map(|h| match h.state() {
-                UnlockHintState::Resolved { reason, .. } if h.key().unlock_id == unlock_id => {
+                UnlockHintState::Resolved { reason, .. } if h.key().id == unlock_id => {
                     Some(*reason)
                 }
                 _ => None,
@@ -343,7 +343,7 @@ impl Link {
         let mut devices: Vec<String> = self
             .hints
             .iter()
-            .filter(|h| h.key().unlock_id == unlock_id)
+            .filter(|h| h.key().id == unlock_id)
             .filter_map(|h| match h.state() {
                 UnlockHintState::Open { device_id, .. } => Some(device_id.clone()),
                 UnlockHintState::Resolved { .. } => None,
@@ -414,7 +414,7 @@ impl Channel {
         let plain = self.custodian.open(hint, &rig.log);
         let (_, frame) = self
             .attached
-            .send_unlock_get(&hint.key().unlock_id, &plain, client_ms())
+            .send_unlock_get(&hint.key().id, &plain, client_ms())
             .unwrap();
         self.reply(router, &frame)
     }
@@ -446,7 +446,7 @@ impl Channel {
         let body = self
             .custodian
             .answer(&pending, copy.as_deref(), &rig.log, wall_ms());
-        self.answer(router, &hint.key().unlock_id, &body)
+        self.answer(router, &hint.key().id, &body)
     }
 }
 
