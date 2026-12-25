@@ -177,12 +177,14 @@ pub enum Change {
     },
 }
 
-/// What the signer's key provider is asked for a commit's statements.
+/// What the signer's key provider is asked for a commit's statements, or
+/// for a host lock statement ([`super::host_lock`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Confirmation {
     /// No confirmation: the commit only gives a connection a new secret
     /// (its public fields and its sessions as committed), takes sessions
-    /// away, or lists connections with no scope.
+    /// away, or lists connections with no scope; the host lock statement
+    /// moves no flag toward access.
     Routine,
     /// The owner's fresh confirmation, never a cached approval.
     Fresh,

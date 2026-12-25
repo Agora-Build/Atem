@@ -20,7 +20,11 @@ pub enum AtemError {
     /// `check_resigned_copy`'s refusals too: `malformed`, `not_a_stop`,
     /// `original_invalid`, `copy_invalid`, `same_record_id`,
     /// `intent_mismatch`, `feed_mismatch` (`detail`: what the refusal
-    /// names); `resigned_copy_codes()` lists them.
+    /// names); `resigned_copy_codes()` lists them. And
+    /// `verify_removed_host_route`'s, the route proof's ten in its order:
+    /// `malformed`, `frozen`, `wrong_account`, `unknown_host`,
+    /// `bad_signature`, `stale_log`, `fork`, `nonce_mismatch`,
+    /// `room_mismatch`, `atem_id_mismatch`.
     Invalid { code: String, detail: String },
     /// A membership entry or chain the verifier refuses
     /// (`membership_invalid` details: `bad_signature`, `gap`,

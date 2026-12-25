@@ -481,7 +481,7 @@ fn every_workspace_result_reads_as_the_vectors_say() {
             .clone()
     };
     for (kind, request, count) in [
-        ("workspaces", "workspace_list", 73),
+        ("workspaces", "workspace_list", 76),
         ("browse", "workspace_browse_subdirectory", 44),
         ("workspace_deleted", "workspace_delete", 6),
         // A launch's status: a detail only on a failed launch (Stage 2).

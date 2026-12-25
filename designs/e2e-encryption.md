@@ -4596,8 +4596,12 @@ atem's signature check anyway.
 Astation, #236 7671136081; #236 review I2, I5, M1, M3):
 - **One statement per counter.** A manager never signs two different
   statements at one counter (a directory counter, or a scope's manifest
-  counter). A retry after a lost answer resends the same bytes it signed;
-  anything else takes the next counter.
+  counter) that a Station took or may have taken. A retry after a lost
+  answer resends the same bytes it signed. A commit a Station refused
+  outright, with the directory unmoved, is outside the rule: the manager
+  reads the directory again, drops the refused bytes and builds the next
+  commit at the same counters (agreed with Astation, #320 8053786038).
+  Anything else takes the next counter.
 - **Counters never restart.** A scope's manifest counter goes on from its
   highest, also after the scope is removed and made again under the same
   `scope_hmac`; the directory counter goes on for the account.
@@ -6268,7 +6272,8 @@ for Astation's confirmation, #236):
   `name_ct_hash`; the generator's read model checks the value's only. No
   vector separates them.
 - A repo key that isn't one `is_repo_key` takes (a label, a remote as
-  typed, an empty one, a `local:` one) gets no `scope_hmac` (`malformed`):
+  typed, an empty one, a `local:` one, one holding `@`, `:`, `?` or `#`)
+  gets no `scope_hmac` (`malformed`):
   a manager can't make one and a reader computes none. The same holds for
   a host id outside the id rule and a project id that isn't a lowercase
   UUID v4.

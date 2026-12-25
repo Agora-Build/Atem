@@ -110,7 +110,8 @@ pub fn service_key_fingerprint(auth_key: PublicKeyData) -> Result<String> {
 
 /// The repo key of a repository's `origin` remote
 /// (`github.com/agora-build/atem`; designs/projects.md §3); `None` for a
-/// remote with no host and path.
+/// remote with no host and path, and for one whose key would hold `@`,
+/// `:`, `?` or `#` (nothing is stripped or guessed).
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn repo_key_of_remote(url: String) -> Option<String> {
     atem_client::repo::repo_key_of_remote(&url)

@@ -36,7 +36,9 @@ model of R9.5's standing written here (`HeldModel`), and each hello
 refusal's next step (a waiting host's `busy` naming the recovery, a held
 host's naming the unknown action). On `r9-vectors-host-route`, the relay
 replies and `service_suspended` notices, read with readers written here
-from R9.7b and the delegated host-work design III.5. On
+from R9.7b and the delegated host-work design III.5, and its `removed`
+section, a removed host's proof (designs/projects.md section 10), every
+verdict derived by a model written here. On
 `r9-vectors-host-envelope`, every check's verdict and reason from the
 bytes, the device list and the receiver (II.4.2's checks 1 to 6 and
 II.4.4's, written here from host-work-v1 §11.5; two hosts exchange mail
@@ -8270,7 +8272,150 @@ def check_host_route(file, data, report, context):
     for vector in data["valid"]:
         with report.case(file, f"valid {vector['label']}") as case:
             check_valid(case, vector)
+    check_removed_routes(file, data, report, context)
     check_route_replies(file, data, report)
+
+
+def route_proof_body_ok(proof):
+    """Whether `proof` is exactly a route proof's `{body, sig}` (R9.7b): the
+    body's nine fields, its type and v, ids of 1 to 256 bytes, a 64-hex
+    genesis hash, a 32-byte nonce and a head `{seq >= 1, hash}`."""
+    def is_id(value):
+        return isinstance(value, str) and 1 <= len(value.encode("utf-8")) <= 256
+
+    def is_hash(value):
+        return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+    if not isinstance(proof, dict) or set(proof) != {"body", "sig"} or not isinstance(proof["sig"], str):
+        return False
+    body = proof["body"]
+    if not isinstance(body, dict) or set(body) != ROUTE_BODY_FIELDS:
+        return False
+    if body["type"] != ROUTE_BODY_TYPE or type(body["v"]) is not int or body["v"] != 1:
+        return False
+    if not all(is_id(body[field]) for field in ("account_id", "host_id", "atem_id", "room")):
+        return False
+    if not is_hash(body["genesis_hash"]):
+        return False
+    try:
+        if len(b64u_decode(body["nonce"])) != 32:
+            return False
+        b64u_decode(proof["sig"])
+    except ValueError:
+        return False
+    head = body["head"]
+    return (
+        isinstance(head, dict) and set(head) == {"seq", "hash"}
+        and type(head["seq"]) is int and head["seq"] >= 1 and is_hash(head["hash"])
+    )
+
+
+def removed_route_verdict(bodies, proof, nonce, room, atem_id):
+    """A removed host's proof (designs/projects.md section 10), judged from
+    the contract against the verifier's list `bodies` (never frozen here)
+    and its own challenge: ("ok", host_id, host_trust_gen, removed_at_seq)
+    or ("refused", code). The route proof's checks in R9.7b's order with
+    its codes, except the host: it must be one the list removed and hasn't
+    added again, and the signature must be by the key of its newest
+    add_host before that removal."""
+    if not route_proof_body_ok(proof):
+        return ("refused", "malformed")
+    body = proof["body"]
+    genesis = sha256(enc(["atem-membership-hash-v1", jcs(bodies[0])])).hex()
+    if body["account_id"] != bodies[0]["account_id"] or body["genesis_hash"] != genesis:
+        return ("refused", "wrong_account")
+    # The host's standing at the verifier's head: its newest add_host, and
+    # the remove_host after it, if any.
+    added, removed_at = None, None
+    for entry in bodies:
+        if entry["action"] == "add_host" and entry["host"]["host_id"] == body["host_id"]:
+            added, removed_at = entry["host"], None
+        elif entry["action"] == "remove_host" and entry["host_id"] == body["host_id"] and added is not None:
+            removed_at = entry["seq"]
+    if added is None or removed_at is None:
+        return ("refused", "unknown_host")
+    key = added["host_key"]
+    if not verify(key["alg"], b64u_decode(key["pub"]), b64u_decode(proof["sig"]), enc([ROUTE_LABEL, jcs(body)])):
+        return ("refused", "bad_signature")
+    head = body["head"]
+    if head["seq"] > len(bodies):
+        return ("refused", "stale_log")
+    if sha256(enc(["atem-membership-hash-v1", jcs(bodies[head["seq"] - 1])])).hex() != head["hash"]:
+        return ("refused", "fork")
+    if body["nonce"] != nonce:
+        return ("refused", "nonce_mismatch")
+    if body["room"] != room:
+        return ("refused", "room_mismatch")
+    if body["atem_id"] != atem_id:
+        return ("refused", "atem_id_mismatch")
+    return ("ok", body["host_id"], added["host_trust_gen"], removed_at)
+
+
+def check_removed_routes(file, data, report, context):
+    """The `removed` section: the two entries it chains on (their place,
+    hash and dev-mac's signature), and every case's verdict derived by
+    `removed_route_verdict` from the list its `chain` names, the file's
+    challenge and the relay's atem_id."""
+    mlog = context["membership_log"]
+    extra = {e["label"]: e for e in data["entries"]}
+    log_l = [v["entry"]["body"] for v in mlog["log"]]
+    challenge = data["challenge"]
+    removed = data["removed"]
+
+    def bodies(chain):
+        return log_l + [extra[label]["entry"]["body"] for label in chain]
+
+    chains = {tuple(v["chain"]) for v in removed["valid"] + removed["invalid"]}
+    with report.case(file, "removed: the chains") as case:
+        dev_mac = next(
+            body["member"]["auth_key"] for body in log_l
+            if body["action"] in ("genesis", "add") and body["member"]["device_id"] == "dev-mac"
+        )
+        for chain in sorted(chains):
+            base = list(log_l)
+            for label in chain:
+                e = extra[label]
+                body = e["entry"]["body"]
+                case.equal(body["prev_hash"], sha256(enc(["atem-membership-hash-v1", jcs(base[-1])])).hex(), f"{label} chains on {list(chain)}")
+                case.equal(body["seq"], len(base) + 1, f"{label} seq")
+                case.equal(sha256(enc(["atem-membership-hash-v1", jcs(body)])).hex(), e["entry_hash"], f"{label} entry_hash")
+                case.equal(body["signer"], "dev-mac", f"{label} signer")
+                case.check(
+                    verify(dev_mac["alg"], b64u_decode(dev_mac["pub"]), b64u_decode(e["entry"]["sig"]), enc(["atem-membership-entry-v1", jcs(body)])),
+                    f"{label} signed by dev-mac",
+                )
+                base.append(body)
+
+    def verdict(vector):
+        return removed_route_verdict(
+            bodies(vector["chain"]), vector["message"]["proof"],
+            challenge["message"]["nonce"], challenge["room"], challenge["atem_id"],
+        )
+
+    for vector in removed["valid"]:
+        with report.case(file, f"removed valid {vector['label']}") as case:
+            expect = vector["expect"]
+            case.equal(sorted(expect), ["host_id", "host_trust_gen", "removed_at_seq"], "expect's fields")
+            case.equal(verdict(vector), ("ok", expect["host_id"], expect["host_trust_gen"], expect["removed_at_seq"]), "the verdict")
+            removing = bodies(vector["chain"])[expect["removed_at_seq"] - 1]
+            case.equal((removing["action"], removing.get("host_id")), ("remove_host", expect["host_id"]), "the removing entry")
+    for vector in removed["invalid"]:
+        with report.case(file, f"removed invalid {vector['label']}") as case:
+            case.equal(verdict(vector), ("refused", vector["code"]), "the verdict")
+    with report.case(file, "removed: coverage") as case:
+        codes = {v["code"] for v in removed["invalid"]}
+        case.equal(codes, set(ROUTE_REFUSAL_CODES) - {"frozen"}, "every code but frozen (a verifier's own state)")
+        unknown = [v for v in removed["invalid"] if v["code"] == "unknown_host"]
+
+        def standing(vector):
+            host_id = vector["message"]["proof"]["body"]["host_id"]
+            adds = [b for b in bodies(vector["chain"]) if b["action"] == "add_host" and b["host"]["host_id"] == host_id]
+            return "never" if not adds else "current"
+
+        case.equal({standing(v) for v in unknown}, {"never", "current"}, "unknown_host: a current host and one never added")
+        case.check(any(len(v["chain"]) == 0 for v in unknown), "a current host on log L alone")
+        gens = {v["expect"]["host_trust_gen"] for v in removed["valid"]}
+        case.check(len(gens) >= 2, "removed at two trust generations")
 
 
 # The relay's verdicts on a proof (R9.7b) and the Station's notice on an open
@@ -10654,15 +10799,22 @@ def ref_pattern_ok(v):
 
 
 def repo_key_ok(v):
-    """A repo's project key: `<host>/<path>`, 1-1024 bytes of printable
-    ASCII but space and A-Z, the host non-empty without `:` or `@`, the path
-    non-empty and not ending in `/` (Atem's reading)."""
-    if not isinstance(v, str) or not 1 <= len(v.encode()) <= MAX_ROOT_PATH_BYTES:
-        return False
-    if not all(0x21 <= ord(c) <= 0x7E and not "A" <= c <= "Z" for c in v) or "/" not in v:
+    """A repo key (designs/projects.md section 3), the one rule: exactly
+    what the shared core makes of some Git remote. So `<host>/<path>` with a
+    host and a path, no `A`-`Z`, the path with no outer `/` and no `.git`
+    ending, no control (Cc) or format (Cf) character, no White_Space and
+    none of `@`, `:`, `?` and `#`; on this wire at most 1024 bytes."""
+    if not isinstance(v, str) or len(v.encode()) > MAX_ROOT_PATH_BYTES or "/" not in v:
         return False
     host, path = v.split("/", 1)
-    return host != "" and ":" not in host and "@" not in host and path != "" and not path.endswith("/")
+    return (
+        host != ""
+        and path != ""
+        and not path.startswith("/")
+        and not path.endswith("/")
+        and not path.endswith(".git")
+        and not any("A" <= c <= "Z" or c in "@:?#" or c in WHITE_SPACE or is_control(c) or is_format(c) for c in v)
+    )
 
 
 def project_key_ok(v):
@@ -10990,6 +11142,33 @@ def check_host_work_workspaces(file, data, report):
                 and all(not c["valid"] for c in launches if isinstance(c["message"]["data"].get("workspace"), dict) and isinstance(c["message"]["data"]["workspace"].get("path"), str) and component in c["message"]["data"]["workspace"]["path"].split("/")),
                 f"a launch path with {what} refused",
             )
+        # A repo is a repo key by the one rule (designs/projects.md section
+        # 3), within this wire's 1024 bytes: each shape here, read or
+        # refused as that rule says.
+        repos = {
+            c["message"]["data"]["workspace"]["create"]["repo"]: c["valid"]
+            for c in launches
+            if isinstance(c["message"]["data"].get("workspace"), dict)
+            and isinstance(c["message"]["data"]["workspace"].get("create"), dict)
+            and isinstance(c["message"]["data"]["workspace"]["create"].get("repo"), str)
+            and sorted(c["message"]["data"]["workspace"]["create"]) == ["ref", "repo"]
+            and c["message"]["data"]["workspace"]["create"]["ref"] == {"branch": "main"}
+        }
+        for what, shape, valid in (
+            ("with `@` after the host", lambda r: "@" in r.split("/", 1)[-1] and ":" not in r, False),
+            ("with `:` after the host", lambda r: ":" in r.split("/", 1)[-1] and "@" not in r, False),
+            ("with `?`", lambda r: "?" in r, False),
+            ("with `#`", lambda r: "#" in r, False),
+            ("ending in `.git`", lambda r: r.endswith(".git") and "@" not in r, False),
+            ("with an outer `/` in its path", lambda r: "//" in r, False),
+            ("with White_Space", lambda r: any(ch in WHITE_SPACE for ch in r), False),
+            ("with a format character", lambda r: any(is_format(ch) for ch in r), False),
+            ("of 1025 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES + 1, False),
+            ("of 1024 bytes", lambda r: len(r.encode()) == MAX_ROOT_PATH_BYTES, True),
+            ("outside ASCII", lambda r: any(ord(ch) > 0x9F and ch not in WHITE_SPACE and not is_format(ch) for ch in r), True),
+        ):
+            found = [v for r, v in repos.items() if shape(r)]
+            case.check(found and all(v == valid for v in found), f"a repo {what} {'read' if valid else 'refused'}")
         for c in cases:
             case.equal(workspace_request_ok(text_of(c)), c["valid"], f"{c['name']}: {'read' if c['valid'] else 'refused'}")
     with report.case(file, "workspace results") as case:
@@ -11383,7 +11562,17 @@ ITEM_REASONS = {
 # A Paused task's reasons while its turn is alive; with the others it is over.
 ITEM_TURN_ALIVE = ("waiting for approval", "waiting for an answer")
 ITEM_KINDS = ("message", "task")
-ITEM_FEATURES = {"work_resume": "host.work", "work_done": "host.work", "activity_list": "host.activity"}
+# §4.2 "Features": the feature a host lists to serve each request. A cancel,
+# a task's query and a message's query need none beyond the one hosting lists
+# for them already.
+ITEM_FEATURES = {
+    "work_resume": "host.work", "work_done": "host.work", "activity_list": "host.activity",
+    "work_cancel": "host.work", "work_query": "host.work", "message_query": "host.messages",
+    "work_interrupt": "host.work",
+}
+# A `work_interrupt` with `rollback` goes only to a host listing this too
+# (host-work-v1 §11.2).
+ITEM_ROLLBACK_FEATURE = "host.interrupt_rollback"
 MAX_ITEM_SESSIONS = 32  # the agents one message reaches (host-work-v1 §5)
 MAX_ACTIVITY_ENTRIES = 64
 MAX_ITEM_ADDRESS_BYTES = 32 + 1 + 128 + 1 + 256 + 1 + 16
@@ -11485,21 +11674,23 @@ def item_state_read(o):
     return status, reason, o["n"]
 
 
-def item_state_why(kind, status, reason, n, listed):
+def item_state_why(kind, status, reason, n, receipt):
     """What holds of a status, its reason and its counter wherever they
-    stand: the status one the item's kind has; outside the activity list
-    (`listed`) one a receipt carries; Paused and Cancelled always with a
-    reason. `n` is 0 before the target's first receipt: always with Sent
-    and Relayed, a sender's own record, and in the list with a Cancelled
-    the sending host recorded itself; every other status has `n` from 1."""
-    if (kind is not None and not ITEM_STATUS[status][kind]) or (not listed and not ITEM_STATUS[status]["receipt"]):
+    stand: the status one the item's kind has; Paused and Cancelled always
+    with a reason. One rule for `n`: Sent and Relayed only with 0, and 0
+    only with Sent, Relayed or Cancelled: a sending host's own statuses,
+    held before the target's first receipt (a Cancelled it recorded
+    itself). An item's status in an answer and an activity entry carry
+    them; a receipt (`receipt`) never does: its status is one a receipt
+    carries and its `n` counts from 1."""
+    if (kind is not None and not ITEM_STATUS[status][kind]) or (receipt and not ITEM_STATUS[status]["receipt"]):
         return "status"
     if reason is None and status in ("paused", "cancelled"):
         return "reason"
     if status in ("sent", "relayed"):
         n_ok = n == 0
     else:
-        n_ok = n >= 1 or (listed and status == "cancelled")
+        n_ok = n >= 1 or (not receipt and status == "cancelled")
     return None if n_ok else "n"
 
 
@@ -11603,7 +11794,7 @@ def receipt_why(plain):
         return "at"
     if not is_uuid(value["id"], 4):
         return "id"
-    why = item_state_why(None, status, reason, n, False)
+    why = item_state_why(None, status, reason, n, True)
     if why:
         return why
     if "answer" in value and not (
@@ -11689,12 +11880,17 @@ def item_target_why(value):
 
 
 def item_request_why(message):
-    """A whole `work_resume`, `work_done` or `activity_list` request (§9,
+    """A whole `work_resume`, `work_done`, `activity_list`, `work_cancel`,
+    `work_query`, `message_query` or `work_interrupt` request (§4.2, §9,
     §12), `{"type":"session","data":{...}}`: why its `data` is refused, or
-    None. Within a request's bound, one of the three ops, the op's exact
+    None. Within a request's bound, one of the seven ops, the op's exact
     members (never null), v 1, a UUID v4 id, the host triple; a decision
     names its task and its `request_id` (UUID v4s), a list optionally one
-    project and its cursor `after`."""
+    project and its cursor `after`; a cancel, a query and an interrupt name
+    their item by a UUID v4 (`message_id` for a message's query, `task_id`
+    for the others, a cancel's the id of a task or of a message); an
+    interrupt's optional `rollback` is exactly `{task_id}`, a UUID v4 other
+    than the interrupted task's."""
     if not (isinstance(message, dict) and sorted(message) == ["data", "type"] and message["type"] == "session"):
         return "not a session message"
     d = message["data"]
@@ -11705,6 +11901,12 @@ def item_request_why(message):
         why = _item_members(d, ["v", "op", "id", "host", "task_id", "request_id"])
     elif op == "activity_list":
         why = _item_members(d, ["v", "op", "id", "host", "after"], ["project_id"])
+    elif op in ("work_cancel", "work_query"):
+        why = _item_members(d, ["v", "op", "id", "host", "task_id"])
+    elif op == "message_query":
+        why = _item_members(d, ["v", "op", "id", "host", "message_id"])
+    elif op == "work_interrupt":
+        why = _item_members(d, ["v", "op", "id", "host", "task_id"], ["rollback"])
     else:
         return "op" if isinstance(d, dict) else "not an object"
     if why:
@@ -11719,10 +11921,25 @@ def item_request_why(message):
         if "project_id" in d and not is_uuid(d["project_id"], 4):
             return "project_id"
         return None if safe_int(d["after"]) else "after"
-    for key in ("task_id", "request_id"):
-        if not is_uuid(d[key], 4):
-            return key
+    if op == "message_query":
+        return None if is_uuid(d["message_id"], 4) else "message_id"
+    if not is_uuid(d["task_id"], 4):
+        return "task_id"
+    if op in ("work_resume", "work_done"):
+        return None if is_uuid(d["request_id"], 4) else "request_id"
+    if "rollback" in d:
+        r = d["rollback"]
+        if not (isinstance(r, dict) and sorted(r) == ["task_id"] and is_uuid(r["task_id"], 4) and r["task_id"] != d["task_id"]):
+            return "rollback"
     return None
+
+
+def item_request_available(message, features):
+    """Whether a host whose welcome lists `features` is sent the request
+    (read): its feature, and for a `work_interrupt` with `rollback`
+    `host.interrupt_rollback` too."""
+    d = message["data"]
+    return ITEM_FEATURES[d["op"]] in features and ("rollback" not in d or ITEM_ROLLBACK_FEATURE in features)
 
 
 def activity_entry_why(value):
@@ -11788,7 +12005,7 @@ def activity_entry_why(value):
         )
     if not to_ok:
         return "to"
-    return item_state_why(value["kind"], status, reason, n, True)
+    return item_state_why(value["kind"], status, reason, n, False)
 
 
 def item_result_why(value):
@@ -11823,7 +12040,7 @@ def item_result_why(value):
 
 
 def item_response_why(data):
-    """A `host_work_result` (its data) answering one of the three requests:
+    """A `host_work_result` (its data) answering one of the seven requests:
     exactly `v` 1, `op`, `id`, `re`, `host`, `attachment_gen`, `channel_id`
     and `result`."""
     bad = "invalid host work result"
@@ -11849,15 +12066,24 @@ def item_response_why(data):
 
 def item_result_answers(request, result):
     """Whether a result (its data, read) answers a request (the whole
-    message, read): its `re` and host triple; then the decided task's own
-    status, or a page that follows the cursor asked with: every entry after
-    it, `next` never behind it and ahead of it when `more`, and with a
-    project asked for only that project's entries."""
+    message, read): its `re` and host triple; then the status of the item
+    the request names: a task's for a decision, a `work_query` and a
+    `work_interrupt` (never its rollback task's), a task's or a message's
+    for a `work_cancel`, a message's for a `message_query`, which alone may
+    come with the message's content (§4.3); or a page that follows the
+    cursor asked with: every entry after it, `next` never behind it and
+    ahead of it when `more`, and with a project asked for only that
+    project's entries."""
     d, body = request["data"], result["result"]
     if result["re"] != d["id"] or result["host"] != d["host"]:
         return False
     if body["kind"] == "item":
-        return d["op"] in ("work_resume", "work_done") and body["item"]["id"] == d["task_id"] and body["item"]["kind"] == "task"
+        item, op = body["item"], d["op"]
+        if op == "message_query":
+            return item["id"] == d["message_id"] and item["kind"] == "message"
+        if op == "work_cancel":
+            return item["id"] == d["task_id"] and "text" not in item
+        return op in ("work_resume", "work_done", "work_query", "work_interrupt") and item["id"] == d["task_id"] and item["kind"] == "task"
     if d["op"] != "activity_list":
         return False
     entries, after = body["entries"], d["after"]
@@ -11953,13 +12179,21 @@ def check_items(file, data, report):
     with report.case(file, "items: coverage") as case:
         read = [c["result"]["item"] for c in data["items"]]
         for kind in ITEM_KINDS:
-            want = {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"] and ITEM_STATUS[s][kind]}
-            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status a receipt carries")
+            want = {s for s in ITEM_STATUS if ITEM_STATUS[s][kind]}
+            case.equal({i["status"] for i in read if i["kind"] == kind}, want, f"a {kind} in each status it can have")
+            # A sending host's own status, before the target's first receipt.
+            case.equal({i["status"] for i in read if i["kind"] == kind and i["n"] == 0}, {"sent", "relayed", "cancelled"}, f"a {kind} with n 0: sent, relayed and cancelled")
+        case.check(any(i["status"] == "cancelled" and i["n"] >= 1 for i in read), "a cancelled from a receipt, n from 1")
+        refused = [c["result"]["item"] for c in data["items_refused"] if c["why"] == "n" and isinstance(c["result"].get("item"), dict)]
+        case.check({i.get("status") for i in refused if i.get("n") == 0} >= {"delivered", "consumed", "working", "paused", "completed"}, "n 0 refused beside every other status")
+        case.check({i.get("status") for i in refused if type(i.get("n")) is int and i["n"] >= 1} >= {"sent", "relayed"}, "sent and relayed refused with n from 1")
         case.check(any("text" in i and "from_session" in i for i in read) and any("text" in i and "from_session" not in i for i in read), "a message to astation read, from a session and from the owner's terminal")
     group("receipts", receipt_why, lambda c: c["plain"])
     with report.case(file, "receipts: coverage") as case:
         read = [json.loads(c["plain"]) for c in data["receipts"]]
         case.equal({r["status"] for r in read}, {s for s in ITEM_STATUS if ITEM_STATUS[s]["receipt"]}, "each status a receipt carries")
+        refused = [json.loads(c["plain"]) for c in data["receipts_refused"] if c["why"] in ("status", "n") and c["plain"].startswith("{")]
+        case.check({(r["status"], c) for r in refused for c in [r["n"]]} >= {("sent", 0), ("relayed", 0), ("cancelled", 0)}, "a sending host's own statuses refused in a receipt")
         case.check(any("answer" in r for r in read) and any(r["status"] == "completed" and "answer" not in r for r in read), "completed with its answer, and with none")
     group("addresses", lambda text: item_address(text)[0], lambda c: c["text"])
     with report.case(file, "addresses: parts") as case:
@@ -11973,16 +12207,37 @@ def check_items(file, data, report):
         for c in data["requests"]:
             case.equal(item_request_why(c["message"]), None, f"{c['name']}: read")
             case.equal(ITEM_FEATURES[c["message"]["data"]["op"]], c["feature"], f"{c['name']}: its feature")
-        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the three requests")
+        case.equal({c["message"]["data"]["op"] for c in data["requests"]}, set(ITEM_FEATURES), "each of the seven requests")
+        asked = {(c["message"]["data"]["task_id"], "rollback" in c["message"]["data"]) for c in data["requests"] if c["message"]["data"]["op"] == "work_interrupt"}
+        case.equal({rollback for _, rollback in asked}, {True, False}, "an interrupt with a rollback, and one without")
+        cancelled = {c["message"]["data"]["task_id"] for c in data["requests"] if c["message"]["data"]["op"] == "work_cancel"}
+        case.check(len(cancelled) >= 2, "a cancel of a task, and one of a message")
     with report.case(file, "requests_refused") as case:
         for c in data["requests_refused"]:
             case.equal(item_request_why(c["message"]), c["why"], f"{c['name']!r}")
     with report.case(file, "gates") as case:
         for g in data["gates"]:
-            case.check(sorted(g) == ["available", "features", "request"], f"{g.get('request')}: exactly its fields")
-            case.equal(ITEM_FEATURES[g["request"]] in g["features"], g["available"], f"{g['request']} with {g['features']}")
+            # `rollback: true` only: a `work_interrupt` that carries a
+            # `rollback`.
+            rollback = "rollback" in g
+            fields = ["available", "features", "request"] + (["rollback"] if rollback else [])
+            case.check(sorted(g) == fields, f"{g.get('request')}: exactly its fields")
+            case.check(not rollback or (g["rollback"] is True and g["request"] == "work_interrupt"), f"{g.get('request')}: a rollback only with an interrupt")
+            asked = [
+                c["message"] for c in data["requests"]
+                if c["message"]["data"]["op"] == g["request"] and ("rollback" in c["message"]["data"]) == rollback
+            ]
+            case.check(len(asked) >= 1, f"{g['request']}: a request of the file", f"rollback {rollback}")
+            for message in asked:
+                case.equal(item_request_available(message, g["features"]), g["available"], f"{g['request']} with {g['features']}")
         for op in ITEM_FEATURES:
             case.equal({g["available"] for g in data["gates"] if g["request"] == op}, {True, False}, f"{op}: both verdicts")
+        with_rollback = [g for g in data["gates"] if "rollback" in g]
+        case.equal({g["available"] for g in with_rollback}, {True, False}, "an interrupt with a rollback: both verdicts")
+        case.check(
+            any(not g["available"] and ITEM_FEATURES["work_interrupt"] in g["features"] for g in with_rollback),
+            "a rollback refused for want of host.interrupt_rollback alone",
+        )
     group("entries", activity_entry_why, lambda c: c["entry"])
     with report.case(file, "entries: coverage") as case:
         read = [c["entry"] for c in data["entries"]]
@@ -12001,6 +12256,16 @@ def check_items(file, data, report):
             case.check(item_request_why(c["request"]) is None and item_response_why(c["result"]) is None, f"{c['name']}: a request and a result that read")
             case.equal(item_result_answers(c["request"], c["result"]), c["answers"], f"{c['name']}: answers")
         case.equal({c["answers"] for c in data["answers"]}, {True, False}, "both verdicts")
+        for op in ITEM_FEATURES:
+            case.equal({c["answers"] for c in data["answers"] if c["request"]["data"]["op"] == op}, {True, False}, f"{op}: both verdicts")
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "message_query" and "text" in c["result"]["result"]["item"] for c in data["answers"]),
+            "a message's query answered with the message's content",
+        )
+        case.check(
+            any(c["answers"] and c["request"]["data"]["op"] == "work_cancel" and c["result"]["result"]["item"]["kind"] == "message" for c in data["answers"]),
+            "a cancel answered with a message's status",
+        )
     group("activity_changed", activity_changed_why, lambda c: c["message"])
 
 
