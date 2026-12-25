@@ -2382,7 +2382,7 @@ async fn vaults_are_sealed_while_the_one_before_is_posted_and_all_read_back() {
         ASTATION_ID.into(),
     )
     .with_encryption(device.paths.clone(), recorder.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     assert!(
         overlapped.load(Ordering::SeqCst),
         "vault 2 was sealed only after vault 1 was posted"
@@ -2594,7 +2594,7 @@ async fn a_vault_over_the_cap_is_resealed_in_calls_that_each_carry_its_summary()
     let fail = Arc::new(Mutex::new(None));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, recorder.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
 
     let bodies = rewrite_bodies(&log);
     assert!(bodies.len() >= 4, "{} calls", bodies.len());
@@ -2643,7 +2643,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         let fail = Arc::new(Mutex::new(Some((2, status))));
         let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
         let vault = vault_client(&base, &device, device.agent.clone());
-        let error = vault.migrate_encryption().await.unwrap_err();
+        let error = vault.migrate_encryption(&[]).await.unwrap_err();
         let text = format!("{error:#}");
         assert!(
             text.contains("vault v-1: re-sealing") && text.contains(&status.to_string()),
@@ -2661,7 +2661,7 @@ async fn a_call_refused_midway_fails_the_pass_and_the_next_pass_finishes() {
         );
 
         log.lock().unwrap().clear();
-        vault.migrate_encryption().await.unwrap();
+        vault.migrate_encryption(&[]).await.unwrap();
         let second: Vec<(u64, u64)> = rewrite_bodies(&log).iter().flat_map(rows_of).collect();
         let all: Vec<(u64, u64)> = rows.iter().map(|&(n, v, _)| (n as u64, v as u64)).collect();
         assert_eq!(
@@ -2704,7 +2704,7 @@ async fn an_entry_too_large_for_one_call_goes_alone_and_one_too_large_for_the_re
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
     for pass in 0..2 {
-        let error = vault.migrate_encryption().await.unwrap_err();
+        let error = vault.migrate_encryption(&[]).await.unwrap_err();
         let text = error.to_string();
         assert!(
             text.contains("vault v-1: entry 4 version 1 is too large for the relay to re-seal"),
@@ -2757,7 +2757,7 @@ async fn a_summary_too_large_for_the_relay_is_named() {
     let fail = Arc::new(Mutex::new(None));
     let (base, _log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    let error = vault.migrate_encryption().await.unwrap_err().to_string();
+    let error = vault.migrate_encryption(&[]).await.unwrap_err().to_string();
     assert!(
         error.contains("vault v-1: its summary is too large for the relay to re-seal"),
         "{error}"
@@ -2796,7 +2796,7 @@ async fn a_kid_change_between_calls_stops_the_vault_before_its_next_call() {
         ASTATION_ID.into(),
     )
     .with_encryption(paths, agent);
-    let error = vault.migrate_encryption().await.unwrap_err();
+    let error = vault.migrate_encryption(&[]).await.unwrap_err();
     assert!(
         format!("{error:#}").contains(crate::memory::crypto::KEY_CHANGED),
         "{error:#}"
@@ -4402,7 +4402,7 @@ async fn a_multi_entry_call_refused_as_too_large_goes_again_in_smaller_calls() {
     let fail = Arc::new(Mutex::new(Some((2, 413))));
     let (base, log) = stub_relay(rewriting_relay(vaults.clone(), PROXY_CAP, fail)).await;
     let vault = vault_client(&base, &device, device.agent.clone());
-    vault.migrate_encryption().await.unwrap();
+    vault.migrate_encryption(&[]).await.unwrap();
     let bodies = rewrite_bodies(&log);
     let first = rows_of(&bodies[0]).len();
     let refused = rows_of(&bodies[1]);

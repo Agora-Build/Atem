@@ -1503,7 +1503,7 @@ async fn live_context(
 /// sealed again under the counting kid, a row already under it is left as
 /// it is, and a row the relay served in plain text is skipped (never read
 /// or sealed: encryption is the only mode); then everything is read back.
-/// A memory row or skill version under a repo this host can't name is
+/// A memory row, skill version or vault under a repo this host can't name is
 /// left as it is (never rewritten or dropped) and counted: the rows left,
 /// the report's `remaining` (a host that can name them, or the directory
 /// of repo names, finishes them; a later pass after this host learns the
@@ -1573,12 +1573,12 @@ pub async fn migrate_account_in(
         .migrate_encryption(&known)
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault.migrate_encryption().await?;
+    vault.migrate_encryption(&known).await?;
     let left = knowledge
         .verify_encryption_migration()
         .await
         .map_err(|error| anyhow!(error.to_string()))?;
-    vault.verify_encryption_migration().await?;
+    let left = left + vault.verify_encryption_migration().await?;
     let after = live_context(astation_id, src, &agent).await?;
     if after.kid != encryption.kid || after.mode != EncryptionMode::Enabling {
         bail!(KEY_CHANGED);

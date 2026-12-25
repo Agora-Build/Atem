@@ -3393,8 +3393,8 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   (`EncryptionContext::learn_names`), and recorded. So a host that used a repo
   under another key names its rows under the older one, and one that never used
   it names it from the directory.
-- A memory row or skill version under a repo it still can't name stays as it
-  is: never rewritten or dropped, and the pass doesn't fail. A row under a
+- A memory row, skill version or vault under a repo it still can't name stays
+  as it is: never rewritten or dropped, and the pass doesn't fail. A row under a
   listed kid this host doesn't hold isn't left: it fails the pass, as any row
   under that kid does (its content can't be opened either), with the way to get
   the key, never counted as a repo this host never used
@@ -3403,9 +3403,9 @@ used a repo can't, so a pass migrates what it can name and reports the rest:
   learn that name, so it is dropped unread, never counted (a host that recorded
   the name moves it; "A row under a retired or unlisted kid", above).
 - The read-back counts the rows it finds so (not under the kid, under a
-  repo it can't name) and checks every other row as before; a row
-  already under the kid whose repo it can't name is checked, not
-  counted. The count is the report's `remaining`.
+  repo it can't name; a vault, whatever it holds, is one row) and checks
+  every other row as before; a row already under the kid whose repo it can't
+  name is checked, not counted. The count is the report's `remaining`.
 - `atem status`'s `Memory key:` line and the runtime's log say how many
   were left and why ("N rows under repos this host has never used; a
   host that used them, or the directory of repo names, finishes them"),
