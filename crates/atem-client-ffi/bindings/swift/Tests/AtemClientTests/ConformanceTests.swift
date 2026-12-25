@@ -5725,7 +5725,7 @@ final class ConformanceTests: XCTestCase {
                 }
                 let previous = CredSigned(statement: statement, signature: Data(count: 64))
                 try hlRefused(c, name) {
-                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, auto: true, time: 1, previous: previous,
+                    _ = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: true, autoUnlock: true, time: 1, previous: previous,
                         keyId: "mgr-1")
                 }
             }
@@ -5761,7 +5761,7 @@ final class ConformanceTests: XCTestCase {
                 // The previous statement, passed through as a Station gave it.
                 let previous: CredSigned? = (c["previous"] as? [String: Any]).map { credSigned($0) }
                 func build() throws -> HostLockRequest {
-                    try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, auto: auto, time: time, previous: previous,
+                    try HostLockRequest(log: list, signer: signer, hostId: hostId, locked: locked, autoUnlock: auto, time: time, previous: previous,
                         keyId: signer)
                 }
                 let e = o(c["expect"])
@@ -5839,13 +5839,13 @@ final class ConformanceTests: XCTestCase {
             try eq([routine, fresh, refused], [25, 23, 41])
             try eq(unchecked, [14, 7])
             // finish takes only the signer's signature over the held statement.
-            let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+            let request = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, autoUnlock: true, time: 7, previous: nil,
                 keyId: "mgr-1")
             let short = try credRefusal { _ = try request.finish(signature: Data(count: 63)) }
             try eq(short.0, "bad_signature")
             try eq(short.1, "a signature is 64 bytes")
             #if canImport(CryptoKit)
-            let other = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, auto: true, time: 7, previous: nil,
+            let other = try HostLockRequest(log: log, signer: "mgr-1", hostId: "dev-1", locked: false, autoUnlock: true, time: 7, previous: nil,
                 keyId: "mgr-old")
             try eq(try credRefusal { _ = try signHostLock(provider: managers, request: other) }.0, "bad_signature")
             #endif

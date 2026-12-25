@@ -510,6 +510,11 @@ mod imp {
     pub fn hold_writes() {
         let Some(dir) = faults_dir() else { return };
         let hold = dir.join("hold");
+        if hold.exists() {
+            // A write reached the hold: the fixture runner waits for this
+            // line before its next step.
+            used(dir, "held_write");
+        }
         while hold.exists() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
