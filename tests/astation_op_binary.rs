@@ -498,9 +498,9 @@ fn pair_asks_once_where_agents_may_start_before_it_connects() {
         "a runtime before the answer"
     );
     assert!(!file.exists());
-    // A bad folder: what is wrong with it, and the question again.
+    // A bad folder: the loader's line for it, and the question again.
     cli.send(b"work\r");
-    cli.shows("\"work\": must be an absolute path or");
+    cli.shows("folders: entry 1 (\"work\") skipped: must be an absolute path or");
     assert!(seen.try_recv().is_err(), "connected before a good answer");
     assert!(!file.exists());
     let folder = support::workspace_root(&sandbox.home);
