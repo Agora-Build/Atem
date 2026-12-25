@@ -77,3 +77,8 @@ cc = "1.0"
 [workspace]
 members = ["crates/atem-core", "crates/atem-core-ffi", "crates/atem-client", "crates/atem-client-ffi"]
 resolver = "3"
+
+# Debug builds optimize the libraries, not Atem's own code, which keeps its
+# checks: the debug test suites are mostly cryptography, 3 to 7 times faster so.
+[profile.dev.package."*"]
+opt-level = 2

@@ -240,8 +240,17 @@ impl Rig {
             rig.unlock();
         }
         rig.runtime = Some(rig.spawn());
-        // An unpaired runtime has no link until `atem pair` makes one.
-        if !setup.pairing {
+        if setup.pairing {
+            // An unpaired runtime has no link until `atem pair` makes one,
+            // and `atem pair` must find this runtime: with none listening it
+            // starts its own, which knows no fake Astation.
+            let socket = rig.sandbox.config().join("runtime.socket");
+            let deadline = Instant::now() + WAIT;
+            while !socket.exists() {
+                assert!(Instant::now() < deadline, "the runtime never listened");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        } else {
             rig.link = rig.next_link(0);
         }
         rig
