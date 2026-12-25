@@ -42,9 +42,6 @@ struct Rig {
     log: TestLog,
     /// The workers' PTY write faults (`ATEM_TEST_PTY_FAULTS`): `hold`.
     faults: PathBuf,
-    /// The project-hash table in place of the cred agent
-    /// (`ATEM_TEST_PROJECT_HASHES`, debug builds), when set.
-    projects: Option<PathBuf>,
 }
 
 impl Rig {
@@ -56,12 +53,6 @@ impl Rig {
 
     /// [`Rig::new`] with more entries in the device list.
     fn with(more: impl FnOnce(&mut TestLog)) -> Rig {
-        Self::build(more, None)
-    }
-
-    /// [`Rig::with`], the project-hash table `projects` standing in for
-    /// the cred agent.
-    fn build(more: impl FnOnce(&mut TestLog), projects: Option<PathBuf>) -> Rig {
         let sandbox = Sandbox::new();
         write_verified_pairing(&sandbox.config(), ACCOUNT, HOST, 1);
         let host_seed = secret("multi-device host seed");
@@ -88,7 +79,6 @@ impl Rig {
             runtime: None,
             log,
             faults,
-            projects,
         };
         rig.start();
         support::station::Online::checked(&rig.sandbox);
@@ -107,11 +97,6 @@ impl Rig {
             .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.astation.relay_base())
             .env("ATEM_TEST_PTY_FAULTS", &self.faults)
-            .envs(
-                self.projects
-                    .iter()
-                    .map(|p| ("ATEM_TEST_PROJECT_HASHES", p)),
-            )
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
             .stderr(log)
@@ -848,19 +833,19 @@ fn the_macs_link_drops_and_the_phone_goes_on_over_the_relay() {
     );
 }
 
-/// §R9.6 in the real runtime: a service whose scope names a launch
-/// project hash sees no session while no cred agent can make the hash
-/// (here none runs: "locked"), and its requests about the session are
-/// `unknown_session`, while an unscoped service sees the session. The
-/// runtime logs that project scopes are pending.
+/// §R9.6 in the real runtime (designs/projects.md §7): a service whose
+/// scope names a project, one that holds this host, sees no session (a
+/// session belongs to no project), and its requests about the session are
+/// `unknown_session`, while an unscoped service sees the session.
 #[test]
-fn a_project_scoped_bot_sees_nothing_while_the_cred_agent_is_locked() {
+fn a_project_scoped_bot_sees_no_session() {
     let wall = r9log::host_now().wall_ms;
     let rig = Rig::with(|log| {
+        let project = log.set_project("build", &[HOST], false);
         log.add_service_projects(
             "svc-proj",
             &[HOST],
-            Some(&["h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111"]),
+            Some(&[project.as_str()]),
             None,
             &["prompt", "view"],
             wall + 3_600_000,
@@ -895,222 +880,12 @@ fn a_project_scoped_bot_sees_nothing_while_the_cred_agent_is_locked() {
     );
     let refused = proj.wait(&mut router, |v| v["op"] == "error");
     assert_eq!(refused["code"], "unknown_session", "{refused}");
-    // Nothing comes later either (still locked).
+    // Nothing comes later either.
     let later = proj.gather(&mut router, Duration::from_millis(1_500));
     assert!(
         !later.iter().any(|v| v.to_string().contains(&sid)),
         "{later:?}"
     );
-    let deadline = Instant::now() + WAIT;
-    while !rig
-        .runtime_log()
-        .contains("project scopes under 0a0b0c0d pending")
-    {
-        assert!(Instant::now() < deadline, "{}", rig.runtime_log());
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Astation's N1 regression on the real runtime (§R9.6, PR #80 comment
-/// 6296544817): a project-scoped bot's scope names a kid no key is held
-/// for yet, so its first `list` shows nothing (pending, out of scope, the
-/// runtime logs it); once the key is there (here: the project-hash table
-/// stands in for the cred agent, `ATEM_TEST_PROJECT_HASHES`), the next try
-/// after `RETRY` (5 s) learns the hash, the runtime resends the registry
-/// and the bot's `list` shows the session. Once the key is gone again (no
-/// longer retained at the next check, `REVALIDATE`, 10 s), the session
-/// leaves the bot's list at once: an unsolicited `sessions` snapshot (no
-/// `re`) without it, at its next `seq` (§4; agreed with Astation, #120
-/// 7689564172). The in-process version on the real cred agent is
-/// `memory::k_agent_tests::project_scopes_learn_a_kid_installed_later_and_keep_matches_after_a_lock`.
-#[test]
-#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
-fn a_project_scope_follows_the_key_coming_and_going() {
-    const HASH: &str =
-        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-    let wall = r9log::host_now().wall_ms;
-    // An empty table: no key for 0a0b0c0d yet.
-    let dir = tempfile::tempdir().unwrap();
-    let table = dir.path().join("projects.json");
-    std::fs::write(&table, "{}").unwrap();
-    let rig = Rig::build(
-        |log| {
-            log.add_service_projects(
-                "svc-proj",
-                &[HOST],
-                Some(&[HASH]),
-                None,
-                &["prompt", "view"],
-                wall + 3_600_000,
-            );
-        },
-        Some(table.clone()),
-    );
-    let (sid, _fake) = rig.agent();
-    let mut router = Router::new(&rig.astation);
-    let mut proj = Dev::connect(
-        &mut router,
-        "proj",
-        "relay",
-        &rig.log,
-        &Identity::service("svc-proj", auth("svc-proj")),
-    );
-    proj.send(
-        &mut router,
-        json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
-    );
-    let sessions = proj.wait(&mut router, |v| v["op"] == "sessions");
-    assert_eq!(sessions["sessions"], json!([]), "{sessions}");
-    within("the runtime to log the pending scope", || {
-        rig.runtime_log()
-            .contains("project scopes under 0a0b0c0d pending")
-    });
-    // The key is there now (the session's launch project, `local:home`).
-    std::fs::write(
-        &table,
-        json!({"local:home": {"0a0b0c0d": HASH}}).to_string(),
-    )
-    .unwrap();
-    let changed = proj.wait(&mut router, |v| {
-        v["op"] == "session_changed" && v["descriptor"]["session_id"] == sid.as_str()
-    });
-    assert_eq!(
-        changed["descriptor"]["session_id"],
-        sid.as_str(),
-        "{changed}"
-    );
-    proj.send(
-        &mut router,
-        json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
-    );
-    let sessions = proj.wait(&mut router, |v| v["op"] == "sessions");
-    assert_eq!(
-        sessions["sessions"][0]["session_id"],
-        sid.as_str(),
-        "{sessions}"
-    );
-
-    // The key is gone: the snapshot without the session, unsolicited, the
-    // bot's registry messages running on with no gap.
-    std::fs::write(&table, "{}").unwrap();
-    let mut seqs = vec![sessions["seq"].as_u64().unwrap()];
-    let snapshot = loop {
-        let v = proj.wait(&mut router, |v| {
-            v["op"] == "sessions" || v["op"] == "session_changed"
-        });
-        seqs.push(v["seq"].as_u64().unwrap());
-        if v["op"] == "sessions" {
-            break v;
-        }
-    };
-    assert_eq!(snapshot["sessions"], json!([]), "{snapshot}");
-    assert!(snapshot.get("re").is_none(), "{snapshot}");
-    let unbroken: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
-    assert_eq!(seqs, unbroken, "no gap");
-    assert!(proj.a.registry().session(&sid).is_none());
-    assert_eq!(proj.a.registry().lists_requested(), 0);
-}
-
-/// A session's removal reaches a project-scoped bot that saw it, at its
-/// next `seq`, and so does its chat's close (§4, §R9.6): the runtime
-/// forgets the session's launch project only once every effect of the
-/// removal went out, filtered with the same hashes the session host
-/// decided it with. The bot sees the session once its hash is known and
-/// opens its chat; the worker dies (`interrupted`), the owner stops the
-/// session (removed), and every change of it reaches the bot in an
-/// unbroken run of its `seq`s, the last `state:"removed"`, then its
-/// conversation's `close{restarted}`.
-#[test]
-#[cfg_attr(not(debug_assertions), ignore = "debug-only test hooks")]
-fn a_project_scoped_bot_gets_its_sessions_removal_at_its_next_seq() {
-    const HASH: &str =
-        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-    let wall = r9log::host_now().wall_ms;
-    let dir = tempfile::tempdir().unwrap();
-    let table = dir.path().join("projects.json");
-    std::fs::write(&table, "{}").unwrap();
-    let rig = Rig::build(
-        |log| {
-            log.add_service_projects(
-                "svc-proj",
-                &[HOST],
-                Some(&[HASH]),
-                None,
-                &["prompt", "view"],
-                wall + 3_600_000,
-            );
-        },
-        Some(table.clone()),
-    );
-    let (sid, _fake) = rig.agent();
-    let mut router = Router::new(&rig.astation);
-    let mut proj = Dev::connect(
-        &mut router,
-        "proj",
-        "relay",
-        &rig.log,
-        &Identity::service("svc-proj", auth("svc-proj")),
-    );
-    proj.send(
-        &mut router,
-        json!({"type": "session", "data": {"v": 1, "op": "list", "id": uuid()}}),
-    );
-    let sessions = proj.wait(&mut router, |v| v["op"] == "sessions");
-    assert_eq!(sessions["sessions"], json!([]), "{sessions}");
-    std::fs::write(
-        &table,
-        json!({"local:home": {"0a0b0c0d": HASH}}).to_string(),
-    )
-    .unwrap();
-    let mine =
-        |v: &Value| v["op"] == "session_changed" && v["descriptor"]["session_id"] == sid.as_str();
-    let seen = proj.wait(&mut router, mine);
-    let mut seqs = vec![seen["seq"].as_u64().unwrap()];
-    let conversation = proj.open_chat(&mut router, &sid);
-    // The worker dies: the session is interrupted.
-    rig.sandbox.track();
-    let worker = rig
-        .sandbox
-        .records()
-        .into_iter()
-        .find(|rec| rec["session_id"] == sid.as_str())
-        .and_then(|rec| rec["worker_pid"].as_u64())
-        .unwrap();
-    unsafe {
-        libc::kill(worker as i32, libc::SIGKILL);
-    }
-    loop {
-        let changed = proj.wait(&mut router, mine);
-        seqs.push(changed["seq"].as_u64().unwrap());
-        if changed["descriptor"]["state"] == "interrupted" {
-            break;
-        }
-    }
-    // Its chat stays open until the removal.
-    let closed = |v: &Value| {
-        v["__type"] == "agentChat" && v["op"] == "close" && v["conversationId"] == conversation
-    };
-    for v in proj.gather(&mut router, Duration::from_millis(1_500)) {
-        assert!(!closed(&v), "closed before the removal: {v}");
-        if mine(&v) {
-            seqs.push(v["seq"].as_u64().unwrap());
-        }
-    }
-    // The owner stops it (once its agent is gone too): removed.
-    within("the session stopped and removed", || {
-        rig.sandbox.atem(&["agent", "stop", &sid]).2
-    });
-    loop {
-        let changed = proj.wait(&mut router, mine);
-        seqs.push(changed["seq"].as_u64().unwrap());
-        if changed["descriptor"]["state"] == "removed" {
-            break;
-        }
-    }
-    let unbroken: Vec<u64> = (seqs[0]..seqs[0] + seqs.len() as u64).collect();
-    assert_eq!(seqs, unbroken, "no gap");
-    let close = proj.wait(&mut router, closed);
-    assert_eq!(close["reason"], "restarted", "{close}");
 }
 
 // ── Astation's re-authentication of the link (R9.7a item 6) ──

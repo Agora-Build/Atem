@@ -114,7 +114,6 @@ fn rv_covered(
 /// again under it; the old store's owed results went aside with it.
 #[test]
 fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_identity() {
-    use atem_client::control::AckResult;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -200,10 +199,7 @@ fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_ident
         let acked: Vec<&str> = acks
             .iter()
             .flat_map(|ack| &ack.results)
-            .filter_map(|r| match r {
-                AckResult::Record { record_id, .. } => Some(record_id.as_str()),
-                AckResult::Entry { .. } => None,
-            })
+            .map(|r| r.record_id.as_str())
             .collect();
         assert!(acked.contains(&cover.record_id()), "{acked:?}");
         assert!(acked.contains(&hold.record_id()), "{acked:?}");
@@ -216,7 +212,6 @@ fn a_reverify_on_the_live_link_retires_its_call_and_reconnects_for_the_new_ident
 /// the new link sends only what the new identity's store applied itself.
 #[test]
 fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
-    use atem_client::control::AckResult;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
@@ -255,10 +250,11 @@ fn an_ack_owed_under_the_old_identity_never_goes_under_the_new_one() {
         let acks = acks_in(&sent.texts());
         assert_eq!(acks.len(), 1, "{acks:?}");
         assert_eq!(acks[0].host_trust_gen, 2);
-        let AckResult::Record { record_id, .. } = &acks[0].results[0] else {
-            panic!("a record's result");
-        };
-        assert_eq!(record_id, cover.record_id(), "applied again under gen 2");
+        assert_eq!(
+            acks[0].results[0].record_id,
+            cover.record_id(),
+            "applied again under gen 2"
+        );
     });
 }
 
@@ -422,6 +418,7 @@ fn a_relay_route_retired_by_another_identity_reconnects_its_socket() {
         let mut log = TestLog::genesis("acct-rv", &secret("rv astation"));
         log.add_host("host-rv", 1, &secret("rv host 1"));
         let state = |log: &TestLog, seed: &str| RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-rv".into(),
                 genesis_hash: log.log.genesis_hash(),
@@ -545,7 +542,6 @@ fn rv_trust_gen(rig: &mut LocalRig, host_trust_gen: u64) {
 #[test]
 fn a_trust_generation_moving_while_astation_reauthenticates_reconnects_the_socket() {
     use crate::runtime::delegated::sync::Closed;
-    use atem_client::control::AckResult;
     /// Where the move lands.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Landing {
@@ -669,10 +665,7 @@ fn a_trust_generation_moving_while_astation_reauthenticates_reconnects_the_socke
             let acked: Vec<&str> = acks
                 .iter()
                 .flat_map(|ack| &ack.results)
-                .filter_map(|r| match r {
-                    AckResult::Record { record_id, .. } => Some(record_id.as_str()),
-                    AckResult::Entry { .. } => None,
-                })
+                .map(|r| r.record_id.as_str())
                 .collect();
             assert!(acked.contains(&cover.record_id()), "{case}: {acked:?}");
         });

@@ -358,7 +358,7 @@ pub fn verifier_inventory() -> JsResult<JsValue> {
     to_js(&crate::log::verifier_inventory())
 }
 
-/// The signing gate's requirement of one unsigned membership-entry body
+/// The device check's requirement of one unsigned membership-entry body
 /// (`log::membership_required_version`): `null`, or `{action,
 /// minimumVersion}`. A body that doesn't parse throws `kind: "membership"`,
 /// `code: "membership_invalid"`, `detail` the verifier's code.
@@ -1900,7 +1900,10 @@ pub fn host_work_request_valid(message_json: String) -> bool {
 /// What a client does after the host refused its hello with `errorJson`
 /// (a refused connection's `errorJson`): its `next`, `{type, …}`; a `busy`
 /// naming a recovery is `{type: "host_waits_for_recovery", entryHash,
-/// effectiveAt}`, a host waiting for the account's recovery (#234 item 2).
+/// effectiveAt}`, a host waiting for the account's recovery (#234 item 2);
+/// a `busy` carrying `unknown_action` is `{type: "host_needs_update", seq,
+/// action}`, a host whose list is held at an entry its Atem doesn't know
+/// (designs/projects.md §8).
 /// Throws `malformed` for what the connection would not read as a session
 /// `error`.
 #[wasm_bindgen(js_name = refusedNextStep)]
@@ -2307,15 +2310,13 @@ impl MembershipLog {
         to_js(&self.0.capacity())
     }
     /// `null` to go ahead, else `{type: "log_full" | "members_full" |
-    /// "hosts_full" | "service_change_too_soon" | "already_revoked" |
-    /// "not_revoked" | "enc_key_reused" | "k_backup_drops_kid" |
+    /// "hosts_full" | "service_change_too_soon" | "projects_full" |
+    /// "enc_key_reused" | "k_backup_drops_kid" |
     /// "k_backup_older_kid_first" | "k_backup_out_of_order", lastSignedAt?,
     /// retryAt?, kid?}`
     /// (advisory, for signers: `service_change_too_soon` carries
-    /// `lastSignedAt` and `retryAt`; `already_revoked` is a
-    /// `host_sender_revoke` of a host already revoked, `not_revoked` a
-    /// `host_sender_readmit` of one that isn't revoked, a host never added
-    /// included; `enc_key_reused` a `host_enc_key` of a key already set for
+    /// `lastSignedAt` and `retryAt`; `projects_full` is a `project_set` of
+    /// a new project beside 64 live ones; `enc_key_reused` a `host_enc_key` of a key already set for
     /// that host since its newest `add_host`; `k_backup_drops_kid` a
     /// `k_backup` leaving out `kid`, which the newest committed `k_backup`
     /// lists, `k_backup_older_kid_first` one whose current kid `kid` is an
@@ -2367,12 +2368,13 @@ impl MembershipLog {
     pub fn service_key_fingerprint(&self, device_id: String) -> Option<String> {
         self.0.service_key_fingerprint(device_id)
     }
-    /// `{type: "authorized", generation}` or `{type: "revoked", seq}` (a
-    /// host's sending authorization, delegated host-work II.3.1), or `null`
-    /// for a host no `add_host` named.
-    #[wasm_bindgen(js_name = hostSenderState)]
-    pub fn host_sender_state(&self, host_id: String) -> JsResult<JsValue> {
-        to_js(&self.0.host_sender_state(host_id))
+    /// The entry this list is held at (designs/projects.md §8): `{seq,
+    /// action}`, the entry right after the head whose action this verifier
+    /// doesn't know, as the last `verify` or `extend` found it; `null`
+    /// when neither found one, and once the head moved.
+    #[wasm_bindgen(js_name = unknownAction)]
+    pub fn unknown_action(&self) -> JsResult<JsValue> {
+        to_js(&self.0.unknown_action())
     }
     /// The `seq` of the host's first `add_host` after its last
     /// `remove_host`, or `null`.
@@ -2380,21 +2382,48 @@ impl MembershipLog {
     pub fn host_membership_epoch(&self, host_id: String) -> JsResult<JsValue> {
         to_js(&self.0.host_membership_epoch(host_id))
     }
-    /// The projects in effect: `[{name, hosts, members, ops}]` (`hosts` as
-    /// signed, `members` those whose membership is in effect).
+    /// The live projects, by id: `[{id, name, address, hosts, messaging,
+    /// reposHash}]` (`hosts` the hosts in it now; `reposHash` `null` for
+    /// a project with no repos).
     pub fn projects(&self) -> JsResult<JsValue> {
         to_js(&self.0.projects())
     }
-    /// The names of the projects the host's membership of is in effect.
-    #[wasm_bindgen(js_name = hostProjects)]
-    pub fn host_projects(&self, host_id: String) -> Vec<String> {
-        self.0.host_projects(host_id)
+    /// The live project `projectId`, or `null`.
+    pub fn project(&self, project_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.project(project_id))
     }
-    /// The ops the two hosts may send each other (the union over the
-    /// projects both are members of; empty for one host with itself).
-    #[wasm_bindgen(js_name = projectOpsBetween)]
-    pub fn project_ops_between(&self, a: String, b: String) -> Vec<String> {
-        self.0.project_ops_between(a, b)
+    /// The live project with `address` (ignoring ASCII case), or `null`.
+    #[wasm_bindgen(js_name = projectByAddress)]
+    pub fn project_by_address(&self, address: String) -> JsResult<JsValue> {
+        to_js(&self.0.project_by_address(address))
+    }
+    /// Whether a `project_remove` ended `projectId`.
+    #[wasm_bindgen(js_name = projectRemoved)]
+    pub fn project_removed(&self, project_id: String) -> bool {
+        self.0.project_removed(project_id)
+    }
+    /// The live projects the host is in, by id.
+    #[wasm_bindgen(js_name = hostProjects)]
+    pub fn host_projects(&self, host_id: String) -> JsResult<JsValue> {
+        to_js(&self.0.host_projects(host_id))
+    }
+    /// The projects under which the two hosts may message each other
+    /// (live, `messaging` true, holding both; empty for one host with
+    /// itself), by id.
+    #[wasm_bindgen(js_name = messagingProjects)]
+    pub fn messaging_projects(&self, a: String, b: String) -> JsResult<JsValue> {
+        to_js(&self.0.messaging_projects(a, b))
+    }
+    /// Whether the two hosts may message each other.
+    #[wasm_bindgen(js_name = mayMessage)]
+    pub fn may_message(&self, a: String, b: String) -> bool {
+        self.0.may_message(a, b)
+    }
+    /// An address for a project named `name` that no live project of this
+    /// list has.
+    #[wasm_bindgen(js_name = projectAddress)]
+    pub fn project_address(&self, name: String) -> String {
+        self.0.project_address(name)
     }
     /// `{current, previous}` of a host's encryption keys, each `{encKid,
     /// key, seq, hostTrustGen}` (`previous` adds `retired` and
@@ -2491,53 +2520,57 @@ pub fn service_set_roles_action(
     ))
 }
 
-/// The action JSON of a `project_set` (ops: `launch`, `message`, `notify`,
-/// `prompt`; any order).
+/// The action JSON of a `project_set`: `project` is the project's whole
+/// state `{id, name, address, hosts, messaging, reposHash?}` (`hosts` in
+/// any order; `reposHash` absent, `undefined` or `null` for no repos).
 #[wasm_bindgen(js_name = projectSetAction)]
-pub fn project_set_action(
-    name: String,
-    hosts: Vec<String>,
-    ops: Vec<String>,
-    signed_at: f64,
-) -> JsResult<String> {
+pub fn project_set_action(project: JsValue, signed_at: f64) -> JsResult<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct P {
+        id: String,
+        name: String,
+        address: String,
+        hosts: Vec<String>,
+        messaging: bool,
+        #[serde(default)]
+        repos_hash: Option<String>,
+    }
+    only_fields(
+        &project,
+        &["id", "name", "address", "hosts", "messaging", "reposHash"],
+        "a project",
+    )?;
+    let p: P = serde_wasm_bindgen::from_value(project)
+        .map_err(|_| bad("project {id, name, address, hosts, messaging, reposHash?}"))?;
     err(crate::host_actions::project_set_action(
-        name,
-        hosts,
-        ops,
+        crate::types::ProjectInfo {
+            id: p.id,
+            name: p.name,
+            address: p.address,
+            hosts: p.hosts,
+            messaging: p.messaging,
+            repos_hash: p.repos_hash,
+        },
         ms(signed_at)?,
     ))
 }
 
 /// The action JSON of a `project_remove`.
 #[wasm_bindgen(js_name = projectRemoveAction)]
-pub fn project_remove_action(name: String, signed_at: f64) -> JsResult<String> {
+pub fn project_remove_action(project_id: String, signed_at: f64) -> JsResult<String> {
     err(crate::host_actions::project_remove_action(
-        name,
+        project_id,
         ms(signed_at)?,
     ))
 }
 
-/// The action JSON of a `host_sender_revoke`.
-#[wasm_bindgen(js_name = hostSenderRevokeAction)]
-pub fn host_sender_revoke_action(
-    host_id: String,
-    interrupt_running: bool,
-    signed_at: f64,
-) -> JsResult<String> {
-    err(crate::host_actions::host_sender_revoke_action(
-        host_id,
-        interrupt_running,
-        ms(signed_at)?,
-    ))
-}
-
-/// The action JSON of a `host_sender_readmit`.
-#[wasm_bindgen(js_name = hostSenderReadmitAction)]
-pub fn host_sender_readmit_action(host_id: String, signed_at: f64) -> JsResult<String> {
-    err(crate::host_actions::host_sender_readmit_action(
-        host_id,
-        ms(signed_at)?,
-    ))
+/// The address an app gives a project named `name` (`taken`: the
+/// addresses of the list's live projects; `MembershipLog.projectAddress`
+/// passes them itself).
+#[wasm_bindgen(js_name = projectAddressFromName)]
+pub fn project_address_from_name(name: String, taken: Vec<String>) -> String {
+    crate::host_actions::project_address_from_name(name, taken)
 }
 
 /// The action JSON of a `host_enc_key` (`encAlg` `x25519`; `encSigB64u` the
@@ -2606,36 +2639,36 @@ pub fn service_key_fingerprint(auth_alg: &str, auth_raw: Vec<u8>) -> JsResult<St
     )?))
 }
 
-#[wasm_bindgen(js_name = projectKeyOfRemote)]
-pub fn project_key_of_remote(url: String) -> Option<String> {
-    crate::service::project_key_of_remote(url)
+#[wasm_bindgen(js_name = repoKeyOfRemote)]
+pub fn repo_key_of_remote(url: String) -> Option<String> {
+    crate::service::repo_key_of_remote(url)
 }
 
-#[wasm_bindgen(js_name = localProjectKey)]
-pub fn local_project_key(folder_name: String) -> String {
-    crate::service::local_project_key(folder_name)
+#[wasm_bindgen(js_name = localFolderKey)]
+pub fn local_folder_key(folder_name: String) -> String {
+    crate::service::local_folder_key(folder_name)
 }
 
 /// The bytes to HMAC (WebCrypto: `crypto.subtle.sign("HMAC", key, …)`).
-#[wasm_bindgen(js_name = projectHashInput)]
-pub fn project_hash_input(project_key: String) -> Vec<u8> {
-    crate::service::project_hash_input(project_key)
+#[wasm_bindgen(js_name = repoKeyHashInput)]
+pub fn repo_key_hash_input(repo_key: String) -> Vec<u8> {
+    crate::service::repo_key_hash_input(repo_key)
 }
 
-#[wasm_bindgen(js_name = projectHashFromMac)]
-pub fn project_hash_from_mac(kid: String, mac: Vec<u8>) -> JsResult<String> {
-    err(crate::service::project_hash_from_mac(kid, mac))
+#[wasm_bindgen(js_name = repoKeyHashFromMac)]
+pub fn repo_key_hash_from_mac(kid: String, mac: Vec<u8>) -> JsResult<String> {
+    err(crate::service::repo_key_hash_from_mac(kid, mac))
 }
 
-#[wasm_bindgen(js_name = isProjectHash)]
-pub fn is_project_hash(text: String) -> bool {
-    crate::service::is_project_hash(text)
+#[wasm_bindgen(js_name = isRepoKeyHash)]
+pub fn is_repo_key_hash(text: String) -> bool {
+    crate::service::is_repo_key_hash(text)
 }
 
 /// The software form over `{kid, k}` (bots and tests: `K` in JS memory).
 #[cfg(feature = "software-keys")]
-#[wasm_bindgen(js_name = projectHash)]
-pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<String> {
+#[wasm_bindgen(js_name = repoKeyHash)]
+pub fn repo_key_hash(account_key: JsValue, repo_key: String) -> JsResult<String> {
     #[derive(Deserialize)]
     struct K {
         kid: String,
@@ -2643,9 +2676,9 @@ pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<Strin
         k: Vec<u8>,
     }
     let k: K = serde_wasm_bindgen::from_value(account_key).map_err(|_| bad("key {kid, k}"))?;
-    err(crate::service::project_hash(
+    err(crate::service::repo_key_hash(
         crate::types::AccountKey { kid: k.kid, k: k.k },
-        project_key,
+        repo_key,
     ))
 }
 
@@ -2658,23 +2691,17 @@ pub fn project_hash(account_key: JsValue, project_key: String) -> JsResult<Strin
 struct JsControlBody {
     account_id: String,
     genesis_hash: String,
-    #[serde(default)]
-    origin: Option<String>,
-    #[serde(default)]
-    feed_id: Option<String>,
+    origin: String,
+    feed_id: String,
     principal: String,
-    #[serde(default)]
-    principal_key: Option<String>,
+    principal_key: String,
     signer: String,
     action: String,
     #[serde(default)]
     interrupt_running: Option<bool>,
-    #[serde(default)]
-    revoke_seq: Option<f64>,
     record_id: String,
     issued_at: f64,
-    #[serde(default)]
-    integration_id: Option<String>,
+    integration_id: String,
     by: String,
 }
 
@@ -2708,7 +2735,6 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
             "signer",
             "action",
             "interruptRunning",
-            "revokeSeq",
             "recordId",
             "issuedAt",
             "integrationId",
@@ -2718,7 +2744,7 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
     )?;
     let b: JsControlBody = serde_wasm_bindgen::from_value(v).map_err(|e| {
         bad(&format!(
-            "a control record body {{accountId, genesisHash, origin?, feedId?, principal, principalKey?, signer, action, interruptRunning?, revokeSeq?, recordId, issuedAt, integrationId?, by}}: {e}"
+            "a control record body {{accountId, genesisHash, origin, feedId, principal, principalKey, signer, action, interruptRunning?, recordId, issuedAt, integrationId, by}}: {e}"
         ))
     })?;
     Ok(ControlRecordBody {
@@ -2731,7 +2757,6 @@ fn control_body(v: JsValue) -> JsResult<ControlRecordBody> {
         signer: b.signer,
         action: b.action,
         interrupt_running: b.interrupt_running,
-        revoke_seq: b.revoke_seq.map(ms).transpose()?,
         record_id: b.record_id,
         issued_at: ms(b.issued_at)?,
         integration_id: b.integration_id,
@@ -2766,9 +2791,9 @@ pub fn verify_control_record(log: &MembershipLog, record_json: String) -> JsResu
 
 /// A current manager's re-signed copy judged against a removed or demoted
 /// manager's stop (`control::check_resigned_copy`): `{originalRecordId,
-/// copyRecordId, signer, principal, action, feed?}` (`feed` `original` or
-/// `candidate`, absent for a host principal's record), or throws `kind:
-/// "invalid"` with the copy check's `code` and `detail`.
+/// copyRecordId, signer, principal, action, feed}` (`feed` `original` or
+/// `candidate`), or throws `kind: "invalid"` with the copy check's `code`
+/// and `detail`.
 #[wasm_bindgen(js_name = checkResignedCopy)]
 pub fn check_resigned_copy(
     log: &MembershipLog,
@@ -2874,7 +2899,7 @@ impl ControlStateHandle {
         to_js(&self.0.standing(principal))
     }
     /// Applies a record to this state (`pos`: `{origin, feedId, feedSeq}`,
-    /// or `null`/`undefined` over a channel) and returns a
+    /// or `null`/`undefined` for no position) and returns a
     /// `ControlTransition`: `applied` (`{result, effects: [{effect,
     /// result}], actions: [{type, principal, …}], evidence, why}`) and `next`,
     /// the state after it, and `touched`, the principals whose part it
@@ -2886,7 +2911,6 @@ impl ControlStateHandle {
         record_json: String,
         log: &MembershipLog,
         pos: JsValue,
-        host_applied_seq: f64,
     ) -> JsResult<ControlTransition> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2907,9 +2931,7 @@ impl ControlStateHandle {
                 feed_seq: ms(p.feed_seq)?,
             })
         };
-        let transition = err(self
-            .0
-            .apply(record_json, log.0.clone(), pos, ms(host_applied_seq)?))?;
+        let transition = err(self.0.apply(record_json, log.0.clone(), pos))?;
         Ok(ControlTransition {
             applied: to_js(&transition.applied)?,
             next: transition.next,
@@ -3177,9 +3199,8 @@ pub fn relay_heads(feeds: JsValue, membership: JsValue) -> JsResult<String> {
 }
 
 /// `control_ack` (`relay_control_ack`): `{accountId, genesisHash, hostId,
-/// hostTrustGen, origin, feedId, cursor, results}`, each result `{type:
-/// "record", recordId, effects}` or `{type: "entry", seq, entryHash,
-/// appliedSeq, effects}`.
+/// hostTrustGen, origin, feedId, cursor, results}`, each result
+/// `{recordId, effects}`.
 #[wasm_bindgen(js_name = relayControlAck)]
 pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     #[derive(Deserialize)]
@@ -3198,16 +3219,7 @@ pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct R {
-        #[serde(rename = "type")]
-        kind: String,
-        #[serde(default)]
-        record_id: Option<String>,
-        #[serde(default)]
-        seq: Option<f64>,
-        #[serde(default)]
-        entry_hash: Option<String>,
-        #[serde(default)]
-        applied_seq: Option<f64>,
+        record_id: String,
         #[serde(with = "serde_wasm_bindgen::preserve")]
         effects: JsValue,
     }
@@ -3224,32 +3236,15 @@ pub fn relay_control_ack(ack: JsValue) -> JsResult<String> {
     only_fields(&ack, &fields, "control_ack")?;
     let a: A =
         serde_wasm_bindgen::from_value(ack).map_err(|e| bad(&format!("control_ack: {e}")))?;
-    let results = items::<R>(
-        &a.results,
-        &["type", "recordId", "seq", "entryHash", "appliedSeq", "effects"],
-        "results",
-    )?
-    .into_iter()
-    .map(|r| {
-        let effects = effect_results(&r.effects)?;
-        match (r.kind.as_str(), r.record_id, r.seq, r.entry_hash, r.applied_seq) {
-            ("record", Some(record_id), None, None, None) => {
-                Ok(crate::types::RelayAckResult::Record { record_id, effects })
-            }
-            ("entry", None, Some(seq), Some(entry_hash), Some(applied_seq)) => {
-                Ok(crate::types::RelayAckResult::Entry {
-                    seq: ms(seq)?,
-                    entry_hash,
-                    applied_seq: ms(applied_seq)?,
-                    effects,
-                })
-            }
-            _ => Err(bad(
-                "a result is {type: \"record\", recordId, effects} or {type: \"entry\", seq, entryHash, appliedSeq, effects}",
-            )),
-        }
-    })
-    .collect::<JsResult<Vec<_>>>()?;
+    let results = items::<R>(&a.results, &["recordId", "effects"], "results")?
+        .into_iter()
+        .map(|r| {
+            Ok(crate::types::RelayAckResult {
+                record_id: r.record_id,
+                effects: effect_results(&r.effects)?,
+            })
+        })
+        .collect::<JsResult<Vec<_>>>()?;
     err(crate::station::relay_control_ack(
         crate::types::ControlAckInfo {
             account_id: a.account_id,
@@ -3801,7 +3796,7 @@ impl AckTransition {
 /// closed, Atem's reading for Astation's agreement: leave it out until its
 /// `service_add` is in the list). Returns `{type:
 /// "consistent"}` or `{type: "inconsistent", index, code, principal,
-/// recordId, reason, effect, revokeSeq}` (`null` where none).
+/// recordId, reason, effect}` (`null` where none).
 #[wasm_bindgen(js_name = checkControlSnapshotConsistency)]
 #[allow(clippy::too_many_arguments)]
 pub fn check_control_snapshot_consistency(

@@ -140,8 +140,9 @@ pub struct ListFacts {
     pub host_removed: bool,
     /// The custodians at the head (`custody::custodians`).
     pub custodians: Vec<String>,
-    /// Why no copy may be written now: frozen, held, faulted, or stopped at
-    /// a deferred entry ([`DEFERRED_STOP`]; ruling O3).
+    /// Why no copy may be written now: frozen, held, faulted, held at an
+    /// unknown action ([`NEEDS_UPDATE`]), or stopped at a deferred entry
+    /// ([`DEFERRED_STOP`]; ruling O3).
     pub unreconciled: Option<String>,
     /// Paired during the account's recovery (#234 item 2): this host's own
     /// `add_host` held behind it, the `Custody:` line's words for that (no
@@ -152,6 +153,10 @@ pub struct ListFacts {
 /// [`ListFacts::unreconciled`] for a list stopped at a deferred entry: no
 /// state of the list's own (its committed head is open).
 pub const DEFERRED_STOP: &str = "stopped at a deferred entry";
+
+/// [`ListFacts::unreconciled`] for a list held at an action this build
+/// doesn't know (designs/projects.md §8).
+pub const NEEDS_UPDATE: &str = "held at an action this build doesn't know (update Atem)";
 
 impl ListFacts {
     /// This host isn't in the list at its head (a `remove_host` of it,

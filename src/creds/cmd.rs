@@ -130,7 +130,7 @@ pub fn project_key(raw: &str, local: &Local, cwd: Option<&Path>) -> Result<Strin
     if raw.starts_with("local:") {
         return Ok(raw.into());
     }
-    if let Some(key) = atem_client::project::project_key_of_remote(raw) {
+    if let Some(key) = atem_client::repo::repo_key_of_remote(raw) {
         return Ok(key);
     }
     if raw.contains('/') {
@@ -560,7 +560,7 @@ fn repo_of(scope: &Scope) -> Option<String> {
 /// The launch's read (blocking): step 1 for this profile, the agent
 /// (never an unlock: a locked or absent one is `cred_locked` at once,
 /// #236 question 5), the scopes of `project_key` (the launch's project, as
-/// `atem_client::project` makes it: a `local:` key or none reads global
+/// `atem_client::repo` makes it: a `local:` key or none reads global
 /// only).
 fn launch_reader<T>(
     src: &crate::profile::Sources,

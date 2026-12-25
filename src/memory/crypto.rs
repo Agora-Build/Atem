@@ -1593,7 +1593,7 @@ impl EncryptionContext {
     /// it says so. Under one it drops: never learned here (a row like that
     /// is dropped before the opening, `drops_project`).
     fn unknown_project(&self, hash: &str) -> String {
-        let Some(kid) = atem_client::project::kid_of_project_hash(hash) else {
+        let Some(kid) = atem_client::repo::kid_of_repo_key_hash(hash) else {
             return format!("{UNKNOWN_PROJECT}; {UNKNOWN_PROJECT_ADVICE}");
         };
         if self.locked || self.hashable.iter().any(|held| held == kid) {
@@ -1629,7 +1629,7 @@ impl EncryptionContext {
         let unnamed_current = hashes.iter().any(|hash| {
             names.name(account, hash).is_none()
                 && self.kid.is_some()
-                && atem_client::project::kid_of_project_hash(hash) == self.kid.as_deref()
+                && atem_client::repo::kid_of_repo_key_hash(hash) == self.kid.as_deref()
         });
         if let Some(kid) = self.kid.as_deref()
             && self.should_encrypt()
@@ -1647,7 +1647,7 @@ impl EncryptionContext {
             match names.name(account, hash) {
                 Some(name) => naming.named.push((hash.clone(), name.to_string())),
                 None if !self.should_encrypt()
-                    || atem_client::project::kid_of_project_hash(hash) != self.kid.as_deref() => {
+                    || atem_client::repo::kid_of_repo_key_hash(hash) != self.kid.as_deref() => {
                     if self.drops_project(&names, hash) {
                         naming.dropped.push(hash.clone());
                     }
@@ -1694,7 +1694,7 @@ impl EncryptionContext {
         let kids: std::collections::BTreeSet<&str> = hashes
             .into_iter()
             .filter(|hash| names.name(account, hash).is_none())
-            .filter_map(atem_client::project::kid_of_project_hash)
+            .filter_map(atem_client::repo::kid_of_repo_key_hash)
             .filter(|kid| self.hashable.iter().any(|held| held == kid))
             .collect();
         if kids.is_empty() || self.agent.is_none() {
@@ -1747,7 +1747,7 @@ impl EncryptionContext {
     /// the name migrates it.
     pub fn leaves(&self, names: &ProjectNames, project: &str) -> bool {
         !self.names_project(names, project)
-            && atem_client::project::kid_of_project_hash(project)
+            && atem_client::repo::kid_of_repo_key_hash(project)
                 .is_none_or(|kid| self.hashable.iter().any(|held| held == kid))
     }
 

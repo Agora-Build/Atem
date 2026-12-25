@@ -879,6 +879,16 @@ fn a_rotation_waits_for_what_it_needs() {
         status(5, &[MAC], None),
         "the device list is frozen",
     );
+    // Held at an action this build doesn't know (designs/projects.md §8):
+    // no rotation starts, and the line says to update Atem.
+    let mut needs_update = f.clone();
+    needs_update.list.as_mut().unwrap().unreconciled = Some(NEEDS_UPDATE.into());
+    blocked(
+        "held at an unknown action",
+        needs_update,
+        status(5, &[MAC], None),
+        "the device list is held at an action this build doesn't know (update Atem)",
+    );
     blocked(
         "no custodian",
         facts(0, 5, &[]),

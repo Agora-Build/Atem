@@ -232,19 +232,16 @@ Station's control records; section 4, "Delegated senders"). The welcome
 lists `host.delegated`, `host.interrupt_rollback`, `host.native_mail`,
 `host.task_hints` and `host.senders`.
 
-A route's `principals` also take two forms for host senders, other Atem hosts
-of the account:
-
-| Entry | Accepts | Account permission |
-|---|---|---|
-| `project:<name>` | Every host the signed project lists, when this host is in it too | That project's ops |
-| `host:<host_id>` | That host only | The ops of every project in effect that lists both hosts |
-
-`<name>` is 1 to 32 of `a-z`, `0-9` and `-`; `<host_id>` is the host's id in
-the device list. These forms belong to routes.
-Labels never authorize:
-`labels = ["project:astation"]` addresses agents, `principals =
-["project:astation"]` consents to the signed project's hosts.
+Other Atem hosts of the account send this host messages and tasks under one
+rule, the device list's ([projects.md](projects.md) §6): both are current
+hosts, and a live project whose `messaging` is `true` lists both (a
+manager's entry, projects.md §2). No route consents to it: a route's
+`principals` hold no entry for another host (a route naming
+`project:<name>` or `host:<host_id>` is skipped: "is not a principal"),
+and a host the rule admits reaches the agents of every route.
+Labels only address:
+`labels = ["project:build"]` lets a `project:build` selector reach a
+route's agents.
 Host senders' work travels through each receiving host's mailbox on the Station, sealed end to end.
 A `runtime/host-work.sqlite` that can't be opened (damaged, not private,
 held locked) holds host work until it opens: services are refused (`busy`,
@@ -365,7 +362,7 @@ use any profile.
   native member holding `control` sends a task to any live session through
   the implied route `direct` (revision 1), which `host_routes` lists to it
   alone: no `[[routes]]` entry is needed for phones or the Mac. Routes stay
-  the consent for services, browser grants, host senders, messages and
+  the consent for services, browser grants, messages and
   local collaboration. `direct` is reserved: a route or profile of that id
   is skipped when `runtime.toml` loads.
 
@@ -375,10 +372,12 @@ use any profile.
   permission and the work permission with route consent.
 - `launch` and `notify` are control ops: a service holding one has `control`.
   `message` is not and grants no agent input.
-- A service restricted to `projects` launches only into workspaces whose
-  project key is in its scope, and lists and browses only those (by the
-  key a launch there takes, `local:<name>` for a plain directory) and the
-  repos whose key is in its scope; one restricted to `sessions` can't
+- A service restricted to `projects` (project ids, [projects.md](projects.md)
+  §7) launches only into workspaces whose sessions belong to a listed
+  project (§4), and lists, browses and deletes only those and the repos of
+  such a project. A host reads no repos document yet, so no session
+  belongs to a project: such a service launches nothing and sees no
+  workspace, repo or subdirectory. One restricted to `sessions` can't
   launch at all.
 - Before launch and before each dispatch the runtime checks again: membership
   not held, frozen or faulted, journal healthy, channel not expired, the
@@ -485,7 +484,8 @@ use any profile.
    "Workspaces": a fixed detail for each refusal, naming no path) and reads
    its project off its pass: a directory not read in the last minute answers
    `busy`, "reading the workspace's project", first, and the client asks
-   again. A scoped caller's `projects` must hold that project. It records
+   again. A scoped caller's `projects` must list the project a session
+   there belongs to ([projects.md](projects.md) §4). It records
    the directory as a workspace the first time, reserves the request id, a
    new session id and a process generation in its database, then replies
    `starting`.
@@ -560,8 +560,9 @@ command and no separate mailbox.
 The receiver takes the sender from the authenticated channel and pins its key.
 A forwarding service can't speak for a member: it publishes as itself.
 
-A service scoped to `projects` reaches an `agent` recipient whose session's
-launch project its scope holds, and a `project` notice's route only when
+A service scoped to `projects` reaches an `agent` recipient whose session
+belongs to a project its scope lists ([projects.md](projects.md) §4, §7),
+and a `project` notice's route only when
 `host_routes` would list that route to it: the route consents to it and at
 least one of its live sessions is in the service's scope (a profile names
 no project, its workspaces do; Atem's reading, for Astation, host-work-v1
@@ -588,8 +589,9 @@ workspace the route covers (under a root configured now and, with `paths`,
 at or under one of them). A session outside every root, or in a root
 itself, has no workspace, and no route reaches it. A session whose
 workspace's project couldn't be read (a native's launch there; host-work-v1
-§3, "Workspaces") is in no `projects` scope but matches routes as any
-other for callers not scoped to `projects`. The runtime renders the prompt with the task and workflow ids and each
+§3, "Workspaces") matches routes as any
+other for callers not scoped to `projects`; no session is in a `projects`
+scope while a host reads no repos document ([projects.md](projects.md) §4). The runtime renders the prompt with the task and workflow ids and each
 context snapshot (version and digest), and adds verified screenshot paths.
 
 **Which route (a task composer).** A client that composes a task for a
@@ -978,7 +980,7 @@ Host senders run the same way:
 admission against the fake Station's mailbox (the sending host played by the
 test), `tests/host_senders_binary.rs` two real hosts end to end (sends,
 replies delivered as data, cancel, launch on message, lost
-answers, a kill, a revoke, the limits). The delegated design's
+answers, a kill, a project whose messaging stops, the limits). The delegated design's
 VII.B, "Covered by Atem's tests (fake Station)", maps them onto its joint
 tests. In every build `tests/host_features_binary.rs` covers what a paired
 host runs from its start and across a restart, and
@@ -1068,14 +1070,15 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    `pairing/host_enc_generated`) is the one it revealed in the
    verification ceremony and kept with the pin; at its start a pinned host
    that holds none for its trust generation makes one.
-2. **`runtime.toml`.** A route takes work from other hosts only when its
-   `principals` consent: `project:<name>` (every host of that signed
-   project) or `host:<host_id>` (that host; a host's `host_id` is its
-   `atem_id`), beside its other principals (section 2). To send, a route for
+2. **`runtime.toml`.** No route names another host: which hosts may send
+   this one work is the device list's (item 3; [projects.md](projects.md)
+   §6), and a host it admits reaches the agents of every route (a host's
+   `host_id` is its `atem_id`). To send, a route for
    the sending agents that lists `local`; with
    `results = true` on that route, replies come back into the session that
-   sent. Labels only address: a `project:` selector reaches the agents of
-   routes or instances labelled `project:<name>`, and an `atem:<atem_id>`
+   sent. Labels only address: a `project:<address>` selector goes to the
+   hosts of the project with that address and reaches there the agents of
+   routes or instances labelled `project:<address>`, and an `atem:<atem_id>`
    selector every agent of that host. For example, on both hosts (each
    sends and receives), with the profiles of section 2:
 
@@ -1084,31 +1087,25 @@ host-work-v1 §11.5). Each host is set up as above, plus:
    id = "backend"
    revision = 1
    profile_id = "backend"
-   principals = ["local", "project:build"]  # local agents, and the hosts of the signed project "build"
+   principals = ["local"]                   # local agents send through it
+   labels = ["project:build"]               # a `project:build` selector reaches its agents
    results = true                           # replies to what this route's agents sent come back to them
-
-   [[routes]]
-   id = "launcher"
-   revision = 1
-   profile_id = "launched"
-   principals = ["project:build"]
-   launch = "on_message"                    # `--launch` with `atem:<this host>/launcher` starts its agent
    ```
-3. **The device list** (Astation signs these, behind its signing gate for
-   an enumerated test account; Atem signs none):
+3. **The device list** (Astation signs these; Atem signs none):
    - each host's `host_enc_key` entry: signed in the verification ceremony
-     right after its `add_host` (host-work-v1 §11.5; Astation #310) while
-     the signing gate is open, or a native manager reads the key with
+     right after its `add_host` (host-work-v1 §11.5; Astation #310), which
+     waits for no device check ([projects.md](projects.md) §9), or a native manager reads the key with
      `host_enc_key_get` over its channel (the ceremony's key, with the same
      `enc_sig`) and signs the entry with a fresh confirmation, as on the
      physical Truck → Genie → Truck run (#120 comment 7433924199);
-   - a `project_set` listing both hosts with `message`, `notify` and
-     `prompt`, and `launch` for launch on message.
+   - a `project_set` listing both hosts with `messaging: true`
+     ([projects.md](projects.md) §2), signed once every verifier of the
+     account confirmed that it knows the action (the device check, §9).
 
    A sending host plans only hosts its own list gives a current key and a
-   shared project covering the work (`atem message send` says which hosts
+   live project with `messaging` on that holds both (`atem message send` says which hosts
    a `project:` fan-out skipped, and why), and sends only while its list
-   shows it a current host at its trust generation, not revoked.
+   shows it a current host at its trust generation.
 4. **The Station.** Both hosts use the same one. It adds `mailbox` to the
    `heads` of a connection whose host announced `host.senders`
    (`host_features`, after a verified route proof on that socket; retired

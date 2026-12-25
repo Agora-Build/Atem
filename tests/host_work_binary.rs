@@ -45,9 +45,6 @@ struct Rig {
     /// Debug-build broker faults (`ATEM_TEST_PTY_FAULTS`, the `faults`
     /// directory); set before `start`.
     faults_hook: bool,
-    /// Debug-build project-hash table in place of the cred agent
-    /// (`ATEM_TEST_PROJECT_HASHES`); set before `start`.
-    projects: Option<PathBuf>,
     /// Debug-build host clock (`ATEM_TEST_HOST_CLOCK`, `host_clock_at`);
     /// set before `start`.
     clock: Option<PathBuf>,
@@ -153,7 +150,6 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
             fake,
             context_hook: false,
             faults_hook: false,
-            projects: None,
             clock: None,
             extra_env: Vec::new(),
             memlock: None,
@@ -198,9 +194,6 @@ principals = ["member:{MAC}", "service:svc-work", "service:svc-restricted"]
         if self.faults_hook {
             std::fs::create_dir_all(self.faults()).unwrap();
             command.env("ATEM_TEST_PTY_FAULTS", self.faults());
-        }
-        if let Some(projects) = &self.projects {
-            command.env("ATEM_TEST_PROJECT_HASHES", projects);
         }
         if let Some(clock) = &self.clock {
             command.env("ATEM_TEST_HOST_CLOCK", clock);
@@ -3639,8 +3632,8 @@ fn launch_through_a_change(
     });
     let started = rig.sandbox.records().len();
     let rid = uuid();
-    // In scope (a `projects` scope once its workspace's project is hashed:
-    // `busy` until then, nothing stored).
+    // Once its workspace's project is read (`busy` until then, nothing
+    // stored).
     within("the launch in scope", || {
         let reply = dev.launch(r, &rid, &rig.sandbox.home);
         match reply["result"]["launch"]["state"].as_str() {
@@ -3745,40 +3738,6 @@ fn a_remote_launch_whose_profile_changed_never_starts() {
     });
     assert_ne!(state, "started");
     assert!(rig.sandbox.records().is_empty());
-}
-
-/// A sender whose grant is scoped to projects (keyed hashes, here from the
-/// debug table) keeps its in-scope profile through a `runtime.toml` that
-/// stops being TOML: its launch, held meanwhile, starts.
-#[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_PTY_FAULTS and ATEM_TEST_PROJECT_HASHES hooks"
-)]
-fn a_project_scoped_launch_starts_through_a_runtime_toml_that_isnt_toml() {
-    let hash = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
-    let scope = ServiceScope::new([HOST])
-        .ops(["launch", "view"])
-        .projects(Some([hash.clone()]));
-    let (mut rig, _) = hooked_rig(|log| {
-        log.enroll_service(
-            "svc-restricted",
-            &scope,
-            r9log::host_now().wall_ms + 3_600_000,
-        );
-    });
-    let table = rig.sandbox.dir.path().join("projects.json");
-    private(
-        &table,
-        &json!({"local:home": {"aaaa0001": hash}}).to_string(),
-    );
-    rig.projects = Some(table);
-    rig.start();
-    let mut r = Router::new(&rig.astation);
-    let state = launch_through_a_change(&rig, &mut r, "svc-restricted", "folders = [\n", |_, _| {
-        not_toml_read(&rig)
-    });
-    assert_eq!(state, "started");
 }
 
 /// A remote sender's task queued behind another turn whose route no longer
@@ -4213,15 +4172,12 @@ fn a_native_browses_launches_into_a_workspace_and_finds_its_session() {
 }
 
 /// `ask()` again while its answer is `busy` with the detail of a read in
-/// progress (a directory's project or Git state, the comparison with the
-/// caller's scope): the first other answer.
+/// progress (a directory's project or Git state): the first other answer.
 fn settled(mut ask: impl FnMut() -> Value) -> Value {
-    const READING: [&str; 5] = [
+    const READING: [&str; 3] = [
         "reading the workspace's project",
         "reading the directory",
         "reading the workspaces' projects",
-        "the workspace's project is being compared with the caller's scope",
-        "the projects are being compared with the caller's scope",
     ];
     let deadline = Instant::now() + WAIT;
     loop {
@@ -4244,32 +4200,23 @@ fn launch_into(dev: &mut Dev, r: &mut Router, workspace: Value) -> Value {
 }
 
 /// Agent workspaces for a service scoped to `projects`, over a real r9
-/// channel (designs/agent-workspaces.md §2, "An integration"; its projects'
-/// keyed hashes from the debug table): under a root of its own, it browses
-/// and sees only the directory of its project, launches there with
-/// `{root, path}` and is refused under another project's, and lists only
-/// the workspace of its project. The owner launches into the other
-/// directory with `{root, path}`, then again by the `{id}` that launch
-/// recorded; the service's `{id}` of it is refused.
+/// channel (designs/projects.md §7; a workspace belongs to no project):
+/// under a root with two directories it browses nothing, launches into
+/// neither with `{root, path}`, and lists no workspace. The owner launches
+/// into one of them, then lists it; the service still lists none and its
+/// launch by that workspace's `{id}` is refused.
 #[test]
-#[cfg_attr(
-    not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_PROJECT_HASHES hook"
-)]
-fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
-    let mine = atem_client::project::project_hash_from_mac("aaaa0001", &[7; 32]).unwrap();
-    let theirs = atem_client::project::project_hash_from_mac("aaaa0001", &[8; 32]).unwrap();
-    let scope = ServiceScope::new([HOST])
-        .ops(["launch", "view"])
-        .projects(Some([mine.clone()]));
+fn a_projects_scoped_service_browses_lists_and_launches_nothing() {
     let mut rig = Rig::prepared("claude", |log| {
+        let project = log.set_project("build", &[HOST], false);
         log.enroll_service(
             "svc-restricted",
-            &scope,
+            &ServiceScope::new([HOST])
+                .ops(["launch", "view"])
+                .projects(Some([project])),
             r9log::host_now().wall_ms + 3_600_000,
         );
     });
-    // A root of its own: every directory under it is in the table.
     let dir = rig.sandbox.home.join("roots");
     for name in ["mine", "theirs"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();
@@ -4287,43 +4234,32 @@ fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
         &path,
         &text.replace(&folders, &format!("folders = [{root:?}]\n")),
     );
-    let table = rig.sandbox.dir.path().join("projects.json");
-    private(
-        &table,
-        &json!({"local:mine": {"aaaa0001": mine}, "local:theirs": {"aaaa0001": theirs}})
-            .to_string(),
-    );
-    rig.projects = Some(table);
     rig.start();
     let mut r = Router::new(&rig.astation);
     let mut service = Dev::new(&mut r, &rig.log, "svc-restricted", true);
     let mut owner = Dev::new(&mut r, &rig.log, MAC, false);
-    // Browse: only its project's directory.
+    const OUT_OF_SCOPE: &str = "the workspace's project isn't in the caller's scope";
+    // Browse: nothing; the owner sees both directories.
     let browse = json!({"op":"workspace_browse","host":host(),"root":root,"path":""});
     let browsed = settled(|| service.request(&mut r, browse.clone()));
+    assert_eq!(browsed["result"]["entries"], json!([]), "{browsed}");
+    let browsed = settled(|| owner.request(&mut r, browse.clone()));
     assert_eq!(
         browsed["result"]["entries"],
-        json!([{"name":"mine","git":false,"in_use":false}]),
+        json!([{"name":"mine","git":false,"in_use":false},
+               {"name":"theirs","git":false,"in_use":false}]),
         "{browsed}"
     );
-    // Launch: refused under another project's directory, started under
-    // its own.
-    let refused = launch_into(&mut service, &mut r, json!({"root":root,"path":"theirs"}));
-    assert_eq!(
-        (&refused["code"], &refused["detail"]),
-        (
-            &json!("forbidden"),
-            &json!("the workspace's project isn't in the caller's scope")
-        ),
-        "{refused}"
-    );
-    let started = launch_into(&mut service, &mut r, json!({"root":root,"path":"mine"}));
-    assert_eq!(
-        started["result"]["launch"]["state"], "starting",
-        "{started}"
-    );
-    // The owner launches into the other directory, then by the id that
-    // launch recorded.
+    // Launch: refused under either directory.
+    for name in ["mine", "theirs"] {
+        let refused = launch_into(&mut service, &mut r, json!({"root":root,"path":name}));
+        assert_eq!(
+            (&refused["code"], &refused["detail"]),
+            (&json!("forbidden"), &json!(OUT_OF_SCOPE)),
+            "{refused}"
+        );
+    }
+    // The owner launches into one, and lists it.
     let first = launch_into(&mut owner, &mut r, json!({"root":root,"path":"theirs"}));
     assert_eq!(first["result"]["launch"]["state"], "starting", "{first}");
     let list = json!({"op":"workspace_list","host":host()});
@@ -4339,48 +4275,17 @@ fn a_projects_scoped_service_browses_lists_and_launches_only_its_projects() {
         assert!(Instant::now() < deadline, "never listed: {listed}");
         std::thread::sleep(Duration::from_millis(100));
     };
-    let by_id = launch_into(&mut owner, &mut r, json!({"id": theirs_id}));
-    assert_eq!(by_id["result"]["launch"]["state"], "starting", "{by_id}");
-    let rid = by_id["result"]["launch"]["request_id"].as_str().unwrap();
-    let launched = owner.launched(&mut r, rid);
-    let deadline = Instant::now() + WAIT;
-    loop {
-        let listed = settled(|| owner.request(&mut r, list.clone()));
-        let theirs = listed["result"]["workspaces"]
-            .as_array()
-            .and_then(|ws| ws.iter().find(|w| w["id"] == theirs_id.as_str()).cloned());
-        if theirs.is_some_and(|w| {
-            w["sessions"]
-                .as_array()
-                .is_some_and(|s| s.contains(&launched["session_id"]))
-        }) {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "its session never there: {listed}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // The service lists only its project's workspace, and can't launch by
-    // the other's id.
+    // The service lists no workspace, and can't launch by the id.
     let listed = settled(|| service.request(&mut r, list.clone()));
-    let paths: Vec<&Value> = listed["result"]["workspaces"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|w| &w["path"])
-        .collect();
-    assert_eq!(paths, [&json!("mine")], "{listed}");
+    assert_eq!(listed["result"]["workspaces"], json!([]), "{listed}");
+    assert_eq!(listed["result"]["roots"], json!([root]), "{listed}");
     let refused = launch_into(&mut service, &mut r, json!({"id": theirs_id}));
     assert_eq!(
         (&refused["code"], &refused["detail"]),
-        (
-            &json!("forbidden"),
-            &json!("the workspace's project isn't in the caller's scope")
-        ),
+        (&json!("forbidden"), &json!(OUT_OF_SCOPE)),
         "{refused}"
     );
+    assert!(rig.sandbox.records().len() <= 1, "only the owner's launch");
 }
 
 /// Reviews M5 and M8 in the real runtime: a local session in a workspace

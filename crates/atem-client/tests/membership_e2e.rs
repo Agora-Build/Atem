@@ -208,6 +208,7 @@ fn world() -> World {
             host_id: "host-a".into(),
             host_trust_gen: 1,
             host_key,
+            machine: None,
         },
     };
     assert!(matches!(

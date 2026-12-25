@@ -637,9 +637,8 @@ admission time:
    reason (`no_control`, `control_lapsed`, …: local evidence, reported to
    no one), no record (such a sender can't read one: `work_query` needs
    `notify`, host-work-v1:89-97).
-   Atem's reading, agreed with Astation, #120 7689760742 (item 5): as for
-   host senders, a regained authority doesn't revive work signed before it
-   was lost (host-work-v1:5885-5891).
+   Atem's reading, agreed with Astation, #120 7689760742 (item 5): a
+   regained authority doesn't revive work signed before it was lost.
    **Before any record** (security review M1, 2026-12-15): a native without
    `control` never gets one, a closed one included; the standing came
    third in the first version, after the deadline's closed record.
@@ -1029,7 +1028,7 @@ rebuilt for the new `host` has the new digest as well.
   the re-verify is retired with the store and never runs (§5, the
   residual).
 - **"Revoked":** natives have no revoke record (native managers sign revokes
-  of services and host senders only, `crates/atem-client-ffi/src/types.rs:60-67`;
+  of services only, `crates/atem-client-ffi/src/types.rs:69-74`;
   a native's stops are the device list's). Their stops
   are the device list's: removal (refused at any head; unstarted tasks
   stopped by the start check), demotion (refused at admission when `control`
@@ -1097,29 +1096,19 @@ As Astation lists it (#120 7689760742):
   `heads.native_mailbox`, sync and done on it (§2.4), the picked-up notice
   (§2.6), and vectors; checked against the reference mailbox and the shared
   vectors.
-- **The Mac and the phones:** the native-mail capability and its
-  `host_enc_key` gate (below).
+- **The Mac and the phones:** each host's `host_enc_key` on the device
+  list (below).
 - **The phones:** the outbox (durable copy, one put in flight per host, the
   `quota` rule and the drop of §3.8, resends until the picked-up notice,
   the re-seal rule of §5, the re-send over a channel), SDK sealing and
   signing (`SigningPurpose::NativeMail`), the cached welcome and the
   `direct` route (offline compose from cached `host_routes`), the states of
   §4.2-4.3, and the trust notice.
-- **The signing gate for `host_enc_key`** (Astation's; agreed, #120
-  7689760742, item 10): a phone can seal only to a key the device list
-  holds, and the ceremony appends it only with the gate open. Release builds have no DEBUG gate on
-  this path; the test overrides are DEBUG-only (Astation
-  `Sources/Menubar/AstationRecoveryCoordinator.swift:112-125`). The Mac
-  signs `host_enc_key` when `/capabilities` reports
-  `host_messaging_enrollment` (`:1255-1259`) and every member, host and
-  replica reports live (`RemoteVerifierSigningGate.swift:105-128`). That
-  flag compiles only into the `host-senders` Station image
-  (`relay-server/src/remote_api.rs:72-73`, `Cargo.toml:11-14`,
-  `Dockerfile:24-29`), and one gate covers keys, projects and host senders
-  (`RemoteManagedServiceVerifierSnapshot.swift:81`). Astation splits out a
-  **native-mail capability that opens `host_enc_key` signing alone**;
-  projects and host senders' entries stay behind their own. **Production
-  activation is the owner's call.**
+- **The host's `host_enc_key` on the device list** (Astation's): a phone
+  can seal only to a key the device list holds. The pairing ceremony signs
+  it right after the host's `add_host`, and pairing a host waits for no
+  device check ([projects.md](projects.md) §9). **Production activation is
+  the owner's call.**
 - **Stage 2:** the relay's verifier and the app for `task_status` hints, on
   Astation's outcome-hint ingress (§4.4).
 
@@ -1234,9 +1223,10 @@ answer, #120 7699548079):
    asked**: a `quota` refusal holds only later tasks, stops still go, and a
    task the Station never stored is dropped with its stop (§3.8). Resends
    as written.
-10. The `host_enc_key` signing gate opens before offline tasks activate
-    (§7.2): **agreed; Astation's.** A native-mail capability opens
-    `host_enc_key` signing alone. Production activation is the owner's
+10. Each host's `host_enc_key` is on the device list before offline tasks
+    reach that host (§7.2): **Astation's.** The pairing ceremony signs it
+    right after the host's `add_host`; no device check waits on it
+    ([projects.md](projects.md) §9). Production activation is the owner's
     call.
 11. Stage 2's `task_status` hint shape (§4.4): **agreed in principle**, on
     Astation's outcome-hint ingress. Built (§8 row 9), listed in every
@@ -1263,7 +1253,7 @@ put's `object_bytes()`, the bytes the builder pads against), `interrupt`'s
 at the put (§2.2), and the reserve's wording (§2.3).
 
 **For the owner** (open):
-1. The production activation of the native-mail capability (§7.2).
+1. The production activation (§7.2).
 
 **Owner decision (2026-12-18), as Astation recommended; built:**
 **by mail, only the sending phone stops its offline tasks** (reading

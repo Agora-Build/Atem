@@ -54,9 +54,9 @@ use atem_client::canonical::{Numbers, parse_strict};
 use atem_client::control::{
     Accept, AckLedger, AckResult, ApplicationResult, CallRefused, ControlAck, ControlRecord,
     ControlSync, ControlSyncResult, CustodyPut, CustodyPutResult, EffectKind, EffectResult,
-    EffectWhy, EntryRef, FeedEntry, FeedHead, Heads, LedgerAlert, LedgerTransition,
-    LinkAssociation, MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError,
-    Report, ReportAnswer, ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost,
+    EffectWhy, FeedEntry, FeedHead, Heads, LedgerAlert, LedgerTransition, LinkAssociation,
+    MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError, Report,
+    ReportAnswer, ReportIntent, SnapshotConsistency, SnapshotInput, SyncMismatch, ToHost,
     ToStation, check_snapshot_consistency,
 };
 use atem_client::custody::Outcome;
@@ -161,28 +161,11 @@ impl ControlAckInfo {
         let results = self
             .results
             .iter()
-            .map(|r| {
-                Ok(match r {
-                    RelayAckResult::Record { record_id, effects } => AckResult::Record {
-                        record_id: record_id.clone(),
-                        effects: effects_of(effects),
-                    },
-                    RelayAckResult::Entry {
-                        seq,
-                        entry_hash,
-                        applied_seq,
-                        effects,
-                    } => AckResult::Entry {
-                        entry: EntryRef {
-                            seq: *seq,
-                            entry_hash: hash_of(entry_hash)?,
-                        },
-                        applied_seq: *applied_seq,
-                        effects: effects_of(effects),
-                    },
-                })
+            .map(|r| AckResult {
+                record_id: r.record_id.clone(),
+                effects: effects_of(&r.effects),
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect();
         Ok(ControlAck {
             account_id: self.account_id.clone(),
             genesis_hash: hash_of(&self.genesis_hash)?,
@@ -207,21 +190,9 @@ impl ControlAckInfo {
             results: ack
                 .results
                 .iter()
-                .map(|r| match r {
-                    AckResult::Record { record_id, effects } => RelayAckResult::Record {
-                        record_id: record_id.clone(),
-                        effects: effects_info(effects),
-                    },
-                    AckResult::Entry {
-                        entry,
-                        applied_seq,
-                        effects,
-                    } => RelayAckResult::Entry {
-                        seq: entry.seq,
-                        entry_hash: entry.entry_hash.to_hex(),
-                        applied_seq: *applied_seq,
-                        effects: effects_info(effects),
-                    },
+                .map(|r| RelayAckResult {
+                    record_id: r.record_id.clone(),
+                    effects: effects_info(&r.effects),
                 })
                 .collect(),
         }
@@ -1126,7 +1097,6 @@ pub fn check_control_snapshot_consistency(
             record_id: i.record_id,
             reason: i.reason,
             effect: i.effect.map(|e| e.code().into()),
-            revoke_seq: i.revoke_seq,
         },
     })
 }

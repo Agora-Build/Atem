@@ -70,7 +70,7 @@ it reads the entry, the others after R9.2's own checks, in this order:
 
 | Rule | Detail |
 |---|---|
-| Every field follows the table; `address` isn't `astation` | `bad_project` (`hosts` unsorted or repeated: `array_not_canonical`) |
+| Every field follows the table; `address` isn't `astation` | `bad_project` (`hosts` unsorted or repeated: `array_not_canonical`; a member `project` doesn't have: `unknown_field`, as for an extra member of any entry's object) |
 | `project_set`: `id` isn't a removed project's | `project_removed` |
 | `project_set`: every listed host is current | `not_a_host` |
 | `project_set`: no other live project has the address | `address_taken` |

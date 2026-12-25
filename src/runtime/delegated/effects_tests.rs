@@ -289,7 +289,7 @@ fn a_later_interrupt_record_writes_intents_once() {
         assert!(intents(&rig, &running).is_empty());
         assert_eq!(escs(&rig), 0);
         assert_eq!(settled(&rig, &running).0, WorkState::Submitted);
-        let interrupt = ControlAction::InterruptRunning { revoke_seq: None };
+        let interrupt = ControlAction::InterruptRunning;
         let first = bot_record(&s.log, interrupt, 3);
         feed(&mut rig, &s.log, &[&first]);
         assert_eq!(
@@ -885,8 +885,11 @@ fn a_new_identity_drops_what_the_old_stores_records_asked() {
             .reapplied
             .push(crate::runtime::delegated::feeds::Reapplied {
                 record,
-                pos: None,
-                carried: false,
+                pos: atem_client::control::FeedPos {
+                    origin: ORIGIN.into(),
+                    feed_id: OWN_FEED.into(),
+                    feed_seq: 2,
+                },
                 applied: atem_client::control::Applied {
                     record_result: atem_client::control::ApplicationResult::Applied,
                     effects: Vec::new(),
@@ -1690,10 +1693,7 @@ fn a_revokes_ack_goes_after_its_fence() {
         assert!(
             acks_in(&sent.texts())
                 .iter()
-                .any(|ack| ack.results.iter().any(|r| matches!(
-                    r,
-                    atem_client::control::AckResult::Record { record_id, .. } if *record_id == id
-                )))
+                .any(|ack| ack.results.iter().any(|r| r.record_id == id))
         );
     });
 }

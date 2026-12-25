@@ -12,15 +12,16 @@
 //! - **A request**: deduplicated against this host's own permanent records
 //!   (a message record, a recorded whole refusal: never only the mailbox's
 //!   claims); the sender's standing checked again on the committed list
-//!   (`signed_at_head` at or after its current generation and epoch); then
-//!   step 7: each recipient for this host's triple, with the sender's
-//!   permit (`host_sender_permits`) in place of a channel scope, `select`
-//!   expanded once with stage 1's `resolve` over the agents of routes that
-//!   consent to it; the limits; the message record, its tasks (each with
-//!   its admission record, `Admission::for_host`) and its early stops.
-//! - **A `cancel`** (II.7): applied to the sender's own task admitted at
-//!   its current generation and epoch, else not reached; one whose task
-//!   isn't here yet is kept as an early stop (ruling R38). Nobody completes
+//!   (`signed_at_head` at or after its current membership epoch); then
+//!   step 7: each recipient for this host's triple, with the device list's
+//!   rule (`host_sender_permits`, designs/projects.md §6: both hosts in one
+//!   live project whose `messaging` is `true`) in place of a channel
+//!   scope, `select` expanded once with stage 1's `resolve` over the agents
+//!   of this host's routes; the limits; the message record, its tasks (each
+//!   with its admission record, `Admission::for_host`) and its early stops.
+//! - **A `cancel`** (II.7): applied to the sender's own task admitted in
+//!   its current membership epoch, else not reached; one whose task isn't
+//!   here yet is kept as an early stop (ruling R38). Nobody completes
 //!   a task from the sender's side (designs/messages-and-tasks.md §8): a
 //!   `complete` never reaches the inbox (the mailbox refuses it as a
 //!   plaintext that doesn't read), and a row of one an earlier build wrote
@@ -36,22 +37,19 @@ use super::*;
 use crate::runtime::delegated::admit::{self, InboxRow};
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
 use crate::runtime::delegated::effects::Followup;
-use crate::runtime::delegated::host_senders::{
-    HostOp, HostSender, host_sender_permits, host_standing,
-};
+use crate::runtime::delegated::host_senders::{host_sender_permits, host_standing};
 use crate::runtime::delegated::outbox::{self, Policy};
 use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event};
 use crate::runtime::host_work::MessageRecord;
 use crate::session_protocol::r9::HostKey;
 use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, ResultPlain};
 use atem_client::host_principal::{host_principal, host_principal_key, parse_host_principal};
-use atem_client::membership::{Membership, ProjectOp};
+use atem_client::membership::Membership;
 use atem_client::session::messages::{
     Delivery, Destination, Message, MessageReceipt, Recipient, RecipientReceipt,
 };
 use atem_client::session::select::Selector;
 use rusqlite::Transaction;
-use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 
 /// Tries of a row, or a report, that can't be decided before it is settled
@@ -239,30 +237,14 @@ impl Failed {
     }
 }
 
-/// The ops of every project in effect that lists both `sender` and this
-/// host (`me`): a host sender's account permission toward it (design
-/// II.2.3), whatever the route.
-fn shared_ops(list: &Membership, me: &str, sender: &str) -> BTreeSet<ProjectOp> {
-    if sender == me {
-        return BTreeSet::new();
-    }
-    list.host_projects(sender)
-        .into_iter()
-        .filter(|name| list.project_hosts(name).contains(&me))
-        .filter_map(|name| list.project(name))
-        .flat_map(|project| project.ops.iter().copied())
-        .collect()
-}
-
-/// `sender`'s authorization generation and membership epoch now, when it
-/// may send on `list` an object it signed at `signed_seq` (design II.3.1,
-/// check 3 again at admission): a current host, authorized at a generation
-/// and in a membership epoch at or before that head. A revoke and a
-/// readmit, or a removal and a re-add, since the object opened refuse it.
-fn may_send(list: &Membership, sender: &str, signed_seq: u64) -> Option<(u64, u64)> {
+/// `sender`'s membership epoch now, when it may send on `list` an object
+/// it signed at `signed_seq` (check 3 again at admission): a current host
+/// in a membership epoch at or before that head. A removal and a re-add
+/// since the object opened refuse it.
+fn may_send(list: &Membership, sender: &str, signed_seq: u64) -> Option<u64> {
     host_standing(list, sender, None)
         .ok()
-        .filter(|(generation, epoch)| signed_seq >= *generation && signed_seq >= *epoch)
+        .filter(|epoch| signed_seq >= *epoch)
 }
 
 /// Whether `error` is a fault of the whole store rather than of one row's
@@ -841,9 +823,8 @@ impl HostBridge {
             return Err(error);
         }
         // Early stops of its tasks (ruling R38): a cancel cancels it now;
-        // one kept before a revoke and a readmit, or a removal and a
-        // re-add, no longer applies, `forbidden` (review L5), answered by
-        // its own id (ruling R48, review N3).
+        // one kept before a removal and a re-add no longer applies,
+        // `forbidden`, answered by its own id (ruling R48, review N3).
         for task in &mut tasks {
             for stop in admit::take_stops(tx, sender, &task.task.task_id, standing)? {
                 if stop.current {
@@ -874,7 +855,8 @@ impl HostBridge {
     }
 
     /// One recipient of a host sender's request for this host (step 7),
-    /// with the sender's permit in place of a channel scope: a notice
+    /// with the device list's rule in place of a channel scope
+    /// (designs/projects.md §6; no route's `principals` are read): a notice
     /// `stored`, an agent task `work`, a `select` expanded once
     /// (`resolved` or `no_match`), else `refused{forbidden}`. Its tasks go
     /// to `tasks`.
@@ -899,17 +881,12 @@ impl HostBridge {
                 .route(route_id)
                 .filter(|route| route.revision == revision)
         };
-        let permits = |route: &crate::runtime::host_work::Route, op: HostOp| {
-            let sender = HostSender {
-                host_id: sender,
-                admitted: None,
-            };
-            host_sender_permits(list, &me, &sender, route, op).is_ok()
-        };
+        // Whether the sender may send to this host at all.
+        let permitted = host_sender_permits(list, &me, sender, None).is_ok();
         Ok(match &r.destination {
-            // A host notice: the account's `message` op (II.2.3).
+            // A host notice.
             Destination::Host => {
-                if shared_ops(list, &me, sender).contains(&ProjectOp::Message) {
+                if permitted {
                     Delivery::Stored {}
                 } else {
                     forbidden()
@@ -919,7 +896,7 @@ impl HostBridge {
                 route_id,
                 route_revision,
             } => match at(route_id, *route_revision) {
-                Some(route) if permits(route, HostOp::Notice) => Delivery::Stored {},
+                Some(_) if permitted => Delivery::Stored {},
                 _ => forbidden(),
             },
             Destination::Agent {
@@ -931,8 +908,8 @@ impl HostBridge {
                 // The task's project: its session's workspace's (`""` for
                 // one recorded with none, ruling R10; none while unknown).
                 let project = self
-                    .projects
-                    .project_of(&target.session_id)
+                    .repos
+                    .repo_of(&target.session_id)
                     .map(Option::unwrap_or_default);
                 let record = task.zip(project).and_then(|(task, project)| {
                     self.host_task(
@@ -964,9 +941,7 @@ impl HostBridge {
             Destination::Select {
                 selectors, budget, ..
             } => {
-                // No project it shares with this host grants a task's ops.
-                let ops = shared_ops(list, &me, sender);
-                if !HostOp::Task.needs().iter().all(|op| ops.contains(op)) {
+                if !permitted {
                     return Ok(forbidden());
                 }
                 let Ok(selectors) = selectors
@@ -976,11 +951,9 @@ impl HostBridge {
                 else {
                     return Ok(forbidden());
                 };
-                // The agents of routes that consent to the sender and whose
-                // grant covers a task (II.6, "The receiver decides"): no
-                // sending session to leave out.
-                let candidates =
-                    self.candidates_where(sessions, |route| permits(route, HostOp::Task));
+                // The agents of this host's routes (II.6, "The receiver
+                // decides"): no sending session to leave out.
+                let candidates = self.candidates_where(sessions, |_| true);
                 let resolved = crate::runtime::collab::resolve(
                     &me,
                     &candidates,
@@ -996,8 +969,8 @@ impl HostBridge {
                     // The session's own project (`""` for one recorded with
                     // none, ruling R10).
                     let Some(project) = self
-                        .projects
-                        .project_of(&t.session_id)
+                        .repos
+                        .repo_of(&t.session_id)
                         .map(|key| key.unwrap_or_default().to_string())
                     else {
                         continue;
@@ -1044,8 +1017,9 @@ impl HostBridge {
 
     /// The task `task` of a host sender's message through `route_id` at
     /// `revision` (design I.4.1), to a session of `project` (its
-    /// workspace's): queued, its admission record frozen from the sender's
-    /// permit; none when the route doesn't take it.
+    /// workspace's): queued, its admission record frozen at the sender's
+    /// membership epoch; none when the route isn't there at that revision
+    /// or the sender may not send to this host.
     #[allow(clippy::too_many_arguments)]
     fn host_task(
         &self,
@@ -1068,18 +1042,8 @@ impl HostBridge {
             .filter(|route| route.revision == revision)?;
         let profile = self.work.config.profile(&route.profile_id)?;
         let me = self.work_host().atem_device_id;
-        let permit = host_sender_permits(
-            list,
-            &me,
-            &HostSender {
-                host_id: sender,
-                admitted: None,
-            },
-            route,
-            HostOp::Task,
-        )
-        .ok()?;
-        let admission = Admission::for_host(list, sender, &permit, route_id, revision)?;
+        let epoch = host_sender_permits(list, &me, sender, None).ok()?;
+        let admission = Admission::for_host(list, sender, epoch, route_id, revision)?;
         let principal = host_principal(sender);
         Some(WorkRecord {
             control_gen: self.host.control_gen(&principal),
@@ -1144,7 +1108,7 @@ impl HostBridge {
     /// `tx`; false when it waits in the inbox (its sender's early stops
     /// full, ruling R38).
     ///
-    /// - Its own task, admitted at its current generation and epoch, from
+    /// - Its own task, admitted in its current membership epoch, from
     ///   a sender that may send now: it finds it `queued` or `blocked` (no
     ///   live attempt) and cancels it (`cancelled before submission`).
     ///   Otherwise it isn't reached, and is refused by its own object id
@@ -1184,11 +1148,7 @@ impl HostBridge {
             .delegated
             .as_ref()
             .and_then(|adm| adm.host_admitted())
-            .filter(|(host_id, admitted)| {
-                sends
-                    && host_standing(list, host_id, Some((admitted.generation, admitted.epoch)))
-                        .is_ok()
-            });
+            .filter(|(host_id, epoch)| sends && host_standing(list, host_id, Some(*epoch)).is_ok());
         // What isn't reached is answered by its own id too (ruling R48), so
         // the sending host stops resending it: `busy` when the task's state
         // doesn't allow it, `forbidden` when the sender has no authority

@@ -9,8 +9,9 @@ use crate::runtime::host_work::{
     AUTHORIZATION_EXPIRED, Accepted, Config, KEPT_REPLY_BUDGET, LaunchAuth, LaunchRecord,
     MessageFrame, Profile, Store, TaskRoute, WorkRecord,
 };
+use crate::runtime::session_project::recorded_project;
 use crate::runtime::workspace_launch::ResolvedWorkspace;
-use crate::session_protocol::r9::{HostWorkError, ProjectScope};
+use crate::session_protocol::r9::HostWorkError;
 use atem_client::principal::{Authority, Need, Op};
 use atem_client::session::framing;
 use atem_client::session::host_work::{
@@ -160,9 +161,11 @@ impl Sender {
         self.remote()
             .is_some_and(|a| a.client_kind == atem_client::principal::ClientKind::Browser)
     }
-    fn in_scope(&self, host: &str, session: &str, projects: &dyn Fn(&str) -> Option<bool>) -> bool {
+    /// Whether its scope covers `session` on `host`, a session of
+    /// `project` (designs/projects.md §4, §7).
+    fn in_scope(&self, host: &str, session: &str, project: Option<&str>) -> bool {
         self.remote()
-            .is_none_or(|a| a.session_in_scope(host, session, projects))
+            .is_none_or(|a| a.session_in_scope(host, session, project))
     }
 }
 
@@ -370,9 +373,6 @@ pub(super) struct State {
     /// place of the disk's (`[workspaces] min_free_gb`).
     #[cfg(test)]
     free_gb: Option<u64>,
-    /// The task and launch projects kept hashed, and the launches' and
-    /// lists' probes, bounded (`KeptProjects`).
-    kept_projects: KeptProjects,
     refresh: Instant,
     scheduled: Instant,
     recovered: bool,
@@ -413,11 +413,10 @@ pub(super) struct State {
     /// the pinned device list before the start's recovery and any
     /// dispatch.
     pub(super) feeds: crate::runtime::delegated::feeds::Feeds,
-    /// The device list's head (`seq`, hash) and host-work's applied
-    /// device-list `seq` the pending control records were last applied
-    /// again at (`feeds_reverify`): none since the feeds loaded, so once at
-    /// start.
-    reverified: Option<(u64, atem_client::encoding::Hash32, u64)>,
+    /// The device list's head (`seq`, hash) the pending control records
+    /// were last applied again at (`feeds_reverify`): none since the feeds
+    /// loaded, so once at start.
+    reverified: Option<(u64, atem_client::encoding::Hash32)>,
     /// Pending control records a re-verification applied, their effects
     /// written with them, kept for Task 36's acknowledgments
     /// (`keep_reapplied`).
@@ -430,11 +429,6 @@ pub(super) struct State {
     /// senders' device-list effects were last written up to
     /// (`host_senders_pass`): a pass where neither moved reads nothing.
     host_applied: Option<(HostTarget, u64, atem_client::encoding::Hash32)>,
-    /// Host-work's applied device-list `seq` as last written or read, with
-    /// the identity and the list's genesis it counts for
-    /// (`host_senders_pass`; `host_applied_seq` reads it, the store only
-    /// while it is unknown).
-    applied_seq: Option<(HostTarget, atem_client::encoding::Hash32, u64)>,
     /// Host senders' mailbox's pass state, and the native mailbox's (
     /// designs/offline-tasks.md §3.2): the identity whose store has its
     /// tables, when its waiting objects were judged again and its records
@@ -598,7 +592,6 @@ impl State {
             expiry_now: None,
             #[cfg(test)]
             free_gb: None,
-            kept_projects: KeptProjects::default(),
             refresh: Instant::now(),
             scheduled: Instant::now(),
             recovered: false,
@@ -622,7 +615,6 @@ impl State {
             reapplied: Vec::new(),
             followups: Vec::new(),
             host_applied: None,
-            applied_seq: None,
             mail: Default::default(),
             native_mail: Default::default(),
             retired: Default::default(),
@@ -765,12 +757,6 @@ impl HostBridge {
         )>,
         permit: Arc<AtomicBool>,
     ) {
-        // (A scoped caller's launch whose project couldn't be read never
-        // gets here: `resolve_workspace`, and a created workspace's
-        // `hand_create`, refused or held it.)
-        if let (true, Some(project)) = (projects_scoped(&order.sender), &ws.project) {
-            keep_project(&mut self.projects, &mut self.work.kept_projects, project);
-        }
         let (guard, check, delegated) = match delegated {
             Some((launch, guard, check)) => (guard, Some(check), Some(launch)),
             None => {
@@ -1227,48 +1213,16 @@ impl HostBridge {
         }
     }
 
-    /// The launch projects of open delegated tasks admitted under a
-    /// `projects` scope, hashed under every kid in use whatever becomes of
-    /// their sessions (ruling T20c): registered at the start's recovery and
-    /// at each admission, and again whenever one is asked about. Kept
-    /// bounded, the least recently used forgotten first ([`KeptProjects`]):
-    /// one forgotten is hashed again when its task is named (`busy` until
-    /// then).
-    fn keep_task_projects(&mut self, projects: impl IntoIterator<Item = String>) {
-        for project in projects {
-            // "" is a project that couldn't be read: never hashed.
-            if project.is_empty() {
-                continue;
-            }
-            keep_project(&mut self.projects, &mut self.work.kept_projects, &project);
-        }
-    }
-
-    /// `record`'s launch project, kept hashed when its admission has a
-    /// `projects` scope ([`HostBridge::keep_task_projects`]).
-    fn keep_task_project(&mut self, record: &WorkRecord) {
-        let scoped = record
-            .delegated
-            .as_ref()
-            .is_some_and(|a| a.scope_at_admission.get("projects").is_some());
-        if scoped {
-            self.keep_task_projects([record.project.clone()]);
-        }
-    }
-
     /// The admission record of a task `a` enqueues through `route_id` at
     /// `route_revision` to `session` (design I.4.1): only a delegated
     /// sender's ([`HostBridge::sender_class`]); none for `local` and every
     /// v1 sender; `busy` for a service while the control state can't be
-    /// checked (ruling T32b), before anything is stored. With a `projects`
-    /// scope, the entries the session's launch project matched (what
-    /// `work_allowed` compared) are frozen with it (Task 20 review I1).
+    /// checked (ruling T32b), before anything is stored.
     fn admission(
         &self,
         a: &Sender,
         route_id: &str,
         route_revision: u64,
-        session: &str,
     ) -> Result<Option<Admission>, &'static str> {
         let Some(authority) = a.remote() else {
             return Ok(None);
@@ -1286,22 +1240,13 @@ impl HostBridge {
             return Ok(None);
         };
         let seq = list.head().seq;
-        let matched = authority
-            .scope
-            .as_ref()
-            .and_then(|scope| scope.projects.as_ref())
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter(|entry| self.projects.matches(session, entry) == Some(true))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(Some(
-            Admission::freeze(authority, sender, route_id, route_revision, seq)
-                .with_projects(matched),
-        ))
+        Ok(Some(Admission::freeze(
+            authority,
+            sender,
+            route_id,
+            route_revision,
+            seq,
+        )))
     }
 
     /// A new task of `a` through `route` (`route_id` at `route_revision`,
@@ -1374,43 +1319,28 @@ impl HostBridge {
             return Err("invalid_request".into());
         }
         self.unresolved_capacity(a)?;
-        record.delegated = self.admission(
-            a,
-            &record.route_id,
-            record.route_revision,
-            &record.task.target.session_id,
-        )?;
+        record.delegated = self.admission(a, &record.route_id, record.route_revision)?;
         Ok(())
     }
 
-    /// Stores `record`, a new task of `a` that passed [`HostBridge::admit_new_task`],
+    /// Stores `record`, a new task that passed [`HostBridge::admit_new_task`],
     /// durable before the reply, with its admission record
     /// ([`HostBridge::new_task_kept`] then).
-    fn store_new_task(&mut self, record: &WorkRecord, a: &Sender) -> Result<(), HostWorkError> {
+    fn store_new_task(&mut self, record: &WorkRecord) -> Result<(), HostWorkError> {
         self.work
             .store
             .as_ref()
             .ok_or("busy")?
             .enqueue(record)
             .map_err(crate::runtime::store_busy::store_busy("enqueue"))?;
-        self.new_task_kept(record, a);
+        self.new_task_kept(record);
         Ok(())
     }
 
-    /// A new task of `a` was stored (`record`): its sender's control
-    /// generation kept from now on, its launch project registered, and a
-    /// scoped sender's task kept in its scope by its project once its
-    /// session is gone (`route_target_in_scope`).
-    fn new_task_kept(&mut self, record: &WorkRecord, a: &Sender) {
+    /// A new task was stored (`record`): its sender's control generation
+    /// kept from now on.
+    fn new_task_kept(&mut self, record: &WorkRecord) {
         self.host.keep_principal(&record.principal);
-        self.keep_task_project(record);
-        if projects_scoped(a) {
-            keep_project(
-                &mut self.projects,
-                &mut self.work.kept_projects,
-                &record.project,
-            );
-        }
     }
 
     fn work_host(&self) -> HostTarget {
@@ -1486,11 +1416,10 @@ impl HostBridge {
         self.work_route_allowed(record, a)
             && session.process_gen == record.task.target.process_gen
             && self.task_session_matches(session, route)
-            && authority_session(
+            && self.authority_session(
                 a,
                 &record.task.target.atem_device_id,
                 &record.task.target.session_id,
-                &self.projects,
             )
             && self.collab_result_delivery(record).is_ok_and(|result| {
                 result.is_none_or(|(grant, _)| {
@@ -1501,18 +1430,6 @@ impl HostBridge {
     }
 
     fn work_route_allowed(&self, record: &WorkRecord, a: &Sender) -> bool {
-        self.work_route_allowed_as(record, a, false)
-    }
-
-    /// [`HostBridge::work_route_allowed`], a comparison with a `projects`
-    /// scope still pending taken as a match: true when only that pending
-    /// comparison stands between `a` and the task (`busy`, not
-    /// `forbidden`).
-    fn work_route_pending(&self, record: &WorkRecord, a: &Sender) -> bool {
-        self.work_route_allowed_as(record, a, true)
-    }
-
-    fn work_route_allowed_as(&self, record: &WorkRecord, a: &Sender, pending: bool) -> bool {
         let Some(route) = self.work.config.task_route(&record.route_id) else {
             return false;
         };
@@ -1523,33 +1440,32 @@ impl HostBridge {
             && task_route_admits(route, a)
             && route.profile_id() == record.profile_id
             && route.profile_revision() == record.profile_revision
-            // The task's project is its session's workspace's, fixed at
+            // The task's repo key is its session's workspace's, fixed at
             // launch (`""` for one recorded with none; unknown once the
             // session is gone: nothing to compare).
             && self
-                .projects
-                .project_of(session)
-                .is_none_or(|project| project.unwrap_or_default() == record.project)
+                .repos
+                .repo_of(session)
+                .is_none_or(|repo| repo.unwrap_or_default() == record.project)
             && self.host.control_gen(&a.name()) == record.control_gen
             && self.work_host().contains(&record.task.target)
-            && self.route_target_scope(
+            && self.route_target_in_scope(
                 a,
                 &record.task.target.atem_device_id,
                 session,
                 &record.project,
-                pending,
             )
     }
 
     /// Whether `session` is one `route` (of `profile`) targets
     /// (designs/agent-workspaces.md §6): the profile's provider, in a
     /// workspace the route covers (under a configured root and, with its
-    /// `paths`, under one of them; `session_in_route`), its launch project
+    /// `paths`, under one of them; `session_in_route`), its repo key
     /// known from its record (host-work-v1 §4, "Enqueue"): a key, or none
-    /// when its workspace's project couldn't be read (ruling R10). A
-    /// session with none matches as any other (Atem's reading, for
-    /// Astation): it is in no `projects` scope, so a scoped caller's own
-    /// scope check never takes it (`route_target_scope`). The matching
+    /// when its workspace's couldn't be read (ruling R10). A session with
+    /// none matches as any other (Atem's reading, for Astation): it is in
+    /// no `projects` scope, so a scoped caller's own scope check never
+    /// takes it (`route_target_in_scope`). The matching
     /// shared by `work_enqueue` and its later checks, `host_routes`, local
     /// collaboration's candidates, directory and origins, and host senders'
     /// admission (`host_target_ok`). The delegated start check keeps its
@@ -1562,7 +1478,7 @@ impl HostBridge {
         profile: &Profile,
     ) -> bool {
         session.provider == profile.provider
-            && self.projects.project_of(session.id.as_str()).is_some()
+            && self.repos.repo_of(session.id.as_str()).is_some()
             && self.session_in_route(session, route)
     }
 
@@ -1575,7 +1491,7 @@ impl HostBridge {
     fn task_session_matches(&self, session: &BrokerSession, route: TaskRoute) -> bool {
         match route {
             TaskRoute::Configured(route, profile) => self.session_matches(session, route, profile),
-            TaskRoute::Direct => self.projects.project_of(session.id.as_str()).is_some(),
+            TaskRoute::Direct => self.repos.repo_of(session.id.as_str()).is_some(),
         }
     }
 
@@ -1583,63 +1499,42 @@ impl HostBridge {
     /// (`""` when it has none, ruling R10, or isn't known: such a session
     /// matches no route yet).
     fn session_task_project(&self, sid: &str) -> String {
-        self.projects.key_of(sid).unwrap_or_default().to_string()
+        self.repos.key_of(sid).unwrap_or_default().to_string()
     }
 
     /// Whether `project`, a task's recorded launch project, is still its
     /// session's `sid`: the same key, or `""` for a session recorded with
     /// none; false while the session's project isn't known.
     fn session_project_is(&self, sid: &str, project: &str) -> bool {
-        self.projects
-            .project_of(sid)
+        self.repos
+            .repo_of(sid)
             .is_some_and(|key| key.unwrap_or_default() == project)
     }
 
     /// Whether `a`'s scope covers `session_id` on `host_id` as the target
-    /// of a task of `project` (its session's workspace's): the host, the
-    /// session, and the project (host-work-v1 §2, "Work"): the session's
-    /// own hash, else, once the session is gone, the project's (kept
-    /// hashed for a scoped sender's `work_enqueue` and delegated tasks,
-    /// `keep_project`).
+    /// of a task whose recorded repo key is `repo_key` (its session's
+    /// workspace's, `""` for none): the host, the session, and the project
+    /// that session belongs to (host-work-v1 §2, "Work";
+    /// designs/projects.md §4), which outlives the session with the
+    /// record.
     fn route_target_in_scope(
         &self,
         a: &Sender,
         host_id: &str,
         session_id: &str,
-        project: &str,
+        repo_key: &str,
     ) -> bool {
-        self.route_target_scope(a, host_id, session_id, project, false)
+        a.in_scope(host_id, session_id, recorded_project(repo_key).as_deref())
     }
 
-    /// [`HostBridge::route_target_in_scope`]; with `pending`, a comparison
-    /// whose hashes aren't made yet taken as a match. A task recorded with
-    /// `""` (its project couldn't be read) has no hash to wait for: with
-    /// its session's hash not made (or the session gone), it is out of
-    /// scope, never pending (review m2: else a scoped sender's task
-    /// narrowed out of its scope would be `busy` for good).
-    fn route_target_scope(
-        &self,
-        a: &Sender,
-        host_id: &str,
-        session_id: &str,
-        project: &str,
-        pending: bool,
-    ) -> bool {
-        // `""`, a project that couldn't be read, is never hashed: in no
-        // `projects` scope.
-        let task =
-            (!project.is_empty()).then(|| crate::runtime::project_scope::task_project_key(project));
-        a.in_scope(host_id, session_id, &|e| {
-            let matched = self
-                .projects
-                .matches(session_id, e)
-                .or_else(|| self.projects.matches(task.as_deref()?, e));
-            match (pending, &task) {
-                (true, Some(_)) => matched.or(Some(true)),
-                (true, None) => matched.or(Some(false)),
-                (false, _) => matched,
-            }
-        })
+    /// Whether `a`'s scope covers the live session `session_id` on
+    /// `host_id`: the host, the session and the project it belongs to.
+    fn authority_session(&self, a: &Sender, host_id: &str, session_id: &str) -> bool {
+        a.in_scope(
+            host_id,
+            session_id,
+            self.repos.project_of(session_id).as_deref(),
+        )
     }
 
     /// `host_routes` (`host.routes`, agreed with Astation, #120 comment
@@ -1683,9 +1578,8 @@ impl HostBridge {
         sessions: &BTreeMap<SessionId, BrokerSession>,
     ) -> Result<ResultBody, HostWorkError> {
         let host_id = self.host.context().atem_device_id.clone();
-        let target = |s: &BrokerSession| {
-            s.is_live() && authority_session(a, &host_id, s.id.as_str(), &self.projects)
-        };
+        let target =
+            |s: &BrokerSession| s.is_live() && self.authority_session(a, &host_id, s.id.as_str());
         let targets: Vec<&BrokerSession> = match named {
             Some((session_id, process_gen)) => vec![
                 SessionId::parse(session_id)
@@ -1834,7 +1728,7 @@ impl HostBridge {
             .filter(|s| {
                 let sid = s.id.as_str();
                 s.is_live()
-                    && authority_session(a, host_id, sid, &self.projects)
+                    && self.authority_session(a, host_id, sid)
                     && self.task_session_matches(s, route)
                     && self.route_target_in_scope(a, host_id, sid, &self.session_task_project(sid))
             })
@@ -1933,30 +1827,14 @@ impl HostBridge {
     }
 
     /// The parts of the start view that follow the scheduling pass: the
-    /// device list and
-    /// `runtime.toml` (which also tell it at commit), the host's id and the
-    /// project-scope hashes.
+    /// device list and `runtime.toml` (which also tell it at commit) and
+    /// the host's id.
     fn refresh_start_view(&mut self) {
         self.sync_list_view();
         let host_id = self.host.context().atem_device_id.clone();
-        let mut kids = self.r9.scope_project_kids();
-        if let Some(m) = &self.membership {
-            kids.extend(crate::runtime::project_scope::project_kids_of(
-                m.membership(),
-                0,
-            ));
-        }
-        let scopes = crate::runtime::delegated::start::ScopeHashes {
-            hashes: self.projects.known_hashes(),
-            pending: kids
-                .into_iter()
-                .filter(|kid| self.projects.pending_for(kid))
-                .collect(),
-        };
         let config = self.work.config.clone();
         let mut view = self.start_view();
         view.host_id = host_id;
-        view.scopes = scopes;
         // As `work_config` gave it when it loaded (a pass runs only with a
         // file that loaded and hosting on).
         view.config = config;
@@ -2032,15 +1910,9 @@ impl HostBridge {
             self.read_kept();
             if self.kept_here() {
                 self.ensure_feeds();
-                // Host senders' device-list effects first, so a record
-                // waiting for them sees them.
                 self.host_senders_pass();
                 self.feeds_reverify();
             }
-            // Host senders' later interrupts carried on channels, taken
-            // before hosting stopped: answered (`busy` when they can't be
-            // applied).
-            self.control_records_pass();
             // A stop always wins: what control records' effects asked once
             // they committed is carried out here too.
             self.effects_pass(cx);
@@ -2072,15 +1944,9 @@ impl HostBridge {
         // moved (Task 32 review).
         self.ensure_feeds();
         // Host senders' device-list effects after host-work's applied
-        // `seq` (design II.3.1): at a start, replayed before the recovery
-        // below; before the pending records, so one waiting for a host
-        // sender's revoke sees its effects.
+        // `seq`: at a start, replayed before the recovery below.
         self.host_senders_pass();
         self.feeds_reverify();
-        // Host senders' later interrupts carried on channels, after their
-        // revokes' effects (their intents wait for the recovery as the
-        // feed's do).
-        self.control_records_pass();
         // A load that found the control state damaged (or a new identity's
         // store not loaded yet) closes the services' r9 access at once
         // (ruling T35c).
@@ -2139,13 +2005,6 @@ impl HostBridge {
                 return;
             }
             // Delegated tasks, in design I.6.2's order.
-            match self.work.store.as_ref().unwrap().delegated_projects() {
-                Ok(projects) => self.keep_task_projects(projects),
-                Err(_) => {
-                    self.work_fail();
-                    return;
-                }
-            }
             match self.recover_delegated(cx) {
                 #[cfg(test)]
                 Ok(steps) => self.work.recovery = steps,
@@ -2251,10 +2110,7 @@ impl HostBridge {
                             id,
                         }),
                         provider: s.provider.clone(),
-                        project: self
-                            .projects
-                            .project_of(sid)
-                            .map(|key| key.map(str::to_string)),
+                        project: self.repos.repo_of(sid).map(|key| key.map(str::to_string)),
                         project_unread: self.project_unread.contains_key(sid),
                     }
                 })
@@ -2624,46 +2480,16 @@ impl HostBridge {
                         return Err("request_id_reused".into());
                     }
                     // A delegated task's sender with current authority
-                    // (design I.4.5), else v1's rule. Its launch project
-                    // registered first, as `work_query` registers it
-                    // (ruling T20c; T35a): the retry of a record that closed
-                    // before this run is `busy` only until it is hashed.
+                    // (design I.4.5), else v1's rule.
                     let allowed = match &old.delegated {
-                        Some(adm) => {
-                            if adm.scope_at_admission.get("projects").is_some() {
-                                keep_project(
-                                    &mut self.projects,
-                                    &mut self.work.kept_projects,
-                                    &old.project,
-                                );
-                            }
-                            match self.delegated_caller(&a, &old, adm) {
-                                Ok(caller) => caller == Caller::Sender,
-                                Err(refused) if refused.code() == "busy" => {
-                                    return Err("busy".into());
-                                }
-                                Err(_) => false,
-                            }
-                        }
-                        // v1's rule; a projects-scoped sender's task keeps
-                        // its project hashed as the delegated one does
-                        // (review I3: after a restart its session may be
-                        // gone), `busy` only until it is hashed.
-                        None => {
-                            let scoped = projects_scoped(&a);
-                            if scoped {
-                                keep_project(
-                                    &mut self.projects,
-                                    &mut self.work.kept_projects,
-                                    &old.project,
-                                );
-                            }
-                            let allowed = self.work_route_allowed(&old, &a);
-                            if !allowed && scoped && self.work_route_pending(&old, &a) {
+                        Some(adm) => match self.delegated_caller(&a, &old, adm) {
+                            Ok(caller) => caller == Caller::Sender,
+                            Err(refused) if refused.code() == "busy" => {
                                 return Err("busy".into());
                             }
-                            allowed
-                        }
+                            Err(_) => false,
+                        },
+                        None => self.work_route_allowed(&old, &a),
                     };
                     if !allowed {
                         return Err("forbidden".into());
@@ -2673,7 +2499,7 @@ impl HostBridge {
                 self.admit_new_task(&mut record, &a, cx.sessions, wall)?;
                 // A native's early stops its native mailbox kept for this
                 // task taken with it (designs/offline-tasks.md §3.5).
-                self.store_enqueued_task(&mut record, &a)?;
+                self.store_enqueued_task(&mut record)?;
                 Ok(ResultBody::Work {
                     work: record.status,
                 })
@@ -2695,17 +2521,6 @@ impl HostBridge {
                     // no route hiding it; the owner (Decision 15) only reads
                     // it.
                     Some(adm) => {
-                        // Its launch project kept hashed (T20c): a record
-                        // that closed before this run wasn't registered at
-                        // the start (Task 32 review m1); until its hash is
-                        // made the sender is `busy`.
-                        if adm.scope_at_admission.get("projects").is_some() {
-                            keep_project(
-                                &mut self.projects,
-                                &mut self.work.kept_projects,
-                                &r.project,
-                            );
-                        }
                         let caller = self
                             .delegated_caller(&a, &r, adm)
                             .map_err(|refused| refused.code())?;
@@ -2713,24 +2528,9 @@ impl HostBridge {
                             return Err("forbidden".into());
                         }
                     }
-                    // v1's rule; a projects-scoped sender's own task keeps
-                    // its project hashed as the delegated one does (review
-                    // I3: after a restart its session may be gone), `busy`
-                    // only until it is hashed.
+                    // v1's rule.
                     None => {
-                        let scoped = projects_scoped(&a);
-                        if scoped && r.principal == principal {
-                            keep_project(
-                                &mut self.projects,
-                                &mut self.work.kept_projects,
-                                &r.project,
-                            );
-                        }
                         if r.principal != principal || !self.work_route_allowed(&r, &a) {
-                            if r.principal == principal && scoped && self.work_route_pending(&r, &a)
-                            {
-                                return Err("busy".into());
-                            }
                             return Err("forbidden".into());
                         }
                     }
@@ -2859,19 +2659,17 @@ impl HostBridge {
     ///   the route has a live session of its projects; Atem's reading, for
     ///   Astation);
     /// - an agent: the route at that revision, and the target session in
-    ///   scope by its own launch project (as `work_enqueue` compares it);
-    ///   for a recipient accepted earlier (`kept`: its task's recorded
-    ///   project, kept hashed), the task's project once the session is
-    ///   gone (`route_target_scope`, as `work_query` reads a scoped
-    ///   sender's task); with `pending`, a comparison not made yet taken as
-    ///   a match.
+    ///   scope by the project it belongs to (as `work_enqueue` compares
+    ///   it); for a recipient accepted earlier (`kept`: its task's recorded
+    ///   repo key), by the task's record, which outlives the session
+    ///   (`route_target_in_scope`, as `work_query` reads a scoped sender's
+    ///   task).
     fn message_scope(
         &self,
         recipient: &atem_client::session::messages::Recipient,
         a: &Sender,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         kept: Option<&str>,
-        pending: bool,
     ) -> bool {
         use atem_client::session::messages::Destination;
         let host_id = recipient.host.atem_device_id.as_str();
@@ -2915,10 +2713,8 @@ impl HostBridge {
                     Destination::Agent { target, .. } => {
                         let sid = target.session_id.as_str();
                         match kept {
-                            Some(project) => {
-                                self.route_target_scope(a, host_id, sid, project, pending)
-                            }
-                            None => a.in_scope(host_id, sid, &|e| self.projects.matches(sid, e)),
+                            Some(repo_key) => self.route_target_in_scope(a, host_id, sid, repo_key),
+                            None => self.authority_session(a, host_id, sid),
                         }
                     }
                     _ if a
@@ -2937,7 +2733,7 @@ impl HostBridge {
                         )
                         .is_empty(),
                     // The host alone (no `projects` to compare).
-                    _ => a.in_scope(host_id, "", &|_| None),
+                    _ => a.in_scope(host_id, "", None),
                 }
             }
         }
@@ -2998,14 +2794,6 @@ impl HostBridge {
                 .flatten()
                 .filter(|t| t.delegated.is_some())
                 .collect();
-            // Their launch projects, kept hashed (ruling T20c), so a
-            // comparison that is pending now (`busy`) can be made: a task
-            // that closed before this run isn't registered by the start's
-            // recovery (Task 32 re-review N1).
-            for t in &delegated {
-                self.keep_task_project(t);
-            }
-            let store = self.work.store.as_ref().ok_or("busy")?;
             if delegated.is_empty() {
                 if old.message.sender != a.name() || old.sender_key != a.key_json() {
                     return Err("forbidden".into());
@@ -3029,10 +2817,9 @@ impl HostBridge {
             // A delegated sender's message is judged wholly by its tasks'
             // rule (above), its notices too: a route change hides nothing
             // from its sender (design I.4.5). A v1 message: v1's scope rule,
-            // each accepted agent recipient by its task's recorded project
-            // too (its session may be gone), kept hashed for a sender
-            // scoped to `projects` and `busy` only until it is hashed (as
-            // `work_query` reads a scoped sender's task).
+            // each accepted agent recipient by its task's record (its
+            // session may be gone), as `work_query` reads a scoped sender's
+            // task.
             let mut accepted = Vec::new();
             for r in old
                 .message
@@ -3059,18 +2846,9 @@ impl HostBridge {
                 };
                 accepted.push((r, kept));
             }
-            let scoped = projects_scoped(a);
-            for project in accepted.iter().filter_map(|(_, kept)| kept.as_deref()) {
-                if scoped && !project.is_empty() {
-                    keep_project(&mut self.projects, &mut self.work.kept_projects, project);
-                }
-            }
             for (r, kept) in &accepted {
-                if !self.message_scope(r, a, cx.sessions, kept.as_deref(), false) {
-                    let waits = scoped
-                        && kept.is_some()
-                        && self.message_scope(r, a, cx.sessions, kept.as_deref(), true);
-                    return Err(if waits { "busy" } else { "forbidden" }.into());
+                if !self.message_scope(r, a, cx.sessions, kept.as_deref()) {
+                    return Err("forbidden".into());
                 }
             }
             let store = self.work.store.as_ref().ok_or("busy")?;
@@ -3091,7 +2869,7 @@ impl HostBridge {
         let mut tasks = Vec::new();
         let mut recipients = Vec::new();
         for r in message.recipients.iter().filter(|r| &r.host == req.host()) {
-            let delivery = if !self.message_scope(r, a, cx.sessions, None, false) {
+            let delivery = if !self.message_scope(r, a, cx.sessions, None) {
                 Delivery::Refused {
                     code: "forbidden".into(),
                 }
@@ -3153,12 +2931,7 @@ impl HostBridge {
                     // included: its admission record, stored with it in the
                     // message's transaction (`accept_message`), so it joins
                     // its sender's order.
-                    record.delegated = self.admission(
-                        a,
-                        route_id,
-                        *route_revision,
-                        &record.task.target.session_id,
-                    )?;
+                    record.delegated = self.admission(a, route_id, *route_revision)?;
                     tasks.push(record);
                     delivery
                 } else {
@@ -3195,10 +2968,6 @@ impl HostBridge {
             .map_err(crate::runtime::store_busy::store_busy(
                 "store accept message",
             ))?;
-        // Its delegated tasks' launch projects, kept hashed (T20c).
-        for task in &tasks {
-            self.keep_task_project(task);
-        }
         Ok(ResultBody::Message {
             message: record.receipt,
         })
@@ -4113,166 +3882,9 @@ impl HostBridge {
     }
 }
 
-/// `project` (a task's or a launch's project) kept hashed under every kid
-/// in use ([`task_project_key`](crate::runtime::project_scope::task_project_key),
-/// ruling T20c), as the most recently used ([`KeptProjects::keep`]).
-fn keep_project(projects: &mut ProjectScopes, kept: &mut KeptProjects, project: &str) {
-    kept.keep(projects, project);
-}
-
 /// The most sessions `host_routes`' workspace form remembers it logged
 /// (`session_unplaced`).
 const MAX_UNPLACED_LOGGED: usize = 256;
-
-/// The most projects kept hashed for work ([`KeptProjects`]).
-const MAX_KEPT_PROJECTS: usize = 1024;
-/// The most projects hashed for launches not (yet) accepted.
-const MAX_PROBED_PROJECTS: usize = 64;
-/// The most projects hashed for lists and browses (a scoped caller's view
-/// of the workspaces and directories): a browse compares at most this many
-/// subdirectories (`workspace_requests::MAX_SCOPED_SCAN`).
-pub(super) const MAX_LISTED_PROJECTS: usize = 1024;
-
-/// The projects hashed for a `projects` scope beside the sessions' own
-/// (ruling T20c's keys, `task_project_key`), each most recently used last:
-/// those of the work it may still compare (a scoped sender's tasks,
-/// delegated tasks, accepted launches), at most [`MAX_KEPT_PROJECTS`], the
-/// oldest beyond it forgotten (asked for again, it is hashed again: `busy`
-/// meanwhile); the probes of launches not accepted (a scoped caller's
-/// workspace, compared before anything is reserved), at most
-/// [`MAX_PROBED_PROJECTS`], so a refused launch keeps nothing for good;
-/// and those a scoped caller's `workspace_list` or `workspace_browse`
-/// compared, at most [`MAX_LISTED_PROJECTS`]. A key is forgotten only once
-/// no class holds it.
-#[derive(Default)]
-pub(super) struct KeptProjects {
-    kept: VecDeque<String>,
-    probes: VecDeque<String>,
-    /// First in, first out (a list compares up to 1,024 a pass: no
-    /// reordering).
-    listed: VecDeque<String>,
-    listed_keys: HashSet<String>,
-    /// Keys no eviction of `listed` takes (a read still comparing them),
-    /// so a read can't stay pending because its keys were forgotten for
-    /// room: the lists' snapshots being compared, and the browse in hand.
-    pinned_lists: Vec<Arc<HashSet<String>>>,
-    pinned_browse: HashSet<String>,
-}
-
-impl KeptProjects {
-    /// `project` kept for work (registered with `projects` if it isn't);
-    /// `""`, a project that couldn't be read, never (it is in no `projects`
-    /// scope: never hashed).
-    fn keep(&mut self, projects: &mut ProjectScopes, project: &str) {
-        if project.is_empty() {
-            return;
-        }
-        let key = Self::register(projects, project);
-        if self.listed_keys.remove(&key) {
-            self.listed.retain(|k| *k != key);
-        }
-        self.probes.retain(|k| *k != key);
-        self.kept.retain(|k| *k != key);
-        self.kept.push_back(key);
-        while self.kept.len() > MAX_KEPT_PROJECTS {
-            if let Some(old) = self.kept.pop_front() {
-                self.release(projects, &old);
-            }
-        }
-    }
-
-    /// `project` compared for a launch not accepted yet: hashed, unless kept
-    /// for work already (`""` never).
-    fn probe(&mut self, projects: &mut ProjectScopes, project: &str) {
-        if project.is_empty() {
-            return;
-        }
-        let key = Self::register(projects, project);
-        if self.kept.contains(&key) {
-            return;
-        }
-        self.probes.retain(|k| *k != key);
-        self.probes.push_back(key);
-        while self.probes.len() > MAX_PROBED_PROJECTS {
-            if let Some(old) = self.probes.pop_front() {
-                self.release(projects, &old);
-            }
-        }
-    }
-
-    /// `project` compared for a list or a browse: hashed (kept for work
-    /// already, or listed already: as it is; `""` never).
-    pub(super) fn listed(&mut self, projects: &mut ProjectScopes, project: &str) {
-        if project.is_empty() {
-            return;
-        }
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if self.listed_keys.contains(&key) {
-            return;
-        }
-        let key = Self::register(projects, project);
-        if self.kept.contains(&key) {
-            return;
-        }
-        self.listed_keys.insert(key.clone());
-        self.listed.push_back(key);
-        // Over the bound only for what is pinned (at most what a list
-        // snapshot and a browse hold).
-        let mut passed = 0;
-        while self.listed.len() > MAX_LISTED_PROJECTS && passed < self.listed.len() {
-            let Some(old) = self.listed.pop_front() else {
-                break;
-            };
-            if self.pinned(&old) {
-                self.listed.push_back(old);
-                passed += 1;
-                continue;
-            }
-            passed = 0;
-            self.listed_keys.remove(&old);
-            self.release(projects, &old);
-        }
-    }
-
-    /// Whether a read still compares `key`.
-    fn pinned(&self, key: &str) -> bool {
-        self.pinned_browse.contains(key) || self.pinned_lists.iter().any(|set| set.contains(key))
-    }
-
-    /// The list snapshots reads are comparing now (each pass): their keys
-    /// stay hashed while any of them is.
-    pub(super) fn pin_lists(&mut self, sets: Vec<Arc<HashSet<String>>>) {
-        self.pinned_lists = sets;
-    }
-
-    /// The keys of the browse being compared: held until the next one.
-    pub(super) fn pin_browse(&mut self, keys: HashSet<String>) {
-        self.pinned_browse = keys;
-    }
-
-    /// `project`'s key, registered with `projects` if it isn't.
-    fn register(projects: &mut ProjectScopes, project: &str) -> String {
-        let key = crate::runtime::project_scope::task_project_key(project);
-        if projects.key_of(&key).is_none() {
-            projects.session(&key, Some(project.to_string()));
-        }
-        key
-    }
-
-    /// `key`, dropped from a class, forgotten once no class holds it.
-    fn release(&self, projects: &mut ProjectScopes, key: &str) {
-        let held = |class: &VecDeque<String>| class.iter().any(|k| k == key);
-        if !held(&self.kept) && !held(&self.probes) && !held(&self.listed) {
-            projects.forget(key);
-        }
-    }
-
-    /// How many are kept, probed and listed (tests).
-    #[cfg(test)]
-    fn counts(&self) -> (usize, usize, usize) {
-        (self.kept.len(), self.probes.len(), self.listed.len())
-    }
-}
 
 /// The control feeds' publisher into the start view (Decision 16): the
 /// standings as each record's transaction committed.
@@ -4428,17 +4040,6 @@ fn task_route_admits(route: TaskRoute, a: &Sender) -> bool {
     }
 }
 
-/// Whether `a`'s scope covers the session `session_id` on `host_id`: the
-/// host, the session and the session's own launch project.
-fn authority_session(
-    a: &Sender,
-    host_id: &str,
-    session_id: &str,
-    projects: &ProjectScopes,
-) -> bool {
-    a.in_scope(host_id, session_id, &|e| projects.matches(session_id, e))
-}
-
 #[cfg(test)]
 mod local_tests {
     use super::*;
@@ -4473,6 +4074,7 @@ mod local_tests {
         include!("delegated/owner_ops_tests.rs");
         include!("delegated/results_tests.rs");
         include!("delegated/remote_stops_tests.rs");
+        include!("delegated/needs_update_tests.rs");
         // Results at the turn's end (designs/task-results.md §1.12), v1
         // and delegated, on the helpers above.
         include!("turn_results_tests.rs");
@@ -6269,8 +5871,6 @@ principals = ["local"]
                 scope_at_admission: Value::Null,
                 grant_expires_at: None,
                 device_list_seq: seq,
-                projects_matched: vec![],
-                host: None,
                 mailbox: None,
             };
             assert_eq!(record.delegated.as_ref(), Some(&admission));
@@ -6967,13 +6567,10 @@ principals = ["local"]
             // No pass since: its launch project isn't known yet.
             assert!(!found(&rig));
             rig.bridge.session_added(&sid);
-            assert_eq!(
-                rig.bridge.projects.key_of(sid.as_str()),
-                Some("local:project")
-            );
+            assert_eq!(rig.bridge.repos.key_of(sid.as_str()), Some("local:project"));
             assert!(found(&rig), "a session the runtime added is no candidate");
             rig.bridge.session_removed(&sid, None);
-            assert!(rig.bridge.projects.key_of(sid.as_str()).is_none());
+            assert!(rig.bridge.repos.key_of(sid.as_str()).is_none());
         });
     }
 

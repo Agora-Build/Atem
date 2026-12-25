@@ -120,11 +120,6 @@
 //!   per link (the fixtures connect clients back to back on a host clock
 //!   that only they move; the envelope fixtures, which check the limit,
 //!   leave it on).
-//! - `ATEM_TEST_PROJECT_HASHES=<file>` (`{"<project key>": {"<kid>":
-//!   "h1.<kid>.<hash>"}}`): the service `projects` scopes' keyed hashes
-//!   come from this table instead of the cred agent (the fixtures name
-//!   project hashes, never a `K`); everything else of the scope check is
-//!   the runtime's own.
 //! - `ATEM_TEST_SESSION_ID=<ses-…>` in a `launch` request's environment:
 //!   the session gets that id (the fixtures' signed browser grants name
 //!   their session).
@@ -629,11 +624,6 @@ mod imp {
     pub fn managed_settings_root() -> Option<&'static PathBuf> {
         static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
         env_path("ATEM_TEST_MANAGED_SETTINGS", &CELL)
-    }
-
-    pub fn project_hashes() -> Option<&'static PathBuf> {
-        static CELL: OnceLock<Option<PathBuf>> = OnceLock::new();
-        env_path("ATEM_TEST_PROJECT_HASHES", &CELL)
     }
 
     pub fn state_dump() -> Option<&'static PathBuf> {
@@ -1145,16 +1135,6 @@ pub fn no_init_limit() -> bool {
     return imp::no_init_limit();
     #[cfg(not(debug_assertions))]
     false
-}
-
-/// The project-hash table replacing the cred agent's keyed hashes
-/// (`ATEM_TEST_PROJECT_HASHES`).
-#[cfg_attr(not(debug_assertions), allow(dead_code))]
-pub fn project_hashes() -> Option<std::path::PathBuf> {
-    #[cfg(debug_assertions)]
-    return imp::project_hashes().cloned();
-    #[cfg(not(debug_assertions))]
-    None
 }
 
 /// Where the broker writes the state the fixtures assert

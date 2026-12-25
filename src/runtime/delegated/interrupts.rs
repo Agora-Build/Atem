@@ -535,9 +535,6 @@ impl HostBridge {
         if r.delegated.is_none() {
             return Err("forbidden".into());
         }
-        // As every request about the task (PR 11): its launch project
-        // registered first (ruling T20c).
-        self.keep_task_project(&r);
         let plan = match self
             .interrupt_plan(a, host, r, rollback, wall, cx)
             .map_err(|refused| refused.error)?
@@ -558,7 +555,7 @@ impl HostBridge {
             // It may have taken a native's early stop: a held one gets its
             // place on the next admission pass.
             self.work.native_held_due = true;
-            self.new_task_kept(record, a);
+            self.new_task_kept(record);
         }
         Ok(ResultBody::Work { work: answer })
     }
@@ -596,10 +593,7 @@ impl HostBridge {
         self.delegated_caller_by(a, &r, adm, interrupter)
             .map_err(|refused| PlanRefused {
                 error: refused.code().into(),
-                transient: matches!(
-                    refused,
-                    Refused::Unchecked | Refused::ProjectPending | Refused::NoList
-                ),
+                transient: matches!(refused, Refused::Unchecked | Refused::NoList),
             })?;
         // A rollback of a rollback task would keep it ahead of its
         // session's queue for ever.
@@ -709,7 +703,7 @@ impl HostBridge {
             .is_some_and(|s| {
                 s.process_gen == target.process_gen
                     && s.state == crate::runtime::broker::SessionState::Running
-                    && self.projects.project_of(s.id.as_str()).is_none()
+                    && self.repos.repo_of(s.id.as_str()).is_none()
             })
     }
 
@@ -918,9 +912,10 @@ impl HostBridge {
     /// Withdraws `intent`'s unstarted attempt (design I.5.7): an `accepted`
     /// one in the session host (`withdrawn by the host`); a `rejected` one
     /// ends from its receipt; one absent from the recovered journal was
-    /// never admitted. The task takes the intent's state with the attempt's
-    /// end (`end_attempt`: one `BEGIN IMMEDIATE` transaction, the state
-    /// first). True when the intent is done: the attempt ended (here or
+    /// never admitted. The task takes the state of the device-list stop on
+    /// its record (`WorkRecord::list_stop`), else the intent's, with the
+    /// attempt's end (`end_attempt`: one `BEGIN IMMEDIATE` transaction, the
+    /// state first). True when the intent is done: the attempt ended (here or
     /// already); false when the withdrawal found it started (the next pass
     /// interrupts it) or couldn't be recorded (the journal halted: nothing
     /// starts until the restart, which withdraws it).
@@ -965,7 +960,12 @@ impl HostBridge {
                 }
             }
         };
-        self.end_attempt(&mut r, &a, end, intent.reason.withdrawn())?;
+        // A device-list entry's stop on the record is the task's outcome
+        // (its first stop); else the intent's own.
+        let next = r
+            .list_stop
+            .map_or_else(|| intent.reason.withdrawn(), |stop| stop.event.outcome());
+        self.end_attempt(&mut r, &a, end, next)?;
         Ok(true)
     }
 }

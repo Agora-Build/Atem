@@ -244,9 +244,9 @@ fn the_ceremonys_key_is_kept_with_the_pin_at_each_trust_generation() {
 }
 
 /// host-work-v1 §11.5: a ceremony whose entries end at the `add_host` (the
-/// signing gate closed, or the key entry's append failed) keeps its key all
-/// the same; `host_enc_key_get` then hands out that same key, with the same
-/// `enc_sig` as the reveal, for a manager to sign its entry.
+/// key entry's append failed) keeps its key all the same; `host_enc_key_get`
+/// then hands out that same key, with the same `enc_sig` as the reveal, for
+/// a manager to sign its entry.
 #[test]
 fn the_kept_key_is_the_one_handed_out_later() {
     let (_dir, src) = profile();

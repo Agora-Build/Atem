@@ -209,6 +209,7 @@ impl World {
                 host_id: host_id.into(),
                 host_trust_gen,
                 host_key,
+                machine: None,
             },
         });
     }

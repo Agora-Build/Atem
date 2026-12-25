@@ -113,39 +113,18 @@ fn service_stop(
     ControlBody {
         account_id: ACCOUNT.into(),
         genesis_hash: genesis_hash(),
-        feed: Some(ControlFeed {
+        feed: ControlFeed {
             origin: origin.into(),
             feed_id: FEED.into(),
-        }),
-        principal: ControlPrincipal::Service("svc-discord".into()),
-        principal_key: Some(principal_key_of(&book.public("svc-discord/auth")).unwrap()),
+        },
+        principal: ControlPrincipal::service("svc-discord").unwrap(),
+        principal_key: principal_key_of(&book.public("svc-discord/auth")).unwrap(),
         signer: ControlSigner::Member(signer.into()),
         action,
         record_id: record_id(n),
         issued_at: ISSUED - 60_000 + n,
         about: ControlAbout {
-            integration_id: Some(INTEGRATION.into()),
-            by: "owner".into(),
-        },
-    }
-}
-
-/// `signer`'s `interrupt_running` of the host sender host-a (no origin).
-fn host_interrupt(signer: &str, n: u64) -> ControlBody {
-    ControlBody {
-        account_id: ACCOUNT.into(),
-        genesis_hash: genesis_hash(),
-        feed: None,
-        principal: ControlPrincipal::Host("host-a".into()),
-        principal_key: None,
-        signer: ControlSigner::Member(signer.into()),
-        action: ControlAction::InterruptRunning {
-            revoke_seq: Some(7),
-        },
-        record_id: record_id(n),
-        issued_at: ISSUED - 60_000 + n,
-        about: ControlAbout {
-            integration_id: None,
+            integration_id: INTEGRATION.into(),
             by: "owner".into(),
         },
     }
@@ -154,7 +133,10 @@ fn host_interrupt(signer: &str, n: u64) -> ControlBody {
 const REVOKE: ControlAction = ControlAction::Revoke {
     interrupt_running: true,
 };
-const INTERRUPT: ControlAction = ControlAction::InterruptRunning { revoke_seq: None };
+const PLAIN_REVOKE: ControlAction = ControlAction::Revoke {
+    interrupt_running: false,
+};
+const INTERRUPT: ControlAction = ControlAction::InterruptRunning;
 
 fn text(body: &ControlBody) -> String {
     jcs(&body.to_json()).unwrap()
@@ -168,8 +150,8 @@ fn signed(book: &Book, key: &str, body: &ControlBody) -> String {
         .to_string()
 }
 
-/// dev-phone's plan: two stops of svc-discord at this Station, a host
-/// sender's interrupt, and a draft.
+/// dev-phone's plan: three stops of svc-discord at this Station and a
+/// draft.
 struct Plan {
     records: Vec<ControlBody>,
     drafts: Vec<ControlBody>,
@@ -180,17 +162,9 @@ fn plan(book: &Book) -> Plan {
         records: vec![
             service_stop(book, "dev-phone", REVOKE, STATION, 1),
             service_stop(book, "dev-phone", INTERRUPT, STATION, 2),
-            host_interrupt("dev-phone", 3),
+            service_stop(book, "dev-phone", PLAIN_REVOKE, STATION, 3),
         ],
-        drafts: vec![service_stop(
-            book,
-            "dev-phone",
-            ControlAction::Revoke {
-                interrupt_running: false,
-            },
-            STATION,
-            4,
-        )],
+        drafts: vec![service_stop(book, "dev-phone", PLAIN_REVOKE, STATION, 4)],
     }
 }
 
@@ -663,8 +637,8 @@ fn challenge_with_signer(signer: &str) -> SignerReportChallenge {
 
 /// Each journal body is read strictly as a control-record body this
 /// member signs, of this account and genesis: a service's stop naming this
-/// origin or a host sender's interrupt. Anything else is `malformed`, and
-/// so is a body twice in one set.
+/// origin. Anything else is `malformed`, and so is a body twice in one
+/// set.
 #[test]
 fn the_builder_reads_each_journal_body_strictly() {
     let (v, book) = (Vectors::load(), Book::load());
@@ -715,10 +689,10 @@ fn the_builder_reads_each_journal_body_strictly() {
         (
             "another origin",
             edit(&|b| {
-                b.feed = Some(ControlFeed {
+                b.feed = ControlFeed {
                     origin: OTHER_STATION.into(),
                     feed_id: FEED.into(),
-                })
+                }
             }),
         ),
         ("a cover", edit(&|b| b.action = ControlAction::Cover)),
@@ -767,12 +741,10 @@ fn the_builder_reads_each_journal_body_strictly() {
     // record and as a draft is read (only one set at a time is a set).
     assert_eq!(build(&[spaced], &[]), build(&[text(&good)], &[]));
     assert!(build(&[text(&good)], &[text(&good)]).is_ok());
-    // A host sender's interrupt names no origin; any other host form is
-    // no record at all.
-    assert!(build(&[text(&host_interrupt("dev-phone", 2))], &[]).is_ok());
-    let mut host_revoke = host_interrupt("dev-phone", 2).to_json();
-    host_revoke["action"] = json!("revoke");
-    assert_eq!(build(&[host_revoke.to_string()], &[]), Err("malformed"));
+    // A body about a host is no control record's.
+    let mut about_a_host = good.to_json();
+    about_a_host["principal"] = json!("host:host-a");
+    assert_eq!(build(&[about_a_host.to_string()], &[]), Err("malformed"));
     // The journal's own grammar.
     let bad_since = JournalView {
         since: 0,
@@ -796,10 +768,9 @@ fn the_builder_reads_each_journal_body_strictly() {
 /// The plan predicate (`signer_report_plan_record`, Astation's ask on #114
 /// comment 7093796254): whether a control-record body is one of the plan's
 /// records for this member and origin, typed. In the plan: this member's
-/// service `revoke` or `interrupt_running` naming the origin, or its
-/// `host:` interrupt (no origin, so at any origin). Not in the plan, in the
-/// order checked: another account, genesis, signer, then a service's stop
-/// at another origin. Refused (`malformed`): this member's cover, hold or
+/// service `revoke` or `interrupt_running` naming the origin. Not in the
+/// plan, in the order checked: another account, genesis, signer, then a
+/// service's stop at another origin. Refused (`malformed`): this member's cover, hold or
 /// release (reading (c), checked after the signer and before the origin),
 /// a body that isn't a control record's, and a member or origin outside
 /// its grammar.
@@ -834,21 +805,12 @@ fn the_plan_predicate_judges_a_body_by_the_builders_rule() {
             }),
         ),
         (
-            "a host sender's interrupt",
-            text(&host_interrupt("dev-phone", 3)),
-        ),
-        (
             "a body written another way",
             serde_json::to_string_pretty(&good.to_json()).unwrap(),
         ),
     ] {
         assert_eq!(judge(&body, PHONE, STATION), in_plan, "{what}");
     }
-    // A host sender's interrupt names no origin: it is the plan's at any.
-    assert_eq!(
-        judge(&text(&host_interrupt("dev-phone", 3)), PHONE, OTHER_STATION),
-        in_plan
-    );
     // Not in the plan, each with why.
     assert_eq!(
         judge(
@@ -879,10 +841,10 @@ fn the_plan_predicate_judges_a_body_by_the_builders_rule() {
         "asked for another member"
     );
     let elsewhere = edit(&|b| {
-        b.feed = Some(ControlFeed {
+        b.feed = ControlFeed {
             origin: OTHER_STATION.into(),
             feed_id: FEED.into(),
-        })
+        }
     });
     assert_eq!(
         judge(&elsewhere, PHONE, STATION),
@@ -925,8 +887,6 @@ fn the_plan_predicate_judges_a_body_by_the_builders_rule() {
         );
     }
     // What isn't a control record's body.
-    let mut host_revoke = host_interrupt("dev-phone", 2).to_json();
-    host_revoke["action"] = json!("revoke");
     let json_edit = |f: &dyn Fn(&mut Value)| {
         let mut b = good.to_json();
         f(&mut b);
@@ -942,7 +902,10 @@ fn the_plan_predicate_judges_a_body_by_the_builders_rule() {
             text(&good).replacen(r#""v":1"#, r#""v":1,"v":1"#, 1),
         ),
         ("a signed object", signed(&book, "dev-phone/auth", &good)),
-        ("a host principal's revoke", host_revoke.to_string()),
+        (
+            "a body about a host",
+            json_edit(&|b| b["principal"] = json!("host:host-a")),
+        ),
         (
             "over 16 KiB",
             format!("{}{}", " ".repeat(16 * 1024), text(&good)),
@@ -1001,17 +964,16 @@ fn the_plan_predicate_and_the_builder_agree_on_every_body() {
     let mut bodies = vec![
         text(&good),
         text(&service_stop(&book, "dev-phone", INTERRUPT, STATION, 2)),
-        text(&host_interrupt("dev-phone", 3)),
-        text(&host_interrupt("dev-mac", 3)),
+        text(&service_stop(&book, "dev-mac", INTERRUPT, STATION, 3)),
         edit(&|b| b.account_id = "acct-other".into()),
         edit(&|b| b.genesis_hash = Hash32([1; 32])),
         edit(&|b| b.signer = ControlSigner::Member("dev-mac".into())),
         edit(&|b| b.signer = ControlSigner::Principal),
         edit(&|b| {
-            b.feed = Some(ControlFeed {
+            b.feed = ControlFeed {
                 origin: OTHER_STATION.into(),
                 feed_id: FEED.into(),
-            })
+            }
         }),
         "{".to_owned(),
         signed(&book, "dev-phone/auth", &good),

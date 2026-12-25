@@ -4,10 +4,7 @@
 //! A record is a signed object in R9.1's one form, `{"body":{…},"sig"}`,
 //! signed over `enc(["atem-host-work-control-v1", jcs(body)])`
 //! ([`record`]). It is about a **service** (`service:<id>`), carried by the
-//! control feed of the Station that holds its key (`origin`, `feed_id`), or
-//! about a **host** sender (`host:<host_id>`), where the only record is a
-//! native manager's later `interrupt_running` after a device-list revoke,
-//! bound to no feed (II.3.1).
+//! control feed of the Station that holds its key (`origin`, `feed_id`).
 //!
 //! [`record`] parses and builds the object: what holds for the record
 //! alone. [`verify`] checks who may sign which action, against which key of
@@ -46,9 +43,9 @@ pub use record::{
 };
 pub use relay::{
     Accept, AckResult, CallRefused, ControlAck, ControlSync, ControlSyncResult, CustodyPut,
-    CustodyPutResult, EntryRef, FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead,
-    MailboxHeads, MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError,
-    SyncMismatch, ToHost, ToStation,
+    CustodyPutResult, FeedEntry, FeedHead, Heads, HeadsWithMailbox, MailboxHead, MailboxHeads,
+    MembershipFetch, MembershipFetchResult, RefusalCode, RefusedCall, RelayError, SyncMismatch,
+    ToHost, ToStation,
 };
 pub use resign::{COPY_CHECK_CODES, CopyFeed, CopyRefusal, ResignedCopy, check_resigned_copy};
 pub use snapshot::{

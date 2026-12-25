@@ -46,6 +46,10 @@ function eq(a, b, what = "") {
   const sb = typeof b === "string" ? b : str(b);
   if (sa !== sb) throw new Error(`${what} expected ${sb} got ${sa}`);
 }
+// Equal whatever order their object keys are in.
+const sorted = (v) =>
+  Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
+const same = (a, b, what) => eq(str(sorted(a)), str(sorted(b)), what);
 function throwsCode(f, code) {
   try {
     f();
@@ -121,11 +125,15 @@ check("log L verifies to its head", () => eq(logL().head(), { seq: mlog.head.seq
 check("every entry: jcs, signing input, entry_hash", () => {
   for (const v of [...mlog.log, ...mlog.others]) {
     if (v.label === "K7_current_no_kit_sig") continue;
-    // A set out of order: the signed-object parse itself refuses it.
-    if (v.reason === "array_not_canonical") {
-      throwsCode(() => m.signedObjectInfo(str(v.entry)), "array_not_canonical");
+    // A set out of order, a body over the size cap: the signed-object parse
+    // itself refuses it.
+    if (v.reason === "array_not_canonical" || v.reason === "too_large") {
+      throwsCode(() => m.signedObjectInfo(str(v.entry)), v.reason);
       continue;
     }
+    // An entry of an action this verifier doesn't know is read by the log
+    // alone (designs/projects.md §8).
+    if (v.hold !== undefined) continue;
     const info = m.signedObjectInfo(str(v.entry));
     if (v.jcs !== undefined) eq(info.bodyJcs, v.jcs, `${v.label} jcs`);
     if (v.signing_input_hex !== undefined) eq(hex(info.signingInput), v.signing_input_hex, `${v.label} input`);
@@ -182,12 +190,16 @@ check("a recovery_add waits 24 h on the verifier's clock", () => {
 // during the account's recovery and waiting for it, host_waits_for_recovery
 // with the recovery's entryHash and when it takes effect on the host's
 // clock (effectiveAt), apart from this device's own wait_for_recovery; a
-// record the connection wouldn't read throws malformed.
+// busy carrying unknown_action is a host held at an entry of an action its
+// verifier doesn't know (designs/projects.md §8), host_needs_update with
+// the entry's seq and action; a record the connection wouldn't read throws
+// malformed.
 const heldTail = load("r9-vectors-held-tail");
-check("hello refusals: the next step, a waiting host's recovery among them", () => {
+check("hello refusals: the next step, a waiting host's recovery and a host that needs an update among them", () => {
   const refusals = heldTail.hello_refusals;
-  eq(refusals.length, 12);
+  eq(refusals.length, 20);
   let waits = 0;
+  let updates = 0;
   for (const c of refusals) {
     if (c.next === null) {
       throwsCode(() => m.refusedNextStep(str(c.error)), "malformed");
@@ -197,10 +209,13 @@ check("hello refusals: the next step, a waiting host's recovery among them", () 
     if ("entry_hash" in c.next) want.entryHash = c.next.entry_hash;
     if ("effective_at" in c.next) want.effectiveAt = c.next.effective_at;
     if ("need_before" in c.next) want.needBefore = c.next.need_before;
+    if ("seq" in c.next) want.seq = c.next.seq;
+    if ("action" in c.next) want.action = c.next.action;
     if (want.type === "host_waits_for_recovery") waits++;
-    eq(m.refusedNextStep(str(c.error)), want, c.case);
+    if (want.type === "host_needs_update") updates++;
+    same(m.refusedNextStep(str(c.error)), want, c.case);
   }
-  eq(waits, 2);
+  eq([waits, updates], [2, 3]);
 });
 check("the log's durable snapshot restores against the app's anchors", () => {
   const log = logL();
@@ -308,9 +323,9 @@ check("service builders: add, set_roles, renewal, narrowing (§R9.6)", () => {
   const day = 86400000;
   const svcKey = unhex(keys["svc-discord"].auth.pub_hex);
   // E5's member, rebuilt from its parts in another order: the vector's bytes.
-  const shuffled = { hosts: svc.scope.hosts, projects: [...svc.scope.projects].reverse(), ops: ["prompt", "interrupt"] };
+  const shuffled = { hosts: svc.scope.hosts, ops: [...svc.scope.ops].reverse().filter((op) => op !== "view") };
   eq(m.serviceAddAction("svc-discord", "ed25519", svcKey, shuffled, svc.expires_at, at), m.canonicalJson(str({ action: "add", member: svc })));
-  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, projects: svc.scope.projects, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
+  eq(log.serviceGrant("svc-discord"), { scope: { hosts: svc.scope.hosts, projects: null, sessions: null, ops: svc.scope.ops }, expiresAt: svc.expires_at });
   eq(log.serviceGrant("dev-phone") ?? null, null);
   const newSvc = m.serviceAddAction("svc-new", "ed25519", svcKey, { hosts: ["host-a"], ops: ["prompt"], sessions: ["ses-bbbbbbbbbbbb", "ses-aaaaaaaaaaaa"] }, at + 3600000, at);
   eq(JSON.parse(newSvc).member.scope, { hosts: ["host-a"], ops: ["prompt", "view"], sessions: ["ses-aaaaaaaaaaaa", "ses-bbbbbbbbbbbb"] });
@@ -349,53 +364,70 @@ check("service key fingerprint r9_svc (atem-client vectors)", () => {
 // The host's own vector (src/memory/account_keys.rs H1_VECTOR): h1. of
 // "github.com/agora/atem" under K = [7; 32], kid 0123abcd.
 const H1_VECTOR = "h1.0123abcd.777eda018c9c9736a84728e10308571167773f209924bf052477a1283cfd7cb6";
-check("project keys and hashes (§R9.6)", () => {
-  eq(m.projectKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem");
-  eq(m.projectKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem");
-  eq(m.projectKeyOfRemote("file:///srv/repo.git") ?? null, null);
-  eq(m.localProjectKey("Scratch"), "local:Scratch");
-  eq(hex(m.projectHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")));
-  eq(m.projectHash({ kid: "0123abcd", k: new Uint8Array(32).fill(7) }, "github.com/agora/atem"), H1_VECTOR);
-  const mac = createHmac("sha256", Buffer.alloc(32, 7)).update(m.projectHashInput("github.com/agora/atem")).digest();
-  eq(m.projectHashFromMac("0123abcd", new Uint8Array(mac)), H1_VECTOR);
-  throwsCode(() => m.projectHashFromMac("01.23", new Uint8Array(mac)), "malformed");
-  throwsCode(() => m.projectHashFromMac("0123abcd", new Uint8Array(31)), "malformed");
-  eq(m.isProjectHash(byLabel.E5.entry.body.member.scope.projects[0]), true);
-  eq(m.isProjectHash("h1.0123abcd.zz"), false);
+check("repo keys and their keyed hashes", () => {
+  eq(m.repoKeyOfRemote("git@github.com:Agora-Build/Atem.git"), "github.com/agora-build/atem");
+  eq(m.repoKeyOfRemote("https://user:tok@github.com/Agora-Build/Atem.git/"), "github.com/agora-build/atem");
+  eq(m.repoKeyOfRemote("file:///srv/repo.git") ?? null, null);
+  eq(m.localFolderKey("Scratch"), "local:Scratch");
+  eq(hex(m.repoKeyHashInput("github.com/agora/atem")), hex(utf8("github.com/agora/atem")));
+  eq(m.repoKeyHash({ kid: "0123abcd", k: new Uint8Array(32).fill(7) }, "github.com/agora/atem"), H1_VECTOR);
+  const mac = createHmac("sha256", Buffer.alloc(32, 7)).update(m.repoKeyHashInput("github.com/agora/atem")).digest();
+  eq(m.repoKeyHashFromMac("0123abcd", new Uint8Array(mac)), H1_VECTOR);
+  throwsCode(() => m.repoKeyHashFromMac("01.23", new Uint8Array(mac)), "malformed");
+  throwsCode(() => m.repoKeyHashFromMac("0123abcd", new Uint8Array(31)), "malformed");
+  eq(m.isRepoKeyHash(H1_VECTOR), true);
+  eq(m.isRepoKeyHash("h1.0123abcd.zz"), false);
 });
 
-// ----------------------------------- delegated host work: device-list actions
-// The vectors of `others` that follow a `chain` on log L (P*, EK*, HS*): a
-// valid one carries `expect`, the state a verifier derives after it (read
-// here through the log's queries); a refused one `valid: false` and `reason`
-// (`evaluate` stops with it at index 0; a body the signed-object parse
-// refuses, `array_not_canonical`, never reaches the log: `evaluate` throws).
-// `project_set`, `project_remove`, `host_sender_revoke`,
-// `host_sender_readmit` and `host_enc_key` are also rebuilt by their
-// builders, byte for byte, where a builder can write the body.
-const FIVE = ["project_set", "project_remove", "host_sender_revoke", "host_sender_readmit", "host_enc_key"];
-const delegated = mlog.others.filter((v) => v.chain !== undefined);
-const sorted = (v) =>
-  Array.isArray(v) ? v.map(sorted) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, sorted(v[k])])) : v;
-const same = (a, b, what) => eq(str(sorted(a)), str(sorted(b)), what);
+// ------------------------- the device list: projects, a host's encryption key
+// The vectors of `others` that follow a `chain` on log L (P*, F*, H*, SV*,
+// U*, EK*; designs/projects.md): a valid one may carry `expect`, the state
+// a verifier derives after it (read here through the log's queries: the
+// live projects, the removed ones, the hosts that may message each other, a
+// host's machine proof and its encryption keys); a held one `hold`, the
+// entry of an action this verifier doesn't know that the list is held at
+// (`evaluate` and `extend` stop there, `unknownAction` says where); a
+// refused one `valid: false` and `reason` (`evaluate` stops with it at
+// index 0; a body the signed-object parse refuses, `array_not_canonical`
+// or `too_large`, never reaches the log: `evaluate` throws). `project_set`,
+// `project_remove` and `host_enc_key` are also rebuilt by their builders,
+// byte for byte, where a builder can write the body.
+const BUILT = ["project_set", "project_remove", "host_enc_key"];
+// The projects the P* vectors use.
+const PROJECTS = ["3f0c9a52-7d1e-4b8a-9c46-2e5d8f71a0b3", "8b1d4c7e-2a6f-4e39-b05d-71c8e3f9a4d2", "c5e2a1f8-93b4-4d07-8a6e-0f4b7d2c9e15"];
+const chained = mlog.others.filter((v) => v.chain !== undefined);
 const logAfter = (chain) => {
   const log = logL();
-  eq(log.extend(chain.map(entry), NOW).stop, null, `chain ${chain}`);
+  // A carriage holds at most 64 entries.
+  for (let i = 0; i < chain.length; i += 32) eq(log.extend(chain.slice(i, i + 32).map(entry), NOW).stop, null, `chain ${chain}`);
   return log;
 };
 const hostKeyName = (hostId, gen) => (gen === 1 ? hostId : `${hostId}-gen-${gen}`);
 const encKeyOf = (k) => ({ alg: k.alg, raw: b64u(k.pub) });
+const pubOut = (raw) => Buffer.from(raw).toString("base64url");
+const idsOf = (projects) => projects.map((p) => p.id);
+// A project as the vectors' `expect` states it.
+const projectOut = (p) => {
+  const out = { name: p.name, address: p.address, hosts: p.hosts, messaging: p.messaging };
+  if (p.reposHash !== null) out.repos_hash = p.reposHash;
+  return out;
+};
+// What the vectors' `expect` writes down, read through the queries.
 const stateOf = (log) => {
-  const state = { hosts: {}, projects: {}, host_senders: {}, host_enc_keys: {} };
-  const keyOut = (k) => ({ enc_kid: k.encKid, pub: Buffer.from(k.key.raw).toString("base64url"), seq: k.seq, host_trust_gen: k.hostTrustGen });
+  const state = { hosts: {}, projects: {}, removed_projects: [], messaging: [], host_enc_keys: {} };
+  const machines = {};
+  const keyOut = (k) => ({ enc_kid: k.encKid, pub: pubOut(k.key.raw), seq: k.seq, host_trust_gen: k.hostTrustGen });
   for (const id of ["host-a", "host-b"]) {
     const host = log.host(id);
-    if (host) state.hosts[id] = host.hostTrustGen;
-    const sender = log.hostSenderState(id);
     const epoch = log.hostMembershipEpoch(id) ?? null;
-    if (sender) {
-      state.host_senders[id] = { state: sender.type, seq: sender.type === "authorized" ? sender.generation : sender.seq };
-      if (epoch !== null) state.host_senders[id].membership_epoch = epoch;
+    if (host) {
+      state.hosts[id] = host.hostTrustGen;
+      if (epoch === null) throw new Error(`${id}: a host without a membership epoch`);
+      if (host.machine) {
+        machines[id] = { kind: host.machine.kind };
+        if (host.machine.key) machines[id].key = { alg: host.machine.key.alg, pub: pubOut(host.machine.key.raw) };
+        if (host.machine.value !== null) machines[id].value = host.machine.value;
+      }
     } else eq(epoch, null, `${id} epoch without an add_host`);
     const keysOf = log.hostEncKey(id);
     if (keysOf) {
@@ -403,24 +435,59 @@ const stateOf = (log) => {
       if (keysOf.previous) state.host_enc_keys[id].previous = { ...keyOut(keysOf.previous.key), retired: keysOf.previous.retired, replaced_at_seq: keysOf.previous.replacedAtSeq };
     }
   }
-  for (const p of log.projects()) state.projects[p.name] = { hosts: p.hosts, members: p.members, ops: p.ops };
+  for (const p of log.projects()) state.projects[p.id] = projectOut(p);
+  state.removed_projects = PROJECTS.filter((id) => log.projectRemoved(id));
+  const granted = idsOf(log.messagingProjects("host-a", "host-b"));
+  if (granted.length > 0) state.messaging = [{ hosts: ["host-a", "host-b"], projects: granted }];
+  if (Object.keys(machines).length > 0) state.machines = machines;
   return state;
 };
-const opsBetween = (expect, a, b) => {
-  if (a === b) return [];
-  const ops = new Set();
-  for (const p of Object.values(expect.projects)) if (p.members.includes(a) && p.members.includes(b)) for (const op of p.ops) ops.add(op);
-  return [...ops].sort();
-};
-check("device-list actions: the queries read every vector's expect, refusals carry their reason", () => {
+check("device list: the queries read every vector's expect, refusals carry their reason, a held list says where it is held", () => {
   let valid = 0;
+  let stated = 0;
   let refused = 0;
-  for (const v of delegated) {
+  let thrown = 0;
+  let held = 0;
+  for (const v of chained) {
     const log = logAfter(v.chain);
+    const before = log.head();
+    if (v.hold !== undefined) {
+      held++;
+      const stop = { type: "unknown_action", index: 0, seq: v.hold.seq, action: v.hold.action };
+      // A look changes nothing; an extend remembers where it stopped.
+      const looked = log.evaluate([entry(v.label)], NOW);
+      same(looked.stop, stop, v.label);
+      eq(looked.appended, 0, v.label);
+      eq(log.unknownAction(), null, v.label);
+      const r = log.extend([entry(v.label)], NOW);
+      same(r.stop, stop, v.label);
+      eq(r.appended, 0, v.label);
+      eq(log.head(), before, `${v.label}: nothing committed`);
+      eq(log.frozen(), null, `${v.label}: nothing frozen`);
+      same(log.unknownAction(), v.hold, v.label);
+      same(log.snapshot().unknownAction(), v.hold, v.label);
+      // The whole chain read at once: the entries before it, and the hold.
+      const read = m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, ...v.chain.map(entry), entry(v.label)], NOW);
+      eq(read.head(), before, v.label);
+      same(read.unknownAction(), v.hold, v.label);
+      continue;
+    }
     if (v.valid === false) {
       refused++;
-      if (v.reason === "array_not_canonical") throwsCode(() => log.evaluate([entry(v.label)], NOW), v.reason);
-      else eq(log.evaluate([entry(v.label)], NOW).stop, { type: "invalid", index: 0, code: v.reason }, v.label);
+      let r = null;
+      try {
+        r = log.evaluate([entry(v.label)], NOW);
+      } catch (e) {
+        // The parse refuses it before the log sees it: `evaluate` throws
+        // that code, nothing is carried.
+        if (e.code !== v.reason || !["array_not_canonical", "too_large"].includes(v.reason)) throw new Error(`${v.label}: ${e.kind}/${e.code}/${e.detail}`);
+        thrown++;
+      }
+      if (r !== null) {
+        eq(r.stop, { type: "invalid", index: 0, code: v.reason }, v.label);
+        eq(r.appended, 0, v.label);
+      }
+      eq(log.unknownAction(), null, `${v.label}: no hold`);
       continue;
     }
     valid++;
@@ -428,43 +495,115 @@ check("device-list actions: the queries read every vector's expect, refusals car
     eq(r.stop, null, v.label);
     eq(r.appended, 1, v.label);
     eq(r.head.hash, v.entry_hash, v.label);
+    eq(log.unknownAction(), null, v.label);
+    if (v.expect === undefined) continue;
+    stated++;
     same(stateOf(log), v.expect, v.label);
-    for (const [a, b] of [["host-a", "host-b"], ["host-b", "host-a"], ["host-a", "host-a"]]) eq(log.projectOpsBetween(a, b), opsBetween(v.expect, a, b), `${v.label} ${a} ${b}`);
-    for (const id of ["host-a", "host-b"]) eq(log.hostProjects(id), Object.entries(v.expect.projects).filter(([, p]) => p.members.includes(id)).map(([name]) => name).sort(), `${v.label} ${id}`);
+    const granted = v.expect.messaging.length > 0 ? v.expect.messaging[0].projects : [];
+    for (const [a, b] of [["host-a", "host-b"], ["host-b", "host-a"]]) {
+      eq(idsOf(log.messagingProjects(a, b)), granted, `${v.label} ${a} ${b}`);
+      eq(log.mayMessage(a, b), granted.length > 0, `${v.label} ${a} ${b}`);
+    }
+    // A host and itself are not two hosts.
+    eq(log.mayMessage("host-a", "host-a"), false, v.label);
+    eq(log.messagingProjects("host-a", "host-a"), [], v.label);
+    for (const id of ["host-a", "host-b"]) eq(idsOf(log.hostProjects(id)), Object.entries(v.expect.projects).filter(([, p]) => p.hosts.includes(id)).map(([pid]) => pid).sort(), `${v.label} ${id}`);
+    for (const p of log.projects()) {
+      same(log.project(p.id), p, v.label);
+      same(log.projectByAddress(p.address.toUpperCase()), p, `${v.label}: an address is compared ignoring ASCII case`);
+      eq(log.projectRemoved(p.id), false, v.label);
+    }
+    for (const id of v.expect.removed_projects) eq(log.project(id), null, v.label);
   }
-  if (valid < 34 || refused < 35) throw new Error(`${valid} valid, ${refused} refused`);
+  eq(held, 3);
+  // The sets out of order of the actions this verifier knows, and the body
+  // over the size cap.
+  eq(thrown, 5);
+  if (valid < 100 || stated < 29 || refused < 87) throw new Error(`${valid} valid (${stated} with expect), ${refused} refused`);
 });
+check("device list: a carriage commits up to an unknown action and stops there; the hold ends when the head moves; one that doesn't hold is refused", () => {
+  const log = logL();
+  const r = log.extend(["P7_add_host_b", "P8_set", "U9_hold"].map(entry), NOW);
+  eq(r.appended, 2);
+  same(r.stop, { type: "unknown_action", index: 2, seq: 9, action: "project_archive" });
+  eq(log.head().seq, 8);
+  same(log.unknownAction(), { seq: 9, action: "project_archive" });
+  // The entries before it count: the project is live.
+  eq(log.projects().length, 1);
+  // Nothing behind the held entry is read.
+  const again = log.extend(["U9_hold", "P9_second"].map(entry), NOW);
+  eq(again.appended, 0);
+  eq(log.head().seq, 8);
+  // Another entry at that seq this verifier knows moves the head: the hold
+  // it remembered names no next entry any more.
+  const moved = log.extend([entry("P9_second")], NOW);
+  eq(moved.appended, 1);
+  eq(moved.stop, null);
+  eq(log.unknownAction(), null);
+  // An unknown action that doesn't hold (not one past the head) refuses the
+  // chain it is read in, and a carriage whole.
+  const e = throwsCode(() => m.MembershipLog.verify(ACCOUNT, GENESIS, [...L, entry("U7_wrong_seq")], NOW), "malformed");
+  eq(e.kind, "membership");
+  eq(e.index, 6);
+  const fresh = logL();
+  const refused = fresh.extend(["P7_add_host_b", "U7_wrong_seq"].map(entry), NOW);
+  eq(refused.appended, 0);
+  eq(refused.stop, { type: "invalid", index: 1, code: "malformed" });
+  eq(fresh.head().seq, 6);
+  eq(fresh.unknownAction(), null);
+});
+// The project a `project_set` body carries, when every field has the type
+// the builder takes (`null` for a body no caller of the builder can
+// express: a field missing or of another type).
+const projectOf = (project) => {
+  if (project === null || typeof project !== "object" || Array.isArray(project)) return null;
+  const { id, name, address, hosts, messaging, repos_hash: reposHash } = project;
+  if (typeof id !== "string" || typeof name !== "string" || typeof address !== "string" || typeof messaging !== "boolean") return null;
+  if (!Array.isArray(hosts) || !hosts.every((h) => typeof h === "string")) return null;
+  if (reposHash !== undefined && typeof reposHash !== "string") return null;
+  return reposHash === undefined ? { id, name, address, hosts, messaging } : { id, name, address, hosts, messaging, reposHash };
+};
 const buildAction = (body) => {
   const at = body.signed_at;
   switch (body.action) {
-    case "project_set": return m.projectSetAction(body.project.name, body.project.hosts, body.project.ops, at);
-    case "project_remove": return m.projectRemoveAction(body.name, at);
-    case "host_sender_revoke": return m.hostSenderRevokeAction(body.host_id, body.interrupt_running, at);
-    case "host_sender_readmit": return m.hostSenderReadmitAction(body.host_id, at);
+    case "project_set": return m.projectSetAction(projectOf(body.project), at);
+    case "project_remove": return m.projectRemoveAction(body.project_id, at);
     case "host_enc_key": return m.hostEncKeyAction(body.host_id, body.host_trust_gen, body.enc_key.alg, b64u(body.enc_key.pub), body.enc_sig, body.retire_previous === true, at);
     default: throw new Error(body.action);
   }
 };
 // A body no builder writes: another signer's entry (a builder's action is
 // drafted for the signer that asks), or a shape outside the builders' inputs
-// (`retire_previous: false`, a revoke without `interrupt_running`, a field
+// (`retire_previous: false`, a field of another type or missing, a field
 // the action doesn't have, a set out of order).
 const unbuildable = (v) =>
   v.entry.body.signer !== "dev-mac" ||
   v.entry.body.retire_previous === false ||
-  (v.entry.body.action === "host_sender_revoke" && typeof v.entry.body.interrupt_running !== "boolean") ||
+  (v.entry.body.action === "project_set" && projectOf(v.entry.body.project) === null) ||
+  (v.entry.body.action === "project_remove" && typeof v.entry.body.project_id !== "string") ||
   v.reason === "unknown_field" ||
   v.reason === "array_not_canonical";
-const ADVICE = ["already_revoked", "not_revoked", "enc_key_reused"];
-check("device-list actions: the builders reproduce the vectors; check_change advises on a redundant revoke or readmit and a reused key; change_advisories on an early second rotation", () => {
+const UNBUILT = [
+  "P9_bad_before_signer", "P11_signer_before_removed", "P8_id_missing", "P8_name_number", "P8_hosts_missing", "P8_messaging_missing",
+  "P8_messaging_string", "P8_project_string", "P8_hosts_unsorted", "P8_hosts_duplicate", "P8_unknown_field", "P9_remove_with_project",
+  "P9_set_by_service", "P9_set_by_recovery", "P9_set_by_phone", "EK8_retire_false",
+];
+check("device list: the builders reproduce the vectors; check_change advises on a new project beside 64 live ones and a reused key; change_advisories on an early second rotation", () => {
   let built = 0;
+  let refusedByBuilder = 0;
+  let full = 0;
   let advised = 0;
-  for (const v of delegated.filter((x) => FIVE.includes(x.entry.body.action))) {
+  const unbuilt = [];
+  for (const v of chained.filter((x) => BUILT.includes(x.entry.body.action))) {
     const body = v.entry.body;
-    if (unbuildable(v)) continue;
+    if (unbuildable(v)) {
+      unbuilt.push(v.label);
+      continue;
+    }
     // A shape the verifier refuses by itself is the builder's refusal too.
     if (["bad_project", "malformed", "wrong_alg"].includes(v.reason)) {
       throwsCode(() => buildAction(body), v.reason);
+      refusedByBuilder++;
       continue;
     }
     const log = logAfter(v.chain);
@@ -472,7 +611,11 @@ check("device-list actions: the builders reproduce the vectors; check_change adv
     built++;
     eq(log.draftEntry("dev-mac", body.signed_at, action), v.jcs, v.label);
     const advice = log.checkChange(action, body.signed_at);
-    eq(advice, ADVICE.includes(v.reason) ? { type: v.reason } : null, `${v.label} check_change`);
+    // A project that isn't live, beside 64 live ones.
+    const newAtTheLimit = body.action === "project_set" && log.projects().length === 64 && log.project(body.project.id) === null;
+    if (newAtTheLimit) full++;
+    eq(advice, newAtTheLimit ? { type: "projects_full" } : v.reason === "enc_key_reused" ? { type: "enc_key_reused" } : null, `${v.label} check_change`);
+    if (v.reason === "too_many_projects") eq(advice, { type: "projects_full" }, v.label);
     // change_advisories: check_change's refusal, else previous_key_window
     // for a host_enc_key of a host whose previous key isn't retired and was
     // replaced by an entry signed less than 24 h before.
@@ -483,25 +626,105 @@ check("device-list actions: the builders reproduce the vectors; check_change adv
     eq(log.changeAdvisories(action, body.signed_at), { refusal: advice, advisories: window }, `${v.label} change_advisories`);
     advised += window.length;
   }
-  if (built < 38) throw new Error(`${built} built`);
+  // A new project beside 64: the one the verifier refuses for it, and the
+  // one it refuses for its address first; one that follows a removal is let
+  // through.
+  eq(full, 2);
+  // Every vector of the three actions reproduces through its builder, but
+  // those no builder writes and the shapes the builder itself refuses.
+  eq(unbuilt, UNBUILT);
+  if (built < 100 || refusedByBuilder < 20) throw new Error(`${built} built, ${refusedByBuilder} refused by the builder`);
   if (advised < 1) throw new Error(`${advised} advised`);
 });
-check("device-list actions: shapes the verifier refuses by itself", () => {
-  const two = ["host-a", "host-b"];
-  throwsCode(() => m.projectSetAction("astation", two, ["deploy"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", two, [], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", ["host-a"], ["message"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("Astation", two, ["message"], 1), "bad_project");
-  throwsCode(() => m.projectSetAction("astation", two, ["notify", "prompt"], 1), "bad_project");
-  throwsCode(() => m.projectRemoveAction("Bad Name", 1), "bad_project");
-  throwsCode(() => m.hostSenderRevokeAction("Not an id", false, 1), "malformed");
-  throwsCode(() => m.hostSenderReadmitAction("", 1), "malformed");
+check("device list: shapes the verifier refuses by itself", () => {
+  const good = () => ({ id: PROJECTS[0], name: "Atem", address: "atem", hosts: ["host-b", "host-a", "host-b"], messaging: true });
+  // A project's hosts are a set, in any order.
+  const built = `{"action":"project_set","project":{"address":"atem","hosts":["host-a","host-b"],"id":"${PROJECTS[0]}","messaging":true,"name":"Atem"}}`;
+  eq(m.projectSetAction(good(), 1), built);
+  eq(m.projectSetAction({ ...good(), reposHash: null }, 1), built, "no repos");
+  const edits = [
+    (p) => (p.id = p.id.toUpperCase()),
+    (p) => (p.id = "atem"),
+    (p) => (p.name = ""),
+    (p) => (p.name = "a\nb"),
+    (p) => (p.address = "astation"),
+    (p) => (p.address = "AStation"),
+    (p) => (p.address = "a_b"),
+    (p) => (p.hosts = ["Not an id"]),
+    (p) => (p.reposHash = "AB".repeat(32)),
+    (p) => (p.reposHash = "ab".repeat(31)),
+  ];
+  for (const [i, edit] of edits.entries()) {
+    const project = good();
+    edit(project);
+    const e = throwsCode(() => m.projectSetAction(project, 1), "bad_project");
+    eq(e.code, "membership_invalid", `edit ${i}`);
+  }
+  // A project is exactly its fields.
+  throwsCode(() => m.projectSetAction({ ...good(), ops: ["message"] }, 1), "malformed");
+  throwsCode(() => m.projectSetAction({ ...good(), messaging: "true" }, 1), "malformed");
+  throwsCode(() => m.projectSetAction("atem", 1), "malformed");
+  throwsCode(() => m.projectRemoveAction("atem", 1), "bad_project");
+  throwsCode(() => m.projectRemoveAction(PROJECTS[0].toUpperCase(), 1), "bad_project");
+  eq(m.projectRemoveAction(PROJECTS[0], 1), `{"action":"project_remove","project_id":"${PROJECTS[0]}"}`);
   const ek = byLabel.EK7_set.entry.body;
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "ed25519", unhex(keys["host-a"].host_key.pub_hex), ek.enc_sig, false, 1), "wrong_alg");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), "AAAA", false, 1), "malformed");
   throwsCode(() => m.hostEncKeyAction("host-a", 1, "x25519", b64u(ek.enc_key.pub), `${ek.enc_sig}=`, false, 1), "malformed");
 });
-check("device-list actions: verifyHostEncSig binds every field of a host's enc_sig", () => {
+// The address an app gives a project (designs/projects.md §2; the vectors'
+// `addresses`): through the export, and the log's own form, which passes
+// its live projects' addresses.
+check("device list: an address is made from a name", () => {
+  if (mlog.addresses.length < 18) throw new Error(`${mlog.addresses.length} cases`);
+  for (const c of mlog.addresses) eq(m.projectAddressFromName(c.name, c.taken), c.address, str(c.name));
+  // P8_set's project has the address `atem`.
+  const log = logAfter(["P7_add_host_b", "P8_set"]);
+  eq(log.projectAddress("Atem"), "Atem-2");
+  eq(log.projectAddress("Truck and Genie"), "Truck-and-Genie");
+  eq(log.projectAddress("Atem"), m.projectAddressFromName("Atem", ["atem"]));
+});
+// A service scope's `projects` are project ids (the SV7* vectors): the
+// builder writes their bodies and refuses what the verifier refuses, and the
+// log reads the grant back.
+check("device list: a service scope lists project ids", () => {
+  let built = 0;
+  let refused = 0;
+  for (const v of chained.filter((x) => x.label.startsWith("SV7_"))) {
+    // A set out of order: the builder sorts what it is given.
+    if (v.reason === "array_not_canonical") continue;
+    const body = v.entry.body;
+    const scope = { hosts: body.scope.hosts, ops: body.scope.ops };
+    if (body.scope.projects !== undefined) scope.projects = body.scope.projects;
+    if (body.scope.sessions !== undefined) scope.sessions = body.scope.sessions;
+    if (v.reason !== undefined) {
+      refused++;
+      throwsCode(() => m.serviceSetRolesAction(body.device_id, scope, body.expires_at, body.signed_at), v.reason);
+      continue;
+    }
+    built++;
+    const log = logL();
+    eq(log.draftEntry("dev-mac", body.signed_at, m.serviceSetRolesAction(body.device_id, scope, body.expires_at, body.signed_at)), v.jcs, v.label);
+    eq(log.extend([entry(v.label)], NOW).stop, null, v.label);
+    eq(log.serviceGrant("svc-discord").scope, { hosts: scope.hosts, projects: scope.projects ?? null, sessions: scope.sessions ?? null, ops: scope.ops }, v.label);
+  }
+  eq([built, refused], [3, 5]);
+});
+// What a host replays from an entry: its effects.
+check("device list: the effects name a project set or removed and a host's key", () => {
+  const effects = (label) => {
+    const r = logAfter(byLabel[label].chain).evaluate([entry(label)], NOW);
+    eq(r.stop, null, label);
+    return r.effects.map((e) => str(sorted(e)));
+  };
+  const has = (label, effect) => {
+    if (!effects(label).includes(str(sorted(effect)))) throw new Error(`${label}: ${effects(label)}`);
+  };
+  has("P8_set", { type: "project_set", projectId: PROJECTS[0] });
+  has("P10_remove", { type: "project_removed", projectId: PROJECTS[0] });
+  has("EK9_rotate_retire", { type: "host_enc_key_set", hostId: "host-a", retirePrevious: true });
+});
+check("device list: verifyHostEncSig binds every field of a host's enc_sig", () => {
   const ek = byLabel.EK7_set.entry.body;
   const hostA = ["ed25519", unhex(keys["host-a"].host_key.pub_hex)];
   const verify = (host, account, genesis, hostId, gen, key, sig) => m.verifyHostEncSig(...host, account, genesis, hostId, gen, key.alg, key.raw, sig);
@@ -523,7 +746,7 @@ check("device-list actions: verifyHostEncSig binds every field of a host's enc_s
   for (const gen of [-1, 1.5, 2 ** 53]) eq(verify(hostA, ACCOUNT, GENESIS, "host-a", gen, key, ek.enc_sig), false, `generation ${gen}`);
   // Every enc_sig of the vectors whose binding fields parse (they carry
   // enc_sig_input_hex) verifies under the host key of its generation, but the bad one.
-  for (const v of delegated.filter((x) => x.enc_sig_input_hex !== undefined)) {
+  for (const v of chained.filter((x) => x.enc_sig_input_hex !== undefined)) {
     const b = v.entry.body;
     const host = ["ed25519", unhex(keys[hostKeyName(b.host_id, b.host_trust_gen)].host_key.pub_hex)];
     eq(verify(host, ACCOUNT, GENESIS, b.host_id, b.host_trust_gen, encKeyOf(b.enc_key), b.enc_sig), v.reason !== "bad_enc_sig", v.label);
@@ -533,32 +756,33 @@ check("device-list actions: verifyHostEncSig binds every field of a host's enc_s
 // -------------------------------------------- the verifier's own inventory
 // r9-vectors-delegated-wire's `verifier`: what this binding's verifier
 // reports about itself (session-v1 R9.2 "How a verifier reports itself";
-// Atem's proposal, for Astation's agreement): version 2, the sixteen
-// actions, sorted by bytes, each once; every action the
-// membership-log vectors sign is one of them.
+// Atem's proposal, for Astation's agreement): version 3, the fourteen
+// actions, sorted by bytes, each once; every action the membership-log
+// vectors sign is one of them, but the unknown action of the U* vectors.
 const wireShapes = load("r9-vectors-delegated-wire");
 check("verifier inventory: version and known actions (R9.2)", () => {
   const ours = m.verifierInventory();
   same(ours, wireShapes.verifier, "this binding's verifier");
-  eq(ours.version, 2);
-  eq(ours.actions.length, 16);
+  eq(ours.version, 3);
+  eq(ours.actions.length, 14);
   const bytes = (s) => Buffer.from(s, "utf8");
   for (let i = 1; i < ours.actions.length; i++) {
     if (Buffer.compare(bytes(ours.actions[i - 1]), bytes(ours.actions[i])) >= 0) throw new Error(`not sorted at ${ours.actions[i]}`);
   }
+  const unknown = ["project_archive", "Project-Archive"];
   for (const v of [...mlog.log, ...mlog.others]) {
-    if (!ours.actions.includes(v.entry.body.action)) throw new Error(`${v.label}: ${v.entry.body.action} isn't listed`);
+    const action = v.entry.body.action;
+    if (ours.actions.includes(action) === unknown.includes(action)) throw new Error(`${v.label}: ${action}`);
   }
-  for (const a of FIVE) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
+  for (const a of BUILT) if (!ours.actions.includes(a)) throw new Error(`${a} isn't listed`);
 });
 
-// ---------------------------- the signing gate's requirement of each body
-// r9-vectors-required-verifier (session-v1 R9.2 "How the signing gate uses
-// it"; Atem's proposal, for Astation's agreement): each unsigned body's
-// requirement, or its refusal as membership/membership_invalid with the
-// case's reason.
+// ---------------------------- the device check's requirement of each body
+// r9-vectors-required-verifier (session-v1 R9.2 "The device check's
+// helper"; designs/projects.md §9): each unsigned body's requirement, or its
+// refusal as membership/membership_invalid with the case's reason.
 const requirements = load("r9-vectors-required-verifier").cases;
-check("required verifier: the cases", () => eq(requirements.length, 56));
+check("required verifier: the cases", () => eq(requirements.length, 58));
 for (const value of requirements) {
   check(`required verifier: ${value.label}`, () => {
     if (value.reject) {
@@ -868,7 +1092,7 @@ check("signer report: the synchronous signer, with a software key", () => {
   store.insertP256("dev-mac/auth", unhex(keys["dev-mac"].auth.secret_hex));
   const log = srepLog(c);
   const sign = (key) => m.signSignerReport(store, log, str(c.challenge), c.signer, c.slot, c.station, srepJournal(c), key, c.now_ms);
-  const records = ["phone_revoke", "phone_interrupt", "phone_host_interrupt"].map((l) => m.canonicalJson(str(srep.records.find((r) => r.label === l).record)));
+  const records = ["phone_revoke", "phone_interrupt", "phone_plain_revoke"].map((l) => m.canonicalJson(str(srep.records.find((r) => r.label === l).record)));
   const roster = srepJournal(c).processes;
   const v = m.verifySignerReport(log, sign(c.key), str(c.challenge), records, roster, c.now_ms);
   eq(v.process, m.verifierReportProcess(), "process");
@@ -1032,31 +1256,31 @@ const ctl = load("r9-vectors-host-work-control");
 // service_add, SO7), resolved by label in their chains as L's are.
 for (const e of ctl.entries) byLabel[e.label] = e;
 const ctlByLabel = Object.fromEntries(ctl.records.map((r) => [r.label, r]));
-const CONTROL_FIELDS = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer", "action", "interrupt_running", "revoke_seq", "record_id", "issued_at", "about"];
-// The typed body of a record's body JSON (null: a field the body doesn't have).
+const CONTROL_FIELDS = ["type", "v", "account_id", "genesis_hash", "origin", "feed_id", "principal", "principal_key", "signer", "action", "interrupt_running", "record_id", "issued_at", "about"];
+// The typed body of a record's body JSON (null for a body it can't express:
+// a field the body doesn't have, or one it requires missing).
 const controlBodyOf = (b) => {
   if (!Object.keys(b).every((k) => CONTROL_FIELDS.includes(k))) return null;
-  const opt = (v) => (v === undefined ? null : v);
+  if ([b.origin, b.feed_id, b.principal_key, b.about.integration_id].some((v) => typeof v !== "string")) return null;
   return {
     accountId: b.account_id,
     genesisHash: b.genesis_hash,
-    origin: opt(b.origin),
-    feedId: opt(b.feed_id),
+    origin: b.origin,
+    feedId: b.feed_id,
     principal: b.principal,
-    principalKey: opt(b.principal_key),
+    principalKey: b.principal_key,
     signer: b.signer,
     action: b.action,
-    interruptRunning: opt(b.interrupt_running),
-    revokeSeq: opt(b.revoke_seq),
+    interruptRunning: b.interrupt_running === undefined ? null : b.interrupt_running,
     recordId: b.record_id,
     issuedAt: b.issued_at,
-    integrationId: opt(b.about.integration_id),
+    integrationId: b.about.integration_id,
     by: b.about.by,
   };
 };
-// A test key by name: a member's auth key, or a host's host_key.
+// A test key by name: a member's auth key.
 const testKey = (name) => {
-  const k = keys[name].auth ?? keys[name].host_key;
+  const k = keys[name].auth;
   return { alg: k.alg, pub: unhex(k.pub_hex), secret: unhex(k.secret_hex) };
 };
 const verdictOf = (chain, got) => {
@@ -1102,10 +1326,13 @@ check("control records: every record parses and verifies on its chains as the ve
 });
 check("control records: the builders reproduce every record; a body the parse refuses is refused", () => {
   let built = 0;
+  const unbuilt = [];
   for (const r of ctl.records) {
     const body = controlBodyOf(r.record.body);
     if (body === null) {
-      eq(r.parse_error, "unknown_field", r.label);
+      // An unknown field, or no feed or integration.
+      if (!["unknown_field", "malformed"].includes(r.parse_error)) throw new Error(`${r.label}: ${r.parse_error}`);
+      unbuilt.push(r.label);
       continue;
     }
     const key = testKey(r.signed_with);
@@ -1129,6 +1356,7 @@ check("control records: the builders reproduce every record; a body the parse re
     built++;
   }
   if (built < 44) throw new Error(`${built} built`);
+  eq(unbuilt, ["P3_no_feed", "P4_unknown_field", "P6_no_integration_id"]);
   // A field the body doesn't name (here snake_case) is refused, never dropped.
   throwsCode(() => m.controlRecordSigningInput({ ...controlBodyOf(ctl.records[0].record.body), feed_id: "x" }), "malformed");
 });
@@ -1156,7 +1384,7 @@ check("control records: every sequence's per-effect results, standing and state 
     let state = q.initial === undefined ? new m.ControlStateHandle(logL()) : m.ControlStateHandle.fromJson(logL(), m.canonicalJson(str(q.initial)));
     q.steps.forEach((step, i) => {
       const principal = ctlByLabel[step.record].record.body.principal;
-      const t = state.apply(str(ctlByLabel[step.record].record), logAfter(step.chain), ctlPos(step.pos), step.host_applied_seq);
+      const t = state.apply(str(ctlByLabel[step.record].record), logAfter(step.chain), ctlPos(step.pos));
       const got = t.applied;
       same(controlAppliedOut(got), step.expect, `${q.label} step ${i + 1}`);
       same(controlStandingOf(t.next.standing(principal)), step.standing, `${q.label} step ${i + 1} standing`);
@@ -1180,33 +1408,36 @@ check("control records: every sequence's per-effect results, standing and state 
   throwsCode(() => m.ControlStateHandle.fromJson(logL(), "["), "malformed");
 });
 check("control records: a state's parts per principal load in any order, only as written", () => {
+  // Q17 holds two services' parts.
   const q = ctl.sequences.find((x) => x.label === "Q17_record_ids_per_principal");
   const state = m.ControlStateHandle.fromJson(logL(), m.canonicalJson(str(q.state)));
   const parts = controlPartsOf(state);
-  same(parts.map((p) => p.principal), ["host:host-a", "service:svc-discord"]);
+  same(parts.map((p) => p.principal), ["service:svc-discord", "service:svc-other"]);
   for (const part of parts) eq(part.partJson, m.canonicalJson(str(q.state.principals[part.principal])), part.principal);
   eq(m.controlStateFromParts(logL(), [...parts].reverse()).state.toJson(), state.toJson(), "any order");
   eq(m.controlStateFromParts(logL(), []).state.toJson(), new m.ControlStateHandle(logL()).toJson(), "none");
-  eq(state.part("service:svc-other"), undefined);
-  same(controlStandingOf(state.standing("member:dev-mac")), { held: false, interrupted: [] });
-  throwsCode(() => m.controlStateFromParts(logL(), [parts[1], parts[1]]), "stored_invalid");
+  eq(state.part("service:svc-none"), undefined);
+  same(controlStandingOf(state.standing("member:dev-mac")), { held: false, interrupted: false });
+  throwsCode(() => m.controlStateFromParts(logL(), [parts[0], parts[0]]), "stored_invalid");
   throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-discord", partJson: "{" }]), "malformed");
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-discord", partJson: parts[0].partJson }]), "stored_invalid");
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "svc-discord", partJson: parts[1].partJson }]), "stored_invalid");
+  // A key that names no service.
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "host:host-a", partJson: parts[0].partJson }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "member:dev-mac", partJson: parts[0].partJson }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "svc-discord", partJson: parts[0].partJson }]), "stored_invalid");
   // A part names exactly its two fields.
-  throwsCode(() => m.controlStateFromParts(logL(), [{ ...parts[1], part_json: parts[1].partJson }]), "malformed");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ ...parts[0], part_json: parts[0].partJson }]), "malformed");
   // A part whose device list can't be read might be this list's: it fails.
-  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "host:host-a", partJson: parts[0].partJson.replace(ctl.genesis_hash, "zz") }]), "stored_invalid");
+  throwsCode(() => m.controlStateFromParts(logL(), [{ principal: "service:svc-other", partJson: parts[1].partJson.replace(ctl.genesis_hash, "zz") }]), "stored_invalid");
   // Each part names its device list: another list's (an earlier pairing's
   // leftovers) is skipped and reported for deletion, this list's loads.
-  const otherAccount = { principal: "service:svc-discord", partJson: parts[1].partJson.replace('"acct-test-1"', '"acct-other"') };
-  const otherGenesis = { principal: "host:host-a", partJson: parts[0].partJson.replace(ctl.genesis_hash, "11".repeat(32)) };
-  const mixed = m.controlStateFromParts(logL(), [otherGenesis, parts[1]]);
-  same(mixed.foreign, ["host:host-a"]);
+  const otherAccount = { principal: "service:svc-discord", partJson: parts[0].partJson.replace('"acct-test-1"', '"acct-other"') };
+  const otherGenesis = { principal: "service:svc-other", partJson: parts[1].partJson.replace(ctl.genesis_hash, "11".repeat(32)) };
+  const mixed = m.controlStateFromParts(logL(), [otherGenesis, parts[0]]);
+  same(mixed.foreign, ["service:svc-other"]);
   same(mixed.state.principals(), ["service:svc-discord"]);
-  eq(mixed.state.part("service:svc-discord"), parts[1].partJson);
+  eq(mixed.state.part("service:svc-discord"), parts[0].partJson);
   const foreign = m.controlStateFromParts(logL(), [otherAccount, otherGenesis]);
-  same(foreign.foreign, ["host:host-a", "service:svc-discord"]);
+  same(foreign.foreign, ["service:svc-discord", "service:svc-other"]);
   eq(foreign.state.toJson(), new m.ControlStateHandle(logL()).toJson());
 });
 check("control records: a failed commit loses no effect (apply leaves its handle as it was)", () => {
@@ -1214,17 +1445,17 @@ check("control records: a failed commit loses no effect (apply leaves its handle
   const before = state.toJson();
   const record = str(ctlByLabel.S5_revoke_interrupt.record);
   const pos = ctlPos({ origin: ctl.stations.A.origin, feed_id: ctl.stations.A.feed_id, feed_seq: 1 });
-  const first = state.apply(record, logL(), pos, 6);
+  const first = state.apply(record, logL(), pos);
   eq(first.applied.actions.length, 2);
   // The caller's transaction failed: apply again to the handle it kept.
   eq(state.toJson(), before);
-  const again = state.apply(record, logL(), pos, 6);
+  const again = state.apply(record, logL(), pos);
   same(again.applied, first.applied, "the same results and actions");
   eq(again.next.toJson(), first.next.toJson());
   // Committed: the next state goes on, and the record is a duplicate.
-  eq(again.next.apply(record, logL(), pos, 6).applied.result, "duplicate");
+  eq(again.next.apply(record, logL(), pos).applied.result, "duplicate");
   // A position names its Station's origin too.
-  throwsCode(() => state.apply(record, logL(), { feedId: ctl.stations.A.feed_id, feedSeq: 1 }, 6), "malformed");
+  throwsCode(() => state.apply(record, logL(), { feedId: ctl.stations.A.feed_id, feedSeq: 1 }), "malformed");
 });
 
 // ------------------------------- delegated host work: the Station's side
@@ -1391,7 +1622,6 @@ const snapshotOut = (a) => {
   if (a.recordId !== null) v.record_id = a.recordId;
   if (a.reason !== null) v.reason = a.reason;
   if (a.effect !== null) v.effect = a.effect;
-  if (a.revokeSeq !== null) v.revoke_seq = a.revokeSeq;
   return v;
 };
 check("control snapshots: every case through checkControlSnapshotConsistency", () => {
@@ -1462,7 +1692,7 @@ check("resigned copy: every record verifies on its chains as `checks` says", () 
       verdicts++;
     }
   }
-  if (verdicts < 100) throw new Error(`${verdicts} verdicts`);
+  if (verdicts < 84) throw new Error(`${verdicts} verdicts`);
 });
 check("resigned copy: every case through checkResignedCopy", () => {
   same(m.resignedCopyCodes(), rcopy.codes, "codes");
@@ -1476,8 +1706,7 @@ check("resigned copy: every case through checkResignedCopy", () => {
       continue;
     }
     const v = judge();
-    const out = { original_record_id: v.originalRecordId, copy_record_id: v.copyRecordId, signer: v.signer, principal: v.principal, action: v.action };
-    if (v.feed !== null && v.feed !== undefined) out.feed = v.feed;
+    const out = { original_record_id: v.originalRecordId, copy_record_id: v.copyRecordId, signer: v.signer, principal: v.principal, action: v.action, feed: v.feed };
     same(out, c.expect, c.label);
   }
   same([...codes].sort(), [...rcopy.codes].sort(), "every code");
@@ -1704,11 +1933,7 @@ check("Station calls: the byte goldens build exactly, read back to their fields 
             host_id: read.ack.hostId,
             host_trust_gen: read.ack.hostTrustGen,
             origin: read.ack.origin,
-            results: read.ack.results.map((r) =>
-              r.type === "entry"
-                ? { applied_seq: r.appliedSeq, effects: r.effects.map(effectOut), entry: { entry_hash: r.entryHash, seq: r.seq } }
-                : { effects: r.effects.map(effectOut), record_id: r.recordId },
-            ),
+            results: read.ack.results.map((r) => ({ effects: r.effects.map(effectOut), record_id: r.recordId })),
           },
           f,
           `${name} decoded`,
@@ -1847,7 +2072,7 @@ check("host mail: the builders reproduce every built object; a fresh seal opens;
     built++;
   }
   if (built < 20) throw new Error(`${built} built`);
-  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil"];
+  const B = ["M7_add_host_b", "M8_enc_a", "M9_enc_b", "M10_add_host_evil", "M11_project"];
   const toB = mailRecipient({ host_id: "host-b", host_trust_gen: 1, keys: ["host-b-enc-1"], generated: ["host-b-enc-1"] });
   const req = mailObject.request;
   const fresh = m.sealEnvelope(store, "host-a", mailFields(req.object.body), req.sealed.plaintext, encRaw("host-b-enc-1"));
@@ -3257,7 +3482,7 @@ check("credentials: derivations, remotes and names", () => {
   for (const kind of ["global", "host", "project", "repo"]) eq(m.credScopeHmac(credIndex, credScopeNamed(kind)), credScope(kind), kind);
   const repo = (id) => ({ kind: "repo", id });
   for (const c of cred.remotes.same_scope) {
-    eq(m.projectKeyOfRemote(c.remote), c.repo_key, c.remote);
+    eq(m.repoKeyOfRemote(c.remote), c.repo_key, c.remote);
     eq(m.credScopeHmac(credIndex, repo(c.repo_key)), c.scope_hmac, c.remote);
   }
   eq(credRefusal(() => m.credScopeHmac(credIndex, repo(cred.remotes.label_is_never_hashed.label)))[0], "malformed");
@@ -4408,7 +4633,7 @@ check("project repos: documents built, read, hashed, sealed and opened", () => {
     }
   }
   for (const c of pr.remotes) {
-    const key = m.projectKeyOfRemote(c.remote);
+    const key = m.repoKeyOfRemote(c.remote);
     eq(key ?? null, c.key, c.remote);
     if (key !== undefined) eq(m.projectReposBuild(pr.documents[0].project_id, [key]).repos, [c.key]);
   }

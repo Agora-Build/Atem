@@ -468,9 +468,6 @@ pub struct PageCx<'a> {
     pub feeds: &'a mut FeedStore,
     /// The device list as it is now.
     pub list: &'a ListState,
-    /// Host-work's applied device-list `seq` (a host principal's interrupt
-    /// waits for it).
-    pub applied_seq: u64,
 }
 
 /// One kind of alert's hourly limit (Decision 12).
@@ -1129,7 +1126,6 @@ impl FeedSync {
             cx.store,
             cx.feeds,
             cx.list,
-            cx.applied_seq,
             (complete_at, first_read_at),
         )?;
         self.pages += 1;
@@ -1669,7 +1665,6 @@ fn apply_page(
     store: &Store,
     feeds: &mut FeedStore,
     list: &ListState,
-    applied_seq: u64,
     (complete_at, first_read_at): (Option<u64>, Option<u64>),
 ) -> anyhow::Result<Synced> {
     let pos = |feeds: &FeedStore, seq: u64| feeds.position(&page.feed_id, seq);
@@ -1703,14 +1698,14 @@ fn apply_page(
         reached = entry.feed_seq;
         match entry.parse_record() {
             Err(e) => feeds.unparsed(&tx, &entry.raw().to_string(), e.code(), at)?,
-            Ok(record) => match feeds.apply(&tx, &record, list, at.clone(), applied_seq) {
+            Ok(record) => match feeds.apply(&tx, &record, list, at.clone()) {
                 Ok(a) => {
                     let revoked = a
                         .actions
                         .iter()
                         .any(|action| matches!(action, HostAction::Revoke(_)));
                     followups.extend(act(store, &tx, &a.actions)?);
-                    acked.push(Acked::of(&record, &a, Some(&at)));
+                    acked.push(Acked::of(&record, &a, &at));
                     applied.push((at, a));
                     // Debug builds: the runtime is killed here, the record
                     // applied in the open transaction (VII.A test 7).
@@ -1720,10 +1715,9 @@ fn apply_page(
                         "while applying a control record, before its transaction's commit",
                     );
                     if revoked {
-                        for again in feeds.reverify_pending(&tx, list, applied_seq)? {
+                        for again in feeds.reverify_pending(&tx, list)? {
                             followups.extend(act(store, &tx, &again.applied.actions)?);
-                            // A channel's record: answered there only.
-                            acked.extend(again.acked());
+                            acked.push(again.acked());
                             reapplied.push(again);
                         }
                     }

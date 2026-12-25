@@ -51,8 +51,7 @@ pub const NEVER_READY: &str = "its workspace was never ready; nothing was starte
 const SIGN_IN_ENDED_AT_START: &str = "the agent's sign-in ended (sign_in_failed)";
 /// The detail of a launch found `starting` at a start whose workspace (one
 /// it created) was ready but which was never handed to the launcher (it
-/// waited for its sender, its scope's comparison or its class): nothing was
-/// spawned.
+/// waited for its sender or its class): nothing was spawned.
 pub const NOT_HANDED: &str = "its workspace was ready, but it never started; nothing was started";
 /// The detail of a task whose record this build can't read
 /// (`Store::fail_unreadable`).
@@ -320,7 +319,7 @@ const DIRECT_RESERVED: &str = "the id is reserved for native members' tasks";
 /// owner decision 2026-12-13, agreed with Astation, #120 7689758065). Every
 /// check of a task's route takes it from [`Config::task_route`], so none
 /// misses `direct`: the bridge's consent, matching and `host_routes`,
-/// [`Config::route_changed_as`] and the delegated start check's condition
+/// [`Config::route_changed`] and the delegated start check's condition
 /// 6. Messages, local collaboration and host senders name `runtime.toml`'s
 /// routes only ([`Config::route`]: `direct` is none of them).
 #[derive(Clone, Copy)]
@@ -380,7 +379,6 @@ fn principal_ok(principal: &str) -> bool {
 /// What is wrong with a route's principals (after the paired Astation
 /// filled an empty list), if anything.
 fn principals_problem(principals: &[String]) -> Option<String> {
-    use super::delegated::host_senders::Consent;
     if principals.is_empty() {
         return Some(
             "no principals: list them, or pair with Astation (`atem pair`) so the paired \
@@ -395,12 +393,9 @@ fn principals_problem(principals: &[String]) -> Option<String> {
         if principal_ok(p) || p.as_str() == "local" {
             return None;
         }
-        if let Some(consent) = Consent::parse(p) {
-            return consent.err().map(|why| format!("{}: {why}", shown(p)));
-        }
         Some(format!(
-            "{} is not a principal: use `member:<id>`, `service:<id>`, `browser:<id>`, `local` \
-             (this runtime's own agents), `project:<name>` or `host:<host_id>` (host senders)",
+            "{} is not a principal: use `member:<id>`, `service:<id>`, `browser:<id>` or `local` \
+             (this runtime's own agents)",
             shown(p)
         ))
     })
@@ -1143,28 +1138,26 @@ impl Config {
     /// another revision (host-work v1, and the delegated start check's
     /// condition 4). A profile names no project: a task's is its session's
     /// workspace's, fixed at launch.
-    pub fn route_changed(&self, a: &Accepted) -> bool {
-        self.route_changed_as(a, &a.principal)
-    }
-
-    /// [`Config::route_changed`], with `consent` the route principal the
-    /// task was admitted under ([`WorkRecord::consent`]: its sender, or the
-    /// `project:<name>` or `host:<host_id>` entry that admitted a host
-    /// sender, design II.2.3) in place of the sender.
+    ///
+    /// A host sender is named by no route: its consent is the device
+    /// list's (designs/projects.md section 6), which the start check reads
+    /// itself.
     ///
     /// A `direct` task (designs/task-results.md §2.3) changes with no edit
-    /// of the file while its consent principal is a native member's
-    /// (`member:`): a demotion is its sender's own check (a v1 task's
-    /// `control_gen`, `sender's authority changed`; the delegated start
-    /// check's ops, `sender's authorization narrowed`). Any other
-    /// principal is a change: `direct` admits no one else.
-    pub fn route_changed_as(&self, a: &Accepted, consent: &str) -> bool {
+    /// of the file while its principal is a native member's (`member:`): a
+    /// demotion is its sender's own check (a v1 task's `control_gen`,
+    /// `sender's authority changed`; the delegated start check's ops,
+    /// `sender's authorization narrowed`). Any other principal is a change:
+    /// `direct` admits no one else.
+    pub fn route_changed(&self, a: &Accepted) -> bool {
         let Some(route) = self.task_route(&a.route_id) else {
             return true;
         };
         let consents = match route {
-            TaskRoute::Configured(route, _) => route.principals.iter().any(|p| p == consent),
-            TaskRoute::Direct => consent.starts_with("member:"),
+            TaskRoute::Configured(route, _) => {
+                a.principal.starts_with("host:") || route.principals.contains(&a.principal)
+            }
+            TaskRoute::Direct => a.principal.starts_with("member:"),
         };
         route.revision() != a.route_revision
             || !consents
@@ -1551,16 +1544,6 @@ pub struct Accepted {
 }
 
 impl WorkRecord {
-    /// The route principal the task was admitted under (condition 4 of the
-    /// start check): its sender, or for a host sender the route entry that
-    /// consented (`project:<name>` or `host:<host_id>`, design II.2.3).
-    pub fn consent(&self) -> &str {
-        self.delegated
-            .as_ref()
-            .and_then(|a| a.host.as_ref())
-            .map_or(self.principal.as_str(), |grant| grant.consent.as_str())
-    }
-
     pub fn accepted(&self) -> Accepted {
         Accepted {
             principal: self.principal.clone(),
@@ -2979,25 +2962,6 @@ impl Store {
         )?)
     }
 
-    /// The launch projects (`project`, host-private) of the open delegated
-    /// tasks admitted under a `projects` scope (ruling T20c): what the
-    /// bridge has hashed under every kid in use, whatever became of their
-    /// sessions. Read through `open_records`, so closed records cost
-    /// nothing.
-    pub fn delegated_projects(&self) -> Result<BTreeSet<String>> {
-        let mut st = self.db.prepare(
-            "SELECT DISTINCT json_extract(w.record,'$.project') FROM open_records o
-            CROSS JOIN work w ON w.id=o.id
-            WHERE o.kind='work'
-            AND json_type(w.record,'$.delegated.scope_at_admission.projects')='array'",
-        )?;
-        let projects = st
-            .query_map([], |r| r.get::<_, Option<String>>(0))?
-            .filter_map(|p| p.transpose())
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(projects)
-    }
-
     /// Before its deadline, a task awaiting its result or of unknown
     /// outcome that `lost` names a reason for (from what it was accepted
     /// under: its sender's authority, its route and profile approval) fails
@@ -4289,69 +4253,6 @@ mod tests {
         assert_eq!(store.settle_overdue(2_000, |_| None).unwrap(), 1);
     }
 
-    /// Ruling T20c (Task 32 review m1): the launch projects hashed for
-    /// delegated tasks at a start are those of every delegated task with a
-    /// `projects` scope whose record is open: settled ones too, until their
-    /// payloads (the reply among them) are dropped and the record closes.
-    #[test]
-    fn delegated_projects_include_settled_tasks_until_their_payloads_drop() {
-        use crate::runtime::delegated::{Admission, DelegatedSender, FeedRef};
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
-        store.bind(&host()).unwrap();
-        let put = |project: &str, state: WorkState, scope: Option<serde_json::Value>| {
-            let mut r = task();
-            r.project = project.into();
-            r.status.state = state;
-            r.delegated = scope.map(|scope| Admission {
-                principal: "service:bot".into(),
-                principal_key: "ab".repeat(32),
-                sender: DelegatedSender::Service {
-                    device_id: "bot".into(),
-                    feed: FeedRef {
-                        origin: "https://s.test".into(),
-                        feed_id: "f".into(),
-                    },
-                },
-                feed: None,
-                route_id: "backend".into(),
-                route_revision: 1,
-                ops_at_admission: vec!["notify".into(), "prompt".into()],
-                scope_at_admission: scope,
-                grant_expires_at: Some(100),
-                device_list_seq: 3,
-                projects_matched: vec![],
-                host: None,
-                mailbox: None,
-            });
-            store
-                .db
-                .execute(
-                    "INSERT INTO work(id,record,state) VALUES(?1,?2,?3)",
-                    params![
-                        r.task.task_id,
-                        serde_json::to_string(&r).unwrap(),
-                        serde_json::to_value(state).unwrap().as_str().unwrap()
-                    ],
-                )
-                .unwrap();
-        };
-        let projects =
-            serde_json::json!({"ops": ["notify"], "hosts": ["host"], "projects": ["h1.k.aa"]});
-        let hosts = serde_json::json!({"ops": ["notify"], "hosts": ["host"]});
-        put("local:open", WorkState::Queued, Some(projects.clone()));
-        put("local:done", WorkState::Completed, Some(projects));
-        put("local:unscoped", WorkState::Queued, Some(hosts));
-        put("local:v1", WorkState::Queued, None);
-        let want = |p: &[&str]| p.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
-        assert_eq!(
-            store.delegated_projects().unwrap(),
-            want(&["local:done", "local:open"])
-        );
-        store.drop_payloads(100 + PAYLOAD_RETENTION_MS).unwrap();
-        assert_eq!(store.delegated_projects().unwrap(), want(&["local:open"]));
-    }
-
     /// The admission record of a task of [`task`]'s sender, a native
     /// member: a delegated sender's.
     fn admission() -> crate::runtime::delegated::Admission {
@@ -4369,8 +4270,6 @@ mod tests {
             scope_at_admission: serde_json::Value::Null,
             grant_expires_at: None,
             device_list_seq: 3,
-            projects_matched: vec![],
-            host: None,
             mailbox: None,
         }
     }
@@ -7495,8 +7394,9 @@ profile_id = "backend-codex"
             problem.starts_with("`anyone` is not a principal"),
             "{problem}"
         );
-        for principal in ["`local`", "`project:<name>`", "`host:<host_id>`"] {
-            assert!(problem.contains(principal), "{problem}");
+        assert!(problem.contains("`local`"), "{problem}");
+        for principal in ["`project:<name>`", "`host:<host_id>`"] {
+            assert!(!problem.contains(principal), "{problem}");
         }
     }
 
@@ -7603,7 +7503,6 @@ profile_id = "backend-codex"
         edited.routes.clear();
         for config in [&config, &edited, &Config::default()] {
             assert!(!config.route_changed(&native));
-            assert!(!config.route_changed_as(&native, "member:dev-phone"));
         }
         for principal in [
             "service:svc",
@@ -7617,7 +7516,6 @@ profile_id = "backend-codex"
                 ..native.clone()
             };
             assert!(config.route_changed(&other), "{principal}");
-            assert!(config.route_changed_as(&native, principal), "{principal}");
         }
         for changed in [
             Accepted {
@@ -7651,53 +7549,17 @@ profile_id = "backend-codex"
         clean(&format!("{PROFILE}principals = {principals}"))
     }
 
-    /// The routes' host-sender consents.
+    /// A host sender is named by no route (designs/projects.md section 6:
+    /// who may message whom is the device list's): `project:<name>` and
+    /// `host:<host_id>` are no principals of a route.
     #[test]
-    fn host_sender_route_principals_are_checked() {
-        let ok = route_principals(r#"["local", "project:astation", "host:Host_B.1-b:2"]"#);
-        assert_eq!(ok.routes[0].principals.len(), 3);
-        let too_long = format!("[\"project:{}\"]", "a".repeat(33));
-        for (principals, why) in [
-            (
-                r#"["project:Astation"]"#,
-                "`project:Astation`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["project:"]"#,
-                "`project:`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["project:a_b"]"#,
-                "`project:a_b`: a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                too_long.as_str(),
-                "a project name is 1-32 of a-z, 0-9 and -",
-            ),
-            (
-                r#"["host:"]"#,
-                "`host:`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-            (
-                r#"["host:a b"]"#,
-                "`host:a b`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-            (
-                r#"["host:a/b"]"#,
-                "`host:a/b`: a host id is 1-128 letters, digits, `.`, `_`, `:` or `-`",
-            ),
-        ] {
-            let problem = route_problem(&format!("principals = {principals}"));
-            assert!(problem.contains(why), "{principals}: {problem}");
-        }
-        // Not the forms at all, and the list names the host senders' ones.
-        for other in [r#"["Project:a"]"#, r#"["hosts:a"]"#, r#"["project"]"#] {
+    fn a_route_names_no_host_sender() {
+        let ok = route_principals(r#"["local"]"#);
+        assert_eq!(ok.routes[0].principals, ["local"]);
+        for other in [r#"["project:astation"]"#, r#"["host:host-b"]"#] {
             let problem = route_problem(&format!("principals = {other}"));
             assert!(problem.contains("is not a principal"), "{problem}");
-            assert!(
-                problem.contains("`project:<name>` or `host:<host_id>` (host senders)"),
-                "{problem}"
-            );
+            assert!(!problem.contains("host senders"), "{problem}");
         }
     }
 

@@ -142,6 +142,7 @@ impl Log {
                 host_id: host_id.into(),
                 host_trust_gen,
                 host_key,
+                machine: None,
             },
         });
         self.m.head().seq
@@ -794,6 +795,7 @@ fn an_early_second_rotation_is_advised() {
                 .hosts
                 .generate(host_key_id("host-c", 1), Alg::Ed25519)
                 .unwrap(),
+            machine: None,
         },
     };
     assert_eq!(check_change_advisories(&log.m, &add, log.at), Ok(none));
@@ -845,6 +847,7 @@ fn newer_add_host_voids_keys() {
                 host_id: "host-a".into(),
                 host_trust_gen: 2,
                 host_key,
+                machine: None,
             },
         })
     };

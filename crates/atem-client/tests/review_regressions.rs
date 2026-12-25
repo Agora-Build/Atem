@@ -448,6 +448,7 @@ fn a_restore_reads_through_a_past_recovery() {
                 host_id: "host-a".into(),
                 host_trust_gen: 1,
                 host_key,
+                machine: None,
             },
         },
         1,
@@ -698,25 +699,45 @@ fn the_planner_and_the_host_measure_carriage_bytes_the_same_way() {
     let kit1 = kit(1);
     let (mut client, mac_keys) = genesis(&kit1);
     let host = client.clone();
-    // Large entries (~4 KiB each: a service scope listing many projects),
-    // so the byte bound binds before the 64-entry one.
-    let projects: Vec<String> = (0..45).map(|i| format!("h1.b982533d.{:064x}", i)).collect();
+    // Large entries (~4 KiB each: a service scope listing 64 projects and
+    // as many sessions as fit a body), so the byte bound binds before the
+    // 64-entry one.
+    let projects: Vec<String> = (0..64)
+        .map(|i| format!("00000000-0000-4000-8000-{i:012}"))
+        .collect();
+    let base32 = |i: usize| char::from(b"234567abcdefghijklmnopqrstuvwxyz"[i]);
+    let sessions = |n: usize| -> Vec<String> {
+        (0..n)
+            .map(|i| format!("ses-aaaaaaaaaa{}{}", base32(i / 32), base32(i % 32)))
+            .collect()
+    };
+    let mut svc_keys = SoftwareKeys::new();
+    let member = |i: u64, sessions: Vec<String>, keys: &mut SoftwareKeys| Member {
+        device_id: format!("svc-{i:03}"),
+        auth_key: keys.generate(auth(), Alg::Ed25519).unwrap(),
+        kind: MemberKind::Service {
+            scope: Scope {
+                hosts: vec!["host-a".into()],
+                projects: Some(projects.clone()),
+                sessions: Some(sessions),
+                ops: vec!["view".into()],
+            },
+            expires_at: 1 + i + 1000,
+        },
+    };
+    // Room for the two-digit `seq` and `signed_at` of the later entries.
+    let fits = (1..=64)
+        .rev()
+        .find(|n| {
+            let action = Action::Add {
+                member: member(0, sessions(*n), &mut svc_keys),
+            };
+            client.draft("dev-mac", 1, &action).to_string().len() <= 4096 - 4
+        })
+        .expect("one session fits");
     for i in 0..70u64 {
         let mut svc_keys = SoftwareKeys::new();
-        let auth_key = svc_keys.generate(auth(), Alg::Ed25519).unwrap();
-        let member = Member {
-            device_id: format!("svc-{i:03}"),
-            auth_key,
-            kind: MemberKind::Service {
-                scope: Scope {
-                    hosts: vec!["host-a".into()],
-                    projects: Some(projects.clone()),
-                    sessions: None,
-                    ops: vec!["view".into()],
-                },
-                expires_at: 1 + i + 1000,
-            },
-        };
+        let member = member(i, sessions(fits), &mut svc_keys);
         apply(
             &mut client,
             "dev-mac",
@@ -1045,6 +1066,7 @@ fn restore_head_from_host_removed_beyond_deferral() {
                 host_id: "host-a".into(),
                 host_trust_gen: 1,
                 host_key,
+                machine: None,
             },
         },
         1,

@@ -39,8 +39,8 @@
 //!   generation, and no previous key carries over.
 //!
 //! The key's id is R9.9's `enc_kid` ([`crate::keys::enc_kid`]). Atem never
-//! signs these entries. Astation signs them only once every strict verifier
-//! of the account knows them (the signing gate, II.2.2).
+//! signs these entries: a native manager does, at a host's pairing or with
+//! a project's batch (designs/projects.md §2, §9).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::domain::{SignLabel, SigningInput};
@@ -360,6 +360,7 @@ mod tests {
             host_id: "host-a".into(),
             host_trust_gen: 2,
             host_key: provider.recovery_key(),
+            machine: None,
         };
         let genesis = Hash32([1; 32]);
         let enc = x(9);

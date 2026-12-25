@@ -10,7 +10,6 @@
 use crate::runtime::delegated::gate::Gates;
 use crate::runtime::delegated::{ControlView, FeedRef};
 use crate::runtime::host_work::AUTHORIZATION_EXPIRED;
-use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
 use atem_client::canonical::StrictValue;
 use atem_client::membership::ServiceScope;
 
@@ -18,16 +17,6 @@ const BOT: &str = "service:svc-bot";
 /// A session a bot's scope may name besides the rig's (never launched).
 const OTHER_SESSION: &str = "ses-zzzzzzzzzzzz";
 const HOUR: u64 = 3_600_000;
-/// The kid of the bot's `projects` entries, and the rig's launch project's
-/// hash under it (`h1.<kid>.<hash>`, R9.6), as the test cred agent makes it.
-const KID: &str = "0a0b0c0d";
-const PROJECT: &str =
-    "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-/// Another project under that kid.
-const OTHER_PROJECT: &str =
-    "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-/// The rig's launch project key.
-const RIG_PROJECT: &str = "local:project";
 
 /// The phone, the bot, the Mac (a native member holding `control`: an
 /// owner), a viewer (`view` only), and the list behind them.
@@ -58,11 +47,11 @@ impl ControlView for CoversBot {
 }
 
 /// How the bot's grant is scoped: the rig's session and [`OTHER_SESSION`],
-/// these `projects` entries, or the whole host (what a launch needs: no
-/// `sessions`).
-enum BotScope<'a> {
+/// the project `build` (set in the list, this host in it), or the whole
+/// host (what a launch needs: no `sessions`).
+enum BotScope {
     Sessions,
-    Projects(&'a [&'a str]),
+    Projects,
     Host,
 }
 
@@ -90,49 +79,12 @@ fn with_bot_ops(
     delegated_host(rig, root, os, bot_expiry, BotScope::Sessions, ops)
 }
 
-/// [`with_bot`], the bot's grant scoped to `projects` entries instead, and
-/// the rig's project hashed by `agent` (a test cred agent that makes
-/// [`PROJECT`] under [`KID`]); once the session's hash is known (what an
-/// enqueue compares).
-async fn with_project_bot(
-    rig: &mut LocalRig,
-    root: &Path,
-    os: &ManualOs,
-    bot_expiry: u64,
-    projects: &[&str],
-    agent: &Arc<TableAgent>,
-) -> Senders {
-    agent
-        .table
-        .lock()
-        .unwrap()
-        .insert((RIG_PROJECT.into(), KID.into()), PROJECT.into());
-    rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-        agent: agent.clone(),
-        astation_id: "astation-test".into(),
-    }));
-    rig.bridge
-        .projects
-        .session(rig.sid.as_str(), Some(RIG_PROJECT.into()));
-    let s = delegated_host(
-        rig,
-        root,
-        os,
-        bot_expiry,
-        BotScope::Projects(projects),
-        &BOT_OPS,
-    );
-    rig.until(|r| r.bridge.projects.matches(r.sid.as_str(), PROJECT) == Some(true))
-        .await;
-    s
-}
-
 fn delegated_host(
     rig: &mut LocalRig,
     root: &Path,
     os: &ManualOs,
     bot_expiry: u64,
-    scope: BotScope<'_>,
+    scope: BotScope,
     ops: &[&str],
 ) -> Senders {
     use crate::session_protocol::membership::r9log::secret;
@@ -151,8 +103,16 @@ fn delegated_host(
             ops,
             bot_expiry,
         ),
-        BotScope::Projects(projects) => {
-            log.add_service_projects("svc-bot", &["host"], Some(projects), None, ops, bot_expiry)
+        BotScope::Projects => {
+            let project = log.set_project("build", &["host"], false);
+            log.add_service_projects(
+                "svc-bot",
+                &["host"],
+                Some(&[project.as_str()]),
+                None,
+                ops,
+                bot_expiry,
+            )
         }
         BotScope::Host => log.add_service("svc-bot", &["host"], None, ops, bot_expiry),
     };
@@ -1484,156 +1444,60 @@ fn a_cancel_whose_withdrawal_halts_the_journal_is_busy() {
     });
 }
 
-// ── A `projects`-scoped bot (Task 20 review I1) ──
+// ── A bot scoped to `projects` (designs/projects.md §4) ──
 
-/// The cred agent can no longer make the bot's project hashes: they are
-/// dropped and the agent is locked, so they aren't made again. This is
-/// what the host has once the last service naming the kid expired (its
-/// kid unused, `ProjectScopes::pass`) with the agent locked; simulated, as
-/// that pass reads the real wall clock.
-fn hashes_gone(rig: &mut LocalRig, agent: &TableAgent) {
-    *agent.unlocked.lock().unwrap() = false;
-    rig.bridge
-        .projects
-        .pass(&std::collections::BTreeSet::new(), Instant::now());
-    passes(rig, 3);
-    assert_eq!(rig.bridge.projects.matches(rig.sid.as_str(), PROJECT), None);
-}
-
-/// VII.A test 2 with a `projects`-scoped bot (Task 20 review I1, face b):
-/// its grant expires with a task queued, and the hashes of its project go
-/// with the agent locked. The task matched the project at admission (its
-/// entry frozen there), so it runs before its deadline: never `waiting for
-/// unlock`.
+/// A bot whose grant has `projects` reaches no session (no session belongs
+/// to a project): its `work_enqueue` is `forbidden`, nothing stored.
 #[test]
-fn a_projects_scoped_grant_expiring_with_a_task_queued_still_runs() {
+fn a_projects_scoped_bots_enqueue_is_forbidden() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let start = host_now().wall_ms;
         let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let s = with_project_bot(&mut rig, root, &os, start + HOUR, &[PROJECT], &agent).await;
-        rig.bridge.start_view().gates = Gates::default();
-        let task = bot_task(&mut rig, &s, "PROJECTS_EXPIRY", start + 3 * HOUR);
-        assert_eq!(
-            stored_record(&rig, &task)
-                .delegated
-                .unwrap()
-                .projects_matched,
-            [PROJECT]
-        );
-        blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        os.pass(HOUR + 1_000);
-        hashes_gone(&mut rig, &agent);
-        assert!(rig.bridge.start_view().scopes.pending.contains(KID));
-        rig.bridge.start_view().gates.open_own_station(ORIGIN);
-        run(&mut rig, &task, "PROJECTS_EXPIRY").await;
-        assert_eq!(input(&rig).matches("PROJECTS_EXPIRY").count(), 1);
-    });
-}
-
-/// Task 20 review I1, face a: the bot's task awaits its result, and its
-/// session stops (its hashes leave with it). The task stays readable by
-/// the bot: its project matched at admission, and no narrowing happened.
-#[test]
-fn a_projects_scoped_awaiting_task_stays_readable_after_its_session_stops() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let s = with_project_bot(&mut rig, root, &os, start + 3 * HOUR, &[PROJECT], &agent).await;
-        let task = bot_task(&mut rig, &s, "PROJECTS_STOPPED", start + HOUR);
-        run_awaiting(&mut rig, &task, "PROJECTS_STOPPED", "PROJECTS_REPLY").await;
-        // The session stops.
-        let session = rig.sessions.remove(&rig.sid).unwrap();
-        let _ = session.stop();
-        passes(&mut rig, 3);
-        assert_eq!(rig.bridge.projects.matches(rig.sid.as_str(), PROJECT), None);
-        let bot = s.bot.clone();
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&task))).state,
-            WorkState::AwaitingResult
-        );
-        assert_eq!(
-            reply_text(ask(&mut rig, &bot, Q::Reply(&task))),
-            "PROJECTS_REPLY"
-        );
-    });
-}
-
-/// VII.A test 2 with a `projects`-scoped bot, the agent locked (Task 20
-/// review I1, question 6): after the expiry the bot reads nothing; a
-/// renewal (the same entries, a later expiry) makes its task and reply
-/// readable at once, though no hash can be made.
-#[test]
-fn a_projects_scoped_renewal_while_the_agent_is_locked_restores_reads() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s = with_project_bot(&mut rig, root, &os, start + HOUR, &[PROJECT], &agent).await;
-        let task = bot_task(&mut rig, &s, "PROJECTS_RENEWED", start + 3 * HOUR);
-        run_awaiting(
-            &mut rig,
-            &task,
-            "PROJECTS_RENEWED",
-            "PROJECTS_RENEWED_REPLY",
-        )
-        .await;
-        os.pass(HOUR + 1_000);
-        hashes_gone(&mut rig, &agent);
-        let bot = s.bot.clone();
-        assert_eq!(ask(&mut rig, &bot, Q::Query(&task)), forbidden());
-        let renewal = s.log.renew_service("svc-bot", start + 4 * HOUR);
-        carry(&mut rig, &s.log, renewal);
-        passes(&mut rig, 3);
-        assert_eq!(rig.bridge.projects.matches(rig.sid.as_str(), PROJECT), None);
-        assert_eq!(
-            status(ask(&mut rig, &bot, Q::Query(&task))).state,
-            WorkState::AwaitingResult
-        );
-        assert_eq!(
-            reply_text(ask(&mut rig, &bot, Q::Reply(&task))),
-            "PROJECTS_RENEWED_REPLY"
-        );
-    });
-}
-
-/// Design I.3.3 ("Narrowing") with a `projects`-scoped bot: a narrowing
-/// that drops the task's project (another entry under the same kid stays)
-/// is no longer the bot's grant covering it: its task awaiting a result is
-/// `forbidden` to it, the owner reads it, and its unstarted task fails
-/// `sender's authorization narrowed`. The frozen entry never covers more
-/// than the grant does.
-#[test]
-fn a_narrowing_that_drops_the_project_is_forbidden() {
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s = with_project_bot(
+        let s = delegated_host(
             &mut rig,
             root,
             &os,
             start + 3 * HOUR,
-            &[PROJECT, OTHER_PROJECT],
-            &agent,
-        )
-        .await;
+            BotScope::Projects,
+            &BOT_OPS,
+        );
+        let mut req = phone_enqueue(&rig, "PROJECTS_ENQUEUE");
+        if let hw::Request::Enqueue { route_id, .. } = &mut req {
+            *route_id = "rs".into();
+        }
+        let bot = s.bot.clone();
+        assert_eq!(ask_req(&mut rig, &bot, &req), forbidden());
+        let store = rig.bridge.work.store.as_ref().unwrap();
+        assert!(store.work(&enqueued(&req)).unwrap().is_none());
+    });
+}
+
+/// Design I.3.3 ("Narrowing"): the bot's grant re-issued with `projects`
+/// no longer covers its tasks (their session belongs to no project): its
+/// task awaiting a result is `forbidden` to it, the owner reads it, and its
+/// unstarted task fails `sender's authorization narrowed`.
+#[test]
+fn a_grant_narrowed_to_projects_is_forbidden() {
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let start = host_now().wall_ms;
+        let os = ManualOs::at(start);
+        let mut s = with_bot(&mut rig, root, &os, start + 3 * HOUR);
         let first = bot_task(&mut rig, &s, "PROJECTS_FIRST", start + HOUR);
         run_awaiting(&mut rig, &first, "PROJECTS_FIRST", "PROJECTS_FIRST_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         let second = bot_task(&mut rig, &s, "PROJECTS_SECOND", start + HOUR);
         blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
-        let out = s.log.narrow_service(
+        let project = s.log.set_project("build", &["host"], false);
+        let entry = s.log.entries.last().unwrap().object().to_json();
+        carry(&mut rig, &s.log, entry);
+        let out = s.log.set_service(
             "svc-bot",
             &ServiceScope::new(["host"])
-                .projects(Some([OTHER_PROJECT]))
-                .ops(["message", "notify", "prompt", "stop"]),
-            None,
+                .projects(Some([project]))
+                .ops(BOT_OPS),
+            start + 3 * HOUR,
         );
         carry(&mut rig, &s.log, out);
         rig.until(|r| settled(r, &second).0 == WorkState::Failed)
@@ -1681,7 +1545,7 @@ fn commit_bot_records(
             host_now().wall_ms + i as u64,
         );
         let pos = feeds.position(FEED_ID, i as u64 + 1).unwrap();
-        feeds.apply(&tx, &rec, &list, pos, 0).unwrap();
+        feeds.apply(&tx, &rec, &list, pos).unwrap();
     }
     // As a sync's read of the feed up to its head (ruling T35d, B).
     feeds.clear_unread(&tx).unwrap();
@@ -1727,7 +1591,7 @@ fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
             feeds.set_own_origin(Some(ORIGIN.into()));
             let tx = feeds.begin(store).unwrap();
             let pos = feeds.position(FEED_ID, seq).unwrap();
-            feeds.apply(&tx, &rec, &list, pos, 0).unwrap();
+            feeds.apply(&tx, &rec, &list, pos).unwrap();
             // As a sync's read of the feed up to its head.
             feeds.clear_unread(&tx).unwrap();
             feeds.commit(tx).unwrap();
@@ -1778,246 +1642,5 @@ fn the_feeds_cover_a_service_and_reach_the_start_view_at_commit() {
             rig.bridge.sender_class(PHONE),
             SenderClass::Delegated(crate::runtime::delegated::DelegatedSender::Native { .. })
         ));
-    });
-}
-
-/// Task 32 review m1 (ruling T20c): a task whose launch project was never
-/// hashed in this run (its record closed before a restart: only open
-/// records are registered at the start) is registered when its sender asks
-/// about it; while that hash isn't made the sender gets `busy`, never a
-/// `forbidden` that would stand, and then reads it.
-#[test]
-fn a_task_whose_project_isnt_hashed_yet_is_busy_until_it_is() {
-    const NEW_KID: &str = "0e0f0a0c";
-    const NEW_PROJECT: &str =
-        "h1.0e0f0a0c.4444444444444444444444444444444444444444444444444444444444444444";
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s =
-            with_project_bot(&mut rig, root, &os, start + 3 * HOUR, &[PROJECT], &agent).await;
-        let task = bot_task(&mut rig, &s, "PROJECTS_NOT_HASHED", start + HOUR);
-        run(&mut rig, &task, "PROJECTS_NOT_HASHED").await;
-        // As a restart finds it once its record closed: not registered.
-        rig.bridge
-            .projects
-            .forget(&crate::runtime::project_scope::task_project_key(
-                RIG_PROJECT,
-            ));
-        let session = rig.sessions.remove(&rig.sid).unwrap();
-        let _ = session.stop();
-        passes(&mut rig, 3);
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert((RIG_PROJECT.into(), NEW_KID.into()), NEW_PROJECT.into());
-        let change = s.log.set_service(
-            "svc-bot",
-            &ServiceScope::new(["host"])
-                .projects(Some([NEW_PROJECT]))
-                .ops(["message", "notify", "prompt", "stop"]),
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, change);
-        let bot = s.bot.clone();
-        assert_eq!(
-            ask(&mut rig, &bot, Q::Query(&task)),
-            busy(),
-            "not yet hashed"
-        );
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut asked = ask(&mut rig, &bot, Q::Query(&task));
-        while asked.is_err() && Instant::now() < deadline {
-            assert_eq!(asked, busy(), "busy until hashed, never forbidden");
-            passes(&mut rig, 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            asked = ask(&mut rig, &bot, Q::Query(&task));
-        }
-        // Its turn done: completed (designs/task-results.md §1.4).
-        assert_eq!(status(asked).state, WorkState::Completed);
-    });
-}
-
-/// Ruling T35a (PR 11 setup review m2): a `work_enqueue` retry of a
-/// delegated task registers the task's launch project, as `work_query`
-/// does (ruling T20c): the retry of a task whose record closed before a
-/// restart (its project not registered then), its session gone, is `busy`
-/// while its project isn't hashed under the grant's new kid, never for
-/// good, and then answers the task's status.
-#[test]
-fn an_enqueue_retry_whose_tasks_project_isnt_hashed_yet_is_busy_until_it_is() {
-    const NEW_KID: &str = "0e0f0a0e";
-    const NEW_PROJECT: &str =
-        "h1.0e0f0a0e.6666666666666666666666666666666666666666666666666666666666666666";
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s =
-            with_project_bot(&mut rig, root, &os, start + 3 * HOUR, &[PROJECT], &agent).await;
-        let mut req = phone_enqueue(&rig, "PROJECTS_RETRY");
-        if let hw::Request::Enqueue { route_id, task, .. } = &mut req {
-            *route_id = "rs".into();
-            task.expires_at = start + HOUR;
-        }
-        let bot = s.bot.clone();
-        ask_req(&mut rig, &bot, &req).unwrap();
-        let task = enqueued(&req);
-        assert!(stored_record(&rig, &task).delegated.is_some());
-        run(&mut rig, &task, "PROJECTS_RETRY").await;
-        // As a restart finds it once its record closed: not registered.
-        rig.bridge
-            .projects
-            .forget(&crate::runtime::project_scope::task_project_key(
-                RIG_PROJECT,
-            ));
-        let session = rig.sessions.remove(&rig.sid).unwrap();
-        let _ = session.stop();
-        passes(&mut rig, 3);
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert((RIG_PROJECT.into(), NEW_KID.into()), NEW_PROJECT.into());
-        let change = s.log.set_service(
-            "svc-bot",
-            &ServiceScope::new(["host"])
-                .projects(Some([NEW_PROJECT]))
-                .ops(["message", "notify", "prompt", "stop"]),
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, change);
-        assert_eq!(ask_req(&mut rig, &bot, &req), busy(), "not yet hashed");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut asked = ask_req(&mut rig, &bot, &req);
-        while asked.is_err() && Instant::now() < deadline {
-            assert_eq!(asked, busy(), "busy until hashed, never forbidden");
-            passes(&mut rig, 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            asked = ask_req(&mut rig, &bot, &req);
-        }
-        assert_eq!(status(asked).state, WorkState::Completed);
-    });
-}
-
-/// Task 32 re-review N1: the same for a `message_query` of the bot's
-/// message whose delegated task closed before a restart (its project not
-/// registered then) and whose session is gone: `busy` while its project
-/// isn't hashed under the grant's new kid, never for good: the query
-/// registers the task's project, which is then hashed.
-#[test]
-fn a_message_whose_tasks_project_isnt_hashed_yet_is_busy_until_it_is() {
-    const NEW_KID: &str = "0e0f0a0d";
-    const NEW_PROJECT: &str =
-        "h1.0e0f0a0d.5555555555555555555555555555555555555555555555555555555555555555";
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s =
-            with_project_bot(&mut rig, root, &os, start + 3 * HOUR, &[PROJECT], &agent).await;
-        let (publish, task) = message_from(&rig, BOT, "rs", "PROJECTS_MESSAGE", None);
-        let bot = s.bot.clone();
-        ask_req(&mut rig, &bot, &publish).unwrap();
-        assert!(stored_record(&rig, &task).delegated.is_some());
-        run(&mut rig, &task, "PROJECTS_MESSAGE").await;
-        // As a restart finds it once its record closed: not registered.
-        rig.bridge
-            .projects
-            .forget(&crate::runtime::project_scope::task_project_key(
-                RIG_PROJECT,
-            ));
-        let session = rig.sessions.remove(&rig.sid).unwrap();
-        let _ = session.stop();
-        passes(&mut rig, 3);
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert((RIG_PROJECT.into(), NEW_KID.into()), NEW_PROJECT.into());
-        let change = s.log.set_service(
-            "svc-bot",
-            &ServiceScope::new(["host"])
-                .projects(Some([NEW_PROJECT]))
-                .ops(["message", "notify", "prompt", "stop"]),
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, change);
-        assert_eq!(
-            ask(&mut rig, &bot, Q::Message(&publish)),
-            busy(),
-            "not yet hashed"
-        );
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let mut asked = ask(&mut rig, &bot, Q::Message(&publish));
-        while asked.is_err() && Instant::now() < deadline {
-            assert_eq!(asked, busy(), "busy until hashed, never forbidden");
-            passes(&mut rig, 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            asked = ask(&mut rig, &bot, Q::Message(&publish));
-        }
-        assert!(matches!(asked, Ok(ResultBody::Message { .. })), "{asked:?}");
-    });
-}
-
-/// Task 20 re-review M1, ruling T20c (the first PR that covers services):
-/// the bot's grant is re-issued under a kid its task's admission didn't
-/// see (a K rotation) after the task's session stopped. Its task stays
-/// readable by the bot: the task's launch project
-/// (host-private, kept with its record) is hashed under the new kid through
-/// the cred agent, without the session.
-#[test]
-fn a_projects_scoped_task_is_compared_under_a_new_kid_without_its_session() {
-    const NEW_KID: &str = "0e0f0a0b";
-    const NEW_PROJECT: &str =
-        "h1.0e0f0a0b.3333333333333333333333333333333333333333333333333333333333333333";
-    local_test(async |root| {
-        let mut rig = LocalRig::new(root).await;
-        let start = host_now().wall_ms;
-        let os = ManualOs::at(start);
-        let agent = TableAgent::new(true);
-        let mut s =
-            with_project_bot(&mut rig, root, &os, start + 3 * HOUR, &[PROJECT], &agent).await;
-        let task = bot_task(&mut rig, &s, "PROJECTS_NEW_KID", start + HOUR);
-        run_awaiting(
-            &mut rig,
-            &task,
-            "PROJECTS_NEW_KID",
-            "PROJECTS_NEW_KID_REPLY",
-        )
-        .await;
-        // The session stops: its hashes leave with it.
-        let session = rig.sessions.remove(&rig.sid).unwrap();
-        let _ = session.stop();
-        passes(&mut rig, 3);
-        assert_eq!(rig.bridge.projects.matches(rig.sid.as_str(), PROJECT), None);
-        // A K rotation: the grant re-issued under the new kid.
-        agent
-            .table
-            .lock()
-            .unwrap()
-            .insert((RIG_PROJECT.into(), NEW_KID.into()), NEW_PROJECT.into());
-        let change = s.log.set_service(
-            "svc-bot",
-            &ServiceScope::new(["host"])
-                .projects(Some([NEW_PROJECT]))
-                .ops(["message", "notify", "prompt", "stop"]),
-            start + 3 * HOUR,
-        );
-        carry(&mut rig, &s.log, change);
-        let bot = s.bot.clone();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut asked = ask(&mut rig, &bot, Q::Query(&task));
-        while asked.is_err() && Instant::now() < deadline {
-            passes(&mut rig, 1);
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            asked = ask(&mut rig, &bot, Q::Query(&task));
-        }
-        assert_eq!(status(asked).state, WorkState::AwaitingResult);
     });
 }

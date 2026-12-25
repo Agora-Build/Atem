@@ -568,14 +568,9 @@ impl HostBridge {
             Some(TaskRoute::Direct) => true,
             None => false,
         };
-        let scoped = r
-            .delegated
-            .as_ref()
-            .is_some_and(|a| a.scope_at_admission.get("projects").is_some());
         if s.process_gen != r.task.target.process_gen
             || !reaches
             || !self.session_project_is(sid, &r.project)
-            || scoped && r.project.is_empty()
         {
             return Some("target session unavailable");
         }

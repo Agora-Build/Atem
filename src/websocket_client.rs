@@ -3037,6 +3037,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3241,6 +3242,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3288,6 +3290,7 @@ mod tests {
         route::set(
             &handle,
             RouteState::Ready {
+                held: false,
                 id: RouteIdentity {
                     account_id: "acct-1".into(),
                     genesis_hash: log.log.genesis_hash(),
@@ -3474,6 +3477,7 @@ mod tests {
         use crate::session_protocol::membership::r9log::secret;
         use crate::session_protocol::r9::route::{RouteIdentity, RouteState};
         RouteState::Ready {
+            held: false,
             id: RouteIdentity {
                 account_id: "acct-1".into(),
                 genesis_hash: log.log.genesis_hash(),

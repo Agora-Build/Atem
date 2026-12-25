@@ -161,8 +161,8 @@ fn the_ceremonys_list_is_verified_then_pinned_with_its_host_key() {
     assert_eq!(host.pin_of().host_trust_gen, 2);
     assert!(host.held().is_none() && !host.is_frozen());
     // The ceremony's encryption key is kept with it (host-work-v1 §11.5),
-    // the list ending at the add_host (the signing gate closed, or the
-    // key entry's append failed): the same key is handed out later.
+    // the list ending at the add_host (the key entry's append failed): the
+    // same key is handed out later.
     assert_eq!(kept_key(&case.pairing), Some((2, *case.enc.enc_pub())));
     assert_eq!(recorded(&case.pairing), Some((2, vec![case.enc.enc_kid()])));
     // Taken back after a failed verification: nothing r9 is left but the

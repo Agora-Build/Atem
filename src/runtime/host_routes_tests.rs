@@ -464,29 +464,17 @@ fn enqueue(
     )
 }
 
-/// Services scoped to `projects` (R9.6), on the pinned list, with the
-/// rig's session's launch project hashed by a test cred agent: the scope
-/// check `work_enqueue` makes is the session's own launch project (its
-/// workspace's). A profile names no project, so a caller scoped to
-/// `projects` sees a route only with a live session of its projects (Atem's
-/// reading, ruling R8): one covering the rig's project (`svc-proj`) gets the
-/// rig's route with the session, and not the route that reaches no session
-/// (`rq`); one covering another project (`svc-elsewhere`) or none of them
-/// (`svc-neither`) gets nothing, and the rig's session named is
-/// `forbidden`; the workspace form (`include_workspace: true`) the same,
-/// each session with its workspace. Each listed (route, session) is one its
-/// `work_enqueue` takes, and each pair not listed one it refuses.
+/// A service scoped to `projects` (designs/projects.md §4), on the pinned
+/// list: a session is in such a scope when it belongs to a listed project,
+/// and no session belongs to one, so it gets no route, the rig's session
+/// named is `forbidden`, in the workspace form (`include_workspace: true`)
+/// too, and its `work_enqueue` is refused; a service with no `projects` on
+/// the same routes gets the rig's route with its session. Each listed
+/// (route, session) is one its `work_enqueue` takes, and each pair not
+/// listed one it refuses.
 #[test]
-fn host_routes_follows_a_projects_scope() {
-    use crate::runtime::project_scope::{CredAgentHasher, ProjectScopes, TableAgent};
+fn host_routes_lists_nothing_to_a_projects_scope() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
-    const KID: &str = "0a0b0c0d";
-    const PROJECT: &str =
-        "h1.0a0b0c0d.1111111111111111111111111111111111111111111111111111111111111111";
-    const ELSEWHERE: &str =
-        "h1.0a0b0c0d.2222222222222222222222222222222222222222222222222222222222222222";
-    const NEITHER: &str =
-        "h1.0a0b0c0d.3333333333333333333333333333333333333333333333333333333333333333";
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         let sid = rig.sid.to_string();
@@ -496,18 +484,21 @@ fn host_routes_follows_a_projects_scope() {
         q.label = "Elsewhere Claude".into();
         rig.bridge.work.config.profiles.push(q);
 
-        // The list: three services scoped to one project each, pinned.
+        // The list: a service scoped to a project and one to none, pinned.
         let mut log = TestLog::genesis("acct", &secret("routes astation"));
         log.add_host("host", 1, &secret("routes host"));
+        let project = log.set_project("build", &["host"], false);
         let expires = now().wall_ms + 3_600_000;
         let ops = ["notify", "prompt", "view"];
-        for (id, project) in [
-            ("svc-proj", PROJECT),
-            ("svc-elsewhere", ELSEWHERE),
-            ("svc-neither", NEITHER),
-        ] {
-            log.add_service_projects(id, &["host"], Some(&[project]), None, &ops, expires);
-        }
+        log.add_service_projects(
+            "svc-proj",
+            &["host"],
+            Some(&[project.as_str()]),
+            None,
+            &ops,
+            expires,
+        );
+        log.add_service("svc-open", &["host"], None, &ops, expires);
         let pairing = crate::profile::Sources::in_dir(&root.join("profile"))
             .paths
             .pairing;
@@ -546,16 +537,8 @@ fn host_routes_follows_a_projects_scope() {
             )
             .unwrap()
         };
-        let (proj, elsewhere, neither) = (
-            service("svc-proj"),
-            service("svc-elsewhere"),
-            service("svc-neither"),
-        );
-        let all = [
-            "service:svc-proj",
-            "service:svc-elsewhere",
-            "service:svc-neither",
-        ];
+        let (proj, open) = (service("svc-proj"), service("svc-open"));
+        let all = ["service:svc-proj", "service:svc-open"];
         rig.bridge.work.config.routes.extend([
             route("rs", 1, "p", &all),
             Route {
@@ -564,73 +547,47 @@ fn host_routes_follows_a_projects_scope() {
             },
         ]);
 
-        // The launch projects hashed under the services' kid.
-        let agent = TableAgent::new(true);
-        agent.table.lock().unwrap().extend([
-            (("local:project".into(), KID.into()), PROJECT.into()),
-            (("local:elsewhere".into(), KID.into()), ELSEWHERE.into()),
-        ]);
-        rig.bridge.projects = ProjectScopes::new(Arc::new(CredAgentHasher {
-            agent: agent.clone(),
-            astation_id: "astation-test".into(),
-        }));
-        rig.bridge
-            .projects
-            .session(sid.as_str(), Some("local:project".into()));
-        rig.until(|r| r.bridge.projects.matches(&sid, PROJECT) == Some(true))
-            .await;
-
         let named = Some((sid.as_str(), pg.as_str()));
-        let forbidden = Err("forbidden".into());
         assert_eq!(
-            listed(&host_routes(&mut rig, &proj, None).unwrap()),
-            [("rs", vec![sid.as_str()])]
+            listed(&host_routes(&mut rig, &open, None).unwrap()),
+            [("rq", vec![]), ("rs", vec![sid.as_str()])]
         );
         assert_eq!(
-            listed(&host_routes(&mut rig, &proj, named).unwrap()),
+            listed(&host_routes(&mut rig, &open, named).unwrap()),
             [("rs", vec![sid.as_str()])]
         );
-        for other in [&elsewhere, &neither] {
-            assert_eq!(host_routes(&mut rig, other, None), Ok(vec![]));
-            assert_eq!(host_routes(&mut rig, other, named), forbidden);
-        }
+        assert_eq!(host_routes(&mut rig, &proj, None), Ok(vec![]));
+        assert_eq!(host_routes(&mut rig, &proj, named), Err("forbidden".into()));
         // The workspace form, to the same callers: the same routes and
-        // sessions (R8 alike), each session with its workspace.
+        // sessions, each session with its workspace.
         let workspace = rig.sessions[&rig.sid].workspace_id.clone().unwrap();
-        for asked in [None, named] {
-            let placed = workspace_routes(&mut rig, &proj, asked).unwrap();
-            assert_eq!(
-                placed
-                    .iter()
-                    .map(|r| (
-                        r.id.as_str(),
-                        r.sessions
-                            .iter()
-                            .map(|s| (s.session_id.as_str(), s.workspace_id.as_str()))
-                            .collect::<Vec<_>>()
-                    ))
-                    .collect::<Vec<_>>(),
-                [("rs", vec![(sid.as_str(), workspace.as_str())])],
-                "{asked:?}"
-            );
-        }
-        for other in [&elsewhere, &neither] {
-            assert_eq!(workspace_routes(&mut rig, other, None), Ok(vec![]));
-            assert_eq!(
-                workspace_routes(&mut rig, other, named),
-                Err("forbidden".into())
-            );
-        }
+        let placed = workspace_routes(&mut rig, &open, named).unwrap();
+        assert_eq!(
+            placed
+                .iter()
+                .map(|r| (
+                    r.id.as_str(),
+                    r.sessions
+                        .iter()
+                        .map(|s| (s.session_id.as_str(), s.workspace_id.as_str()))
+                        .collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            [("rs", vec![(sid.as_str(), workspace.as_str())])]
+        );
+        assert_eq!(workspace_routes(&mut rig, &proj, None), Ok(vec![]));
+        assert_eq!(
+            workspace_routes(&mut rig, &proj, named),
+            Err("forbidden".into())
+        );
 
         // What `work_enqueue` takes from each: exactly the pairs listed.
         let queued = |reply: Result<ResultBody, HostWorkError>| matches!(reply, Ok(ResultBody::Work { work }) if work.state == WorkState::Queued);
-        assert!(queued(enqueue(&mut rig, &proj, "rs", 1)));
+        assert!(queued(enqueue(&mut rig, &open, "rs", 1)));
         for (who, a, route) in [
+            ("svc-open", &open, "rq"),
+            ("svc-proj", &proj, "rs"),
             ("svc-proj", &proj, "rq"),
-            ("svc-elsewhere", &elsewhere, "rs"),
-            ("svc-elsewhere", &elsewhere, "rq"),
-            ("svc-neither", &neither, "rs"),
-            ("svc-neither", &neither, "rq"),
         ] {
             assert_eq!(
                 enqueue(&mut rig, a, route, 1),
@@ -832,8 +789,8 @@ fn host_routes_lists_direct_with_every_live_session_in_scope() {
         }
         // Its launch project not known yet: not listed, as `work_enqueue`
         // refuses it; named, no route at all.
-        let key = rig.bridge.projects.key_of(&sid).map(str::to_string);
-        rig.bridge.projects.forget(&sid);
+        let key = rig.bridge.repos.key_of(&sid).map(str::to_string);
+        rig.bridge.repos.forget(&sid);
         assert_eq!(
             direct(&mut rig, None),
             [("direct".to_string(), String::new())]
@@ -843,7 +800,7 @@ fn host_routes_lists_direct_with_every_live_session_in_scope() {
             enqueue(&mut rig, &c.phone, "direct", 1),
             Err("forbidden".into())
         );
-        rig.bridge.projects.session(&sid, key);
+        rig.bridge.repos.session(&sid, key);
         assert_eq!(direct(&mut rig, named), ours);
     });
 }
@@ -925,7 +882,7 @@ fn a_native_enqueues_through_direct_with_no_route_and_its_dispatch_checks_pass()
         let sid = rig.sid.to_string();
         rig.bridge.work.config.routes.clear();
         rig.bridge.work.config.profile_mut("p").provider = "codex".into();
-        let project = rig.bridge.projects.key_of(&sid).unwrap().to_string();
+        let project = rig.bridge.repos.key_of(&sid).unwrap().to_string();
         let id = || uuid::Uuid::new_v4().to_string();
         let host = rig.bridge.work_host();
         let request = |rig: &LocalRig, revision: u64, prompt: &str| hw::Request::Enqueue {
@@ -1064,7 +1021,7 @@ fn a_direct_task_for_a_session_that_isnt_live_is_queued_and_waits() {
         let pg = rig.sessions[&rig.sid].process_gen.clone();
         rig.sessions[&rig.sid].stop().unwrap();
         rig.until(|r| !r.sessions[&r.sid].is_live()).await;
-        assert!(rig.bridge.projects.project_of(&sid).is_some());
+        assert!(rig.bridge.repos.repo_of(&sid).is_some());
         assert_eq!(
             listed(&host_routes(&mut rig, &c.phone, None).unwrap()),
             [("direct", vec![])]

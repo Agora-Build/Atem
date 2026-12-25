@@ -23,7 +23,7 @@ use atem_client_ffi::AtemError;
 use atem_client_ffi::credentials::*;
 use atem_client_ffi::log::MembershipLog;
 use atem_client_ffi::provider::{AppKeyProvider, ProviderError};
-use atem_client_ffi::service::project_key_of_remote;
+use atem_client_ffi::service::repo_key_of_remote;
 use atem_client_ffi::types::{HostClock, PublicKeyData, SignRequest, SigningPurpose};
 use serde_json::Value;
 
@@ -330,7 +330,7 @@ fn derivations_and_names() {
         id: Some(key),
     };
     for c in v["remotes"]["same_scope"].as_array().unwrap() {
-        let key = project_key_of_remote(s(&c["remote"])).unwrap();
+        let key = repo_key_of_remote(s(&c["remote"])).unwrap();
         assert_eq!(key, s(&c["repo_key"]));
         assert_eq!(
             cred_scope_hmac(index_key.clone(), repo(key)).unwrap(),

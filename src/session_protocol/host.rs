@@ -84,17 +84,17 @@
 //!
 //! Registry scope (§4, §R9.6): an r9 attachment's authority
 //! (`scope_attachment`, from its channel's admission) says which sessions
-//! it may see; with the keyed hashes of each session's launch project, as
-//! the runtime learns them (`registry_rescope`), it decides every
+//! it may see; with the project each session belongs to, as the runtime
+//! tells it (`registry_rescope`; designs/projects.md §4), it decides every
 //! `session_changed` the host makes (`sees_session`,
 //! `Authority::session_in_scope`): one out of an attachment's scope is
 //! never sent to it, so it spends no `seq` of that attachment's. r9's own
-//! filter reads the same hashes (`launch_projects_of`), so a session a
+//! filter reads the same project (`session_project`), so a session a
 //! snapshot lists is never one whose changes are held back. A session that
 //! leaves an attachment's scope leaves its list at once: the attachment is
 //! sent an unsolicited `sessions` snapshot (no `re`) at its next `seq`,
 //! which leaves the session out (agreed with Astation, #120 7689564172).
-//! The runtime forgets a session's hashes (`forget_projects`) once its
+//! The runtime forgets a session's project (`forget_project`) once its
 //! removal went out.
 //!
 //! Atem session rules (r7.2): the runtime reports a session's active rules
@@ -920,13 +920,13 @@ pub struct SessionHost<J: Journal> {
     /// runtime reported them (r7.2). Not persisted: the workers report
     /// them again.
     rules: BTreeMap<String, (String, Vec<AlwaysRule>)>,
-    /// session_id → the keyed hashes of its launch project
-    /// (`h1.<kid>.<hash>`) the runtime knows (`registry_rescope`): what a
-    /// `projects` scope is compared with (§R9.6), here and by r9's filter.
-    /// None known: in no such scope. Kept past a removal until the runtime
-    /// forgets it (`forget_projects`), so the removal reaches whoever saw
-    /// the session.
-    launch_projects: HashMap<String, BTreeSet<String>>,
+    /// session_id → the id of the project it belongs to, as the runtime
+    /// told it (`registry_rescope`; designs/projects.md §4): what a
+    /// `projects` scope is compared with (§7), here and by r9's filter. No
+    /// entry: it belongs to none, so it is in no such scope. Kept past a
+    /// removal until the runtime forgets it (`forget_project`), so the
+    /// removal reaches whoever saw the session.
+    session_projects: HashMap<String, String>,
     /// Admission order of the next new request.
     next_order: u64,
     /// principal → its control state (r8 §H).
@@ -1020,7 +1020,7 @@ impl<J: Journal> SessionHost<J> {
             approvals: BTreeMap::new(),
             approvals_opened: 0,
             rules: BTreeMap::new(),
-            launch_projects: HashMap::new(),
+            session_projects: HashMap::new(),
             next_order: 0,
             principals: BTreeMap::new(),
             kept: HashSet::new(),
@@ -1375,7 +1375,7 @@ impl<J: Journal> SessionHost<J> {
 
     /// Whether attachment `att` may see session `sid`: an r9 attachment by
     /// its scope (`Authority::session_in_scope`, on this host, with the
-    /// session's launch-project hashes as the runtime last gave them), the
+    /// project the session belongs to as the runtime last told it), the
     /// runtime's own every session. False for an attachment it doesn't
     /// have.
     pub fn sees_session(&self, att: &str, sid: &str) -> bool {
@@ -1383,24 +1383,22 @@ impl<J: Journal> SessionHost<J> {
             return false;
         };
         a.scope.as_ref().is_none_or(|authority| {
-            authority.session_in_scope(&self.ctx.atem_device_id, sid, &|entry| {
-                self.launch_projects_of(sid).map(|p| p.contains(entry))
-            })
+            authority.session_in_scope(&self.ctx.atem_device_id, sid, self.session_project(sid))
         })
     }
 
-    /// The keyed hashes of session `sid`'s launch project as the runtime
-    /// last gave them (`registry_rescope`); `None` while none is known
+    /// The id of the project session `sid` belongs to, as the runtime last
+    /// told it (`registry_rescope`); `None` for one that belongs to none
     /// (in no `projects` scope). What r9's filter compares a scope with too.
-    pub fn launch_projects_of(&self, sid: &str) -> Option<&BTreeSet<String>> {
-        self.launch_projects.get(sid)
+    pub fn session_project(&self, sid: &str) -> Option<&str> {
+        self.session_projects.get(sid).map(String::as_str)
     }
 
-    /// Forgets session `sid`'s launch-project hashes: once its removal went
-    /// out (the runtime's pass, after the removal's effects), or for a
-    /// session the host never registered.
-    pub fn forget_projects(&mut self, sid: &str) {
-        self.launch_projects.remove(sid);
+    /// Forgets session `sid`'s project: once its removal went out (the
+    /// runtime's pass, after the removal's effects), or for a session the
+    /// host never registered.
+    pub fn forget_project(&mut self, sid: &str) {
+        self.session_projects.remove(sid);
     }
 
     /// The principal's link authenticated with (`has`) or without `control`.
@@ -3557,19 +3555,18 @@ impl<J: Journal> SessionHost<J> {
         true
     }
 
-    /// The keyed hashes of session `sid`'s launch project the runtime knows
-    /// now (`h1.<kid>.<hash>`, §R9.6), what `projects` scopes are compared
+    /// The project session `sid` belongs to now (its id; none: it belongs
+    /// to none; designs/projects.md §4), what `projects` scopes are compared
     /// with (given before the session is registered too): one session's
     /// [`SessionHost::registry_rescope_all`].
-    pub fn registry_rescope(&mut self, sid: &str, hashes: BTreeSet<String>) {
-        self.registry_rescope_all(vec![(sid.to_string(), hashes)]);
+    pub fn registry_rescope(&mut self, sid: &str, project: Option<String>) {
+        self.registry_rescope_all(vec![(sid.to_string(), project)]);
     }
 
-    /// The keyed hashes of each session's launch project the runtime knows
-    /// now, for every session whose hashes changed at once (the runtime's
-    /// project pass; given before a session is registered too). Who may
-    /// see them may have changed; for the sessions the host has, each
-    /// subscribed viewer:
+    /// The project each session belongs to now, for every session whose
+    /// project changed at once (given before a session is registered too).
+    /// Who may see them may have changed; for the sessions the host has,
+    /// each subscribed viewer:
     /// - that saw one of them and doesn't any more is sent one unsolicited
     ///   `sessions` snapshot (no `re`) at its next `seq`, listing what it
     ///   sees now (those of them it came to see included): the session
@@ -3584,7 +3581,7 @@ impl<J: Journal> SessionHost<J> {
     /// it left.
     ///
     /// Its effects are taken with [`SessionHost::take_effects`].
-    pub fn registry_rescope_all(&mut self, changes: Vec<(String, BTreeSet<String>)>) {
+    pub fn registry_rescope_all(&mut self, changes: Vec<(String, Option<String>)>) {
         let known: Vec<String> = changes
             .iter()
             .map(|(sid, _)| sid.clone())
@@ -3604,12 +3601,11 @@ impl<J: Journal> SessionHost<J> {
                 (a, saw)
             })
             .collect();
-        for (sid, hashes) in changes {
-            if hashes.is_empty() {
-                self.launch_projects.remove(&sid);
-            } else {
-                self.launch_projects.insert(sid, hashes);
-            }
+        for (sid, project) in changes {
+            match project {
+                Some(project) => self.session_projects.insert(sid, project),
+                None => self.session_projects.remove(&sid),
+            };
         }
         for (att, saw) in before {
             let sees = sight(self, &att);

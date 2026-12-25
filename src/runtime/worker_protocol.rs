@@ -92,11 +92,12 @@ pub struct WorkerSpec {
     pub cols: u16,
     /// The worker's socket.
     pub socket: PathBuf,
-    /// The launch project key of `cwd` (its workspace's,
-    /// `workspaces::project_key`; outside every root
-    /// `memory::project::project_key_for`), recorded at launch: service
-    /// `projects` scopes compare its keyed hash (atem-session-v1.md §R9.6);
-    /// a later `cd` never changes it.
+    /// The repo key of `cwd` (its workspace's, `workspaces::project_key`;
+    /// outside every root `memory::project::project_key_for`), recorded at
+    /// launch: the project the session belongs to is decided from it
+    /// (`session_project`, designs/projects.md §4), and a scope's
+    /// `projects` are compared with that project's id; a later `cd` never
+    /// changes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_key: Option<String>,
     /// The workspace `cwd` is (designs/agent-workspaces.md §5): its
