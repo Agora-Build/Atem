@@ -29,13 +29,10 @@ phone's native mail"; the SDK pin follows the merge); the security review's
 fixes of 2026-12-15 and the review of rows 1 and 2 (a task's `pad`, §1.5 and
 §2.3, Atem's proposal, agreed with Astation, #120 7808168877; the Station's
 far-ahead `expired`, §2.2, agreed too; a refusal's `NativeClosed`, §3.4);
-and §8 row 4, the host's feature (§3.1): `HostFeatures::native_mail` with
-`host.delegated` in the on mode (the debug hook's `-host.native_mail` turns
-it off for tests of the behaviour before it), `host.native_mail` in the
-welcome beside `host.delegated`, one `host_features` listing it with
-`host.senders` when that runs (§2.4), a `heads.native_mailbox` read on such
-a link, and the host encryption key's machinery under `host.senders` or
-`host.native_mail` (the client core sends `host_enc_key_get` and
+and §8 row 4, the host's feature (§3.1): `host.native_mail`
+in the welcome beside `host.delegated`, one `host_features` listing it with
+`host.senders` (§2.4), a `heads.native_mailbox` read on such
+a link, and the host encryption key's machinery (the client core sends `host_enc_key_get` and
 `host_enc_key_new` to a host listing either, `host_enc_key_allowed`); and §8
 row 5, the native mailbox on the host (§3.2; host-work-v1 §11.5, "The native
 mailbox on the receiving host"): a second `MailboxClient` on the Station
@@ -45,7 +42,7 @@ neither have one: Atem's reading, agreed with Astation, #120 7808168877,
 with its proposal that both refusals echo the call's `mailbox_id`, agreed as
 echoed only to a host that announced `host.native_mail` and built on Atem's
 side: a refusal echoing it goes to the client whose mailbox it names), its
-tables under `native_mailbox_` (made only with `host.native_mail`), each
+tables under `native_mailbox_`, each
 page committed in one transaction with each object's `open_native_envelope`
 verdict (a refused task carrying `NativeClosed` kept as a `closed` inbox row
 for admission's closed record, §3.4), back-pressure and pruning as host
@@ -136,7 +133,7 @@ admission); task-results.md (a task completes at its turn's end); task-delete.md
 | Expiry | A task's `expires_at` is its envelope's (at most 24 h after `created_at`): the deadline counts from composing |
 | Where the Station keeps it | A **second mailbox per host**, the native mailbox: same calls, same rules, its own `mailbox_id`, cursor and quotas. Host senders' objects never enter it, and natives' never enter theirs |
 | Who may put | A caller the Station admits for the account (the owner's `astation.remote` token, on Astation's HTTPS put), putting an object whose `sender` is a current native member holding `control` in the Station's copy of the device list, and whose signature verifies with that member's key. A convenience: the host checks everything again |
-| Features | `host.native_mail`, listed and announced whenever `host.delegated` runs (no new opt-in). It also brings the host encryption key's machinery, before it `host.senders`'s only (as built, §8 row 4: either runs it) |
+| Features | `host.native_mail`, listed and announced by every paired host. It also brings the host encryption key's machinery, before it `host.senders`'s only |
 | Admission | `work_enqueue`'s checks at admission time, plus `control` held from the head the phone signed at to the committed head. A task the host takes but can't admit becomes a closed record, `failed` or `expired`, with why |
 | Gate | Natives' starts also wait for the native mailbox read to its head, `blocked` with `waiting for the Station's mailbox`; an inbox row holds only its own sender's starts |
 | What comes back | Stage 1: the Station's `mailbox_stored` (queued on the backend) and its picked-up notice (Astation's, no Atem wire), then the phone reads the task over a channel (`work_query`, `reply_query`), no new wire. Stage 2: a sealed `task_status` push hint |
@@ -576,11 +573,7 @@ may ask again before it shows a task as refused.
   (`:821-823`, `:904-906`), the key file following the list
   (`host_key_pass.rs`), `host_enc_key_get` and `host_enc_key_new` for
   managers (`src/session_protocol/r9/mod.rs:653-668`), and `atem status`'s
-  `Host key:`. They run when `host.senders` or `host.native_mail` runs.
-- **A new `HostFeatures::native_mail`** (`src/runtime/test_hooks.rs:178-200`),
-  true with `delegated` in the on mode; the debug hook gains
-  `host.native_mail` to turn it off for tests of the old behaviour (built
-  as `-host.native_mail`; see the status line).
+  `Host key:`.
 
 ### 3.2 Reading the native mailbox
 
@@ -590,9 +583,8 @@ pacing, rewinds and refusals, every rule of host-work-v1:5715-5842 as is,
 within the link's rule 8 budget, which the two mailboxes share (§2.4). Its
 store is the host senders' store's shape, kept apart: today the cursor is one
 row (`mailbox_store.rs:173-178`, `CHECK (one = 1)`), so the native mailbox
-gets its own tables, the same schema under a `native_mailbox_` prefix, made
-with `host.native_mail` (today they are made only with `host.senders`,
-`src/runtime/delegated/mail_pass.rs:65-96`). Back-pressure and bounded
+gets its own tables, the same schema under a `native_mailbox_` prefix.
+Back-pressure and bounded
 storage as for host senders: the inbox 32 per sending native, 128 in all
 (`mailbox_store.rs:153-166`); what doesn't fit stays on the Station, charged
 to its sender's quota.

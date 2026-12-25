@@ -442,12 +442,12 @@ use any profile.
     does.
 
   `local` needs only a usable list and, for a message, its route: it runs
-  with the Station unreachable. The sender's channel, key and `control_gen`
-  are no conditions: expiry and renewal change nothing, and the task runs
+  with the Station unreachable. The sender's channel and `control_gen` are no
+  conditions: a grant's expiry or renewal changes nothing, and the task runs
   while its sender is offline. A narrowing or a message's route change fails
   only unstarted tasks (`sender's authorization narrowed`, `route changed`),
-  a removal or a revoke cancels them (`sender revoked`), and a hold pauses
-  them (`paused`). A task waiting for the gate (`revocations not yet
+  a removal, a revoke or a changed key cancels them (`sender revoked`), and a
+  hold pauses them (`paused`). A task waiting for the gate (`revocations not yet
   checked`), a hold or a deferred entry (`device list update pending`)
   doesn't hold its session.
 - **Who may act on a task.** Its sender, with its current authority (still a

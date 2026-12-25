@@ -83,10 +83,10 @@ says "if any".
 
 | Field | Value |
 |---|---|
-| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (that it may send to the session, [messages-and-tasks.md](messages-and-tasks.md) §2, the live session at its process generation, the unresolved-outcomes limit, the admission record of a delegated sender) |
+| Sender | The requester, under the checks a `work_enqueue` from it to that session would face (that it may send to the session, [messages-and-tasks.md](messages-and-tasks.md) §2, the live session at its process generation, the unresolved-outcomes limit, its admission record) |
 | Target | The interrupted task's session and process generation |
 | Workflow | The interrupted task's |
-| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none) |
+| Deadline | The longest a `work_enqueue` may ask for, 24 hours after acceptance on the host's wall clock, so its own deadline never cuts a rollback off half done (**Atem's choice, agreed with Astation, #120 7808168877**: the request names none). A browser grant's ends with the grant when that is sooner |
 | Context, attachments | None |
 | Its record | `rollback_of`: the interrupted task's id. Its stored prompt is only Atem's instruction, untagged (for the chat's task mark, and for a build that doesn't know `rollback_of`), never a copy rendered with a tag |
 | Order | Next on its session: after the turn it follows, ahead of the tasks queued there. Behind an interrupted task of unknown outcome it waits, as any task does, until that task's deadline or its `work_resolve` |
