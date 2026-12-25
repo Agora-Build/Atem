@@ -524,6 +524,8 @@ pub struct FakeStation {
     retired_below: u64,
     /// Records signed so far (their `record_id`s).
     minted: u64,
+    /// `issued_at` of the last record made (`record_for`).
+    issued: u64,
     /// While set, each link must prove its host first
     /// ([`FakeStation::require_relay_proof`]): the challenges open, by link, the
     /// links where a proof ever verified (the Station's `heads` go there
@@ -640,6 +642,7 @@ impl FakeStation {
             sent_on: Vec::new(),
             retired_below: 0,
             minted: 0,
+            issued: 0,
             proof: None,
             unruled: Vec::new(),
             challenges: HashMap::new(),
@@ -1156,7 +1159,9 @@ impl FakeStation {
     /// A record of the served account's feed about `service:<service>`,
     /// signed with that service's key as [`TestLog`] makes it: what a
     /// Station issues for its integration (`i-<service>`, `about.by`
-    /// `owner`), at the Station's time. Not stored: [`FakeStation::append`].
+    /// `owner`), at the Station's time and after the record before it (a
+    /// release lifts only a hold of an earlier millisecond). Not stored:
+    /// [`FakeStation::append`].
     pub fn record_for(&mut self, service: &str, action: ControlAction) -> SignedObject {
         let keys = service_key(service);
         let public = keys.public_key(&auth(service)).unwrap();
@@ -1174,12 +1179,13 @@ impl FakeStation {
             signer: ControlSigner::Principal,
             action,
             record_id,
-            issued_at: self.now(),
+            issued_at: self.time.unwrap_or_else(|| self.now().max(self.issued + 1)),
             about: ControlAbout {
                 integration_id: format!("i-{service}"),
                 by: "owner".into(),
             },
         };
+        self.issued = body.issued_at;
         build_control(&keys, &auth(service), &body).expect("a record the parser reads")
     }
 
