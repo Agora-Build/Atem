@@ -95,6 +95,17 @@ impl Runtime {
         idle: Duration,
         uid: u32,
     ) -> Self {
+        Self::start_for(dir, socket, idle, uid, None)
+    }
+
+    /// [`Runtime::start_in`], serving `profile`.
+    fn start_for(
+        dir: std::rc::Rc<tempfile::TempDir>,
+        socket: &str,
+        idle: Duration,
+        uid: u32,
+        profile: Option<crate::profile::Sources>,
+    ) -> Self {
         let socket = dir.path().join(socket);
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -103,7 +114,7 @@ impl Runtime {
             idle,
             uid,
             launcher: launcher(dir.path()),
-            profile: None,
+            profile,
             clock: Default::default(),
             ops: crate::runtime::ops::OpEnv::unavailable(),
         };
@@ -744,6 +755,83 @@ fn an_idle_runtime_exits_and_a_client_keeps_it_up() {
             .unwrap()
             .unwrap();
         assert!(started.elapsed() >= Duration::from_millis(900));
+    });
+}
+
+/// A paired host's runtime never exits when idle, whatever its idle time
+/// says: the account's devices reach it at any time. Once the pairing
+/// record is gone (`atem unpair`), the idle exit applies again, counted
+/// from then.
+#[test]
+fn a_paired_hosts_runtime_never_exits_when_idle() {
+    local(async {
+        let dir = std::rc::Rc::new(short_dir());
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        crate::pairing::tests::write_bound(
+            &profile,
+            "astation-1",
+            1,
+            "binding-1",
+            ("session-1", "token-1"),
+        );
+        let src = crate::profile::Sources::in_dir(&profile);
+        let mut runtime = Runtime::start_for(
+            dir,
+            "rt.sock",
+            Duration::from_secs(1),
+            own_uid(),
+            Some(src.clone()),
+        );
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(
+            !runtime.server.is_finished(),
+            "a paired host's runtime exited when idle"
+        );
+        crate::pairing::unpair(&src).unwrap();
+        assert!(!crate::status::profile_paired(&src));
+        let unpaired = Instant::now();
+        tokio::time::timeout(WAIT, &mut runtime.server)
+            .await
+            .expect("the unpaired profile's idle runtime didn't exit")
+            .unwrap()
+            .unwrap();
+        assert!(unpaired.elapsed() >= Duration::from_millis(900));
+    });
+}
+
+/// With no profile (config.toml doesn't load) the default profile's
+/// pairing record counts the same way (`App::link_pairing`).
+#[test]
+fn a_pairing_record_keeps_a_runtime_with_no_profile_up_too() {
+    local(async {
+        let dir = short_dir();
+        let pairing = crate::paths::ProfilePaths::in_dir(&dir.path().join("profile")).pairing;
+        crate::paths::write_test_file(&pairing.record, b"a record");
+        let socket = dir.path().join("rt.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (_stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let mut app = app(dir.path());
+        app.link_pairing = Some(pairing.clone());
+        let options = Options {
+            idle: Duration::from_secs(1),
+            uid: own_uid(),
+            launcher: launcher(dir.path()),
+            profile: None,
+            clock: Default::default(),
+            ops: crate::runtime::ops::OpEnv::unavailable(),
+        };
+        let mut server = tokio::task::spawn_local(serve(app, listener, options, async {
+            let _ = stopped.await;
+        }));
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert!(!server.is_finished(), "exited beside a pairing record");
+        std::fs::remove_file(&pairing.record).unwrap();
+        tokio::time::timeout(WAIT, &mut server)
+            .await
+            .expect("the idle runtime didn't exit once the record was gone")
+            .unwrap()
+            .unwrap();
     });
 }
 

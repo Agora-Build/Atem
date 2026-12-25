@@ -5061,8 +5061,6 @@ fn the_host_route_is_answered_only_with_a_pinned_list_that_can_serve() {
     };
     MembershipHost::pin(&pairing, &journal, &pin, &log.log, &secret("bridge host")).unwrap();
     let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    // Nothing held: no recovery wait keeps the runtime up (#234 item 2).
-    assert!(!bridge.recovery_holds_runtime());
     route::set(&handle, bridge.route_state());
     let mut link = LinkRoute::new(handle.clone(), ROOM, ATEM_ID);
     let first = HostChallenge::new(ROOM);
@@ -5448,14 +5446,6 @@ fn a_host_paired_during_the_accounts_recovery_waits_with_no_route() {
         "paired, waiting for the recovery (usable after about 24 h more of this host running)"
     );
     assert!(passive_recovery_wait(&pairing).is_some());
-    // The runtime stays up while it waits on an open list (re-review M3)…
-    assert!(bridge.recovery_holds_runtime());
-    drop(bridge);
-    // …and not once the list's own state stops it (a freeze file that
-    // doesn't read: frozen).
-    crate::paths::write_test_file(&pairing.freeze, b"{damaged");
-    let bridge = super::HostBridge::open(&journal, Some(&sources), Clock::default()).unwrap();
-    assert!(!bridge.recovery_holds_runtime());
 }
 
 /// §R9.7b: a frozen device list answers no challenge.

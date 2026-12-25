@@ -1720,15 +1720,6 @@ impl Driver {
         Some("a rotation is due".into())
     }
 
-    /// Whether custody has something to do that an idle runtime's exit
-    /// would cut short (row 9's review, M1/M2): the agent unlocked, no alarm,
-    /// and a rotation running or due now.
-    pub fn wants_runtime(&self, facts: &Facts) -> bool {
-        matches!(self.agent, Agent::Seen { unlocked: true, .. })
-            && self.alarmed(facts).is_none()
-            && (self.run.is_some() || self.due(facts).is_some())
-    }
-
     /// For the state dump (debug builds).
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     pub fn dump(&self) -> serde_json::Value {

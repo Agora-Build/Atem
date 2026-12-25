@@ -58,29 +58,6 @@ impl HostBridge {
         })
     }
 
-    /// Whether an open key need would be cut short by the idle exit (review
-    /// 2 of PR B, I4): the host lacks the current kid's `K` or a state, a
-    /// manager's `on` is asked for, or a migration isn't reported yet (due,
-    /// running, or tried again after a failure). The server holds the exit
-    /// then, for a bounded time, as custody's. Never on a status the agent
-    /// can't give now (re-review of PR B, M-1: no agent, a damaged book, a
-    /// failed read: no need, and `Memory key:` says why).
-    pub fn keys_holds_runtime(&self) -> bool {
-        if !self.keys_serving() || self.keys.unreadable.is_some() {
-            return false;
-        }
-        self.keys.migration.is_running()
-            || self.keys.report.as_ref().is_some_and(|report| {
-                let status = &report.status;
-                // A migration not reported yet (due now, or again after a
-                // failure) holds it too.
-                !status.locked
-                    && (status.need.is_some()
-                        || (status.state == Some(atem_client::account_key::KeyMode::Enabling)
-                            && report.migration.is_none()))
-            })
-    }
-
     /// The keys pass (the module docs).
     pub(in crate::runtime::host_bridge) fn keys_pass(&mut self) {
         let pinned = self.custody_list();

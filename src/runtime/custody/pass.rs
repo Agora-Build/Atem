@@ -253,13 +253,6 @@ impl HostBridge {
         });
     }
 
-    /// Whether custody has a rotation running or due that the runtime's
-    /// idle exit would cut short (row 9's review, M1/M2): the server then
-    /// holds the exit, for a bounded time.
-    pub fn custody_holds_runtime(&self) -> bool {
-        self.custody_runs() && self.custody.driver.wants_runtime(&self.custody.facts)
-    }
-
     /// Custody's progress as the driver last read the agent, while custody
     /// runs: what `atem pair` waits for (the custody plan's row 12).
     pub fn custody_progress(&self) -> Option<crate::runtime::protocol::CustodyProgress> {

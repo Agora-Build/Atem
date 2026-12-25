@@ -1328,18 +1328,6 @@ impl HostBridge {
         Some(status)
     }
 
-    /// Paired during the account's recovery (#234 item 2) and still waiting
-    /// for it on an open list (or about to apply the entries held behind
-    /// it): the runtime stays up, so the wait's time is persisted while the
-    /// host runs and the host becomes usable when it ends, with no command
-    /// run. A frozen, faulted or held list holds nothing
-    /// (`MembershipHost::recovery_holds_runtime`).
-    pub fn recovery_holds_runtime(&self) -> bool {
-        self.membership
-            .as_ref()
-            .is_some_and(|m| m.recovery_holds_runtime(&host_now()))
-    }
-
     /// Whether the relay link answers a `host_challenge` now (§R9.7b): only
     /// with a pinned device list that can serve (not frozen, faulted or
     /// held; the journal not halted; the host channel key loaded) and that
