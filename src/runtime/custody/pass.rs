@@ -42,7 +42,7 @@ impl HostBridge {
     /// the driver starts afresh, and a reply of its earlier
     /// requests is never read.
     pub(in crate::runtime::host_bridge) fn custody_drive(&mut self, now_mono: u64) {
-        let on = self.custody_runs() && self.station.as_ref().is_some_and(|s| s.custody_on());
+        let on = self.custody_runs() && self.station.is_some();
         if !on {
             self.custody.stop();
             return;

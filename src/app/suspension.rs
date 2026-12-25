@@ -13,13 +13,12 @@
 //!   goes after the connect loop's usual 30 s, never at once.
 //! - **On an open relay or routed link** (the notice,
 //!   `AstationMessage::ServiceSuspended`): the text is recorded with the
-//!   link it came on (with the control feeds on, the broker's Station link
-//!   takes it at the start of its next pass, before it reads the link
-//!   again, even when the Station closed the socket right after: it
-//!   retires every live call on the socket and closes its gates,
-//!   `runtime/delegated/station.rs`). The Station closes the socket; if it
-//!   hasn't within [`DROP_AFTER`] the host drops it. Either way the next
-//!   attempt waits [`RETRY_AFTER`].
+//!   link it came on (the broker's Station link takes it at the start of its
+//!   next pass, before it reads the link again, even when the Station closed
+//!   the socket right after: it retires every live call on the socket and
+//!   closes its gates, `runtime/delegated/station.rs`). The Station closes the
+//!   socket; if it hasn't within [`DROP_AFTER`] the host drops it. Either way
+//!   the next attempt waits [`RETRY_AFTER`].
 //! - **Never on Astation's local link**: it carries no Station message
 //!   since Astation dropped its local Station proxy (the local link is for
 //!   pairing only, the owner's decision of 2026-12-20): a notice read there
@@ -29,12 +28,11 @@
 //!
 //! `atem status` shows the text on its `Relay:` line (`not connected
 //! (service suspended: <text>; retrying)`; the text as sent when it begins
-//! `service suspended:`, else prefixed, [`shown`]), and with
-//! the control feeds on its `Control feeds:` line too. The text clears at
-//! the next `host_route_ok` or Astation authentication on a relay link;
-//! with the control feeds on, also once the Station serves the host again
-//! (its feed gate open). While Astation's local link is up (pairing) the
-//! text is shown as the relay's last answer ([`Suspension::status_text`]).
+//! `service suspended:`, else prefixed, [`shown`]), and its `Control feeds:`
+//! line too. The text clears at the next `host_route_ok` or Astation
+//! authentication on a relay link, and once the Station serves the host again
+//! (its feed gate open). While Astation's local link is up (pairing) the text
+//! is shown as the relay's last answer ([`Suspension::status_text`]).
 //! runtime.log gets one line per text an hour, at most four an hour in all.
 //!
 //! The next connect after a suspension waits 30 s, the normal connect

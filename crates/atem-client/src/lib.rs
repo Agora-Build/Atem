@@ -118,7 +118,14 @@
 //! - the carrier: [`session::keys`]'s `host.keys` ops (`key_get`,
 //!   `key_put`) and [`push`]'s `key_needed` hint.
 //!
-//! Delegated host work (`designs/delegated-host-work.md`):
+//! Sealed under the account key:
+//!
+//! - [`field_seal`]: the `e1.` field seal, the one definition the host's
+//!   cred agent and the apps use;
+//! - [`project_repos`]: a project's repos document (designs/projects.md
+//!   §3), its `repos_hash`, seal and a host's acceptance.
+//!
+//! Delegated host work:
 //!
 //! - [`control`]: control records (`atem-host-work-control`, I.5.3), the
 //!   signed stops of a principal: strict parse, build and sign; their
@@ -146,6 +153,7 @@ pub mod custody;
 pub mod domain;
 pub mod encoding;
 pub mod error;
+pub mod field_seal;
 pub mod host_features;
 pub mod host_mail;
 pub mod host_principal;
@@ -158,6 +166,7 @@ pub mod member_report;
 pub mod membership;
 pub mod principal;
 pub mod project;
+pub mod project_repos;
 pub mod provider;
 pub mod push;
 pub mod restore;

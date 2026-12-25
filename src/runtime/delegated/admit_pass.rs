@@ -1,14 +1,13 @@
 //! (`impl HostBridge`) Admission of host senders' mail on the receiving host
 //! (the delegated host-work design II.4.2 step 7, II.4.4, II.6, II.7;
-//! host-work-v1 §11.5, "On the receiving host"), with `host.senders` on (the
-//! `[host_senders]` opt-in, or the debug-only hook). Each pass while hosting
-//! runs, gate open or not (an inbox row holds its own sender's task starts,
-//! so admission never waits for the gate): every inbox row the mailbox
-//! committed becomes a decision in its own `BEGIN IMMEDIATE` transaction of
-//! the host-work store, with the row's removal and the status owed to its
-//! sender enqueued in the put engine (`outbox::enqueue`, until stored).
-//! Nothing reaches an agent, and nothing is put, before that commits. Its
-//! store is [`admit`].
+//! host-work-v1 §11.5, "On the receiving host"). Each pass while hosting runs,
+//! gate open or not (an inbox row holds its own sender's task starts, so
+//! admission never waits for the gate): every inbox row the mailbox committed
+//! becomes a decision in its own `BEGIN IMMEDIATE` transaction of the
+//! host-work store, with the row's removal and the status owed to its sender
+//! enqueued in the put engine (`outbox::enqueue`, until stored). Nothing
+//! reaches an agent, and nothing is put, before that commits. Its store is
+//! [`admit`].
 //!
 //! - **A request**: deduplicated against this host's own permanent records
 //!   (a message record, a recorded whole refusal: never only the mailbox's
@@ -29,7 +28,6 @@
 //!   owed for a host sender's task whose state changed ([`admit`]'s
 //!   trigger). A sender with no current key, or no longer a current host,
 //!   gets none: the record keeps the state for the owner.
-use super::workspace_bridge::HostLaunchWorkspace;
 use super::*;
 use crate::runtime::delegated::admit::{self, InboxRow};
 use crate::runtime::delegated::attempts::{AttemptEnd, SessionAnswer, attempt_end};
@@ -38,9 +36,8 @@ use crate::runtime::delegated::host_senders::{
     HostOp, HostSender, host_sender_permits, host_standing, host_task_covered,
 };
 use crate::runtime::delegated::outbox::{self, Policy};
-use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event, StartLaunch};
+use crate::runtime::delegated::start::{CANCELLED_BEFORE_SUBMISSION, Event};
 use crate::runtime::host_work::MessageRecord;
-use crate::runtime::host_work::{Route, RouteLaunch};
 use crate::session_protocol::r9::HostKey;
 use atem_client::host_mail::{EnvelopePlain, HostRef, MailFields, ResultPlain};
 use atem_client::host_principal::{host_principal, host_principal_key, parse_host_principal};
@@ -50,7 +47,7 @@ use atem_client::session::messages::{
 };
 use atem_client::session::select::Selector;
 use rusqlite::Transaction;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 
 /// Tries of a row, or a report, that can't be decided before it is settled
@@ -73,26 +70,6 @@ struct RouteAt<'a> {
     id: &'a str,
     revision: u64,
 }
-
-/// A request that can't be decided yet because a launch on message's
-/// workspace is still being read off the pass (ruling R7): nothing
-/// written, it waits in the inbox and is decided on a later pass, never
-/// counted as a failure. What else can clear (the workspace's records or
-/// roots unavailable, its path unreadable now, a workspace being
-/// prepared) is an admission that failed: tried again, counted toward
-/// [`MAX_ADMIT_FAILURES`] and settled `busy` if it goes on.
-#[derive(Debug)]
-struct AdmissionWaits;
-
-impl std::fmt::Display for AdmissionWaits {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("waiting for a launch's workspace")
-    }
-}
-
-impl std::error::Error for AdmissionWaits {}
-/// Launches on message refused for want of a workspace (their lines).
-static NO_LAUNCH_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 
 /// What signs and seals this host's status objects (design II.4.4): its
 /// committed device list, itself as a current host at its own trust
@@ -272,32 +249,6 @@ impl Failed {
     }
 }
 
-/// A launch on message a host sender's request reserved (design II.6;
-/// host-work-v1 §11.5, "`select` from host senders"): its record, the
-/// route it launches on and what its spawn-boundary check reads. Reserved
-/// in the admission transaction; started once that commits.
-pub(super) struct HostLaunch {
-    record: LaunchRecord,
-    route: Route,
-    start: StartLaunch,
-}
-
-/// What one request's `select` recipients launch: the launches reserved
-/// now, and each task that waits for a launch (its own, or one already
-/// under way it shares): (task, launch request id, route, revision).
-#[derive(Default)]
-struct Launching {
-    new: Vec<HostLaunch>,
-    links: Vec<(String, String, String, u64)>,
-    /// The profiles launched or shared for this request: one launch per
-    /// profile per message (stage 1's; review L6).
-    profiles: HashSet<String>,
-    /// The workspace of each route this request may launch on, by route
-    /// id, resolved before its transaction opened
-    /// ([`HostBridge::launch_workspaces`]).
-    workspaces: HashMap<String, HostLaunchWorkspace>,
-}
-
 /// The ops of every project in effect that lists both `sender` and this
 /// host (`me`): a host sender's account permission toward it (design
 /// II.2.3), whatever the route.
@@ -382,41 +333,29 @@ impl HostBridge {
         })
     }
 
-    /// Each pass while hosting runs, with `host.senders` on (and the
-    /// store this identity's, its tables made): the refusals to report,
+    /// Each pass while hosting runs (and the store
+    /// this identity's, its tables made): the refusals to report,
     /// then every inbox row decided (the module docs). The senders whose
     /// task starts the inbox holds follow it as it now stands. Debug
     /// builds: held while a test says (`<pty faults>/hold_admission`).
     pub(super) fn admit_mail(&mut self, cx: &mut Cx) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {
             return;
         };
-        // A launch on message runs in a recorded workspace: the records
-        // open before admission reads them.
-        if self
-            .work
-            .config
-            .routes
-            .iter()
-            .any(|route| route.launch == RouteLaunch::OnMessage)
-        {
-            self.workspace_db();
-        }
-        let (mut decided, failed, followups, launches) =
-            match self.admit_with(&signing, cx.sessions) {
-                Ok(done) => done,
-                Err(error) => {
-                    super::delegated_mail_pass::log_limited(&UNADMITTED, || {
-                        format!(
-                            "atem runtime: host senders' mail not admitted ({error:#}); tried again"
-                        )
-                    });
-                    return;
-                }
-            };
+        let (mut decided, failed, followups) = match self.admit_with(&signing, cx.sessions) {
+            Ok(done) => done,
+            Err(error) => {
+                super::delegated_mail_pass::log_limited(&UNADMITTED, || {
+                    format!(
+                        "atem runtime: host senders' mail not admitted ({error:#}); tried again"
+                    )
+                });
+                return;
+            }
+        };
         // Review M2: one that failed is tried again on the next passes; one
         // still failing after `MAX_ADMIT_FAILURES` tries in a row and
         // `SETTLE_AFTER_MS` since its first failure on the monotonic clock
@@ -460,87 +399,20 @@ impl HostBridge {
             self.work.followups.extend(followups);
             self.effects_pass(cx);
         }
-        // Launches on message, reserved with their requests (committed):
-        // handed to the launcher, each checked at the spawn boundary.
-        for launch in launches {
-            self.start_host_launch(launch);
-        }
-    }
-
-    /// `launch`, reserved and committed with its request, handed to the
-    /// launcher as a delegated sender's (design I.4.3, "Launches"): its
-    /// guard fences it after the spawn, its check ([`launch_check`], the
-    /// host sender's standing, the route and the project's `launch` op)
-    /// runs at the spawn boundary, a reason that can clear waiting and one
-    /// that can't failing it, never `outcome_unknown`.
-    ///
-    /// [`launch_check`]: crate::runtime::delegated::start::launch_check
-    fn start_host_launch(&mut self, launch: HostLaunch) {
-        let HostLaunch { record, start, .. } = launch;
-        // Its workspace's record as the admission's lookup left it.
-        self.refresh_spot(&start.workspace.id);
-        // Its profile was approved in the pass that reserved it; one gone
-        // since fails it, nothing started (its tasks fail with it).
-        let Some(profile) = self.work.config.profile(&record.profile_id).cloned() else {
-            let mut failed = record;
-            failed.status.state = LaunchState::Failed;
-            let saved = self.work.store.as_ref().map(|s| s.save_launch(&failed));
-            if matches!(saved, Some(Err(_))) {
-                self.work_fail();
-            }
-            return;
-        };
-        let permit = Arc::new(AtomicBool::new(true));
-        let (guard, check) = self.delegated_spawn(&start, Some(&record.status.request_id), &permit);
-        let status = record.status;
-        let (auth, model) = profile.launch_defaults();
-        let handout = RemoteLaunch {
-            request_id: status.request_id.clone(),
-            profile: profile.clone(),
-            workspace: start.workspace.clone(),
-            session_id: status.session_id,
-            process_gen: status.process_gen,
-            guard,
-            check: Some(check),
-            auth,
-            model,
-            after_sign_in: false,
-            private: self.sign_in_root(),
-            managed: self.managed_settings(),
-            creds: self.cred_resolver(),
-        };
-        self.work.pending.insert(
-            status.request_id,
-            PendingLaunch {
-                attachment: String::new(),
-                control_gen: self.host.control_gen(&record.principal),
-                principal: record.principal,
-                profile,
-                workspace: start.workspace.clone(),
-                expires_at: record.expires_at,
-                permit,
-                local_route: None,
-                delegated: Some(Self::delegated_pending(start, &handout)),
-                signing_in: false,
-            },
-        );
-        self.work.launches.push_back(handout);
     }
 
     /// Every report and inbox row decided, each on its own: whether a row
     /// was taken, and what failed (each logged; review M2: one failing
     /// skips none of the others).
-    #[allow(clippy::type_complexity)]
     fn admit_with(
         &self,
         signing: &Signing,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> anyhow::Result<(bool, Vec<Failed>, Vec<Followup>, Vec<HostLaunch>)> {
+    ) -> anyhow::Result<(bool, Vec<Failed>, Vec<Followup>)> {
         let Some(store) = self.outbox_store() else {
-            return Ok((false, Vec::new(), Vec::new(), Vec::new()));
+            return Ok((false, Vec::new(), Vec::new()));
         };
         let mut followups = Vec::new();
-        let mut launches = Vec::new();
         let mut failed = Vec::new();
         // II.4.4: an authenticated object refused at check 5 or 6 is
         // reported to its sender, `invalid_request`, its mark cleared in
@@ -573,10 +445,9 @@ impl HostBridge {
             // restart too (it is the store's); the rows after it, another
             // sender's included, are decided all the same.
             match self.admit_row(store, signing, &row, sessions) {
-                Ok((taken, after, launched)) => {
+                Ok((taken, after)) => {
                     decided |= taken;
                     followups.extend(after);
-                    launches.extend(launched);
                 }
                 Err(error) => {
                     super::delegated_mail_pass::log_limited(&UNADMITTED, || {
@@ -589,7 +460,7 @@ impl HostBridge {
                 }
             }
         }
-        Ok((decided, failed, followups, launches))
+        Ok((decided, failed, followups))
     }
 
     /// A row that failed `tries` times settled, as an unreadable task
@@ -653,41 +524,12 @@ impl HostBridge {
         signing: &Signing,
         row: &InboxRow,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> anyhow::Result<(bool, Vec<Followup>, Vec<HostLaunch>)> {
-        // The disk and the workspace records first, never under the
-        // store's write lock (review M6): the workspaces its launches on
-        // message may need.
-        let workspaces = match &row.plain {
-            Some(EnvelopePlain::Request { message }) => {
-                self.launch_workspaces(&signing.list, &row.sender_host, message, sessions)
-            }
-            _ => HashMap::new(),
-        };
+    ) -> anyhow::Result<(bool, Vec<Followup>)> {
         let tx = store.immediate()?;
         let mut followups = Vec::new();
-        let mut launches = Vec::new();
         let decided = match &row.plain {
             Some(EnvelopePlain::Request { message }) => {
-                let launching = Launching {
-                    workspaces,
-                    ..Launching::default()
-                };
-                match self.admit_request(
-                    &tx,
-                    store,
-                    signing,
-                    row,
-                    message,
-                    sessions,
-                    launching,
-                    &mut launches,
-                ) {
-                    // Waiting (review I5): nothing written, decided later.
-                    Err(error) if error.downcast_ref::<AdmissionWaits>().is_some() => {
-                        return Ok((false, Vec::new(), Vec::new()));
-                    }
-                    other => other?,
-                }
+                self.admit_request(&tx, store, signing, row, message, sessions)?;
                 true
             }
             Some(EnvelopePlain::Cancel { task_id }) => {
@@ -714,11 +556,11 @@ impl HostBridge {
             // (ruling R47), holding that sender's task starts as every row
             // does.
             if row.held {
-                return Ok((false, Vec::new(), Vec::new()));
+                return Ok((false, Vec::new()));
             }
             admit::hold_row(&tx, row.n)?;
             tx.commit()?;
-            return Ok((true, Vec::new(), Vec::new()));
+            return Ok((true, Vec::new()));
         }
         admit::take_row(&tx, row.n)?;
         tx.commit()?;
@@ -731,18 +573,18 @@ impl HostBridge {
                 "after a host sender's request was admitted, before its status was put",
             );
         }
-        Ok((true, followups, launches))
+        Ok((true, followups))
     }
 
     /// The statuses owed (a host sender's task changed state: [`admit`]'s
     /// trigger), each sealed with its message's current state and enqueued,
     /// the mark cleared, in one transaction; at most
     /// [`STATUSES_PER_PASS`] a pass; then the whole refusals a resend asked
-    /// again. With `host.senders` on, while hosting runs or is paused (a
+    /// again. While hosting runs or is paused (a
     /// device-list entry's effects change tasks then too). Kept owed while
     /// this host can't sign.
     pub(super) fn mail_statuses(&mut self) {
-        if !self.senders_on() || crate::runtime::test_hooks::admission_held() {
+        if crate::runtime::test_hooks::admission_held() {
             return;
         }
         let Some(signing) = self.signing() else {
@@ -896,10 +738,7 @@ impl HostBridge {
 
     /// A host sender's request (design II.4.2 step 7, "Duplicates"; the
     /// module docs), decided in `tx`: its message record and tasks, or a
-    /// refusal, and the status to its sender. `launching` holds the
-    /// workspaces of its launches on message, resolved before `tx`. The
-    /// launches on message it reserved go to `launched`, to start once
-    /// `tx` commits.
+    /// refusal, and the status to its sender.
     #[allow(clippy::too_many_arguments)]
     fn admit_request(
         &self,
@@ -909,8 +748,6 @@ impl HostBridge {
         row: &InboxRow,
         message: &Message,
         sessions: &BTreeMap<SessionId, BrokerSession>,
-        mut launching: Launching,
-        launched: &mut Vec<HostLaunch>,
     ) -> anyhow::Result<()> {
         let sender = row.sender_host.as_str();
         let principal = host_principal(sender);
@@ -985,16 +822,7 @@ impl HostBridge {
         let mut tasks = Vec::new();
         let mut recipients = Vec::new();
         for r in mine {
-            let delivery = self.deliver(
-                list,
-                message,
-                &digest,
-                r,
-                sender,
-                sessions,
-                &mut tasks,
-                &mut launching,
-            )?;
+            let delivery = self.deliver(list, message, &digest, r, sender, sessions, &mut tasks)?;
             recipients.push(RecipientReceipt {
                 recipient_id: r.recipient_id.clone(),
                 delivery,
@@ -1013,12 +841,9 @@ impl HostBridge {
                 return refuse("request_id_reused", true);
             }
         }
-        // The limits (II.9), as a channel member's publish meets them; the
-        // launches reserved count toward the launch records', as stage 1's.
+        // The limits (II.9), as a channel member's publish meets them.
         if (!tasks.is_empty() && store.over_capacity(&principal)?)
             || !crate::runtime::host_work::message_room(tx, &tasks)?
-            || crate::runtime::host_work::open_records(tx, "launches")? + launching.new.len()
-                > crate::runtime::host_work::MAX_RECORDS
         {
             return refuse("busy", true);
         }
@@ -1069,22 +894,7 @@ impl HostBridge {
             },
         };
         crate::runtime::host_work::insert_message(tx, &record, &tasks)?;
-        // The launches on message, reserved with the tasks that wait for
-        // them, in this transaction (design II.6; stage 1's reservation).
-        for launch in &launching.new {
-            tx.execute(
-                "INSERT INTO launches(id,record) VALUES(?1,?2)",
-                rusqlite::params![
-                    launch.record.status.request_id,
-                    serde_json::to_string(&launch.record)?
-                ],
-            )?;
-        }
-        for (task_id, request_id, route_id, revision) in &launching.links {
-            admit::link_launch(tx, task_id, request_id, route_id, *revision)?;
-        }
         signing.status(tx, store, &record)?;
-        launched.extend(launching.new);
         Ok(())
     }
 
@@ -1103,7 +913,6 @@ impl HostBridge {
         sender: &str,
         sessions: &BTreeMap<SessionId, BrokerSession>,
         tasks: &mut Vec<WorkRecord>,
-        launching: &mut Launching,
     ) -> anyhow::Result<Delivery> {
         let forbidden = || Delivery::Refused {
             code: "forbidden".into(),
@@ -1175,10 +984,10 @@ impl HostBridge {
                     _ => forbidden(),
                 }
             }
+            // `launch` on the wire is read and does nothing: no message
+            // starts an agent.
             Destination::Select {
-                selectors,
-                budget,
-                launch,
+                selectors, budget, ..
             } => {
                 // No project it shares with this host grants a task's ops.
                 let ops = shared_ops(list, &me, sender);
@@ -1195,26 +1004,8 @@ impl HostBridge {
                 // The agents of routes that consent to the sender and whose
                 // grant covers a task (II.6, "The receiver decides"): no
                 // sending session to leave out.
-                let mut candidates =
+                let candidates =
                     self.candidates_where(sessions, |route| permits(route, HostOp::Task));
-                // Launch on message: only with `launch`, on the routes its
-                // conditions name (`host_launches`); the sessions launched
-                // for it, by session id.
-                let mut waiting = HashMap::new();
-                if *launch
-                    && !self.host_launches(
-                        list,
-                        sender,
-                        &selectors,
-                        message,
-                        sessions,
-                        &mut candidates,
-                        &mut waiting,
-                        launching,
-                    )?
-                {
-                    return Ok(forbidden());
-                }
                 let resolved = crate::runtime::collab::resolve(
                     &me,
                     &candidates,
@@ -1227,18 +1018,13 @@ impl HostBridge {
                 let host = self.work_host();
                 let mut progress = Vec::new();
                 for t in resolved {
-                    // A launched session's project is its launch's
-                    // workspace's, else the session's own (`""` for one
-                    // recorded with none, ruling R10).
-                    let launched = waiting.get(&t.session_id).cloned();
-                    let project = match &launched {
-                        Some((_, project)) => Some(project.clone()),
-                        None => self
-                            .projects
-                            .project_of(&t.session_id)
-                            .map(|key| key.unwrap_or_default().to_string()),
-                    };
-                    let Some(project) = project else {
+                    // The session's own project (`""` for one recorded with
+                    // none, ruling R10).
+                    let Some(project) = self
+                        .projects
+                        .project_of(&t.session_id)
+                        .map(|key| key.unwrap_or_default().to_string())
+                    else {
                         continue;
                     };
                     let task = hw::WorkTask {
@@ -1268,30 +1054,9 @@ impl HostBridge {
                         task,
                         project,
                     ) {
-                        if let Some((request_id, _)) = launched {
-                            launching.links.push((
-                                record.task.task_id.clone(),
-                                request_id,
-                                t.route_id.clone(),
-                                t.route_revision,
-                            ));
-                        }
                         progress.push((&record.status).into());
                         tasks.push(record);
                     }
-                }
-                // A launch no task took isn't reserved (stage 1's).
-                let (taken, dropped): (Vec<_>, Vec<_>) = std::mem::take(&mut launching.new)
-                    .into_iter()
-                    .partition(|l| {
-                        launching
-                            .links
-                            .iter()
-                            .any(|link| link.1 == l.record.status.request_id)
-                    });
-                launching.new = taken;
-                for l in dropped {
-                    launching.profiles.remove(&l.record.profile_id);
                 }
                 if progress.is_empty() {
                     Delivery::NoMatch {}
@@ -1300,278 +1065,6 @@ impl HostBridge {
                 }
             }
         })
-    }
-
-    /// The launches a host sender's `select` with `launch` may make or
-    /// share (design II.6; host-work-v1 §11.5, "`select` from host
-    /// senders"; collaboration §5, "When no agent runs"): on each route, in
-    /// route id order, that one of its `atem:<this host>/<route_id>`
-    /// selectors names, whose owner allows it (`launch = "on_message"`),
-    /// that consents to the sender with a project granting `launch` as well
-    /// as a task's ops (`HostOp::LaunchOnMessage`), and that has no agent
-    /// among `candidates`. A launch already under way on that route (one a
-    /// host sender's earlier request reserved, still starting, or started
-    /// with its session not yet the route's agent) is shared; else one is
-    /// reserved (`launching.new`, one per profile), its session a
-    /// candidate, in the route's workspace (its one `paths` entry,
-    /// `host_route_workspace`, until a `select` names one). `waiting`: each
-    /// such session, by id, with its launch and its workspace's project.
-    /// The route's workspace was resolved before the admission's
-    /// transaction opened (`launching.workspaces`,
-    /// [`HostBridge::launch_workspaces`]). False when a route it would
-    /// launch on has no workspace for a launch it ever could (no one
-    /// `paths` entry, one under no root, one the route doesn't reach): the
-    /// recipient is refused (`forbidden`). An error ([`AdmissionWaits`])
-    /// when it can't be told yet: the request waits in the inbox.
-    #[allow(clippy::too_many_arguments)]
-    fn host_launches(
-        &self,
-        list: &Membership,
-        sender: &str,
-        selectors: &[Selector],
-        message: &Message,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-        candidates: &mut Vec<crate::runtime::collab::Candidate>,
-        waiting: &mut HashMap<String, (String, String)>,
-        launching: &mut Launching,
-    ) -> anyhow::Result<bool> {
-        let me = self.work_host().atem_device_id;
-        let store = self.work.store.as_ref().unwrap();
-        let mut routes: Vec<&Route> = self.work.config.routes.iter().collect();
-        routes.sort_by(|a, b| a.id.cmp(&b.id));
-        for route in routes {
-            let named = selectors.iter().any(|s| {
-                matches!(s, Selector::Instance { atem_id, route_id: Some(id) }
-                    if *atem_id == me && *id == route.id)
-            });
-            if !named
-                || route.launch != RouteLaunch::OnMessage
-                || candidates.iter().any(|c| c.route_id == route.id)
-            {
-                continue;
-            }
-            let host_sender = HostSender {
-                host_id: sender,
-                admitted: None,
-            };
-            let Ok(permit) =
-                host_sender_permits(list, &me, &host_sender, route, HostOp::LaunchOnMessage)
-            else {
-                continue;
-            };
-            let Some(profile) = self.work.config.profile(&route.profile_id) else {
-                continue;
-            };
-            // Under way: reserved by this request's other recipient, or by
-            // an earlier request of the same sender (still starting, or
-            // started and not yet its route's agent).
-            let shared = launching
-                .new
-                .iter()
-                .find(|l| l.route.id == route.id)
-                .map(|l| l.record.clone())
-                .or(self.host_launch_under_way(store, route, sender, sessions)?);
-            if let Some(record) = shared {
-                launching.profiles.insert(record.profile_id.clone());
-                candidates.push(self.launch_candidate(route, &record, message.created_at));
-                let project = record.workspace.and_then(|w| w.project).unwrap_or_default();
-                waiting.insert(
-                    record.status.session_id,
-                    (record.status.request_id, project),
-                );
-                continue;
-            }
-            if !launching.profiles.insert(profile.id.clone()) {
-                continue;
-            }
-            let Some(admission) =
-                Admission::for_host(list, sender, &permit, &route.id, route.revision)
-            else {
-                continue;
-            };
-            // Where it runs: the route's own workspace, until a `select`
-            // names one (designs/agent-workspaces.md §6). Its project
-            // being read keeps the request waiting in the inbox (review
-            // I5); what else can clear fails this try, counted (a
-            // rate-limited runtime.log line, `admit_with`).
-            let workspace = match launching.workspaces.get(&route.id) {
-                Some(HostLaunchWorkspace::Ready(workspace)) => workspace.clone(),
-                Some(HostLaunchWorkspace::Wait) => return Err(AdmissionWaits.into()),
-                Some(HostLaunchWorkspace::Unavailable(why)) => {
-                    anyhow::bail!(
-                        "route `{}`'s workspace for a launch is unavailable now: {why}",
-                        route.id
-                    );
-                }
-                None => anyhow::bail!(
-                    "route `{}`'s workspace for a launch wasn't resolved before the admission",
-                    route.id
-                ),
-                Some(HostLaunchWorkspace::Refused(why)) => {
-                    super::delegated_mail_pass::log_limited(&NO_LAUNCH_WORKSPACE, || {
-                        format!(
-                            "atem runtime: host sender {sender}'s launch on message refused: {why}"
-                        )
-                    });
-                    return Ok(false);
-                }
-            };
-            let record = LaunchRecord {
-                principal: host_principal(sender),
-                profile_id: profile.id.clone(),
-                profile_revision: profile.revision,
-                expires_at: message.expires_at,
-                digest: hw::digest(&serde_json::to_vec(&(
-                    &message.message_id,
-                    &route.id,
-                    route.revision,
-                ))?),
-                status: LaunchStatus {
-                    request_id: uuid::Uuid::new_v4().to_string(),
-                    session_id: SessionId::new().to_string(),
-                    process_gen: uuid::Uuid::new_v4().to_string(),
-                    state: LaunchState::Starting,
-                    detail: None,
-                },
-                workspace: Some(workspace.launched()),
-                report: Some({
-                    let (mode, model) = profile.launch_defaults();
-                    crate::runtime::host_work::LaunchAuth::pending(mode, model)
-                }),
-            };
-            candidates.push(self.launch_candidate(route, &record, message.created_at));
-            waiting.insert(
-                record.status.session_id.clone(),
-                (
-                    record.status.request_id.clone(),
-                    workspace.project.clone().unwrap_or_default(),
-                ),
-            );
-            launching.new.push(HostLaunch {
-                start: StartLaunch {
-                    admission,
-                    profile: profile.clone(),
-                    workspace,
-                    expires_at: message.expires_at,
-                },
-                record,
-                route: route.clone(),
-            });
-        }
-        Ok(true)
-    }
-
-    /// The workspaces the launches on message of `message` may need, by
-    /// route id, resolved before its admission's transaction opens (review
-    /// M6: [`HostBridge::host_route_workspace`] checks the disk and writes
-    /// the workspace records, never under the store's write lock): each
-    /// route of this host a `select` recipient with `launch` names
-    /// (`atem:<this host>/<route_id>`), that launches on message and has no
-    /// agent now (`host_launches` launches on no other). Stale by the time
-    /// the launch spawns, if at all: its spawn boundary checks the
-    /// workspace again ([`ResolvedWorkspace::still`]). Only a route host
-    /// sender `sender` may launch on ([`host_sender_permits`] over the
-    /// committed device list `list`, as `host_launches` asks it): no
-    /// workspace is recorded for a route it can't launch on (review m3).
-    ///
-    /// [`ResolvedWorkspace::still`]: crate::runtime::workspace_launch::ResolvedWorkspace::still
-    fn launch_workspaces(
-        &self,
-        list: &Membership,
-        sender: &str,
-        message: &Message,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> HashMap<String, HostLaunchWorkspace> {
-        let host = self.work_host();
-        let host_sender = HostSender {
-            host_id: sender,
-            admitted: None,
-        };
-        let named: HashSet<String> = message
-            .recipients
-            .iter()
-            .filter(|r| r.host == host)
-            .filter_map(|r| match &r.destination {
-                Destination::Select {
-                    selectors,
-                    launch: true,
-                    ..
-                } => Some(selectors),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|s| match s.parse::<Selector>() {
-                Ok(Selector::Instance {
-                    atem_id,
-                    route_id: Some(id),
-                }) if atem_id == host.atem_device_id => Some(id),
-                _ => None,
-            })
-            .collect();
-        self.work
-            .config
-            .routes
-            .iter()
-            .filter(|route| named.contains(&route.id) && route.launch == RouteLaunch::OnMessage)
-            .filter(|route| {
-                host_sender_permits(
-                    list,
-                    &host.atem_device_id,
-                    &host_sender,
-                    route,
-                    HostOp::LaunchOnMessage,
-                )
-                .is_ok()
-            })
-            .filter(|route| {
-                self.work
-                    .config
-                    .profile(&route.profile_id)
-                    .is_some_and(|profile| {
-                        !sessions
-                            .values()
-                            .any(|s| s.is_live() && self.session_matches(s, route, profile))
-                    })
-            })
-            .map(|route| (route.id.clone(), self.host_route_workspace(route)))
-            .collect()
-    }
-
-    /// A launch an earlier request of host sender `sender` made on `route`
-    /// that is still under way (review L6, as stage 1 shares one): not
-    /// started yet (the launcher has it), or started with its session live
-    /// but its launch project not read yet (not yet the route's agent).
-    /// Never another sender's: a launch carries its own sender's admission
-    /// and expiry. Its record.
-    fn host_launch_under_way(
-        &self,
-        store: &Store,
-        route: &Route,
-        sender: &str,
-        sessions: &BTreeMap<SessionId, BrokerSession>,
-    ) -> anyhow::Result<Option<LaunchRecord>> {
-        let principal = host_principal(sender);
-        for request_id in admit::launches_on(&store.db, &route.id, route.revision)? {
-            let Some(record) = store.launch(&request_id)? else {
-                continue;
-            };
-            if record.principal != principal {
-                continue;
-            }
-            let session = &record.status.session_id;
-            let live = SessionId::parse(session)
-                .and_then(|id| sessions.get(&id))
-                .is_some_and(|s| s.is_live() && s.process_gen == record.status.process_gen);
-            let under_way = match record.status.state {
-                LaunchState::Starting => self.work.pending.contains_key(&request_id),
-                LaunchState::Started => live && self.projects.project_of(session).is_none(),
-                _ => false,
-            };
-            if under_way {
-                return Ok(Some(record));
-            }
-        }
-        Ok(None)
     }
 
     /// The task `task` of a host sender's message through `route_id` at

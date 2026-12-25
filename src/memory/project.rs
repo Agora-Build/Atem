@@ -30,16 +30,8 @@ pub fn project_name(key: &str, repo: Option<&RepoInfo>) -> String {
     }
 }
 
-/// `git@github.com:Agora-Build/Atem.git` and `https://github.com/Agora-Build/Atem`
-/// both become `github.com/agora-build/atem`. The one definition is
-/// `atem_client::project`, so a manager drafting a service `projects`
-/// scope (§R9.6) computes the key Atem records.
-pub fn normalize_remote(url: &str) -> Option<String> {
-    atem_client::project::project_key_of_remote(url)
-}
-
 /// The remote as `<host>/<path>` with its own capitalization
-/// (`github.com/Agora-Build/Atem`); credentials, port and `.git` dropped.
+/// (`github.com/Agora-Build/Atem`); credentials, port, outer `/` and `.git` dropped.
 pub fn remote_label(url: &str) -> Option<String> {
     atem_client::project::remote_label(url)
 }
@@ -77,7 +69,7 @@ pub fn detect_repo(cwd: &Path) -> Option<RepoInfo> {
         .and_then(|u| remote_label(&u))
         .unwrap_or_else(|| atem_client::project::local_project_key(&dir_name(&root)));
     // `local:` keys keep the folder name's case, as they always have.
-    let key = if label.starts_with("local:") { label.clone() } else { label.to_lowercase() };
+    let key = if label.starts_with("local:") { label.clone() } else { label.to_ascii_lowercase() };
     Some(RepoInfo { root, key, label })
 }
 
@@ -98,30 +90,6 @@ mod tests {
         let ok = std::process::Command::new("git").arg("-C").arg(dir).args(args)
             .output().unwrap().status.success();
         assert!(ok, "git {:?} failed", args);
-    }
-
-    #[test]
-    fn normalizes_ssh_https_scp_forms() {
-        let want = Some("github.com/agora-build/atem".to_string());
-        assert_eq!(normalize_remote("git@github.com:Agora-Build/Atem.git"), want);
-        assert_eq!(normalize_remote("https://github.com/Agora-Build/Atem"), want);
-        assert_eq!(normalize_remote("https://github.com/Agora-Build/Atem.git/"), want);
-        assert_eq!(normalize_remote("ssh://git@github.com:22/Agora-Build/Atem.git"), want);
-    }
-
-    #[test]
-    fn strips_credentials_from_remote() {
-        assert_eq!(
-            normalize_remote("https://user:tok123@gitlab.com/g/sub/r.git"),
-            Some("gitlab.com/g/sub/r".into())
-        );
-    }
-
-    #[test]
-    fn rejects_unusable_remotes() {
-        assert_eq!(normalize_remote(""), None);
-        assert_eq!(normalize_remote("file:///srv/repo.git"), None);
-        assert_eq!(normalize_remote("justaname"), None);
     }
 
     #[test]
@@ -148,7 +116,7 @@ mod tests {
     fn label_keeps_the_remotes_case_and_key_does_not() {
         assert_eq!(remote_label("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/Agora-Build/Atem"));
         assert_eq!(remote_label("https://user:tok@github.com/Agora-Build/Atem.git/").as_deref(), Some("github.com/Agora-Build/Atem"));
-        assert_eq!(normalize_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
+        assert_eq!(atem_client::project::project_key_of_remote("git@github.com:Agora-Build/Atem.git").as_deref(), Some("github.com/agora-build/atem"));
     }
 
     #[test]

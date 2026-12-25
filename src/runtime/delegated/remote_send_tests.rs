@@ -123,7 +123,7 @@ fn each_hosts_envelope_is_sealed_once_with_the_frozen_context() {
     let (_dir, store) = store();
     let log = list();
     let to = ["project:build+tag:auth".to_string(), "atem:c".to_string()];
-    let p = plan(&log.log, ME, &to, false).unwrap();
+    let p = plan(&log.log, ME, &to).unwrap();
     let part = RemotePart::of(&p, "acct");
     let message = local(vec![snapshot("the contract changed")]);
     commit(&store, &log, ME, &message, &part).unwrap();
@@ -179,7 +179,7 @@ fn each_hosts_envelope_is_sealed_once_with_the_frozen_context() {
 fn a_target_that_cant_be_sealed_to_is_refused_with_why() {
     let (_dir, store) = store();
     let mut log = list();
-    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     log.append(
         MAC,
@@ -221,7 +221,7 @@ fn a_target_that_cant_be_sealed_to_is_refused_with_why() {
 fn publishing_rows_follow_their_publication() {
     let (_dir, store) = store();
     let log = list();
-    let p = plan(&log.log, ME, &["atem:b".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     for (state, detail) in [
         ("refused", "context changed"),
@@ -262,7 +262,7 @@ fn publishing_rows_follow_their_publication() {
 fn the_engine_moves_the_rows_and_acceptance_settles_them() {
     let (_dir, store) = store();
     let log = list();
-    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     let message = local(vec![]);
     commit(&store, &log, ME, &message, &part).unwrap();
@@ -334,7 +334,7 @@ fn the_engine_moves_the_rows_and_acceptance_settles_them() {
 fn a_refused_resend_keeps_a_sent_row_and_each_state_says_why() {
     let (_dir, store) = store();
     let log = list();
-    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     let message = local(vec![]);
     commit(&store, &log, ME, &message, &part).unwrap();
@@ -424,7 +424,7 @@ fn a_refused_resend_keeps_a_sent_row_and_each_state_says_why() {
 fn the_receivers_refusal_refuses_the_row_and_settles_it() {
     let (_dir, store) = store();
     let log = list();
-    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     let message = local(vec![]);
     commit(&store, &log, ME, &message, &part).unwrap();
@@ -467,7 +467,7 @@ fn the_receivers_refusal_refuses_the_row_and_settles_it() {
 fn a_sent_row_whose_later_copy_is_refused_still_expires() {
     let (_dir, store) = store();
     let log = list();
-    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()], false).unwrap();
+    let p = plan(&log.log, ME, &["atem:b".into(), "atem:c".into()]).unwrap();
     let part = RemotePart::of(&p, "acct");
     let message = local(vec![]);
     commit(&store, &log, ME, &message, &part).unwrap();

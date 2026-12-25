@@ -96,6 +96,7 @@ impl Rig {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.sandbox.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &self.sandbox.run)
             .env("ASTATION_WS", &self.astation.url)
             .env("ASTATION_RELAY_URL", self.astation.relay_base());
@@ -870,7 +871,7 @@ fn after_a_suspend_displayed_times_follow_the_wall_clock() {
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_MEMBERSHIP_FAULTS, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn unlock_hints_go_to_the_custodians_and_resolve_at_the_end() {
     use support::custodian::{Cli, Custodian, Link, locked_host};

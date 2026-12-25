@@ -716,8 +716,7 @@ mod op {
         Identity::native(r9log::MAC, r9log::auth(r9log::MAC))
     }
 
-    /// The r9 rig with hosting and the hook's `host.delegated` and
-    /// `host.senders` on, the pairing paths handed to the engine (as the
+    /// The r9 rig with hosting on, the pairing paths handed to the engine (as the
     /// runtime does), the host's key made as a start makes it, and the Mac
     /// (a manager), the phone (control, no manage) and the bot attached.
     fn rig() -> Rig {
@@ -725,8 +724,6 @@ mod op {
         rig.engine
             .set_store_paths(rig.pairing.clone(), rig.journal.clone());
         rig.engine.enable_host_work(true);
-        rig.engine.set_delegated_features(true, false);
-        rig.engine.set_senders_feature(true);
         assert_eq!(host_enc::ensure(&rig.pairing, &rig.journal, 1).len(), 1);
         rig.link_up();
         rig.connect("ch-mac", mac());
@@ -1154,155 +1151,63 @@ mod op {
         assert_eq!(replies(&mut rig, "ch-mac").0.len(), 1);
     }
 
-    /// designs/offline-tasks.md §3.1: `host.native_mail` brings the host
-    /// encryption key, so a host that runs it without `host.senders` (the
-    /// `[delegated]` opt-in alone) answers a manager's `host_enc_key_get`
-    /// and `host_enc_key_new` as a host senders' host does, the client core
-    /// sending both to it; `control_records` stays `host.senders`'s alone.
+    /// Hosting off: the welcome lists neither `host.senders` nor
+    /// `host.native_mail` and the op is refused, `unsupported_version`
+    /// naming `host.senders`, with nothing read or
+    /// written; the key held changes nothing.
     #[test]
-    fn native_mail_alone_serves_the_key_to_a_manager() {
+    fn with_hosting_off_refused() {
         let mut rig = Rig::new();
         rig.engine
             .set_store_paths(rig.pairing.clone(), rig.journal.clone());
-        rig.engine.enable_host_work(true);
-        rig.engine.set_delegated_features(true, false);
-        rig.engine.set_native_mail_feature(true);
-        assert_eq!(host_enc::ensure(&rig.pairing, &rig.journal, 1).len(), 1);
+        rig.engine.enable_host_work(false);
+        host_enc::ensure(&rig.pairing, &rig.journal, 1);
+        std::fs::remove_file(&rig.pairing.host_enc_generated).unwrap();
         rig.link_up();
         rig.connect("ch-mac", mac());
         let features = rig.attached("ch-mac").welcome().features.clone();
+        assert!(!features.iter().any(|f| f == SENDERS_FEATURE));
         assert!(
-            !features.iter().any(|f| f == SENDERS_FEATURE),
-            "{features:?}"
-        );
-        assert!(
-            features
+            !features
                 .iter()
-                .any(|f| f == atem_client::session::host_work::NATIVE_MAIL_FEATURE),
-            "{features:?}"
+                .any(|f| f == atem_client::session::host_work::NATIVE_MAIL_FEATURE)
         );
-        let id = ask(&mut rig, "ch-mac");
-        let (answers, errors) = replies(&mut rig, "ch-mac");
-        assert!(errors.is_empty(), "{errors:?}");
-        let [answer] = answers.as_slice() else {
-            panic!("one answer: {answers:?}");
-        };
-        assert_eq!(answer.re, id);
-        assert_eq!(
-            atem_client::encoding::b64u(answer.enc_key.as_bytes()),
-            held(&rig)
-        );
+        // The client core refuses to send it to such a host.
         let mono = rig.now.host.mono_ms;
-        let (id, frame) = rig
-            .attached("ch-mac")
-            .send_host_enc_key_new(NEW_1, mono)
-            .unwrap();
-        rig.send_frame("ch-mac", &frame);
-        let (answers, errors) = replies(&mut rig, "ch-mac");
-        assert!(errors.is_empty(), "{errors:?}");
-        let [pending] = answers.as_slice() else {
-            panic!("one answer: {answers:?}");
-        };
-        assert_eq!(
-            (pending.re.as_str(), pending.request_id.as_deref()),
-            (id.as_str(), Some(NEW_1))
+        assert!(rig.attached("ch-mac").send_host_enc_key_get(mono).is_err());
+        // Handed to the host anyway (a newer or misbehaving client).
+        assert!(
+            rig.attached("ch-mac")
+                .send_host_enc_key_new(NEW_1, mono)
+                .is_err()
         );
-        // No entry set the current key yet: it is the one handed out.
-        assert_eq!(pending.enc_key.as_bytes(), answer.enc_key.as_bytes());
-        // `control_records` is host senders' alone: refused by the host
-        // when handed to it.
-        let plain = serde_json::json!({"type": "session", "data": {
-            "v": 1, "op": "control_records",
-            "id": "aaaaaaaa-0000-4000-8000-0000000000e4", "records": []}})
-        .to_string()
-        .into_bytes();
-        let (att, authority) = match &rig.engine.chans["ch-mac"].phase {
-            super::super::Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-            _ => panic!("ch-mac is open"),
-        };
-        rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-        rig.pump();
-        assert_eq!(
-            replies(&mut rig, "ch-mac"),
-            (
-                Vec::new(),
-                vec![(
-                    "unsupported_version".into(),
-                    Some("host.senders is not advertised".into())
-                )]
-            )
-        );
-    }
-
-    /// The hook's `host.senders` and `host.native_mail` off (or hosting
-    /// off): the welcome lists neither and the op is refused as on main,
-    /// `unsupported_version` naming `host.senders`, with nothing read or
-    /// written; the key held changes nothing.
-    #[test]
-    fn without_host_senders_or_native_mail_refused_as_on_main() {
-        for (delegated, senders, native_mail, hosting) in [
-            (false, false, false, true),
-            (true, false, false, true),
-            (true, true, true, false),
-            (true, false, true, false),
-            // Native mail without `host.delegated`: never listed.
-            (false, false, true, true),
+        for plain in [
+            atem_client::session::r9::host_enc_key_get("aaaaaaaa-0000-4000-8000-0000000000e2"),
+            atem_client::session::r9::host_enc_key_new(
+                "aaaaaaaa-0000-4000-8000-0000000000e3",
+                NEW_1,
+            ),
         ] {
-            let mut rig = Rig::new();
-            rig.engine
-                .set_store_paths(rig.pairing.clone(), rig.journal.clone());
-            rig.engine.enable_host_work(hosting);
-            rig.engine.set_delegated_features(delegated, false);
-            rig.engine.set_senders_feature(senders);
-            rig.engine.set_native_mail_feature(native_mail);
-            host_enc::ensure(&rig.pairing, &rig.journal, 1);
-            std::fs::remove_file(&rig.pairing.host_enc_generated).unwrap();
-            rig.link_up();
-            rig.connect("ch-mac", mac());
-            let features = rig.attached("ch-mac").welcome().features.clone();
-            assert!(!features.iter().any(|f| f == SENDERS_FEATURE));
-            assert!(
-                !features
-                    .iter()
-                    .any(|f| f == atem_client::session::host_work::NATIVE_MAIL_FEATURE)
+            let plain = plain.to_string().into_bytes();
+            let (att, authority) = match &rig.engine.chans["ch-mac"].phase {
+                super::super::Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
+                _ => panic!("ch-mac is open"),
+            };
+            rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
+            rig.pump();
+            assert_eq!(
+                replies(&mut rig, "ch-mac"),
+                (
+                    Vec::new(),
+                    vec![(
+                        "unsupported_version".into(),
+                        Some("host.senders is not advertised".into())
+                    )]
+                )
             );
-            // The client core refuses to send it to such a host.
-            let mono = rig.now.host.mono_ms;
-            assert!(rig.attached("ch-mac").send_host_enc_key_get(mono).is_err());
-            // Handed to the host anyway (a newer or misbehaving client).
-            assert!(
-                rig.attached("ch-mac")
-                    .send_host_enc_key_new(NEW_1, mono)
-                    .is_err()
-            );
-            for plain in [
-                atem_client::session::r9::host_enc_key_get("aaaaaaaa-0000-4000-8000-0000000000e2"),
-                atem_client::session::r9::host_enc_key_new(
-                    "aaaaaaaa-0000-4000-8000-0000000000e3",
-                    NEW_1,
-                ),
-            ] {
-                let plain = plain.to_string().into_bytes();
-                let (att, authority) = match &rig.engine.chans["ch-mac"].phase {
-                    super::super::Phase::Open(a) => (a.attachment.clone(), a.authority.clone()),
-                    _ => panic!("ch-mac is open"),
-                };
-                rig.run(|e, p| ((), e.on_record(&att, &authority, &plain, p)));
-                rig.pump();
-                assert_eq!(
-                    replies(&mut rig, "ch-mac"),
-                    (
-                        Vec::new(),
-                        vec![(
-                            "unsupported_version".into(),
-                            Some("host.senders is not advertised".into())
-                        )]
-                    )
-                );
-            }
-            assert!(!rig.pairing.host_enc_generated.exists());
-            let file: Value = read_json(&rig.pairing.host_enc_key).unwrap();
-            assert!(file.get("pending").is_none(), "nothing made");
         }
+        assert!(!rig.pairing.host_enc_generated.exists());
+        let file: Value = read_json(&rig.pairing.host_enc_key).unwrap();
+        assert!(file.get("pending").is_none(), "nothing made");
     }
 }

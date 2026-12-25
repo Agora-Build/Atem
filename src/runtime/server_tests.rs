@@ -1032,8 +1032,7 @@ fn the_runtime_environment_is_sanitized() {
         // passed on to a runtime a client starts.
         ("ATEM_TEST_CLOCK_FILE", "/tmp/clock"),
         ("ATEM_TEST_PTY_FAULTS", "/tmp/faults"),
-        // The delegated host-work hooks too (step 4, Decision 10).
-        ("ATEM_TEST_HOST_FEATURES", "host.delegated"),
+        // The delegated host-work hook too.
         ("ATEM_TEST_HOST_WORK_DRIVE", "/tmp/drive"),
     ]
     .map(|(k, v)| (OsString::from(k), OsString::from(v)));
@@ -1287,8 +1286,6 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         let log = super::worker::log_path(&runtime.state(), &sid);
         std::fs::write(&lock, "").unwrap();
         std::fs::write(&log, "worker output").unwrap();
-        let tags = runtime.state().join(format!("collab-tags-{sid}.json"));
-        std::fs::write(&tags, "[]").unwrap();
         // This broker already scanned at start: another one adopts it.
         let dir = runtime.dir.clone();
         runtime.shutdown().await;
@@ -1332,9 +1329,8 @@ fn a_record_without_its_worker_is_listed_interrupted_and_stop_removes_it() {
         })
         .await;
         assert!(!record_file(&runtime, &sid).exists());
-        // Its lock, log and collaboration tags go with it.
+        // Its lock and log go with it.
         assert!(!lock.exists() && !log.exists());
-        assert!(!tags.exists());
         assert!(list(&mut client).await.is_empty());
         runtime.shutdown().await;
     });
@@ -2118,7 +2114,6 @@ fn a_runtime_of_another_worker_protocol_is_kept() {
                             rows: 24,
                             cols: 80,
                             generation: "g".into(),
-                            self_tags: vec![],
                             worker_build: Some("9.9.9+1".into()),
                         }],
                     },
@@ -2191,8 +2186,8 @@ fn fake_runtime(
     seen
 }
 
-/// `atem message …` and `atem agent tag` run inside the runtime: they connect
-/// to the one that is running and never start or replace one.
+/// `atem message …` runs inside the runtime: it connects
+/// to the one that is running and never starts or replaces one.
 #[test]
 fn agent_commands_connect_only_to_the_running_runtime() {
     use super::client::Locator;
@@ -2361,30 +2356,6 @@ fn a_restarting_runtime_starts_nothing_new_and_tells_the_frontends() {
             .unwrap();
     });
 }
-#[test]
-fn a_tag_from_outside_a_session_is_refused() {
-    local(async {
-        let runtime = Runtime::start(Duration::from_secs(60), own_uid());
-        let mut client = runtime.client().await;
-        client
-            .send(&ClientMsg::Tag {
-                action: super::protocol::TagOp::List,
-                name: None,
-            })
-            .await
-            .unwrap();
-        expect(&mut client, |m| match m {
-            RuntimeMsg::Error { text, op } if op.as_deref() == Some("tag") => {
-                assert_eq!(text, "not inside an Atem session");
-                Some(())
-            }
-            _ => None,
-        })
-        .await;
-        runtime.shutdown().await;
-    });
-}
-
 /// Spec section 10, "Who sees what": an agent's command acts for the
 /// nearest agent in its verified process ancestry; a verified process with
 /// no agent there is the owner. A peer that can't be verified (no

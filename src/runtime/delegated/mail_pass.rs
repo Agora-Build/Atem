@@ -1,18 +1,15 @@
 //! The receiving host's mailbox clients in the bridge (host-work-v1 §11.5,
 //! "The mailbox calls"; the delegated host-work design II.4.2, II.4.3,
-//! II.5; designs/offline-tasks.md §3.2): host senders' mailbox with
-//! `host.senders` on (the `[host_senders]` opt-in, or the debug-only hook),
-//! and the native mailbox with `host.native_mail` on (with `host.delegated`
-//! in the on mode, whichever opt-in turned it on), each run the same way
-//! ([`MailboxKind`]): the Station link's mailbox messages handed to their
-//! client ([`MailboxClient`]) with its store as committed, each page
-//! committed in one transaction before anything of it is visible
-//! ([`mailbox_store::commit_in`]: host senders' objects decided by
+//! II.5; designs/offline-tasks.md §3.2): host senders' mailbox and the native
+//! mailbox, each run the same way ([`MailboxKind`]): the Station link's
+//! mailbox messages handed to their client ([`MailboxClient`]) with its store
+//! as committed, each page committed in one transaction before anything of it
+//! is visible ([`mailbox_store::commit_in`]: host senders' objects decided by
 //! [`mailbox_store::DecideCx`], natives' by [`NativeCx`]), a reset marked
-//! durably before it is read, the clients' calls handed to the link at the
-//! end of the Station step, and each mailbox's gate part copied into the
-//! start view: host senders' ([`HostBridge::publish_mail_gate`]) and the
-//! native mailbox's with its inbox's senders, natives' only
+//! durably before it is read, the clients' calls handed to the link at the end
+//! of the Station step, and each mailbox's gate part copied into the start
+//! view: host senders' ([`HostBridge::publish_mail_gate`]) and the native
+//! mailbox's with its inbox's senders, natives' only
 //! ([`HostBridge::native_mail_gate`], [`HostBridge::publish_native_gate`];
 //! designs/offline-tasks.md §3.7).
 //!
@@ -164,17 +161,6 @@ impl HostBridge {
         })
     }
 
-    /// Whether the mailbox `kind` runs: host senders' with `host.senders`,
-    /// the native mailbox with `host.native_mail`, each with
-    /// `host.delegated`.
-    pub(crate) fn mailbox_runs(&self, kind: MailboxKind) -> bool {
-        self.features.delegated
-            && match kind {
-                MailboxKind::Host => self.features.senders,
-                MailboxKind::Native => self.features.native_mail,
-            }
-    }
-
     /// The pass state of the mailbox `kind`.
     fn mail_state(&mut self, kind: MailboxKind) -> &mut MailState {
         match kind {
@@ -183,18 +169,9 @@ impl HostBridge {
         }
     }
 
-    /// The store host senders' mailbox reads and writes, and the identity
-    /// it binds (the module docs): none with `host.senders` off (the
-    /// opt-in, or the debug hook, turns it on).
+    /// The store the host's mailboxes read and write, and the identity it
+    /// binds (the module docs).
     pub(crate) fn mail_store(&self) -> Option<(&Store, HostIdentity)> {
-        self.mail_store_of(MailboxKind::Host)
-    }
-
-    /// [`HostBridge::mail_store`] of the mailbox `kind`.
-    pub(crate) fn mail_store_of(&self, kind: MailboxKind) -> Option<(&Store, HostIdentity)> {
-        if !self.mailbox_runs(kind) {
-            return None;
-        }
         let identity = self.mail_identity()?;
         let list = self.start_view().list.clone();
         delegated_feed_pass::loaded(&self.work, list.as_ref(), &identity.host)?;
@@ -211,10 +188,10 @@ impl HostBridge {
     }
 
     pub(crate) fn mail_observe_of(&mut self, kind: MailboxKind) {
-        if !self.mailbox_runs(kind) || self.station.is_none() {
+        if self.station.is_none() {
             return;
         }
-        if let Some((store, identity)) = self.mail_store_of(kind)
+        if let Some((store, identity)) = self.mail_store()
             && self.mail_state_prepared(kind) != Some(&identity.host)
         {
             let made = match kind {
@@ -237,20 +214,21 @@ impl HostBridge {
                 }),
             }
         }
-        let observed = self.mail_store_of(kind).and_then(|(store, identity)| {
-            match mailbox_store::read_in(store, kind, &identity) {
-                Ok(observed) => Some(observed),
-                Err(error) => {
-                    log_limited(&UNREADABLE[slot(kind)], || {
-                        format!(
-                            "atem runtime: {}'s state unreadable ({error:#})",
-                            noun(kind)
-                        )
-                    });
-                    None
+        let observed =
+            self.mail_store().and_then(|(store, identity)| {
+                match mailbox_store::read_in(store, kind, &identity) {
+                    Ok(observed) => Some(observed),
+                    Err(error) => {
+                        log_limited(&UNREADABLE[slot(kind)], || {
+                            format!(
+                                "atem runtime: {}'s state unreadable ({error:#})",
+                                noun(kind)
+                            )
+                        });
+                        None
+                    }
                 }
-            }
-        });
+            });
         if let Some(station) = self.station.as_mut() {
             station.client_mut(kind).observe(observed);
         }
@@ -283,9 +261,7 @@ impl HostBridge {
             MailTo::Both => &KINDS,
         };
         for &kind in kinds {
-            if self.mailbox_runs(kind) {
-                self.mail_inbound_of(kind, message.clone());
-            }
+            self.mail_inbound_of(kind, message.clone());
         }
         self.mail_step();
     }
@@ -333,7 +309,7 @@ impl HostBridge {
     /// leaves it owed, sent again: harmless). A retired store's is recorded
     /// in its own record instead ([`HostBridge::retired_done_answered`]).
     fn mail_done_answered(&mut self, kind: MailboxKind, mailbox_id: &str, position: u64) {
-        if let Some((store, identity)) = self.mail_store_of(kind)
+        if let Some((store, identity)) = self.mail_store()
             && let Err(error) =
                 mailbox_store::done_answered_in(store, kind, &identity, mailbox_id, position)
         {
@@ -403,7 +379,7 @@ impl HostBridge {
             self.mail_receiver()
         };
         let limits = self.work.mail_limits;
-        let committed = match self.mail_store_of(kind) {
+        let committed = match self.mail_store() {
             Some((store, identity)) => {
                 let host_cx;
                 let native_cx;
@@ -452,7 +428,7 @@ impl HostBridge {
             #[cfg(test)]
             {
                 let owed = self
-                    .mail_store_of(kind)
+                    .mail_store()
                     .and_then(|(store, identity)| {
                         mailbox_store::owed_dones_in(store, kind, &identity).ok()
                     })
@@ -499,15 +475,9 @@ impl HostBridge {
     /// runtime.log.
     pub(crate) fn mail_step(&mut self) {
         for kind in KINDS {
-            if self.mailbox_runs(kind) {
-                self.mail_step_of(kind);
-            }
+            self.mail_step_of(kind);
         }
-        if self.mailbox_runs(MailboxKind::Host) {
-            self.publish_mail_gate();
-        } else {
-            self.mail_lines();
-        }
+        self.publish_mail_gate();
         self.publish_native_gate();
     }
 
@@ -529,7 +499,7 @@ impl HostBridge {
             .as_ref()
             .and_then(|station| station.client(kind).reset_due());
         if let Some(mailbox_id) = due {
-            let marked = self.mail_store_of(kind).map(|(store, identity)| {
+            let marked = self.mail_store().map(|(store, identity)| {
                 mailbox_store::mark_reset_in(store, kind, &identity, &mailbox_id)
             });
             match marked {
@@ -564,7 +534,7 @@ impl HostBridge {
         });
         if due {
             let now = now_d.unwrap_or(0);
-            let rewound = self.mail_store_of(kind).map(|(store, identity)| {
+            let rewound = self.mail_store().map(|(store, identity)| {
                 mailbox_store::rewind_if_room_in(store, kind, &identity, now)
             });
             match rewound {
@@ -589,7 +559,7 @@ impl HostBridge {
     /// changed.
     fn mail_rejudge(&mut self, kind: MailboxKind) {
         let due = {
-            let Some((store, identity)) = self.mail_store_of(kind) else {
+            let Some((store, identity)) = self.mail_store() else {
                 return;
             };
             let Ok(Some(earliest)) = mailbox_store::pending_expiry_in(store, kind) else {
@@ -633,7 +603,7 @@ impl HostBridge {
             return;
         };
         let limits = self.work.mail_limits;
-        let Some((store, identity)) = self.mail_store_of(kind) else {
+        let Some((store, identity)) = self.mail_store() else {
             return;
         };
         let judged = match kind {
@@ -701,7 +671,7 @@ impl HostBridge {
         {
             return;
         }
-        let Some((store, _)) = self.mail_store_of(kind) else {
+        let Some((store, _)) = self.mail_store() else {
             return;
         };
         let pruned = match kind {
@@ -740,23 +710,7 @@ impl HostBridge {
     /// store past its bound done with, and each running mailbox's handed to
     /// its client (none while no store is loaded for this identity).
     fn retired_dones_pass(&mut self) {
-        // Only a host running the native mailbox (review I2): its links
-        // announce `host.native_mail`, where Astation's Station echoes a
-        // refusal. One without it sends none: those objects expire on the
-        // Station.
-        if !self.mailbox_runs(MailboxKind::Native) {
-            self.retired_hand_over(false);
-            return;
-        }
-        let running: Vec<MailboxKind> = KINDS
-            .into_iter()
-            .filter(|&kind| self.mailbox_runs(kind))
-            .collect();
-        let loaded = running.iter().find_map(|&kind| {
-            self.mail_store_of(kind)
-                .map(|(_, identity)| (kind, identity))
-        });
-        let Some((kind, identity)) = loaded else {
+        let Some(identity) = self.mail_store().map(|(_, identity)| identity) else {
             self.retired_hand_over(false);
             return;
         };
@@ -773,7 +727,7 @@ impl HostBridge {
                 .is_none_or(|at| at.elapsed() >= RETIRED_RETRY_EVERY)
         {
             let mut logged = std::mem::take(&mut self.work.retired.logged);
-            let read = self.mail_store_of(kind).map(|(store, identity)| {
+            let read = self.mail_store().map(|(store, identity)| {
                 retired_dones::scan(store, &identity, wall, now_d, &mut logged)
             });
             self.work.retired.logged = logged;
@@ -810,7 +764,7 @@ impl HostBridge {
                 .retired
                 .stores
                 .retain(|s| !expired.contains(&s.file));
-            if let Some((store, _)) = self.mail_store_of(kind) {
+            if let Some((store, _)) = self.mail_store() {
                 for file in &expired {
                     if let Err(error) =
                         retired_dones::finish(store, file, retired_dones::why::EXPIRED)
@@ -828,10 +782,10 @@ impl HostBridge {
     }
 
     /// Each mailbox client's share of the retired stores' owed dones (none
-    /// for a mailbox that doesn't run, or while `loaded` is false).
+    /// while `loaded` is false).
     fn retired_hand_over(&mut self, loaded: bool) {
         let owed = |kind: MailboxKind, this: &Self| -> Vec<(String, u64)> {
-            if !loaded || !this.mailbox_runs(kind) {
+            if !loaded {
                 return Vec::new();
             }
             this.work
@@ -878,7 +832,7 @@ impl HostBridge {
         if done_with {
             self.work.retired.stores.remove(i);
         }
-        if let Some((store, _)) = self.mail_store_of(kind) {
+        if let Some((store, _)) = self.mail_store() {
             let written =
                 retired_dones::answered(store, &file, mailbox_id, position).and_then(|()| {
                     if done_with {
@@ -902,14 +856,7 @@ impl HostBridge {
     /// objects judged again when due, a call unanswered for 35 s retired,
     /// a sync due asked; then the sending host's puts.
     pub(crate) fn mail_tick(&mut self, now_mono: u64) {
-        let kinds: Vec<MailboxKind> = KINDS
-            .into_iter()
-            .filter(|&kind| self.mailbox_runs(kind))
-            .collect();
-        if kinds.is_empty() {
-            return;
-        }
-        for kind in kinds {
+        for kind in KINDS {
             // The tables made first (N1), then the waiting objects and
             // pruning.
             self.mail_observe_of(kind);
@@ -924,9 +871,7 @@ impl HostBridge {
         self.retired_dones_pass();
         self.mail_step();
         // The sending host's puts.
-        if self.mailbox_runs(MailboxKind::Host) {
-            self.outbox_tick(now_mono);
-        }
+        self.outbox_tick(now_mono);
     }
 
     /// Host senders' gate part and the senders their inbox holds into the
@@ -955,18 +900,14 @@ impl HostBridge {
     /// tell none; the client's own gate part once one is announced;
     /// closed for whatever isn't known yet, and while the native mailbox's
     /// state isn't loaded (its rows can't be read: fail closed). Closed
-    /// too while it runs and the bridge has no Station link object that
-    /// reads it (before the first link sync: never open by default). None
-    /// only while `host.native_mail` is off.
-    pub(crate) fn native_mail_gate(&self) -> Option<NativeMailGate> {
-        if !self.mailbox_runs(MailboxKind::Native) {
-            return None;
-        }
-        let Some(station) = self.station.as_ref().filter(|s| s.native_mail()) else {
-            return Some(NativeMailGate {
+    /// too while the bridge has no Station link object (before the first
+    /// link sync: never open by default).
+    pub(crate) fn native_mail_gate(&self) -> NativeMailGate {
+        let Some(station) = self.station.as_ref() else {
+            return NativeMailGate {
                 part: NativePart::Closed(NO_NATIVE_LINK.into()),
                 undecided: std::collections::BTreeSet::new(),
-            });
+            };
         };
         let client = &station.native;
         let part = match station.native_known() {
@@ -979,62 +920,52 @@ impl HostBridge {
             NativeKnown::NoStation => NativePart::NoStation,
             NativeKnown::NotAnnounced => NativePart::NotAnnounced,
         };
-        Some(NativeMailGate {
+        NativeMailGate {
             part,
             undecided: client.undecided(),
-        })
+        }
     }
 
     /// The native mailbox's part and its inbox's senders into the start
-    /// view ([`HostBridge::native_mail_gate`]; off while `host.native_mail`
-    /// is): after each Station step, mailbox step and admission, before
+    /// view ([`HostBridge::native_mail_gate`]): after each Station step, mailbox step and admission, before
     /// anything of the pass is dispatched.
     pub(crate) fn publish_native_gate(&mut self) {
-        use crate::runtime::delegated::gate::NativeMail;
-        let (part, undecided) = match self.native_mail_gate() {
-            None => (NativeMail::Off, std::collections::BTreeSet::new()),
-            Some(gate) => (gate.part.gate(), gate.undecided),
-        };
-        self.start_view().gates.set_native_mail(part, undecided);
+        let gate = self.native_mail_gate();
+        self.start_view()
+            .gates
+            .set_native_mail(gate.part.gate(), gate.undecided);
     }
 
     /// `atem status`'s mailboxes' part, on the `Control feeds:` line: each
-    /// running mailbox's (host senders' with `host.senders`, the native
-    /// mailbox's with `host.native_mail`), why it is closed or read to its
+    /// mailbox's, why it is closed or read to its
     /// head, the inbox rows that wait and the mailbox's alerts.
     pub(crate) fn mail_status(&self) -> Option<String> {
         let station = self.station.as_ref()?;
-        let mut parts: Vec<String> = Vec::new();
-        if self.mailbox_runs(MailboxKind::Host) {
-            parts.push(mail_part(MailboxKind::Host, &station.mailbox));
-        }
+        let mut parts = vec![mail_part(MailboxKind::Host, &station.mailbox)];
         // The native mailbox's part whenever it holds natives' tasks: closed
         // (announced and not read to its head, or not known on the live
         // link, with why), or its rows waiting; and once announced (read to
         // its head). With none to wait for and no row, nothing
         // (designs/offline-tasks.md §3.7).
-        if let Some(gate) = self.native_mail_gate() {
-            let client = &station.native;
-            let part = match gate.part {
-                NativePart::Open => Some(mail_part(MailboxKind::Native, client)),
-                NativePart::Closed(why) => Some(with_alerts(
+        let gate = self.native_mail_gate();
+        let client = &station.native;
+        let part = match gate.part {
+            NativePart::Open => Some(mail_part(MailboxKind::Native, client)),
+            NativePart::Closed(why) => Some(with_alerts(
+                MailboxKind::Native,
+                client,
+                format!("the native mailbox not checked ({why})"),
+            )),
+            NativePart::NoStation | NativePart::NotAnnounced => client.holding().map(|holding| {
+                with_alerts(
                     MailboxKind::Native,
                     client,
-                    format!("the native mailbox not checked ({why})"),
-                )),
-                NativePart::NoStation | NativePart::NotAnnounced => {
-                    client.holding().map(|holding| {
-                        with_alerts(
-                            MailboxKind::Native,
-                            client,
-                            format!("the native mailbox not announced; {holding}"),
-                        )
-                    })
-                }
-            };
-            parts.extend(part);
-        }
-        (!parts.is_empty()).then(|| parts.join("; "))
+                    format!("the native mailbox not announced; {holding}"),
+                )
+            }),
+        };
+        parts.extend(part);
+        Some(parts.join("; "))
     }
 
     /// The mailbox calls to hand the link now, both mailboxes' syncs and
@@ -1047,44 +978,35 @@ impl HostBridge {
     /// the host's two mailboxes. A mailbox's sync waits, unsent, while the
     /// other's is live; when both wait, the one that didn't send the last
     /// goes first, so neither starves. While both owe dones each keeps at
-    /// most half the dones live; one owing alone may use all 8 (as on a
-    /// `[host_senders]` host whose Station has no native mailbox).
+    /// most half the dones live; one owing alone may use all 8 (as while the
+    /// Station has no native mailbox for this host).
     pub(crate) fn mail_outgoing(&mut self) -> Vec<Call> {
         let mut calls: Vec<Call> = Vec::new();
-        let running: Vec<MailboxKind> = KINDS
-            .into_iter()
-            .filter(|&kind| self.mailbox_runs(kind))
-            .collect();
-        let echoed = self.mailbox_runs(MailboxKind::Native);
         let Some(station) = self.station.as_mut() else {
             return Vec::new();
         };
         // The link announced `host.native_mail` and the Station took it (its
         // `heads` carry the native mailbox): refusals are echoed on it, and
         // only there does a retired store's done go (review I2).
-        let echoed = echoed && station.native.announced().is_some();
-        for &kind in &running {
+        let echoed = station.native.announced().is_some();
+        for kind in KINDS {
             station.client_mut(kind).set_refusals_echoed(echoed);
         }
-        // The link's dones split only while every running mailbox owes some.
-        let share = if running.len() > 1
-            && running
-                .iter()
-                .all(|&kind| station.client(kind).owes_dones())
-        {
-            MAX_LIVE_DONES / running.len()
+        // The link's dones split only while both mailboxes owe some.
+        let share = if KINDS.iter().all(|&kind| station.client(kind).owes_dones()) {
+            MAX_LIVE_DONES / KINDS.len()
         } else {
             MAX_LIVE_DONES
         };
-        let mut sync_live = running.iter().any(|&kind| station.client(kind).live_sync());
+        let mut sync_live = KINDS.iter().any(|&kind| station.client(kind).live_sync());
         // The one that didn't send the last sync first.
-        let mut order = running.clone();
+        let mut order = KINDS;
         if let Some(last) = self.work.mail_sync_last {
             order.sort_by_key(|&kind| kind == last);
         }
         for kind in order {
             // Never more than the link's 8 live in all.
-            let others: usize = running
+            let others: usize = KINDS
                 .iter()
                 .filter(|&&other| other != kind)
                 .map(|&other| station.client(other).live_done_count())
@@ -1100,15 +1022,13 @@ impl HostBridge {
             calls.extend(out.sync.into_iter().map(Call::MailboxSync));
             calls.extend(out.dones.into_iter().map(Call::MailboxDone));
         }
-        if self.mailbox_runs(MailboxKind::Host) {
-            calls.extend(self.outbox_outgoing());
-        }
+        calls.extend(self.outbox_outgoing());
         calls
     }
 }
 
-/// Why the native part is closed with `host.native_mail` running and no
-/// Station link object reading it yet (the first link sync makes one).
+/// Why the native part is closed with no Station link object
+/// yet (the first link sync makes one).
 const NO_NATIVE_LINK: &str = "the Station link isn't up yet";
 
 /// The native mailbox's part of natives' gate (designs/offline-tasks.md

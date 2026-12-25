@@ -1377,6 +1377,233 @@ async fn a_row_under_a_kid_this_host_lacks_fails_the_pass() {
     assert_eq!(world.relay.lock().unwrap().next_seq, before, "nothing rewritten");
 }
 
+/// The kid the account rotates to after NEW_KID in the leave-behind tests.
+const THIRD_KID: &str = "c0ffee00";
+
+/// What a leave-behind test puts on the relay beside `Elsewhere`'s rows
+/// (`left_behind`), each a row of ELSEWHERE that this device can't name.
+#[derive(Clone, Copy, PartialEq)]
+enum LeftBehind {
+    /// Nothing more: ELSEWHERE's rows, their content under OLD_KID.
+    Whole,
+    /// `other`'s fact with empty content under OLD_KID: its project hash is
+    /// its only sealed field.
+    EmptyFact,
+    /// `other`'s skill version with no files (a deleted skill's) under
+    /// OLD_KID: the same.
+    BareSkill,
+    /// This device's replacement of its unresolved fact, pushed at
+    /// `enabling` NEW_KID: its content under NEW_KID, its project still
+    /// OLD_KID's hash, as `replace_memory` keeps it; `other` names it.
+    Replaced,
+}
+
+/// The main account's incident (Genie and Truck, `on feb70287` blocked),
+/// with `shape`'s row on the relay: both devices at `enabling` NEW_KID,
+/// this device's pass under it left ELSEWHERE's rows whole under OLD_KID
+/// (it can't name that project) and `other` ran none; a manager's `on` of
+/// NEW_KID applied anyway on both (the owner's leave-behind), retiring
+/// OLD_KID; then the account rotated on to THIRD_KID, both devices at
+/// `enabling` THIRD_KID, their passes due. Gives the replacement's id for
+/// `Replaced`.
+async fn left_behind(shape: LeftBehind) -> (Elsewhere, Option<String>) {
+    let mut world = Elsewhere::new().await;
+    match shape {
+        LeftBehind::EmptyFact => world.publish(fact("mem-empty", Scope::Project, ELSEWHERE, "", 0)),
+        LeftBehind::BareSkill => {
+            let gone = Skill {
+                files: BTreeMap::new(),
+                content_hash: skill_hash(&BTreeMap::new()),
+                deleted: true,
+                ..skill_row("gone", Scope::Project, ELSEWHERE, "", 0)
+            };
+            let mut sealed = world.context(&world.other).encrypt_skills(vec![gone]).unwrap().remove(0);
+            assert!(sealed.files.is_empty() && sealed.project.starts_with(&format!("h1.{OLD_KID}.")), "{sealed:?}");
+            let mut relay = world.relay.lock().unwrap();
+            sealed.seq = relay.next_seq;
+            relay.next_seq += 1;
+            relay.skills.push(sealed);
+        }
+        LeftBehind::Whole | LeftBehind::Replaced => {}
+    }
+    world.other.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    world.device.set_key(EncryptionMode::Enabling, NEW_KID, [8; 32]);
+    let mut replaced = None;
+    if shape == LeftBehind::Replaced {
+        world.sync_in(ATEM_PROJECT).await;
+        let old = world.store.get_memory("mem-elsewhere").unwrap().expect("kept unresolved");
+        assert!(old.project.starts_with(&format!("h1.{OLD_KID}.")), "{}", old.project);
+        let id = crate::memory::sync::replace_memory(&world.store, &old, "elsewhere deploys on mondays", None, "cli", "this-mac").unwrap();
+        let outcome = world.sync_in(ATEM_PROJECT).await;
+        assert_eq!(outcome.pushed, 2, "{:?}", outcome.notes);
+        let added = world.relay.lock().unwrap().memories.iter().find(|row| row.id == id).cloned().unwrap();
+        assert!(added.content.starts_with(&format!("e1.{NEW_KID}.")) && added.project == old.project, "{added:?}");
+        replaced = Some(id);
+    }
+    let left = 4 + u64::from(shape != LeftBehind::Whole);
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, left, "ELSEWHERE's rows are left whole");
+    assert_eq!(world.knowledge.verify_encryption_migration().await.unwrap(), left);
+    assert_eq!(world.device.agent.migration_report(NEW_KID, left).unwrap().remaining, left);
+    for device in [&mut world.device, &mut world.other] {
+        device.state(EncryptionMode::On, Some(NEW_KID));
+        let retired = device.agent.key_status().unwrap().retired_by_on;
+        assert!(retired.iter().any(|kid| kid == OLD_KID), "the `on` retired OLD_KID: {retired:?}");
+        device.set_key(EncryptionMode::Enabling, THIRD_KID, [9; 32]);
+    }
+    (world, replaced)
+}
+
+/// A value under THIRD_KID (or empty).
+fn under_third(value: &str) -> bool {
+    value.is_empty() || value.starts_with(&format!("e1.{THIRD_KID}.")) || value.starts_with(&format!("h1.{THIRD_KID}."))
+}
+
+/// This device's pass under THIRD_KID on a `left_behind` relay: it
+/// completes with nothing left and a report (`remaining` 0, its `on`
+/// asked), its read-back passes, the rows it names moved under THIRD_KID,
+/// every other row is on the relay as it was, and a pull drops those too.
+async fn this_device_passes_dropping_what_it_cant_name(world: &Elsewhere) {
+    use atem_client::account_key::KeyNeed;
+    let before = world.relay.lock().unwrap().clone();
+    assert_eq!(world.knowledge.migrate_encryption(&[]).await.unwrap().left, 0, "nothing left: it can never name those rows");
+    let left = world.knowledge.verify_encryption_migration().await.unwrap();
+    assert_eq!(left, 0);
+    let report = world.device.agent.migration_report(THIRD_KID, left).unwrap();
+    assert_eq!((report.kid.as_str(), report.remaining), (THIRD_KID, 0));
+    assert_eq!(world.device.agent.key_status().unwrap().status.need, Some(KeyNeed::On), "its `on` is asked");
+    {
+        let relay = world.relay.lock().unwrap();
+        for row in &relay.memories {
+            let was = before.memories.iter().find(|was| was.id == row.id).unwrap();
+            if ["mem-global", "mem-atem"].contains(&row.id.as_str()) {
+                assert!(under_third(&row.content) && under_third(&row.project) && under_third(&row.content_hash), "{} moved", row.id);
+            } else {
+                assert_eq!((&row.project, &row.content, &row.content_hash, row.seq), (&was.project, &was.content, &was.content_hash, was.seq), "{} as it was", row.id);
+                assert!(row.project.starts_with(&format!("h1.{OLD_KID}.")), "{}", row.project);
+            }
+        }
+        for row in &relay.skills {
+            let was = before.skills.iter().find(|was| was.name == row.name).unwrap();
+            if row.name == "lint" {
+                assert!(under_third(&row.project) && row.files.keys().all(|path| under_third(path)), "lint moved");
+            } else {
+                assert_eq!((&row.project, &row.files, row.seq), (&was.project, &was.files, was.seq), "{} as it was", row.name);
+            }
+        }
+    }
+    let mut facts: Vec<String> = world.knowledge.pull_memories(0).await.unwrap().into_iter().map(|row| row.id).collect();
+    facts.sort();
+    assert_eq!(facts, ["mem-atem", "mem-global"], "a pull drops them too");
+    let skills: Vec<String> = world.knowledge.pull_skills(0).await.unwrap().into_iter().map(|row| row.name).collect();
+    assert_eq!(skills, ["lint"]);
+}
+
+/// `other`'s pass under THIRD_KID: it names ELSEWHERE (its
+/// project_names.json still records OLD_KID's hash: naming is a lookup), so
+/// it moves the row this device dropped under THIRD_KID (`moved`: a fact's
+/// id) instead of dropping it, leaving nothing; its pull reads it under its
+/// name. This device's pull then keeps it, unresolved under THIRD_KID's
+/// hash (a listed kid's), as any project it never used. A skill when
+/// `skill`.
+async fn other_names_and_moves(world: &Elsewhere, moved: &str, skill: bool) {
+    let (theirs, _) = clients(&world.base, &world.other);
+    let before = world.relay.lock().unwrap().clone();
+    assert_eq!(theirs.migrate_encryption(&[]).await.unwrap().left, 0);
+    assert_eq!(theirs.verify_encryption_migration().await.unwrap(), 0);
+    assert_eq!(world.other.agent.migration_report(THIRD_KID, 0).unwrap().remaining, 0);
+    let mut seen = 0;
+    if skill {
+        let row = world.relay.lock().unwrap().skills.iter().find(|row| row.name == moved).cloned().unwrap();
+        let was = before.skills.iter().find(|row| row.name == moved).unwrap();
+        assert!(under_third(&row.project) && under_third(&row.content_hash) && row.seq > was.seq, "{row:?}");
+        let pulled = theirs.pull_skills(0).await.unwrap();
+        assert_eq!(pulled.iter().find(|row| row.name == moved).unwrap().project, ELSEWHERE);
+        for row in world.knowledge.pull_skills(0).await.unwrap() {
+            if row.name == moved {
+                assert_eq!(row.project, world.relay.lock().unwrap().skills.iter().find(|row| row.name == moved).unwrap().project);
+                seen += 1;
+            }
+        }
+    } else {
+        let row = world.relay.lock().unwrap().memories.iter().find(|row| row.id == moved).cloned().unwrap();
+        let was = before.memories.iter().find(|row| row.id == moved).unwrap();
+        assert!(under_third(&row.project) && under_third(&row.content) && row.seq > was.seq, "{row:?}");
+        let pulled = theirs.pull_memories(0).await.unwrap();
+        let theirs_row = pulled.iter().find(|row| row.id == moved).unwrap();
+        assert_eq!(theirs_row.project, ELSEWHERE);
+        for row in world.knowledge.pull_memories(0).await.unwrap() {
+            if row.id == moved {
+                assert!(row.has_unresolved_project() && row.project.starts_with(&format!("h1.{THIRD_KID}.")), "{row:?}");
+                assert_eq!(row.content, theirs_row.content);
+                seen += 1;
+            }
+        }
+    }
+    assert_eq!(seen, 1, "this device keeps it now, unresolved");
+}
+
+/// A row left whole under a kid an applied `on` retired (its content under
+/// it) is skipped as before: the pass under THIRD_KID completes.
+#[tokio::test]
+async fn a_row_left_whole_under_a_retired_kid_is_still_skipped() {
+    let (world, _) = left_behind(LeftBehind::Whole).await;
+    this_device_passes_dropping_what_it_cant_name(&world).await;
+}
+
+/// A fact with empty content whose project hash, its only sealed field, is
+/// under a kid an applied `on` retired (the incident: `on feb70287`
+/// blocked). This device can't name it and never will (a name is learned
+/// only by hashing under a kid it holds and hasn't retired), so its pass
+/// drops it, never counted: before, the row reached the rewrite and failed
+/// every pass ("encrypted project name is unknown on this Atem"). `other`,
+/// which recorded the name, moves it under THIRD_KID.
+#[tokio::test]
+async fn a_fact_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_that_cant_name_it() {
+    let (world, _) = left_behind(LeftBehind::EmptyFact).await;
+    this_device_passes_dropping_what_it_cant_name(&world).await;
+    other_names_and_moves(&world, "mem-empty", false).await;
+}
+
+/// A skill version with no files (a deleted skill's) under a retired kid's
+/// project hash: the same.
+#[tokio::test]
+async fn a_skill_whose_only_field_is_a_retired_kids_hash_is_dropped_by_a_host_that_cant_name_it() {
+    let (world, _) = left_behind(LeftBehind::BareSkill).await;
+    this_device_passes_dropping_what_it_cant_name(&world).await;
+    other_names_and_moves(&world, "gone", true).await;
+}
+
+/// A fact this device replaced while it was unresolved keeps its old
+/// project hash, its content under the newer kid (`replace_memory`). After
+/// an `on` retired that hash's kid, this device drops it (in its pass and a
+/// pull); `other`, whose project_names.json still names the hash, keeps it
+/// and moves it under THIRD_KID, so the user's fact isn't lost. This
+/// device's next sync drops the facts it stored under that hash
+/// (`Store::resolve_projects`: no hourly directory read for it for good),
+/// and takes the moved fact again, unresolved.
+#[tokio::test]
+async fn a_fact_replaced_under_a_retired_kids_hash_is_kept_by_the_host_that_names_it() {
+    use crate::memory::store::memory_cursor_key;
+    let (world, replaced) = left_behind(LeftBehind::Replaced).await;
+    let replaced = replaced.unwrap();
+    let old_hash = world.relay.lock().unwrap().memories.iter().find(|row| row.id == replaced).unwrap().project.clone();
+    this_device_passes_dropping_what_it_cant_name(&world).await;
+    assert!(world.store.unresolved_projects().unwrap().contains(&old_hash));
+    let outcome = world.sync(None).await;
+    assert!(!outcome.relay_error, "{:?}", outcome.notes);
+    assert!(world.store.get_memory(&replaced).unwrap().is_none(), "the stored fact under the dropped hash goes");
+    assert!(world.store.get_memory("mem-elsewhere").unwrap().is_none());
+    assert!(world.store.unresolved_projects().unwrap().is_empty(), "nothing left to look up");
+    other_names_and_moves(&world, &replaced, false).await;
+    let cursor = world.store.get_state(&memory_cursor_key(ASTATION)).unwrap();
+    let outcome = world.sync(None).await;
+    assert!(!outcome.relay_error, "{:?}", outcome.notes);
+    assert!(world.store.get_state(&memory_cursor_key(ASTATION)).unwrap() > cursor);
+    let stored = world.store.get_memory(&replaced).unwrap().expect("pulled again under the new hash");
+    assert!(stored.has_unresolved_project() && stored.project.starts_with(&format!("h1.{THIRD_KID}.")), "{stored:?}");
+    assert_eq!(stored.content, "elsewhere deploys on mondays");
+}
+
 /// The directory is written only while the host can seal under the
 /// current kid (Astation's note, #234 7946663809): with a new key whose `K`
 /// it doesn't hold yet, nothing; once it holds it, under that key.

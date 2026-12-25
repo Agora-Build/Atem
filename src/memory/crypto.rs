@@ -226,7 +226,8 @@ pub(crate) const CRYPT_BATCH_OPS: usize = 1024;
 /// the agent's 8 MiB line limit, so a field never makes the agent hang up.
 pub(crate) const CRYPT_OP_MAX_BYTES: usize = 6 << 20;
 
-const UNKNOWN_PROJECT: &str = "encrypted project name is unknown on this Atem; sync from a device that used it first";
+const UNKNOWN_PROJECT: &str = "encrypted project name is unknown on this Atem";
+const UNKNOWN_PROJECT_ADVICE: &str = "sync from a device that used it first";
 const MALFORMED_PROJECT: &str = "relay sent a malformed project hash; refusing it";
 
 /// What `EncryptionContext::learn_project_names` found for pulled project
@@ -239,6 +240,13 @@ pub struct ProjectNaming {
     /// while not encrypting. A migration delivers what is still live under
     /// them again, with a fresh seq, under the current key or in plain.
     pub stale: Vec<String>,
+    /// Of `stale`, those under a kid this host drops (unlisted, or retired
+    /// by an applied `on`: `EncryptionContext::drops_kid`): no migration of
+    /// this host's moves their rows, and a pull drops them
+    /// (`drops_project`), so the memories a store keeps under them go too
+    /// (`Store::resolve_projects`); a host that names the project migrates
+    /// them, and the pull brings them back under the new hash.
+    pub dropped: Vec<String>,
 }
 
 /// What a batch adds to one step of its `Crypt` work: its ops, their bytes
@@ -622,6 +630,11 @@ pub enum Unreadable {
     /// 2026-12-21): no more trustworthy than plain text once `on` counts,
     /// since a removed device may hold that key, and never opened again.
     Kid,
+    /// A memory row's or skill version's project hash this host can't name
+    /// under such a kid (`EncryptionContext::drops_project`): a name is
+    /// learned only by hashing under a kid it holds and hasn't retired, so
+    /// it never will. A host that recorded the name keeps the row.
+    Project,
 }
 
 impl Unreadable {
@@ -629,6 +642,21 @@ impl Unreadable {
         match self {
             Unreadable::Plain => "the relay served in plain text",
             Unreadable::Kid => "sealed under a key this host doesn't list or that an `on` retired",
+            Unreadable::Project => {
+                "under a project this host can't name, hashed under a key it doesn't list or that an `on` retired"
+            }
+        }
+    }
+
+    /// Why that keeps them out, for the log line.
+    fn because(self) -> &'static str {
+        match self {
+            Unreadable::Plain | Unreadable::Kid => {
+                "a verified host never reads them: encryption is the only mode"
+            }
+            Unreadable::Project => {
+                "it can never learn that name; a host that recorded it keeps them"
+            }
         }
     }
 }
@@ -638,8 +666,9 @@ impl Unreadable {
 /// wrote it: at least that many.
 pub(crate) fn skip_line(what: &str, why: Unreadable, count: usize) -> String {
     format!(
-        "atem: skipped at least {count} {what} {} (a verified host never reads them: encryption is the only mode)",
-        why.why()
+        "atem: skipped at least {count} {what} {} ({})",
+        why.why(),
+        why.because()
     )
 }
 
@@ -870,15 +899,17 @@ impl EncryptionContext {
         })
     }
 
-    /// Why this context drops `memory` unread, if it does: a verified host
-    /// never reads, applies or seals a row the relay served with a protected
-    /// field in plain text (encryption is the only mode, #130; C1 of review
-    /// 1 of PR B), or whose content is sealed under a kid it drops
-    /// (`drops_kid`). It is dropped: not applied, never migrated, and the
-    /// pull's cursor passes it. Only what is opened counts for the kid: a project hash
-    /// stays under an earlier kid when no host can name the project (kept
-    /// unresolved), and the content hash is computed again from the opened
-    /// content.
+    /// Why this context drops `memory` unread by what it would open, if it
+    /// does: a verified host never reads, applies or seals a row the relay
+    /// served with a protected field in plain text (encryption is the only
+    /// mode, #130; C1 of review 1 of PR B), or whose content is sealed under
+    /// a kid it drops (`drops_kid`). It is dropped: not applied, never
+    /// migrated, and the pull's cursor passes it. Only what is opened counts
+    /// for the kid here. The project hash is a lookup in project_names.json,
+    /// which keeps every kid's hashes: judged with those names
+    /// ([`EncryptionContext::unreadable_memory_named`], what pulls, a
+    /// migration pass and its read-back use). The content hash is computed
+    /// again from the opened content, so its kid doesn't count.
     pub fn unreadable_memory(&self, memory: &Memory) -> Option<Unreadable> {
         if !self.should_encrypt() {
             return None;
@@ -907,6 +938,43 @@ impl EncryptionContext {
         kid.then_some(Unreadable::Kid)
     }
 
+    /// Whether a row whose project is `project` is dropped unread by its
+    /// project hash: one `names` (project_names.json) can't name, under a
+    /// kid this host drops (`drops_kid`: unlisted, or retired by an applied
+    /// `on`). Naming is a lookup, and project_names.json keeps every kid's
+    /// hashes (never pruned at an `on`), so a host that recorded the name
+    /// names it still and keeps the row: a pull applies it, a migration
+    /// moves it under the new kid. One that didn't can never learn it, since
+    /// names are learned only by hashing under a kid it holds and hasn't
+    /// retired (`learn_names`), so it is never left or counted in
+    /// `remaining` either; also when the hash is the row's only sealed field
+    /// (a fact with empty content, a skill version with no files). A
+    /// malformed `h1.<x>.<y>` whose `<x>` isn't listed is dropped the same
+    /// way. Not while not encrypting, nor while the agent is locked.
+    pub fn drops_project(&self, names: &ProjectNames, project: &str) -> bool {
+        self.should_encrypt()
+            && !self.names_project(names, project)
+            && self.drops_kid(project, "h1")
+    }
+
+    /// What pulls, a migration pass and its read-back drop of `memory`:
+    /// [`EncryptionContext::unreadable_memory`], else its project hash
+    /// judged with `names` ([`EncryptionContext::drops_project`]).
+    pub fn unreadable_memory_named(&self, names: &ProjectNames, memory: &Memory) -> Option<Unreadable> {
+        self.unreadable_memory(memory).or_else(|| {
+            self.drops_project(names, &memory.project)
+                .then_some(Unreadable::Project)
+        })
+    }
+
+    /// [`EncryptionContext::unreadable_memory_named`] for a skill version.
+    pub fn unreadable_skill_named(&self, names: &ProjectNames, skill: &Skill) -> Option<Unreadable> {
+        self.unreadable_skill(skill).or_else(|| {
+            self.drops_project(names, &skill.project)
+                .then_some(Unreadable::Project)
+        })
+    }
+
     /// [`EncryptionContext::unreadable_memory`] for one vault field (its
     /// summary, or one entry version's content).
     pub fn unreadable_vault_field(&self, value: &str) -> Option<Unreadable> {
@@ -921,14 +989,14 @@ impl EncryptionContext {
     }
 
     /// Whether a migration (or its read-back) leaves `memory` out unread
-    /// (`unreadable_memory`).
-    pub fn skips_memory(&self, memory: &Memory) -> bool {
-        self.unreadable_memory(memory).is_some()
+    /// (`unreadable_memory_named`, with `names`).
+    pub fn skips_memory(&self, names: &ProjectNames, memory: &Memory) -> bool {
+        self.unreadable_memory_named(names, memory).is_some()
     }
 
     /// [`EncryptionContext::skips_memory`] for a skill version.
-    pub fn skips_skill(&self, skill: &Skill) -> bool {
-        self.unreadable_skill(skill).is_some()
+    pub fn skips_skill(&self, names: &ProjectNames, skill: &Skill) -> bool {
+        self.unreadable_skill_named(names, skill).is_some()
     }
 
     /// [`EncryptionContext::skips_memory`] for one vault field.
@@ -1148,7 +1216,8 @@ impl EncryptionContext {
     }
 
     /// `rows` without those this context drops unread (`judge`: plain text,
-    /// or a retired or unlisted kid), with one runtime.log line for `what`
+    /// a retired or unlisted kid, or a project hash it can't name under
+    /// one), with one runtime.log line for `what`
     /// and each reason at most once a minute (`skipped`): plain text would
     /// let the relay inject instructions into the managed blocks agents
     /// read, so a verified host drops it before any agent call.
@@ -1158,7 +1227,7 @@ impl EncryptionContext {
         what: &'static str,
         judge: impl Fn(&Self, &T) -> Option<Unreadable>,
     ) -> Vec<T> {
-        let (mut plain, mut kid) = (0, 0);
+        let (mut plain, mut kid, mut project) = (0, 0, 0);
         let kept: Vec<T> = rows
             .into_iter()
             .filter(|row| match judge(self, row) {
@@ -1171,10 +1240,15 @@ impl EncryptionContext {
                     kid += 1;
                     false
                 }
+                Some(Unreadable::Project) => {
+                    project += 1;
+                    false
+                }
             })
             .collect();
         skipped(what, Unreadable::Plain, plain);
         skipped(what, Unreadable::Kid, kid);
+        skipped(what, Unreadable::Project, project);
         kept
     }
 
@@ -1192,7 +1266,8 @@ impl EncryptionContext {
     /// A pulled page: like `decrypt_memories`, except that a well-formed
     /// project hash this Atem has no name for stays as it is (unresolved:
     /// kept, never applied, named once this Atem learns it), so one fact
-    /// from a project never used here can't stop the pull.
+    /// from a project never used here can't stop the pull. One under a kid
+    /// it drops goes with its row (`drops_project`: it never learns it).
     pub fn decrypt_pulled_memories(&self, memories: Vec<Memory>) -> Result<Vec<Memory>> {
         self.open_memories(memories, true)
     }
@@ -1200,8 +1275,12 @@ impl EncryptionContext {
     fn open_memories(&self, memories: Vec<Memory>, keep_unresolved: bool) -> Result<Vec<Memory>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(memories); }
-        let memories = self.without_unreadable(memories, "memory rows", Self::unreadable_memory);
         let names = if memories.iter().any(|memory| memory.project.starts_with("h1.")) { Some(self.names()?) } else { None };
+        // Without a hash among them, no project is judged.
+        let memories = self.without_unreadable(memories, "memory rows", |context, memory| match &names {
+            Some(names) => context.unreadable_memory_named(names, memory),
+            None => context.unreadable_memory(memory),
+        });
         let ops = memories.iter()
             .filter(|memory| memory.content.starts_with("e1."))
             .map(|memory| CryptOp::open(&memory.id, "content", &memory.content))
@@ -1302,10 +1381,17 @@ impl EncryptionContext {
     }
 
     /// One version (`atem skill restore`, `skill_version`). One the relay
-    /// served in plain text, or under a retired or unlisted kid, is never
-    /// read: an error saying so.
+    /// served in plain text, or under a retired or unlisted kid (its files,
+    /// or a project hash this host can't name), is never read: an error
+    /// saying so.
     pub fn decrypt_skill(&self, skill: Skill) -> Result<Skill> {
-        if let Some(why) = self.unreadable_skill(&skill) {
+        let names = std::sync::OnceLock::new();
+        let why = if skill.project.starts_with("h1.") {
+            self.unreadable_skill_named(self.cached_names(&names)?, &skill)
+        } else {
+            self.unreadable_skill(&skill)
+        };
+        if let Some(why) = why {
             bail!(
                 "skill {} v{} is {}, which a verified host never reads",
                 skill.name,
@@ -1333,10 +1419,22 @@ impl EncryptionContext {
     fn open_skills(&self, skills: Vec<Skill>, keep_unresolved: bool) -> Result<Vec<Skill>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills); }
-        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
-        let opened = self.open_skill_rows(&skills, keep_unresolved, &std::sync::OnceLock::new())
+        let names = std::sync::OnceLock::new();
+        let skills = self.readable_skills(skills, &names)?;
+        let opened = self.open_skill_rows(&skills, keep_unresolved, &names)
             .map_err(|e| self.explain_unreadable(&skills, e))?;
         Ok(skills.into_iter().zip(opened).map(|(skill, opened)| opened.apply(skill)).collect())
+    }
+
+    /// `skills` without those this context drops unread
+    /// (`unreadable_skill_named`), project_names.json read into `names` only
+    /// when a row's project is a hash (without one, no project is judged).
+    fn readable_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<Skill>> {
+        let names = if skills.iter().any(|skill| skill.project.starts_with("h1.")) { Some(self.cached_names(names)?) } else { None };
+        Ok(self.without_unreadable(skills, "skill versions", |context, skill| match names {
+            Some(names) => context.unreadable_skill_named(names, skill),
+            None => context.unreadable_skill(skill),
+        }))
     }
 
     /// `error` from opening `skills` outside a pull (the migration, its
@@ -1365,7 +1463,8 @@ impl EncryptionContext {
     /// (`content_failure`). The page is one `Crypt` request; only when it
     /// fails that way is it bisected (`open_or_hold`) to find the rows to
     /// hold. Rows the relay served in plain text, or under a retired or
-    /// unlisted kid, are dropped first (`without_unreadable`). Any other
+    /// unlisted kid (their files, or a project hash this host can't name),
+    /// are dropped first (`readable_skills`). Any other
     /// failure fails the page: a locked agent, or a listed kid whose `K`
     /// this device doesn't hold yet (it stops, with the way to get the key,
     /// rather than skip rows it could read later). `names` is
@@ -1373,7 +1472,7 @@ impl EncryptionContext {
     pub fn open_pulled_skills(&self, skills: Vec<Skill>, names: &std::sync::OnceLock<ProjectNames>) -> Result<Vec<PulledSkill>> {
         #[cfg(test)]
         if self.mode == EncryptionMode::Off { return Ok(skills.into_iter().map(PulledSkill::Row).collect()); }
-        let skills = self.without_unreadable(skills, "skill versions", Self::unreadable_skill);
+        let skills = self.readable_skills(skills, names)?;
         let opened = self.open_or_hold(&skills, names).map_err(with_key_guidance)?;
         skills.into_iter().zip(opened)
             .map(|(skill, opened)| Ok(match opened {
@@ -1473,13 +1572,40 @@ impl EncryptionContext {
 
     /// The name of the `h1.` project `hash` from `names`. Without one, a
     /// well-formed hash stays as it is when `keep_unresolved`; anything else
-    /// fails the page.
+    /// fails the page (`unknown_project`).
     fn project_name(&self, names: Option<&crate::memory::project_names::ProjectNames>, hash: String, keep_unresolved: bool) -> Result<String> {
         match names.and_then(|names| names.name(&self.data_account, &hash)) {
             Some(name) => Ok(name.to_string()),
-            None if !keep_unresolved => bail!(UNKNOWN_PROJECT),
+            None if !keep_unresolved => bail!(self.unknown_project(&hash)),
             None if !is_unresolved_project(&hash) => bail!(MALFORMED_PROJECT),
             None => Ok(hash),
+        }
+    }
+
+    /// The error of a strict open (a migration's rewrite, a restored
+    /// version) that meets the project hash `hash` it can't name. It names
+    /// the hash's kid when the hash is well formed (nothing else of the
+    /// relay's text), so a failing pass says which key's rows it was. Under
+    /// a kid this host holds and hasn't retired (or while the agent is
+    /// locked): the name is unknown here, and a device that used it records
+    /// it. Under one it lacks (listed but its `K` not held, or retired only
+    /// failing closed): no name can be learned until it holds the key, so
+    /// it says so. Under one it drops: never learned here (a row like that
+    /// is dropped before the opening, `drops_project`).
+    fn unknown_project(&self, hash: &str) -> String {
+        let Some(kid) = atem_client::project::kid_of_project_hash(hash) else {
+            return format!("{UNKNOWN_PROJECT}; {UNKNOWN_PROJECT_ADVICE}");
+        };
+        if self.locked || self.hashable.iter().any(|held| held == kid) {
+            format!("{UNKNOWN_PROJECT} (a project hash under {kid}); {UNKNOWN_PROJECT_ADVICE}")
+        } else if self.drops_kid(hash, "h1") {
+            format!(
+                "{UNKNOWN_PROJECT} (a project hash under {kid}, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
+            )
+        } else {
+            format!(
+                "this host lacks key {kid} (or can't use it now), which an encrypted project name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again"
+            )
         }
     }
 
@@ -1521,7 +1647,12 @@ impl EncryptionContext {
             match names.name(account, hash) {
                 Some(name) => naming.named.push((hash.clone(), name.to_string())),
                 None if !self.should_encrypt()
-                    || atem_client::project::kid_of_project_hash(hash) != self.kid.as_deref() => naming.stale.push(hash.clone()),
+                    || atem_client::project::kid_of_project_hash(hash) != self.kid.as_deref() => {
+                    if self.drops_project(&names, hash) {
+                        naming.dropped.push(hash.clone());
+                    }
+                    naming.stale.push(hash.clone())
+                }
                 None => {}
             }
         }
@@ -1609,7 +1740,11 @@ impl EncryptionContext {
     /// one. A hash under a listed kid this host doesn't hold isn't left: the
     /// row fails the pass as any row under that kid does (its content can't
     /// be opened either), with the way to get the key, never counted as a
-    /// project this host never used.
+    /// project this host never used. Nor is a hash `names` can't name under
+    /// a kid this host drops (unlisted, or retired by an applied `on`): this
+    /// host can never learn its name, so its row is dropped unread before
+    /// this is asked (`drops_project`), never counted; a host that recorded
+    /// the name migrates it.
     pub fn leaves(&self, names: &ProjectNames, project: &str) -> bool {
         !self.names_project(names, project)
             && atem_client::project::kid_of_project_hash(project)
@@ -1758,7 +1893,11 @@ async fn live_context(
 /// left as it is (never rewritten or dropped) and counted: the rows left,
 /// the report's `remaining` (a host that can name them, or the
 /// project-name directory, finishes them; a later pass after this host
-/// learns the names too). It reads the project-name directory first
+/// learns the names too). One whose project hash it can't name and is
+/// under a kid this host drops (unlisted, or retired by an applied `on`)
+/// is dropped unread instead, never counted: this host can never learn
+/// that name (`EncryptionContext::drops_project`), and a host that recorded
+/// it migrates the row. It reads the project-name directory first
 /// (`project_directory`), whose names it hashes under the rows' kids. Vault
 /// fields carry no project, so a vault (the directory too) migrates whole.
 /// `None` when no `enabling` state counts. A kid that
@@ -2038,6 +2177,60 @@ mod tests {
         assert!(error.contains("unknown on this Atem"), "{error}");
     }
 
+    /// A strict open (a migration's rewrite, a restored version) that meets
+    /// a project hash this Atem can't name names the hash's kid, so a
+    /// failing pass says which key's rows it was; a hash that isn't well
+    /// formed names none (nothing of the relay's text is repeated). Under a
+    /// listed kid whose `K` this host doesn't hold, it says the host lacks
+    /// that key (a device that used the project can't help: no name can be
+    /// learned under it here); under one it drops, that no name can be
+    /// learned for it here.
+    #[test]
+    fn an_unknown_project_names_its_hash_kid() {
+        let dir = tempfile::tempdir().unwrap();
+        let (device, context) = device(dir.path(), EncryptionMode::On);
+        let hex = "ab".repeat(32);
+        let hash = format!("h1.0123abcd.{hex}");
+        let fact = Memory { id: "mem-9".into(), project: hash.clone(), ..Memory::default() };
+        assert_eq!(
+            context.decrypt_memory(fact).unwrap_err().to_string(),
+            "encrypted project name is unknown on this Atem (a project hash under 0123abcd); sync from a device that used it first"
+        );
+        let skill = Skill {
+            scope: crate::memory::model::Scope::Project,
+            project: hash,
+            name: "gone".into(),
+            version: 1,
+            content_hash: String::new(),
+            files: BTreeMap::new(),
+            source_agent: "test".into(),
+            source_machine: "mac".into(),
+            created_at: 1,
+            deleted: true,
+            seq: 1,
+        };
+        let error = context.decrypt_skills(vec![skill.clone()]).unwrap_err().to_string();
+        assert!(error.starts_with("encrypted project name is unknown on this Atem (a project hash under 0123abcd); "), "{error}");
+        assert_eq!(context.unknown_project("h1.0123abcd.ff"), "encrypted project name is unknown on this Atem; sync from a device that used it first");
+        assert_eq!(context.unknown_project("h1.not a kid.x"), "encrypted project name is unknown on this Atem; sync from a device that used it first");
+        assert_eq!(
+            context.unknown_project(&format!("h1.deadbeef.{hex}")),
+            "encrypted project name is unknown on this Atem (a project hash under deadbeef, a key this host doesn't list or that an `on` retired: no name can be learned for it here)"
+        );
+        // A listed kid whose `K` this host doesn't hold.
+        crate::memory::fake_astation::make_listed(&device.paths, &device.server.astation, "89abcdef");
+        let lacking =
+            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert!(lacking.listed.iter().any(|kid| kid == "89abcdef") && !lacking.hashable.iter().any(|kid| kid == "89abcdef"));
+        let unheld = format!("h1.89abcdef.{hex}");
+        let lacks = "this host lacks key 89abcdef (or can't use it now), which an encrypted project name is hashed under; usually a key rotation it hasn't received yet: run `atem cred unlock` to receive the key, then sync again";
+        let fact = Memory { id: "mem-10".into(), project: unheld.clone(), ..Memory::default() };
+        assert_eq!(lacking.decrypt_memory(fact).unwrap_err().to_string(), lacks);
+        let error = lacking.decrypt_skills(vec![Skill { project: unheld, ..skill }]).unwrap_err().to_string();
+        assert!(error.starts_with(lacks), "{error}");
+    }
+
     /// A pulled page keeps a project hash this Atem can't name (unresolved)
     /// instead of failing; everything else still fails the page.
     #[test]
@@ -2128,6 +2321,10 @@ mod tests {
             skip_line("vault entries", Unreadable::Kid, 1),
             "atem: skipped at least 1 vault entries sealed under a key this host doesn't list or that an `on` retired (a verified host never reads them: encryption is the only mode)"
         );
+        assert_eq!(
+            skip_line("memory rows", Unreadable::Project, 6),
+            "atem: skipped at least 6 memory rows under a project this host can't name, hashed under a key it doesn't list or that an `on` retired (it can never learn that name; a host that recorded it keeps them)"
+        );
     }
 
     /// What a verified host drops unread, in a pull and a migration alike
@@ -2135,9 +2332,15 @@ mod tests {
     /// plain text, and a field it would open under a kid the list doesn't
     /// name or one an applied `on` retired. A kid retired only failing
     /// closed (the floor not reading) is never dropped: its rows don't open,
-    /// and the pull stops or the pass fails. A project hash under an earlier
-    /// kid stays (a project no host can name keeps its old hash), and
-    /// nothing is judged by kid while the agent is locked.
+    /// and the pull stops or the pass fails. A project hash is judged with
+    /// project_names.json (`unreadable_memory_named`): one this host can't
+    /// name under a kid `on` retired or the list doesn't name drops its
+    /// row, also when it is the row's only sealed field (it can never learn
+    /// that name), and so does a malformed one whose "kid" isn't listed;
+    /// one it names (recorded under any kid) keeps it, and so does one
+    /// under an earlier listed kid that no `on` retired (a project no host
+    /// can name yet keeps its old hash). Nothing is judged by kid while the
+    /// agent is locked.
     #[test]
     fn plain_text_and_retired_or_unlisted_kids_are_unreadable() {
         let dir = tempfile::tempdir().unwrap();
@@ -2161,15 +2364,64 @@ mod tests {
             project,
             ..memory("mem-1", "", "x")
         };
+        // No name recorded, and the name recorded under the retired kid.
+        let none = ProjectNames::default();
+        crate::memory::project_names::remember(
+            &device.paths.project_names,
+            &context.data_account,
+            vec![(hash("00112233"), "github.com/agora/known".into())],
+        )
+        .unwrap();
+        let known = context.project_names().unwrap();
         assert_eq!(
             context.unreadable_memory(&row(sealed("0123abcd"), hash("0123abcd"))),
             None
         );
         assert_eq!(
+            context.unreadable_memory_named(&none, &row(sealed("0123abcd"), hash("0123abcd"))),
+            None
+        );
+        assert_eq!(
             context.unreadable_memory(&row(sealed("0123abcd"), hash("00112233"))),
             None,
-            "an earlier kid's project hash stays"
+            "what is opened only: the project hash is judged with the names"
         );
+        assert_eq!(
+            context.unreadable_memory_named(&none, &row(sealed("0123abcd"), hash("00112233"))),
+            Some(Unreadable::Project),
+            "a project hash this host can't name under a kid `on` retired: it never will"
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&known, &row(sealed("0123abcd"), hash("00112233"))),
+            None,
+            "a host that recorded the name keeps the row (a migration moves it)"
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&none, &row(String::new(), hash("00112233"))),
+            Some(Unreadable::Project),
+            "also when it is the row's only sealed field"
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&known, &row(String::new(), hash("00112233"))),
+            None
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&none, &row(String::new(), hash("deadbeef"))),
+            Some(Unreadable::Project),
+            "or under an unlisted kid"
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&none, &row(String::new(), "h1.deadbeef.x".into())),
+            Some(Unreadable::Project),
+            "a malformed hash whose kid isn't listed"
+        );
+        assert_eq!(
+            context.unreadable_memory_named(&none, &row(sealed("00112233"), hash("00112233"))),
+            Some(Unreadable::Kid),
+            "the content's reason first"
+        );
+        assert!(context.skips_memory(&none, &row(String::new(), hash("00112233"))));
+        assert!(!context.skips_memory(&known, &row(String::new(), hash("00112233"))));
         assert_eq!(
             context.unreadable_memory(&row(sealed("00112233"), String::new())),
             Some(Unreadable::Kid),
@@ -2185,7 +2437,7 @@ mod tests {
             Some(Unreadable::Plain)
         );
         assert!(
-            context.skips_memory(&row(sealed("00112233"), String::new())),
+            context.skips_memory(&known, &row(sealed("00112233"), String::new())),
             "a migration skips it too"
         );
         assert_eq!(context.unreadable_vault_field(&sealed("0123abcd")), None);
@@ -2231,6 +2483,45 @@ mod tests {
             context.unreadable_skill(&skill("SKILL.md".into(), sealed("0123abcd"))),
             Some(Unreadable::Plain)
         );
+        // A version with no files (a deleted skill's): its project hash is
+        // its only sealed field, and judged as any.
+        let bare = |project: String| Skill {
+            scope: Scope::Project,
+            project,
+            files: BTreeMap::new(),
+            deleted: true,
+            ..skill(String::new(), String::new())
+        };
+        assert_eq!(context.unreadable_skill_named(&none, &bare(hash("0123abcd"))), None);
+        assert_eq!(context.unreadable_skill(&bare(hash("00112233"))), None);
+        assert_eq!(
+            context.unreadable_skill_named(&none, &bare(hash("00112233"))),
+            Some(Unreadable::Project),
+            "a project hash it can't name under a kid `on` retired"
+        );
+        assert_eq!(context.unreadable_skill_named(&known, &bare(hash("00112233"))), None);
+        assert_eq!(
+            context.unreadable_skill_named(&none, &bare(hash("deadbeef"))),
+            Some(Unreadable::Project),
+            "unlisted"
+        );
+        assert_eq!(
+            context.unreadable_skill_named(&none, &Skill {
+                project: hash("00112233"),
+                ..skill(sealed("0123abcd"), sealed("0123abcd"))
+            }),
+            Some(Unreadable::Project),
+            "its files under the current kid change nothing"
+        );
+        assert!(context.skips_skill(&none, &bare(hash("00112233"))));
+        // project_names.json records the name of `hash("00112233")` only.
+        let unrecorded = format!("h1.00112233.{}", "cd".repeat(32));
+        assert!(context.decrypt_skill(bare(hash("00112233"))).is_ok(), "named: read");
+        let error = context.decrypt_skill(bare(unrecorded)).unwrap_err().to_string();
+        assert!(
+            error.contains("under a project this host can't name") && error.contains("which a verified host never reads"),
+            "{error}"
+        );
         let error = context
             .decrypt_skill(skill(sealed("deadbeef"), sealed("deadbeef")))
             .unwrap_err()
@@ -2265,9 +2556,30 @@ mod tests {
             failing_closed.unreadable_memory(&row(sealed("0123abcd"), String::new())),
             None
         );
-        assert!(!failing_closed.skips_memory(&row(sealed("0123abcd"), String::new())));
+        assert!(!failing_closed.skips_memory(&none, &row(sealed("0123abcd"), String::new())));
+        assert_eq!(
+            failing_closed.unreadable_memory_named(&none, &row(String::new(), hash("0123abcd"))),
+            None,
+            "nor by its project hash"
+        );
         std::fs::remove_dir(&device.paths.retired_kids).unwrap();
         std::fs::write(&device.paths.retired_kids, floor).unwrap();
+        // An earlier listed kid that no `on` retired: its project hash stays
+        // (a project no host can name yet keeps its old hash, and is left).
+        let rotated =
+            EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
+                .unwrap();
+        assert_eq!(rotated.retired_by_on, ["00112233"]);
+        assert_eq!(
+            rotated.unreadable_memory_named(&none, &row(sealed("89abcdef"), hash("0123abcd"))),
+            None,
+            "an earlier listed kid's project hash stays"
+        );
+        assert_eq!(rotated.unreadable_skill_named(&none, &bare(hash("0123abcd"))), None);
+        assert_eq!(
+            rotated.unreadable_memory_named(&none, &row(String::new(), hash("00112233"))),
+            Some(Unreadable::Project)
+        );
         device.agent.lock_keys().unwrap();
         let locked =
             EncryptionContext::for_astation_live(ASTATION_ID, &device.paths, device.agent.clone())
@@ -2276,6 +2588,10 @@ mod tests {
             locked.unreadable_memory(&row(sealed("deadbeef"), String::new())),
             None,
             "not while locked"
+        );
+        assert_eq!(
+            locked.unreadable_memory_named(&none, &row(String::new(), hash("deadbeef"))),
+            None
         );
         assert_eq!(
             locked.unreadable_memory(&row("planted".into(), String::new())),
@@ -2633,8 +2949,9 @@ mod tests {
         let sum = |costs: Vec<Cost>| costs.into_iter().fold(Cost::default(), |a, b| a + b);
 
         // A project pulled as a hash this Atem can't name goes out as it
-        // came: no keyed hash, in the cost as in the requests.
-        let unnamed = format!("h1.89abcdef.{}", "ab".repeat(32));
+        // came: no keyed hash, in the cost as in the requests. Under the
+        // listed kid: a hash under an unlisted one drops its row unread.
+        let unnamed = format!("h1.0123abcd.{}", "ab".repeat(32));
         let memories: Vec<Memory> = (0..40).map(|i| {
             let project = match i % 4 { 0 | 2 => "github.com/agora/atem", 1 => unnamed.as_str(), _ => "" };
             memory(&format!("mem-{i}"), project, &"fact ".repeat(i + 1))

@@ -114,10 +114,6 @@ pub enum ClientMsg {
     },
     /// → `sessions`
     List,
-    Tag {
-        action: TagOp,
-        name: Option<String>,
-    },
     MessageSend {
         request: super::collab::SendRequest,
     },
@@ -216,14 +212,6 @@ pub struct UnknownTask {
     pub at_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TagOp {
-    Add,
-    Remove,
-    List,
-}
-
 /// The Astation operations a client may ask the runtime to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -303,7 +291,6 @@ impl ClientMsg {
             ClientMsg::Reclaim { .. } => "reclaim",
             ClientMsg::ApprovalsAnswered { .. } => "approvals_answered",
             ClientMsg::List => "list",
-            ClientMsg::Tag { .. } => "tag",
             ClientMsg::MessageSend { .. } => "message_send",
             ClientMsg::MessageReply { .. } => "message_reply",
             ClientMsg::MessageComplete { .. } => "message_complete",
@@ -342,8 +329,6 @@ impl ClientMsg {
 /// One session as `list`, `launched` and `attached` describe it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub self_tags: Vec<String>,
     pub id: String,
     pub provider: String,
     pub cwd: PathBuf,
@@ -487,15 +472,13 @@ pub struct RuntimeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clock: Option<String>,
     /// The control feeds' line (host-work-v1 §11.4, `HostBridge::
-    /// feeds_status`): with the control feeds on (opted in, or controls
-    /// only: an opted-out host that keeps something of an earlier opt-in,
-    /// or a store that can't be read at the start), or a control state that
+    /// feeds_status`): while the host keeps a control state, or one that
     /// doesn't read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feeds: Option<String>,
     /// The delegated tasks' line (host-work-v1 §11.6 "On the host"): only
-    /// while something is delegated (`host.delegated` on, a delegated task
-    /// open, or an outcome unresolved).
+    /// on a host with a pinned device list, or while a delegated task is
+    /// open or an outcome unresolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegated: Option<DelegatedStatus>,
     /// The created workspaces' line (designs/agent-workspaces.md §3,
@@ -503,20 +486,6 @@ pub struct RuntimeStatus {
     /// and a created workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspaces: Option<WorkspacesStatus>,
-    /// The host senders' line (host-work-v1 §11, `HostBridge::
-    /// host_senders_status`): only on a host that runs the control feeds
-    /// without having opted in (`HostMode::ControlsOnly`), what it keeps
-    /// and what ends it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_senders: Option<String>,
-    /// The runtime runs the host encryption key's machinery
-    /// (`HostFeatures::host_key`: `host.senders` or `host.native_mail`,
-    /// decided at its start: the `[delegated]` or `[host_senders]` opt-in,
-    /// or the debug hook; designs/offline-tasks.md §3.1), so it keeps the
-    /// key file reconciled with its device list: `atem status` shows `Host
-    /// key:` from that file only then.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_key: bool,
     /// Unlock custody's line (e2e-encryption.md "Unlock custody (#234)";
     /// the custody plan's row 9, `HostBridge::custody_status`): only while
     /// custody runs (a pinned list; every build since the cutover):
@@ -580,7 +549,7 @@ pub struct WorkspacesStatus {
 }
 
 /// `atem message cancel` or `complete` of a task on another host (host
-/// senders, with `host.senders` on): its host and what became of the stop.
+/// senders): its host and what became of the stop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteStop {
     pub host: String,
@@ -604,6 +573,9 @@ pub enum StopOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+// One message at a time is built and encoded at once: the variants' sizes
+// don't matter.
+#[allow(clippy::large_enum_variant)]
 pub enum RuntimeMsg {
     Welcome {
         protocol: u32,
@@ -655,14 +627,10 @@ pub enum RuntimeMsg {
     Sessions {
         sessions: Vec<SessionSummary>,
     },
-    Tags {
-        session_id: String,
-        tags: Vec<String>,
-    },
     MessageSent {
         message_id: String,
         /// The hosts a `project:` fan-out skipped, each `<host>: <why>`
-        /// (host senders, with `host.senders` on).
+        /// (host senders).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         skipped: Vec<String>,
     },
@@ -935,7 +903,6 @@ mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            self_tags: vec![],
             worker_build: None,
         }
     }

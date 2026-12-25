@@ -61,24 +61,6 @@ pub enum MenuAction {
     Exit,
 }
 
-/// Whether this runtime's host is paired as the link rules read it
-/// ([`App::paired_host`]): a host with a device list (`device_list`: one
-/// pinned, whose route proof, custody's puts and Station calls go over the
-/// relay, or device-list files that exist but don't open while a pairing
-/// record exists, which fail closed: a host that was paired never takes the
-/// local link because its list can't be read; see
-/// [`device_list_files_pair`]), or one that reads its Station's control feed
-/// (`HostFeatures::controls`: opted in, or opted out with a control state
-/// kept). Such a host connects only through the relay (the owner's decision
-/// of 2026-12-20: Astation dropped its local Station proxy, #234
-/// 7879564098; `App::set_paired_host`).
-pub fn paired_host_for(
-    features: crate::runtime::test_hooks::HostFeatures,
-    device_list: bool,
-) -> bool {
-    features.controls || device_list
-}
-
 /// Whether this profile's device-list files pair the host for the link
 /// rules before its list opens (the runtime's start), or where it can't
 /// open one (no profile: config.toml doesn't load): any device-list file
@@ -136,16 +118,10 @@ pub struct App {
     /// The host route state the broker keeps current (§R9.7b): the relay
     /// link answers the relay's `host_challenge` from it.
     pub host_route: crate::session_protocol::r9::route::RouteHandle,
-    /// Host-work feature settings from runtime startup, shared with the broker.
-    pub host_features: crate::runtime::test_hooks::HostFeatures,
-    /// The mode runtime startup decided them by, and why (`atem status`'s
-    /// `Host senders:` line keeps the start's reason).
-    pub host_mode: Option<crate::runtime::host_work::HostMode>,
     /// Inside `atem runtime`, the host is paired as the link rules read it
-    /// (see [`paired_host_for`]: a device list pinned, device-list files
-    /// that don't open while a pairing record exists, or the control feeds
-    /// on): it connects only through
-    /// the relay (the owner's decision of 2026-12-20: Astation dropped its
+    /// (a device list pinned, or device-list files that don't open while a
+    /// pairing record exists, which fail closed: [`device_list_files_pair`]):
+    /// it connects only through the relay (the owner's decision of 2026-12-20: Astation dropped its
     /// local Station proxy): the connect loop skips the local step and a
     /// local link up then is dropped (`app/relay_only.rs`). Read when a connect
     /// starts; the broker sets it again at every pass, as a list is pinned
@@ -163,8 +139,7 @@ pub struct App {
     /// Astation operation runs (`hosted::App::route_reconnect_due`): when
     /// that happened.
     pub route_reconnect: Option<Instant>,
-    /// With the control feeds on (opted in, or controls only), the host's
-    /// identity changed while its link was up (a re-verify on the live link,
+    /// The host's identity changed while its link was up (a re-verify on the live link,
     /// a new trust generation, account or genesis), or, in every build, the
     /// relay link's route found another route identity at a fresh challenge
     /// (§R9.7b): that link's socket is reconnected once, so the next one is
@@ -262,8 +237,6 @@ impl App {
             astation_reconnect: true,
             hosted: None,
             host_route: crate::session_protocol::r9::route::new_handle(),
-            host_features: Default::default(),
-            host_mode: None,
             paired_host: false,
             link_pairing: None,
             route_reconnect: None,
@@ -541,12 +514,12 @@ impl App {
         self.astation_connect_rx = Some(rx);
         let host_route = self.host_route.clone();
         let paired_host = self.paired_host;
-        let host_features = self.host_features;
         let src = crate::profile::Sources {
             config: config.clone(),
             paths: crate::paths::ProfilePaths::default_paths(),
             query_agent: false,
             runtime: None,
+            service: None,
         };
         tokio::spawn(async move {
             // Connection priority:
@@ -558,7 +531,7 @@ impl App {
             let local_url = config.astation_ws();
             let mut client = crate::websocket_client::AstationClient::new()
                 .with_profile(src.clone())
-                .with_runtime_host_features(host_features);
+                .for_runtime();
 
             // A refused or missing saved session is worth telling a
             // pairing or unlock that waits for this link.
@@ -620,7 +593,7 @@ impl App {
             if let Some(relay_code) = room {
                 let mut relay_client = crate::websocket_client::AstationClient::new()
                     .with_profile(src)
-                    .with_runtime_host_features(host_features)
+                    .for_runtime()
                     .with_host_route(host_route);
                 match relay_client
                     .connect_relay_identity_without_pairing(&relay_url, &relay_code)
@@ -1151,7 +1124,6 @@ mod tests {
             rows: 24,
             cols: 80,
             generation: "g".into(),
-            self_tags: vec![],
             worker_build: None,
         };
         app.runtime_sessions = vec![
@@ -1163,30 +1135,6 @@ mod tests {
         app.rebuild_menu();
         assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (2 running)");
         assert_eq!(app.selected_index, 6); // clamped to last valid index
-    }
-
-    /// Which runtimes' hosts are paired as the link rules read it (and so
-    /// connect only through the relay): with the control feeds on, whatever
-    /// the list; with a pinned device list; otherwise none.
-    #[test]
-    fn the_paired_host_is_the_control_feeds_or_a_pinned_list() {
-        use crate::runtime::test_hooks::HostFeatures;
-        let controls = HostFeatures {
-            controls: true,
-            ..HostFeatures::default()
-        };
-        for (features, pinned, answers) in [
-            (HostFeatures::default(), false, false),
-            (HostFeatures::default(), true, true),
-            (controls, false, true),
-            (controls, true, true),
-        ] {
-            assert_eq!(
-                paired_host_for(features, pinned),
-                answers,
-                "{features:?} pinned {pinned}"
-            );
-        }
     }
 
 }

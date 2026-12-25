@@ -1778,10 +1778,9 @@ mod deferrals {
 
     /// Design I.4.3 ("Deferred entries"), host-work-v1 §11.6: a carriage
     /// that stops at a deferred entry is recorded (its `seq`, and when the
-    /// wait it depends on ends), kept beside `membership_applied` only with
-    /// `host.delegated` on (`set_persist_deferred`), read back at a start,
-    /// and ended by a carriage that commits past it or by the end of the
-    /// wait (here another manager's approval).
+    /// wait it depends on ends), kept beside `membership_applied`, read back
+    /// at a start, and ended by a carriage that commits past it or by the end
+    /// of the wait (here another manager's approval).
     #[test]
     fn a_deferred_carriage_is_recorded_kept_and_cleared() {
         let (rig, mut log) = list();
@@ -1798,9 +1797,6 @@ mod deferrals {
         assert_eq!(stop.seq, host.head().seq + 1);
         assert_eq!(stop.on, Some(recovery_hash));
         assert_eq!(stop.until_ms, now.wall_ms + RECOVERY_WAIT_MS);
-        // Without the hook nothing is written; with it, kept at once.
-        assert!(!rig.exists(DlFile::Deferred));
-        host.set_persist_deferred(true);
         assert!(rig.exists(DlFile::Deferred));
         // Carried again (nothing new appended): still the same deferral.
         let again = host.apply_carriage(&[strict(&deferred)], &now, &mut f);
@@ -1810,7 +1806,6 @@ mod deferrals {
         drop(host);
         let mut host = open(&rig);
         assert_eq!(host.deferred_stop(), Some(stop));
-        host.set_persist_deferred(true);
         // The Mac approves the recovery: the wait ended, the deferral too,
         // and its file goes.
         let approve = log.append(
@@ -1833,7 +1828,6 @@ mod deferrals {
         let recovery = log.recovery_add("dev-new");
         let deferred = by_the_pending(&log);
         let mut host = open(&rig);
-        host.set_persist_deferred(true);
         let mut f = RecFences::default();
         host.apply_carriage(&[strict(&recovery), strict(&deferred)], &host_now(), &mut f);
         let stop = host.deferred_stop().unwrap();
@@ -1866,44 +1860,34 @@ mod deferrals {
             .collect()
     }
 
-    /// Hook off = main (Task 19 review I1): a carriage that stops at a
-    /// deferred entry writes no new runtime.log line and no file without
-    /// `host.delegated`. With it, one line per change of where it stopped
-    /// (`seq`, `on`): carried again at a moment whose wall and monotonic
-    /// clocks moved 1 ms apart (its estimated end moves with them), nothing
-    /// more is logged or written.
+    /// One line per change of where a carriage stopped at a deferred entry
+    /// (`seq`, `on`; Task 19 review I1): carried again at a moment whose
+    /// wall and monotonic clocks moved 1 ms apart (its estimated end moves
+    /// with them), nothing more is logged or written.
     #[test]
-    fn a_deferral_logs_once_per_entry_and_only_with_the_hook() {
-        for hook in [false, true] {
-            let (rig, mut log) = list();
-            let recovery = log.recovery_add("dev-new");
-            let deferred = by_the_pending(&log);
-            let mut host = open(&rig);
-            host.set_persist_deferred(hook);
-            deferral_lines();
-            let mut f = RecFences::default();
-            let first = host_now();
-            host.apply_carriage(&[strict(&recovery), strict(&deferred)], &first, &mut f);
-            let stop = host.deferred_stop().expect("stopped at the deferred entry");
-            let written = rig.read(DlFile::Deferred);
-            // Later, its wall clock 1 ms further than its monotonic clock.
-            let later = HostNow {
-                wall_ms: first.wall_ms + 1_001,
-                mono_ms: first.mono_ms + 1_000,
-                boot_id: first.boot_id.clone(),
-            };
-            host.apply_carriage(&[strict(&deferred)], &later, &mut f);
-            assert_eq!(host.deferred_stop(), Some(stop), "the same entry");
-            assert_eq!(rig.read(DlFile::Deferred), written, "not written again");
-            let lines = deferral_lines();
-            if hook {
-                assert_eq!(lines.len(), 1, "{lines:?}");
-                assert!(written.is_some());
-            } else {
-                assert!(lines.is_empty(), "{lines:?}");
-                assert!(written.is_none());
-            }
-        }
+    fn a_deferral_logs_once_per_entry() {
+        let (rig, mut log) = list();
+        let recovery = log.recovery_add("dev-new");
+        let deferred = by_the_pending(&log);
+        let mut host = open(&rig);
+        deferral_lines();
+        let mut f = RecFences::default();
+        let first = host_now();
+        host.apply_carriage(&[strict(&recovery), strict(&deferred)], &first, &mut f);
+        let stop = host.deferred_stop().expect("stopped at the deferred entry");
+        let written = rig.read(DlFile::Deferred);
+        assert!(written.is_some());
+        // Later, its wall clock 1 ms further than its monotonic clock.
+        let later = HostNow {
+            wall_ms: first.wall_ms + 1_001,
+            mono_ms: first.mono_ms + 1_000,
+            boot_id: first.boot_id.clone(),
+        };
+        host.apply_carriage(&[strict(&deferred)], &later, &mut f);
+        assert_eq!(host.deferred_stop(), Some(stop), "the same entry");
+        assert_eq!(rig.read(DlFile::Deferred), written, "not written again");
+        let lines = deferral_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
     /// The fences a commit brings in the order the session host sees them.

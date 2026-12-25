@@ -30,7 +30,7 @@ cargo test -p atem-core -p atem-core-ffi       # token library and C ABI
 cargo test                         # everything (slow)
 
 python3 -I scripts/check-r9-vectors.py designs/protocol/fixtures    # independent check of the shared vectors
-python3 -I scripts/gen-<cred|custody|key>-vectors.py --check <file> # a generator's vectors (without --check it writes the file)
+python3 -I scripts/gen-<cred|custody|key|repos>-vectors.py --check <file>   # a generator's vectors (without --check it writes the file)
 ./scripts/check-atem-client-bindings.sh [kotlin] [wasm] [swift] [e2e]   # binding conformance (KOTLINC, JNA_JAR, WASM_BINDGEN from env)
 ./scripts/check-atem-core-ffi.sh                # atem-core's C ABI from C (and Swift on macOS)
 ./scripts/ci-debug-hooks.sh <1|2> [--dry-run]   # CI's debug-only tests, in two shards
@@ -68,21 +68,22 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | CLI entry and commands | `src/main.rs`, `cli.rs`, `repl.rs` | |
 | `atem status`, `atem --version` (read-only) | `src/status.rs`, `version.rs` | |
 | Runtime (the broker), its local protocol, workers | `src/runtime/{mod,server,protocol,client,commands,broker,adopt}.rs`, `worker*.rs` | `agent-runtime.md` |
+| The per-user service that starts the runtime with the machine | `src/service.rs` | `agent-hosting.md` |
 | Session host: sessions, leases, receipts, journal | `src/session_protocol/`, `src/runtime/host_bridge.rs` | `protocol/atem-session-v1.md` |
-| Device list, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/` | `account-trust.md`, the r9 appendix of `protocol/atem-session-v1.md` |
+| Device list, projects, r9 channel admission, push hints, host route | `src/session_protocol/{membership,r9}/` | `account-trust.md`, `projects.md`, the r9 appendix of `protocol/atem-session-v1.md` |
 | Astation link: connect, authentication, relay only, the selected Station | `src/app.rs`, `app/`, `websocket_client.rs`, `station_route.rs` | `astation-connection.md`, `protocol/station-route-v1.md` |
 | Pairing and device verification | `src/pairing.rs`, `pairing_wire.rs`, `pair_verify.rs`, `memory/verification.rs`, `runtime/ops.rs` | `astation-connection.md`, `e2e-encryption.md` |
 | Agent PTY and the shared terminal | `src/pty_session.rs`, `pty_open.rs`, `terminal_share.rs`, `tui/` | `shared-terminal.md` |
 | Agent chat and approvals (Claude and Codex adapters, the hook script) | `src/chat/`, `runtime/worker_chat.rs`, `runtime/worker_approvals.rs` | `agent-chat-host.md`, `agent-chat-api.md` |
 | Hosting: `runtime.toml`, remote launch, tasks, messages, attachments | `src/runtime/host_work*.rs`, `host_attachments.rs`, `turn_results.rs` | `agent-hosting.md`, `protocol/atem-host-work-v1.md`, `task-results.md`, `task-delete.md` |
-| Delegated work, host senders, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `delegated-host-work.md`, `offline-tasks.md` |
+| Delegated work, messages between hosts, mailboxes, control feeds | `src/runtime/delegated/`, `host_clock/` | `messages-and-tasks.md`, `offline-tasks.md`, `protocol/atem-host-work-v1.md` |
 | Agent workspaces | `src/runtime/workspaces/`, `workspace_*.rs` | `agent-workspaces.md` |
 | Sign-in modes, models, the `credentials` launch mode | `src/runtime/{agent_auth*,sign_in,session_model*,cred_launch,worker_creds,key_proxy}.rs` | `agent-auth.md` |
-| Local agent collaboration (`atem agent tag`, `atem message`) | `src/runtime/collab*.rs` | `agent-collaboration.md` |
-| Atem Memory, skills, sync | `src/memory/` | `atem-memory.md` |
+| Messages between local agents (`atem message`) | `src/runtime/collab*.rs` | `messages-and-tasks.md` |
+| Atem Memory, skills, sync | `src/memory/` | `atem-memory.md`, `memory-and-vault-scopes.md` |
 | Keys: the cred agent, unlock custody, the account key | `src/memory/` (`cred_agent.rs`, `agent_socket.rs`, `custody*.rs`, `account_keys.rs`), `src/runtime/{custody,keys}/` | `e2e-encryption.md` |
-| Account Credentials (`atem cred get`, `atem cred list`) | `src/creds/` | `e2e-encryption.md` |
-| Vault | `src/vault_client.rs` | `vault.md` |
+| Account Credentials (`atem cred get`, `atem cred list`) | `src/creds/` | `credentials.md`, `e2e-encryption.md` |
+| Vault | `src/vault_client.rs` | `vault.md`, `memory-and-vault-scopes.md` |
 | Identity, config, the profile's layout | `src/identity.rs`, `config.rs`, `paths.rs`, `profile.rs`, `records.rs`, `machine_key.rs` | `atem-identity.md` |
 | Login, tier gates, Agora API, tokens | `src/sso_auth.rs`, `credentials.rs`, `auth.rs`, `agora_api.rs`, `token.rs` | |
 | `atem serv` (rtc, convo, webhooks, files), the ConvoAI wizard | `src/web_server/`, `*_server.rs`, `convo_*.rs` | `convo.md` |
@@ -90,6 +91,8 @@ The repository is a Cargo workspace: the `atem` binary at the root and four libr
 | Shared client core (sans-I/O) and its Swift, Kotlin and WASM bindings | `crates/atem-client`, `crates/atem-client-ffi` | `protocol/atem-client-bindings.md` |
 | Debug-only test hooks | `src/runtime/test_hooks.rs` | |
 | Test support: sandbox, fake Astation, fake Station, r9 clients | `tests/support/`, `tests/r9_runner/` | `protocol/README.md` |
+
+v0.20.0 is being built against four contracts with Astation: `projects.md`, `memory-and-vault-scopes.md`, `messages-and-tasks.md` and `credentials.md`. Where the code and one of them differ, the contract is where the code is going.
 
 Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, `native/`, feature `real_rtm`).
 
@@ -100,7 +103,7 @@ Kept but unused, don't build on it: the Agora RTM wrapper (`src/rtm_client.rs`, 
 - **Remote clients come in only over r9.** Each client (an Astation app, a service, a browser grant) has its own end-to-end `atem-ch1` channel, authorized by the account's signed device list. `atem pair` pins that list. A host without a pinned list serves no remote client.
 - **A paired host reaches Astation only through the relay** (the Station). The local link is for pairing.
 - **Keys stay in the cred agent.** The hidden `atem cred-agent` holds this device's unlocked keys and does every seal and open; no reply carries a key. Memory, skills and the vault are always encrypted.
-- **Hosting is the owner's opt-in.** The private `runtime.toml` names what remote senders may launch and reach.
+- **`runtime.toml` is the owner's approval for remote launches.** The private file names the agent profiles a remote sender may launch and the folders agents may work in.
 
 ## Profile
 

@@ -1,7 +1,5 @@
 //! The sending host's side of host senders in the bridge (the delegated
-//! host-work design II.4.4, II.6; host-work-v1 §11.5), with `host.senders`
-//! on (the `[host_senders]` opt-in, or the debug-only hook; with it off,
-//! `atem message send` is exactly stage 1's): a send's plan of other hosts
+//! host-work design II.4.4, II.6; host-work-v1 §11.5): a send's plan of other hosts
 //! ([`super::send_plan`]), its delivery rows reserved with a send whose
 //! context publishes, and its envelopes sealed and enqueued in the
 //! transaction that accepts the message ([`super::remote_send`]).
@@ -39,23 +37,10 @@ pub(crate) const SEAL_UNAVAILABLE: &str =
 pub(crate) const OUTBOX_UNAVAILABLE: &str =
     "host senders' outbox unavailable; publication will retry";
 
-/// Why a message's rows to other hosts are refused when it is accepted on a
-/// runtime whose `host.senders` is off (nothing would put them).
-pub(crate) const SENDERS_OFF: &str = "host senders are off on this host";
-
 impl HostBridge {
-    /// The runtime's `host.senders` (the opt-in, or the hook's with
-    /// `host.delegated`).
-    pub(crate) fn senders_on(&self) -> bool {
-        self.features.delegated && self.features.senders
-    }
-
     /// The hosts a `project:` fan-out of `message_id` skipped, each as
     /// `<host>: <why>` (ruling R40), for the send's output.
     pub fn remote_skipped(&self, message_id: &str) -> Vec<String> {
-        if !self.senders_on() {
-            return Vec::new();
-        }
         self.outbox_store()
             .and_then(|store| remote_send::skipped(&store.db, message_id).ok())
             .unwrap_or_default()
@@ -70,19 +55,15 @@ impl HostBridge {
             .map(|l| l.membership)
     }
 
-    /// The other hosts `to` reaches (`atem_id`: this host's), with the
-    /// send's `launch`: the local part's budget and the part for them; none
-    /// with the hook off or when no selector plans another host. The store
+    /// The other hosts `to` reaches (`atem_id`: this host's): the local
+    /// part's budget and the part for them; none when no selector plans
+    /// another host. The store
     /// must be this identity's, its outbox tables made.
     pub(super) fn remote_plan(
         &mut self,
         atem_id: &str,
         to: &[String],
-        launch: bool,
     ) -> Result<Option<(Option<u32>, RemotePart)>> {
-        if !self.senders_on() {
-            return Ok(None);
-        }
         let host = self.work_host();
         let Some(list) = self.send_list() else {
             // Only selectors that can't reach another host plan without it.
@@ -103,7 +84,7 @@ impl HostBridge {
             atem_id,
             host_trust_gen: host.host_trust_gen,
         };
-        let plan = send_plan::plan(&list, me, to, launch).map_err(|e| anyhow!("{e}"))?;
+        let plan = send_plan::plan(&list, me, to).map_err(|e| anyhow!("{e}"))?;
         if plan.remote.is_empty() && plan.skipped.is_empty() {
             return Ok(None);
         }
@@ -119,8 +100,7 @@ impl HostBridge {
     /// Accepts a send to other hosts only (ruling R42; `message` has no
     /// local part): its record, counted once at the sender as stage 1
     /// counts a send, its origin, and its envelopes sealed and enqueued, in
-    /// one transaction. With `host.senders` off now it is refused whole
-    /// ([`SENDERS_OFF`]): it has no other part.
+    /// one transaction.
     pub(super) fn remote_only_accept(
         &mut self,
         atem_id: &str,
@@ -131,9 +111,6 @@ impl HostBridge {
         let (Some(part), Some(from)) = (part, message.from_session.as_deref()) else {
             bail!("invalid message content");
         };
-        if !self.senders_on() {
-            bail!(SENDERS_OFF);
-        }
         if let Some(problem) = self.collab_content_problem(message) {
             bail!("{problem}");
         }
@@ -179,8 +156,7 @@ impl HostBridge {
     }
 
     /// The envelopes of `message` (accepted, its context frozen) to `part`'s
-    /// hosts, sealed and enqueued in the accepting transaction `tx`. With
-    /// `host.senders` off now, its rows are refused with why; with no
+    /// hosts, sealed and enqueued in the accepting transaction `tx`. With no
     /// committed list or host key, [`SEAL_UNAVAILABLE`] (a send refused; a
     /// publication waiting, [`OUTBOX_UNAVAILABLE`]).
     pub(super) fn remote_seal(
@@ -190,9 +166,6 @@ impl HostBridge {
         message: &Message,
         part: &RemotePart,
     ) -> Result<()> {
-        if !self.senders_on() {
-            return remote_send::refuse_unsealed(tx, message, part, SENDERS_OFF);
-        }
         let (Some(list), Some(key)) = (self.send_list(), self.host_key.clone()) else {
             bail!(SEAL_UNAVAILABLE);
         };
@@ -210,8 +183,8 @@ impl HostBridge {
         remote_send::commit_request(tx, &sealer, message, part)
     }
 
-    /// The store the outbox writes (its tables made): none with the hook
-    /// off, or while it isn't this identity's.
+    /// The store the outbox writes (its tables made): none
+    /// while it isn't this identity's.
     pub(super) fn outbox_store(&self) -> Option<&Store> {
         let (store, identity) = self.mail_store()?;
         (self.work.mail.prepared.as_ref() == Some(&identity.host)).then_some(store)
@@ -220,9 +193,6 @@ impl HostBridge {
     /// The pass's tick: a put unanswered for 35 s retired; rows past their
     /// expiry on `D` expired, and final rows' bytes pruned once a minute.
     pub(crate) fn outbox_tick(&mut self, now_mono: u64) {
-        if !self.senders_on() {
-            return;
-        }
         if let Some(station) = self.station.as_mut() {
             station.puts.tick(now_mono);
         }
@@ -253,9 +223,6 @@ impl HostBridge {
     /// This host's puts to hand the link now: its due rows on `D`, as many
     /// as may be live.
     pub(crate) fn outbox_outgoing(&mut self) -> Vec<Call> {
-        if !self.senders_on() {
-            return Vec::new();
-        }
         let Some(now) = self.start_view().now_d_ms else {
             return Vec::new();
         };

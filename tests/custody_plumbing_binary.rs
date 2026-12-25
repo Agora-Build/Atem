@@ -1,19 +1,16 @@
 //! Unlock custody's plumbing in the real runtime (#234, the custody plan's
 //! row 7; in every build since the cutover, row 13) on a verified host
-//! with a pinned device list and no delegated opt-in
-//! (agent hosting off): the relay link's route proof with Astation in the
-//! room (the fake Station requires it; a paired host connects only through
-//! the relay since the owner's decision of 2026-12-20), the delegated clock,
-//! the Station link's device-list fetch and custody puts without the control
-//! feeds, answered by the fake Station's custody slots (tests/support/
-//! station.rs, the shared core's reference store); the same on a routed
+//! with a pinned device list: the relay link's route proof with Astation in
+//! the room (the fake Station requires it; a paired host connects only
+//! through the relay since the owner's decision of 2026-12-20), the
+//! delegated clock, the Station link's device-list fetch and custody puts,
+//! answered by the fake Station's custody slots (tests/support/station.rs,
+//! the shared core's reference store), with agent hosting off, on a routed
 //! relay link and beside delegated work; and, with no list pinned, none of
-//! it. The copies are the rotation driver's (row 9), sealed
-//! by the real cred agent (row 8), unlocked on the host's profile
-//! (tests/support/custody.rs; row 7's stand-in hook `ATEM_TEST_CUSTODY_PUTS`
-//! is gone). The host's state is read from the debug state dump and its
-//! store; its monotonic clock is moved on the debug host clock, never by
-//! waiting.
+//! it. The copies are the rotation driver's (row 9), sealed by the real cred
+//! agent (row 8), unlocked on the host's profile (tests/support/custody.rs).
+//! The host's state is read from the debug state dump and its store; its
+//! monotonic clock is moved on the debug host clock, never by waiting.
 #![cfg(target_os = "linux")]
 mod support;
 
@@ -23,7 +20,7 @@ use support::astation::{ASTATION, Event};
 use support::custody::{Rig, Setup, Via};
 use support::delegated::WAIT;
 use support::r9log::MAC;
-use support::station::HOST_NATIVE_MAIL;
+use support::station::{HOST_NATIVE_MAIL, HOST_SENDERS};
 use support::within;
 
 /// Rows of `sql` (a count) in `db`.
@@ -102,40 +99,33 @@ fn round_trip(rig: &Rig) {
 }
 
 /// The custody plan's row 7, on the relay link with Astation in the room
-/// and no delegated opt-in: the host answers the Station's challenge at
+/// and agent hosting off: the host answers the Station's challenge at
 /// connect with a relay proof (a): the fake Station's verifier of that kind
-/// takes it. Its Station link runs for custody alone (c): at a
-/// `heads` naming a newer list head it fetches the list, then the rotation
-/// driver's first copy goes as `custody_put` and the fake Station's slot
-/// answers `stored`. No `control_sync` or `control_ack` goes, for the feed
-/// the `heads` name included. The delegated clock is built (b): the store
-/// holds its row and no control table.
+/// takes it, and the host announces what it runs. At a `heads` naming a
+/// newer list head it fetches the list, then the rotation driver's first
+/// copy goes as `custody_put` and the fake Station's slot answers `stored`
+/// (c). With hosting off the store gets no control table, so no
+/// `control_sync`, `control_ack` or mailbox call goes. The delegated clock
+/// is built (b): the store holds its row.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
     ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
-fn custody_runs_on_the_relay_link_without_the_control_feeds() {
+fn custody_runs_on_the_relay_link_with_hosting_off() {
     let mut rig = Rig::start(Setup::custody(Via::Astation));
-    // (a) The relay proof: verified by the Station, no announcement.
-    rig.prove(&[]);
+    // (a) The relay proof: verified by the Station, then the announcement.
+    rig.prove(&[HOST_SENDERS, HOST_NATIVE_MAIL]);
     let proofs = rig.station().proofs().to_vec();
     assert!(proofs.last().unwrap().verdict.is_ok(), "{proofs:?}");
-    assert!(
-        rig.station().host_features().is_empty(),
-        "nothing announced"
-    );
     // (c) The device list's part: fetched up to the announced head, then
     // the first rotation's copy put and stored.
     grow_and_fetch(&mut rig);
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);
     assert!(rig.slot(MAC).is_some());
-    // Nothing of the control feeds: every call the host sent is the
-    // fetch or a put (no `control_sync`, `control_ack` or mailbox call, for
-    // the feed the `heads` name included), no feed state.
+    // Every call the host sent is the fetch or a put.
     let station = rig.dump()["station"].clone();
-    assert_eq!(station["feeds"], false, "{station}");
     assert_eq!(station["custody"]["answered"], 1, "{station}");
     assert_eq!(rig.ops(), ["membership_fetch", "custody_put"]);
     // (b) The delegated clock, with agent hosting off: its row, and no
@@ -151,13 +141,11 @@ fn custody_runs_on_the_relay_link_without_the_control_feeds() {
         ),
         0
     );
-    // `atem status` has no `Control feeds:` line: none runs.
+    // `atem status` has no `Control feeds:` line: no control state kept.
     let (out, err, _) = rig.sandbox.atem(&["status"]);
     assert!(out.contains("Local agents:"), "{out}{err}");
     assert!(!out.contains("Control feeds:"), "{out}");
     let log = rig.runtime_log();
-    assert!(!log.contains("ATEM_TEST_HOST_FEATURES"), "no hook: {log}");
-    assert!(log.contains("delegated host work: off"), "{log}");
     assert!(
         !log.contains("Station message(s) the reader refused"),
         "{log}"
@@ -181,18 +169,15 @@ fn custody_puts_go_on_a_routed_link() {
     assert_eq!(rig.ops(), ["membership_fetch", "custody_put"]);
 }
 
-/// "Whether or not delegated work is opted in": beside `host.delegated`
-/// with agent hosting on (the control feeds on, its Station link reading
-/// the feed), the feed still syncs and the gate opens, and custody's puts
-/// still go and are answered on the same link.
+/// With agent hosting on, the control feed still syncs and the gate opens,
+/// and custody's puts still go and are answered on the same link.
 #[test]
 #[cfg_attr(
     not(debug_assertions),
-    ignore = "needs the debug ATEM_TEST_HOST_FEATURES, ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
+    ignore = "needs the debug ATEM_TEST_HOST_CLOCK and ATEM_TEST_STATE_DUMP hooks"
 )]
 fn custody_puts_go_beside_delegated_work() {
     let mut setup = Setup::custody(Via::Astation);
-    setup.hook = Some("host.delegated");
     setup.hosting = true;
     let rig = Rig::start(setup);
     rig.prove(&[HOST_NATIVE_MAIL]);
@@ -202,7 +187,6 @@ fn custody_puts_go_beside_delegated_work() {
         rig.outcomes().len() == 1 && station["feed"]["open"] == true && station["list_part"] == true
     });
     assert_eq!(rig.outcomes(), ["stored"]);
-    assert_eq!(rig.dump()["station"]["feeds"], true);
     let ops = rig.ops();
     assert!(ops.iter().any(|op| op == "control_sync"), "{ops:?}");
     assert_eq!(ops.iter().filter(|op| *op == "custody_put").count(), 1);
@@ -270,7 +254,7 @@ fn a_local_link_from_before_a_pin_gives_way_to_the_relay_which_proves() {
         rig.runtime_log().contains("device list: opened at seq")
     });
     rig.link = rig.next_link(before);
-    rig.prove(&[]);
+    rig.prove(&[HOST_SENDERS, HOST_NATIVE_MAIL]);
     rig.heads();
     rig.until_complete(1);
     assert_eq!(rig.outcomes(), ["stored"]);

@@ -491,7 +491,8 @@ impl VaultClient {
                     // one, on a host whose list lags): the vault is left out
                     // of the rewrite, never blanked (review of the last
                     // round of PR B, I-1).
-                    Some(Unreadable::Kid) => return None,
+                    // (A vault field carries no project: never `Project`.)
+                    Some(Unreadable::Kid | Unreadable::Project) => return None,
                     None if under(&item.summary) && entries.is_empty() => return None,
                     None => {}
                 }
@@ -649,7 +650,8 @@ fn open_summaries(
         match encryption.unreadable_vault_field(&item.summary) {
             None => continue,
             Some(Unreadable::Plain) => plain += 1,
-            Some(Unreadable::Kid) => kid += 1,
+            // A vault field carries no project: never `Project`.
+            Some(Unreadable::Kid | Unreadable::Project) => kid += 1,
         }
         item.summary = String::new();
     }

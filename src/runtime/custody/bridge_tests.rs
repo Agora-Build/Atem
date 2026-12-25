@@ -1,21 +1,13 @@
 // Unlock custody's plumbing in the bridge (#234, the custody plan's row 7;
 // in every build since the cutover, row 13), on the local rig: what runs on
-// a host with a pinned device list, not opted in to delegated work, and
-// what doesn't.
+// a host with a pinned device list, and what doesn't without one.
 // Included into the host-work bridge's local tests (`include!`), beside
 // the rig. The transport is the binary test's
 // (`tests/custody_plumbing_binary.rs`).
 
 use crate::memory::cred_agent::CredAgentApi;
-use crate::runtime::test_hooks::HostFeatures;
 use crate::session_protocol::membership::r9log::{MAC, secret};
 use crate::session_protocol::r9::route::RouteContact;
-
-/// Custody alone (in every build since the cutover): no control feeds,
-/// nothing delegated.
-fn custody_alone() -> HostFeatures {
-    HostFeatures::default()
-}
 
 /// One pass of the rig's broker.
 fn pass(rig: &mut LocalRig) {
@@ -47,7 +39,7 @@ fn calls(sent: &mut crate::websocket_client::SentForTest) -> Vec<Value> {
 }
 
 /// The custody plan's rows 7 and 13: custody runs on a host with a pinned
-/// device list (`custody_runs`), whatever it runs besides, and on no other
+/// device list (`custody_runs`), and on no other
 /// (the rig's stand-in for a pinned list, with no list to seal for, runs
 /// none).
 #[test]
@@ -58,8 +50,6 @@ fn custody_runs_with_a_pinned_list() {
         assert!(!rig.bridge.custody_runs(), "no list pinned");
         pin_phone_log(&mut rig, root);
         assert!(rig.bridge.custody_runs(), "a pinned list");
-        rig.bridge.features = HostFeatures::parse("host.delegated,host.senders").unwrap();
-        assert!(rig.bridge.custody_runs(), "beside delegated work too");
     });
 }
 
@@ -77,10 +67,10 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
         let fresh = |rig: &mut LocalRig| {
             rig.bridge.work.store = None;
             rig.bridge.work.clock = None;
-            rig.bridge.work.clock_checked = false;
             rig.bridge.work.available = true;
             rig.bridge.work.refresh = Instant::now();
         };
+        std::fs::remove_file(root.join("runtime/host-work.sqlite")).unwrap();
         fresh(&mut rig);
         rig.bridge.work_config();
         assert!(!rig.bridge.hosting_enabled());
@@ -89,7 +79,6 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
         assert!(rig.bridge.work.clock.is_none());
 
         pin_phone_log(&mut rig, root);
-        rig.bridge.features = custody_alone();
         fresh(&mut rig);
         rig.bridge.work_config();
         assert!(!rig.bridge.hosting_enabled());
@@ -110,20 +99,18 @@ fn the_delegated_clock_is_built_whenever_custody_runs() {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(tables, 0, "no control table: no control feeds");
+        assert_eq!(tables, 0, "no control table with hosting off");
     });
 }
 
-/// The custody plan's row 7(c) and ruling O8: with custody running and
-/// the control feeds off, the bridge's Station link runs: its device-list
-/// fetch goes at a `heads` naming a newer list head, a custody copy is put
-/// once the `heads` came, and its answer reaches the custody client; no
-/// `control_sync` goes for the feed the `heads` names, a page it never
-/// asked for is ignored, and nothing reaches the start view. With no list
-/// pinned there is no Station link.
+/// The custody plan's row 7(c): the bridge's Station link runs on a host
+/// with a pinned list: its device-list fetch goes at a `heads` naming a
+/// newer list head, a custody copy is put once the `heads` came, and its
+/// answer reaches the custody client. With no list pinned there is no
+/// Station link.
 #[test]
-fn the_station_link_runs_for_custody_without_the_control_feeds() {
-    use atem_client::control::{CustodyPutResult, FeedHead, Heads};
+fn the_station_link_carries_custodys_puts() {
+    use atem_client::control::{CustodyPutResult, Heads};
     use atem_client::custody::Outcome;
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
@@ -139,24 +126,16 @@ fn the_station_link_runs_for_custody_without_the_control_feeds() {
 
         let (mut log, _) = pin_phone_log(&mut rig, root);
         let copy = log.custody_copy("host", 1, &secret("delegated host"), MAC, 1);
-        rig.bridge.features = custody_alone();
         pass(&mut rig);
         let station = rig.bridge.station.as_mut().expect("a Station link");
-        assert!(station.custody_on());
-        assert_eq!(station.dump()["feeds"], false);
         station.custody.put(&copy).unwrap();
         pass(&mut rig);
         assert!(calls(&mut sent).is_empty(), "nothing before the heads");
 
-        // The Station's `heads`: a newer list head, and a feed.
+        // The Station's `heads`: a newer list head.
         log.add_native("dev-tablet", &["view"]);
         let heads = Heads {
-            feeds: vec![FeedHead {
-                origin: "https://station.test".into(),
-                feed_id: "33333333-3333-4333-8333-333333333333".into(),
-                head: 2,
-                station_time: host_now().wall_ms,
-            }],
+            feeds: Vec::new(),
             membership: log.log.head(),
         };
         from_station(&mut rig, heads.to_json().unwrap().to_string());
@@ -178,78 +157,58 @@ fn the_station_link_runs_for_custody_without_the_control_feeds() {
         let station = rig.bridge.station.as_ref().unwrap().dump();
         assert_eq!(station["custody"]["answered"], 1, "{station}");
         assert_eq!(station["custody"]["wanted"], 0);
-
-        // A page nobody asked for: ignored, nothing of the feeds moves.
-        let page = r#"{"type":"relay","op":"control_sync_result","request_id":"87b0db11-7508-437c-82de-658f0edace06","origin":"https://station.test","feed_id":"33333333-3333-4333-8333-333333333333","after":0,"head":0,"station_time":1793620940000,"records":[]}"#;
-        from_station(&mut rig, page.to_string());
-        let station = rig.bridge.station.as_ref().unwrap().dump();
-        assert_eq!(station["ignored"], 1, "{station}");
-        assert!(calls(&mut sent).iter().all(|c| c["op"] != "control_sync"));
-        assert!(rig.bridge.start_view().list.is_none(), "no start view");
-        assert_eq!(rig.bridge.feeds_status(), None, "no `Control feeds:` line");
-        assert!(!rig.bridge.membership.as_ref().unwrap().has_publisher());
     });
 }
 
 /// #296's review, finding 6: a paired host's local link (Astation's
 /// `:8080`, for pairing only since the owner's decision of 2026-12-20)
-/// carries no Station link, whatever runs on it (custody alone, or the
-/// control feeds beside it): a `heads` naming a newer list head read on it
+/// carries no Station link: a `heads` naming a newer list head read on it
 /// asks nothing. The same link as the relay's asks the fetch.
 #[test]
 fn a_local_link_carries_no_station_link() {
     use crate::websocket_client::LinkVia;
     use atem_client::control::Heads;
-    for features in [
-        custody_alone(),
-        HostFeatures::parse("host.delegated").unwrap(),
-    ] {
-        local_test(async |root| {
-            let mut rig = LocalRig::new(root).await;
-            let (mut log, _) = pin_phone_log(&mut rig, root);
-            rig.bridge.features = features;
-            let mut sent = rig.app.astation_client.capture_sent_for_test();
-            rig.app.astation_connected = true;
-            rig.app.astation_link_gen = 7;
-            rig.app.astation_client.socket_id_for_test(41);
-            rig.app.astation_client.set_via_for_test(LinkVia::Local);
-            pass(&mut rig);
-            assert_eq!(rig.bridge.r9_link, Some(7), "{features:?}");
-            let station = rig.bridge.station.as_ref().expect("a Station part");
-            assert!(station.link().is_none(), "{features:?}: no Station link");
-            log.add_native("dev-tablet", &["view"]);
-            let heads = Heads {
-                feeds: Vec::new(),
-                membership: log.log.head(),
-            }
-            .to_json()
-            .unwrap()
-            .to_string();
-            from_station(&mut rig, heads.clone());
-            pass(&mut rig);
-            assert!(
-                calls(&mut sent).is_empty(),
-                "{features:?}: nothing asked on the local link"
-            );
-            // The same link, the relay's: its Station link asks the fetch.
-            rig.app
-                .astation_client
-                .set_via_for_test(LinkVia::Relay { label: "r".into() });
-            pass(&mut rig);
-            let link = rig.bridge.station.as_ref().unwrap().link().cloned();
-            assert_eq!(link.map(|l| l.link_gen), Some(7), "{features:?}");
-            from_station(&mut rig, heads);
-            pass(&mut rig);
-            let ops: Vec<String> = calls(&mut sent)
-                .iter()
-                .filter_map(|c| c["op"].as_str().map(str::to_string))
-                .collect();
-            assert!(
-                ops.iter().any(|op| op == "membership_fetch"),
-                "{features:?}: {ops:?}"
-            );
-        });
-    }
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        let (mut log, _) = pin_phone_log(&mut rig, root);
+        let mut sent = rig.app.astation_client.capture_sent_for_test();
+        rig.app.astation_connected = true;
+        rig.app.astation_link_gen = 7;
+        rig.app.astation_client.socket_id_for_test(41);
+        rig.app.astation_client.set_via_for_test(LinkVia::Local);
+        pass(&mut rig);
+        assert_eq!(rig.bridge.r9_link, Some(7));
+        let station = rig.bridge.station.as_ref().expect("a Station part");
+        assert!(station.link().is_none(), "no Station link");
+        log.add_native("dev-tablet", &["view"]);
+        let heads = Heads {
+            feeds: Vec::new(),
+            membership: log.log.head(),
+        }
+        .to_json()
+        .unwrap()
+        .to_string();
+        from_station(&mut rig, heads.clone());
+        pass(&mut rig);
+        assert!(
+            calls(&mut sent).is_empty(),
+            "nothing asked on the local link"
+        );
+        // The same link, the relay's: its Station link asks the fetch.
+        rig.app
+            .astation_client
+            .set_via_for_test(LinkVia::Relay { label: "r".into() });
+        pass(&mut rig);
+        let link = rig.bridge.station.as_ref().unwrap().link().cloned();
+        assert_eq!(link.map(|l| l.link_gen), Some(7));
+        from_station(&mut rig, heads);
+        pass(&mut rig);
+        let ops: Vec<String> = calls(&mut sent)
+            .iter()
+            .filter_map(|c| c["op"].as_str().map(str::to_string))
+            .collect();
+        assert!(ops.iter().any(|op| op == "membership_fetch"), "{ops:?}");
+    });
 }
 
 /// #296's review, findings 2 and 3: a pin read while it was still being
@@ -271,7 +230,6 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
     use crate::session_protocol::membership::{HostPin, MembershipHost};
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
-        rig.bridge.features = custody_alone();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
         rig.app.astation_client.socket_id_for_test(41);
@@ -322,7 +280,6 @@ fn a_pin_opened_before_its_identity_withholds_the_station_link() {
         for _ in 0..3 {
             pass(&mut rig);
             let station = rig.bridge.station.as_ref().expect("custody runs");
-            assert!(station.custody_on());
             assert!(station.link().is_none(), "withheld for the pin");
             assert_eq!(rig.app.identity_reconnect, None);
         }
@@ -367,7 +324,6 @@ fn an_answer_read_in_its_puts_deadline_pass_counts() {
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
-        rig.bridge.features = custody_alone();
         pass(&mut rig);
         rig.bridge
             .station
@@ -427,7 +383,6 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
     local_test(async |root| {
         let mut rig = LocalRig::new(root).await;
         pin_phone_log(&mut rig, root);
-        rig.bridge.features = custody_alone();
         let file = root.join("runtime/host-work.sqlite");
         rig.bridge.work.store = None;
         rig.bridge.work.clock = None;
@@ -457,6 +412,40 @@ fn a_custody_store_that_cant_open_is_said_and_retried_after_a_minute() {
         assert!(rig.bridge.work.custody_store.is_none());
         rig.bridge.ensure_clock();
         assert!(rig.bridge.work.clock.is_some());
+    });
+}
+
+/// Where custody doesn't run (no device list pinned), a store that exists
+/// and can't be opened with hosting off is held back a minute as custody's
+/// is (never tried every pass: a locked store would stall each one), and
+/// opens at the first look after it.
+#[test]
+fn a_store_that_cant_open_without_custody_is_retried_after_a_minute() {
+    use std::os::unix::fs::PermissionsExt;
+    local_test(async |root| {
+        let mut rig = LocalRig::new(root).await;
+        rig.bridge.list_pinned_in_test = false;
+        assert!(!rig.bridge.custody_runs());
+        let file = root.join("runtime/host-work.sqlite");
+        rig.bridge.work.store = None;
+        rig.bridge.work.available = true;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(!rig.bridge.hosting_enabled());
+        assert!(rig.bridge.work.store.is_none());
+        let (_, retry) = rig.bridge.work.custody_store.clone().expect("held back");
+        assert!(retry > Instant::now() + Duration::from_secs(50));
+        // Readable again, but not looked at before the minute passed.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_none(), "held back");
+        rig.bridge.work.custody_store.as_mut().unwrap().1 = Instant::now();
+        rig.bridge.work.refresh = Instant::now();
+        rig.bridge.work_config();
+        assert!(rig.bridge.work.store.is_some(), "opened after the minute");
+        assert!(rig.bridge.work.custody_store.is_none());
     });
 }
 
@@ -554,7 +543,6 @@ fn the_driver_rotates_through_the_agent_and_the_station() {
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
-        rig.bridge.features = custody_alone();
         rig.bridge.work.store = None;
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();
@@ -648,7 +636,6 @@ fn a_fresh_driver_takes_up_the_agents_live_rotation() {
         let mut sent = rig.app.astation_client.capture_sent_for_test();
         rig.app.astation_routed = true;
         rig.app.astation_link_gen = 7;
-        rig.bridge.features = custody_alone();
         rig.bridge.work.store = None;
         rig.bridge.work.available = true;
         rig.bridge.work.refresh = Instant::now();

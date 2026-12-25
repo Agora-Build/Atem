@@ -186,6 +186,7 @@ impl<'a> Rig<'a> {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &sb.home)
+            .env("ATEM_SERVICE", "off")
             .env("XDG_RUNTIME_DIR", &sb.run)
             .env("ASTATION_WS", &astation.url)
             .env("ASTATION_RELAY_URL", astation.relay_base())

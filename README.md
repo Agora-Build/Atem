@@ -254,6 +254,18 @@ status` and `atem --version` only look. When an agent that
 printed something ends, its last output and a short summary are saved under
 `~/.config/atem/logs/<session id>/`.
 
+`atem pair` also installs a per-user service, so the runtime starts with the
+machine: a systemd user unit on Linux (with lingering, so it starts at boot
+without a login), a LaunchAgent on macOS (it starts at login). Without
+lingering Linux gets no service (it would end the agents at logout): `atem
+pair` says what to run. `atem unpair` removes it, and `atem status` shows it on
+the `Service:` line. A runtime the service starts reads only `PATH` and `HOME`,
+as they were when it was installed: put settings in `config.toml`, and keys in
+a profile's `env_file` or in account credentials. Variables exported in a shell
+(a profile's `env_names`, `ASTATION_*`, `ATEM_*`, `RUST_LOG`) reach only a
+runtime started detached. Set `ATEM_SERVICE=off` to run the runtime yourself:
+nothing is installed, removed or started through it.
+
 For opt-in remote agent launch and notifications, `atem runtime start` creates
 a private `~/.config/atem/runtime.toml` if missing, initially disabled, and
 starts or reuses the background runtime. Existing configuration, agents and
@@ -458,8 +470,8 @@ its agent; otherwise it remains visible through status. `--memory ID` and
 `--vault ID[:ENTRY]@VERSION` attach exact context to a message (a reply names
 its vault entry: `ID:ENTRY@VERSION`). A vault entry's text comes from the
 relay, so `--vault` works only while your account's end-to-end encryption is
-on, and an entry holding a credential value is refused. The `atem message` and
-`atem agent tag` commands only connect to the running runtime: they never start
+on, and an entry holding a credential value is refused. The `atem message`
+commands only connect to the running runtime: they never start
 or replace one.
 
 Security is at user authentication. Remotely, only the members of your signed
@@ -503,26 +515,19 @@ route, or give it `control`, only if you'd let it act as you;
 reach. Each agent's own tool approvals still apply.
 
 A `runtime.toml` that doesn't load or hosting turned off pauses local work (new
-sends are refused, queued tasks wait) and never fences it, except that turning
-hosting off cancels launches not yet started; `send = false` only refuses new
-sends. A sender that goes away cancels nothing: its tasks still run and the
+sends are refused, queued tasks wait) and never fences it; `send = false` only
+refuses new sends. A sender that goes away cancels nothing: its tasks still run and the
 reply is kept for you (`atem message complete TASK_ID`). A task whose sender's
 authority or route approval changed fails at once (`sender's authority
 changed`, `route changed`). Records are kept; a day after a task settles past
-its deadline only its text is dropped. A route can opt in to `launch =
-"on_message"`, but only for a Claude Code profile, and only `atem message send
---launch --to atem:ATEM_ID/ROUTE_ID …` then starts its approved profile when no
-agent runs. Sending, result prompts and automatic launch are off by default.
+its deadline only its text is dropped. Sending and result prompts are off by
+default.
 
-See the [collaboration design](designs/agent-collaboration.md) and
-[runtime sample](configs/runtime.example.toml). This stage is local and
-released in v0.8.5. Cross-instance delivery (agents on two Atem hosts of one
-account, as host senders) is a release opt-in, default off: `[host_senders]
-enabled = true` in `runtime.toml` on both hosts
-([agent hosting](designs/agent-hosting.md) section 2). Tasks from your phone
-that keep running after the phone leaves (delegated tasks) are a release
-opt-in of their own, default off: `[delegated] enabled = true` in
-`runtime.toml` (host senders turn them on too; same section).
+See the [runtime sample](configs/runtime.example.toml). This stage is local and
+released in v0.8.5. A paired host with hosting on also runs tasks from your
+phone that keep running after the phone leaves (delegated tasks) and delivers
+messages between agents on two Atem hosts of one account
+([agent hosting](designs/agent-hosting.md) section 2).
 
 ### Vault (shared cross-agent context)
 

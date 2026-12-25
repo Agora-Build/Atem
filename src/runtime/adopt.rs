@@ -335,7 +335,7 @@ impl WorkerHandle {
     }
 
     /// A bracketed paste plus Enter, under the same rule → `write_result`.
-    #[allow(dead_code)] // chat-v1 submit, with the session host
+    #[cfg(test)]
     pub fn paste(&self, seq: u64, text: &str, input_epoch: u64) -> Result<()> {
         self.paste_until(seq, text, input_epoch, None, false, None)
     }
@@ -496,7 +496,7 @@ impl WorkerHandle {
 
     /// [`WorkerHandle::connect`] with a whole `start` (a `credentials`
     /// launch's first credential in it).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub async fn connect_with(
         socket: &Path,
         expect: &Expect,

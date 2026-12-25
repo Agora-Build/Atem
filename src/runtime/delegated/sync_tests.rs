@@ -896,6 +896,7 @@ fn the_native_gate_is_the_own_stations() {
     // The start view's gates: the feed part from the sync, a native's own
     // caught-up channel besides.
     let mut gates = super::super::gate::Gates::default();
+    gates.set_native_mail(super::super::gate::NativeMail::Open, BTreeSet::new());
     gates.set_feeds(Some(ORIGIN.into()), BTreeSet::from([ORIGIN.to_string()]));
     assert!(gates.open_for(&native(), Some(ORIGIN)));
     assert!(!gates.open_for(&native(), None));

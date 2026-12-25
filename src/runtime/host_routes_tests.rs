@@ -533,6 +533,8 @@ fn host_routes_follows_a_projects_scope() {
         });
         rig.bridge.pairing = None;
         assert!(rig.bridge.membership.is_some() && rig.bridge.host_key.is_some());
+        // The control state read, no feed covering a service: its work is v1.
+        rig.bridge.work.controls = Some(Box::new(crate::runtime::delegated::NoFeeds));
         let service = |id: &str| {
             Authority::resolve(
                 &log.log,
