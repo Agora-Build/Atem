@@ -260,7 +260,9 @@ there's no window where it's readable by others:
 - `pending_ops`: an outbound queue of `add`/`delete`/`invalidate` memory and
   `push`/`delete`/`purge` skill, applied locally first.
 - `sync_state`: the last pulled `seq`, per account (paired Astation id), the
-  last clean sync time, and, on a host that was removed, the `seq` of the own
+  last clean sync time, the account keys and this host's projects the list
+  named at a pull (one that is new starts the pull again from 0; a project's
+  goes with its rows), and, on a host that was removed, the `seq` of the own
   `remove_host` all of the above was last deleted for (by the account of the
   device list). A host removed while it was off, and paired again, finds a
   later one in its list and deletes it then.
@@ -785,7 +787,8 @@ to check `atem status`, then sync again, and "last sync" isn't recorded.
   a migration (any other listed kid it can't open stops the pull or fails the
   pass). When the list later names a kid it didn't before (a host whose list
   lagged behind a rotation), the pull cursors start over and the rows are read
-  again.
+  again; so they do when it has this host in a project it wasn't in at the
+  pull before.
 - **An unverified device syncs nothing.** `atem sync`, `atem vault` and the
   relay steps of `atem memory` and `atem skill` say "This device isn't
   verified. Run `atem pair` first." Local commands (`memory add`,

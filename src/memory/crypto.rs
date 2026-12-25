@@ -814,7 +814,7 @@ impl EncryptionContext {
 
     /// The kids the newest `k_backup` lists at the committed head, as this
     /// context read them (a newly listed kid starts the pull over,
-    /// `Store::cursors_for_kids`).
+    /// `Store::cursors_for_listed`).
     pub fn listed_kids(&self) -> &[String] {
         &self.listed
     }

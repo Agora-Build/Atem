@@ -1485,9 +1485,10 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 }
 
 /// Pull cursors are per account (the paired Astation id); see
-/// `memory_cursor_key`. A kid the committed list names for the first time
-/// starts them over (`Store::cursors_for_kids`); a context that can't be
-/// read leaves them, and the pull's own reads report why.
+/// `memory_cursor_key`. A kid, or a project of this host, the committed list
+/// names for the first time starts them over (`Store::cursors_for_listed`);
+/// a context that can't be read leaves them, and the pull's own reads report
+/// why.
 ///
 /// It begins with what this host may not hold any more
 /// (`may_hold::compare`), and so does each page. A `project` row of a project
@@ -1495,17 +1496,24 @@ async fn push_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut 
 /// unopened (`Ctx::sent`).
 async fn pull_all(store: &Store, client: &KnowledgeClient, ctx: &Ctx, out: &mut SyncOutcome) -> Result<()> {
     let pairing = client.pairing();
-    let compare = |store: &Store| Ok(may_hold::compare(store, &pairing)?.map(|host| host.projects()));
-    let projects: Option<BTreeMap<String, String>> = store.in_transaction(|| compare(store))?;
+    let compare = |store: &Store| -> Result<Option<BTreeMap<String, String>>> {
+        Ok(may_hold::compare(store, &pairing)?.map(|host| host.projects()))
+    };
+    let context = client.context().await.ok();
+    let projects = store.in_transaction(|| {
+        let projects = compare(store)?;
+        if let Some(context) = &context {
+            let ids = projects.iter().flat_map(|projects| projects.keys());
+            store.cursors_for_listed(client.account(), context.listed_kids(), ids)?;
+        }
+        Ok(projects)
+    })?;
     let still = |store: &Store| -> Result<bool> { Ok(compare(store)? == projects) };
     let mut ctx = ctx.clone();
     if let Some(projects) = &projects {
         ctx.projects = projects.clone();
     }
     let ctx = Arc::new(ctx);
-    if let Ok(context) = client.context().await {
-        store.cursors_for_kids(client.account(), context.listed_kids())?;
-    }
     let memories = {
         let (fetching, opening, ctx) = (client.clone(), client.clone(), ctx.clone());
         pull_pages(store, out, &memory_cursor_key(client.account()), &still,

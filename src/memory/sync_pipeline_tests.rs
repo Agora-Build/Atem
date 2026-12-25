@@ -4536,6 +4536,42 @@ async fn a_pull_begins_by_deleting_what_this_host_may_not_hold() {
     assert_eq!(of_project(&s, "app"), 0);
 }
 
+/// What the pull passed of a project while this host wasn't in it comes once
+/// it joins it: the next pull starts over, once. A host that left and joins
+/// again is sent everything again.
+#[tokio::test]
+async fn a_host_that_joins_a_project_pulls_from_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = device(dir.path(), EncryptionMode::On);
+    let (paths, astation) = (&device.paths, &device.server.astation);
+    let relay = Arc::new(Mutex::new(KeepingRelay::default()));
+    seed_project(&relay, &device, "app", 3);
+    let (base, log) = stub_relay(keeping_relay(relay.clone())).await;
+    let s = Store::open_in_memory().unwrap();
+    let (_home, ctx) = test_ctx();
+    let client = client_with(&base, &device, device.agent.clone());
+    // The projects this host is put in, the project's facts it then has, and
+    // where its pulls started since.
+    for (hosts, facts, starts) in [
+        (None, 0, &[0][..]),
+        (Some(&[DEVICE_ID][..]), 3, &[0, 0]),
+        (None, 3, &[0, 0, 3]),
+        (Some(&[]), 0, &[0, 0, 3, 3]),
+        (Some(&[DEVICE_ID]), 3, &[0, 0, 3, 3, 0]),
+    ] {
+        if let Some(hosts) = hosts {
+            commit(paths, astation, |log| {
+                log.set_project("app", hosts, false);
+            });
+        }
+        run_sync(&s, Some(&client), &ctx, &NO_HARVEST)
+            .await
+            .unwrap();
+        assert_eq!(of_project(&s, "app"), facts, "{hosts:?}");
+        assert_eq!(memory_gets(&log), starts, "{hosts:?}");
+    }
+}
+
 /// A cursor another process started over while a pull is under way is never
 /// moved past what is to be pulled again.
 #[tokio::test]
