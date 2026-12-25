@@ -489,7 +489,7 @@ fn the_steps_before_a_read_give_their_exit_codes() {
     assert_eq!(sandbox.cred_agent_pid(), None);
     // Locked: exit 4.
     let _agent = start_agent(&sandbox);
-    assert_eq!(cs::agent_status(&sandbox)["creds"], 2);
+    assert_eq!(cs::agent_status(&sandbox)["creds"], 3);
     let ran = get(&sandbox, Some(&doc));
     assert_eq!(ran.code, 4, "{ran:?}");
     cs::unlock_agent(&sandbox);
@@ -596,7 +596,7 @@ fn a_value_goes_out_exactly() {
 }
 
 /// An unlocked cred agent of a build whose credential ops aren't this one's
-/// (no `"creds": 2`) is exit 1 with what to do, never exit 4.
+/// (no `"creds": 3`) is exit 1 with what to do, never exit 4.
 #[test]
 #[cfg_attr(
     not(debug_assertions),

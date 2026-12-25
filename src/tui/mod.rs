@@ -17,7 +17,6 @@ use std::io::{self, Stdout};
 use std::time::Instant;
 use tokio::time::Duration;
 
-use crate::agora_api::format_projects;
 use crate::app::{App, AppMode, MenuAction};
 use crate::runtime::client::RuntimeClient;
 use crate::runtime::protocol::SessionSummary;
@@ -303,19 +302,6 @@ async fn run_tui_loop(
                                     }
                                     KeyCode::Char(c) if !ctrl => {
                                         app.input_text.push(c);
-                                    }
-                                    _ => {}
-                                },
-                                AppMode::TokenGeneration => match key.code {
-                                    KeyCode::Char('s') | KeyCode::Char('S') if !ctrl => {
-                                        if !app.cached_projects.is_empty() {
-                                            app.show_certificates = !app.show_certificates;
-                                            let info = format_projects(
-                                                &app.cached_projects,
-                                                app.show_certificates,
-                                            );
-                                            app.output_text = format!("Agora Projects\n\n{}", info);
-                                        }
                                     }
                                     _ => {}
                                 },

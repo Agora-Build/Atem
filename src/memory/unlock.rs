@@ -122,50 +122,28 @@ pub fn lock_keys_message(agent: Option<&dyn CredAgentApi>) -> Result<String> {
     }
 }
 
-/// `atem cred …` (tier 2: needs a pairing with Astation; the status is
-/// `atem status`). `projects` and `unlock` run in `atem runtime`, on its
-/// Astation link (`runtime/ops.rs`); `lock` stays local.
+/// `atem cred …` (needs a pairing with Astation; the status is
+/// `atem status`). `unlock` runs in `atem runtime`, on its Astation link
+/// (`runtime/ops.rs`); `lock` stays local.
 pub async fn handle_cred(command: crate::cli::CredCommands) -> Result<()> {
     use crate::cli::CredCommands;
-    use crate::runtime::protocol::{OpKind, OpOptions};
-    // These gate themselves: a missing pairing is their exit 5.
-    let command = match command {
-        CredCommands::Get { name, scopes } => {
-            return crate::creds::cmd::get(name, scopes.into()).await;
-        }
-        CredCommands::List { name, scopes } => {
-            return crate::creds::cmd::list(name, scopes.into()).await;
-        }
-        CredCommands::Default { name, clear } => {
-            return crate::creds::cmd::default(name, clear).await;
-        }
-        other => other,
-    };
-    crate::auth::require_pairing("atem cred")?;
     match command {
-        CredCommands::Projects => {
-            crate::auth::require_pairing("credential project discovery")?;
-            let trust = TrustStore::load_from(&CredPaths::default_paths().trust)?;
-            trust
-                .home()
-                .ok_or_else(|| anyhow!("Verify this device with Astation first"))?;
-            let options = OpOptions {
-                cwd: std::env::current_dir().ok(),
-                ..OpOptions::default()
-            };
-            crate::runtime::op_client::run(OpKind::CredProjects, options).await
+        // These gate themselves: a missing pairing is their exit 5.
+        CredCommands::Get { name, scopes } => crate::creds::cmd::get(name, scopes.into()).await,
+        CredCommands::List { name, scopes } => crate::creds::cmd::list(name, scopes.into()).await,
+        CredCommands::Default { name, clear } => crate::creds::cmd::default(name, clear).await,
+        CredCommands::Unlock => {
+            crate::auth::require_pairing("atem cred")?;
+            unlock_command(&crate::profile::Sources::current()?).await
         }
-        CredCommands::Unlock => unlock_command(&crate::profile::Sources::current()?).await,
         CredCommands::Lock => {
+            crate::auth::require_pairing("atem cred")?;
             let message = blocking(|| lock_keys_message(running_agent().as_deref())).await?;
             println!("{message}");
             // The keys are wiped: the `credentials` sessions' key proxies
             // drop their credential too (designs/agent-auth.md §2).
             crate::runtime::cred_launch::tell_runtime_locked().await;
             Ok(())
-        }
-        CredCommands::Get { .. } | CredCommands::List { .. } | CredCommands::Default { .. } => {
-            unreachable!("handled above")
         }
     }
 }

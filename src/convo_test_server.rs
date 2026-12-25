@@ -14,6 +14,11 @@ use tokio_rustls::TlsAcceptor;
 use crate::web_server::tunnels::field;
 
 use crate::convo_config::{CliOverrides, ConvoConfig, EnvDef, ResolvedConfig};
+use crate::creds::Exit;
+use crate::creds::agora::{Project, Values};
+use crate::creds::cmd::{Lookups, message};
+use crate::creds::read::Failure;
+use crate::token::{Role, TokenSpec};
 
 /// Build a ConvoAI REST URL for the given environment. `suffix` is everything
 /// after the `.../conversational-ai-agent/` segment (e.g.
@@ -71,56 +76,204 @@ fn gen_avatar_uid() -> String {
     n.to_string()
 }
 
-/// Mint an RTC token for the avatar's video uid on the SAME channel
-/// the voice agent is running in. The avatar needs to publish into
-/// the user's channel for the browser to receive the remote video —
-/// putting it in a separate channel means the video never reaches us.
-///
-/// Credential resolution:
-///   1. User pre-supplied `agora_token` in [agent.avatar.params] →
-///      return (None, None); build_join_payload emits the user's
-///      token + whatever `agora_channel` they set verbatim.
-///   2. [agent.avatar.params] has agora_appid + agora_app_cert → mint
-///      with those (avatar lives in a different Agora project).
-///   3. Fall back to the current project's appid + cert (avatar shares
-///      the voice channel in the main project — the typical case).
-///
-/// Returns (Some(channel), Some(token)) where `channel` is the voice
-/// channel itself, or (None, None) when no cert is available.
-fn mint_avatar_channel_and_token(
-    convo: &crate::convo_config::ConvoConfig,
-    voice_channel: &str,
-    fallback_app_id: &str,
-    fallback_app_cert: &str,
-    avatar_uid: &str,
-) -> (Option<String>, Option<String>) {
-    if convo.avatar_has_preset_token() {
-        return (None, None);
+/// What one `serv convo` runs with.
+struct Convo {
+    project:  Project,
+    lookups:  Arc<Lookups>,
+    file:     ConvoConfig,
+    resolved: ResolvedConfig,
+}
+
+/// What a start request may choose: the page's form, or the file's
+/// settings when there is no page.
+#[derive(Default)]
+struct Choices {
+    env:             EnvDef,
+    include_avatar:  bool,
+    preset:          Option<String>,
+    encryption_mode: Option<u8>,
+    encryption_key:  Option<String>,
+    encryption_salt: Option<String>,
+    geofence_area:   Option<String>,
+    enable_dump:     bool,
+}
+
+impl Choices {
+    /// With no page: the file's own.
+    fn of_file(resolved: &ResolvedConfig) -> Self {
+        let set = |text: &String| (!text.is_empty()).then(|| text.clone());
+        let encrypted = resolved.encryption_mode > 0;
+        Self {
+            env: resolved.active_env(),
+            // Avatar is opt-in via convo.toml's `enable_avatar = true`.
+            // Configuration alone (i.e. presence of [agent.avatar]) is not
+            // enough — fleet daemons would otherwise burn avatar minutes
+            // unintentionally. `avatar_configured` is the secondary gate
+            // so we don't emit a half-formed avatar block.
+            include_avatar: resolved.enable_avatar && resolved.avatar_configured,
+            preset: None,
+            encryption_mode: encrypted.then_some(resolved.encryption_mode),
+            encryption_key: encrypted.then(|| resolved.encryption_key.clone()),
+            encryption_salt: set(&resolved.encryption_salt),
+            geofence_area: set(&resolved.geofence),
+            enable_dump: false,
+        }
     }
-    let (appid, cert) = convo
-        .avatar_mint_credentials()
-        .unwrap_or_else(|| (fallback_app_id.to_string(), fallback_app_cert.to_string()));
-    if cert.is_empty() {
-        return (None, None);
+}
+
+/// A start request ready to send. What convo.toml names by reference is in
+/// `body` and in `agent`'s `sent_env` and `values` only; the rest is as the
+/// file writes it, and is what the page, the log and the history show.
+struct Start {
+    name:  String,
+    agent: Agent,
+    shown: serde_json::Value,
+    body:  serde_json::Value,
+}
+
+/// What the requests about one agent take, its start's and those that
+/// follow, kept while it runs.
+struct Agent {
+    /// The environment it is started in, as convo.toml writes it and as its
+    /// requests use it: all of them go to the one it was started in.
+    env:         EnvDef,
+    sent_env:    EnvDef,
+    /// The start's token, valid until `token_until` (unix seconds).
+    token:       String,
+    token_until: u64,
+    /// Hides the values in every answer that is shown or logged.
+    values:      Values,
+}
+
+impl Convo {
+    /// A new token for the agent's own user on the channel, which Agora's
+    /// REST API takes too.
+    async fn agent_token(&self, expire_secs: u32) -> Result<String, Failure> {
+        let user = &self.resolved.agent_user_id;
+        let spec = TokenSpec::RtcRtm {
+            channel: self.resolved.channel.clone(),
+            rtc_user: user.clone(),
+            role: Role::Publisher,
+            expire_secs,
+            rtm_user: Some(user.clone()),
+        };
+        Ok(self.project.token(spec).await?.token)
     }
-    // Reuse the voice channel so avatar video lands in the browser's
-    // already-joined channel.
-    let channel = voice_channel.to_string();
-    // 1 h expiry — avatar is torn down with /leave when the user stops.
-    let token = crate::token::build_token_rtc(
-        &appid,
-        &cert,
-        &channel,
-        crate::token::RtcAccount::parse(avatar_uid),
-        crate::token::Role::Publisher,
-        3600,
-        0,
-    )
-    .ok()
-    .filter(|s| !s.is_empty());
-    match token {
-        Some(t) => (Some(channel), Some(t)),
-        None => (None, None),
+
+    /// A token for the avatar's video uid on the SAME channel the voice
+    /// agent is running in: the avatar needs to publish into the user's
+    /// channel for the browser to receive the remote video. Signed for the
+    /// Agora project [agent.avatar.params] names (`agora_appid`, with its
+    /// `agora_app_cert` unless it is a connection's), else for the main
+    /// project. None when the file has its own `agora_token`.
+    async fn avatar_token(&self, avatar_uid: &str) -> Result<Option<String>, Failure> {
+        if self.file.avatar_has_preset_token() {
+            return Ok(None);
+        }
+        let project = match self.file.avatar_project() {
+            Some((app_id, certificate)) => {
+                Project::of_setting(&self.lookups, app_id, certificate).await?
+            }
+            None => self.project.clone(),
+        };
+        let spec = TokenSpec::Rtc {
+            channel: self.resolved.channel.clone(),
+            rtc_user: avatar_uid.into(),
+            role: Role::Publisher,
+            // The avatar is torn down with /leave when the user stops.
+            expire_secs: 3600,
+            issued_at: 0,
+        };
+        Ok(Some(project.token(spec).await?.token))
+    }
+
+    /// The start request for `choices`, with new tokens and the values of
+    /// the references it sends.
+    async fn prepare(&self, choices: Choices) -> Result<Start, Failure> {
+        let resolved = &self.resolved;
+        // Token expiry: at least 2h, or 2× idle_timeout — whichever is longer.
+        let expire = resolved
+            .idle_timeout_secs
+            .unwrap_or(3600)
+            .max(3600)
+            .saturating_mul(2);
+        let token_until = unix_secs() + u64::from(expire);
+        let token = self.agent_token(expire).await?;
+        let avatar_uid = gen_avatar_uid();
+        let avatar_token = match choices.include_avatar {
+            true => self.avatar_token(&avatar_uid).await?,
+            false => None,
+        };
+        let name = gen_agent_name(self.project.app_id());
+        let shown = self.file.build_join_payload(crate::convo_config::JoinArgs {
+            name: &name,
+            channel: &resolved.channel,
+            token: &token,
+            agent_rtc_uid: &resolved.agent_user_id,
+            remote_uids: std::slice::from_ref(&resolved.rtc_user_id),
+            include_avatar: choices.include_avatar,
+            avatar_user_id: &avatar_uid,
+            avatar_channel: avatar_token.as_ref().map(|_| resolved.channel.as_str()),
+            avatar_token: avatar_token.as_deref(),
+            preset: choices.preset.as_deref(),
+            pipeline: resolved.pipeline,
+            encryption_mode: choices.encryption_mode,
+            encryption_key: choices.encryption_key.as_deref(),
+            encryption_salt: choices.encryption_salt.as_deref(),
+            geofence_area: choices.geofence_area.as_deref(),
+            enable_dump: choices.enable_dump,
+        });
+        let env = choices.env;
+        // Only the file's own references: the page's text names none.
+        let sent = serde_json::json!([shown, env.host, env.prefix, env.headers]).to_string();
+        let used = |r: &&String| sent.contains(&serde_json::json!(r).to_string());
+        let references = self.file.references.iter().filter(used);
+        let values = Values::read(&self.lookups, references.map(String::as_str)).await?;
+        let mut body = shown.clone();
+        values.fill(&mut body);
+        let of = |text: &String| values.of(text).to_string();
+        let sent_env = EnvDef {
+            host: of(&env.host),
+            prefix: of(&env.prefix),
+            headers: env.headers.iter().map(|(k, v)| (k.clone(), of(v))).collect(),
+            ..env.clone()
+        };
+        let agent = Agent { env, sent_env, token, token_until, values };
+        Ok(Start { name, agent, shown, body })
+    }
+
+    /// The REST path of `suffix` under the project.
+    fn path(&self, suffix: &str) -> String {
+        format!("v2/projects/{}/{suffix}", self.project.app_id())
+    }
+
+    /// Sends `start`; the error is why it couldn't be sent.
+    async fn join(&self, start: &Start) -> Result<reqwest::Response, String> {
+        let Agent { sent_env: env, token, values, .. } = &start.agent;
+        let url = convoai_url(env, &self.path("join"));
+        convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, token)
+            .header("Content-Type", "application/json")
+            .json(&start.body)
+            .send()
+            .await
+            .map_err(|e| values.hide(&e.to_string()))
+    }
+
+    /// Tells the agent `agent_id` to leave: with its start's token while
+    /// that is valid, which needs neither the keys nor the Station, then
+    /// with a new one. The error is why it couldn't be sent.
+    async fn leave(&self, agent: &Agent, agent_id: &str) -> Result<reqwest::Response, String> {
+        let Agent { sent_env: env, values, .. } = agent;
+        let token = if unix_secs() < agent.token_until {
+            agent.token.clone()
+        } else {
+            self.agent_token(3600).await.map_err(|failure| message(&failure))?
+        };
+        let url = convoai_url(env, &self.path(&format!("agents/{agent_id}/leave")));
+        convoai_request(&reqwest::Client::new(), reqwest::Method::POST, &url, env, &token)
+            .send()
+            .await
+            .map_err(|e| values.hide(&e.to_string()))
     }
 }
 
@@ -137,18 +290,18 @@ pub struct ServeConvoConfig {
     /// `atem serv attach <id>` so the user can join a channel that
     /// already has a daemon-owned agent in it.
     pub attach:        bool,
+    /// The App ID the attached agent was started with, its registry entry's:
+    /// the project to join, whatever this convo.toml names.
+    pub app_id:        Option<String>,
 }
 
-/// Process-local state. One agent at a time.
-#[derive(Default, Debug, Clone)]
-pub struct AgentState {
-    pub running:    bool,
-    pub agent_id:   Option<String>,
-    pub name:       Option<String>,
-    pub started_at: Option<u64>,
-    /// The environment the active agent was started in. `/leave` and `/stop`
-    /// must reuse it so their URL + headers match `/start`'s.
-    pub env:        EnvDef,
+/// The agent the page started. One at a time.
+#[derive(Clone)]
+struct Running {
+    agent_id:   String,
+    name:       String,
+    started_at: u64,
+    agent:      Arc<Agent>,
 }
 
 /// One entry in the ConvoAI REST history log. Captures exactly what
@@ -203,6 +356,10 @@ fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn unix_secs() -> u64 {
+    unix_ms() / 1000
+}
+
 pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
     let toml_path = cfg.config_path.clone().unwrap_or_else(default_config_path);
     let convo = if toml_path.exists() {
@@ -215,9 +372,15 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
             toml_path.display()
         )
     };
-    // Get app_id + app_certificate from current project.
-    let app_id   = crate::config::ProjectCache::resolve_app_id(None)?;
-    let app_cert = crate::config::ProjectCache::resolve_app_certificate(None)?;
+    convo.check_references(!cfg.background)?;
+    let exit = |failure: Failure| Exit::of("atem serv convo", &failure);
+    let lookups = Arc::new(if cfg._daemon { Lookups::handed() } else { Lookups::default() });
+    let project = match &cfg.app_id {
+        Some(app_id) => Project::of_agent(&lookups, app_id).await,
+        None => Project::resolve(&lookups, convo.app_id()?).await,
+    }
+    .map_err(exit)?;
+    let app_id = project.app_id().to_string();
 
     // Auto-generate channel when neither CLI nor TOML provides one.
     // User-provided channels may use `{appid}`/`{ts}` placeholders so the
@@ -233,6 +396,8 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
         rtc_user_id:   cfg.rtc_user_id.clone(),
         agent_user_id: cfg.agent_user_id.clone(),
     })?;
+    let convo = Convo { project, lookups, file: convo, resolved };
+    let resolved = &convo.resolved;
 
     // ── Background mode: re-exec as detached daemon ─────────────────────
     // Parent prints info, spawns a child with --_serv-daemon, registers
@@ -253,6 +418,9 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
                 );
             }
         }
+        // The daemon makes its own request; what it can't send is said here,
+        // with the exit code.
+        convo.prepare(Choices::of_file(resolved)).await.map_err(exit)?;
         let exe = std::env::current_exe()?;
         let log_dir = crate::rtc_test_server::servers_dir();
         std::fs::create_dir_all(&log_dir)?;
@@ -279,12 +447,14 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
         // Hidden flag — tells the spawned process it's the daemon.
         daemon_args.push("--serv-daemon".into());
 
-        let child = std::process::Command::new(exe)
+        let mut daemon = std::process::Command::new(exe);
+        daemon
             .args(&daemon_args)
             .stdin(std::process::Stdio::null())
             .stdout(log_file.try_clone()?)
-            .stderr(log_file)
-            .spawn()?;
+            .stderr(log_file);
+        convo.lookups.hand_to(&mut daemon);
+        let child = daemon.spawn()?;
 
         let entry = crate::rtc_test_server::ServerEntry {
             id: sid.clone(),
@@ -294,22 +464,17 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
             channel: resolved.channel.clone(),
             local_url: String::new(),
             network_url: String::new(),
-            started_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-            last_status: None,
-            last_checked_at: None,
-            links: Vec::new(),
+            started_at: unix_secs(),
+            app_id: Some(app_id.clone()),
+            ..Default::default()
         };
         crate::rtc_test_server::register_server(&entry)?;
 
-        let project_name = crate::config::ProjectCache::name_for_app_id(&app_id);
         println!("atem serv convo");
         println!("  config:    {}", toml_path.display());
         println!("  app id:    {}", app_id);
-        if let Some(ref name) = project_name {
-            println!("  project:   {}", name);
+        if let Some(connection) = convo.project.connection() {
+            println!("  connection: {}", connection);
         }
         println!("  channel:   {}", resolved.channel);
         println!("  rtc uid:   {}", resolved.rtc_user_id);
@@ -329,12 +494,11 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
 
     // ── Daemon mode: this IS the spawned child ──────────────────────────
     if cfg._daemon {
-        let project_name = crate::config::ProjectCache::name_for_app_id(&app_id);
         println!("atem serv convo (daemon)");
         println!("  config:    {}", toml_path.display());
         println!("  app id:    {}", app_id);
-        if let Some(ref name) = project_name {
-            println!("  project:   {}", name);
+        if let Some(connection) = convo.project.connection() {
+            println!("  connection: {}", connection);
         }
         println!("  channel:   {}", resolved.channel);
         println!("  rtc uid:   {}", resolved.rtc_user_id);
@@ -343,7 +507,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
             "  avatar:    {}",
             if resolved.avatar_configured { "configured" } else { "not configured" }
         );
-        return run_background(&app_id, &app_cert, &resolved, &convo).await;
+        return run_background(&convo).await;
     }
 
     // Bind and set up TLS. Bind on 0.0.0.0 so the page is reachable from
@@ -376,27 +540,20 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
         .map(|h| access.url(&format!("https://{}:{}/", h.trim(), bound_port)))
         .collect();
 
-    let project_name = crate::config::ProjectCache::name_for_app_id(&app_id);
-
     println!("Convo AI Engine running:");
 
-    let state: Arc<Mutex<AgentState>> = Arc::new(Mutex::new(AgentState::default()));
+    let state: Arc<Mutex<Option<Running>>> = Arc::default();
     let history: Arc<Mutex<std::collections::VecDeque<HistoryEntry>>> =
         Arc::new(Mutex::new(std::collections::VecDeque::new()));
-    let app_id    = Arc::new(app_id);
-    let app_cert  = Arc::new(app_cert);
-    let resolved  = Arc::new(resolved);
-    let convo_cfg = Arc::new(convo);
+    let convo = Arc::new(convo);
+    let resolved = &convo.resolved;
 
     let attach_mode = cfg.attach;
     let serve = async {
         loop {
             let (stream, _) = listener.accept().await?;
             let acceptor  = acceptor.clone();
-            let app_id    = app_id.clone();
-            let app_cert  = app_cert.clone();
-            let resolved  = resolved.clone();
-            let convo_cfg = convo_cfg.clone();
+            let convo     = convo.clone();
             let state     = state.clone();
             let history   = history.clone();
             let access    = access.clone();
@@ -405,7 +562,7 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
                     Ok(s) => s,
                     Err(_) => return,
                 };
-                let _ = handle_connection(tls, &access, &app_id, &app_cert, &resolved, &convo_cfg, state, history, attach_mode).await;
+                let _ = handle_connection(tls, &access, &convo, state, history, attach_mode).await;
             });
         }
     };
@@ -413,8 +570,8 @@ pub async fn run_server(cfg: ServeConvoConfig) -> Result<()> {
         report.print_urls(&access, "/", &local_url, &network_url, &custom_urls);
         println!();
         field("App ID", &app_id);
-        if let Some(ref name) = project_name {
-            field("Project", name);
+        if let Some(connection) = convo.project.connection() {
+            field("Connection", connection);
         }
         field("Channel", &resolved.channel);
         field("Config", toml_path.display());
@@ -488,7 +645,7 @@ fn spawn_status_poller(
     agent_token: String,
     env: EnvDef,
     interval_secs: u64,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let url = convoai_url(&env, &format!("v2/projects/{}/agents/{}", app_id, agent_id));
         let client = reqwest::Client::new();
@@ -508,136 +665,60 @@ fn spawn_status_poller(
                 Ok(r) => format!("HTTP_{}", r.status().as_u16()),
                 Err(_) => "ERR".into(),
             };
-            // Read-modify-write the registry JSON. We're the only writer
-            // for this id so there's no contention.
-            let path = crate::rtc_test_server::servers_dir().join(format!("{}.json", channel));
-            if let Ok(data) = std::fs::read_to_string(&path) {
-                if let Ok(mut entry) = serde_json::from_str::<crate::rtc_test_server::ServerEntry>(&data) {
-                    entry.last_status = Some(status);
-                    entry.last_checked_at = Some(
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0)
-                    );
-                    if let Ok(json) = serde_json::to_string_pretty(&entry) {
-                        let _ = std::fs::write(&path, json);
-                    }
-                }
-            }
+            crate::rtc_test_server::update_entry(&channel, |entry| {
+                entry.last_status = Some(status);
+                entry.last_checked_at = Some(unix_secs());
+            });
         }
-    });
+    })
 }
 
-async fn run_background(
-    app_id:   &str,
-    app_cert: &str,
-    resolved: &ResolvedConfig,
-    convo:    &ConvoConfig,
-) -> Result<()> {
+async fn run_background(convo: &Convo) -> Result<()> {
     println!("  mode:      background (no HTTPS server)");
-
-    let name = gen_agent_name(app_id);
-    // Token expiry: at least 2h, or 2× idle_timeout — whichever is longer.
-    let expire = resolved
-        .idle_timeout_secs
-        .unwrap_or(3600)
-        .max(3600)
-        .saturating_mul(2);
-
-    let agent_token = crate::token::build_token_rtc_with_rtm(
-        app_id,
-        app_cert,
-        &resolved.channel,
-        crate::token::RtcAccount::parse(&resolved.agent_user_id),
-        crate::token::Role::Publisher,
-        expire,
-        expire,
-        Some(resolved.agent_user_id.as_str()),
-    )?;
-
-    let avatar_user_id = gen_avatar_uid();
-    // Avatar video runs in the vendor's OWN Agora project (akool etc.).
-    // Mint a fresh channel + token for the avatar. Uses [agent.avatar
-    // .params].agora_appid/agora_app_cert if set, otherwise falls back
-    // to the current project's appid+cert.
-    let (avatar_channel, avatar_token) =
-        mint_avatar_channel_and_token(convo, &resolved.channel, app_id, app_cert, &avatar_user_id);
-    let payload = convo.build_join_payload(crate::convo_config::JoinArgs {
-        name: &name,
-        channel: &resolved.channel,
-        token: &agent_token,
-        agent_rtc_uid: &resolved.agent_user_id,
-        remote_uids: &[resolved.rtc_user_id.clone()],
-        // Avatar is opt-in via convo.toml's `enable_avatar = true`.
-        // Configuration alone (i.e. presence of [agent.avatar]) is not
-        // enough — fleet daemons would otherwise burn avatar minutes
-        // unintentionally. `avatar_configured` is the secondary gate
-        // so we don't emit a half-formed avatar block.
-        include_avatar: resolved.enable_avatar && resolved.avatar_configured,
-        avatar_user_id: &avatar_user_id,
-        avatar_channel: avatar_channel.as_deref(),
-        avatar_token:   avatar_token.as_deref(),
-        // Background mode: no UI, use config-level preset as-is.
-        preset: None,
-        pipeline: resolved.pipeline,
-        // Encryption / geofence: read from convo.toml verbatim. Background
-        // has no UI, so [atem.encryption] is the explicit choice — respect it
-        // regardless of env. mode=0 → no encryption. geofence empty/"GLOBAL"
-        // → no fence.
-        encryption_mode: if resolved.encryption_mode > 0 { Some(resolved.encryption_mode) } else { None },
-        encryption_key:  if resolved.encryption_mode > 0 { Some(resolved.encryption_key.as_str()) } else { None },
-        encryption_salt: if !resolved.encryption_salt.is_empty() { Some(resolved.encryption_salt.as_str()) } else { None },
-        geofence_area:   if !resolved.geofence.is_empty() { Some(resolved.geofence.as_str()) } else { None },
-        enable_dump: false,
-    });
-
-    // Select the ConvoAI environment from convo.toml ([atem].env). Both /join
-    // and /leave must use the same host/prefix or the agent gets stranded on
-    // the wrong SD-RTN.
-    let env = resolved.active_env();
-    let url = convoai_url(&env, &format!("v2/projects/{}/join", app_id));
-    println!("  env:       {}", env.name);
-    println!("  /join URL: {}", url);
+    let resolved = &convo.resolved;
+    // The ConvoAI environment and the rest come from convo.toml: there is no
+    // page to choose on. Both /join and /leave use the same environment or
+    // the agent gets stranded on the wrong SD-RTN.
+    let start = convo
+        .prepare(Choices::of_file(resolved))
+        .await
+        .map_err(|failure| Exit::of("atem serv convo", &failure))?;
+    println!("  env:       {}", start.agent.env.name);
+    println!("  /join URL: {}", convoai_url(&start.agent.env, &convo.path("join")));
     // Log the request body with secrets masked. Useful for diagnosing
     // mismatches (encryption_key present? geofence area? avatar shape?).
     {
-        let mut masked = payload.clone();
+        let mut masked = start.shown.clone();
         mask_secrets(&mut masked);
         match serde_json::to_string_pretty(&masked) {
             Ok(s)  => println!("  /join body (masked):\n{}", s),
             Err(_) => println!("  /join body: <serialization failed>"),
         }
     }
-    let client = reqwest::Client::new();
-    let resp = convoai_request(&client, reqwest::Method::POST, &url, &env, &agent_token)
-        .header("Content-Type", "application/json")
-        .json(&payload)
-        .send()
-        .await?;
+    let resp = convo.join(&start).await.map_err(anyhow::Error::msg)?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
+        let body = start.agent.values.hide(&resp.text().await.unwrap_or_default());
         anyhow::bail!("agora /join failed: {} {}", status, body);
     }
 
     let body: serde_json::Value = resp.json().await?;
     let agent_id = body["agent_id"].as_str().unwrap_or("").to_string();
     println!("  agent_id:  {}", agent_id);
-    println!("  name:      {}", name);
+    println!("  name:      {}", start.name);
     println!("\nAgent running. SIGTERM (atem serv kill) or Ctrl+C to stop.");
 
     // Spawn a status poller that updates the registry JSON. Lets
     // `atem serv list` show whether each agent is RUNNING/IDLE/STOPPED
     // without each list call having to make a network round-trip.
     // Cadence comes from [atem].poll_interval_secs (default 60).
-    spawn_status_poller(
+    let poller = spawn_status_poller(
         resolved.channel.clone(),
-        app_id.to_string(),
+        convo.project.app_id().to_string(),
         agent_id.clone(),
-        agent_token.clone(),
-        env.clone(),
+        start.agent.token.clone(),
+        start.agent.sent_env.clone(),
         resolved.poll_interval_secs,
     );
 
@@ -653,31 +734,28 @@ async fn run_background(
         }
     }
     println!("\nStopping agent...");
+    // Its entry is this task's alone from here.
+    poller.abort();
+    let _ = poller.await;
 
-    // Mint a fresh short-lived token for the /leave call.
-    let leave_token = crate::token::build_token_rtc_with_rtm(
-        app_id,
-        app_cert,
-        &resolved.channel,
-        crate::token::RtcAccount::parse(&resolved.agent_user_id),
-        crate::token::Role::Publisher,
-        3600,
-        3600,
-        Some(resolved.agent_user_id.as_str()),
-    )?;
-    let leave_url = convoai_url(
-        &env,
-        &format!("v2/projects/{}/agents/{}/leave", app_id, agent_id),
-    );
+    let leave_url = convoai_url(&start.agent.env, &convo.path(&format!("agents/{agent_id}/leave")));
     println!("/leave URL: {}", leave_url);
-    let _ = convoai_request(&client, reqwest::Method::POST, &leave_url, &env, &leave_token)
-        .send()
-        .await;
-
-    // Best-effort cleanup of the registry entry so `atem serv list`
-    // doesn't show a dead daemon. Id matches what the parent registered
-    // (the channel name itself).
-    let _ = crate::rtc_test_server::unregister_server(&resolved.channel);
+    match convo.leave(&start.agent, &agent_id).await {
+        Ok(resp) => {
+            println!("/leave:     {}", resp.status());
+            // Best-effort cleanup of the registry entry so `atem serv list`
+            // doesn't show a dead daemon. Id matches what the parent registered
+            // (the channel name itself).
+            let _ = crate::rtc_test_server::unregister_server(&resolved.channel);
+        }
+        // `serv kill` reads it, says it and removes the entry.
+        Err(why) => {
+            println!("{}", crate::rtc_test_server::not_told(&resolved.channel, &why));
+            crate::rtc_test_server::update_entry(&resolved.channel, |entry| {
+                entry.not_told = Some(why);
+            });
+        }
+    }
 
     println!("Stopped.");
     Ok(())
@@ -687,15 +765,13 @@ async fn run_background(
 async fn handle_connection(
     mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
     access:     &crate::web_server::access::AccessCode,
-    app_id:     &str,
-    app_cert:   &str,
-    resolved:   &Arc<ResolvedConfig>,
-    convo_cfg:  &Arc<ConvoConfig>,
-    state:      Arc<Mutex<AgentState>>,
+    convo:      &Convo,
+    state:      Arc<Mutex<Option<Running>>>,
     history:    Arc<Mutex<std::collections::VecDeque<HistoryEntry>>>,
     attach_mode: bool,
 ) -> Result<()> {
     use crate::web_server::request::{read_full_http_request, send_response};
+    let resolved = &convo.resolved;
     let buf = match read_full_http_request(&mut stream).await {
         Ok(Some(b)) => b,
         _ => return Ok(()),
@@ -713,7 +789,7 @@ async fn handle_connection(
     let (method, path) = (parts[0], parts[1]);
     match (method, path) {
         ("GET", "/") => {
-            let html = build_html_page(app_id, resolved, attach_mode);
+            let html = build_html_page(&convo.project, resolved, attach_mode);
             send_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes()).await?;
         }
         ("GET", "/favicon.ico") => {
@@ -734,7 +810,7 @@ async fn handle_connection(
             // serv convo always issues RTC+RTM tokens — the ConvoAI toolkit
             // needs RTM for word-by-word transcription.
             handle_token_api(
-                &mut stream, &body, app_id, app_cert,
+                &mut stream, &body, &convo.project,
                 3600,                                // 1h expiry
                 true,                                // with_rtm
                 Some(resolved.agent_user_id.as_str()),
@@ -786,10 +862,10 @@ async fn handle_connection(
             // Only one agent at a time per process.
             {
                 let st = state.lock().await;
-                if st.running {
+                if let Some(running) = &*st {
                     let err = serde_json::json!({
                         "error": "agent already running",
-                        "agent_id": st.agent_id,
+                        "agent_id": running.agent_id,
                     });
                     crate::web_server::request::send_response(
                         &mut stream, 409, "application/json", err.to_string().as_bytes()
@@ -798,58 +874,33 @@ async fn handle_connection(
                 }
             }
 
-            // Mint an RTC+RTM token for the agent's uid, same channel.
-            let expire = resolved.idle_timeout_secs
-                .unwrap_or(3600)
-                .max(3600)
-                .saturating_mul(2);
-            let agent_token = crate::token::build_token_rtc_with_rtm(
-                app_id,
-                app_cert,
-                &resolved.channel,
-                crate::token::RtcAccount::parse(&resolved.agent_user_id),
-                crate::token::Role::Publisher,
-                expire,
-                expire,
-                Some(resolved.agent_user_id.as_str()),
-            )?;
-
-            let name = gen_agent_name(app_id);
-            let avatar_user_id = gen_avatar_uid();
-            let (avatar_channel, avatar_token) =
-                mint_avatar_channel_and_token(convo_cfg, &resolved.channel, app_id, app_cert, &avatar_user_id);
-            let payload = convo_cfg.build_join_payload(crate::convo_config::JoinArgs {
-                name: &name,
-                channel: &resolved.channel,
-                token: &agent_token,
-                agent_rtc_uid: &resolved.agent_user_id,
-                remote_uids: &[resolved.rtc_user_id.clone()],
+            let start = match convo.prepare(Choices {
+                env,
                 include_avatar,
-                avatar_user_id: &avatar_user_id,
-                avatar_channel: avatar_channel.as_deref(),
-                avatar_token:   avatar_token.as_deref(),
-                preset: preset_override.as_deref(),
-                pipeline: resolved.pipeline,
+                preset: preset_override,
                 encryption_mode: enc_mode,
-                encryption_key:  enc_key.as_deref(),
-                encryption_salt: enc_salt.as_deref(),
-                geofence_area:   geo_area.as_deref(),
+                encryption_key: enc_key,
+                encryption_salt: enc_salt,
+                geofence_area: geo_area,
                 enable_dump,
-            });
+            }).await {
+                Ok(start) => start,
+                Err(failure) => {
+                    let err = serde_json::json!({ "error": message(&failure) });
+                    return send_response(
+                        &mut stream, 500, "application/json", err.to_string().as_bytes()
+                    ).await;
+                }
+            };
 
-            let url = convoai_url(&env, &format!("v2/projects/{}/join", app_id));
+            let url = convoai_url(&start.agent.env, &convo.path("join"));
             history_push(&history, HistoryEntry {
                 ts_ms: unix_ms(), kind: "request".into(),
                 method: Some("POST".into()), url: url.clone(), status: None,
-                body: serde_json::to_string_pretty(&payload)
-                    .unwrap_or_else(|_| payload.to_string()),
+                body: serde_json::to_string_pretty(&start.shown)
+                    .unwrap_or_else(|_| start.shown.to_string()),
             }).await;
-            let client = reqwest::Client::new();
-            let resp = convoai_request(&client, reqwest::Method::POST, &url, &env, &agent_token)
-                .header("Content-Type", "application/json")
-                .json(&payload)
-                .send()
-                .await;
+            let resp = convo.join(&start).await;
 
             match resp {
                 Ok(r) if r.status().is_success() => {
@@ -858,27 +909,22 @@ async fn handle_connection(
                     history_push(&history, HistoryEntry {
                         ts_ms: unix_ms(), kind: "response".into(),
                         method: None, url: url.clone(), status: Some(status_u16),
-                        body: raw.clone(),
+                        body: start.agent.values.hide(&raw),
                     }).await;
                     let body_json: serde_json::Value =
                         serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}));
                     let agent_id = body_json["agent_id"].as_str().unwrap_or("").to_string();
-                    let started = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    {
-                        let mut st = state.lock().await;
-                        st.running    = true;
-                        st.agent_id   = Some(agent_id.clone());
-                        st.name       = Some(name.clone());
-                        st.started_at = Some(started);
-                        st.env        = env.clone();
-                    }
+                    let started = unix_secs();
                     let out = serde_json::json!({
                         "agent_id":   agent_id,
-                        "name":       name,
+                        "name":       start.name,
                         "started_at": started,
+                    });
+                    *state.lock().await = Some(Running {
+                        agent_id,
+                        name: start.name,
+                        started_at: started,
+                        agent: Arc::new(start.agent),
                     });
                     crate::web_server::request::send_response(
                         &mut stream, 200, "application/json", out.to_string().as_bytes()
@@ -886,7 +932,7 @@ async fn handle_connection(
                 }
                 Ok(r) => {
                     let status = r.status().as_u16();
-                    let body = r.text().await.unwrap_or_default();
+                    let body = start.agent.values.hide(&r.text().await.unwrap_or_default());
                     history_push(&history, HistoryEntry {
                         ts_ms: unix_ms(), kind: "response".into(),
                         method: None, url: url.clone(), status: Some(status),
@@ -899,8 +945,8 @@ async fn handle_connection(
                         &mut stream, status, "application/json", err.to_string().as_bytes()
                     ).await?;
                 }
-                Err(e) => {
-                    let err = serde_json::json!({ "error": format!("request failed: {}", e) });
+                Err(why) => {
+                    let err = serde_json::json!({ "error": format!("request failed: {}", why) });
                     crate::web_server::request::send_response(
                         &mut stream, 502, "application/json", err.to_string().as_bytes()
                     ).await?;
@@ -909,13 +955,8 @@ async fn handle_connection(
         }
 
         ("POST", "/api/convo/stop") => {
-            // Both fields read under one lock — keep them consistent.
-            let (agent_id, env) = {
-                let st = state.lock().await;
-                (st.agent_id.clone(), st.env.clone())
-            };
-            let agent_id = match agent_id {
-                Some(id) => id,
+            let Running { agent_id, agent, .. } = match state.lock().await.clone() {
+                Some(running) => running,
                 None => {
                     crate::web_server::request::send_response(
                         &mut stream, 200, "application/json",
@@ -925,42 +966,31 @@ async fn handle_connection(
                 }
             };
 
-            let token = crate::token::build_token_rtc_with_rtm(
-                app_id,
-                app_cert,
-                &resolved.channel,
-                crate::token::RtcAccount::parse(&resolved.agent_user_id),
-                crate::token::Role::Publisher,
-                3600,
-                3600,
-                Some(resolved.agent_user_id.as_str()),
-            )?;
-            // Re-use the env from /start so the URL + headers match the
-            // agent's origin endpoint.
-            let url = convoai_url(&env, &format!("v2/projects/{}/agents/{}/leave", app_id, agent_id));
+            // Not told: it runs on, and Stop can be pressed again.
+            let resp = match convo.leave(&agent, &agent_id).await {
+                Ok(resp) => resp,
+                Err(why) => {
+                    let err = serde_json::json!({ "error": why });
+                    return send_response(
+                        &mut stream, 500, "application/json", err.to_string().as_bytes()
+                    ).await;
+                }
+            };
+            let url = convoai_url(&agent.env, &convo.path(&format!("agents/{agent_id}/leave")));
             history_push(&history, HistoryEntry {
                 ts_ms: unix_ms(), kind: "request".into(),
                 method: Some("POST".into()), url: url.clone(), status: None,
                 body: "".into(),
             }).await;
-            let client = reqwest::Client::new();
-            let resp = convoai_request(&client, reqwest::Method::POST, &url, &env, &token)
-                .send()
-                .await;
-            if let Ok(r) = resp {
-                let status_u16 = r.status().as_u16();
-                let raw = r.text().await.unwrap_or_default();
-                history_push(&history, HistoryEntry {
-                    ts_ms: unix_ms(), kind: "response".into(),
-                    method: None, url: url.clone(), status: Some(status_u16),
-                    body: raw,
-                }).await;
-            }
+            let status_u16 = resp.status().as_u16();
+            let raw = resp.text().await.unwrap_or_default();
+            history_push(&history, HistoryEntry {
+                ts_ms: unix_ms(), kind: "response".into(),
+                method: None, url: url.clone(), status: Some(status_u16),
+                body: agent.values.hide(&raw),
+            }).await;
 
-            {
-                let mut st = state.lock().await;
-                *st = AgentState::default();
-            }
+            *state.lock().await = None;
             crate::web_server::request::send_response(
                 &mut stream, 200, "application/json", b"{\"stopped\":true}"
             ).await?;
@@ -969,10 +999,10 @@ async fn handle_connection(
         ("GET", "/api/convo/status") => {
             let st = state.lock().await.clone();
             let body = serde_json::json!({
-                "running":           st.running,
-                "agent_id":          st.agent_id,
-                "name":              st.name,
-                "started_at":        st.started_at,
+                "running":           st.is_some(),
+                "agent_id":          st.as_ref().map(|st| &st.agent_id),
+                "name":              st.as_ref().map(|st| &st.name),
+                "started_at":        st.as_ref().map(|st| st.started_at),
                 "avatar_configured": resolved.avatar_configured,
             });
             crate::web_server::request::send_response(
@@ -1016,18 +1046,13 @@ async fn handle_connection(
 /// live in Task 14. This function only produces the static structure,
 /// inline CSS, and the JS constants + input-seeding the page needs to
 /// display correctly.
-fn build_html_page(app_id: &str, resolved: &ResolvedConfig, attach_mode: bool) -> String {
+fn build_html_page(project: &Project, resolved: &ResolvedConfig, attach_mode: bool) -> String {
+    let app_id = project.app_id();
     // Show the full App ID — operators frequently need to copy it
     // into Agora Console / SDK params, and the truncated `abc...wxyz`
     // form caused enough "is that the right project?" confusion.
     let app_id_display = app_id.to_string();
-    // "App ID" or "App ID (Project Name)" — project name comes from the
-    // project cache when the active app_id matches a known project. The
-    // parenthetical is omitted when app_id came from --app-id / env var.
-    let app_id_label = match crate::config::ProjectCache::name_for_app_id(app_id) {
-        Some(name) => format!("App ID ({})", crate::web_server::html::escape(&name)),
-        None => "App ID".to_string(),
-    };
+    let app_id_label = crate::web_server::html::app_id_label(project.connection());
 
     let channel   = resolved.channel.as_str();
     let rtc_uid   = resolved.rtc_user_id.as_str();
@@ -1863,7 +1888,7 @@ async function doLeave() {{
     document.getElementById('agentCell').style.display = 'none';
 
     setRtcDot('disconnected', 'Disconnected');
-    setAgentDot('idle', 'idle');
+    if (!agentRunning) setAgentDot('idle', 'idle');
     document.getElementById('joinBtn').style.display  = '';
     document.getElementById('leaveBtn').style.display = 'none';
     logEvent('Left channel');
@@ -2281,15 +2306,22 @@ async function startAgent() {{
 
 async function stopAgent() {{
   setAgentDot('transitioning', 'stopping...');
-  if (avatarWatchdog) {{ clearTimeout(avatarWatchdog); avatarWatchdog = null; }}
+  let refused = null;
   try {{
     const resp = await fetch('/api/convo/stop', {{ method: 'POST' }});
     const data = await resp.json().catch(() => ({{}}));
-    if (data.error) logEvent('Stop error: ' + data.error, 'error');
-    else logEvent('Agent stopped', 'success');
+    if (!resp.ok || data.error) refused = data.error || ('HTTP ' + resp.status);
   }} catch (err) {{
-    logEvent('Stop request failed: ' + err.message, 'error');
+    refused = err.message;
   }}
+  if (refused) {{
+    // The agent runs on: Stop stays, to be pressed again.
+    logEvent('Stop failed: ' + refused, 'error');
+    setAgentDot('connected', 'connected');
+    return;
+  }}
+  logEvent('Agent stopped', 'success');
+  if (avatarWatchdog) {{ clearTimeout(avatarWatchdog); avatarWatchdog = null; }}
   if (convoApi) {{
     try {{ convoApi.destroy(); }} catch (_) {{}}
     convoApi = null;
@@ -2514,6 +2546,70 @@ mod tests {
     }
     use super::*;
 
+    fn resolved() -> ResolvedConfig {
+        ResolvedConfig {
+            channel: "c".into(), rtc_user_id: "1".into(), agent_user_id: "2".into(),
+            idle_timeout_secs: None, avatar_configured: false, avatar_summary: None,
+            models: vec![],
+            presets: vec![],
+            env: "ga".into(), environments: crate::convo_config::default_environments(),
+            geofence: String::new(),
+            encryption_mode: 0, encryption_key: String::new(), encryption_salt: String::new(),
+            enable_avatar: false,
+            pipeline: crate::convo_config::Pipeline::Cascaded,
+            poll_interval_secs: 60,
+        }
+    }
+
+    /// `/leave` goes with the start's token while that is valid, and with a
+    /// new one after it.
+    #[tokio::test]
+    async fn an_agent_leaves_with_its_starts_token_while_it_is_valid() {
+        use crate::creds::fake_http::{Answer, FakeHttp};
+        let agora = FakeHttp::start(|_| Some(Answer::json(200, "{}")));
+        let certificate = "fedcba9876543210fedcba9876543210";
+        let convo = Convo {
+            project: Project::given("0123456789abcdef0123456789abcdef", certificate),
+            lookups: Arc::default(),
+            file: ConvoConfig::default(),
+            resolved: resolved(),
+        };
+        let env = EnvDef { host: agora.base.clone(), prefix: "api".into(), ..Default::default() };
+        let mut agent = Agent {
+            sent_env: env.clone(),
+            env,
+            token: "the start's".into(),
+            token_until: unix_secs() + 3600,
+            values: Values::default(),
+        };
+        convo.leave(&agent, "ag-1").await.unwrap();
+        agent.token_until = unix_secs();
+        convo.leave(&agent, "ag-1").await.unwrap();
+        let sent: Vec<String> = agora.asked().iter()
+            .map(|asked| asked.header("authorization").unwrap().to_string())
+            .collect();
+        assert_eq!(sent[0], "agora token=the start's");
+        let new = sent[1].strip_prefix("agora token=").unwrap();
+        assert!(atem_core::token::verify_token_signature(new, certificate).unwrap());
+    }
+
+    /// A Stop that is refused leaves the page as it was, with Stop on it:
+    /// nothing of the agent is given up before the server said it is told.
+    #[test]
+    fn a_refused_stop_keeps_the_agent_on_the_page() {
+        let _profile = crate::test_profile::temp();
+        let page = build_html_page(&Project::given("a", ""), &resolved(), false);
+        let (_, stop) = page.split_once("async function stopAgent() {").unwrap();
+        let (stop, _) = stop.split_once("\n}\n").unwrap();
+        let (before, after) = stop.split_once("    return;\n").unwrap();
+        assert!(before.contains("if (!resp.ok || data.error) refused ="), "{before}");
+        assert!(before.contains("setAgentDot('connected', 'connected');"), "{before}");
+        for given_up in ["agentRunning = false", "convoApi.destroy()", "'stopAgentBtn'"] {
+            assert!(!before.contains(given_up), "{given_up} in {before}");
+            assert!(after.contains(given_up), "{given_up} not in {after}");
+        }
+    }
+
     #[test]
     fn html_emits_toml_default_constants() {
         let _profile = crate::test_profile::temp();
@@ -2539,7 +2635,7 @@ mod tests {
             pipeline:          crate::convo_config::Pipeline::Cascaded,
             poll_interval_secs: 60,
         };
-        let html = build_html_page("app", &resolved, false);
+        let html = build_html_page(&Project::given("app", ""), &resolved, false);
         assert!(html.contains("data-atem-copy-link"), "Copy link missing");
         assert!(html.contains(crate::web_server::access::LINK_PATH));
         assert!(html.contains(r#"const DEFAULT_ENV      = "hipaa";"#),
@@ -2555,20 +2651,9 @@ mod tests {
     #[test]
     fn html_attach_mode_flag_propagates() {
         let _profile = crate::test_profile::temp();
-        let resolved = ResolvedConfig {
-            channel: "c".into(), rtc_user_id: "1".into(), agent_user_id: "2".into(),
-            idle_timeout_secs: None, avatar_configured: false, avatar_summary: None,
-            models: vec![],
-            presets: vec![],
-            env: "ga".into(), environments: crate::convo_config::default_environments(),
-            geofence: String::new(),
-            encryption_mode: 0, encryption_key: String::new(), encryption_salt: String::new(),
-            enable_avatar: false,
-            pipeline: crate::convo_config::Pipeline::Cascaded,
-            poll_interval_secs: 60,
-        };
-        let off = build_html_page("a", &resolved, false);
-        let on  = build_html_page("a", &resolved, true);
+        let resolved = resolved();
+        let off = build_html_page(&Project::given("a", ""), &resolved, false);
+        let on  = build_html_page(&Project::given("a", ""), &resolved, true);
         assert!(off.contains("const ATTACH_MODE      = false;"));
         assert!(on.contains("const ATTACH_MODE      = true;"));
     }
@@ -2675,7 +2760,7 @@ mod tests {
             pipeline:          crate::convo_config::Pipeline::Cascaded,
             poll_interval_secs: 60,
         };
-        let html = build_html_page("app-xx", &resolved, false);
+        let html = build_html_page(&Project::given("app-xx", ""), &resolved, false);
         assert!(html.contains("/vendor/conversational-ai-api.js"));
         assert!(html.contains("id=\"agentUidDisplay\""));
         assert!(html.contains("id=\"avatarCheckbox\""));
@@ -2709,7 +2794,7 @@ mod tests {
             pipeline:          crate::convo_config::Pipeline::Cascaded,
             poll_interval_secs: 60,
         };
-        let html = build_html_page("app", &resolved, false);
+        let html = build_html_page(&Project::given("app", ""), &resolved, false);
         // JSON-encoded array literal must appear in the page.
         assert!(html.contains(r#"["expertise_ai_poc","_akool_test_expertise"]"#),
             "preset list not embedded — got: {}",

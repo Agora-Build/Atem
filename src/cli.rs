@@ -1,6 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use crate::creds::agora::Project;
+use crate::token::TokenSpec;
+
 #[derive(Parser)]
 #[command(name = "atem")]
 #[command(disable_version_flag = true)]
@@ -32,18 +35,9 @@ pub enum Commands {
         #[command(subcommand)]
         config_command: ConfigCommands,
     },
-    /// Manage current project
-    Project {
-        #[command(subcommand)]
-        project_command: ProjectCommands,
-    },
     /// Interactive REPL with AI-powered command interpretation
     Repl,
-    /// Log in with Agora Console (opens browser)
-    Login,
-    /// Log out from SSO
-    Logout,
-    /// Show account, pairing, verification and credential status (read-only, offline)
+    /// Show pairing, verification and credential status (read-only, offline)
     Status,
     /// Pair with Astation and verify this device (shows the status when already paired and verified)
     Pair,
@@ -209,31 +203,7 @@ pub enum ConfigCommands {
         /// Config key (display_name)
         key: String,
     },
-    /// Clear the current project
-    Clear,
 }
-
-#[derive(Subcommand)]
-pub enum ProjectCommands {
-    /// List all Agora projects in your account
-    List {
-        /// Show app certificates in output
-        #[arg(long)]
-        show_certificates: bool,
-    },
-    /// Set current project by App ID or index from `atem project list`
-    Use {
-        /// App ID or 1-based index from `atem project list`
-        app_id_or_index: String,
-    },
-    /// Show current project
-    Show {
-        /// Show full app certificate (unmasked)
-        #[arg(long)]
-        with_certificate: bool,
-    },
-}
-
 
 #[derive(Subcommand)]
 pub enum AgentCommands {
@@ -548,8 +518,6 @@ pub enum CredCommands {
         #[arg(long)]
         clear: bool,
     },
-    /// Send known Git projects to Astation's credential picker (keys must be unlocked)
-    Projects,
     /// Unlock this device's keys (approve on your Astation device)
     Unlock,
     /// Wipe the unlocked keys from memory and stop the cred agent
@@ -775,6 +743,18 @@ pub enum SkillCommands {
     },
 }
 
+/// The Agora project `atem token` signs for.
+async fn token_project() -> Result<Project> {
+    let lookups = std::sync::Arc::new(crate::creds::cmd::Lookups::default());
+    Project::resolve(&lookups, crate::creds::agora::DEFAULT)
+        .await
+        .map_err(token_exit)
+}
+
+fn token_exit(failure: crate::creds::read::Failure) -> anyhow::Error {
+    crate::creds::Exit::of("atem token", &failure).into()
+}
+
 pub async fn handle_cli_command(command: Commands) -> Result<()> {
     match command {
         Commands::Token { token_command } => match token_command {
@@ -787,9 +767,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     with_rtm,
                     rtm_user_id,
                 } => {
-                    let app_id = crate::config::ProjectCache::resolve_app_id(None)?;
-                    let app_certificate =
-                        crate::config::ProjectCache::resolve_app_certificate(None)?;
+                    let project = token_project().await?;
 
                     let channel_name = channel.as_deref().unwrap_or("test-channel");
                     let uid_str = rtc_user_id.as_deref().unwrap_or("0");
@@ -811,38 +789,30 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                         );
                     }
 
-                    let token = if with_rtm {
-                        crate::token::build_token_rtc_with_rtm(
-                            &app_id,
-                            &app_certificate,
-                            channel_name,
-                            rtc_account,
-                            token_role,
-                            expire,
-                            expire,
-                            rtm_user_id.as_deref(),
-                        )?
+                    let spec = if with_rtm {
+                        TokenSpec::RtcRtm {
+                            channel: channel_name.into(),
+                            rtc_user: uid_str.into(),
+                            role: token_role,
+                            expire_secs: expire,
+                            rtm_user: rtm_user_id.clone(),
+                        }
                     } else {
-                        crate::token::build_token_rtc(
-                            &app_id,
-                            &app_certificate,
-                            channel_name,
-                            rtc_account,
-                            token_role,
-                            expire,
-                            now,
-                        )?
+                        TokenSpec::Rtc {
+                            channel: channel_name.into(),
+                            rtc_user: uid_str.into(),
+                            role: token_role,
+                            expire_secs: expire,
+                            issued_at: now,
+                        }
                     };
-
-                    if token.is_empty() {
-                        println!("Error: App certificate is empty. Cannot generate token.");
-                        return Ok(());
-                    }
+                    let signed = project.token(spec).await.map_err(token_exit)?;
 
                     let label = if with_rtm { "RTC+RTM Token" } else { "RTC Token" };
                     println!("{} created successfully:", label);
-                    println!("{}", token);
+                    println!("{}", signed.token);
                     println!("\nToken Details:");
+                    println!("  App ID: {}", signed.app_id);
                     println!("  Channel: {}", channel_name);
                     // Show the account that actually went into the token (quote-stripped
                     // if the user passed `"..."`), not the raw CLI arg.
@@ -874,9 +844,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
             },
             TokenCommands::Rtm { rtm_command } => match rtm_command {
                 RtmCommands::Create { rtm_user_id, expire } => {
-                    let app_id = crate::config::ProjectCache::resolve_app_id(None)?;
-                    let app_certificate =
-                        crate::config::ProjectCache::resolve_app_certificate(None)?;
+                    let project = token_project().await?;
 
                     let uid = rtm_user_id.as_deref().unwrap_or("atem01");
 
@@ -884,22 +852,17 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     let mut time_sync = crate::time_sync::TimeSync::new();
                     let now = time_sync.now().await? as u32;
 
-                    let token = crate::token::build_token_rtm(
-                        &app_id,
-                        &app_certificate,
-                        uid,
-                        expire,
-                        now,
-                    )?;
-
-                    if token.is_empty() {
-                        println!("Error: App certificate is empty. Cannot generate token.");
-                        return Ok(());
-                    }
+                    let spec = TokenSpec::Rtm {
+                        user: uid.into(),
+                        expire_secs: expire,
+                        issued_at: now,
+                    };
+                    let signed = project.token(spec).await.map_err(token_exit)?;
 
                     println!("RTM Token created successfully:");
-                    println!("{}", token);
+                    println!("{}", signed.token);
                     println!("\nToken Details:");
+                    println!("  App ID: {}", signed.app_id);
                     println!("  RTM User: {}", uid);
                     println!("  Valid for: {}s", expire);
 
@@ -920,8 +883,13 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
         },
         Commands::Config { config_command } => match config_command {
             ConfigCommands::Show => {
-                let config = crate::config::AtemConfig::load()?;
-                println!("{}", config.display_masked());
+                let text = crate::memory::cred_agent::blocking(|| {
+                    let src = crate::profile::Sources::current()?;
+                    let agora = crate::creds::cmd::default_agora(&src, &crate::status::look(&src));
+                    Ok(src.config.display(&agora))
+                })
+                .await?;
+                println!("{text}");
                 Ok(())
             }
             ConfigCommands::Set { key, value } => {
@@ -972,112 +940,8 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 }
                 Ok(())
             }
-            ConfigCommands::Clear => {
-                crate::config::ProjectCache::clear_current()?;
-                println!("Current project cleared.");
-                Ok(())
-            }
-        },
-        Commands::Project { project_command } => match project_command {
-            ProjectCommands::List { show_certificates } => {
-                crate::auth::require_login("atem project")?;
-                let config = crate::config::AtemConfig::load()?;
-                let token = crate::sso_auth::valid_token(config.effective_sso_url()).await
-                    .map_err(|e| anyhow::anyhow!("{}", e))?;
-                let projects = crate::agora_api::fetch_projects(&token, config.effective_bff_url()).await?;
-                if let Err(e) = crate::config::ProjectCache::save(&projects) {
-                    eprintln!("Warning: could not cache projects: {}", e);
-                }
-                print!("{}", crate::agora_api::format_projects(&projects, show_certificates));
-                Ok(())
-            }
-            ProjectCommands::Use { app_id_or_index } => {
-                // Index path reads from local ProjectCache — no network call needed.
-                // App ID path fetches from the BFF API to resolve name + certificate.
-                if let Ok(idx) = app_id_or_index.parse::<usize>() {
-                    let project = crate::config::ProjectCache::get(idx).ok_or_else(|| {
-                        let hint = match crate::config::ProjectCache::load() {
-                            Some(projects) => format!(
-                                "Valid range: 1-{}. Run `atem project list` to refresh.",
-                                projects.len()
-                            ),
-                            None => "No cached projects. Run `atem project list` first.".to_string(),
-                        };
-                        anyhow::anyhow!("Invalid project index {}. {}", idx, hint)
-                    })?;
-                    crate::config::ProjectCache::set_current(&project.app_id, None)?;
-                    println!("Current project set: {} ({})", project.name, project.app_id);
-                } else {
-                    crate::auth::require_login("atem project")?;
-                    let config = crate::config::AtemConfig::load()?;
-                    let token = crate::sso_auth::valid_token(config.effective_sso_url()).await
-                        .map_err(|e| anyhow::anyhow!("{}", e))?;
-                    let projects = crate::agora_api::fetch_projects(&token, config.effective_bff_url()).await?;
-                    if let Err(e) = crate::config::ProjectCache::save(&projects) {
-                        eprintln!("Warning: could not cache projects: {}", e);
-                    }
-                    let project = projects
-                        .iter()
-                        .find(|p| p.app_id == app_id_or_index)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Project with App ID '{}' not found", app_id_or_index)
-                        })?;
-                    crate::config::ProjectCache::set_current(&project.app_id, None)?;
-                    println!("Current project set: {} ({})", project.name, project.app_id);
-                }
-                Ok(())
-            }
-            ProjectCommands::Show { with_certificate } => {
-                match crate::config::ProjectCache::get_current() {
-                    Some(proj) => {
-                        println!("Current project: {}", proj.name);
-                        println!("App ID: {}", proj.app_id);
-                        let vid_suffix = proj.vid.map(|v| format!("  |  vid: {}", v)).unwrap_or_default();
-                        println!("Project ID: {}{}", proj.project_id, vid_suffix);
-                        let cert = proj.sign_key.as_deref().unwrap_or("");
-                        let cert_display = if with_certificate {
-                            cert.to_string()
-                        } else if cert.len() > 4 {
-                            format!("{}...{}", &cert[..2], &cert[cert.len() - 2..])
-                        } else if !cert.is_empty() {
-                            "****".to_string()
-                        } else {
-                            "(empty)".to_string()
-                        };
-                        println!("Certificate: {}", cert_display);
-                        if !proj.created_at.is_empty() {
-                            println!("Created: {}", proj.created_at);
-                        }
-                    }
-                    None => {
-                        println!("No current project set. Run `atem project use <APP_ID>`");
-                    }
-                }
-                Ok(())
-            }
         },
         Commands::Repl => crate::repl::run_repl().await,
-        Commands::Login => {
-            let config = crate::config::AtemConfig::load()?;
-            let session = crate::sso_auth::run_login_flow(config.effective_sso_url()).await?;
-            crate::records::Login::from_sso(
-                config.effective_sso_url(),
-                session.login_id.clone(),
-                session.tokens(),
-            )
-            .save(&crate::paths::ProfilePaths::default_paths().login)?;
-            match &session.login_id {
-                Some(id) => println!("Logged in. (SSO: {})", id),
-                None => println!("Logged in. (SSO)"),
-            }
-            Ok(())
-        }
-        Commands::Logout => {
-            crate::records::Login::remove(&crate::paths::ProfilePaths::default_paths().login)?;
-            println!("Logged out.");
-            reload_runtime().await;
-            Ok(())
-        }
         Commands::Status => {
             let src = crate::profile::Sources::current()?;
             print!("{}", crate::memory::cred_agent::blocking(move || Ok(crate::status::text(&src))).await?);
@@ -1184,7 +1048,17 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 if validate {
                     crate::convo_wizard::run_validate(&path)
                 } else {
-                    crate::convo_wizard::run_wizard(&path)
+                    let known = match crate::creds::cmd::usable_here().await {
+                        Ok(known) => known,
+                        Err(failure) => {
+                            eprintln!(
+                                "No credentials to pick from ({}); type the keys, or names as credential:NAME.",
+                                crate::creds::cmd::message(&failure)
+                            );
+                            Vec::new()
+                        }
+                    };
+                    crate::convo_wizard::run_wizard(&path, &known)
                 }
             }
             ServCommands::Convo {
@@ -1198,6 +1072,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     port, no_browser, background,
                     _daemon: _serv_daemon,
                     attach: false,
+                    app_id: None,
                 }).await
             }
             ServCommands::Webhooks {
@@ -1235,13 +1110,9 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                 // `atem serv list`), validate it's a convo agent, then
                 // spawn a foreground UI bound to its channel.
                 let id = crate::rtc_test_server::resolve_id_or_index(&id)?;
-                let entry_path = crate::rtc_test_server::servers_dir()
-                    .join(format!("{}.json", id));
-                if !entry_path.exists() {
+                let Some(entry) = crate::rtc_test_server::read_entry(&id)? else {
                     anyhow::bail!("No server with id '{}'. Run `atem serv list`.", id);
-                }
-                let data = std::fs::read_to_string(&entry_path)?;
-                let entry: crate::rtc_test_server::ServerEntry = serde_json::from_str(&data)?;
+                };
                 if entry.kind != "convo" {
                     anyhow::bail!(
                         "Server '{}' is kind='{}'; attach only works for kind='convo'.",
@@ -1258,6 +1129,7 @@ pub async fn handle_cli_command(command: Commands) -> Result<()> {
                     background: false,
                     _daemon: false,
                     attach: true,
+                    app_id: entry.app_id,
                 }).await
             }
         },
@@ -1308,7 +1180,7 @@ fn gives_reserved_summary(command: &VaultCommands) -> bool {
 async fn handle_vault_command(command: VaultCommands) -> Result<()> {
     use crate::vault_client::{self, VaultClient};
 
-    // Tier-2 gate: Astation is the control plane, so vault needs an active
+    // Pairing gate: Astation is the control plane, so vault needs an active
     // pairing session. Also resolves relay base + client id + session.
     let paired = crate::auth::require_pairing("Atem Vault")?;
     // An unverified device syncs nothing, the vault included.
@@ -1457,8 +1329,8 @@ fn revocation_recorded(src: &crate::profile::Sources) -> bool {
 /// `atem unpair` after the confirmation: first durably commits the next host
 /// trust generation (so work started under the old pairing can't apply
 /// anything, even if what follows is interrupted), then removes the pairing
-/// record and the r9 device list (the user's own login, memory, vault data,
-/// trust pins and keys stay: `pairing::unpair_with_notices`), and, when an
+/// record and the r9 device list (memory, vault data, trust pins and keys
+/// stay: `pairing::unpair_with_notices`), and, when an
 /// Astation revoked this device and `agent` (the running cred agent, if any)
 /// doesn't hold its keys unlocked, sets the revoked keys aside so the next
 /// `atem pair` verifies with new ones. Returns the notices to print: keys set
@@ -1577,7 +1449,7 @@ where
     Ok(())
 }
 
-/// `atem unpair`, `atem logout` and `atem pair` (once its folders are
+/// `atem unpair` and `atem pair` (once its folders are
 /// written) tell a running runtime to re-read the profile (dropping the link
 /// and attachments of a removed pairing); they never start one.
 async fn reload_runtime() {
@@ -1658,33 +1530,6 @@ mod tests {
     }
 
     #[test]
-    fn cli_project_list_parses() {
-        let cli = Cli::try_parse_from(["atem", "project", "list"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::List { show_certificates },
-            }) => {
-                assert!(!show_certificates);
-            }
-            _ => panic!("Expected Project List command"),
-        }
-    }
-
-    #[test]
-    fn cli_project_list_with_show_certificates() {
-        let cli =
-            Cli::try_parse_from(["atem", "project", "list", "--show-certificates"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::List { show_certificates },
-            }) => {
-                assert!(show_certificates);
-            }
-            _ => panic!("Expected Project List command with show_certificates"),
-        }
-    }
-
-    #[test]
     fn cli_config_show_parses() {
         let cli = Cli::try_parse_from(["atem", "config", "show"]).unwrap();
         assert!(matches!(
@@ -1693,46 +1538,6 @@ mod tests {
                 config_command: ConfigCommands::Show
             })
         ));
-    }
-
-    #[test]
-    fn cli_project_use_parses() {
-        let cli = Cli::try_parse_from(["atem", "project", "use", "my_app_id"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::Use { app_id_or_index },
-            }) => {
-                assert_eq!(app_id_or_index, "my_app_id");
-            }
-            _ => panic!("Expected Project Use command"),
-        }
-    }
-
-    #[test]
-    fn cli_project_show_parses() {
-        let cli = Cli::try_parse_from(["atem", "project", "show"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::Show { with_certificate },
-            }) => {
-                assert!(!with_certificate);
-            }
-            _ => panic!("Expected Project Show command"),
-        }
-    }
-
-    #[test]
-    fn cli_project_show_with_certificate() {
-        let cli =
-            Cli::try_parse_from(["atem", "project", "show", "--with-certificate"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::Show { with_certificate },
-            }) => {
-                assert!(with_certificate);
-            }
-            _ => panic!("Expected Project Show command"),
-        }
     }
 
     #[test]
@@ -1876,18 +1681,6 @@ mod tests {
     fn cli_repl_parses() {
         let cli = Cli::try_parse_from(["atem", "repl"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Repl)));
-    }
-
-    #[test]
-    fn cli_login_parses() {
-        let cli = Cli::try_parse_from(["atem", "login"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Login)));
-    }
-
-    #[test]
-    fn cli_logout_parses() {
-        let cli = Cli::try_parse_from(["atem", "logout"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Logout)));
     }
 
     // ── agent command ─────────────────────────────────────────────────────
@@ -2071,13 +1864,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_removed_acp_and_diagram_subcommands_are_rejected() {
+    fn cli_removed_subcommands_are_rejected() {
         for args in [
             &["atem", "agent", "connect", "ws://localhost:8765"][..],
             &["atem", "agent", "prompt", "ws://localhost:8765", "hi"],
             &["atem", "agent", "probe", "ws://localhost:8765"],
             &["atem", "agent", "visualize", "topic"],
             &["atem", "serv", "diagrams"],
+            &["atem", "login"],
+            &["atem", "logout"],
+            &["atem", "project", "list"],
+            &["atem", "config", "clear"],
+            &["atem", "cred", "projects"],
         ] {
             let err = match Cli::try_parse_from(args) {
                 Ok(_) => panic!("{args:?} should be rejected"),
@@ -2093,34 +1891,7 @@ mod tests {
         assert!(Cli::try_parse_from(["atem", "agent", "launch"]).is_ok());
     }
 
-    // ── config set / clear ────────────────────────────────────────────────
-
-    #[test]
-    fn cli_project_use_with_app_id() {
-        let cli = Cli::try_parse_from(["atem", "project", "use", "abc123def456"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::Use { app_id_or_index },
-            }) => {
-                assert_eq!(app_id_or_index, "abc123def456");
-            }
-            _ => panic!("Expected Project Use command"),
-        }
-    }
-
-    #[test]
-    fn cli_project_use_with_index() {
-        let cli = Cli::try_parse_from(["atem", "project", "use", "3"]).unwrap();
-        match cli.command {
-            Some(Commands::Project {
-                project_command: ProjectCommands::Use { app_id_or_index },
-            }) => {
-                assert_eq!(app_id_or_index, "3");
-                assert!(app_id_or_index.parse::<usize>().is_ok());
-            }
-            _ => panic!("Expected Project Use with index"),
-        }
-    }
+    // ── config set ────────────────────────────────────────────────
 
     #[test]
     fn cli_config_set_astation_ws() {
@@ -2175,17 +1946,6 @@ mod tests {
             }) => assert_eq!(key, "display-name"),
             _ => panic!("Expected Config Unset command"),
         }
-    }
-
-    #[test]
-    fn cli_config_clear_parses() {
-        let cli = Cli::try_parse_from(["atem", "config", "clear"]).unwrap();
-        assert!(matches!(
-            cli.command,
-            Some(Commands::Config {
-                config_command: ConfigCommands::Clear
-            })
-        ));
     }
 
     // ── serv command ─────────────────────────────────────────────────────
@@ -2454,14 +2214,6 @@ mod tests {
     fn cli_unpair() {
         let cli = Cli::try_parse_from(["atem", "unpair"]).unwrap();
         assert!(matches!(cli.command, Some(Commands::Unpair { yes: false })));
-    }
-
-    #[test]
-    fn cli_login_and_logout_still_parse() {
-        let cli = Cli::try_parse_from(["atem", "login"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Login)));
-        let cli = Cli::try_parse_from(["atem", "logout"]).unwrap();
-        assert!(matches!(cli.command, Some(Commands::Logout)));
     }
 
     // ── vault command ────────────────────────────────────────────────────
@@ -2857,25 +2609,14 @@ mod tests {
     }
 
     #[test]
-    fn unpair_removes_the_pairing_but_keeps_the_login() {
+    fn unpair_removes_the_pairing() {
         let dir = tempfile::tempdir().unwrap();
         paired_profile(dir.path());
         let src = crate::profile::Sources::in_dir(dir.path());
-        let login = crate::records::Login::from_sso(
-            "https://sso2.agora.io",
-            Some("me".into()),
-            crate::records::Tokens {
-                access_token: "a".into(),
-                refresh_token: "r".into(),
-                expires_at: crate::credentials::now_secs() + 3600,
-            },
-        );
-        login.save(&src.paths.login).unwrap();
         assert!(crate::status::profile_paired(&src));
         assert!(unpair_profile(&src, None).unwrap().is_empty());
         assert_eq!(crate::status::pairing(&src), None);
         assert!(!crate::status::profile_paired(&src));
-        assert_eq!(crate::records::Login::load(&src.paths.login).unwrap(), Some(login));
     }
 
     #[test]

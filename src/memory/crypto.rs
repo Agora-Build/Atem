@@ -1311,8 +1311,7 @@ impl EncryptionContext {
     /// names (`known`) hashed under each kid an unnamed hash names that
     /// the agent holds (`learn_names`), and, when one under the current kid
     /// still has no name, it hashes under that kid, and records in
-    /// repo_names.json (which also feeds the credential-project reports),
-    /// `current` (the checkout a sync runs in) and every repo key it
+    /// repo_names.json, `current` (the checkout a sync runs in) and every repo key it
     /// knows only under another kid (after a rotation). Best effort: a
     /// locked agent leaves them for a later sync.
     pub fn learn_repos(&self, hashes: &[String], current: Option<&str>, known: &[String]) -> Result<RepoNaming> {

@@ -1,13 +1,11 @@
 use anyhow::{Result, anyhow};
 use rand::Rng;
 
-// ===== Capability tiers: shared pairing/login gates =====
+// ===== The pairing gate =====
 //
-// Tier 1 (`atem login`) unlocks a limited set of functions; tier 2 (paired
-// with Astation, the control plane) unlocks the full set. These helpers are
-// the single shared implementation — callers across the CLI (memory, vault,
-// project, …) gate through `require_pairing`/`require_login` rather than
-// re-deriving the session/credential checks themselves.
+// What crosses machines or agents needs a pairing with Astation. Callers
+// across the CLI (memory, vault, tasks, …) gate through `require_pairing`
+// rather than re-deriving the session checks themselves.
 
 /// Why a pairing session couldn't be resolved. A purely local determination
 /// — no network involved.
@@ -70,7 +68,7 @@ pub fn pairing_session_in(
     pairing_from(src.config.astation_relay_url(), Some(&record.astation_id), session_id)
 }
 
-/// The tier-2 gate message: `feature` refused because this machine isn't
+/// The gate message: `feature` refused because this machine isn't
 /// paired with an Astation.
 pub fn pairing_gate_message(feature: &str) -> String {
     format!(
@@ -78,7 +76,7 @@ pub fn pairing_gate_message(feature: &str) -> String {
     )
 }
 
-/// The tier-2 gate message for `paired`: a paired profile without a usable
+/// The gate message for `paired`: a paired profile without a usable
 /// session can't pair again with `atem pair` (it only shows the status).
 pub fn pairing_gate_message_for(feature: &str, paired: bool) -> String {
     if paired {
@@ -91,7 +89,7 @@ pub fn pairing_gate_message_for(feature: &str, paired: bool) -> String {
     }
 }
 
-/// The tier-2 gate: a local check with no network. Fails with an actionable
+/// The gate: a local check with no network. Fails with an actionable
 /// message when this machine isn't paired with an Astation.
 pub fn require_pairing(feature: &str) -> Result<PairedSession> {
     pairing_session().map_err(|_| {
@@ -100,28 +98,6 @@ pub fn require_pairing(feature: &str) -> Result<PairedSession> {
             crate::status::current_profile_paired()
         ))
     })
-}
-
-/// The tier-1 gate message: `feature` refused because there's no `atem
-/// login`.
-pub fn login_gate_message(feature: &str) -> String {
-    format!("{feature} requires `atem login` (your Agora account).")
-}
-
-/// The tier-1 gate: a local check with no network. Passes only with the
-/// user's own login (`login.enc`): a pairing doesn't meet it (Astation no
-/// longer shares a login: `credentialSync` retired, owner decision
-/// 2026-12-12, #234 item 3).
-pub fn require_login(feature: &str) -> Result<()> {
-    require_login_in(&crate::paths::ProfilePaths::default_paths(), feature)
-}
-
-/// `require_login` for the profile `paths`.
-pub fn require_login_in(paths: &crate::paths::ProfilePaths, feature: &str) -> Result<()> {
-    match crate::records::Login::load(&paths.login).ok().flatten() {
-        Some(_) => Ok(()),
-        None => Err(anyhow!(login_gate_message(feature))),
-    }
 }
 
 /// Generate a random 8-digit OTP code.
@@ -142,8 +118,6 @@ pub fn get_hostname() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // ===== Capability tier gates =====
 
     #[test]
     fn pairing_from_not_configured_without_astation_id() {
@@ -179,47 +153,6 @@ mod tests {
             pairing_gate_message("Atem Memory"),
             "Atem Memory works only on machines paired with your Astation. Run `atem pair` (Astation approves this machine), then retry."
         );
-    }
-
-    #[test]
-    fn login_gate_message_text_is_exact() {
-        assert_eq!(
-            login_gate_message("atem project"),
-            "atem project requires `atem login` (your Agora account)."
-        );
-    }
-
-    /// Only `login.enc` meets tier 1: a paired profile, even one whose
-    /// record an earlier build saved with the login Astation shared, fails.
-    #[test]
-    fn require_login_needs_the_own_login_even_when_paired() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::paths::ProfilePaths::in_dir(dir.path());
-        crate::pairing::tests::write_with_retired_shared_login(dir.path(), "astation-1");
-        assert!(
-            crate::records::PairingRecord::load(&paths.pairing)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(
-            require_login_in(&paths, "atem project")
-                .unwrap_err()
-                .to_string(),
-            login_gate_message("atem project")
-        );
-        crate::records::Login::from_sso(
-            "https://sso2.agora.io",
-            Some("me".into()),
-            crate::records::Tokens {
-                access_token: "a".into(),
-                refresh_token: "r".into(),
-                expires_at: 1,
-            },
-        )
-        .save(&paths.login)
-        .unwrap();
-        // Signed in, even with its tokens expired (they refresh at use).
-        require_login_in(&paths, "atem project").unwrap();
     }
 
     #[test]

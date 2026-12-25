@@ -23,7 +23,6 @@ use std::{
 };
 use tokio::time::Duration;
 
-use crate::agora_api::{BffProject, format_projects};
 use crate::config::AtemConfig;
 use crate::runtime::protocol::SessionSummary;
 use crate::websocket_client::{AstationClient, AstationMessage};
@@ -43,7 +42,6 @@ pub const MARK_UPGRADE_REQUIRED: &str =
 #[derive(Debug, Clone)]
 pub enum AppMode {
     MainMenu,
-    TokenGeneration,
     CommandExecution,
     AgentPanel,
 }
@@ -52,7 +50,6 @@ pub enum AppMode {
 /// sessions through `atem runtime`, which owns them and the Astation link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
-    ListProjects,
     LaunchClaude,
     LaunchCodex,
     ExecuteShell,
@@ -158,8 +155,6 @@ pub struct App {
     /// at most `op_route::VERIFY_HOLD`.
     pub verify_hold: Option<op_route::VerifyHold>,
     pub force_terminal_redraw: bool,
-    pub show_certificates: bool,
-    pub cached_projects: Vec<BffProject>,
     pub config: AtemConfig,
     pub pairing_code: Option<String>,
     /// The menu: the runtime's sessions as its last `list` gave them (the
@@ -243,8 +238,6 @@ impl App {
             identity_reconnect: None,
             verify_hold: None,
             force_terminal_redraw: false,
-            show_certificates: false,
-            cached_projects: Vec::new(),
             config,
             pairing_code: None,
             runtime_sessions: Vec::new(),
@@ -287,14 +280,10 @@ impl App {
         }
     }
 
-    /// The menu: projects, the agent entries (through the runtime), the
-    /// shell, help. The agent panel lists the runtime's sessions.
+    /// The menu: the agent entries (through the runtime), the shell, help. The agent panel lists the runtime's sessions.
     pub fn rebuild_menu(&mut self) {
         self.menu_actions.clear();
         self.main_menu_items.clear();
-
-        self.menu_actions.push(MenuAction::ListProjects);
-        self.main_menu_items.push("\u{1f4cb} List Agora Projects".to_string());
 
         self.menu_actions.push(MenuAction::LaunchClaude);
         self.main_menu_items.push("Launch Claude Code".into());
@@ -324,39 +313,6 @@ impl App {
         self.status_message = None;
         let action = self.menu_actions.get(self.selected_index).copied();
         match action {
-            Some(MenuAction::ListProjects) => {
-                // List Agora Projects - Always fetch directly from Agora REST API
-                self.mode = AppMode::TokenGeneration; // Reusing this mode for project listing
-                self.output_text = "\u{1f4cb} Fetching Agora Projects...\n\n".to_string();
-
-                // Fetch projects with the user's own login (`atem login`).
-                let fetch_result = async {
-                    let token = crate::sso_auth::valid_token(self.config.effective_sso_url()).await
-                        .map_err(|e| anyhow::anyhow!("{}", e))?;
-                    crate::agora_api::fetch_projects(&token, self.config.effective_bff_url()).await
-                }.await;
-
-                match fetch_result {
-                    Ok(projects) => {
-                        self.show_certificates = false;
-                        let info = format_projects(&projects, self.show_certificates);
-                        self.cached_projects = projects;
-                        self.output_text = format!(
-                            "Agora Projects\n\n{}",
-                            info
-                        );
-                    }
-                    Err(e) => {
-                        self.cached_projects.clear();
-                        self.output_text = format!(
-                            "Failed to fetch Agora projects: {}\n\n\
-                            Run `atem login` to authenticate via SSO.\n\n\
-                            Press 'b' to go back to main menu",
-                            e
-                        );
-                    }
-                }
-            }
             Some(MenuAction::LaunchClaude | MenuAction::LaunchCodex) => {
                 // The TUI loop launches through the runtime (it owns the terminal).
             }
@@ -400,7 +356,6 @@ impl App {
             \u{2022} b: Go back\n\
             \u{2022} q: Quit\n\n\
             Features:\n\
-            \u{2022} \u{1f4cb} List Agora.io projects\n\
             \u{2022} \u{1f916} Launch Claude Code or Codex (sessions run in the atem runtime)\n\
             \u{2022} \u{1f916} Agent Sessions: open a running session\n\
             \u{2022} \u{1f4bb} Execute shell commands\n\
@@ -864,56 +819,7 @@ impl App {
         let Some(message) = self.route_to_op(message) else {
             return;
         };
-        if self
-            .astation_client
-            .answer_project_list_request(&message)
-            .await
-        {
-            return;
-        }
         match message {
-            AstationMessage::ProjectListResponse {
-                projects,
-                timestamp: _,
-            } => {
-                let projects_info = projects
-                    .iter()
-                    .map(|p| {
-                        format!(
-                            "\u{2022} {} (ID: {}) - {} [{}]",
-                            p.name, p.id, p.description, p.status
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-
-                self.output_text = format!(
-                    "\u{1f4cb} Agora Projects List (from Astation)\n\n\
-                    {}\n\n\
-                    \u{1f4a1} To generate RTC tokens, use:\n\
-                    \u{2022} Go to '\u{1f4bb} Execute Shell Command'\n\
-                    \u{2022} Run: atem token rtc create --channel <name> --uid <id>\n\n\
-                    Press 'b' to go back to main menu",
-                    projects_info
-                );
-            }
-            AstationMessage::TokenResponse {
-                token,
-                channel,
-                uid,
-                expires_in,
-                timestamp: _,
-            } => {
-                self.output_text = format!(
-                    "\u{1f511} RTC Token Generated (from Astation):\n\n\
-                    Channel: {}\n\
-                    UID: {}\n\
-                    Token: {}\n\
-                    Expires: {}\n\n\
-                    Press 'b' to go back to main menu",
-                    channel, uid, token, expires_in
-                );
-            }
             AstationMessage::ClaudeLaunchResponse {
                 success,
                 message,
@@ -1094,7 +1000,6 @@ mod tests {
         assert_eq!(
             app.menu_actions,
             [
-                MenuAction::ListProjects,
                 MenuAction::LaunchClaude,
                 MenuAction::LaunchCodex,
                 MenuAction::AgentPanel,
@@ -1103,8 +1008,8 @@ mod tests {
                 MenuAction::Exit,
             ]
         );
-        assert_eq!(app.main_menu_items.len(), 7);
-        assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (0 running)");
+        assert_eq!(app.main_menu_items.len(), 6);
+        assert_eq!(app.main_menu_items[2], "\u{1f916} Agent Sessions (0 running)");
     }
 
     #[test]
@@ -1133,8 +1038,8 @@ mod tests {
         ];
         app.selected_index = 99;
         app.rebuild_menu();
-        assert_eq!(app.main_menu_items[3], "\u{1f916} Agent Sessions (2 running)");
-        assert_eq!(app.selected_index, 6); // clamped to last valid index
+        assert_eq!(app.main_menu_items[2], "\u{1f916} Agent Sessions (2 running)");
+        assert_eq!(app.selected_index, 5); // clamped to last valid index
     }
 
 }

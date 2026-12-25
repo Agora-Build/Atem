@@ -341,32 +341,6 @@ pub enum AstationMessage {
     #[serde(rename = "agentChat")]
     AgentChat(crate::chat::wire::ChatEnvelope),
 
-    #[serde(rename = "projectListRequest")]
-    ProjectListRequest,
-
-    #[serde(rename = "projectListResponse")]
-    ProjectListResponse {
-        projects: Vec<AgoraProject>,
-        timestamp: String,
-    },
-
-    #[serde(rename = "tokenRequest")]
-    TokenRequest {
-        channel: String,
-        uid: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        project_id: Option<String>,
-    },
-
-    #[serde(rename = "tokenResponse")]
-    TokenResponse {
-        token: String,
-        channel: String,
-        uid: String,
-        expires_in: String,
-        timestamp: String,
-    },
-
     #[serde(rename = "statusUpdate")]
     StatusUpdate {
         status: String,
@@ -418,12 +392,6 @@ pub enum AstationMessage {
     },
 
     // ── Agent hub messages ────────────────────────────────────────────────
-
-    #[serde(rename = "credentialProjectListRequest")]
-    CredentialProjectListRequest,
-
-    #[serde(rename = "credentialProjectListResponse")]
-    CredentialProjectListResponse { report: crate::memory::credential_projects::ProjectReportWire },
 
     /// Atem → Astation: a streaming event from an agent.
     ///
@@ -578,15 +546,6 @@ pub enum AstationMessage {
         unlock_id: Option<serde_json::Value>,
     },
 
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgoraProject {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub created_at: String,
-    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1692,14 +1651,12 @@ impl AstationClient {
         .map_err(|_| anyhow!("Timeout waiting for auth_required"))?
         .ok_or_else(|| anyhow!("Connection closed before auth_required"))?;
 
-        let result = tokio::time::timeout(
+        tokio::time::timeout(
             completion_timeout,
             self.authenticate_after_challenge(auth_required, allow_pairing),
         )
         .await
-        .map_err(|_| anyhow!("Authentication timed out"))?;
-        if result.is_ok() { let _ = self.report_credential_projects().await; }
-        result
+        .map_err(|_| anyhow!("Authentication timed out"))?
     }
 
     /// A relay identity link: Astation's `auth_required` (authenticated as
@@ -1775,7 +1732,6 @@ impl AstationClient {
                     }
                     (Ok(()), _) => {
                         self.mark_route_authenticated();
-                        let _ = self.report_credential_projects().await;
                         Ok(())
                     }
                     (Err(error), verdict) => {
@@ -2194,7 +2150,7 @@ impl AstationClient {
         let result = self.profile_sources().and_then(|src| {
             crate::records::PairingRecord::update_locked(&src.paths.pairing, astation_id, |record| {
                 if let Some(session) = record.session.as_mut().filter(|s| s.is_valid()) {
-                    session.last_activity = crate::credentials::now_secs();
+                    session.last_activity = crate::memory::unlock::now_secs();
                 }
             })
         });
@@ -2488,60 +2444,6 @@ impl AstationClient {
             .map_err(|_| anyhow!("WebSocket delivery timed out; retry this command"))?
             .map_err(|_| anyhow!("WebSocket writer closed before delivery"))?
             .map_err(|error| anyhow!(error))
-    }
-
-    /// Best effort metadata; failure never prevents the user's command.
-    pub async fn report_credential_projects(&self) -> Result<()> {
-        self.report_credential_projects_in(std::env::current_dir().ok()).await
-    }
-
-    /// `report_credential_projects` naming the Git project of `cwd`.
-    pub(crate) async fn report_credential_projects_in(&self, cwd: Option<std::path::PathBuf>) -> Result<()> {
-        // The binding first: nothing else is asked for a connection that has none.
-        self.capture.as_ref().ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?.bound()?;
-        crate::auth::pairing_session_in(&self.profile_sources()?)
-            .map_err(|_| anyhow!("this machine isn't paired with an Astation"))?;
-        let agent = match &self.agent {
-            Some(agent) => agent.clone(),
-            None => crate::memory::cred_agent::blocking(|| {
-                crate::memory::cred_agent::running_agent().ok_or_else(|| anyhow!("cred agent is not running"))
-            })
-            .await
-            .map(std::sync::Arc::from)?,
-        };
-        self.report_credential_projects_with(cwd, agent).await
-    }
-
-    /// The credential-project report signed by `agent` (`atem cred
-    /// projects` runs in the runtime, for the CLI's directory).
-    pub(crate) async fn report_credential_projects_with(
-        &self,
-        cwd: Option<std::path::PathBuf>,
-        agent: std::sync::Arc<dyn crate::memory::cred_agent::CredAgentApi>,
-    ) -> Result<()> {
-        use crate::memory::cred_agent::{blocking, CredAgentApi};
-        let astation_id = self.connected_astation_id.clone().ok_or_else(|| anyhow!("Astation identity is not known"))?;
-        // Signed only under the pairing this connection authenticated with.
-        let capture = self.capture.clone().ok_or_else(|| anyhow!(crate::pairing::NO_BINDING))?;
-        capture.bound()?;
-        let report = blocking(move || {
-            let agent = crate::pairing::BoundAgent::new(capture, agent)?;
-            if !agent.status()?.unlocked { return Err(anyhow!("cred agent is locked")); }
-            let project = cwd.and_then(|cwd| crate::memory::repo::detect_repo(&cwd)).map(|repo| repo.label);
-            agent.credential_projects(&astation_id, project)
-        }).await?;
-        self.send_message_flushed(AstationMessage::CredentialProjectListResponse { report }).await
-    }
-
-    /// Astation's `credentialProjectListRequest`: answered with this
-    /// device's report (best effort; a locked or unverified device sends
-    /// nothing). `false` for any other message.
-    pub async fn answer_project_list_request(&self, message: &AstationMessage) -> bool {
-        if !matches!(message, AstationMessage::CredentialProjectListRequest) {
-            return false;
-        }
-        let _ = self.report_credential_projects().await;
-        true
     }
 
     /// Non-blocking: returns a message if one is already queued, None otherwise.
@@ -4074,7 +3976,7 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         client.sender = Some(sender);
         drop(receiver);
-        assert!(client.send_message_flushed(AstationMessage::ProjectListRequest).await.is_err());
+        assert!(client.send_message_flushed(AstationMessage::SystemStatusRequest).await.is_err());
     }
 
     /// K rotation v2: the link's `K` messages are retired, no
@@ -4926,90 +4828,6 @@ mod tests {
     // --- Serialization round-trip tests ---
 
     #[test]
-    fn project_list_request_serializes() {
-        let msg = AstationMessage::ProjectListRequest;
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("\"type\":\"projectListRequest\""));
-    }
-
-    #[test]
-    fn project_list_request_roundtrip() {
-        let msg = AstationMessage::ProjectListRequest;
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        assert!(matches!(parsed, AstationMessage::ProjectListRequest));
-    }
-
-    #[test]
-    fn project_list_response_roundtrip() {
-        let msg = AstationMessage::ProjectListResponse {
-            projects: vec![AgoraProject {
-                id: "p1".into(),
-                name: "Test".into(),
-                description: "A test project".into(),
-                created_at: "2025-01-01".into(),
-                status: "active".into(),
-            }],
-            timestamp: "12345".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::ProjectListResponse {
-            projects,
-            timestamp,
-        } = parsed
-        {
-            assert_eq!(projects.len(), 1);
-            assert_eq!(projects[0].id, "p1");
-            assert_eq!(projects[0].name, "Test");
-            assert_eq!(timestamp, "12345");
-        } else {
-            panic!("expected ProjectListResponse");
-        }
-    }
-
-    #[test]
-    fn token_request_serializes_without_project_id() {
-        let msg = AstationMessage::TokenRequest {
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            project_id: None,
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(!json.contains("project_id"));
-    }
-
-    #[test]
-    fn token_request_serializes_with_project_id() {
-        let msg = AstationMessage::TokenRequest {
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            project_id: Some("proj_1".into()),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(json.contains("proj_1"));
-    }
-
-    #[test]
-    fn token_response_roundtrip() {
-        let msg = AstationMessage::TokenResponse {
-            token: "abc123".into(),
-            channel: "ch1".into(),
-            uid: "u1".into(),
-            expires_in: "3600".into(),
-            timestamp: "99999".into(),
-        };
-        let json = serde_json::to_string(&msg).unwrap();
-        let parsed: AstationMessage = serde_json::from_str(&json).unwrap();
-        if let AstationMessage::TokenResponse { token, channel, .. } = parsed {
-            assert_eq!(token, "abc123");
-            assert_eq!(channel, "ch1");
-        } else {
-            panic!("expected TokenResponse");
-        }
-    }
-
-    #[test]
     fn claude_launch_request_roundtrip() {
         let msg = AstationMessage::ClaudeLaunchRequest {
             context: Some("fix the bug".into()),
@@ -5110,34 +4928,6 @@ mod tests {
     }
 
     // --- Deserialization from raw JSON ---
-
-    #[test]
-    fn deserialize_project_list_request_from_json() {
-        let json = r#"{"type":"projectListRequest"}"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        assert!(matches!(msg, AstationMessage::ProjectListRequest));
-    }
-
-    #[test]
-    fn deserialize_token_response_from_json() {
-        let json = r#"{
-            "type": "tokenResponse",
-            "data": {
-                "token": "tok_abc",
-                "channel": "ch",
-                "uid": "42",
-                "expires_in": "7200",
-                "timestamp": "100"
-            }
-        }"#;
-        let msg: AstationMessage = serde_json::from_str(json).unwrap();
-        if let AstationMessage::TokenResponse { token, uid, .. } = msg {
-            assert_eq!(token, "tok_abc");
-            assert_eq!(uid, "42");
-        } else {
-            panic!("expected TokenResponse");
-        }
-    }
 
     #[test]
     fn invalid_type_fails_deserialization() {

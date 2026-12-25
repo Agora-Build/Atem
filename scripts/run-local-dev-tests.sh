@@ -5,8 +5,8 @@
 # what create produced).
 #
 # Usage:
-#   ./scripts/run-local-dev-tests.sh                              # uses active project
-#   APP_ID=... APP_CERT=... ./scripts/run-local-dev-tests.sh      # without active project
+#   ./scripts/run-local-dev-tests.sh                              # skips the checks that sign tokens
+#   APP_ID=... APP_CERT=... ./scripts/run-local-dev-tests.sh      # signs them with this Agora project
 #
 # Requires: cargo build (uses ./target/debug/atem by default; override with ATEM=...)
 #
@@ -24,8 +24,7 @@
 # request without either is a 404, which is checked too.
 #
 # Skips (interactive / network / external):
-#   atem login, atem logout, atem pair, atem unpair, atem repl, and
-#   `atem project list` when there is no login
+#   atem pair, atem unpair, atem repl
 
 set -u
 
@@ -77,7 +76,7 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Allow overriding via env so token commands work even with no active project.
+# The Agora project of the token and server checks, which skip without it.
 if [[ -n "${APP_ID:-}" ]]; then
     export AGORA_APP_ID="$APP_ID"
 fi
@@ -146,35 +145,6 @@ skip() {
     SKIP=$((SKIP + 1))
 }
 
-# run_needs_login <name> -- <command...>
-#   Like `run`, but a command refused by the login gate (auth::login_gate_message:
-#   "<feature> requires `atem login` (your Agora account).") is a SKIP: there is
-#   no login on this machine, which is not what the check is about.
-run_needs_login() {
-    local name="$1"; shift
-    [[ "$1" == "--" ]] && shift
-
-    local output
-    output="$("$@" 2>&1)"
-    local rc=$?
-
-    if [[ "$rc" != 0 && "$output" == *'requires `atem login`'* ]]; then
-        skip "$name" "no login — run atem login first"
-        return
-    fi
-
-    printf "  %s ... " "$(dim "$name")"
-    if [[ "$rc" == 0 ]]; then
-        green "PASS"; echo
-        PASS=$((PASS + 1))
-    else
-        red "FAIL"; echo " (exit=$rc, expected=0)"
-        echo "$output" | sed 's/^/      /'
-        FAIL=$((FAIL + 1))
-        FAILED_NAMES+=("$name")
-    fi
-}
-
 # ── `atem serv` access codes (web_server/access.rs) ──────────────────
 # Every server makes a code at each start and prints its URLs with `?t=<code>`.
 # A request carrying it gets a cookie for that port and a 302 to the same URL
@@ -226,39 +196,22 @@ run_contains "atem --version"          "atem"            -- "$ATEM" --version
 run_contains "atem token --help"       "rtc"             -- "$ATEM" token --help
 run_contains "atem token rtc --help"   "create"          -- "$ATEM" token rtc --help
 run_contains "atem token rtm --help"   "create"          -- "$ATEM" token rtm --help
-run_contains "atem project --help"     "list"            -- "$ATEM" project --help
-run_contains "atem project --help"     "use"             -- "$ATEM" project --help
 run_contains "atem config --help"      "show"            -- "$ATEM" config --help
 run_contains "atem agent --help"       ""                -- "$ATEM" agent --help
 run_contains "atem serv --help"        ""                -- "$ATEM" serv --help
 run_contains "atem serv list --help"   ""                -- "$ATEM" serv list --help
-run_contains "atem login --help"       ""                -- "$ATEM" login --help
-run_contains "atem logout --help"      ""                -- "$ATEM" logout --help
 run_contains "atem pair --help"        "Pair with Astation" -- "$ATEM" pair --help
 run_contains "atem unpair --help"      ""                -- "$ATEM" unpair --help
 echo
 
 # ── Config ───────────────────────────────────────────────────────────
 echo "$(yellow "Config")"
-run_contains "atem config show"        "Login:"          -- "$ATEM" config show
-echo
-
-# ── Project ──────────────────────────────────────────────────────────
-echo "$(yellow "Project")"
-run "atem project show"                                  -- "$ATEM" project show
-echo
-
-# ── List (requires SSO login or cache) ───────────────────────────────
-echo "$(yellow "List (requires SSO login)")"
-# The login gate is a local check (no network): without a login both commands
-# are refused with its message, which run_needs_login reports as a SKIP.
-run_needs_login "atem project list"                      -- "$ATEM" project list
-run_needs_login "atem project list --show-certificates"  -- "$ATEM" project list --show-certificates
+run_contains "atem config show"        "Agora:"          -- "$ATEM" config show
 echo
 
 # ── Token: RTC create + decode round-trip ───────────────────────────
 echo "$(yellow "Token RTC")"
-if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] || [[ -f "$HOME/.config/atem/project_cache.enc" ]]; then
+if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]]; then
     run "atem token rtc create"        -- "$ATEM" token rtc create --channel smoketest --rtc-user-id 42 --expire 600
 
     # Capture a token and decode it
@@ -394,8 +347,8 @@ if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] || [[ -f "$HO
         skip "atem token rtc decode garbage" "depends on create"
     fi
 else
-    skip "atem token rtc create"               "no AGORA_APP_ID / active project"
-    skip "atem token rtc create subscriber"    "no AGORA_APP_ID / active project"
+    skip "atem token rtc create"               "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
+    skip "atem token rtc create subscriber"    "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
     skip "atem token rtc decode"               "depends on create"
     skip "atem token rtc decode garbage"       "depends on create"
 fi
@@ -403,7 +356,7 @@ echo
 
 # ── Token: RTM create + decode round-trip ───────────────────────────
 echo "$(yellow "Token RTM (Signaling)")"
-if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] || [[ -f "$HOME/.config/atem/project_cache.enc" ]]; then
+if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]]; then
     run "atem token rtm create"        -- "$ATEM" token rtm create --rtm-user-id smoke_user --expire 600
 
     RTM_TOKEN="$("$ATEM" token rtm create --rtm-user-id smoke_user --expire 600 2>/dev/null \
@@ -417,7 +370,7 @@ if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] || [[ -f "$HO
         skip "atem token rtm decode garbage" "depends on create"
     fi
 else
-    skip "atem token rtm create"               "no AGORA_APP_ID / active project"
+    skip "atem token rtm create"               "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
     skip "atem token rtm decode"               "depends on create"
     skip "atem token rtm decode garbage"       "depends on create"
 fi
@@ -435,8 +388,7 @@ RTC_PID=""
 RTC_LOG="$(mktemp -t atem-rtc.XXXXXX.log)"
 SMOKE_TMP+=("$RTC_LOG")
 
-# Only attempt if we have credentials (active project or env vars)
-if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] || [[ -f "$HOME/.config/atem/project_cache.enc" ]]; then
+if [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]]; then
     "$ATEM" serv rtc --channel smoketest --port "$RTC_PORT" --no-browser >"$RTC_LOG" 2>&1 &
     RTC_PID=$!
     SERV_PIDS+=("$RTC_PID")
@@ -523,8 +475,8 @@ PY
         stop_serv "$RTC_PID"
     fi
 else
-    skip "atem serv rtc — 50× /api/token"        "no AGORA_APP_ID / active project"
-    skip "atem serv rtc — split-write POST"      "no AGORA_APP_ID / active project"
+    skip "atem serv rtc — 50× /api/token"        "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
+    skip "atem serv rtc — split-write POST"      "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
 fi
 rm -f "$RTC_LOG" "${RTC_JAR:-}"
 echo
@@ -574,10 +526,24 @@ else
 fi
 rm -f "$TYPO_TOML"
 
-if [[ -f tests/fixtures/convo_full.toml ]] && {
-    [[ -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]] \
-    || [[ -f "$HOME/.config/atem/project_cache.enc" ]]
-}; then
+# A file that names no Agora project stops the start and says how to choose one.
+NO_PROJECT_TOML="$(mktemp -t atem-no-project.XXXXXX.toml)"
+SMOKE_TMP+=("$NO_PROJECT_TOML")
+printf '[agent]\nuser_id = "1001"\n' > "$NO_PROJECT_TOML"
+printf "  %s ... " "$(dim "atem serv convo without [atem] app_id says how to choose one")"
+NO_PROJECT_OUT="$("$ATEM" serv convo --config "$NO_PROJECT_TOML" --no-browser 2>&1 || true)"
+if echo "$NO_PROJECT_OUT" | grep -q 'credential:Agora:<name>'; then
+    green "PASS"; echo
+    PASS=$((PASS + 1))
+else
+    red "FAIL"; echo
+    echo "$NO_PROJECT_OUT" | sed 's/^/      /'
+    FAIL=$((FAIL + 1))
+    FAILED_NAMES+=("atem serv convo without app_id")
+fi
+rm -f "$NO_PROJECT_TOML"
+
+if [[ -f tests/fixtures/convo_full.toml && -n "${AGORA_APP_ID:-}" && -n "${AGORA_APP_CERTIFICATE:-}" ]]; then
     CONVO_PORT=19911
     CONVO_LOG="$(mktemp -t atem-convo.XXXXXX.log)"
     SMOKE_TMP+=("$CONVO_LOG")
@@ -614,10 +580,10 @@ elif [[ ! -f tests/fixtures/convo_full.toml ]]; then
     skip "atem serv convo — POST /api/token"                    "no tests/fixtures/convo_full.toml"
     skip "atem serv convo — GET /api/convo/status"              "no tests/fixtures/convo_full.toml"
 else
-    skip "atem serv convo — GET /"                              "no AGORA_APP_ID / active project"
-    skip "atem serv convo — GET /vendor/conversational-ai-api.js" "no AGORA_APP_ID / active project"
-    skip "atem serv convo — POST /api/token"                    "no AGORA_APP_ID / active project"
-    skip "atem serv convo — GET /api/convo/status"              "no AGORA_APP_ID / active project"
+    skip "atem serv convo — GET /"                              "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
+    skip "atem serv convo — GET /vendor/conversational-ai-api.js" "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
+    skip "atem serv convo — POST /api/token"                    "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
+    skip "atem serv convo — GET /api/convo/status"              "no AGORA_APP_ID and AGORA_APP_CERTIFICATE"
 fi
 echo
 
@@ -683,8 +649,6 @@ echo
 
 # ── Interactive / external commands (intentionally skipped) ─────────
 echo "$(yellow "Interactive / external (skipped)")"
-skip "atem login"    "opens browser — interactive"
-skip "atem logout"   "mutates credentials — interactive"
 skip "atem pair"     "requires Astation"
 skip "atem unpair"   "mutates credentials"
 skip "atem repl"     "interactive"

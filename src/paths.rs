@@ -6,7 +6,6 @@
 //!
 //! ```text
 //! ~/.config/atem/
-//!   login.enc        the user's own login (`atem login`), machine-bound
 //!   pairing.json     legacy (until v0.7.1): read only, a trust generation floor
 //!   pairing/         0700: the one pairing
 //!     pairing.enc    the pairing record, machine-bound
@@ -22,8 +21,6 @@ use std::path::{Path, PathBuf};
 pub struct ProfilePaths {
     /// `config.toml`.
     pub config: PathBuf,
-    /// `login.enc`: the user's own login (`credentials::Login`).
-    pub login: PathBuf,
     /// `pairing.json`: before `pairing/` (until v0.7.1) the host trust
     /// generation lived here; read only, as a witness the generation never
     /// goes below (`pairing::load`), never written or removed.
@@ -37,7 +34,6 @@ impl ProfilePaths {
     pub fn in_dir(dir: &Path) -> Self {
         Self {
             config: dir.join("config.toml"),
-            login: dir.join("login.enc"),
             legacy_pairing: dir.join("pairing.json"),
             pairing: PairingPaths::in_dir(dir),
             cred: CredPaths::in_dir(dir),
@@ -263,7 +259,6 @@ mod tests {
     fn the_profile_layout() {
         let profile = ProfilePaths::in_dir(Path::new("/home/u/.config/atem"));
         let dir = Path::new("/home/u/.config/atem");
-        assert_eq!(profile.login, dir.join("login.enc"));
         assert_eq!(profile.config, dir.join("config.toml"));
         assert_eq!(profile.legacy_pairing, dir.join("pairing.json"));
         assert_eq!(profile.pairing.record, dir.join("pairing/pairing.enc"));

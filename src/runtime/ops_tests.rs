@@ -1983,23 +1983,10 @@ fn first_pairing(leftover: Option<&str>) {
             !peer.seen.iter().any(|m| m["type"] == "pairing"),
             "no bootstrap on a local link"
         );
-        // No credentials line: the messages that would name SSO, never the
-        // bare letters, which a base32 safety code can spell.
-        assert!(
-            !op.printed
-                .iter()
-                .any(|l| l.contains("SSO credentials") || l.contains("(SSO"))
-        );
 
         let src = crate::profile::Sources::in_dir(&rt.profile);
         let binding = crate::pairing::load(&src).unwrap().binding.unwrap();
         assert_eq!(binding.astation_id, ASTATION);
-        // No Login fabricated: pairing never signs the owner in (#234 item 3).
-        assert!(
-            !crate::paths::ProfilePaths::in_dir(&rt.profile)
-                .login
-                .exists()
-        );
         assert_eq!(record(&rt.profile).astation_id, ASTATION);
         assert_eq!(
             record(&rt.profile).session.unwrap().session_id,
@@ -3671,7 +3658,7 @@ fn an_incoming_credential_sync_has_no_effect() {
         peer.send_json(json!({"type": "credentialSync", "data": {
             "access_token": "synced",
             "refresh_token": "r",
-            "expires_at": crate::credentials::now_secs() + 3600,
+            "expires_at": crate::memory::unlock::now_secs() + 3600,
             "login_id": "me",
             "astation_id": ASTATION,
             "save_credentials": true,
@@ -3690,9 +3677,8 @@ fn an_incoming_credential_sync_has_no_effect() {
         assert!(app.astation_connected, "the link stays");
         assert_eq!(app.status_message, None);
         assert_eq!(crate::status::tests::snapshot(&profile), before);
-        assert!(!crate::paths::ProfilePaths::in_dir(&profile).login.exists());
         let elsewhere = crate::paths::ProfilePaths::in_dir(&elsewhere);
-        assert!(!elsewhere.login.exists() && !elsewhere.pairing.record.exists());
+        assert!(!elsewhere.pairing.record.exists());
         assert!(!peer.drain(Duration::from_millis(200)).await);
         // The mark task's answer only (besides the link's own Station
         // route request): nothing for the credentialSync.

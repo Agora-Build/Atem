@@ -22,7 +22,9 @@ pub struct GrantWire {
     pub ciphertext: String,
 }
 
-/// RFC 9180 base-mode seal with this module's suite and empty AAD.
+/// RFC 9180 base-mode seal with this module's suite and empty AAD, as a
+/// manager seals.
+#[cfg(test)]
 pub(crate) fn hpke_seal(
     recipient: &[u8; 32],
     info: &[u8],

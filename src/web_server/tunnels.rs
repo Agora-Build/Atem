@@ -262,6 +262,7 @@ async fn start(provider: Provider, binary: &Path, port: u16) -> Result<Tunnel> {
         .args(provider.args(port))
         .env_remove(REPORT_ENV)
         .env_remove(super::access::ENV)
+        .env_remove(crate::creds::cmd::CALLER_ENV)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

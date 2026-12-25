@@ -835,6 +835,8 @@ pub enum Look {
         welcome: Welcome,
         /// `None`: a runtime from before `status`.
         status: Option<RuntimeStatus>,
+        /// Which session this process is in; `None`: it didn't say in time.
+        caller: Option<crate::runtime::session_project::Caller>,
     },
 }
 
@@ -972,19 +974,15 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             Look::Unreachable(error.to_string())
         };
     }
-    loop {
+    let status = loop {
         match next(&mut reader) {
-            Ok(Read::Message(RuntimeMsg::Status { status })) => {
-                return Look::Running {
-                    welcome,
-                    status: Some(status),
-                };
-            }
+            Ok(Read::Message(RuntimeMsg::Status { status })) => break status,
             // A runtime from before `status` refuses the unknown op.
             Ok(Read::Message(RuntimeMsg::Error { .. }) | Read::Closed) => {
                 return Look::Running {
                     welcome,
                     status: None,
+                    caller: None,
                 };
             }
             // Reset after its welcome: it went away while we looked, no
@@ -993,6 +991,27 @@ pub fn look(locator: &Locator, timeout: Duration) -> Look {
             Ok(Read::Message(_)) => {}
             Err(error) => return Look::Unreachable(error),
         }
+    };
+    let mut caller = None;
+    if writer
+        .write_all(encode_client(&ClientMsg::Caller).as_bytes())
+        .is_ok()
+    {
+        while let Ok(Read::Message(message)) = next(&mut reader) {
+            match message {
+                RuntimeMsg::Caller(answer) => {
+                    caller = Some(answer);
+                    break;
+                }
+                RuntimeMsg::Error { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    Look::Running {
+        welcome,
+        status: Some(status),
+        caller,
     }
 }
 

@@ -7,7 +7,9 @@ use std::io::Write;
 use zeroize::Zeroizing;
 
 /// The same encoding r9 signs over (`atem_client::encoding`, §R9.1).
-pub use atem_client::encoding::{enc, u64_field};
+pub use atem_client::encoding::enc;
+#[cfg(test)]
+pub use atem_client::encoding::u64_field;
 
 pub fn dec(mut bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut fields = Vec::new();

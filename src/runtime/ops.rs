@@ -1,6 +1,6 @@
 //! Astation operations in the broker: `atem pair` (the first pairing, or the
-//! verification of an existing one) and `atem cred unlock|projects` run here, on the broker's own Astation link. The CLI is only the user
-//! interface (`print`/`ask` out, `answer` in, `done` at the end; see
+//! verification of an existing one) and `atem cred unlock` run here, on the
+//! broker's own Astation link. The CLI is only the user interface (`print`/`ask` out, `answer` in, `done` at the end; see
 //! `op_client.rs`). One operation at a time; while one runs, the handshake
 //! replies it waits for are routed to it (`app/op_route.rs`) and dropped
 //! once it ended. A CLI that goes away ends its operation as a failure
@@ -8,15 +8,15 @@
 //! ends it too, never replayed. See designs/agent-runtime.md "Astation
 //! operations through the runtime".
 
-use super::protocol::{AnswerValue, AskKind, OpKind, OpOptions, PrintLevel, RuntimeMsg};
-use crate::memory::cred_agent::{CredAgentApi, LOCKED, blocking, default_agent};
+use super::protocol::{AnswerValue, AskKind, OpKind, PrintLevel, RuntimeMsg};
+use crate::memory::cred_agent::{CredAgentApi, blocking, default_agent};
 use crate::memory::unlock::shown;
 use crate::pair_verify::{CodeAnswer, VerifyFailure};
 use crate::pairing_wire::{PAIRING_V, valid_astation_id};
 use crate::paths::CredPaths;
 use crate::profile::Sources;
 use crate::websocket_client::{AstationClient, AstationMessage};
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::FutureExt;
 use std::future::Future;
@@ -330,13 +330,12 @@ pub(super) enum OpCall {
 pub(super) fn start(
     request_id: String,
     kind: OpKind,
-    options: OpOptions,
     ui: ClientUi,
     calls: mpsc::UnboundedSender<OpCall>,
     env: OpEnv,
 ) {
     tokio::spawn(async move {
-        let run = std::panic::AssertUnwindSafe(run(kind, &options, &ui, &calls, &env))
+        let run = std::panic::AssertUnwindSafe(run(kind, &ui, &calls, &env))
             .catch_unwind()
             .await;
         let (ok, error) = match run {
@@ -364,7 +363,6 @@ pub(super) fn start(
 
 async fn run<U: OpUi>(
     kind: OpKind,
-    options: &OpOptions,
     ui: &U,
     calls: &mpsc::UnboundedSender<OpCall>,
     env: &OpEnv,
@@ -373,7 +371,6 @@ async fn run<U: OpUi>(
         // Verification ends itself when the CLI goes away (`verifyAbort`).
         OpKind::Pair => pair(ui, calls, env).await,
         OpKind::CredUnlock => guard(ui, cred_unlock(ui, calls, env)).await,
-        OpKind::CredProjects => guard(ui, cred_projects(options.cwd.clone(), ui, calls, env)).await,
     }
 }
 
@@ -1110,10 +1107,10 @@ fn pairing_reply(
 
 /// The token-free pairing bootstrap v1 on the pairing connection: sends
 /// `pairing hello{id}` (again every few seconds, same `id`) until
-/// Astation's `introduction{id, astation_id}`, answering a credential
-/// project list request on the way; returns Astation's routing id and the
-/// hello's id (the attempt the identity link continues). The relay buffers
-/// nothing, so the same hello is resent until Astation is in the room.
+/// Astation's `introduction{id, astation_id}`; returns Astation's routing
+/// id and the hello's id (the attempt the identity link continues). The
+/// relay buffers nothing, so the same hello is resent until Astation is in
+/// the room.
 async fn introduction_from(client: &mut AstationClient) -> Result<(String, String)> {
     let hello_id = uuid::Uuid::new_v4().to_string();
     let hello = || AstationMessage::Pairing {
@@ -1135,9 +1132,6 @@ async fn introduction_from(client: &mut AstationClient) -> Result<(String, Strin
         let Some(message) = message else {
             bail!("Astation connection closed before Astation answered the pairing.");
         };
-        if client.answer_project_list_request(&message).await {
-            continue;
-        }
         match message {
             AstationMessage::Pairing {
                 v,
@@ -1295,14 +1289,6 @@ async fn cred_unlock_custody<U: OpUi>(
     // pending while it was locked; a key this host still lacks it asks the
     // managers for itself (`key_needed`).
     print_key_line(ui, &agent).await;
-    // The report sent on connect was skipped (the keys were still locked);
-    // sent now on the link the unlock used, if it came. Best effort, like
-    // on connect.
-    if let Some(LinkSlot::Up(link)) = path.map(|p| p.slot) {
-        let _ = link
-            .report_credential_projects_with(None, env.agent()?)
-            .await;
-    }
     Ok(())
 }
 
@@ -1315,31 +1301,6 @@ async fn print_key_line<U: OpUi>(ui: &U, agent: &Arc<dyn CredAgentApi>) {
     {
         ui.print(PrintLevel::Info, &line);
     }
-}
-
-async fn cred_projects<U: OpUi>(
-    cwd: Option<std::path::PathBuf>,
-    ui: &U,
-    calls: &mpsc::UnboundedSender<OpCall>,
-    env: &OpEnv,
-) -> Result<()> {
-    let src = env.sources()?;
-    let trust = crate::memory::trust::TrustStore::load_from(&src.paths.cred.trust)?;
-    let home = trust
-        .home()
-        .ok_or_else(|| anyhow!("Verify this device with Astation first"))?
-        .to_string();
-    let agent = env.agent()?;
-    let status = agent.clone();
-    if !blocking(move || status.status().map(|status| status.unlocked)).await? {
-        bail!(LOCKED);
-    }
-    let view = link_to(calls, env, &home, "this device's home Astation").await?;
-    view.report_credential_projects_with(cwd, agent)
-        .await
-        .context("Project reporting requires an updated, unlocked Atem cred agent")?;
-    ui.print(PrintLevel::Info, "Sent project suggestions to Astation.");
-    Ok(())
 }
 
 #[cfg(test)]

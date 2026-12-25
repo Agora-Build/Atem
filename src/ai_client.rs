@@ -45,9 +45,6 @@ struct ContentBlock {
 const SYSTEM_PROMPT: &str = r#"You are an assistant that translates natural language into Atem CLI commands.
 
 Available commands:
-- atem project list [--show-certificates]  — List all Agora projects
-- atem project use <APP_ID>                — Set the current project by App ID
-- atem project show                        — Show the current project
 - atem config show                         — Show resolved configuration
 - atem token rtc create [--channel <NAME>] [--uid <ID>] [--role publisher|subscriber] [--expire <SECS>]
                                            — Generate an RTC token
@@ -158,10 +155,10 @@ mod tests {
 
     #[test]
     fn parse_valid_intent() {
-        let json = r#"{"command": "atem project list", "explanation": "Lists all projects"}"#;
+        let json = r#"{"command": "atem cred list", "explanation": "Lists all credentials"}"#;
         let intent = parse_command_intent(json).unwrap();
-        assert_eq!(intent.command, "atem project list");
-        assert_eq!(intent.explanation, "Lists all projects");
+        assert_eq!(intent.command, "atem cred list");
+        assert_eq!(intent.explanation, "Lists all credentials");
     }
 
     #[test]

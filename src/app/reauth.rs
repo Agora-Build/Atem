@@ -196,7 +196,6 @@ impl App {
         if upgraded {
             self.astation_connect_error = None;
             eprintln!("atem runtime: r9: Astation authenticated the routed relay link");
-            let _ = self.astation_client.report_credential_projects().await;
         }
         self.rebuild_menu();
         self.status_message = Some("Astation reconnected".to_string());
@@ -864,7 +863,7 @@ mod tests {
     }
 
     /// While Astation authenticates the link again it is still the live
-    /// link: a `reload` (`atem logout`, say) keeps it and starts no
+    /// link: a `reload` keeps it and starts no
     /// parallel connect over it, nor does a reconnect already due; the
     /// window then ends as usual, the channels' generation kept.
     #[tokio::test]

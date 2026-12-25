@@ -1,11 +1,9 @@
-# Pairing, Device Keys and Project Suggestions
+# Pairing, Device Keys and Credentials
 
 Atem can run on Linux or another Mac while Astation runs on your Mac. Pairing
 provides an authenticated connection; device verification establishes trust
-for keys, encryption and encrypted project reports. Pairing signs nobody in:
-the Agora tools (`atem project list`, tokens for the active project) use your
-own `atem login` on a paired machine too. API keys saved in Astation's
-Credentials editor are a separate local Keychain store.
+for keys and encryption. The credentials you save in Astation, your Agora
+projects among them, are then usable on the paired machine.
 
 ## Use a current build
 
@@ -22,8 +20,7 @@ atem --version
 atem cred --help
 ```
 
-If `cred projects` is missing, use a release that includes it or build current
-`main`. For a source build, replace `atem` in this guide with the path to that
+For a source build, replace `atem` in this guide with the path to that
 binary, for example `./target/release/atem`; building alone does not replace an
 older global npm installation. An older unlocked cred agent can also continue
 running after the CLI has been updated; see the upgrade steps below.
@@ -99,42 +96,9 @@ atem status
 Lock wipes keys from memory and stops the agent. Unlock starts the current
 agent and requests a custodian's fresh approval. An older locked agent is replaced
 automatically; an older unlocked agent is retained until you perform these
-steps. Reports from an older agent may omit original-case labels or lack
-project discovery entirely. A host paired before unlock custody doesn't do
+steps. A host paired before unlock custody doesn't do
 this: its unlock refuses, and `atem status` says only to pair again (see
 "Hosts paired before unlock custody" above).
-
-## Add a Git project to Astation's picker
-
-Run inside the repository with the verified device unlocked:
-
-```sh
-atem cred projects
-```
-
-An unlocked atem also reports on its own: `atem runtime`, which holds the
-Astation link, reports after each authenticated connection, when Astation asks
-and right after `atem cred unlock`. The runtime runs in your home directory, so
-those reports carry the remembered project names only; run `atem cred projects`
-inside a repository to add that repository.
-
-In Astation's Credentials editor, choose the reported repo as a credential's
-repo scope. Refresh the list if needed. You can
-also enter another Git remote manually; no connected Atem is needed for that.
-
-For `git@github.com:Agora-Build/Atem.git`, the displayed and saved scope is
-`github.com/Agora-Build/Atem`. Its identity is `github.com/agora-build/atem`:
-case variants share one scope and are deduplicated. URL credentials, protocol
-prefixes and `.git` are removed from display labels. Previously stored
-lowercase spellings stay lowercase until a remote or manual entry supplies
-the original spelling; clients do not invent capitalization.
-
-Projects come from the current Git remote and account-specific remembered
-names. Filesystem paths and Agora App projects are not Git credential scopes.
-Reports are signed by the verified device and encrypted to Astation even
-when memory encryption is off. They can finish processing after Atem exits.
-The picker caches accepted reports until Astation quits; saved scopes survive
-relaunch. A suggestion does not grant access to a credential value.
 
 ## Complete an encryption migration
 
@@ -222,5 +186,31 @@ names no host yet)` until Astation binds the pairing's session to this host
 again clears it). **Not implemented:** `atem cred add`. Memory and skills must
 contain credential names only; the shared-notes vault is separate from this
 credential store.
+
+## Agora projects
+
+An Agora project is a connection in Astation: `Agora:<name>`, with its App ID
+and its certificate. `atem token`, `atem serv rtc` and `atem serv convo` sign
+with it:
+
+- `AGORA_APP_ID` with `AGORA_APP_CERTIFICATE` in the environment is used as it
+  is, on any machine, paired or not.
+- `AGORA_APP_ID` alone means the connection with that App ID, among those you
+  can use here.
+- Otherwise it is the default Agora connection, as `atem cred default Agora`
+  shows it. `atem serv convo` uses the one its `convo.toml` names in `[atem]
+  app_id`, and stops when the file names none.
+
+Each command prints which one it used on stderr, and `atem status` and `atem
+config show` name the default. The certificate stays in the cred agent, which
+signs every token: a locked device signs none, and a connection saved without
+a certificate can't sign (`Agora:prod has no certificate`).
+
+`convo.toml` may name a credential wherever it takes a text:
+`credential:NAME`, `credential:Service:name` or `credential:Service`. A named
+value gives its value, an Agora connection its App ID, another connection its
+`api_key`. Atem reads them when a voice agent starts, for the start request
+only. One that can't be used stops the start with the exit code above
+(`--background`), or with its message on the page.
 
 See the [Astation credentials guide](https://github.com/Agora-Build/Astation/blob/main/docs/credentials.md).

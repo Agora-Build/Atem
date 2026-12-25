@@ -22,7 +22,7 @@ use super::read::{Failure, Found, KeyFamily, Reader};
 use super::scenario::{self, Account};
 use super::station::{CredStation, FileStation, HttpStation};
 use crate::memory::cred_agent::{CredAgent, CredAgentApi, Reply, Request};
-use crate::memory::cred_keys::{CredScope, Opened, OpenedContent};
+use crate::memory::cred_keys::{CredRow, CredScope, Opened, OpenedContent};
 use crate::memory::grant::GrantWire;
 use crate::memory::statements::SignedWire;
 use crate::paths::ProfilePaths;
@@ -657,7 +657,13 @@ fn the_agents_credential_ops() {
     let row = &v["rows"][2];
     assert_eq!(s(&row["scope"]), "repo");
     let open = |grant: &GrantWire, text: &str, name: &str, scope: &Scope| {
-        agent.cred_open(grant, &signed(row), text, name, scope.into())
+        agent.cred_row(Request::CredOpen(CredRow {
+            grant: grant.clone(),
+            row: signed(row),
+            value: text.into(),
+            name: name.into(),
+            scope: scope.into(),
+        }))
     };
     let opened = open(&repo, s(&row["value_c1"]), s(&row["name"]), &repo_scope).unwrap();
     let expected = Opened {
@@ -1315,15 +1321,19 @@ fn a_value_crosses_the_socket_as_base64() {
         statement: String::new(),
         signature: String::new(),
     };
-    let global = || CredScope::from(&Scope::Global);
-    let opened = Socket(line)
-        .cred_open(&wire, &row, "c1.x", "KEY", global())
-        .unwrap();
+    let asked = Request::CredOpen(CredRow {
+        grant: wire,
+        row,
+        value: "c1.x".into(),
+        name: "KEY".into(),
+        scope: CredScope::from(&Scope::Global),
+    });
+    let opened = Socket(line).cred_row(asked).unwrap();
     assert!(matches!(&opened.content, OpenedContent::Value(v) if v.as_str() == value));
     assert_eq!(opened.sessions, ["ses-abcdefghij23"]);
     let refused =
         Socket(r#"{"v":2,"ok":true,"reply":{"kind":"cred_value","value_b64":"%%"}}"#.into())
-            .cred_open(&wire, &row, "c1.x", "KEY", global())
+            .cred_row(Request::Status)
             .unwrap_err();
     assert!(refused.to_string().contains("isn't base64"), "{refused}");
 }

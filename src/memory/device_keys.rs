@@ -124,6 +124,7 @@ impl DeviceKeys {
     }
 
     /// Signs `statement` with the device signing key.
+    #[cfg(test)]
     pub fn sign_statement(&self, statement: &[u8]) -> SignedWire {
         signed_wire(&self.device_sign, statement)
     }

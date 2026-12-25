@@ -9,6 +9,7 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader, Write};
 use support::{Sandbox, within};
 
 const OLD_ID: &str = "私のパソコン端末-e29b-550e8400";
@@ -23,6 +24,23 @@ fn stored_atem_id(sandbox: &Sandbox) -> Option<String> {
         .get("atem_id")
         .and_then(|v| v.as_str())
         .map(str::to_owned)
+}
+
+/// Tells the sandbox's runtime to read its settings again, as a command
+/// that changed them does; back once it did.
+fn reload(sandbox: &Sandbox) {
+    let path = std::fs::read_to_string(sandbox.config().join("runtime.socket")).unwrap();
+    let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    socket
+        .write_all(b"{\"v\":1,\"op\":\"hello\",\"protocol\":1,\"build\":\"test\"}\n{\"v\":1,\"op\":\"reload\"}\n")
+        .unwrap();
+    let reloaded = BufReader::new(socket)
+        .lines()
+        .any(|line| line.unwrap().contains("\"Reloaded\""));
+    assert!(reloaded, "the runtime closed the connection");
 }
 
 #[test]
@@ -139,8 +157,7 @@ fn the_host_is_named_in_any_script_and_a_non_ascii_id_is_replaced() {
     )
     .unwrap();
     for _ in 0..2 {
-        let (out, err, ok) = sandbox.atem(&["logout"]);
-        assert!(ok, "{out}{err}");
+        reload(&sandbox);
     }
     let ignored = "atem runtime: display_name in config.toml ignored (\"evil\\u{202e}gpj\": it has an invisible format character (U+202E)";
     within("the ignored line", || {

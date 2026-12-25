@@ -18,9 +18,7 @@ keys live in the sealed payload of `device_keys.sealed`, only the cred agent
 uses them (batched `Crypt` requests), the mode and kid come from the signed
 account state alone, repo names live in `repo_names.json`, and
 `data_keys.enc` is moved in at the first unlock and deleted. 2b needs nothing
-new from Astation. Also built on the atem side since: encrypted
-credential-project reports (`atem cred projects`)
-and migration with its signed
+new from Astation. Also built on the atem side since: migration with its signed
 completion ("Migration completion lifecycle"). Everything here is in Atem
 v0.8.0. Device-signed writes (3), the recovery
 secret (4) and credentials (5–6, 8): design approved for
@@ -29,7 +27,7 @@ same day (see "Review findings"). The recovery secret (4) was built as r9's
 Recovery Kit (`crates/atem-client`, Atem v0.8.0; "Recovery kit").
 **Not implemented:** build steps 3, 5, 7 and 8 on the atem side: device-signed
 memory writes and bound associated data, the revocation list, `atem cred
-add` and the host's part of automatic unlock (`atem cred unlock|lock|projects` are
+add` and the host's part of automatic unlock (`atem cred unlock|lock` are
 built, and so is the host's credentials read path with its Station calls
 over HTTP: the cred agent's credential ops, the floor, `atem cred
 get|list|default`, `resolve_anthropic` and `resolve_openai`; "Reading"; and the `credentials`
@@ -203,8 +201,8 @@ in the shared core (`atem_client::credentials`); the cred agent opens them
 from the grants a read carries and keeps them in memory only
 (`src/memory/cred_keys.rs`, "Credentials: open questions (#236)", question
 6). **Not implemented:** the Station calls that bring the grants (the API's
-wire isn't agreed). The device signing key exists but signs storage-key rotations, migration
-completions and credential-project reports only, not memory, skill or vault
+wire isn't agreed). The device signing key exists but signs storage-key rotations and migration
+completions only, not memory, skill or vault
 writes (build step 3).
 
 How `K` is used (as built; the subkey separation an earlier draft of
@@ -934,8 +932,7 @@ macOS login keychain is locked in SSH sessions, and most atems run over SSH.
   and at every unlock.
 - **Repo names** (`h1.` hash -> repo key) live in `repo_names.json`
   by account (0600, no secrets); the hash itself is computed by the agent.
-  The file keeps optional original-case `labels` for credential project
-  reports. Writes hold an `flock` on `repo_names.lock`; lock order is
+  Writes hold an `flock` on `repo_names.lock`; lock order is
   `cred/state.json` / trust lock first, then `repo_names.lock`, never the
   reverse. A corrupt file is renamed aside and reset (it holds no secrets); a
   version mismatch is an error.
@@ -3428,7 +3425,7 @@ rotation (`remaining` 0) once every repo's name is recorded
 (`memory::repo_directory`, the one module that knows its storage).
 
 - **The store:** a reserved vault per account in the global scope. Each entry
-  is one repo key (`repo_names.json`'s keys, never the labels), sealed as the
+  is one repo key (`repo_names.json`'s keys), sealed as the
   shared core seals a directory entry. Only the names are hidden: the relay
   sees which vault every host reads, how many entries it holds and how long
   each is. The Station doesn't stop two hosts from making one at the same
@@ -3459,7 +3456,7 @@ rotation (`remaining` 0) once every repo's name is recorded
   name, or when it has names to publish (above). Otherwise a sync makes
   no directory request. Each name is hashed under the kids the unnamed
   hashes name and the agent holds, and the mapping recorded in
-  `repo_names.json` (so it also reaches the credential-project reports). An
+  `repo_names.json`. An
   entry that doesn't open or isn't a repo key is skipped, with a log line; one
   the relay served in plain text, or under a kid the list doesn't name, is
   never read. One under a listed kid whose `K` this host lacks fails the read:
@@ -4073,7 +4070,7 @@ To settle with Astation, as part of the same agreement:
   support bulk approval (all, per device, per project).
 - Once the relay's plain-text copies are purged, a held row exists only in the
   local stores that pulled it. Those devices report their held rows to Astation
-  (encrypted to it and device-signed, like the credential-project report)
+  (encrypted to it and device-signed)
   rather than re-pushing them.
 - The signed migration completion does not count held rows as "remaining": it
   reports their number separately.
@@ -4301,8 +4298,7 @@ page has committed, outside any page's transaction.
 
 ## Credentials (`atem cred`)
 
-**Built:** the credential-project reports in "Projects and isolation",
-`atem cred unlock|lock|projects`, the formats of "Credentials formats (build
+**Built:** `atem cred unlock|lock`, the formats of "Credentials formats (build
 step 5)" in the shared core (`atem_client::credentials`, with UniFFI and WASM
 exports), and the host's read path ("Reading", "Commands": `src/creds/`, the
 cred agent's credential ops in `src/memory/cred_keys.rs`, the floor in
@@ -4329,15 +4325,6 @@ shared notepad for agents (see [[vault]]) and gets no credential commands.
 Memory and skills only *name* a credential (see [[atem-memory]]).
 
 ### Projects and isolation
-
-Astation's editable credential project picker receives the current Git project
-and account-specific remembered project names from an updated, unlocked Atem.
-These suggestions are HPKE-encrypted to the pinned Astation and device-signed,
-even when memory encryption is off. They do not grant any credential access.
-Display and saved scopes keep the Git remote's original capitalization, while
-identity and matching remain case-insensitive. An optional signed, encrypted
-label envelope preserves compatibility with the existing lowercase report;
-labels never alter project hashes or credential permissions.
 
 A repo is its normalized git `origin` URL, the same key Atem
 Memory uses (`src/memory/repo.rs`): `git@github.com:Agora-Build/DialF.git`
@@ -4759,7 +4746,7 @@ text above leaves a case open, for Astation's confirmation):
   they check a running one against this build per connection as every
   command that may start one does (a locked agent of another build is
   asked to stop, then counts as not running: exit 4; an unlocked one is
-  used with the warning when it says `"creds": 2`, else exit 1 with
+  used with the warning when it says `"creds": 3`, else exit 1 with
   `OLDER_BUILD`).
 
 ### The Station's credentials read API (agreed with Astation, #236 7727695169)
@@ -4994,11 +4981,10 @@ another origin.
 
 ### Commands
 
-atem, read-only (tier 2, gated with `auth::require_pairing`).
+atem, read-only (needs a pairing: `auth::require_pairing`).
 Built: `atem cred get`, `atem cred list` and `atem cred default`, with the
 exit codes below (their Station calls over HTTP), `atem
-cred unlock`, `atem cred lock` and `atem cred projects`, and `atem status`
-shows the key state. **Not implemented:** `atem cred add`.
+cred unlock` and `atem cred lock`, and `atem status` shows the key state. **Not implemented:** `atem cred add`.
 
 ```
 atem cred get <name> [--repo <remote>] [--project <address>] [--global]
@@ -5607,7 +5593,7 @@ an unlock (bounded, `check: "unlocking"`) or refuse at once with
 
 **6. Cred agent protocol** (Atem's reading, agreed with Astation, #236 7671136081). *Question:* bump to v3, which
 forces a re-unlock on every host after the upgrade, or add ops to v2?
-- Answer: add ops to v2. v2 already gained `credential_projects`,
+- Answer: add ops to v2. v2 already gained
   `migration_complete` and binary frames without a bump. A v3 bump would
   make every host's unlocked agent a mismatch, so every host would need
   `atem cred lock` and a Touch ID unlock, credentials or not (the cost the
@@ -5615,8 +5601,8 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   unknown op as malformed, which the client already turns into "run `atem
   cred lock`, then `atem cred unlock`" (`cred_agent::OLDER_BUILD`), on the
   hosts that read credentials only. The agent says it has the ops in its
-  `status` reply (`"creds"`, beside `"frames"`), at `2` since `cred_open`
-  answers by the row's kind.
+  `status` reply (`"creds"`, beside `"frames"`), at `3` since `cred_token`
+  and `cred_key`.
 - No change to `device_keys.sealed`: credential keys stay in their grants,
   sealed to the device key. Each op names the grant it uses (the caller
   passes the grant this read verified), and the agent opens it with the
@@ -5634,8 +5620,15 @@ forces a re-unlock on every host after the upgrade, or add ops to v2?
   scope grant, a row and its value's `c1.` text: by the row's kind, the
   value, read by the client from the line into a wiped buffer, a
   connection's public fields, or the list of names; with the row's
-  `sessions`), each refused with a `code` beside its text (`cred_locked`, `list_unavailable`, or the shared
-  core's refusal class) that the reader maps to its exit code. The agent
+  `sessions`), `cred_token` (the same, of an Agora connection, and the
+  token's kind and fields: the token, signed in the agent with the
+  connection's certificate, and its App ID) and `cred_key` (the same: what
+  a settings file's reference stands for, a named value's value, an Agora
+  connection's App ID or another connection's `api_key`, for Atem's own
+  code), each refused with a `code` beside its text (`cred_locked`,
+  `list_unavailable`, `no_secret`, a connection without the certificate or
+  key asked for, or the shared core's refusal class) that the reader maps to
+  its exit code. The agent
   also runs the signer check itself (the core's `verify_grant`, against the
   committed device list it reads beside its key files), since the core
   opens a key only from a grant so verified.
