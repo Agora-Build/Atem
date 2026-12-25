@@ -11,12 +11,22 @@ mod support;
 use support::Sandbox;
 
 const FACT: &str = "the relay tests need port 56379";
+const NO_PROJECT: &str = "This host isn't in a project. Add it in Astation › Settings › Projects, or use --scope host.";
 
 #[test]
 fn purge_asks_first_and_status_shows_the_store() {
     let sandbox = Sandbox::new();
     support::profile::write_pairing(&sandbox.config(), "astation-1", 1);
     std::fs::create_dir_all(sandbox.home.join(".claude")).unwrap();
+    // In no project, and the home is no checkout.
+    for (flag, value, why) in [
+        ("--scope", "project", NO_PROJECT),
+        ("--scope", "repo", "This folder has no Git remote, so it has no repo scope."),
+        ("--project", "demo", "This host is in no project demo."),
+    ] {
+        let (out, err, ok) = sandbox.atem(&["memory", "add", FACT, flag, value]);
+        assert!(!ok && err.contains(why), "{flag} {value}: {out}{err}");
+    }
     let (out, err, ok) = sandbox.atem(&["memory", "add", FACT, "--scope", "global"]);
     assert!(ok, "{out}{err}");
     let id = out.split_whitespace().nth(1).unwrap().to_owned();
@@ -35,15 +45,14 @@ fn purge_asks_first_and_status_shows_the_store() {
     assert!(!ok && err.contains("isn't verified"), "{out}{err}");
     assert!(std::fs::read_to_string(&block).unwrap().contains(FACT));
 
-    // So does a sync that fails later: a trust store that doesn't read gets
-    // past the first check and fails the sync itself.
+    // So it is with a trust store that doesn't read, which the error names.
     let trust = sandbox.config().join("cred/state.json");
     std::fs::create_dir_all(trust.parent().unwrap()).unwrap();
     let kept = std::fs::read(&trust).ok();
     std::fs::write(&trust, "not json").unwrap();
     std::fs::remove_file(&block).unwrap();
     let (out, err, ok) = sandbox.atem(&["sync"]);
-    assert!(!ok && !err.contains("isn't verified"), "{out}{err}");
+    assert!(!ok && err.contains("state.json"), "{out}{err}");
     assert!(std::fs::read_to_string(&block).unwrap().contains(FACT));
     match kept {
         Some(bytes) => std::fs::write(&trust, bytes).unwrap(),
@@ -84,4 +93,9 @@ fn purge_asks_first_and_status_shows_the_store() {
     let (out, err, ok) = sandbox.atem(&["memory", "rm", &id, "--purge", "--yes"]);
     assert!(ok && out.contains(&format!("Purged {id}.")), "{out}{err}");
     assert!(!std::fs::read_to_string(&block).unwrap().contains(FACT));
+
+    // With no scope named, it is this host's.
+    let (out, err, ok) = sandbox.atem(&["memory", "add", FACT]);
+    assert!(ok && out.lines().next().unwrap().ends_with(" (host)"), "{out}{err}");
+    assert!(std::fs::read_to_string(&block).unwrap().contains(&format!("(host) {FACT}")));
 }

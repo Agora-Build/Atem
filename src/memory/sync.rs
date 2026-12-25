@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use crate::memory::adapters::{apply_memory, apply_skills, Agent, Ctx, ReportLine};
-use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, StoredVersion, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
+use crate::memory::api::{seal_cost, ApiError, ConflictCheck, KnowledgeClient, ModeRefusal, OpResult, SealState, MAX_SKILL_VERSION, PULL_LIMIT, TEMPORARY_REFUSALS};
 use crate::memory::crypto::{total, Planner, WireRow};
 use crate::memory::repo_directory::Directory;
 use crate::memory::block::contains_reserved;
@@ -1412,13 +1412,13 @@ async fn check_conflicts(
             continue;
         }
         result.check = match client.stored_skill(&skill.scope, &skill.name, skill.version).await {
-            Ok(StoredVersion::Row(stored)) if same_write(&skill, &stored) => {
+            Ok(Some(stored)) if same_write(&skill, &stored) => {
                 *result = OpResult { ok: true, version: Some(stored.version), seq: Some(stored.seq), ..Default::default() };
                 continue;
             }
             // Another write, or one purged (its content gone) or never
             // stored: not this push.
-            Ok(StoredVersion::Row(_) | StoredVersion::Purged | StoredVersion::Missing) => ConflictCheck::Concurrent,
+            Ok(_) => ConflictCheck::Concurrent,
             Err(_) => ConflictCheck::ReadFailed,
         };
     }

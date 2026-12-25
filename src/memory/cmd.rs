@@ -113,7 +113,7 @@ fn history_unpaired(paired: bool) -> anyhow::Error {
 /// Why skill history can't reach the relay: not verified, or not paired.
 fn history_client_error(problem: PairingProblem) -> anyhow::Error {
     match problem {
-        PairingProblem::NotVerified => anyhow!(crate::memory::crypto::NOT_VERIFIED),
+        PairingProblem::NotVerified(why) => anyhow!(why),
         _ => history_unpaired(crate::status::current_profile_paired()),
     }
 }
@@ -135,7 +135,7 @@ async fn client() -> Result<KnowledgeClient, PairingProblem> {
         &crate::paths::CredPaths::default_paths(),
         &paired.astation_id,
     )
-    .map_err(|_| PairingProblem::NotVerified)?;
+    .map_err(|why| PairingProblem::NotVerified(format!("{why:#}")))?;
     Ok(KnowledgeClient::new(
         paired.relay_base,
         host,
@@ -153,7 +153,7 @@ fn sync_status_line(out: &SyncOutcome, problem: Option<&PairingProblem>, paired:
         // `handle_sync` refuses an unverified device before its status
         // line, and `best_effort_sync` prints the gate's note itself: this
         // arm only keeps the match whole.
-        Some(PairingProblem::NotVerified) => crate::memory::crypto::NOT_VERIFIED.to_string(),
+        Some(PairingProblem::NotVerified(why)) => why.clone(),
         None if out.offline => "Relay unreachable — changes stay queued and sync next time.".to_string(),
         None if out.relay_error => format!(
             "Sync incomplete — pushed {} change(s), pulled {} update(s){}; the rest stay queued (see notes).",
@@ -195,8 +195,8 @@ async fn best_effort_sync(store: &Store, ctx: &Ctx) {
 /// `best_effort_sync`, returning the apply report (empty if sync failed).
 async fn best_effort_sync_report(store: &Store, ctx: &Ctx) -> Vec<ReportLine> {
     let c = client().await;
-    if let Err(PairingProblem::NotVerified) = &c {
-        eprintln!("note: {}", crate::memory::crypto::NOT_VERIFIED);
+    if let Err(PairingProblem::NotVerified(why)) = &c {
+        eprintln!("note: {why}");
     }
     match sync::run_sync(store, c.as_ref().ok(), ctx, &SyncOptions { harvest: None, directory: true }).await {
         Ok(out) => {
@@ -468,10 +468,10 @@ pub async fn handle_sync(no_harvest: bool, allow_tracked: bool) -> Result<()> {
     let ctx = &here.ctx;
     let store = Store::open(&store_path())?;
     let c = client().await;
-    if let Err(PairingProblem::NotVerified) = &c {
+    if let Err(PairingProblem::NotVerified(why)) = &c {
         print_apply(&store, ctx);
         print_credential_findings(ctx);
-        bail!(crate::memory::crypto::NOT_VERIFIED);
+        bail!(why.clone());
     }
     let harvest = if no_harvest || !harvest_enabled() { None } else { Some(note_scopes(&here).await) };
     let opts = SyncOptions { harvest, directory: true };

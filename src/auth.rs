@@ -11,15 +11,16 @@ use rand::Rng;
 
 /// Why a pairing session couldn't be resolved. A purely local determination
 /// — no network involved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PairingProblem {
     /// No pairing (or the config can't be read).
     NotConfigured,
     /// A pairing without a valid session.
     NotPaired,
-    /// Paired, but this device isn't verified with its Astation: it syncs
-    /// nothing (`memory::crypto::NOT_VERIFIED`).
-    NotVerified,
+    /// Paired, but this device syncs nothing, and why: it isn't verified
+    /// with its Astation, or what it holds of that can't be read
+    /// (`memory::crypto::require_verified`).
+    NotVerified(String),
 }
 
 /// A resolved pairing: the relay base URL, the paired Astation's id, and

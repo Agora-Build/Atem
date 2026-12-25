@@ -303,16 +303,6 @@ struct SkillPage {
     skills: Vec<WireSkill>,
 }
 
-/// One stored skill version (`KnowledgeClient::stored_skill`).
-#[derive(Debug)]
-pub enum StoredVersion {
-    Row(WireSkill),
-    /// 410 `skill version purged`: its content is gone.
-    Purged,
-    /// 404 `no such skill version`: it never existed.
-    Missing,
-}
-
 /// Whether a 404 body is the Station's answer for a skill version it never
 /// had (`/api/skills/version`), not a route it doesn't have.
 pub fn is_missing_version(body: &str) -> bool {
@@ -731,16 +721,17 @@ impl KnowledgeClient {
     }
 
     /// One stored version as the Station serves it, not opened: what a
-    /// `version_conflict` is checked against (`scope` as sent).
-    pub async fn stored_skill(&self, scope: &RowScope, name: &str, version: i64) -> Result<StoredVersion, ApiError> {
+    /// `version_conflict` is checked against (`scope` as sent). None: its
+    /// content was purged, or it never existed.
+    pub async fn stored_skill(&self, scope: &RowScope, name: &str, version: i64) -> Result<Option<WireSkill>, ApiError> {
         let req = skill_version_request(&self.base, &self.client_id, scope, name, version);
         let sent = match self.send(req).await {
-            Err(ApiError::Http(410, _)) => return Ok(StoredVersion::Purged),
-            Err(ApiError::Http(404, body)) if is_missing_version(&body) => return Ok(StoredVersion::Missing),
+            Err(ApiError::Http(410, _)) => return Ok(None),
+            Err(ApiError::Http(404, body)) if is_missing_version(&body) => return Ok(None),
             sent => sent?,
         };
         let page: VersionPage = sent.json().await.map_err(|e| ApiError::Decode(e.to_string()))?;
-        Ok(StoredVersion::Row(page.skill))
+        Ok(Some(page.skill))
     }
 
     /// Names what it can of the pulled repo hashes `hashes`, hashing and
