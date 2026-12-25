@@ -560,8 +560,8 @@ mod tests {
 
     /// A removed host's files keep nothing. A checkout that isn't there now
     /// (its volume isn't mounted, its place is empty), that can't be looked
-    /// at or that can't be written stays due until it can; a folder that is
-    /// no checkout any more is cleaned like one.
+    /// at, that Git doesn't read or that can't be written stays due until it
+    /// can; a folder that is no checkout any more is cleaned like one.
     #[test]
     fn the_agents_files_of_a_removed_host_keep_nothing() {
         use std::os::unix::fs::PermissionsExt;
@@ -570,25 +570,30 @@ mod tests {
         let home = host.dir.path().join("home");
         let store = open(&paths);
         let work = std::fs::canonicalize(host.dir.path().join("work")).unwrap();
-        let [away, empty, hidden, plain] =
-            ["away", "empty", "shut/hidden", "plain"].map(|at| work.join(at));
-        for root in [&away, &empty, &hidden, &plain] {
+        let [away, broken, empty, hidden, plain] =
+            ["away", "broken", "empty", "shut/hidden", "plain"].map(|at| work.join(at));
+        for root in [&away, &broken, &empty, &hidden, &plain] {
             host.checkout(root.to_str().unwrap(), ATEM);
             apply_all(&store, &host.at(root).ctx).unwrap();
             assert_eq!(in_files(root).0, ["app", "web"]);
         }
-        let mounted = |on: bool| {
-            for root in [&away, &empty] {
-                let volume = root.with_extension("volume");
-                let (from, to) = if on { (&volume, root) } else { (root, &volume) };
+        let in_place = |on: bool| {
+            for place in [&away, &broken.join(".git"), &empty] {
+                let volume = place.with_extension("volume");
+                let (from, to) = if on {
+                    (&volume, place)
+                } else {
+                    (place, &volume)
+                };
                 std::fs::rename(from, to).unwrap();
             }
             let mode = if on { 0o700 } else { 0o000 };
             let shut = std::fs::Permissions::from_mode(mode);
             std::fs::set_permissions(work.join("shut"), shut).unwrap();
         };
-        mounted(false);
+        in_place(false);
         std::fs::create_dir(&empty).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /nowhere").unwrap();
         std::fs::remove_dir_all(plain.join(".git")).unwrap();
         let blocked = one.join("AGENTS.md");
         std::fs::remove_file(&blocked).unwrap();
@@ -603,14 +608,15 @@ mod tests {
         assert_eq!(in_files(&two), (vec![], vec!["app"]), "edited by hand");
         assert_eq!(
             due(&store),
-            [away.clone(), empty.clone(), one, hidden.clone()]
+            [&away, &broken, &empty, &one, &hidden].map(PathBuf::clone)
         );
 
         std::fs::remove_dir(&blocked).unwrap();
         std::fs::remove_dir(&empty).unwrap();
-        mounted(true);
+        std::fs::remove_file(broken.join(".git")).unwrap();
+        in_place(true);
         settle(&paths).unwrap();
-        for root in [&away, &empty, &hidden] {
+        for root in [&away, &broken, &empty, &hidden] {
             assert_eq!(in_files(root), (vec![], vec![]), "{}", root.display());
         }
         assert!(due(&store).is_empty());
@@ -635,38 +641,40 @@ mod tests {
 
     /// From the rows a sync reads to the last file it writes, no comparison
     /// comes between: else it would write what was just deleted, and nothing
-    /// would say so.
+    /// would say so. Where it writes is recorded before.
     #[test]
     fn no_comparison_comes_into_a_syncs_writing() {
-        let (mut host, [one, _]) = synced();
+        let (mut host, _) = synced();
         let paths = host.sources().paths.cred.clone();
+        let root = host.checkout("work/three", ATEM);
         // The agent's own file is a pipe: the sync reads it until it is given.
         let file = host.dir.path().join("home/.codex/AGENTS.md");
         std::fs::remove_file(&file).unwrap();
         let path = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
         // SAFETY: a valid path; the mode is this test's own.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
-        let ctx = host.at(&one).ctx;
+        let ctx = host.at(&root).ctx;
         let store = open(&paths);
         let sync = std::thread::spawn(move || apply_all(&store, &ctx).unwrap());
         let mut pipe = std::fs::OpenOptions::new().write(true).open(&file).unwrap();
         let store = open(&paths);
-        store.test_conn().busy_timeout(Default::default()).unwrap();
+        let conn = store.test_conn();
+        conn.busy_timeout(Default::default()).unwrap();
+        let recorded = "SELECT COUNT(*) FROM checkouts WHERE root LIKE '%/three'";
+        let recorded = conn.query_row(recorded, [], |r| r.get::<_, i64>(0));
         let between = store.in_transaction(|| Ok(()));
         std::io::Write::write_all(&mut pipe, b"mine").unwrap();
         drop(pipe);
         sync.join().unwrap();
+        assert_eq!(recorded.unwrap(), 1);
         assert!(between.is_err());
+        assert_eq!(in_files(&root).0, ["app", "web"]);
 
-        host.log.append(
-            MAC,
-            Action::RemoveHost {
-                host_id: host.id.clone(),
-            },
-        );
+        let host_id = host.id.clone();
+        host.log.append(MAC, Action::RemoveHost { host_id });
         host.commit();
         settle(&paths).unwrap();
-        assert_eq!(in_files(&one), (vec![], vec![]));
+        assert_eq!(in_files(&root), (vec![], vec![]));
     }
 
     /// A skill directory the user made stays when `atem skill add` took it
