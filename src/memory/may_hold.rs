@@ -241,7 +241,7 @@ mod tests {
     use super::*;
     use crate::memory::fake_astation::commit_list;
     use crate::memory::place::tests::{ATEM, Host};
-    use crate::memory::store::memory_cursor_key;
+    use crate::memory::store::{HarvestEntry, HarvestStatus, memory_cursor_key};
     use crate::memory::sync::apply_all;
     use crate::session_protocol::membership::r9log::{MAC, TestLog, project_id, secret};
     use atem_client::membership::entry::Action;
@@ -355,7 +355,8 @@ mod tests {
         assert_eq!(rig.names(), ["global", "own", "repo", "web"]);
     }
     /// Its own `remove_host` empties a host's store: its rows in every scope,
-    /// its unsent changes and its cursors, none of it queued as a deletion.
+    /// its unsent changes, its cursors and what it noted of Claude's files,
+    /// none of it queued as a deletion.
     /// Once: what is saved afterwards stays.
     #[test]
     fn a_removed_host_keeps_nothing() {
@@ -363,7 +364,16 @@ mod tests {
         let store = open(&rig.paths);
         let cursor = memory_cursor_key("ast-a");
         store.set_state(&cursor, 40).unwrap();
-        store.record_replacement("mem_new", "mem_old").unwrap();
+        let note = HarvestEntry {
+            origin: "claude:note.md".into(),
+            memory_id: "mem_own".into(),
+            content_hash: "h".into(),
+            status: HarvestStatus::Synced,
+        };
+        store.harvest_put(&note).unwrap();
+        for new in ["mem_later", "mem_too"] {
+            store.record_replacement(new, "mem_old").unwrap();
+        }
         rig.remove();
         rig.settle();
         assert_eq!(rig.names(), ALL, "not committed");
@@ -371,9 +381,13 @@ mod tests {
         rig.settle();
         assert_eq!(rig.names(), NONE);
         assert_eq!(store.get_state(&cursor).unwrap(), 0);
-        put(&store, &Scope::Host(HOST.into()), "later");
+        assert_eq!(store.harvest_get(&note.origin).unwrap(), None);
+        for name in ["later", "old", "too"] {
+            put(&store, &Scope::Host(HOST.into()), name);
+        }
         rig.settle();
-        assert_eq!(rig.names(), ["later"]);
+        assert_eq!(rig.names(), ["later", "old", "too"]);
+        assert_eq!(store.multi_successors().unwrap(), []);
     }
 
     /// One that was off when it was removed, and is paired again, deletes
