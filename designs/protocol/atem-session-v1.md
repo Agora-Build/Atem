@@ -6511,7 +6511,8 @@ requests, lock states and automatic unlock").
   kept in the runtime's store while it is open, so it outlives a restart of
   Atem's runtime, with the custodians whose hint the relay acknowledged: none
   of them gets a second one. The oldest 64 are hinted and listed. The log has
-  a request's id, and neither what it names nor why. A kept request that
+  a request's id, and neither what it names nor why. One that ended
+  while the runtime was stopped gets no resolved hint, and a kept one that
   doesn't read is dropped.
 - Requests and denials go with the pairing: once the device list says the host
   was removed, or none is pinned. While the store can't be read, no command in
