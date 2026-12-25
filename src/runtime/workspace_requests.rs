@@ -635,7 +635,7 @@ impl HostBridge {
             .any(|p| self.profile_allowed(p, a, true))
     }
 
-    /// The live sessions `a` may see (`host_routes`' and `list`'s rule: in
+    /// The live sessions `a` may see (`list`'s rule: in
     /// its scope, a `projects` scope by the project the session belongs
     /// to).
     fn sessions_seen<'s>(
@@ -1058,11 +1058,11 @@ impl HostBridge {
 
     /// A result a reader would refuse (`op` answered `busy`): why, in
     /// runtime.log once per distinct reason an hour, at most 32 reasons at
-    /// a time (no route's principals, no session's, no path).
+    /// a time (no session's, no path).
     pub(in crate::runtime) fn answer_unsent(&mut self, op: &str, reason: String) {
         let key = format!("{op}: {reason}");
         let now = Instant::now();
-        let logged = &mut self.work.routes_unlisted;
+        let logged = &mut self.work.answers_unsent;
         logged.retain(|_, at| now.duration_since(*at) < Duration::from_secs(3600));
         if logged.contains_key(&key) || logged.len() >= 32 {
             return;

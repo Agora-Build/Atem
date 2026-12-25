@@ -3,8 +3,8 @@
 # shared r9 vectors (designs/protocol/fixtures/r9-vectors-*.json), the
 # host-work prompt-framing vectors (fixtures/host-work/prompt-framing-v1.json,
 # framing-size-v1.json, framing-host-result-v1.json), the host-work
-# request, result_id, answers, reply result, routes result and workspace
-# routes result vectors (fixtures/host-work/requests-v1.json), the account
+# request, result_id, answers and reply result vectors
+# (fixtures/host-work/requests-v1.json), the account
 # Credentials vectors (fixtures/credentials/credentials-v1.json, with
 # credentials/device-list-v1.json as the device list) and the host lock
 # vectors (fixtures/credentials/host-lock-v1.json, over the same list):

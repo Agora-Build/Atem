@@ -2078,14 +2078,6 @@ pub fn host_work_result_answers(request_json: String, result_json: String) -> bo
     crate::host_work::host_work_result_answers(request_json, result_json)
 }
 
-/// Whether a host listing `features` may be asked for `host_routes`'
-/// workspace form (`include_workspace: true`): both `host.routes` and
-/// `host.workspaces` listed. `sendJson` refuses that request otherwise.
-#[wasm_bindgen(js_name = hostWorkWorkspaceRoutesAllowed)]
-pub fn host_work_workspace_routes_allowed(features: Vec<String>) -> bool {
-    crate::host_work::host_work_workspace_routes_allowed(features)
-}
-
 /// Whether a host listing `features` may be sent `work_interrupt` with
 /// `rollback`: both `host.delegated` and `host.interrupt_rollback` listed
 /// (owner decision 2026-12-15, for Astation's agreement). `sendJson`
@@ -3685,8 +3677,6 @@ pub fn native_mail_seal_task(
     auth_key_id: String,
     log: &MembershipLog,
     mail: JsValue,
-    route_id: String,
-    route_revision: f64,
     task_json: String,
 ) -> JsResult<JsValue> {
     ok(crate::native_mail::seal_task_with(
@@ -3694,8 +3684,6 @@ pub fn native_mail_seal_task(
         &auth_key_id,
         &log.0,
         &native_mail(mail)?,
-        &route_id,
-        ms(route_revision)?,
         &task_json,
     ))
 }

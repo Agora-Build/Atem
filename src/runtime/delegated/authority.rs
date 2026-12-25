@@ -25,6 +25,7 @@
 //! Anything refused is `forbidden`, with no detail (host-work-v1 §7: §11.6
 //! names none for it); [`Refused`] says why, for tests and logs only.
 use super::{Admission, DelegatedSender, SenderStanding};
+use crate::runtime::host_work::may_send_task;
 use atem_client::channel::Principal;
 use atem_client::membership::entry::{MemberKind, Role};
 use atem_client::membership::{MemberStatus, Membership};
@@ -207,14 +208,11 @@ fn sender_authority(
             _ => Refused::NotCovered,
         },
     )?;
-    if !grant.allows(Need::Op(Op::Notify)) || !grant.allows(Need::Op(Op::Prompt)) {
+    if !may_send_task(&grant, at.host_id, session_id, at.project) {
         return Err(Refused::NotCovered);
     }
     if interrupt && !grant.allows(Need::Op(Op::Interrupt)) {
         return Err(Refused::NoInterrupt);
-    }
-    if !grant.session_in_scope(at.host_id, session_id, at.project) {
-        return Err(Refused::NotCovered);
     }
     Ok(())
 }
@@ -372,7 +370,7 @@ mod tests {
         let SenderClass::Delegated(sender) = sender else {
             panic!("{principal} is delegated");
         };
-        Admission::freeze(&authority, sender, "r", 1, log.log.head().seq)
+        Admission::freeze(&authority, sender, log.log.head().seq)
     }
 
     fn ask(

@@ -297,10 +297,7 @@ fn two_fifty_six_refuse_every_remote_sender_not_local() {
         let (publish, _) = phone_message(&rig, "HOST_MESSAGE", None);
         assert_eq!(ask_req(&mut rig, &s.phone, &publish), too_many());
         // The bot, covered (delegated), then uncovered (v1).
-        let mut bot = phone_enqueue(&rig, "HOST_BOT");
-        if let hw::Request::Enqueue { route_id, .. } = &mut bot {
-            *route_id = "rs".into();
-        }
+        let bot = phone_enqueue(&rig, "HOST_BOT");
         assert_eq!(ask_req(&mut rig, &s.bot, &bot), too_many());
         rig.bridge.work.controls = Some(Box::new(NoFeeds));
         assert_eq!(ask_req(&mut rig, &s.bot, &bot), too_many());

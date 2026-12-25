@@ -451,10 +451,12 @@ impl HostBridge {
             principal: "local".into(),
             attachment_owner: Sender::Local.owner(),
             control_gen: origin.control_gen,
-            route_id: route.id.clone(),
-            route_revision: route.revision,
-            profile_id: route.profile_id.clone(),
-            profile_revision: route.profile_revision,
+            route: Some(AcceptedRoute {
+                route_id: route.id.clone(),
+                route_revision: route.revision,
+                profile_id: route.profile_id.clone(),
+                profile_revision: route.profile_revision,
+            }),
             project: route.project.clone(),
             digest: hw::digest(&serde_json::to_vec(&(&reply.result_id, &reply.digest))?),
             status: WorkStatus {

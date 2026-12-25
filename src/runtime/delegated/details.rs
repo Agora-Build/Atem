@@ -37,18 +37,15 @@ pub const TOO_MANY_ATTEMPTS: &str = "too many attempts";
 /// `failed`: a launch still waiting at the spawn boundary at its expiry
 /// (`start::launch_check`).
 pub const EXPIRED_BEFORE_THE_SPAWN: &str = "expired before the spawn";
-/// `failed`, a closed record (designs/offline-tasks.md §3.4; agreed with
-/// Astation, #120 7689760742, item 6): a native's task the host took from
-/// its native mailbox and couldn't admit, at §3.3's step 4 (the route at
-/// the revision named, or `direct`, doesn't admit it now).
-pub const NOT_ADMITTED_ROUTE_CHANGED: &str = "not admitted: route changed";
-/// `failed`, a closed record: step 5 (the target session isn't running at
-/// the task's process generation, or the route doesn't reach it).
+/// `failed`, a closed record (designs/offline-tasks.md §3.4): a native's
+/// task the host took from its native mailbox and couldn't admit, at §3.3's
+/// step 4 (the target session isn't running at the task's process
+/// generation).
 pub const NOT_ADMITTED_TARGET_ENDED: &str = "not admitted: target session ended";
-/// `failed`, a closed record: step 6, the 64 (per sender) or 256 (per host)
+/// `failed`, a closed record: step 5, the 64 (per sender) or 256 (per host)
 /// unresolved outcomes.
 pub const NOT_ADMITTED_UNRESOLVED: &str = "not admitted: too many unresolved outcomes";
-/// `failed`, a closed record: step 6, the other limits (the 256 unfinished
+/// `failed`, a closed record: step 5, the other limits (the 256 unfinished
 /// tasks, the store's open records).
 pub const NOT_ADMITTED_AT_CAPACITY: &str = "not admitted: the host is at capacity";
 /// `failed`, a closed record: the native mailbox refused the task, after
@@ -117,7 +114,7 @@ pub use crate::session_protocol::host::DETAIL_WITHDRAWN_BY_HOST as WITHDRAWN_BY_
 
 /// Every text, in the table's order.
 #[cfg(test)]
-pub const ALL: [&str; 27] = [
+pub const ALL: [&str; 26] = [
     PAUSED,
     REVOCATIONS_NOT_YET_CHECKED,
     WAITING_FOR_THE_STATIONS_MAILBOX,
@@ -129,7 +126,6 @@ pub const ALL: [&str; 27] = [
     AUTHORITY_CHANGED,
     TOO_MANY_ATTEMPTS,
     EXPIRED_BEFORE_THE_SPAWN,
-    NOT_ADMITTED_ROUTE_CHANGED,
     NOT_ADMITTED_TARGET_ENDED,
     NOT_ADMITTED_UNRESOLVED,
     NOT_ADMITTED_AT_CAPACITY,
@@ -204,7 +200,6 @@ mod tests {
             (
                 failed,
                 vec![
-                    NOT_ADMITTED_ROUTE_CHANGED,
                     NOT_ADMITTED_TARGET_ENDED,
                     NOT_ADMITTED_UNRESOLVED,
                     NOT_ADMITTED_AT_CAPACITY,
@@ -271,7 +266,6 @@ mod tests {
         let generic = not_admitted("<reason>");
         let ours = vec![
             ("`expired`", EXPIRED_BEFORE_TAKEN),
-            (failed, NOT_ADMITTED_ROUTE_CHANGED),
             (failed, NOT_ADMITTED_TARGET_ENDED),
             (failed, NOT_ADMITTED_UNRESOLVED),
             (failed, NOT_ADMITTED_AT_CAPACITY),
@@ -282,7 +276,6 @@ mod tests {
             .map(|(state, text)| (state.as_str(), text.as_str()))
             .collect();
         assert_eq!(ours, theirs);
-        assert_eq!(NOT_ADMITTED_ROUTE_CHANGED, not_admitted(ROUTE_CHANGED));
         assert_eq!(
             NOT_ADMITTED_UNRESOLVED,
             not_admitted(TOO_MANY_UNRESOLVED_OUTCOMES)

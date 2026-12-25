@@ -338,10 +338,9 @@ pub fn task(ids: HostIds, launch: &Value, text: &str, ms: u64) -> Value {
     task_until(ids, launch, text, r9log::host_now().wall_ms + ms)
 }
 
-/// `work_enqueue` of `task` on the route `backend`.
+/// `work_enqueue` of `task`.
 pub fn enqueue_data(ids: HostIds, task: &Value) -> Value {
-    json!({"op":"work_enqueue","host":ids.json(),"route_id":"backend","route_revision":1,
-        "task":task})
+    json!({"op":"work_enqueue","host":ids.json(),"task":task})
 }
 
 /// `dev` enqueues `task`: the reply's `work`.

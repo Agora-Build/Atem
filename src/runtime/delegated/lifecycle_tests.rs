@@ -311,13 +311,11 @@ fn reply_text(reply: Result<ResultBody, HostWorkError>) -> String {
     }
 }
 
-/// The bot enqueues `prompt` through route `rs`, its deadline
-/// `expires_at`: the task's id. A feed covers it (`CoversBot`), so the task
+/// The bot enqueues `prompt`, its deadline `expires_at`: the task's id. A feed covers it (`CoversBot`), so the task
 /// is delegated, its admission frozen by the bridge.
 fn bot_task(rig: &mut LocalRig, s: &Senders, prompt: &str, expires_at: u64) -> String {
     let mut req = phone_enqueue(rig, prompt);
-    if let hw::Request::Enqueue { route_id, task, .. } = &mut req {
-        *route_id = "rs".into();
+    if let hw::Request::Enqueue { task, .. } = &mut req {
         task.expires_at = expires_at;
     }
     ask_req(rig, &s.bot, &req).unwrap();
@@ -795,8 +793,8 @@ fn widening_and_renewal_change_nothing() {
 }
 
 /// VII.A test 8 ("A route change fails unstarted tasks and keeps awaiting
-/// ones"), design I.3.3, I.4.5: a new revision of the phone's route fails
-/// its unstarted task (`route changed`, the dispatch's own text) and keeps
+/// ones"), design I.3.3, I.4.5: a new revision of the route the phone's
+/// messages were accepted through fails its unstarted task (`route changed`, the dispatch's own text) and keeps
 /// the one awaiting its result and the one of unknown outcome, which the
 /// phone still reads (a route change hides nothing from its sender), with
 /// the reply, and completes.
@@ -808,10 +806,12 @@ fn route_change_fails_unstarted_keeps_awaiting_and_unknown() {
         let os = ManualOs::at(start);
         let (phone, _) = delegated(&mut rig, root, &os, true);
         let first = phone_task(&mut rig, &phone, "ROUTE_FIRST", start + HOUR);
+        through_route(&rig, &first, "rm");
         run_awaiting(&mut rig, &first, "ROUTE_FIRST", "ROUTE_REPLY").await;
         rig.bridge.start_view().gates = Gates::default();
         // Of unknown outcome (its agent exited mid-turn, say).
         let unknown = phone_task(&mut rig, &phone, "ROUTE_UNKNOWN", start + HOUR);
+        through_route(&rig, &unknown, "rm");
         let mut record = stored_record(&rig, &unknown);
         record.status.state = WorkState::OutcomeUnknown;
         record.status.detail = "agent exited".into();
@@ -823,6 +823,7 @@ fn route_change_fails_unstarted_keeps_awaiting_and_unknown() {
             .save_work(&record)
             .unwrap();
         let second = phone_task(&mut rig, &phone, "ROUTE_SECOND", start + HOUR);
+        through_route(&rig, &second, "rm");
         blocked(&mut rig, &second, details::REVOCATIONS_NOT_YET_CHECKED).await;
         // The owner approves a new revision of the route.
         let route = rig
@@ -934,7 +935,7 @@ fn removal_cancels_unstarted_sender_revoked() {
 /// VII.A test 6 ("The same holds for … a narrowing and a route change
 /// while an attempt waits `accepted`"), design I.5.5: with the bot's turn
 /// running, an attempt of the phone's and one of the bot's wait `accepted`
-/// behind it. The phone's route changes and the bot's grant is narrowed
+/// behind it. The route of the phone's (a message's) changes and the bot's grant is narrowed
 /// off the session: each attempt is withdrawn (`withdrawn by the host`) and
 /// its task fails with the dispatch's own detail, while the turn runs; the
 /// running task goes on and completes at its end (designs/task-results.md
@@ -950,6 +951,7 @@ fn attempts_waiting_accepted_settle_from_their_withdrawal() {
         rig.until(|r| input(r).contains("WAITING_RUNNING")).await;
         let phone = s.phone.clone();
         let routed = phone_task(&mut rig, &phone, "WAITING_ROUTED", start + HOUR);
+        through_route(&rig, &routed, "rm");
         let narrowed = bot_task(&mut rig, &s, "WAITING_NARROWED", start + HOUR);
         for task in [&routed, &narrowed] {
             blocked(
@@ -1190,10 +1192,8 @@ fn message_tasks_of_delegated_senders_are_delegated() {
             .delegated
             .expect("a delegated sender's message task");
         assert_eq!(admission.principal, PHONE);
-        assert_eq!(
-            (admission.route_id.as_str(), admission.route_revision),
-            ("rm", 1)
-        );
+        let route = stored_record(&rig, &task).route.expect("a message's route");
+        assert_eq!((route.route_id.as_str(), route.route_revision), ("rm", 1));
         blocked(&mut rig, &task, details::REVOCATIONS_NOT_YET_CHECKED).await;
         local_task_runs(&mut rig, "LOCAL_PAST_THE_MESSAGE").await;
         // A mark task, the same way.
@@ -1462,10 +1462,7 @@ fn a_projects_scoped_bots_enqueue_is_forbidden() {
             BotScope::Projects,
             &BOT_OPS,
         );
-        let mut req = phone_enqueue(&rig, "PROJECTS_ENQUEUE");
-        if let hw::Request::Enqueue { route_id, .. } = &mut req {
-            *route_id = "rs".into();
-        }
+        let req = phone_enqueue(&rig, "PROJECTS_ENQUEUE");
         let bot = s.bot.clone();
         assert_eq!(ask_req(&mut rig, &bot, &req), forbidden());
         let store = rig.bridge.work.store.as_ref().unwrap();
