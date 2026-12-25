@@ -399,7 +399,8 @@ impl HostLockResult {
 
 impl UnlockPending {
     /// Whether this answers `request`: an `unlock_begin`, its `id` echoed.
-    /// The unlock is the one it names: the caller had none.
+    /// The unlock is the one it names: the caller had none. That its request
+    /// is the channel's host's is the connection's check.
     pub fn answers_begin(&self, request: &CredsRequest) -> bool {
         matches!(request, CredsRequest::UnlockBegin { id } if *id == self.re)
     }

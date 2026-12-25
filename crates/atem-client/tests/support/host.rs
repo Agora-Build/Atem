@@ -195,6 +195,31 @@ pub struct StandInUnlock {
     pub open: bool,
 }
 
+/// An unlock asked for with the request `name` of the custody vectors, open:
+/// `for-epoch-2` is this host's own (`host-a`), `other-host` is `host-b`'s.
+pub fn unlock_asked(name: &str) -> StandInUnlock {
+    // The file holds an epoch beyond strict I-JSON (`epoch-too-big`), so it
+    // is read with plain serde_json.
+    let file = super::fixtures_dir().join("custody/custody-v1.json");
+    let vectors: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let request = vectors["requests"]
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["name"] == name))
+        .unwrap_or_else(|| panic!("no request {name}"));
+    let bytes = |k: &str| -> Vec<u8> {
+        let hex = request[k].as_str().unwrap();
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    StandInUnlock {
+        request: bytes("statement"),
+        signature: bytes("signature").try_into().unwrap(),
+        open: true,
+    }
+}
+
 /// The X25519 key the stand-in host vouches for (`host_enc_key_get`).
 pub const HOST_ENC_PUB: [u8; 32] = [0x5a; 32];
 /// The pending X25519 key the stand-in host hands out to every

@@ -1637,7 +1637,8 @@ once; the first valid grant wins.
     the `atem-unlock-request-v1` bytes and the unlock-auth signature,
     standard base64, and who asks ([credentials.md](credentials.md),
     "Unlock"). The custodian checks that the request bytes' SHA-256 is the
-    hint's `request_hash`.
+    hint's `request_hash`, and that the request names the host the channel
+    is to.
   - It answers with `unlock_answer{id, unlock_id, grant | denied}`,
     exactly one of the two: today's `unlockGrant` shape (`grant`,
     `encapped_key`, `ciphertext`) or today's `unlockDenied` shape with a

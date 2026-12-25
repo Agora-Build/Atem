@@ -2108,7 +2108,7 @@ mod unlock_ops {
     use atem_client::session::unlock::{
         AnswerBody, Denied, UNLOCK_FEATURE, UnlockPending, UnlockResult, unlock_answer, unlock_get,
     };
-    use support::host::StandInUnlock;
+    use support::host::{StandInUnlock, unlock_asked};
 
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
@@ -2124,23 +2124,21 @@ mod unlock_ops {
     }
 
     fn request() -> Vec<u8> {
-        b"an atem-unlock-request-v1 statement".to_vec()
+        unlock_asked("for-epoch-2").request
     }
 
     /// The host lists `host.unlock` and asks about `UNLOCK`.
     fn serve_unlock(world: &World) {
+        serve_this(world, unlock_asked("for-epoch-2"));
+    }
+
+    /// [`serve_unlock`], with the request `unlock`.
+    fn serve_this(world: &World, unlock: StandInUnlock) {
         let mut core = world.core.lock().unwrap();
         core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
         core.unlock_listed = true;
         core.unlock_memo.asked(UNLOCK, EXPIRES);
-        core.unlocks.insert(
-            UNLOCK.into(),
-            StandInUnlock {
-                request: request(),
-                signature: [9; 64],
-                open: true,
-            },
-        );
+        core.unlocks.insert(UNLOCK.into(), unlock);
     }
 
     fn denied(code: DeniedCode) -> AnswerBody {
@@ -2474,6 +2472,45 @@ mod unlock_ops {
         );
     }
 
+    /// The request must be of the host the channel is to, whatever the hint
+    /// announced: a host that hands out another host's is never answered.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            let hinted = UnlockPlain {
+                request_hash: atem_client::Hash32::of(&request),
+            };
+            serve_this(
+                &world,
+                StandInUnlock {
+                    request,
+                    ..unlock_asked("for-epoch-2")
+                },
+            );
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_get(UNLOCK, &hinted, now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
+    }
+
     /// I1 (row 4's review): after a grant ended the unlock and the host
     /// dropped its run, the unlock stays known until its expiry + 300 s: a
     /// resend of the grant gets `accepted`, another custodian's answer
@@ -2564,7 +2601,7 @@ mod creds_ops {
         CredRequestsResult, CredState, CredsRequest, HostLockResult, LockState,
     };
     use atem_client::session::unlock::UnlockPending;
-    use support::host::{StandInCreds, StandInUnlock};
+    use support::host::{StandInCreds, StandInUnlock, unlock_asked};
 
     const ASKED: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const OTHER: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
@@ -2729,14 +2766,8 @@ mod creds_ops {
             ask(&mut attached, &mut wire, &frame, now()),
             Err("stale_target".to_owned())
         );
-        world.core.lock().unwrap().creds.as_mut().unwrap().unlock = Some((
-            OTHER.into(),
-            StandInUnlock {
-                request: b"an atem-unlock-request-v1 statement".to_vec(),
-                signature: [9; 64],
-                open: true,
-            },
-        ));
+        world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+            Some((OTHER.into(), unlock_asked("for-epoch-2")));
         let (id, frame) = attached.send_unlock_begin(now()).unwrap();
         let data = ask(&mut attached, &mut wire, &frame, now()).unwrap();
         let read = UnlockPending::from_data(&data).unwrap();
@@ -2744,6 +2775,43 @@ mod creds_ops {
             (read.re.as_str(), read.unlock_id.as_str()),
             (id.as_str(), OTHER)
         );
+    }
+
+    /// An `unlock_begin`'s request must be of the host the channel is to: no
+    /// hint names it, and a host that hands out another host's would have
+    /// that one's key released on its own channel.
+    #[test]
+    fn a_request_of_another_host_is_refused() {
+        for (request, why) in [
+            (
+                unlock_asked("other-host").request,
+                "an unlock_pending of another host",
+            ),
+            (
+                b"no statement".to_vec(),
+                "an unlock_pending whose request doesn't read",
+            ),
+        ] {
+            let world = World::new(&L);
+            let now = || world.mono();
+            serve(&world);
+            let unlock = StandInUnlock {
+                request,
+                ..unlock_asked("for-epoch-2")
+            };
+            world.core.lock().unwrap().creds.as_mut().unwrap().unlock =
+                Some((OTHER.into(), unlock));
+            let mac = Device::native(&world, "dev-mac", world.log(&L));
+            let mut wire = world.tcp();
+            let mut attached = mac.connect(&mut wire).unwrap();
+            let (_, frame) = attached.send_unlock_begin(now()).unwrap();
+            wire.send(&frame);
+            let reply = wire.recv().expect("a reply");
+            assert_eq!(
+                attached.on_frame(&reply, now()).err(),
+                Some(ConnectError::Malformed(why))
+            );
+        }
     }
 
     /// The host's lock state: in the welcome, then in a `cred_changed` that
@@ -2919,14 +2987,8 @@ mod creds_ops {
             {
                 let mut core = world.core.lock().unwrap();
                 core.creds_answer_override = Some(rewrite);
-                core.creds.as_mut().unwrap().unlock = Some((
-                    OTHER.into(),
-                    StandInUnlock {
-                        request: b"an atem-unlock-request-v1 statement".to_vec(),
-                        signature: [9; 64],
-                        open: true,
-                    },
-                ));
+                core.creds.as_mut().unwrap().unlock =
+                    Some((OTHER.into(), unlock_asked("for-epoch-2")));
             }
             let mac = Device::native(&world, "dev-mac", world.log(&L));
             let mut wire = world.tcp();

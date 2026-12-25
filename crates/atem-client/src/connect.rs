@@ -33,6 +33,7 @@ use crate::channel::{
     Accepted, AwaitAccept, Channel, ChannelError, HostHead, Initiator, NATIVE_LIFETIME_MS,
     Principal, Signed,
 };
+use crate::custody::unlock::UnlockRequest;
 use crate::domain::SigningInput;
 use crate::error::Error;
 use crate::keys::PublicKey;
@@ -1293,7 +1294,8 @@ impl Attached {
     /// request's SHA-256 is the hint's `request_hash`: the core checks it
     /// here, so no app has to ([`crate::session::unlock::UnlockPending::matches`]);
     /// one that isn't is a malformed host message ("not the hinted
-    /// request"), and the app shows the owner nothing. A hand-built
+    /// request"), and the app shows the owner nothing. So is one whose request
+    /// doesn't read or names another host than the channel's. A hand-built
     /// `unlock_get` through [`Attached::send`] is refused: it has no hint.
     pub fn send_unlock_get(
         &mut self,
@@ -1483,7 +1485,8 @@ impl Attached {
     /// "Unlock"). Only to a host that advertised `host.creds`. The answer,
     /// an `unlock_pending` echoing this request's `id`, arrives as a
     /// `session` [`Event::Family`] message, as `unlock_get`'s does; no hint
-    /// names its request, so the core matches it with none.
+    /// names its request, so the core matches it with none, but it must read
+    /// and name the channel's host, as `unlock_get`'s must.
     pub fn send_unlock_begin(&mut self, now_ms: u64) -> Result<(String, Vec<u8>), ConnectError> {
         self.send_creds(|id| CredsRequest::UnlockBegin { id }, now_ms)
     }
@@ -1847,6 +1850,19 @@ impl Attached {
                 self.creds.remove(&pending.re);
                 if !matches {
                     return Err(ConnectError::Malformed("not the hinted request"));
+                }
+                // A host asks for itself only: one that shows another host's
+                // request would be granted that host's key.
+                match UnlockRequest::parse(&pending.request) {
+                    Ok(request) if request.device_id == self.welcome.atem_device_id => {}
+                    Ok(_) => {
+                        return Err(ConnectError::Malformed("an unlock_pending of another host"));
+                    }
+                    Err(_) => {
+                        return Err(ConnectError::Malformed(
+                            "an unlock_pending whose request doesn't read",
+                        ));
+                    }
                 }
                 return Ok(vec![Event::Family(FamilyMessage {
                     family: "session".into(),

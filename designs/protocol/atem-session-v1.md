@@ -6225,9 +6225,12 @@ atem-client-bindings.md "Unlock custody (#234)"). The host's side is built
   (`Attached::send_unlock_get` takes what the custodian opened from its
   hint, and an `unlock_pending` whose request isn't that one is a
   malformed host message, never handed to the app; a hand-built
-  `unlock_get` through `Attached::send` is refused). The custodian then
-  runs its checks of the request (e2e-encryption.md, "A custodian's checks
-  of an unlock request").
+  `unlock_get` through `Attached::send` is refused). The request must also
+  read and name the channel's host (`device_id` the welcome's
+  `atem_device_id`), or the message is malformed: a host can't show a
+  custodian another host's request. The custodian then runs its checks of
+  the request (e2e-encryption.md, "A custodian's checks of an unlock
+  request").
 - **`unlock_answer{id, unlock_id, grant | denied}` → `unlock_result{re,
   unlock_id, outcome}`**, exactly one of `grant` and `denied`:
   - `grant` is today's `unlockGrant` shape, `{"grant": {"statement",
@@ -6520,8 +6523,8 @@ check (`Need::Unlock`), `unsupported_version`, `invalid_request`, `forbidden`
 (`may_unlock`), then `stale_target` (`unlock_begin` on a host that is
 `unlocked`). The client core sends none of them to a host that doesn't list the
 feature, and takes only the answer to what it asked. `unlock_begin`'s
-`unlock_pending` names no unlock the client knew: only `re` ties the two. The
-host's lock state is no request's answer: it is the welcome's `cred`, sent to
+`unlock_pending` echoes its `id` in `re`, and its request must read and name the
+channel's host, as `unlock_get`'s must (R9.15). The host's lock state is no request's answer: it is the welcome's `cred`, sent to
 native members only, and `cred_changed{id, cred}` to each attached one when it
 changes. A `cred` is at most
 16 KiB of `jcs`. Built in the shared core

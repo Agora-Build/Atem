@@ -847,9 +847,10 @@ fn send_unlock_ops_through_the_binding() {
         unlock_denied, unlock_pending_matches, unlock_pending_read, unlock_result_read,
     };
     use atem_client_ffi::types::ClientEvent;
-    use support::host::StandInUnlock;
+    use support::host::unlock_asked;
     const UNLOCK: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
-    let request = b"an atem-unlock-request-v1 statement".to_vec();
+    let unlock = unlock_asked("for-epoch-2");
+    let request = unlock.request.clone();
     let hinted = UnlockPlain {
         request_hash: atem_client::Hash32::of(&request).to_hex(),
     };
@@ -860,14 +861,7 @@ fn send_unlock_ops_through_the_binding() {
             core.welcome_override = Some(|w| w.features.push(UNLOCK_FEATURE.into()));
             core.unlock_listed = true;
             core.unlock_memo.asked(UNLOCK, WALL + 300_000);
-            core.unlocks.insert(
-                UNLOCK.into(),
-                StandInUnlock {
-                    request: request.clone(),
-                    signature: [9; 64],
-                    open: true,
-                },
-            );
+            core.unlocks.insert(UNLOCK.into(), unlock.clone());
         }
         let mut host = HostConn::new(&mut core);
         let conn = phone();
@@ -937,7 +931,7 @@ fn send_unlock_ops_through_the_binding() {
         (out.id.as_str(), UNLOCK)
     );
     assert_eq!(pending.request, request);
-    assert_eq!(pending.signature, vec![9; 64]);
+    assert_eq!(pending.signature, unlock.signature);
     assert!(unlock_pending_matches(pending, hinted.clone()).unwrap());
     for (body, want) in [
         (denial(), UnlockOutcome::Recorded),
@@ -1150,7 +1144,7 @@ fn send_creds_ops_through_the_binding() {
     use atem_client_ffi::custody::unlock_pending_read;
     use atem_client_ffi::host_lock::{HostLockRequest, sign_host_lock};
     use atem_client_ffi::types::ClientEvent;
-    use support::host::{StandInCreds, StandInUnlock};
+    use support::host::{StandInCreds, unlock_asked};
     const REQUEST: &str = "3f2a9c4e-8b1d-4e6f-9a7b-2c5d8e1f4a6b";
     const UNLOCK: &str = "7c1e5a2b-9d3f-4a8e-b6c4-1f2e3d4c5b6a";
     fn locked(since: u64) -> CredState {
@@ -1182,14 +1176,7 @@ fn send_creds_ops_through_the_binding() {
                     created_at: WALL,
                     expires_at: WALL + REQUEST_LIFETIME_MS,
                 }],
-                unlock: Some((
-                    UNLOCK.into(),
-                    StandInUnlock {
-                        request: b"an atem-unlock-request-v1 statement".to_vec(),
-                        signature: [9; 64],
-                        open: true,
-                    },
-                )),
+                unlock: Some((UNLOCK.into(), unlock_asked("for-epoch-2"))),
                 ..StandInCreds::default()
             });
         }

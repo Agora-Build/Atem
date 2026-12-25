@@ -2010,7 +2010,7 @@ fn pending_info(p: &ops::UnlockPending) -> UnlockPendingInfo {
 /// of 1 byte to 1 KiB, a 64-byte signature, standard base64, an `ask`).
 /// `Invalid{malformed}` otherwise. The connection delivers one only for its
 /// own `send_unlock_get`, and only when it is the hinted request, or for its
-/// own `send_unlock_begin`.
+/// own `send_unlock_begin`; and only when the request names its host.
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn unlock_pending_read(message_json: String) -> Result<UnlockPendingInfo> {
     let data = session_data(&message_json)?;

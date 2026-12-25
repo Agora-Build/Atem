@@ -1558,7 +1558,9 @@ and reads nothing under it, and no Atem label equals either.
 `ClientConnection::send_unlock_get(unlock_id, hinted, now)` (WASM
 `sendUnlockGet`) with the hint's `UnlockPlain{request_hash}` (an
 `unlock_pending` whose request isn't the hinted one fails `on_frame`
-`malformed` and closes the channel: show the owner nothing) and
+`malformed` and closes the channel: show the owner nothing; so does one, for
+`send_unlock_begin` too, whose request doesn't read or names another host than
+the channel's) and
 `send_unlock_answer(unlock_id, body, now)` with an `UnlockAnswerBody`:
 `Grant{grant}` or `Denied{denied: UnlockDenied{code, reason, revoked?,
 held?}}` (`unlock_denied(code, reason)` checks a reason; "Deny and revoke"
@@ -1709,7 +1711,7 @@ only_link}`:
 
 | evidence | what makes it true |
 |---|---|
-| `own_channel` | the request is the answer of `send_unlock_get` or `send_unlock_begin` on a connection this app made to that host. A request the Mac got over its Astation link isn't |
+| `own_channel` | the request is the answer of `send_unlock_get` or `send_unlock_begin` on a connection this app made to that host, which takes only a request that names it. A request the Mac got over its Astation link isn't |
 | `lock` | the host's lock statement (`CredSigned`) the Station gave for this request, as it came; none when the Station has none |
 | `highest_seen` | the highest counter this custodian has seen in the host's lock statements, 0 for none: the app keeps it |
 | `same_network` | the Station says the host's link comes from the network of its last unlock |

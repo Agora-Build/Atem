@@ -924,7 +924,8 @@ impl ClientConnection {
     /// arrives as a `session` `Family` event (`unlock_pending_read`) only
     /// when its request's SHA-256 is the hint's `request_hash`; another
     /// request fails `on_frame` `malformed` ("not the hinted request") and
-    /// closes the channel: show the owner nothing. Refusals arrive as
+    /// closes the channel: show the owner nothing. So does one that doesn't
+    /// read or names another host than the channel's. Refusals arrive as
     /// `ClientEvent::Error` with `re` this `id`.
     pub fn send_unlock_get(
         &self,
@@ -1034,7 +1035,8 @@ impl ClientConnection {
     /// "Unlock"): Unlock Host: the host opens an unlock for the whole host,
     /// or returns the open one. The answer, an `unlock_pending`, arrives as
     /// a `session` `Family` event (`unlock_pending_read`); answer it with
-    /// `send_unlock_answer`. `stale_target` from a host that is `unlocked`.
+    /// `send_unlock_answer`. A request that doesn't read or names another
+    /// host than the channel's fails `on_frame` `malformed`. `stale_target` from a host that is `unlocked`.
     pub fn send_unlock_begin(&self, now_ms: u64) -> Result<Outgoing> {
         self.request(|a| a.send_unlock_begin(now_ms))
     }
